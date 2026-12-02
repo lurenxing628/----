@@ -34,6 +34,7 @@ exclude = [
     "*.egg-info",
     "backups",
     "evidence",
+    ".codestable/checkup/scripts/v5_audit",
 ]
 
 [tool.ruff.lint]
