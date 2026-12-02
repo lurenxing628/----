@@ -14,10 +14,15 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.strict_json import canonical_json
 
 
+def encode_json_bytes(value) -> bytes:
+    """Encode ``value`` into canonical compact UTF-8 JSON bytes."""
+    return canonical_json(value).encode("utf-8")
+
+
 def json_response(payload, *, byte_limit=None, too_large_code="query_too_large",
                   too_large_message="这次要读的数据超过上限，请缩小范围后重试。", status=200):
     """Encode the actual HTTP envelope once and send those same UTF-8 bytes."""
-    content = canonical_json(payload).encode("utf-8")
+    content = encode_json_bytes(payload)
     if byte_limit is not None and len(content) > byte_limit:
         raise WorkbenchCommandRejected(too_large_code, too_large_message, 413)
     return Response(

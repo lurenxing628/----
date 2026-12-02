@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Optional
 RUNTIME_HOST_EXTENSION = "aps.runtime_host"
 RESTORE_HOST_EXTENSION = "workbench_system_restore_host"
 RESTORE_HOST_GUARD = "workbench_system_restore_guard"
+REQUEST_LIFECYCLE_EXTENSION = "workbench_request_lifecycle"
 RUNTIME_IDENTITY_EXTENSION = "aps.runtime_identity"
 WALL_CLOCK_EXTENSION = "aps.wall_clock"
 
