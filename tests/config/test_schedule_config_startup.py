@@ -1,5 +1,6 @@
 """Fresh application startup makes the first real run independent of old config pages."""
 
+from contextlib import nullcontext
 from datetime import datetime
 
 import pytest
@@ -50,8 +51,8 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
         conn.commit()
         with app.app_context():
             accepted = case.accept(settings=case.settings(hold_window=None))
-            outcome = WorkbenchRunWorker(conn, clock=datetime.now).execute(accepted["run_ref"])
-        assert outcome["state"] == "complete" and outcome["result_persisted"] is True
+            outcome = WorkbenchRunWorker(conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        assert outcome["state"] == "complete"
         assert outcome["candidates"]
         assert conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] > 0
         assert config_rows(conn) == initialized

@@ -1,9 +1,6 @@
 """Explicit trial schema and contract validation."""
 
-from core.infrastructure.workbench_metadata_schema import canonical_sql
 from core.models.enums import TRIAL_BASE_KIND_VALUES, TRIAL_DRAFT_STATUS_VALUES, TrialDraftStatus, enum_check
-
-from .schema_structure import SchemaStructure
 
 TRIAL_TABLES = ("WorkbenchTrialDrafts", "WorkbenchTrialRows", "WorkbenchTrialChanges",
                 "WorkbenchTrialScenarios", "WorkbenchTrialScenarioRows")
@@ -55,7 +52,16 @@ def workbench_trial_objects():
             FOREIGN KEY(scenario_ref) REFERENCES WorkbenchTrialScenarios(scenario_ref),
             FOREIGN KEY(source_row_ref) REFERENCES WorkbenchTrialRows(row_ref)
         )""".format(_REF.format("row_ref"), _REF.format("task_ref")),
-        "idx_wb_trial_status": "CREATE INDEX idx_wb_trial_status ON WorkbenchTrialDrafts(status,updated_at,draft_ref)",
+        # 试调目录的分页子查询（草稿默认、按状态、按来源，方案默认）各按一条与目录顺序同向的索引取当页，不做临时排序；
+        # 方案按来源先经来源索引找到这一来源的草稿。
+        "idx_wb_trial_updated": "CREATE INDEX idx_wb_trial_updated ON WorkbenchTrialDrafts(updated_at DESC,draft_ref ASC)",
+        "idx_wb_trial_status": "CREATE INDEX idx_wb_trial_status ON WorkbenchTrialDrafts(status,updated_at DESC,draft_ref ASC)",
+        "idx_wb_trial_base": (
+            "CREATE INDEX idx_wb_trial_base ON WorkbenchTrialDrafts(base_kind,base_ref,updated_at DESC,draft_ref ASC)"
+        ),
+        "idx_wb_trial_scenario_saved": (
+            "CREATE INDEX idx_wb_trial_scenario_saved ON WorkbenchTrialScenarios(saved_at DESC,scenario_ref ASC)"
+        ),
     }
     for table in TRIAL_TABLES:
         events = ("DELETE",) if table in TRIAL_TABLES[:2] else ("UPDATE", "DELETE")
@@ -65,8 +71,8 @@ def workbench_trial_objects():
     for table, keys in ((TRIAL_TABLES[0], ("draft_ref", "base_kind", "base_ref", "admission_json", "row_count", "created_at", "local_operator", "request_key")),
                         (TRIAL_TABLES[1], ("row_ref", "task_ref", "draft_ref", "operation_ref", "source_task_ref", "source_row_ref", "ordinal", "original_json"))):
         name = "wb_" + table[9:].lower() + "_identity"
-        objects[name] = "CREATE TRIGGER {} BEFORE UPDATE ON {} WHEN {} BEGIN SELECT RAISE(ABORT,'trial baseline is immutable'); END".format(
-            name, table, " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in keys))
+        objects[name] = "CREATE TRIGGER {} BEFORE UPDATE OF {} ON {} WHEN {} BEGIN SELECT RAISE(ABORT,'trial baseline is immutable'); END".format(
+            name, ", ".join(keys), table, " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in keys))
     objects["wb_trial_transition"] = f"""CREATE TRIGGER wb_trial_transition BEFORE UPDATE ON WorkbenchTrialDrafts
         WHEN OLD.status<>'{TrialDraftStatus.EDITING.value}' OR NEW.revision<>OLD.revision+1
         BEGIN SELECT RAISE(ABORT,'invalid trial transition'); END"""
@@ -74,10 +80,3 @@ def workbench_trial_objects():
         WHEN (SELECT status FROM WorkbenchTrialDrafts WHERE draft_ref=OLD.draft_ref)<>'{TrialDraftStatus.EDITING.value}'
         BEGIN SELECT RAISE(ABORT,'closed trial is immutable'); END"""
     return objects
-
-
-def workbench_trial_contract_issues(structure: SchemaStructure):
-    actual = structure.sql
-    return [("missing_trial_schema:" if name not in actual else "invalid_trial_schema:") + name
-            for name, sql in workbench_trial_objects().items()
-            if name not in actual or canonical_sql(actual[name]) != canonical_sql(sql)]

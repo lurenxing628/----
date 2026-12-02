@@ -1,183 +1,222 @@
 import React from '../runtime/react.js';
 import C from '../../resource-contract.js';
 import T from '../network/transport.js';
-import { storageSlot } from './pending-store.js';
-import WorkbenchTerms from '../../WorkbenchTerms.js';
-import { failure } from '../contract/kit.js';
+import { useBasisLedger } from './write-basis.js';
+import { isEntityNotFound } from './subject-lifecycle.js';
 
-// 同一 storage + channel + key 的底层命令结算会话：在组件卸载/重挂载之间保持在途与已结算终态，
-// 并随底层 Storage 实例切换或 SecurityError 隔离槽位。从不把写令牌或猜测结论写入浏览器存储。
-function createCommandSession({ key, channel, storage, event = null, initialState }) {
-  const createSlot = () => ({ state: initialState(), dirty: false });
-  const slotOf = storageSlot(storage, channel, key, createSlot, (slot, prev) => {
-    if (prev.dirty) Object.assign(slot, prev);
-  });
-  const listeners = new Set();
-  const emit = () => {
-    const current = slotOf().state;
-    for (const fn of listeners) fn(current);
-  };
-  function getState() {
-    return slotOf().state;
-  }
-  function setState(updater) {
-    const slot = slotOf();
-    const next = typeof updater === 'function' ? updater(slot.state) : updater;
-    if (Object.is(next, slot.state)) return slot.state;
-    slot.state = next;
-    slot.dirty = true;
-    for (const fn of listeners) fn(next);
-    return next;
-  }
-  function subscribe(listener) {
-    if (!listeners.size && event) window.addEventListener(event, emit);
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-      if (!listeners.size && event) window.removeEventListener(event, emit);
-    };
-  }
-  // 此刻是否有已挂载的组件在用这个会话；没有时下一次挂载等于重新打开页面。
-  const observed = () => listeners.size > 0;
-  return { slot: slotOf, getState, setState, subscribe, observed };
+// 一笔命令失败反馈的唯一形状 { error, rejection }。发送、成功、显式重置时为空（NO_FAILURE）；失败时由 commandFailure 构造：
+// error 是这次的错误；该域判定这次明确终拒作废了实发票（invalidates 为真）才另带拒绝事件 rejection = { writeToken, error }，
+// writeToken 是这次实际送出的票，每次终拒一个新对象。可就地改正的确认字段错误与结果未知只有 error。
+// 判据由各会话按本域的确认规则给出（useCommand 用 hasCleanTerminalRejection）；发布式预检据 rejection 按票撤下被拒的预检，
+// 新预检发布即调会话的 clearRejection({ includeStale: true }) 结束这份反馈，所以接入发布式预检的会话都提供 clearRejection。
+const NO_FAILURE = Object.freeze({ error: null, rejection: null });
+const IDLE = Object.freeze({ phase: 'idle', intent: null, result: null, meta: null, ...NO_FAILURE });
+
+function commandFailure(error, writeToken, invalidates) {
+  return { error, rejection: invalidates ? Object.freeze({ writeToken, error }) : null };
 }
 
-function useCommandSession(commandSession) {
-  const [state, setLocal] = React.useState(() => commandSession.getState());
+// 明确终拒：服务端证明未提交（confirmedUncommitted），且不是可就地改正的字段错误或约束冲突。
+function hasCleanTerminalRejection(err) {
+  return Boolean(err.confirmedUncommitted && !C.fieldErrors(err).length && err.code !== 'constraint_conflict');
+}
+
+// 写票被作废的明确终拒：409 或 404。共同过期码（resource-contract.js 的 staleCodes）在后端都以 409 或 404 拒绝，已含在内。
+function isRevokingError(err) {
+  return hasCleanTerminalRejection(err) && (err.status === 409 || err.status === 404);
+}
+
+// 预检、解析等不经 runEntry 的请求被服务端明确判过期：登记实际送出的那张票。
+// 对象不存在的 404 不登记：这类请求的 404 可能只是所选的关联对象没了，送出的票本身仍有效。
+// 命令（runEntry）的 404 照常登记：命令打到已删的实体，票确实作废。
+function rejectSent(ledger, sent, error) {
+  if (C.stale(error) && !isEntityNotFound(error)) ledger.reject(sent);
+}
+
+// 刷新/重预览与命令提交/重放的统一互斥锁：
+// - 正在提交或重放（runningRef.current === true）时禁止启动刷新；
+// - 正在刷新或重预览（active.current > 0）时同步拦截 submit/replay 并暴露 refreshing 禁用核对按钮。
+function useRefreshLock(runningRef) {
+  const active = React.useRef(0);
+  const mounted = React.useRef(true);
+  const [refreshing, setRefreshing] = React.useState(false);
   React.useEffect(() => {
-    setLocal(commandSession.getState());
-    return commandSession.subscribe(setLocal);
-  }, [commandSession]);
-  return state;
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const isRefreshing = React.useCallback(() => active.current > 0, []);
+  const runRefresh = React.useCallback(async fn => {
+    if (runningRef.current) return undefined;
+    active.current += 1;
+    if (mounted.current) setRefreshing(true);
+    try {
+      return await fn();
+    } finally {
+      active.current -= 1;
+      if (mounted.current && active.current === 0) setRefreshing(false);
+    }
+  }, [runningRef]);
+  return { refreshing, isRefreshing, runRefresh };
 }
 
-const resourceSessions = new Map();
-
-// api 是某个命名空间的单例（资源各命名空间、工艺、批次、现场），会话按它的待确认键共用。
-function prepareResourceSession(api) {
-  const key = api.pendingKey;
-  let cs = resourceSessions.get(key);
-  if (!cs) {
-    cs = createCommandSession({
-      key,
-      channel: 'command',
-      storage: () => window.sessionStorage,
-      initialState: () => ({ phase: 'idle' })
-    });
-    resourceSessions.set(key, cs);
-  }
-  const slot = cs.slot();
-  if (!slot.initialized) {
-    slot.initialized = true;
-    try {
-      const intent = api.readPending();
-      if (intent) { slot.state = { phase: 'pending', intent, restored: true }; slot.dirty = true; }
-    } catch (error) {
-      slot.state = { phase: 'pending', error };
-      slot.dirty = true;
+// 同一确认意图在内存中绑定唯一 request_key、写票与冻结载荷：
+// - 结果未知（超时/断连/invalid_response/500/503/回执契约不符，即 !error.confirmedUncommitted）时保留原键与冻结载荷并标记 unconfirmed，
+//   允许直接按冻结参数重放找回回执；普通 clear() 绝不误清 unconfirmed；
+// - 明确未提交拒绝（confirmedUncommitted: true）或确认成功时结束原键并清 unconfirmed；
+// - 只有在 confirmLeave / 显式放弃弹窗确认后调用 abandon() 才清除未决意图。
+function useIntentKey(prefix) {
+  const pending = React.useRef(null);
+  const unconfirmedRef = React.useRef(false);
+  const mounted = React.useRef(true);
+  const [unconfirmed, setUnconfirmed] = React.useState(false);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const methods = React.useMemo(() => ({
+    frozen() {
+      return pending.current;
+    },
+    isUnconfirmed() {
+      return unconfirmedRef.current;
+    },
+    acquire(writeToken, payload, meta = null) {
+      if (pending.current && unconfirmedRef.current) return pending.current;
+      const entry = Object.freeze({ requestKey: T.requestKey(prefix), writeToken, payload, meta });
+      pending.current = entry;
+      return entry;
+    },
+    settle(error) {
+      const unknown = Boolean(pending.current && error && !error.confirmedUncommitted);
+      if (!unknown) pending.current = null;
+      unconfirmedRef.current = unknown;
+      if (mounted.current) setUnconfirmed(unknown);
+    },
+    clear() {
+      if (unconfirmedRef.current) return false;
+      pending.current = null;
+      if (mounted.current) setUnconfirmed(false);
+      return true;
+    },
+    abandon() {
+      pending.current = null;
+      unconfirmedRef.current = false;
+      if (mounted.current) setUnconfirmed(false);
     }
-    return cs;
-  }
-  // 同页内已有组件在用时以内存状态为准；所有组件都卸载后重新打开，按磁盘记录重新对齐。
-  if (!slot.running && !cs.observed()) {
-    try {
-      const disk = api.readPending();
-      if (disk) {
-        if (!(slot.state.intent && disk.request_key === slot.state.intent.request_key)) {
-          slot.state = { phase: 'pending', intent: disk, restored: true };
-          slot.dirty = true;
-        }
-      } else if (slot.state.intent || (slot.state.phase === 'pending' && slot.state.error)) {
-        slot.state = { phase: 'idle' };
-        slot.dirty = true;
-      }
-    } catch (error) {
-      slot.state = slot.state.intent || ['rejected', 'done'].includes(slot.state.phase)
-        ? { ...slot.state, error }
-        : { phase: 'pending', error };
-      slot.dirty = true;
-    }
-  }
-  return cs;
+  }), [prefix]);
+  return React.useMemo(() => ({ ...methods, unconfirmed }), [methods, unconfirmed]);
 }
 
+// 极简纯内存态命令会话：首个 await 前用同步 ref 门闩防连点，直接复用 useIntentKey 冻结首发的完整参数、写票与 meta；
+// - 未知/瞬态异常保留冻结条目并置 unconfirmed，暴露 replay() 脱离当前草稿/读状态原样重放，普通 reset()/clearRejection() 绝不清键；
+// - 仅显式 abandon()（在 confirmLeave 或放弃弹窗确认后）可清除未决意图；
+// - 失败反馈按 commandFailure 构造，判据是 hasCleanTerminalRejection：明确终拒带 rejection 并标记 revoked；过期码（C.stale）标记 stale。
+//   rejection 在发送中、成功、未决、reset 之后都是 null。
+// - ledger 是本会话的写入依据登记表：所发写票被明确判过期即登记拒绝，reset/abandon/clearRejection 都不碰它。
 function useCommand(api) {
-  const cs = prepareResourceSession(api);
-  const state = useCommandSession(cs);
+  const [state, setState] = React.useState(IDLE);
+  const intentKey = useIntentKey('resource');
+  const running = React.useRef(false);
+  const refreshLock = useRefreshLock(running);
+  const ledger = useBasisLedger();
+  const current = React.useRef(IDLE);
+  const mounted = React.useRef(true);
+  current.current = state;
   React.useEffect(() => {
-    const slot = cs.slot();
-    if (slot.state.restored && slot.state.intent) { slot.state.restored = false; check(); }
-  }, [cs]);
-  const locked = ['sending', 'pending', 'checking'].includes(state.phase);
-  React.useEffect(() => {
-    if (!locked) return undefined;
-    const warn = event => { event.preventDefault(); event.returnValue = ''; };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [locked]);
-  async function check() {
-    const slot = cs.slot();
-    if (slot.running) return;
-    let intent = slot.state.intent;
-    if (!intent && slot.state.phase === 'pending') {
-      try { intent = api.readPending(); }
-      catch (error) { cs.setState({ phase: 'pending', error }); return; }
-      if (!intent) { cs.setState({ phase: 'idle' }); return; }
-    }
-    if (!intent) return;
-    slot.running = true; cs.setState(s => ({ ...s, intent, phase: 'checking', error: null }));
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  function update(next) {
+    current.current = next;
+    if (mounted.current) setState(next);
+  }
+
+  async function runEntry(entry) {
+    running.current = true;
+    const { kind, action, ref, input, listCategory } = entry.payload;
+    const intent = { kind, action, ref, request_key: entry.requestKey, input, category: listCategory };
+    update({ phase: 'sending', intent, result: null, meta: entry.meta, ...NO_FAILURE });
     try {
-      const result = await api.lookup(intent.request_key, intent);
-      const status = C.receipt(result);
-      cs.setState({
-        intent, result, phase: status === 'terminal' ? 'done' : 'pending',
-        error: status === 'terminal' ? null : failure(result.message || WorkbenchTerms.outcomes.pending('操作'), { committed: 'unknown' })
+      const result = await api.command(kind, action, ref, {
+        request_key: entry.requestKey,
+        write_token: entry.writeToken,
+        input
       });
-    } catch (error) { cs.setState({ intent, phase: 'pending', error }); }
-    finally { cs.slot().running = false; }
-  }
-  async function submit(kind, action, ref, context, input, listCategory) {
-    const slot = cs.slot();
-    if (slot.running || ['sending', 'pending', 'checking', 'done'].includes(slot.state.phase)) return;
-    let intent;
-    try {
-      intent = C.createIntent(kind, action, ref, input, listCategory);
-      api.savePending(intent);
-    } catch (error) { cs.setState({ phase: 'rejected', error }); return; }
-    slot.running = true; cs.setState({ phase: 'sending', intent, error: null });
-    try {
-      const result = await api.command(kind, action, ref, { request_key: intent.request_key, write_token: context.write_token, input });
-      cs.setState({ intent, result, phase: C.receipt(result) === 'terminal' ? 'done' : 'pending', error: null });
+      intentKey.settle(null);
+      update({ phase: 'done', intent, result, meta: entry.meta, ...NO_FAILURE });
     } catch (error) {
-      cs.setState({ intent, phase: T.rejected(error) ? 'rejected' : 'pending', error });
-    } finally { cs.slot().running = false; }
-    if (cs.getState().phase === 'rejected') {
-      // 服务端已明确拒绝，没有回执可查；记录清不掉时保留拒绝态和意图，由 reset() 再清。
-      try { api.clearPending(intent); }
-      catch (error) { cs.setState(s => ({ ...s, error })); return; }
-      cs.setState(s => ({ ...s, intent: null }));
+      intentKey.settle(error);
+      const confirmed = error.confirmedUncommitted;
+      if (C.stale(error) && entry.writeToken) ledger.reject(entry.writeToken);
+      update({
+        phase: 'rejected', intent: confirmed ? null : intent, result: null, meta: confirmed ? null : entry.meta,
+        ...commandFailure(error, entry.writeToken, hasCleanTerminalRejection(error))
+      });
+    } finally {
+      running.current = false;
     }
-    if (cs.getState().phase === 'pending') await check();
   }
+
+  async function submit(kind, action, ref, context, input, listCategory, meta = null) {
+    if (running.current || refreshLock.isRefreshing() || ['sending', 'done'].includes(current.current.phase)) return;
+    const entry = intentKey.isUnconfirmed()
+      ? intentKey.frozen()
+      : intentKey.acquire(
+          context.write_token,
+          { kind, action, ref, input, listCategory },
+          meta
+        );
+    await runEntry(entry);
+  }
+
+  async function replay() {
+    if (running.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
+    await runEntry(intentKey.frozen());
+  }
+
   function reset() {
-    const slot = cs.slot();
-    if (slot.running || ['sending', 'pending', 'checking'].includes(slot.state.phase)) return false;
-    if (slot.state.intent) {
-      try { api.clearPending(slot.state.intent); }
-      catch (error) { cs.setState(s => ({ ...s, error })); return false; }
-    }
-    cs.setState({ phase: 'idle' });
+    if (running.current || current.current.phase === 'sending' || intentKey.isUnconfirmed()) return false;
+    update(IDLE);
     return true;
   }
-  // 用户改了输入就清掉拒绝态。过期拒绝默认保留，等用户刷新资料；重新预检、换文件本身会产出新的写入依据，传 includeStale 一并清掉。
+
+  function abandon() {
+    if (running.current || current.current.phase === 'sending') return false;
+    intentKey.abandon();
+    update(IDLE);
+    return true;
+  }
+
+  // 用户改了输入就清掉已确认未提交的拒绝态；未决提交（unconfirmed）绝不清键；过期拒绝默认保留，刷新或重预检产出新写票时传 includeStale 一并清掉。
   function clearRejection({ includeStale = false } = {}) {
-    const cur = cs.getState();
-    if (cur.phase !== 'rejected' || !includeStale && C.stale(cur.error)) return false;
+    const cur = current.current;
+    if (cur.phase !== 'rejected' || intentKey.isUnconfirmed() || !includeStale && C.stale(cur.error)) return false;
     return reset();
   }
-  return { ...state, locked, stale: state.phase === 'rejected' && C.stale(state.error), submit, check, reset, clearRejection };
+
+  const busy = state.phase === 'sending';
+  const rejected = state.phase === 'rejected';
+  const revoked = state.rejection !== null;
+  return {
+    ...state,
+    busy,
+    refreshing: refreshLock.refreshing,
+    stale: rejected && C.stale(state.error),
+    revoked,
+    unconfirmed: intentKey.unconfirmed,
+    isUnconfirmed: intentKey.isUnconfirmed,
+    frozen: intentKey.frozen,
+    ledger,
+    runRefresh: refreshLock.runRefresh,
+    submit,
+    replay,
+    reset,
+    abandon,
+    clearRejection
+  };
 }
 
-const APSResourceSession = { createCommandSession, useCommandSession, useCommand };
-export { createCommandSession, useCommandSession, useCommand, APSResourceSession };
+const APSResourceSession = { useCommand, useIntentKey, NO_FAILURE, commandFailure, hasCleanTerminalRejection, isRevokingError, rejectSent, useRefreshLock };
+export { useCommand, useIntentKey, NO_FAILURE, commandFailure, hasCleanTerminalRejection, isRevokingError, rejectSent, useRefreshLock, APSResourceSession };
 export default APSResourceSession;

@@ -41,8 +41,8 @@ class CalendarFactsRepository(BaseRepository):
 
     def operator_profiles(self, operator_ids: Sequence[str], *, limit: int) -> List[Dict[str, Any]]:
         return self._keyed("SELECT p.operator_id,p.shift_profile_id,s.profile_id,s.anchor_date,s.cycle_days,s.status "
-                           "FROM WorkbenchOperatorProfiles p LEFT JOIN WorkbenchShiftProfiles s ON s.profile_id=p.shift_profile_id "
-                           "WHERE p.operator_id IN (SELECT value FROM json_each(?)) AND p.shift_profile_id IS NOT NULL ORDER BY p.operator_id",
+                           "FROM WorkbenchOperatorProfiles p CROSS JOIN WorkbenchShiftProfiles s ON s.profile_id=p.shift_profile_id "
+                           "WHERE p.operator_id IN (SELECT value FROM json_each(?)) ORDER BY p.operator_id",
                            operator_ids, (), limit)
 
     def shift_patterns(self, profile_ids: Sequence[str], *, limit: int) -> List[Dict[str, Any]]:
@@ -74,13 +74,13 @@ class CalendarFactsRepository(BaseRepository):
                            "WHERE operator_id IN (SELECT value FROM json_each(?)) ORDER BY operator_id,machine_id", operator_ids, (), limit)
 
     def skill_profiles(self, operator_ids: Sequence[str], *, limit: int) -> List[Dict[str, Any]]:
-        return self._keyed("SELECT o.operator_id,p.operator_id AS profile_operator_id,p.skills_declared "
+        return self._keyed("SELECT o.operator_id,p.skills_declared "
                            "FROM Operators o LEFT JOIN WorkbenchOperatorProfiles p ON p.operator_id=o.operator_id "
                            "WHERE o.operator_id IN (SELECT value FROM json_each(?)) ORDER BY o.operator_id", operator_ids, (), limit)
 
     def skills(self, operator_ids: Sequence[str], *, limit: int) -> List[Dict[str, Any]]:
-        return self._keyed("SELECT s.operator_id,s.op_type_id,t.category FROM OperatorSkill s "
-                           "LEFT JOIN OpTypes t ON t.op_type_id=s.op_type_id WHERE s.operator_id IN (SELECT value FROM json_each(?)) "
+        return self._keyed("SELECT s.operator_id,s.op_type_id FROM OperatorSkill s "
+                           "WHERE s.operator_id IN (SELECT value FROM json_each(?)) "
                            "ORDER BY s.operator_id,s.op_type_id", operator_ids, (), limit)
 
     def downtimes(self, machine_ids: Sequence[str], end: datetime, start: datetime, *, limit: int) -> List[Dict[str, Any]]:

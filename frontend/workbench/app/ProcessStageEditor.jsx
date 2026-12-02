@@ -1,7 +1,6 @@
 import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
 import P from './ProcessContract.js';
-import APSProcessAPI from './ProcessAPI.js';
 import { Button, ErrorBox, FieldCell, Issues, Search as ControlSearch } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { Pager as ResourceTablePager } from './ResourceTables.jsx';
@@ -10,15 +9,21 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import { failure, ref48 } from './shared/contract/kit.js';
 
 const active = entity => entity.operations.filter(row => row.status === 'active');
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function groupMembers(entity, groupRef) {
+  return active(entity).filter(row => row.source === 'external' && row.external_group_ref === groupRef).map(row => row.ref);
+}
+function advancedDetail(previous, next) {
+  const prevTok = previous.data.write_context ? previous.data.write_context.write_token : null;
+  const nextTok = next.data.write_context ? next.data.write_context.write_token : null;
+  return previous.meta.snapshot_ref !== next.meta.snapshot_ref || prevTok !== nextTok;
+}
 const value = item => item === null || item === undefined ? '未填写' : String(item);
 function confirmationTime(text) {
   if (!text) return '未填写';
-  return /(?:Z|[+-]\d\d:\d\d)$/.test(text) ? WorkbenchFormat.instant(text, { seconds: true })
-    : WorkbenchFormat.dateTime(text, { seconds: true });
+  return WorkbenchFormat.instant(text, { seconds: true });
 }
 function Confirmation({ record }) {
-  return <span className="process-confirmation">{record && record.state === 'confirmed' ? <>已确认{record.confirmed_at && <time dateTime={record.confirmed_at} title={record.confirmed_at}>{confirmationTime(record.confirmed_at)}</time>}{record.confirmed_by && <> · {record.confirmed_by}</>}</> : '未人工确认'}</span>;
+  return <span className="process-confirmation">{record.state === 'confirmed' ? <>已确认<time dateTime={record.confirmed_at} title={record.confirmed_at}>{confirmationTime(record.confirmed_at)}</time></> : '未人工确认'}</span>;
 }
 function location(stage, operationRef, groupRef) {
   if (stage != null && !['route', 'source', 'hours'].includes(stage) || operationRef != null && !ref48(operationRef) || groupRef != null && !ref48(groupRef))
@@ -73,7 +78,7 @@ function Groups({ rows, affected = [], discarded = [], onDiscard, totals, onTota
     <div className="wb-table-frame wb-table-shell" data-sticky-head><table className={'tbl wb-table' + (onTotal || onDiscard ? ' wb-table--editable' : '')} aria-label={title} style={{ minWidth: 850, tableLayout: 'fixed' }}><caption className="wb-visually-hidden">{title}</caption>
       <thead><tr><th scope="col">工序范围</th><th scope="col">周期算法</th><th scope="col">总周期（天）</th><th scope="col">供应商</th><th scope="col">备注 / 问题</th>{onDiscard && <th scope="col">解除原组</th>}</tr></thead>
       <tbody>{paging.rows.map(row => <tr key={row.ref} data-process-location={row.ref} tabIndex={row.ref === focusRef ? -1 : undefined} aria-current={row.ref === focusRef ? 'true' : undefined}>
-        <td>{row.start_sequence} 至 {row.end_sequence}{row.ref === focusRef && <WorkbenchReference value={row.ref} />}</td><td>{WorkbenchTerms.merge_modes[row.merge_mode] || (row.merge_mode === null ? '未填写' : '其他周期规则')}</td>
+        <td>{row.start_sequence} 至 {row.end_sequence}{row.ref === focusRef && <WorkbenchReference value={row.ref} />}</td><td>{WorkbenchTerms.merge_modes[row.merge_mode]}</td>
         <td>{onTotal && row.merge_mode === 'merged' && C.own(totals, row.ref) ? <FieldCell path={'groups.' + row.ref + '.total_days'} error={error}><input className="wt-in" type="number" step="any" min="0" aria-label={'外协组 ' + row.start_sequence + ' 至 ' + row.end_sequence + ' 总周期'} value={totals[row.ref]} disabled={disabled} onChange={event => onTotal(row.ref, event.target.value)} style={{ width: '100%' }} /></FieldCell> : P.valueText(row.total_days)}</td>
         <td>{value(row.supplier_label)}</td><td style={{ whiteSpace: 'pre-wrap' }}>{value(row.remark)}<Issues issues={row.issues} /></td>
         {onDiscard && <td>{changed.has(row.ref) ? <label><input type="checkbox" aria-label={'解除外协组 ' + row.start_sequence + ' 至 ' + row.end_sequence} checked={selected.has(row.ref)} disabled={disabled}
@@ -85,7 +90,7 @@ function changes(before, after) {
   const oldGroups = new Map(before.external_groups.map(row => [row.ref, row])), newGroups = new Map(after.external_groups.map(row => [row.ref, row]));
   const range = group => group ? value(group.start_sequence) + ' 至 ' + value(group.end_sequence) : '范围未填写';
   const stage = item => P.stageLabel(item);
-  const cycleMode = item => WorkbenchTerms.merge_modes[item] || (item === null ? '未设置' : '原周期算法未明确');
+  const cycleMode = item => WorkbenchTerms.merge_modes[item];
   function field(label, previous, current, format = value) {
     if (previous !== current) result.push({ label, previous: format(previous), current: format(current) });
   }
@@ -99,7 +104,6 @@ function changes(before, after) {
   function confirmation(label, previous, current, key) {
     field(label + '状态', previous.state, current.state, item => P.workflowStateLabel(key, item));
     field(label + '时间', previous.confirmed_at, current.confirmed_at, confirmationTime);
-    if (previous.confirmed_by !== current.confirmed_by) result.push({ label: label + '记录', previous: '原确认记录', current: '确认记录已更新' });
   }
   after.operations.forEach(row => {
     const previous = old.get(row.ref); old.delete(row.ref);
@@ -108,7 +112,7 @@ function changes(before, after) {
       const prefix = '工序 ' + row.sequence + ' · ';
       [['sequence', '序号'], ['label', '工序名称'], ['setup_hours', '换型工时（小时）'], ['unit_hours', '单件工时（小时）'], ['external_days', '外协周期（天）']].forEach(([key, label]) => field(prefix + label, previous[key], row[key]));
       field(prefix + '归属', previous.source, row.source, P.sourceLabel);
-      field(prefix + '状态', previous.status, row.status, item => ({ active: '有效', deleted: '已停用' })[item] || '原状态未明确');
+      field(prefix + '状态', previous.status, row.status, item => item === 'active' ? '有效' : '已停用');
       relation(prefix + '工种', previous.op_type_ref, row.op_type_ref, previous.op_type_label, row.op_type_label);
       relation(prefix + '供应商', previous.supplier_ref, row.supplier_ref, previous.supplier_label, row.supplier_label);
       relation(prefix + '外协组', previous.external_group_ref, row.external_group_ref, range(oldGroups.get(previous.external_group_ref)), range(newGroups.get(row.external_group_ref)));
@@ -126,8 +130,6 @@ function changes(before, after) {
     relation(prefix + '供应商', previous && previous.supplier_ref, current && current.supplier_ref, previous && previous.supplier_label, current && current.supplier_label);
   });
   field('当前阶段', before.workflow.stage, after.workflow.stage, stage);
-  field('工艺就绪状态', before.workflow.ready, after.workflow.ready, ready => ready ? '已就绪' : '未就绪');
-  field('工艺记录来源', before.workflow.origin, after.workflow.origin, origin => ({ legacy: '原有工艺记录', managed: '三阶段工艺记录' })[origin] || '来源未明确');
   ['route', 'source', 'hours'].forEach(key => confirmation(stage(key) + ' · 确认', before.workflow[key], after.workflow[key], key));
   return result;
 }
@@ -140,33 +142,45 @@ function Review({ before, after, onAccept, disabled }) {
     <Button icon="check" disabled={disabled} onClick={onAccept}>{WorkbenchTerms.accept_latest}</Button>
   </section>;
 }
-function useDraft({ result, stage, build, reconcile, saved, onDirty }) {
-  const [base, setBase] = React.useState(result), [draft, setDraft] = React.useState(() => build(result.data));
-  const [review, setReview] = React.useState(null), [error, setError] = React.useState(null), [busy, setBusy] = React.useState(false);
-  const baseline = React.useMemo(() => build(base.data), [base.data]);
-  const dirty = React.useMemo(() => !same(draft, baseline), [draft, baseline]);
-  const seenSaved = React.useRef(saved), request = React.useRef(null);
-  React.useEffect(() => () => { if (request.current) request.current.abort(); }, []);
-  React.useEffect(() => { onDirty(stage, dirty); }, [dirty, stage, onDirty]);
+// 阶段草稿：base 是草稿依据的那次详情读取（开窗时取宿主现值），basis 是 ProcessDetail 持有的这道零件的权威详情读取。
+// 宿主每发布一份新读取（current），只在它到达时决定一次：草稿未改、不是本页主动刷新来的、本页消费的票也没被判过期，
+// 就自动接纳——依据换成它、按它 build 一次草稿；否则记成待核对（checked），这时才 reconcile 并挂差异表，等用户采用。
+// 决定与这次读取绑定：之后用户把草稿改回原值，核对照旧保留，直到采用或下一份新读取到达。
+// 归属、工时、外协段三页都在这里决定，页面隐藏时也一样。token(read) 取本页提交所消费的那张票（预检消费读快照票，工时直写消费详情写票）。
+function useDraft({ basis, command, token, stage, build, reconcile, onDirty, sameDraft, reloadingPart, subjectRetired }) {
+  const current = basis.current;
+  const [record, setRecord] = React.useState(() => ({ base: current, baseline: build(current.data), checked: null }));
+  const { base, baseline } = record;
+  const [draft, setDraft] = React.useState(baseline);
+  const [error, setError] = React.useState(null);
+  const retired = Boolean(subjectRetired);
+  const dirty = React.useMemo(() => !sameDraft(draft, baseline), [draft, baseline, sameDraft]);
+  const stale = !command.ledger.usable(base, token(base));
+  const review = current !== base && current === record.checked ? current : null;
+  const preview = React.useMemo(() => review ? reconcile(draft, base.data, review.data, baseline) : null, [review, draft, base.data, baseline, reconcile]);
+  React.useEffect(() => { onDirty(stage, !retired && dirty); }, [dirty, stage, retired, onDirty]);
   React.useLayoutEffect(() => {
-    if (base === result) return;
-    if (seenSaved.current !== saved || !dirty) { setBase(result); setDraft(build(result.data)); setReview(null); setError(null); }
-    else setReview(result);
-    seenSaved.current = saved;
-  }, [result, saved]);
+    if (current === base || current === record.checked) return;
+    if (dirty || stale) { setRecord(prev => ({ ...prev, checked: current })); return; }
+    const nextBaseline = build(current.data);
+    setRecord({ base: current, baseline: nextBaseline, checked: null }); setDraft(nextBaseline); setError(null);
+  }, [current]);
   function edit(next) { setDraft(next); setError(null); }
-  async function reload() {
-    if (busy) return;
-    const controller = new AbortController(); request.current = controller; setBusy(true); setError(null);
-    try { const fresh = P.detail(await APSProcessAPI.detail('part', base.data.ref, controller.signal), base.data.ref); if (!controller.signal.aborted) setReview(fresh); }
-    catch (failure) { if (!controller.signal.aborted) setError(failure); }
-    finally { if (!controller.signal.aborted) setBusy(false); if (request.current === controller) request.current = null; }
+  // 本页主动刷新读到的资料一律先核对再采用：随宿主发布一起记成待核对。
+  function commitReload(fresh) {
+    setRecord(prev => ({ ...prev, checked: fresh }));
+    setError(null);
   }
+  // 采用最新资料；返回真表示依据已换新（或原依据的票已被判过期），调用方据此清掉上次过期拒绝的反馈。
   function accept() {
-    setDraft(reconcile(draft, base.data, review.data)); setBase(review); setReview(null); setError(null);
+    const advanced = advancedDetail(base, review) || stale;
+    setDraft(preview.draft); setRecord({ base: review, baseline: preview.baseline, checked: null });
+    setError(preview.notice ? failure(preview.notice) : null);
+    return advanced;
   }
-  return { base, draft, edit, dirty, review, error, setError, busy, reload, accept };
+  return { base, draft, edit, dirty, review, preview, error, setError, loadFailed: basis.loadFailed, busy: reloadingPart, stale, retired, commitReload, accept };
 }
+const snapshotOf = read => read.meta.snapshot_ref;
 // 出错工序所在的页：字段路径 operations.<工序编号>.<项> 只认本页负责的项（keys），按工序在未筛选列表里的位置和当前每页条数换算，
 // 取第一道出错的工序。归属、工时页共用同一份命令，别页的被拒不会在这里定位。
 function errorPage(error, operations, size, keys) {
@@ -178,21 +192,25 @@ function errorPage(error, operations, size, keys) {
 function Feedback({ model, disabled, paging, page }) {
   return <><ErrorBox error={model.error} />
     {page && <Button icon="arrow-right" disabled={disabled} onClick={() => { paging.setQuery(''); paging.setNumber(page); }}>定位到第 {page} 页</Button>}
-    <Button icon="refresh-cw" busy={model.busy} disabled={disabled} onClick={model.reload}>{WorkbenchTerms.refresh_latest}</Button>
-    {model.review && <Review before={model.base.data} after={model.review.data} disabled={disabled || model.busy} onAccept={model.accept} />}</>;
+    <Button icon="refresh-cw" busy={model.busy} disabled={disabled || model.retired} onClick={model.reload}>{WorkbenchTerms.refresh_latest}</Button>
+    {model.review && !model.retired && <Review before={model.base.data} after={model.review.data} disabled={disabled || model.busy || model.loadFailed} onAccept={model.accept} />}</>;
 }
 function reason(model, stage) {
+  if (model.retired) return '当前零件已删除或不存在，请关闭窗口。';
   const entity = model.base.data;
-  return model.review ? '请先核对最新资料。' : model.busy ? '正在读取最新资料。' :
-    (entity.workflow[stage === 'source' ? 'route' : 'source'].state !== 'confirmed' ? stage === 'source' ? '请先确认路线。' : '请先确认归属。' : '') ||
-    (stage === 'source' ? model.base.meta.source !== 'production' ? '当前不是生产数据，不能保存。' : '' : C.blocked(entity.write_context, 'process', stage + '_confirm', model.base.meta.source));
+  return model.busy ? '正在读取最新资料。' : model.loadFailed ? '最新资料尚未刷新成功，请再次刷新或取消关闭。' : model.review ? '请先核对最新资料。'
+    : model.stale ? '当前零件资料已变化，请先刷新并采用最新资料后再保存。'
+    : entity.workflow[stage === 'source' ? 'route' : 'source'].state !== 'confirmed' ? (stage === 'source' ? '请先确认路线。' : '请先确认归属。')
+    : entity.workflow.route.state !== 'confirmed' ? '请先确认路线。'
+    : stage === 'hours' ? C.missingContext(entity.write_context) : '';
 }
-const ProcessStageEditor = { active, same, value, Confirmation, usePage, Pager, Search, Groups, Review, useDraft, errorPage, Feedback, reason, location, locate, useFocus };
+const ProcessStageEditor = { active, groupMembers, advancedDetail, value, Confirmation, usePage, Pager, Search, Groups, Review, useDraft, snapshotOf, errorPage, Feedback, reason, location, locate, useFocus };
 
 export {
   ProcessStageEditor,
   active,
-  same,
+  groupMembers,
+  advancedDetail,
   value,
   Confirmation,
   usePage,
@@ -201,6 +219,7 @@ export {
   Groups,
   Review,
   useDraft,
+  snapshotOf,
   errorPage,
   Feedback,
   reason,

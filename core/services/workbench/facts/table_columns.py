@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from core.models.workbench_resource_table_query import SqlOrder, table_sorts
 
-from .table_cells import TableCell, number_cell, relation_cell, status_cell, text_cell
+from .table_cells import TableCell, count_cell, number_cell, relation_cell, status_cell, text_cell
 
 _STATUS_ORDER = SqlOrder("status", "status")
 
@@ -58,8 +58,8 @@ _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
         _text("business_code", "op_type_id"), _text("label", "name"), _text("remark", "remark"),
         # 工种没有启停状态：按状态排序时全部平手，按编号排。
         TableColumn("status", lambda row: text_cell(None), _STATUS_ORDER),
-        TableColumn("available_machines", lambda row: number_cell(row.availability("machines"), "台", missing="暂无数据")),
-        TableColumn("available_operators", lambda row: number_cell(row.availability("operators"), "人", missing="暂无数据")),
+        TableColumn("available_machines", lambda row: count_cell(row.availability("machines"), "台")),
+        TableColumn("available_operators", lambda row: count_cell(row.availability("operators"), "人")),
         TableColumn("default_merge_mode", lambda row: text_cell(row.merge_mode_label(), missing="未设置")),
     ),
 }

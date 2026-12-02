@@ -1,5 +1,4 @@
 import React from './shared/runtime/react.js';
-import { Issues } from './ResourceControls.jsx';
 
 const groups = {
   material: [['total', '物料总数', 'primary'], ['active', '启用', 'ok'], ['low_stock', '低库存', 'warn'], ['inactive', '停用', 'neutral']],
@@ -10,19 +9,16 @@ const groups = {
   supplier: [['total', '供应商总数', 'primary'], ['active', '启用', 'ok'], ['pending_review', '待复核', 'warn'], ['inactive', '停用', 'neutral']]
 };
 function ResourceMetrics({ node, data }) {
-  const metrics = data && data.metrics, counts = metrics && metrics.counts || {};
-  const issues = metrics && metrics.issues || [];
-  return <><div className="statline wb-metrics" style={{ '--wb-columns': 4 }}>
-    {(groups[node] || []).map(([key, label, tone]) => {
-      const known = Number.isSafeInteger(counts[key]) && counts[key] >= 0;
-      const unavailable = issues.find(issue => Array.isArray(issue.unavailable_fields) && issue.unavailable_fields.includes(key));
-      const reason = unavailable && unavailable.message || metrics && metrics.basis && metrics.basis[key];
-      return <div key={key} className="stat wb-metric" data-tone={known ? tone : 'neutral'} title={reason || undefined}>
+  return <div className="statline wb-metrics" style={{ '--wb-columns': 4 }}>
+    {groups[node].map(([key, label, tone]) => {
+      const known = Boolean(data) && key !== 'low_stock';
+      const reason = data ? data.metrics.basis[key] : undefined;
+      return <div key={key} className="stat wb-metric" data-tone={known ? tone : 'neutral'} title={reason}>
         <span className="sl wb-metric-label">{label}</span>
-        <span className="sv wb-metric-value" style={!known ? { fontSize: 16 } : undefined}>{known ? counts[key] : !data ? '未读取' : key === 'low_stock' ? '未设阈值' : '暂无数据'}</span>
+        <span className="sv wb-metric-value" style={!known ? { fontSize: 16 } : undefined}>{!data ? '未读取' : known ? data.metrics.counts[key] : '未设阈值'}</span>
       </div>;
     })}
-  </div><Issues issues={issues} /></>;
+  </div>;
 }
 
 export { ResourceMetrics };

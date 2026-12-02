@@ -13,9 +13,10 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import DISABLED_RESOURCE_POOL, ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
-from core.algorithm_runtime.operation_effort import internal_operation_effort
+from core.algorithm_runtime.operation_effort import internal_required_hours
 from core.algorithms.evaluation import ScheduleMetrics, compute_metrics
 from core.algorithms.evaluation_completion import prepare_evaluation_context
+from core.algorithms.greedy.dispatch.sgs_graph import graph_priority_key_map
 from core.models.batch import Batch
 from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.models.schedule_config_runtime_snapshot import ScheduleConfigSnapshot, snapshot_from_values
@@ -28,8 +29,8 @@ from core.services.scheduler.run.optimizer.shared_decode import (
 )
 from core.services.scheduler.run.schedule_shared_search import open_shared_search
 
-# The scheduling window end a test without one decodes with: due_exclusive maps 9999-12-31 to "no limit".
-NO_END_DATE = date(9999, 12, 31)
+# The scheduling window end a test without one decodes with: well past any test scenario.
+NO_END_DATE = date(2099, 12, 31)
 
 
 def config_snapshot(**overrides: Any) -> ScheduleConfigSnapshot:
@@ -54,21 +55,22 @@ def unbounded_search_budget() -> SharedSearchBudget:
 
 def required_hours_by_op_id(operations: Sequence[OpForScheduleAlgo], batches: Mapping[str, Batch]) -> Dict[int, float]:
     """The run input's standard hours of the internal operations, by the production formula
-    (``prepare_solver_input`` takes them from the same ``internal_operation_effort``)."""
-    return {op.id: internal_operation_effort(op, batches[op.batch_id]).required_standard_hours
-            for op in operations if op.source == "internal"}
+    (``internal_required_hours``, the hours ``prepare_solver_input`` takes from ``internal_operation_effort``)."""
+    return {op.id: internal_required_hours(op, batches[op.batch_id]) for op in operations if op.source == "internal"}
 
 
 def prepared_metrics(results: List[ScheduleResult], batches: Dict[str, Batch], *,
                      expected_operations: Iterable[OpForScheduleAlgo], failure_details: Iterable[Dict[str, Any]],
                      seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
+                     outside_occupancies: Tuple[ResourceOccupancy, ...] = (),
                      seed_results: Iterable[ScheduleResult] = ()) -> ScheduleMetrics:
     """The metrics a run with these inputs gives ``results``: its evaluation facts are prepared from the inputs
     (``prepare_evaluation_context``), as the shared search prepares them once per run."""
     prepared = prepare_evaluation_context(batches=batches, expected_operations=expected_operations,
                                           seed_results=seed_results)
     return compute_metrics(results, prepared=prepared, failure_details=failure_details,
-                           seed_occupancies_by_op_id=seed_occupancies_by_op_id)
+                           seed_occupancies_by_op_id=seed_occupancies_by_op_id,
+                           outside_occupancies=outside_occupancies)
 
 
 def production_decode(scheduler: Any, **kwargs: Any) -> DecodedEvaluation:
@@ -92,6 +94,7 @@ def production_decode_in_session(scheduler: Any, *, operations: Any, batches: An
     session = open_shared_search(
         objective_name=objective_name, scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=list(seed_results),
+        outside_occupancies=(),
         downtime_map={} if machine_downtimes is None else machine_downtimes, resource_pool=resource_pool,
         graph_ready_context=graph_ready_context, start_dt=start_dt, end_date=end_date,
         readiness_gate_enabled=readiness_gate_enabled, clock=_clock, started_at=0.0, deadline=float("inf"),
@@ -111,7 +114,7 @@ def decode_in_session(session: SharedDecodeSession, *, objective_name: str = "mi
 
     The decode choices a test leaves out are the scheduler configuration's, derived as the optimizer
     derives them (resolve_optimizer_config, strategy_weights); no batch order override, no graph switches and
-    no pair-rank overrides.
+    no pair-rank overrides. A scored graph request's keys are ordered first (``graph_priority_key_map``).
     """
     config = session.scheduler.config
     optimizer = resolve_optimizer_config(config)
@@ -124,8 +127,11 @@ def decode_in_session(session: SharedDecodeSession, *, objective_name: str = "mi
     decode_kwargs.setdefault("graph_score_enabled", False)
     decode_kwargs.setdefault("graph_priority_key_by_op_id", None)
     decode_kwargs.setdefault("resource_pair_rank", {})
+    if decode_kwargs["graph_score_enabled"]:
+        decode_kwargs["graph_priority_key_by_op_id"] = graph_priority_key_map(
+            decode_kwargs["graph_priority_key_by_op_id"])
     return decode_and_metrics(decode_session=session, objective_name=objective_name, **decode_kwargs)
 
 
-__all__ = ["NO_END_DATE", "config_snapshot", "decode_in_session", "prepared_metrics", "production_decode",
-           "production_decode_in_session", "required_hours_by_op_id"]
+__all__ = ["NO_END_DATE", "config_snapshot", "decode_in_session", "prepared_metrics",
+           "production_decode", "production_decode_in_session", "required_hours_by_op_id"]

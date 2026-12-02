@@ -34,8 +34,7 @@ def runtime_contract_path(state_dir: str) -> str:
     return os.path.join(str(state_dir), "aps_runtime.json")
 
 
-def read_runtime_contract_result(runtime_dir: str) -> RuntimeContractReadResult:
-    state_dir = resolve_runtime_state_dir_for_read(runtime_dir)
+def read_runtime_contract_result_from_state_dir(state_dir: str) -> RuntimeContractReadResult:
     contract_path = runtime_contract_path(state_dir)
     try:
         payload = read_fixed_json(contract_path)
@@ -89,6 +88,10 @@ def read_runtime_contract_result(runtime_dir: str) -> RuntimeContractReadResult:
         path=contract_path,
         state_dir=state_dir,
     )
+
+
+def read_runtime_contract_result(runtime_dir: str) -> RuntimeContractReadResult:
+    return read_runtime_contract_result_from_state_dir(resolve_runtime_state_dir_for_read(runtime_dir))
 
 
 def _normalize_runtime_contract_payload(payload: Any) -> Tuple[Optional[Dict[str, Any]], str, str]:

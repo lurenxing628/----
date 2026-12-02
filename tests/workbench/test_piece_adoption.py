@@ -1,7 +1,5 @@
 """Shared candidate proof remains local to its read snapshot."""
 
-from dataclasses import replace
-
 import pytest
 
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
@@ -9,9 +7,10 @@ from core.services.workbench.facts.run_input_readonly import candidate_read_snap
 from core.services.workbench.run import input_execution, piece_adoption
 from core.services.workbench.run.input import prepare_solver_input
 from core.services.workbench.run.input_runtime import prepare_solver_resources
+from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.piece_adoption_support import lower_input, slot_payload, split
 from tests.workbench.piece_chain_support import trial_case as trial_case  # noqa: F401
-from tests.workbench.run_compute_support import prepare_run_input
+from tests.workbench.run_compute_support import admitted_dispositions, compute_admitted, prepare_run_input
 
 
 def test_piece_candidates_reuse_proof_but_adoption_rechecks_current_quantities(trial_case, monkeypatch):
@@ -36,22 +35,36 @@ def test_piece_candidates_reuse_proof_but_adoption_rechecks_current_quantities(t
             )
     assert quantity_checks == [prepared.piece_scope]
 
-    ref = prepared.facts.operation_refs[case.op_id]
-    projections = [
-        replace(item, target_quantity=item.target_quantity + 1) if item.operation_ref == ref else item
-        for item in case.projections("B1")
-    ]
+    publish_official_plan(
+        case.conn,
+        1,
+        [
+            {
+                "op_id": row.op_id,
+                "machine_id": row.machine_id,
+                "operator_id": row.operator_id,
+                "start_time": row.start_time.isoformat(),
+                "end_time": row.end_time.isoformat(),
+            }
+            for row in payload
+        ],
+    )
+    case.conn.commit()
+    outcome = case.command("create", case.task(1, case.op_id), case.values(None))
+    assert outcome["result"] == "committed", outcome
     with pytest.raises(PieceAdoptionBlocked) as caught:
-        prepare_run_input(case.conn, case.settings("B1"), projections, include_efforts=False)
-    assert caught.value.code == "piece_quantity_unknown"
+        prepare_run_input(case.conn, case.settings("B1"), case.projections("B1"), include_efforts=False)
+    assert caught.value.code == "piece_execution_quantity_unproven"
     assert quantity_checks == [prepared.piece_scope, prepared.piece_scope]
 
 
 def test_reused_piece_scope_still_proves_disposition_identity(trial_case):
     case = trial_case
-    split(case)
-    prepared = lower_input(case)
-    prepared.dispositions[0]["operation_ref"] = "changed-operation-ref"
+    ops = split(case)
+    settings = case.settings("B1")
+    dispositions = admitted_dispositions(case.conn, settings, case.projections("B1"))
+    case.conn.execute("UPDATE BatchOperations SET seq=50 WHERE id=?", (ops[None, 40],))
+    case.conn.commit()
     with pytest.raises(PieceAdoptionBlocked) as caught:
-        piece_adoption.prepare_piece_validation_context(case.conn, prepared)
+        compute_admitted(case.conn, settings, case.projections("B1"), dispositions)
     assert caught.value.code == "piece_identity_changed"

@@ -5,29 +5,29 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
+from core.infrastructure.connection_guards import query_only
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import (
     CATEGORIES,
+    MAX_FACT_ROWS,
     DashboardAnalysisQuery,
-    DashboardQuery,
     allowed_transitions,
     empty_handling,
     page,
     reference,
 )
+from core.services.material.stage_availability import MaterialReadiness
 from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 
 from .analysis_projection import project_dashboard_analysis
 from .external import load_external, load_external_item
 from .external_handling import DashboardExternalHandling, handling_counts, project_external_item
-from .facts import DashboardFacts
+from .facts import DashboardFacts, source_issue
 from .policy import (
     mapped_anchors,
-    read_history,
     read_stored,
-    require_identity,
 )
 from .projection import category, delivery, safe_material
 
@@ -68,14 +68,7 @@ def _handling_view(stored, now):
     deadline = handling["deadline"]
     return {
         **handling,
-        "status_label": {
-            "new": "待分析",
-            "following": "跟进中",
-            "awaiting_verification": "待验证",
-            "closed": "已关闭",
-        }[handling["status"]],
         "deadline_overdue": bool(deadline and deadline < now.date().isoformat() and handling["status"] != "closed"),
-        "evidence_verification": "not_verified",
         "history_count": stored["revision"] if stored else 0,
     }
 
@@ -161,11 +154,6 @@ class WorkbenchDashboardService:
         with TransactionManager(self.conn).transaction():
             yield
 
-    def history(self, item_ref, number, size):
-        """Paged handling history for any dashboard item."""
-        require_identity(self.repo, item_ref)
-        return read_history(self.repo, item_ref, number, size)
-
     def _require_snapshot(self):
         if not self.conn.in_transaction:
             raise RuntimeError("Dashboard reads require a caller-owned snapshot")
@@ -178,22 +166,18 @@ class WorkbenchDashboardService:
             404,
         )
 
-    def read(self, as_of):
-        """读快照内读完并投影。"""
-        return self.project(self.load(as_of))
-
     def read_command_item(self, item_ref, as_of):
         """读快照内仅读取并投影目标条目；写命令在写锁内重算时走这里。"""
         return self.project_command_item(self.load_command_item(item_ref, as_of))
 
-    def load_command_item(self, item_ref, as_of) -> CommandItemCapture:
-        """Read only one item's source closure under the caller's snapshot; project_command_item() needs no SQLite.
-
-        ``item_ref`` was admitted by ``WorkbenchDashboardCommandService.execute``, the only entry that reaches here."""
+    def _require_item_identity(self, item_ref):
         self._require_snapshot()
         identity = self.repo.item_by_ref(item_ref)
         if identity is None:
             raise self._not_found()
+        return identity
+
+    def _load_item_capture(self, item_ref, identity, as_of) -> CommandItemCapture:
         raw_saved = self.repo.stored_by_ref(item_ref)
         saved = (
             None
@@ -217,17 +201,34 @@ class WorkbenchDashboardService:
         facts.load_plan_item(identity)
         return PlanItemCapture(item_ref, as_of, identity, saved, facts)
 
+    def load_command_item(self, item_ref, as_of) -> CommandItemCapture:
+        """Read only one item's source closure under the caller's snapshot; project_command_item() needs no SQLite.
+
+        ``item_ref`` was admitted by ``WorkbenchDashboardCommandService.execute``, the only entry that reaches here."""
+        return self._load_item_capture(item_ref, self._require_item_identity(item_ref), as_of)
+
+    def load_detail_item(self, item_ref, as_of, query) -> CommandItemCapture:
+        """Read one detail item's source closure after verifying its permanent ref and category filter."""
+        reference(item_ref)
+        identity = self._require_item_identity(item_ref)
+        if query.category != "all" and identity["category"] != query.category:
+            raise self._not_found()
+        return self._load_item_capture(item_ref, identity, as_of)
+
     def project_command_item(self, captured: CommandItemCapture):
-        """Project a single captured command item with the exact list-side decoration and snapshot."""
+        """Project a single captured command item with the exact list-side decoration and guard."""
         identity, saved, now = captured.identity, captured.saved, captured.now
         if isinstance(captured, ExternalItemCapture):
-            projected = project_external_item(captured.item_ref, identity["outsourcing_ref"], captured.entry,
-                                              captured.gap_row, saved)
+            projected = project_external_item(
+                captured.item_ref,
+                identity["outsourcing_ref"],
+                captured.entry,
+                captured.gap_row,
+                saved,
+            )
             if projected is None:
                 raise self._not_found()
-            item = self._decorate(projected, saved, identity, now)
-            self._materialize_item(item)
-            return item
+            return self._decorate(projected, saved, identity, now)
         if isinstance(captured, MaterialItemCapture):
             found = captured.observations
         elif identity["category"] == "delivery":
@@ -243,17 +244,64 @@ class WorkbenchDashboardService:
             if saved is None:
                 raise self._not_found()
             item = self._not_currently_evaluated(saved)
-        item = self._decorate(item, saved, identity, now)
-        self._materialize_item(item)
+        return self._decorate(item, saved, identity, now)
+
+    def project_detail_item(self, captured: CommandItemCapture, query):
+        """Project one detail item and verify it matches ``query``'s status and search filters."""
+        item = self.project_command_item(captured)
+        if not self._matches(item, query, query.query.strip().casefold()):
+            raise self._not_found()
         return item
 
-    def load(self, as_of, *, source_revisions=None):
+    def _load_material(self, facts: DashboardFacts, handled_batch_refs):
+        with query_only(self.conn):
+            if (
+                facts.repo.count_rows("BatchMaterials") > MAX_FACT_ROWS
+                or facts.repo.count_rows("BatchMaterialArrivals") > MAX_FACT_ROWS
+            ):
+                return [], category(
+                    "unavailable",
+                    issues=[
+                        source_issue(
+                            "material_fact_limit",
+                            "全库物料需求或到料记录超过值班台单次评估上限，未截断或改报零风险；请切到「影响分析」按页查看待排批次，或到「批次管理」筛选核对。",
+                        )
+                    ],
+                )
+            req_rows = facts.repo.table("BatchMaterials")
+            arr_rows = facts.repo.table("BatchMaterialArrivals")
+            availability = MaterialReadiness(requirements=req_rows, arrivals=arr_rows)
+            day = facts.now.date().isoformat()
+            batches = facts.raw["Batches"]
+            unknown = 0
+            selected_batches = []
+            for batch in batches:
+                diagnosis = availability.readiness_diagnostics(batch, day)
+                status = diagnosis["status"]
+                if status is None:
+                    unknown += 1
+                if status != "yes" or batch["ref"] in handled_batch_refs:
+                    selected_batches.append((batch, diagnosis))
+            referenced_ids = [
+                req["material_id"]
+                for batch, _diagnosis in selected_batches
+                for req in availability.requirements[batch["batch_id"]]
+            ]
+            mat_rows = facts.repo.rows_in("Materials", "material_id", referenced_ids)
+        return safe_material(batches, selected_batches, availability, mat_rows, unknown=unknown)
+
+    def load(self, as_of):
         """Read every source under the caller's snapshot; project() then needs no SQLite access."""
         self._require_snapshot()
-        facts = DashboardFacts(self.conn, as_of, source_revisions=source_revisions).load()
-        # 齐套要按批次查来源编号，留在读快照里判断；交期、报工、停机在 project() 里只用已读出的事实。
-        material = safe_material(facts)
+        facts = DashboardFacts(self.conn, as_of).load()
         stored, identities = read_stored(self.repo)
+        handled_material_refs = {
+            identity["batch_ref"]
+            for identity in identities.values()
+            if identity["category"] == "material"
+        }
+        # 齐套要按批次查来源编号，留在读快照里判断；交期、报工、停机在 project() 里只用已读出的事实。
+        material = self._load_material(facts, handled_material_refs)
         external_summary, receipts = load_external(self.conn, as_of)
         external_items, handling = self.external_handling.read(external_summary, receipts, stored)
         return DashboardSources(
@@ -270,15 +318,15 @@ class WorkbenchDashboardService:
         tasks = [task["task_ref"] for task in facts.tasks]
         anchors = {
             "delivery": [row["batch_ref"] for row in facts.delivery_items],
-            "actual": tasks,
             "downtime": tasks,
             "material": [row["anchor_ref"] for row in material],
+            "actual": tasks,
         }
         return {name: self.repo.mappings(name, refs) for name, refs in anchors.items()}
 
     def project(self, sources):
         """Pure projection of load(); callers may run it after their read snapshot has ended."""
-        facts = sources.facts.project()
+        facts = sources.facts
         delivery_obs, delivery_summary = delivery(facts)
         observations_by_category, categories = {"delivery": delivery_obs}, {"delivery": delivery_summary}
         for name in ("actual", "downtime"):
@@ -302,7 +350,6 @@ class WorkbenchDashboardService:
             "plan": facts.plan,
             "as_of": facts.now.isoformat(timespec="seconds"),
             "items": items,
-            "resource_pressure": facts.pressure,
             "candidate_catalog": facts.candidates,
             "categories": {name: categories[name] for name in CATEGORIES},
         }
@@ -334,7 +381,7 @@ class WorkbenchDashboardService:
             if ref in found or saved["category"] == "external":
                 continue
             item = self._not_currently_evaluated(saved)
-            identity = sources.identities[reference(ref)]
+            identity = sources.identities[ref]
             items.append(self._decorate(item, saved, identity, now))
         return items
 
@@ -346,11 +393,6 @@ class WorkbenchDashboardService:
             mappings = mapped_anchors(loaded[name], [row["anchor_ref"] for row in selected])
             for item in selected:
                 identity = mappings[item["anchor_ref"]]
-                if identity["item_ref"] in found:
-                    raise WorkbenchCommandRejected(
-                        "identity_missing",
-                        "同一个风险来源出现了重复条目，系统不会合并也不会丢掉。请刷新后重试。",
-                    )
                 found[identity["item_ref"]] = item, identity
         return found
 
@@ -374,36 +416,35 @@ class WorkbenchDashboardService:
         return item
 
     @staticmethod
-    def _materialize_item(item):
-        if "_snapshot" not in item:
-            item["_snapshot"] = item["_guard"]
+    def item_actions(item) -> List[str]:
+        return ["reopen"] if item["handling"]["status"] == "closed" else ["transition"]
 
     def public_item(self, item):
-        self._materialize_item(item)
         public = {key: value for key, value in item.items() if not key.startswith("_") and key != "anchor_ref"}
         if self.context_factory:
-            actions = ["reopen"] if item["handling"]["status"] == "closed" else ["transition"]
-            public["write_context"] = self.context_factory(item["item_ref"], actions, item["_snapshot"])
+            public["write_context"] = self.context_factory(item["item_ref"], self.item_actions(item), item["_guard"])
         return public
+
+    @staticmethod
+    def _matches(item, query, term: str) -> bool:
+        handling = item["handling"]
+        if query.category != "all" and item["category"] != query.category:
+            return False
+        if (
+            query.status == "open"
+            and handling["status"] == "closed"
+            or query.status not in ("all", "open", handling["status"])
+        ):
+            return False
+        if not term:
+            return True
+        text = " ".join([item["subject"]] + [handling[key] or "" for key in ("owner", "action", "remark")])
+        return term in text.casefold()
 
     @staticmethod
     def selected(data, query):
         term = query.query.strip().casefold()
-        selected = []
-        for item in data["items"]:
-            handling = item["handling"]
-            if query.category != "all" and item["category"] != query.category:
-                continue
-            if (
-                query.status == "open"
-                and handling["status"] == "closed"
-                or query.status not in ("all", "open", handling["status"])
-            ):
-                continue
-            text = " ".join([item["subject"]] + [handling[key] or "" for key in ("owner", "action", "remark")])
-            if term not in text.casefold():
-                continue
-            selected.append(item)
+        selected = [item for item in data["items"] if WorkbenchDashboardService._matches(item, query, term)]
 
         def key(item):
             value = item[query.sort] if query.sort in ("subject", "category") else item["handling"][query.sort]
@@ -411,7 +452,7 @@ class WorkbenchDashboardService:
 
         return sorted(selected, key=key, reverse=query.direction == "desc")
 
-    def workspace(self, data, query):
+    def prepare_workspace(self, data, query, *, check_item_ref: Optional[str] = None):
         selected = self.selected(data, query)
         items, pagination = page(
             selected,
@@ -419,31 +460,24 @@ class WorkbenchDashboardService:
             query.size,
             [{"field": query.sort, "direction": query.direction}],
         )
-        pressure = data["resource_pressure"]
-        pressure_summary = dict(pressure, detail_target="/api/workbench/v1/dashboard/analysis?section=pressure")
-        return {
+        result: Dict[str, Any] = {
             "plan": data["plan"],
             "as_of": data["as_of"],
             "categories": data["categories"],
-            "resource_pressure": pressure_summary,
             "candidate_catalog": data["candidate_catalog"],
             "items": [self.public_item(item) for item in items],
             "page": pagination,
             "scope": query.scope(),
         }
+        if check_item_ref is not None:
+            result["checked_item"] = {
+                "item_ref": check_item_ref,
+                "in_scope": any(item["item_ref"] == check_item_ref for item in selected),
+            }
+        return result, items
 
-    def analysis(self, sources, query=None):
+    def analysis(self, sources, query: DashboardAnalysisQuery):
         return project_dashboard_analysis(
             sources.facts,
-            sources.material,
-            query=query or DashboardAnalysisQuery("overview"),
+            query=query,
         )
-
-    def detail(self, data, item_ref, query=None):
-        reference(item_ref)
-        selected = self.selected(data, query or DashboardQuery())
-        for item in selected:
-            if item["item_ref"] == item_ref:
-                self._materialize_item(item)
-                return item
-        raise self._not_found()

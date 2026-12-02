@@ -12,6 +12,7 @@ from core.algorithm_contracts.resource_occupancy import PreparedSeedApplication,
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.sort_strategies import BatchForSort, StrategyFactory, WeightedParams
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
+from core.algorithm_runtime.calendar_timing_memo import TimingCalendar
 from core.algorithm_runtime.checkpoint_calendar import (
     checkpoint_calendar_signature,
     unsupported_calendar,
@@ -23,6 +24,7 @@ from core.errors import ValidationError
 from core.models.batch import Batch
 from core.models.enums import SortStrategy
 
+from .auto_assign import fixed_resource_inputs, prepare_resource_candidates
 from .dispatch.sgs_checkpoint import seed_signature
 
 if TYPE_CHECKING:
@@ -32,18 +34,19 @@ if TYPE_CHECKING:
 @dataclass
 class NativeSchedulePreparation:
     normalized_machine_downtimes: Dict[str, List[Tuple[datetime, datetime]]]
-    calendar: Any
-    operations: List[OpForScheduleAlgo]
-    records_by_token: Dict[int, Any]
+    calendar: TimingCalendar
+    registered_operations: Dict[int, OpForScheduleAlgo]
     batches: Dict[str, Batch]
     seed_results: List[ScheduleResult]
     seed_applications: Tuple[PreparedSeedApplication, ...]
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]]
+    # Completed actual production outside the run, occupied before every decode and never output.
+    outside_occupancies: Tuple[ResourceOccupancy, ...]
     seed_external_group_cache: Dict[Any, Any]
     resource_pool: ResourcePool
     graph_ready_context: Any
     warnings: Tuple[str, ...]
-    algo_stats: Dict[str, Any]
+    fallback_counts: Dict[str, int]
     # Compiled once from graph_ready_context; None exactly when the run has no graph input.
     topology: Optional[PreparedGraphReadyTopology]
     resource_candidates: Dict[Any, Any] = field(default_factory=dict)
@@ -51,7 +54,6 @@ class NativeSchedulePreparation:
     piece_batches: Dict[int, Any] = field(default_factory=dict)
     total_hours_by_op_id: Dict[int, float] = field(default_factory=dict)
     average_internal_proc_hours: Optional[float] = None
-    _variant_operations: List[OpForScheduleAlgo] = field(default_factory=list)
     _batch_sort_inputs: Dict[SortStrategy, Tuple[BatchForSort, ...]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -166,14 +168,16 @@ class NativeSchedulePreparation:
         return self.piece_batches[token]
 
     def resource_candidates_for(self, op: OpForScheduleAlgo) -> Any:
-        from .auto_assign import fixed_resource_inputs, prepare_resource_candidates
         key = fixed_resource_inputs(op)
         if key not in self.resource_candidates:
-            self.resource_candidates[key] = prepare_resource_candidates(op, self.resource_pool)
+            self.resource_candidates[key] = prepare_resource_candidates(key, self.resource_pool)
         return self.resource_candidates[key]
 
     def qualified_resource_pairs(self, op: OpForScheduleAlgo) -> Any:
         return self.resource_candidates_for(op).pairs
+
+    def sorted_qualified_resource_pairs(self, op: OpForScheduleAlgo) -> Tuple[Tuple[str, str], ...]:
+        return self.resource_candidates_for(op).sorted_pairs
 
     def eligible_auto_assign_resources(self, op: OpForScheduleAlgo) -> Any:
         return self.resource_candidates_for(op).eligible_resources
@@ -189,17 +193,14 @@ class NativeSchedulePreparation:
             pairs = frozenset(self.qualified_resource_pairs(op))
             claim = ResourceClaim(token, op_id, batch_id, (batch_id, piece), pairs,
                                   Counter(mid for mid, _ in pairs), Counter(oid for _, oid in pairs))
-        if token in self.records_by_token:
-            self.resource_claims[token] = claim
+        self.resource_claims[token] = claim
         return claim
 
     def register_operation_variant(self, variant_op: OpForScheduleAlgo) -> None:
         variant_token = id(variant_op)
-        self.records_by_token[variant_token] = variant_op
+        self.registered_operations[variant_token] = variant_op
         if self._checkpoint_parts is not None:
             self._checkpoint_parts["operations"][variant_token] = input_record(variant_op, field="operations")
-        else:
-            self._variant_operations.append(variant_op)
         self.resource_claim_for(variant_op)
 
     def checkpoint_calendar_component(self) -> Tuple[Any, ...]:
@@ -216,12 +217,14 @@ class NativeSchedulePreparation:
         if self._checkpoint_parts is None:
             self._checkpoint_parts = {
                 "operations": {
-                    id(op): input_record(op, field="operations")
-                    for op in list(self.operations) + self._variant_operations
+                    token: input_record(op, field="operations")
+                    for token, op in self.registered_operations.items()
                 },
                 "batches": tuple((key, input_record(batch, field="batches")) for key, batch in self.batches.items()),
                 "downtimes": input_value(self.normalized_machine_downtimes, field="machine_downtimes"),
                 "seeds": tuple(seed_signature(result) for result in self.seed_results),
+                "outside": input_value(tuple(tuple(item) for item in self.outside_occupancies),
+                                       field="outside_occupancies"),
                 "contexts": {},
             }
         return self._checkpoint_parts

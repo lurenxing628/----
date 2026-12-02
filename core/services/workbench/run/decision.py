@@ -2,6 +2,7 @@
 
 from core.services.workbench.facts.decision_metrics import (
     COVERAGE_MEMBER_FIELDS,
+    METRIC_DEFINITIONS_BY_KEY,
     metric_definitions,
     metric_delta,
     metric_value,
@@ -10,6 +11,7 @@ from core.services.workbench.facts.decision_metrics import (
 
 from .decision_recommendation import recommendation
 from .decision_session import decision_read, decision_snapshot_scope
+from .decision_source import AdmittedDecisionQuery
 
 CORE_METRIC_KEYS = (
     "expected_operation_count", "scheduled_operation_count", "unplanned_operation_count", "deferred_operation_count",
@@ -23,37 +25,36 @@ CORE_COVERAGE = ("schedulable", "delivery")
 
 def operation_change_metrics_from_sql(source, candidate_ref):
     if source.baseline["state"] != "available":
-        return unavailable_operation_change_metrics(source.admitted_operation_refs)
+        # 与选侧 SQL 对比同一口径：只数受理时仍在计划里的工序，整批结案退出的不计。
+        # 仅有候选的运行进入此处，同次候选模式必有可用基准；不可用只发生在排产时无正式计划。
+        return unavailable_operation_change_metrics(source.active_operation_refs)
     counts = source.repo.operation_change_counts(source.run["run_ref"], source.side_key("reference"), candidate_ref)
-    total = counts["total"]
-    changed, unknown = counts["changed"], counts["unknown"]
-    machines, machine_unknown = counts["machines"], counts["machine_unknown"]
-    reason = {
-        "code": "arrangement_comparison_incomplete",
-        "message": "部分工序缺少设备人员编号，或双方都没有安排，已列出可确认的调整数量。",
-    }
-    return {
-        "changed_operation_count": metric_value(
-            None if unknown else changed, total=total, unknown=unknown, subtotal=changed,
-            reason=reason if unknown else None, member_unit="operation",
-        ),
-        "machine_change_count": metric_value(
-            None if machine_unknown else machines, total=total, unknown=machine_unknown, subtotal=machines,
-            reason=reason if machine_unknown else None, member_unit="operation",
-        ),
-    }
+    return {key: metric_value(counts[column], total=counts["total"], member_unit="operation")
+            for key, column in (("changed_operation_count", "changed"), ("machine_change_count", "machines"))}
 
 
-def read_run_decision(conn, run_ref, *, bind_snapshot, **query):
-    return _read_projection(conn, run_ref, decision_overview, bind_snapshot, query)
+def read_run_decision(
+    conn,
+    run_ref,
+    *,
+    bind_snapshot,
+    admitted_query: AdmittedDecisionQuery,
+):
+    return _read_projection(conn, run_ref, decision_overview, bind_snapshot, admitted_query)
 
 
-def read_run_decision_summary(conn, run_ref, *, bind_snapshot, **query):
-    return _read_projection(conn, run_ref, decision_summary, bind_snapshot, query)
+def read_run_decision_summary(
+    conn,
+    run_ref,
+    *,
+    bind_snapshot,
+    admitted_query: AdmittedDecisionQuery,
+):
+    return _read_projection(conn, run_ref, decision_summary, bind_snapshot, admitted_query)
 
 
-def _read_projection(conn, run_ref, projection, bind_snapshot, query):
-    with decision_read(conn, run_ref, **query) as source:
+def _read_projection(conn, run_ref, projection, bind_snapshot, admitted_query: AdmittedDecisionQuery):
+    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
         snapshot = bind_snapshot(decision_snapshot_scope(source), source.state())
         return projection(source), snapshot
 
@@ -68,7 +69,7 @@ def _core_candidates(source, *, include_evaluations: bool = True):
 def _enriched_candidates(source, candidates, keys, *, metric_keys=None):
     names = {source.computation_key(key) for key in keys}
     wanted = None if metric_keys is None else set(metric_keys)
-    definitions = {row["key"]: row for row in metric_definitions()} if wanted is not None else {}
+    definitions = METRIC_DEFINITIONS_BY_KEY if wanted is not None else {}
     need_resources = wanted is None or any(
         definitions[key]["source"] == "archived_resource_calendar" for key in wanted if key in definitions
     )
@@ -132,13 +133,31 @@ def _reference_operation_refs(source):
     return source.scheduled_refs("reference") if source.comparison_mode == "admission_official" or source.reference_ref else set()
 
 
+def _compute_deltas(source, candidate, previous, definitions, *, before_refs=None, existing=None):
+    ref = candidate["candidate_ref"]
+    metrics = candidate["metrics"]
+    need_work = any(d["key"] in ("makespan_hours", "changeover_count") and d["key"] in metrics for d in definitions)
+    need_delivery = any(d["group"] == "delivery" and d["key"] in metrics for d in definitions)
+    same_work = source.scheduled_refs(ref) == before_refs if need_work else True
+    same_delivery = source.completion.delivery_comparable(ref) if need_delivery else True
+    deltas = dict(existing) if existing is not None else {}
+    for definition in definitions:
+        key = definition["key"]
+        if key in metrics:
+            deltas[key] = metric_delta(
+                definition,
+                metrics[key],
+                previous[key],
+                work_scope_comparable=same_work,
+                delivery_comparable=same_delivery,
+            )
+    return deltas
+
+
 def _set_deltas(source, candidates, previous, definitions):
     before_refs = _reference_operation_refs(source)
     for candidate in candidates:
-        same_work = source.scheduled_refs(candidate["candidate_ref"]) == before_refs
-        candidate["deltas"] = {definition["key"]: metric_delta(definition, candidate["metrics"][definition["key"]],
-            previous[definition["key"]], work_scope_comparable=same_work)
-            for definition in definitions if definition["key"] in candidate["metrics"]}
+        candidate["deltas"] = _compute_deltas(source, candidate, previous, definitions, before_refs=before_refs)
 
 
 def _public_metrics(values):
@@ -153,7 +172,7 @@ def _overview_data(source, candidates, previous, before_coverage, definitions, r
     for candidate in candidates:
         candidate["metrics"] = _public_metrics(candidate["metrics"])
     return {"run": source.run, "scope": source.scope, "capture_ref": source.run["run_ref"],
-            "catalog_complete": source.run["state"] not in ("queued", "running"), "metric_definitions": definitions,
+            "catalog_complete": source.finished, "metric_definitions": definitions,
             "candidates": candidates, "selection_basis": source.basis,
             "recommendation": recommendation(source, recommendation_candidates, definitions),
             "difference_summary": _difference_summary(selected, previous, definitions),
@@ -172,7 +191,7 @@ def decision_overview(source):
     return _overview_data(source, candidates, previous, before_coverage, definitions, candidates)
 
 
-def decision_history_candidate(source, *, metric_keys=None):
+def decision_history_candidate(source, *, metric_keys):
     """Project one history event against the same all-candidate resource cohort."""
     candidate = source.saved_candidate(source.selected_ref, include_evaluations=False, metric_keys=metric_keys)
     candidates = _enriched_candidates(source, [candidate], [source.selected_ref], metric_keys=metric_keys)
@@ -188,13 +207,18 @@ def decision_summary(source):
         metric_keys=None if selected is not None else CORE_METRIC_KEYS)
     core_previous = {key: value for key, value in previous.items() if key in CORE_METRIC_KEYS}
     core_coverage = {key: before_coverage[key] for key in CORE_COVERAGE if key in before_coverage}
-    _set_deltas(source, candidates, core_previous, definitions)
+    core_key_set = set(CORE_METRIC_KEYS)
+    core_definitions = [d for d in definitions if d["key"] in core_key_set]
+    _set_deltas(source, candidates, core_previous, core_definitions)
     recommendation_candidates = []
     if selected is not None:
         enriched = _enriched_candidates(source, candidates, [selected["candidate_ref"], "reference"])
         full_previous, _ = _enriched_reference(source, previous, before_coverage, enriched)
         recommended = enriched[selected["candidate_ref"]]
-        _set_deltas(source, [recommended], full_previous, definitions)
+        extra_definitions = [d for d in definitions if d["key"] not in core_key_set]
+        recommended["deltas"] = _compute_deltas(
+            source, recommended, full_previous, extra_definitions, existing=selected["deltas"],
+        )
         recommended["metrics"] = _public_metrics(recommended["metrics"])
         recommendation_candidates = [recommended]
     return _overview_data(source, candidates, core_previous, core_coverage,

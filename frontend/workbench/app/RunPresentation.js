@@ -1,8 +1,6 @@
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
-// 排产任务只有共同优化一种生成方式，计算阶段直接按共同优化表述。
-const stages = { queued: '等待计算', computing: '正在共同优化方案', awaiting_reconciliation: '核对排产记录', finished: '排产已结束' };
 function step(input, checked) { return !input || !input.batch_refs.length ? 1 : checked ? 3 : 2; }
 function elapsed(run, now = Date.now()) {
   const start = run.started_at || run.accepted_at, finish = run.finished_at;
@@ -29,8 +27,9 @@ function elapsed(run, now = Date.now()) {
   return (hours ? hours + ' 小时 ' : '') + (minutes || hours ? minutes + ' 分钟 ' : '')
     + WorkbenchFormat.number(seconds - hours * 3600 - minutes * 60, { digits: precision, trim: true }) + ' 秒';
 }
+// 排产任务只有共同优化一种生成方式，计算中直接按共同优化表述。
 function stage(run) {
-  return stages[run.stage];
+  return run.state === 'queued' ? '等待计算' : run.state === 'running' ? '正在共同优化方案' : '排产已结束';
 }
 const RunPresentation = { step, stage, elapsed };
 export { RunPresentation, step, stage, elapsed };

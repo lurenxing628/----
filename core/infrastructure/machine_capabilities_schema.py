@@ -1,8 +1,5 @@
 """设备能做的工种只存在这张表；一台设备一行一个工种，已登记设备可以一个工种都没有。"""
 
-from .schema_structure import SchemaStructure
-from .workbench_metadata_schema import canonical_sql
-
 
 def objects():
     result = {
@@ -21,10 +18,3 @@ def objects():
             UPDATE WorkbenchEntityRefs SET revision=revision+1 WHERE active=1 AND ({' OR '.join(predicates)});
         END"""
     return result
-
-
-def contract_issues(structure: SchemaStructure):
-    actual = structure.sql
-    return [("missing_machine_capabilities:" if name not in actual else "invalid_machine_capabilities:") + name
-            for name, sql in objects().items()
-            if name not in actual or canonical_sql(sql) != canonical_sql(actual[name])]

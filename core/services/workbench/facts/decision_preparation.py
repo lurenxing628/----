@@ -16,7 +16,7 @@ def admission_operation_standards(facts, operation_refs, run_ref):
 
 
 def project_decision_preparation_row(facts, operation_ref, task, operation_efforts, *, run_ref,
-                                     available, deferred_refs, official, standards: Any):
+                                     available, deferred_refs, official, standards: Any, closed_out: bool = False):
     """Project one operation's actual allocation from its one arranged task (or None), keeping official and admission
     evidence distinct. The official plan recorded a runtime requirement only for the operations it arranged with one."""
     if official is not None:
@@ -33,7 +33,8 @@ def project_decision_preparation_row(facts, operation_ref, task, operation_effor
         original_source = runtime["source"] if runtime is not None else facts.operation(operation_ref)["source"]
     row = project_operation_effort(runtime, standard,
         allocation_state=operation_allocation(runtime, arranged=task is not None, source=original_source,
-                                              deferred=operation_ref in deferred_refs, available=available),
+                                              deferred=operation_ref in deferred_refs, available=available,
+                                              closed_out=closed_out),
         source_available=available, source=original_source, execution=facts.execution[operation_ref],
         evidence_source=evidence_source)
     row.update(operation_ref=operation_ref, arranged=task is not None)
@@ -41,17 +42,16 @@ def project_decision_preparation_row(facts, operation_ref, task, operation_effor
 
 
 def project_decision_preparation(facts, operation_refs, operation_efforts, arrangements, *, run_ref,
-                                 available, deferred_refs, requirements_available,
-                                 official=None, standards=None):
+                                 available, deferred_refs, official=None, standards=None, closed_out_refs=()):
     """Return the common per-operation rows and their full-admission summary; ``arrangements`` maps each operation
     to its one arranged task (``decision_read_models.by_operation``)."""
-    refs, deferred = list(operation_refs), set(deferred_refs)
+    refs, deferred, closed_out = list(operation_refs), set(deferred_refs), set(closed_out_refs)
     if standards is None and official is None:
         standards = admission_operation_standards(facts, refs, run_ref)
     rows = [project_decision_preparation_row(facts, ref, arrangements.get(ref), operation_efforts,
-        run_ref=run_ref, available=available, deferred_refs=deferred, official=official, standards=standards) for ref in refs]
-    return {"rows": rows, "summary": preparation_summary(rows, available=available,
-            requirements_available=requirements_available)}
+        run_ref=run_ref, available=available, deferred_refs=deferred, official=official, standards=standards,
+        closed_out=ref in closed_out) for ref in refs]
+    return {"rows": rows, "summary": preparation_summary(rows, available=available)}
 
 
 def preparation_work_items(facts, rows, disposition, *, available=True, labels=None):

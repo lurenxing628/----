@@ -13,6 +13,17 @@ from tests.workbench.trial_support import snapshot
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 
 FIELDS = ('piece_id', 'quantity', 'batch_quantity', 'quantity_basis', 'quantity_reason')
+
+
+def _listed(task):
+    """The part of a task its list row carries: no write contexts, correction history, voided reports or detail-only plan relation."""
+    execution = {key: value for key, value in task['execution'].items() if key not in ('write_context', 'voided_reports')}
+    execution['reports'] = [
+        {key: value for key, value in report.items()
+         if key not in ('write_context', 'correction_history', 'recorded_plan_relation')}
+        for report in execution['reports']
+    ]
+    return dict(task, execution=execution)
 PIECES = ("第一件主体多字中文业务编号甲", "第二件主体多字中文业务编号乙", "第三件主体多字中文业务编号丙")
 
 
@@ -58,15 +69,19 @@ def verify_chain(client, case, plan):
             assert task[key] == source[key] == item['task'][key], key
         detail = read_body(client, FIELD + '/tasks/' + task['task_ref'],
                       plan_ref=plan['plan_ref'], snapshot_ref=field['meta']['snapshot_ref'])
-        assert detail['data']['task'] == task
+        # 列表行只带有效报工本身；写令牌、更正历史与撤销记录只在任务详情里。
+        detailed = detail['data']['task']
+        assert _listed(detailed) == _listed(task)
         assert task['execution']['execution_state'] == item['execution']['execution_state']
         # Field adds labels/write contexts, but never rewrites report identities or facts.
-        assert len(task['execution']['reports']) == len(item['execution']['reports'])
-        for left, right in zip(task['execution']['reports'], item['execution']['reports']):
-            assert right['correction_history'] == []
+        assert len(detailed['execution']['reports']) == len(item['execution']['reports'])
+        for left, right in zip(detailed['execution']['reports'], item['execution']['reports']):
+            assert 'correction_history' not in right and 'write_context' not in right
+            assert 'recorded_plan_relation' not in right
+            assert left['recorded_plan_relation'] == 'earlier'
             assert left['revision_count'] == right['revision_count'] == len(left['correction_history'])
             for key, value in right.items():
-                if key not in ('write_context', 'correction_history', 'effective_processing_hours_exact'):
+                if key != 'effective_processing_hours_exact':
                     assert left[key] == value, key
     assert snapshot(case.conn) == before
     return formal, field, actual

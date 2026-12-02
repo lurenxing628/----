@@ -1,30 +1,27 @@
-"""One resource's saved calendar geometry, normalized once and shared by task indexes.
+"""One resource's saved calendar geometry over a window's natural days, normalized once and shared by task indexes.
 
-Days are clipped to the selected window; unknown calendar days stay unknown and
-never become zero capacity.
+Unknown calendar days stay unknown and never become zero capacity.
 """
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, NamedTuple, Tuple
 
-from core.services.capacity.plan_calendar_intervals import instant, intersection, union
+from core.services.capacity.plan_calendar_intervals import intersection, union
 
 
 def natural_days(low, high):
     if low == high:
         yield low, high
     while low < high:
-        boundary = high if low.date() == date.max else datetime.combine(low.date() + timedelta(days=1), time.min)
-        end = min(high, boundary)
+        end = min(high, datetime.combine(low.date() + timedelta(days=1), time.min))
         yield low, end
         low = end
 
 
-def resource_period_bounds(start, end, grain="day"):
+def resource_period_bounds(low: datetime, high: datetime, grain="day"):
     """Clip natural hours, days or Monday-based weeks to the selected window."""
-    low, high = instant(start), instant(end)
     if grain == "day" or low == high:
         yield from natural_days(low, high)
         return
@@ -40,20 +37,6 @@ def resource_period_bounds(start, end, grain="day"):
         low = stop
 
 
-def calendar_days(calendar, low, high) -> List[Dict[str, Any]]:
-    if calendar is not None and "days" in calendar:
-        return calendar["days"]
-    # Legacy/current snapshot adapters supply the same explicit full-window
-    # calendar projection. Its capacity state applies to each clipped day.
-    available = calendar is not None and calendar["state"] == "available"
-    windows = calendar["windows"] if available else None
-    issues = calendar.get("issues", []) if calendar is not None else [
-        {"code": "calendar_unavailable", "message": "保存的资源班表缺项，容量未知。"}]
-    return [{"date": start.date().isoformat(), "start": start, "end": end,
-             "state": "available" if available else "unavailable", "windows": windows, "issues": issues}
-            for start, end in natural_days(low, high)]
-
-
 class CalendarDay(NamedTuple):
     date: str
     low: datetime
@@ -65,25 +48,21 @@ class CalendarDay(NamedTuple):
 
 
 class ResourceCalendar:
-    """One resource's calendar geometry, shared by all compared task indexes."""
+    """One resource's calendar geometry, shared by all compared task indexes.
 
-    def __init__(self, calendar, low, high):
+    ``day_rows`` are the index window's natural days in order, as ``ArchivedCalendar.iter_resources`` projects them:
+    each ``{date, start, end, state, windows, issues}``, an unknown day with no ``windows``. Every work window
+    carries the ``policy_date`` whose shift it belongs to, so a night shift keeps its own date past midnight.
+    """
+
+    def __init__(self, day_rows):
         self.days = []
-        for row in calendar_days(calendar, low, high):
-            first, last = row["start"], row["end"]
+        for row in day_rows:
             available = row["state"] == "available"
-            shifts = []
-            for window in row["windows"] if available else []:
-                if window["allow_normal"] or window["allow_urgent"]:
-                    start, end = window["start"], window["end"]
-                    shifts.append((start, end, window.get("policy_date") or start.date().isoformat()))
-            self.days.append(CalendarDay(row["date"], first, last, available,
-                union((start, end) for start, end, _ in shifts), shifts, row.get("issues", [])))
-        self.days.sort(key=lambda day: (day.low, day.high))
-        bounds = iter(natural_days(low, high))
-        self.natural_day_window = low < high and all(
-            next(bounds, None) == (day.low, day.high) and day.date == day.low.date().isoformat()
-            for day in self.days) and next(bounds, None) is None
+            shifts = [(window["start"], window["end"], window["policy_date"]) for window in row["windows"]
+                      if window["allow_normal"] or window["allow_urgent"]] if available else []
+            self.days.append(CalendarDay(row["date"], row["start"], row["end"], available,
+                                         union((start, end) for start, end, _ in shifts), shifts, row["issues"]))
         self.starts = [day.low for day in self.days]
         self.ends = [day.high for day in self.days]
         self._periods = {}
@@ -122,10 +101,3 @@ class ResourceCalendar:
             bounds = [(first, last, first.date().isoformat(), None) for first, last in resource_period_bounds(low, high, grain)]
         self._periods[key] = bounds
         return bounds
-
-
-def normalize_resource_calendar(calendar, start, end):
-    """Normalize the common saved calendar once; raw legacy callers use this too."""
-    if isinstance(calendar, ResourceCalendar):
-        return calendar
-    return ResourceCalendar(calendar, instant(start), instant(end))

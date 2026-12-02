@@ -1,6 +1,8 @@
 """Fresh calibration pagination keeps snapshot, detail and export bindings."""
 
 import csv
+import json
+import re
 from datetime import datetime
 from io import BytesIO, StringIO
 
@@ -8,6 +10,7 @@ import pytest
 from flask import Blueprint, Flask, g
 from openpyxl import load_workbook
 
+from core.models.workbench_calibration import METHOD_VERSION
 from core.services.workbench.calibration.service import WorkbenchCalibrationService
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
@@ -70,9 +73,9 @@ def test_calibration_restores_page_once_and_keeps_scope_source_and_expiry(lineag
     client, path, calls = app.test_client(), "/api/workbench/v1/calibration", []
     original = WorkbenchCalibrationService.read
 
-    def captured(reader, ledger_scope, query, **kwargs):
+    def captured(reader, query, **kwargs):
         calls.append(query.number)
-        return original(reader, ledger_scope, query, **kwargs)
+        return original(reader, query, **kwargs)
 
     query = {"page": 2, "size": 1}
     before = case.conn.total_changes
@@ -81,8 +84,8 @@ def test_calibration_restores_page_once_and_keeps_scope_source_and_expiry(lineag
         response = client.get(path, query_string=query)
     assert response.status_code == 200, response.get_json()
     direct = response.get_json()
-    assert calls == [2] and direct["data"]["page"]["number"] == 2
-    assert direct["data"]["page"]["total"] == 2 and len(direct["data"]["items"]) == 1
+    assert calls == [2] and direct["data"]["page"] == {"number": 2, "size": 1, "total": 2, "pages": 2}
+    assert len(direct["data"]["items"]) == 1
     assert direct["meta"]["source"] == "production" and response.headers["Cache-Control"] == "no-store"
     record_property("direct_page", 2)
     record_property("fact_query_calls", len(calls))
@@ -124,6 +127,14 @@ def test_calibration_restores_page_once_and_keeps_scope_source_and_expiry(lineag
         assert len(values) == 3 and all(len(row) == 22 and row[4] == "自制" for row in values[1:])
     wrong_scope = client.get(path, query_string={**query, "source": "external", "snapshot_ref": token})
     assert wrong_scope.status_code == 409 and wrong_scope.get_json()["error"]["code"] == "snapshot_stale"
+    beyond_bound = client.get(path, query_string={"page": 3, "size": 1, "snapshot_ref": token})
+    assert beyond_bound.status_code == 409 and beyond_bound.get_json()["error"]["code"] == "snapshot_stale"
+    clamped = client.get(path, query_string={"page": 9, "size": 1}).get_json()
+    assert clamped["data"]["page"] == {"number": 2, "size": 1, "total": 2, "pages": 2}
+    assert len(clamped["data"]["items"]) == 1
+    empty_clamped = client.get(path, query_string={"page": 5, "size": 1, "query": "NO_SUCH_CALIBRATION"}).get_json()
+    assert empty_clamped["data"]["page"] == {"number": 1, "size": 1, "total": 0, "pages": 1}
+    assert empty_clamped["data"]["items"] == []
     now = public_token_registry.time.time()
     with monkeypatch.context() as patch:
         patch.setattr(public_token_registry.time, "time", lambda: now + 901)
@@ -151,7 +162,9 @@ def test_token_bindings_share_facts_preserve_types_and_own_their_lifetime(monkey
         assert [reopened(str(index), ["save"])["write_token"] for index in range(100)] == tokens
         bindings = [public_token_registry.resolve_public_token(write_context._SCOPE, token, message="expired", field="token")
                     for token in tokens]
-        assert all(binding.snapshot[1] == snapshot for binding in bindings)
+        # The bindings keep only the 16-byte digest of the facts, never the facts themselves.
+        assert all(binding.snapshot == read_context.fact_value(snapshot) for binding in bindings)
+        assert len(bindings[0].snapshot[1]) == 16
         indexes = public_token_registry._registry()[write_context._SCOPE]["by_value"]
         assert len(indexes) == 1 and len(next(iter(indexes.values()))) == 100
         assert write_context.issue_write_context("0", ["save"], snapshot)["write_token"] == tokens[0]
@@ -165,7 +178,7 @@ def test_token_bindings_share_facts_preserve_types_and_own_their_lifetime(monkey
             public_token_registry.resolve_public_token(read_context._SCOPE, read["snapshot_ref"], message="expired", field="token")
         assert public_token_registry.resolve_public_token("retained", retained, message="expired", field="token") is binding
         with pytest.raises(WorkbenchCommandRejected):
-            write_context.validate_write_context(tokens[0], "0", "save", snapshot)
+            write_context.admit_write_context(tokens[0], "0", "save").confirm(snapshot)
 
 
 def test_direct_token_reissue_keeps_old_expiry_and_lru_drops_empty_groups(monkeypatch):
@@ -189,22 +202,37 @@ def test_direct_token_reissue_keeps_old_expiry_and_lru_drops_empty_groups(monkey
             public_token_registry.resolve_public_token("values", first, message="expired", field="token")
         assert public_token_registry.resolve_public_token("values", second, message="expired", field="token") is value
         state = public_token_registry._registry()["values"]
-        public_token_registry._drop_token(state, second)
+        public_token_registry.drop_public_token("values", second)
         assert not state["by_value"]
         current, _ = public_token_registry.issue_public_token_with_expiry("values", value, key="row", group="facts", ttl_seconds=100)
         assert issuer.issue_with_expiry(value, key="row")[0] == current
         monkeypatch.setattr(public_token_registry, "_MAX_SCOPE_TOKENS", 2)
-        public_token_registry.issue_public_token("lru", "old")
+        issue = lambda value: public_token_registry.issue_public_token("lru", value, key=value, ttl_seconds=100)  # noqa: E731
+        resolve = lambda token: public_token_registry.resolve_public_token("lru", token, message="expired", field="token")  # noqa: E731
+        old = issue("old")
         clock[0] += 1
-        active = public_token_registry.issue_public_token("lru", "active")
+        active = issue("active")
         clock[0] += 1
-        public_token_registry.resolve_public_token("lru", active, message="expired", field="token")
-        public_token_registry.issue_public_token("lru", "third")
-        public_token_registry.issue_public_token("lru", "fourth")
-        assert public_token_registry.resolve_public_token("lru", active, message="expired", field="token") == "active"
+        lru = public_token_registry._registry()["lru"]
+        assert list(lru["tokens"]) == [old, active]
+        # Reusing the least recently used token at the limit moves it to the recent end and evicts nothing.
+        assert issue("old") == old and list(lru["tokens"]) == [active, old]
+        third = issue("third")
+        assert list(lru["tokens"]) == [old, third]
+        with pytest.raises(ValidationError):
+            resolve(active)
+        # Resolving moves a token to the recent end as well.
+        resolve(old)
+        assert list(lru["tokens"]) == [third, old]
+        issue("fourth")
+        assert resolve(old) == "old" and len(lru["tokens"]) == 2
+        with pytest.raises(ValidationError):
+            resolve(third)
 
 
-def test_new_read_times_and_write_subjects_share_one_registered_fact_text(monkeypatch):
+def test_new_read_times_and_write_subjects_share_one_registered_fact_digest(monkeypatch):
+    import hashlib
+
     import pytest
 
     from core.models.workbench_command import WorkbenchCommandRejected
@@ -225,27 +253,70 @@ def test_new_read_times_and_write_subjects_share_one_registered_fact_text(monkey
         writes = [public_token_registry.resolve_public_token(write_context._SCOPE, token, message="expired", field="token")
                   for token in write_tokens]
         assert len(set(read_tokens)) == len(read_tokens)
-        assert all(row.fingerprint is reads[0].fingerprint for row in reads)
-        assert all(row.snapshot is writes[0].snapshot for row in writes)
-        assert reads[0].fingerprint[1] is writes[0].snapshot[1]
+        digest = ("text", hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest())
+        assert all(row.fingerprint == digest for row in reads) and all(row.snapshot == digest for row in writes)
+        # Every read time and every write subject joins the one registered group of that digest.
+        registry = public_token_registry._registry()
+        assert list(registry[read_context._SCOPE]["by_value"]) == [digest]
+        assert list(registry[write_context._SCOPE]["by_value"]) == [digest]
         for index, token in enumerate(write_tokens):
-            write_context.validate_write_context(token, str(index), "save", text)
+            write_context.admit_write_context(token, str(index), "save").confirm(text)
         with pytest.raises(WorkbenchCommandRejected):
-            write_context.validate_write_context(write_tokens[0], "0", "save", text + " changed")
+            write_context.admit_write_context(write_tokens[0], "0", "save").confirm(text + " changed")
         assert read_context.rebind_read_snapshot({"kind": "batch"}, text, read_tokens[0])["snapshot_ref"] == read_tokens[0]
         clock[0] = 1451.0
         refreshed = write_context.issue_write_context("0", ["save"], ("fresh:" + text)[6:])["write_token"]
         assert refreshed != write_tokens[0]
         renewed = public_token_registry.resolve_public_token(write_context._SCOPE, refreshed, message="expired", field="token")
-        assert renewed.snapshot is writes[0].snapshot
-        write_context.validate_write_context(write_tokens[0], "0", "save", text)
+        assert renewed.snapshot == digest and list(registry[write_context._SCOPE]["by_value"]) == [digest]
+        write_context.admit_write_context(write_tokens[0], "0", "save").confirm(text)
         clock[0] = 1900.0
         with pytest.raises(WorkbenchCommandRejected):
-            write_context.validate_write_context(write_tokens[0], "0", "save", text)
-        write_context.validate_write_context(refreshed, "0", "save", text)
+            write_context.admit_write_context(write_tokens[0], "0", "save").confirm(text)
+        write_context.admit_write_context(refreshed, "0", "save").confirm(text)
 
 
-def test_group_binding_uses_canonical_group_under_lock_and_failure_leaves_no_group(monkeypatch):
+def test_eviction_that_empties_the_issuers_group_registers_the_group_again(monkeypatch):
+    from core.errors import ValidationError
+
+    app, clock = Flask("lru-detached-group"), [1000.0]
+    monkeypatch.setattr(public_token_registry.time, "time", lambda: clock[0])
+    monkeypatch.setattr(public_token_registry, "_MAX_SCOPE_TOKENS", 1)
+    with app.app_context():
+        issuer = public_token_registry.PublicTokenIssuer("lru-group", group=("facts", "same"), ttl_seconds=100)
+        first, _ = issuer.issue_with_expiry("one", key="first")
+        state = public_token_registry._registry()["lru-group"]
+        assert state["by_value"] == {("facts", "same"): {"first": first}}
+        # Registering the second token evicts the first, which empties and removes their group; the second
+        # token then registers the group again on its own.
+        second, _ = issuer.issue_with_expiry("two", key="second")
+        assert list(state["tokens"]) == [second]
+        assert state["by_value"] == {("facts", "same"): {"second": second}}
+        assert issuer.issue_with_expiry("two", key="second")[0] == second
+        with pytest.raises(ValidationError):
+            public_token_registry.resolve_public_token("lru-group", first, message="expired", field="token")
+
+
+def test_expired_tokens_leave_the_heap_and_dropped_ones_trigger_one_rebuild(monkeypatch):
+    app, clock = Flask("lazy-expiry-heap"), [1000.0]
+    monkeypatch.setattr(public_token_registry.time, "time", lambda: clock[0])
+    with app.app_context():
+        issue = lambda value: public_token_registry.issue_public_token("heap", value, key=value, ttl_seconds=100)  # noqa: E731
+        expiring = issue("expiring")
+        clock[0] += 101
+        fresh = issue("fresh")
+        state = public_token_registry._registry()["heap"]
+        # The expired heap top leaves the tokens and its key leaves the reverse index with it.
+        assert expiring not in state["tokens"] and dict(state["by_value"][None]) == {"fresh": fresh}
+        tokens = [issue("value-" + str(index)) for index in range(99)]
+        for token in tokens:
+            public_token_registry.drop_public_token("heap", token)
+        assert len(state["expiries"]) == 100 and len(state["tokens"]) == 1
+        issue("after")
+        assert len(state["expiries"]) == len(state["tokens"]) == 2
+
+
+def test_group_binding_runs_under_lock_joins_the_equal_group_and_failure_leaves_no_group(monkeypatch):
     import pytest
 
     app, held = Flask("canonical-binding-lock"), []
@@ -262,20 +333,21 @@ def test_group_binding_uses_canonical_group_under_lock_and_failure_leaves_no_gro
 
     monkeypatch.setattr(public_token_registry, "_LOCK", ObservedLock())
     with app.app_context():
-        first = public_token_registry.PublicTokenIssuer("bound-lock", group=("facts", "same"))
+        first = public_token_registry.PublicTokenIssuer("bound-lock", group=("facts", "same"), ttl_seconds=100)
         old, _ = first.issue_bound_with_expiry(lambda group: group, key="old")
-        canonical = public_token_registry.resolve_public_token("bound-lock", old, message="expired", field="token")
         copied = tuple(["facts", "same"])
-        assert copied == canonical and copied is not canonical
-        second = public_token_registry.PublicTokenIssuer("bound-lock", group=copied)
+        second = public_token_registry.PublicTokenIssuer("bound-lock", group=copied, ttl_seconds=100)
 
         def bind(group):
-            assert held and group is canonical
+            assert held and group is copied
             return {"facts": group}
 
         new, _ = second.issue_bound_with_expiry(bind, key="new")
-        assert public_token_registry.resolve_public_token("bound-lock", new, message="expired", field="token")["facts"] is canonical
-        failed = public_token_registry.PublicTokenIssuer("bound-failure", group=("facts", "different"))
+        assert public_token_registry.resolve_public_token("bound-lock", new, message="expired", field="token") == {
+            "facts": public_token_registry.resolve_public_token("bound-lock", old, message="expired", field="token")}
+        # An equal group is the same reverse-index group: both keys live in it.
+        assert public_token_registry._registry()["bound-lock"]["by_value"] == {("facts", "same"): {"old": old, "new": new}}
+        failed = public_token_registry.PublicTokenIssuer("bound-failure", group=("facts", "different"), ttl_seconds=100)
 
         def fail(_group):
             raise RuntimeError("binding failed")
@@ -290,13 +362,123 @@ def test_group_binding_uses_canonical_group_under_lock_and_failure_leaves_no_gro
 
 @pytest.mark.parametrize("source,label", (("internal", "自制"), ("external", "外协"), ("unknown", "未确认")))
 def test_calibration_export_source_labels_are_shared_by_csv_and_xlsx(source, label):
-    from core.services.workbench.calibration.export import COLUMNS, _export_values
+    from core.services.workbench.calibration.export import _cell
 
-    row = {key: None for key, _ in COLUMNS}
-    row["source"] = source
-    source_index = next(index for index, (key, _) in enumerate(COLUMNS) if key == "source")
-    values, = _export_values([row], "{}")
-    assert len(values) == 22 and values[source_index] == label
+    assert _cell("source", source) == label
+
+
+@pytest.mark.parametrize("basis,label", (
+    ("old_unknown", "旧定额未填写"), ("old_zero", "旧定额为 0"), ("suggestion_unavailable", "暂无建议"),
+    ("relative", "按旧定额计算相对偏差"),
+))
+def test_calibration_export_writes_every_deviation_basis_in_chinese(basis, label):
+    from core.services.workbench.calibration.export import _cell
+
+    assert _cell("deviation_basis", basis) == label
+
+
+def test_calibration_export_files_show_deviation_state_and_exclusion_reasons_in_chinese(lineage_case):
+    from tests.workbench.template_lineage_support import completed, create
+
+    case = lineage_case
+    # 旧定额 5 小时、5 条完工记录的中位数 3 小时：偏差是 -40%，文件照写带正负的数，不写筛选用的绝对值。
+    case.conn.execute("UPDATE PartOperations SET unit_hours=5 WHERE id=?", (case.template_id,))
+    case.conn.commit()
+    create(case, "CAL-UNREPORTED-001")
+    completed(case, [1, 2, 3, 4, 5], prefix="CAL-ELIGIBLE", version=2)
+    app = Flask("calibration-export-chinese")
+    install_wall_clock(app, datetime.now)
+    app.config.update(TESTING=True, SECRET_KEY="temporary-calibration-export-chinese")
+    bp = Blueprint("calibration_export_chinese", __name__)
+    register_calibration_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def database():
+        g.db = case.conn
+
+    client = app.test_client()
+
+    def download(token):
+        tables = {}
+        for format_name in ("csv", "xlsx"):
+            exported = client.get("/api/workbench/v1/calibration/export",
+                                  query_string={"snapshot_ref": token, "format": format_name})
+            assert exported.status_code == 200, exported.get_json()
+            if format_name == "csv":
+                tables[format_name] = list(csv.reader(StringIO(exported.data.decode("utf-8-sig"))))
+            else:
+                book = load_workbook(BytesIO(exported.data), read_only=True)
+                try:
+                    tables[format_name] = [["" if cell is None else str(cell) for cell in row]
+                                           for row in book["校准建议"].iter_rows(values_only=True)]
+                finally:
+                    book.close()
+        return tables
+
+    tables = download(client.get("/api/workbench/v1/calibration").get_json()["meta"]["snapshot_ref"])
+    # 两种文件写同一套中文：偏差计算状态不写代码，剔除原因按详情页写法注条数，不写带代码的原始结构。
+    expected = [("按旧定额计算相对偏差",
+                 "尚无逐次报工记录，暂不能计算单件工时。（2 条记录）；"
+                 "这条报工记录没有记下它是按哪道模板工序、哪个版本建的；同零件或同工序号不算对得上。（1 条记录）")]
+    for header, *rows in tables.values():
+        assert "计算方法编号" in header
+        assert [(row[header.index("偏差计算状态")], row[header.index("剔除原因")]) for row in rows] == expected
+        assert [float(row[header.index("偏差百分比")]) for row in rows] == [-40]
+        # 生成时间与数据截至写空格分隔的工厂本地时刻。
+        assert all(re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", row[header.index(name)])
+                   for row in rows for name in ("生成时间", "数据截至"))
+
+    # 带筛选导出：筛选范围按页面筛选栏与表头写中文，限定零件写图号与零件名，列筛选写页面筛选框里的字；
+    # “全选”的列（不显示、没有值）页面不算已筛选，也不写；来源限制写中文原因。
+    (item,) = client.get("/api/workbench/v1/calibration").get_json()["data"]["items"]
+    (option,) = client.get("/api/workbench/v1/calibration/facets/absolute_deviation_percent").get_json()["data"]["options"]
+    scope = {"query": "Part", "part_ref": item["part_ref"], "source": "internal", "status": "suggested", "sort": "sample_count",
+             "direction": "desc", "column_filters": json.dumps({
+                 "absolute_deviation_percent": {"mode": "include", "values": [option["key"]]},
+                 "status": {"mode": "exclude", "values": []}})}
+    token = client.get("/api/workbench/v1/calibration", query_string=scope).get_json()["meta"]["snapshot_ref"]
+    exported = client.get("/api/workbench/v1/calibration/export",
+                          query_string={**scope, "snapshot_ref": token, "format": "xlsx"})
+    assert exported.status_code == 200, exported.get_json()
+    book = load_workbook(BytesIO(exported.data), read_only=True)
+    try:
+        metadata = {row[0]: row[1] for row in book["范围与计算方式"].iter_rows(values_only=True)}
+    finally:
+        book.close()
+    assert option["label"].endswith(" %")
+    assert metadata["筛选范围"] == (
+        "计算方法编号：" + METHOD_VERSION + " · 搜索：Part · 限定零件：P1 · Part · 工序来源：自制 · 状态：已有建议"
+        " · 排序：可用记录数 · 顺序：降序 · 筛选偏差：只显示 " + option["label"])
+    assert metadata["来源限制"] == "部分完工记录未关联工艺模板，未参与校准。"
+
+    # 旧定额没填、还没有完工记录的模板：两种文件里三个缺值格与页面表格同词，不写笼统的“暂无数据”。
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+                      "VALUES ('P1',2,'T1','Turning','internal',0,NULL)")
+    case.conn.commit()
+    listing = client.get("/api/workbench/v1/calibration").get_json()
+    (pending,) = [row for row in listing["data"]["items"] if row["old_unit_hours"] is None]
+    assert (pending["suggested_unit_hours"], pending["deviation_percent"], pending["status"]) == (None, None, "insufficient_data")
+    missing = ("旧单件定额（小时）", "建议单件定额（小时）", "偏差百分比")
+    for header, *rows in download(listing["meta"]["snapshot_ref"]).values():
+        (row,) = [row for row in rows if row[header.index("模板工序编号")] == pending["template_operation_ref"]]
+        assert [row[header.index(name)] for name in missing] == ["未填写", "暂无建议", "未计算"]
+
+
+def test_calibration_filter_values_read_back_the_labels_their_cells_show():
+    """列筛选只存单元格身份键：按键读回的字与造格时页面显示的字相同，含缺值和带单位两种。"""
+    from core.services.workbench.calibration.table import cells, filter_value_label
+
+    pending = {"part_no": "P1", "part_name": "Part", "sequence": 10, "operation_label": "Turning", "source": "internal",
+               "old_unit_hours": None, "suggested_unit_hours": None, "sample_count": 3, "deviation_percent": None,
+               "status": "insufficient_data"}
+    suggested = {**pending, "old_unit_hours": 1.5, "suggested_unit_hours": 1.2, "deviation_percent": -20.0, "status": "suggested"}
+    for row in (pending, suggested):
+        for column, cell in cells(row).items():
+            assert filter_value_label(column, cell.key) == cell.label, column
+    assert [cells(pending)[column].label for column in ("old_unit_hours", "suggested_unit_hours", "absolute_deviation_percent")] == [
+        "未填写", "暂无建议", "未计算"]
+    assert cells(suggested)["absolute_deviation_percent"].label == "-20 %"
 
 
 _CALIBRATION_DUPLICATE = "筛选条件里有重复的列，请重新选择。"
@@ -332,6 +514,8 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
 ):
     from core.models.workbench_calibration import CalibrationQuery
     from core.services.workbench.calibration import samples as calibration_samples
+    from core.services.workbench.calibration.facts import evaluate_calibration
+    from core.services.workbench.calibration.service import calibration_workspace, suggestion_detail
     from data.repositories.workbench_calibration_query_repo import WorkbenchCalibrationQueryRepository
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
     from tests.workbench.execution_ledger_support import NOW
@@ -342,10 +526,9 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
     create(case, "CAL-UNREPORTED-002")
     completed(case, [1, 2, 3, 4, 5], prefix="CAL-ELIGIBLE", version=2)
 
-    op_calls, task_calls, cohort_calls, rev_calls, selected_ref_calls = [], [], [], [], []
+    op_calls, task_calls, rev_calls, selected_ref_calls = [], [], [], []
     orig_ops = WorkbenchExecutionRepository.operation_rows
     orig_tasks = WorkbenchExecutionRepository.task_rows
-    orig_cohort = WorkbenchExecutionRepository.cohort_task_rows
     orig_selected_refs = WorkbenchCalibrationQueryRepository.selected_report_refs
     orig_content = calibration_samples.content_text
 
@@ -360,14 +543,9 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
         lambda repo, refs, plan_ref: (task_calls.append(list(refs)), orig_tasks(repo, refs, plan_ref))[1],
     )
     monkeypatch.setattr(
-        WorkbenchExecutionRepository,
-        "cohort_task_rows",
-        lambda repo, refs, plan_ref: (cohort_calls.append(list(refs)), orig_cohort(repo, refs, plan_ref))[1],
-    )
-    monkeypatch.setattr(
         WorkbenchCalibrationQueryRepository,
         "selected_report_refs",
-        lambda repo, refs: (selected_ref_calls.append(list(refs)), orig_selected_refs(repo, refs))[1],
+        lambda repo, refs, *, limit: (selected_ref_calls.append(list(refs)), orig_selected_refs(repo, refs, limit=limit))[1],
     )
     monkeypatch.setattr(
         calibration_samples,
@@ -379,19 +557,14 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
     sql_trace = []
     case.conn.set_trace_callback(sql_trace.append)
     try:
-        with service.read_snapshot() as ledger_scope:
-            facts = service.read(ledger_scope, CalibrationQuery(), as_of=NOW)
-            assert op_calls == [] and task_calls == [] and cohort_calls == []
+        with service.read_snapshot():
+            read = service.read(CalibrationQuery())
+            assert op_calls == [] and task_calls == []
             assert selected_ref_calls == [] and rev_calls == []
-            list_data, _ = service.workspace(
-                facts,
-                CalibrationQuery(),
-                {"snapshot_ref": "s", "as_of": "2026-09-09T12:00:00"},
-                export=False,
-            )
+        list_data = calibration_workspace(evaluate_calibration(read, as_of=NOW), CalibrationQuery(), clamp_page=True)
     finally:
         case.conn.set_trace_callback(None)
-    assert op_calls == [] and task_calls == [] and cohort_calls == []
+    assert op_calls == [] and task_calls == []
     assert not any('FROM "Schedule"' in sql or "FROM Schedule " in sql for sql in sql_trace)
     assert not any("WorkbenchProductionReports" in sql for sql in sql_trace)
     assert selected_ref_calls == [] and rev_calls == []
@@ -403,13 +576,13 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
 
     rev_calls.clear()
     with service.read_snapshot() as ledger_scope:
-        detail_data, _ = service.read_detail(
+        detail = service.read_detail(
             ledger_scope,
             CalibrationQuery(),
             suggestion_ref,
-            as_of=NOW,
             bind_snapshot=lambda _c: {"snapshot_ref": "s", "as_of": "2026-09-09T12:00:00"},
         )
+    detail_data = suggestion_detail(detail, CalibrationQuery(), as_of=NOW)
     assert len(detail_data["samples"]) == 8 and len(rev_calls) == 1 + len(detail_data["samples"])
     assert {"sample_refs", "sample_revisions", "exclusion_reasons", "template_snapshot"}.issubset(
         detail_data["suggestion"]
@@ -448,7 +621,6 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
 def test_shared_receipt_classification_route_boundaries_and_dashboard_stored_rows(schema_conn, tmp_path):
     from urllib.parse import unquote
 
-    from core.infrastructure.sqlite_udf import receipt_revision_category
     from core.models.workbench_dashboard import empty_handling
     from core.services.workbench.dashboard.policy import read_stored
     from core.shared.strict_json import canonical_json
@@ -458,12 +630,6 @@ def test_shared_receipt_classification_route_boundaries_and_dashboard_stored_row
     from web.routes.workbench.materials import register_material_routes
     from web.routes.workbench.resources import register_resource_routes
     from web.routes.workbench.system_routes import register_system_maintenance_routes
-
-    # #35: 统一回执三分类语义
-    assert receipt_revision_category("trial.scenario.adopt", '{"result":"applied"}') == "trial_adoption"
-    assert receipt_revision_category("batch.update", '{"result":"unchanged"}') == ""
-    assert receipt_revision_category("batch.update", "{malformed") == "production_input"
-    assert receipt_revision_category("batch.update", '{"result":"applied"}') == "production_input"
 
     log_dir = tmp_path / "logs"
     backup_dir = tmp_path / "backups"
@@ -550,3 +716,22 @@ def test_shared_receipt_classification_route_boundaries_and_dashboard_stored_row
     stored, identities = read_stored(repo)
     assert stored[item_ref]["handling"]["status"] == "following"
     assert identities[item_ref]["item_ref"] == item_ref
+
+
+def test_admitted_write_context_confirm_rechecks_token_liveness_after_lock_wait(monkeypatch):
+    """第 0 步纯内存准入后、进写锁等待期间若写票过期，.confirm() 即使面对未变化的事实也必须拒绝 stale_write。"""
+    from core.models.workbench_command import WorkbenchCommandRejected
+    from web.routes.workbench import write_context
+
+    app, clock = Flask("admitted-confirm-expiry"), [2000.0]
+    monkeypatch.setattr(public_token_registry.time, "time", lambda: clock[0])
+    with app.app_context():
+        facts = {"version": 1, "qty": 10}
+        token = write_context.issue_write_context("batch-1", ["batch.update"], facts)["write_token"]
+        ticket = write_context.admit_write_context(token, "batch-1", "batch.update")
+        ticket.confirm(facts)
+        # 模拟等锁期间超过写票 15 分钟 TTL。
+        clock[0] += 15 * 60 + 1
+        with pytest.raises(WorkbenchCommandRejected) as expired:
+            ticket.confirm(facts)
+        assert expired.value.code == "stale_write"

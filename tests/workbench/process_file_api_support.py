@@ -15,10 +15,12 @@ from tests.workbench.process_stage_api_support import BASE, PART, StageAPI, seed
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def uncertain_failure(response):
+def not_saved_failure(response):
+    """A write rolled back before its COMMIT: definitely not saved, so the same request may simply be retried."""
     body = response.get_json()
     assert response.status_code == 500 and body["ok"] is False, body
-    assert body["committed"] == "unknown" and body["error"]["code"] == "storage_failure", body
+    assert body["committed"] is False and body["error"]["code"] == "storage_failure", body
+    assert body["error"]["retryable"] is True and "result_target" not in body["error"], body
     assert response.headers["Cache-Control"] == "no-store"
     return body["error"]
 
@@ -52,18 +54,17 @@ class FileAPI(StageAPI):
                 "input": {"preview_ref": data["preview_ref"], "discard_group_refs": groups or [],
                           "confirm_zero_unit_hours": zero}}
 
-    def file_intent(self, kind, fmt="csv", target=None):
+    def file_intent(self, kind):
         if kind == "hours":
             self.prepare()
             rows = [{"business_code": PART, "sequence": 10, "unit_hours": 2},
                     {"business_code": PART, "sequence": 30, "unit_hours": 3}]
         else:
-            rows = [{"business_code": PART, "label": "Changed label", "remark": "Changed remark"}]
-            if target is None:
-                rows.append({"business_code": "FILE-NEW", "label": "New part", "route_raw": "10\u8f66\u524a"})
-        preview = self.preview_rows(kind, rows, fmt, target)
+            rows = [{"business_code": PART, "label": "Changed label", "remark": "Changed remark"},
+                    {"business_code": "FILE-NEW", "label": "New part", "route_raw": "10\u8f66\u524a"}]
+        preview = self.preview_rows(kind, rows)
         assert preview["data"]["can_confirm"], preview
-        return preview, self.file_body(preview)
+        return self.file_body(preview)
 
     def export_body(self, *, scope=None, fmt="csv", selection="all", refs=None, target=None, size=2):
         scope = {} if scope is None else scope
@@ -96,45 +97,29 @@ class FileAPI(StageAPI):
         return body, preview, download
 
 
-def node_contract(mode, raw, kind, *, body=None, preview=None, target=None, fmt="csv"):
+def node_contract(raw, kind, *, body):
     script = r"""
-const fs = require('fs'), vm = require('vm'), path = require('path'), assert = require('assert/strict');
+const fs = require('fs'), vm = require('vm'), assert = require('assert/strict');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const { compile } = require('./scripts/workbench/compile.cjs');
-const ctx = { console, window: null }; ctx.window = ctx; vm.createContext(ctx);
-const files = ['resource-contract.js', 'ResourceTableFilterModel.js', 'ResourceMaterialContract.js',
-  'ProcessContract.js', 'ProcessActionContract.js', 'ProcessFileContract.js'];
-for (const out of compile({ sources: files.map(name => ({ path: name, code: fs.readFileSync(path.join('frontend/workbench/app', name), 'utf8') })) }).outputs)
-  vm.runInContext(out.code, ctx, { filename: out.path });
-const F = ctx.__wbRuntime.getModule('ProcessFileContract.js'), calls = [];
-ctx.__wbRuntime.setStub('resource-api.js', { forNamespace: () => Object.fromEntries(['query', 'execute', 'preview', 'download'].map(
-  method => [method, (...args) => calls.push({ method, args })])) });
+const calls = [];
+const ctx = {
+  console,
+  window: null,
+  __wbStubs: {
+    'resource-api.js': { forNamespace: () => ({ execute: (...args) => calls.push(args) }) },
+  },
+};
+ctx.window = ctx;
+vm.createContext(ctx);
 for (const out of compile({ sources: [{ path: 'ProcessAPI.js', code: fs.readFileSync('frontend/workbench/app/ProcessAPI.js', 'utf8') }] }).outputs)
   vm.runInContext(out.code, ctx, { filename: out.path });
 const api = ctx.__wbRuntime.getModule('ProcessAPI.js').APSProcessAPI, plain = value => JSON.parse(JSON.stringify(value));
-if (input.mode === 'export-body') {
-  console.log(JSON.stringify(F.exportBody(input.body, input.body.selection, input.body.format)));
-} else if (input.mode === 'preview') {
-  F.preview(input.raw, input.kind, input.fmt, { target_ref: input.target });
-  api.filePreview(input.kind, 'import', {});
-  assert.equal(calls[0].args[0], 'process-files/' + input.kind + '/preview');
-} else if (input.mode === 'export') {
-  F.exportPreview(input.raw, input.kind, input.body);
-  api.fileDownload(input.kind, false, { export_ref: input.raw.data.export_ref });
-  assert.deepEqual(plain(calls[0].args[1]), { export_ref: input.raw.data.export_ref });
-  assert.equal(calls[0].args[0], 'process-files/' + input.kind + '/export');
-} else {
-  const intent = { kind: 'process_' + input.kind + '_import', action: 'confirm', ref: input.body.input.preview_ref };
-  F.receipt(input.raw, intent, input.kind, input.target);
-  assert(!('stage' in input.raw.data));
-  assert(input.raw.data.rows.every(row => !('stage' in row)));
-  api.command(intent.kind, intent.action, intent.ref, input.body);
-  assert.equal(calls[0].args[0], 'process-files/' + input.kind + '/confirm');
-  assert.deepEqual(plain(calls[0].args[1]), input.body);
-}
-if (input.mode !== 'export-body') console.log('real-process-file-contract:' + input.mode + ':' + input.kind);
+const intent = { kind: 'process_' + input.kind + '_import', action: 'confirm', ref: input.body.input.preview_ref };
+assert(!('stage' in input.raw.data));
+assert(input.raw.data.rows.every(row => !('stage' in row)));
+api.command(intent.kind, intent.action, intent.ref, input.body);
+assert.equal(calls[0][0], 'process-files/' + input.kind + '/confirm');
+assert.deepEqual(plain(calls[0][1]), input.body);
 """
-    value = {"mode": mode, "raw": raw, "kind": kind, "body": body,
-             "preview": preview, "target": target, "fmt": fmt}
-    result = run_node(["-e", script], input=json.dumps(value), cwd=ROOT)
-    return json.loads(result.stdout) if mode == "export-body" else result.stdout.strip()
+    run_node(["-e", script], input=json.dumps({"raw": raw, "kind": kind, "body": body}), cwd=ROOT)

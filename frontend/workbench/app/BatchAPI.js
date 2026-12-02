@@ -1,24 +1,27 @@
 import APSWorkbenchTransport from './shared/network/transport.js';
 import APSResourceAPI from './resource-api.js';
 import C from './BatchContract.js';
+import { readPagedPage } from './shared/session/paged-read.js';
 import { failure, ref48 } from './shared/contract/kit.js';
 
 const root = 'entities/batch', xlsx = { types: [APSWorkbenchTransport.types.xlsx] };
 const api = APSResourceAPI.forNamespace('batches');
 const entity = ref => { if (!ref48(ref)) throw failure('这个批次已失效，请返回批次列表重新选择。'); return root + '/' + ref; };
-// 批次页与分批面板共用这一个 API 和 'batches' 会话键，待确认状态与已确认的拒绝/完成态在重挂载时一致。
 const APSBatchAPI = {
-  pendingKey: api.pendingKey, readPending: api.readPending, savePending: api.savePending, clearPending: api.clearPending,
-  async lookup(key, intent) {
-    const result = await api.lookup(key);
-    if (result.state !== 'not_observed') C.receipt(result, intent.action, intent.ref, intent.operation_ref);
-    return result;
+  list(scope = {}, signal) { return api.preview(root + '/query', scope, signal); },
+  async listPage(scope, signal) {
+    const { response } = await readPagedPage({
+      page: scope.page,
+      snapshotRef: scope.snapshot_ref,
+      load: (targetPage, snapshotRef) => APSBatchAPI.list({ ...scope, page: targetPage, snapshot_ref: snapshotRef }, signal)
+    });
+    return response;
   },
-  list(kind, scope, signal) { if (kind !== 'batch') throw failure('批次类别不正确。'); return api.preview(root + '/query', scope, signal); },
-  detail(kind, ref, signal) { if (kind !== 'batch') throw failure('批次类别不正确。'); return api.query(entity(ref), {}, signal); },
+  detail(ref, signal) { return api.query(entity(ref), {}, signal); },
   operationChoices(batchRef, operationRef, signal) { return api.query(root + '/choices', { batch_ref: batchRef, operation_ref: operationRef }, signal); },
   choices(signal) { return api.query(root + '/choices', {}, signal); },
   materialChoices(scope, signal) { return api.query('entities/material', { ...scope, status: 'active', size: 20 }, signal); },
+  materialDetail(ref, signal) { return api.query('entities/material/' + ref, {}, signal); },
   facets(scope, field, signal) { return api.preview(root + '/facets', { scope, field }, signal); },
   selection(scope, signal) { return api.preview(root + '/selection', scope, signal); },
   importPreview(file, mode, scope, snapshot, signal) {
@@ -40,11 +43,9 @@ const APSBatchAPI = {
       if (ref !== null) throw failure('新增批次不能绑定已有批次。');
       path = root + '/create';
     } else if (['bulk_confirm', 'import_confirm'].includes(action)) {
-      if (ref !== body.input.preview_ref) throw failure('批量确认与预检结果不一致。');
       path = root + (action === 'bulk_confirm' ? '/bulk-confirm' : '/import-confirm');
     } else path = entity(ref) + '/' + (['sync_confirm', 'split_confirm'].includes(action) ? action.replace('_', '-') : action);
-    const result = await api.execute(path, body);
-    return C.receipt(result, action, ref, body.input.operation_ref);
+    return api.execute(path, body);
   }
 };
 

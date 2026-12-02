@@ -1,19 +1,23 @@
-"""Restore owns data contracts; current startup owns structure only."""
+"""Current startup checks structure only; restore admits the backup source before touching the database."""
 
 import logging
 import sys
+from contextlib import closing
 from datetime import datetime
 
 import pytest
 
 from core.infrastructure import database
-from core.infrastructure.migration_state import MigrationContractError
+from core.infrastructure.backup import BackupManager, admit_backup
+from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.infrastructure.single_pass_indexes_schema import ADDED
+from core.infrastructure.sqlite_integrity import BackupIntegrityError, BackupVersionIncompatibleError
+from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
+from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
 from tests.workbench.plan_catalog_support import (
     ensure_history_head,
     insert_schedule_row,
     insert_schedule_rows,
-    sync_history_from_schedule,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -22,29 +26,16 @@ LOGGER = logging.getLogger(__name__)
 def _plan(conn):
     conn.executescript("""INSERT INTO Parts(part_no,part_name) VALUES ('P','Part');
         INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B','P',1);
-        INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name) VALUES (1,'B-1','B',1,'Turning');""")
-    ensure_history_head(conn, 1, strategy="test", schedule_time="2026-10-15T08:00:00")
+        INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours) VALUES (1,'B-1','B',1,'Turning',0,0);""")
+    ensure_history_head(conn, 1, schedule_time="2026-10-15T08:00:00")
     insert_schedule_row(conn, 1, 1, "2026-10-15T08:00:00", "2026-10-15T09:00:00", schedule_id=1)
 
 
-def _drop_history_head_unconstrained(path: str) -> None:
-    import sqlite3
-
-    raw = sqlite3.connect(path)
-    try:
-        raw.execute("PRAGMA foreign_keys = OFF")
-        raw.execute("DELETE FROM ScheduleHistory")
-        raw.commit()
-    finally:
-        raw.close()
-
-
-def test_current_startup_checks_structure_only_and_full_restore_checks_history_head(tmp_path, monkeypatch):
+def test_current_startup_check_runs_no_schema_probe(tmp_path, monkeypatch):
     path = str(tmp_path / "current.db")
     database.ensure_schema(path, LOGGER)
-    with database.get_connection(path) as conn:
+    with closing(database.get_connection(path)) as conn, conn:
         _plan(conn)
-    _drop_history_head_unconstrained(path)
     statements = []
     connect = database.get_connection
 
@@ -55,13 +46,9 @@ def test_current_startup_checks_structure_only_and_full_restore_checks_history_h
 
     monkeypatch.setattr(database, "get_connection", observed)
     database.ensure_schema(path, LOGGER)
-    assert not any("__schema_probe" in sql for sql in statements)
-    with pytest.raises(MigrationContractError, match="missing ScheduleHistory head"):
-        database.ensure_schema(path, LOGGER, full_data=True)
-    with connect(path) as conn:
-        ensure_history_head(conn, 1, strategy="test", schedule_time="2026-10-15T08:00:00")
-        sync_history_from_schedule(conn, 1)
-    database.ensure_schema(path, LOGGER, full_data=True)
+    assert statements and not any("__schema_probe" in sql for sql in statements)
+    with closing(connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%schema_probe%'").fetchone()[0] == 0
 
 
 def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_path):
@@ -70,65 +57,123 @@ def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_
     with database.get_connection(path) as conn:
         indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert set(ADDED) <= indexes
-        assert {"idx_part_operations_part", "idx_batch_operations_batch"} <= indexes
+        assert "idx_batch_operations_batch" in indexes
+        assert "idx_part_operations_part" not in indexes
         for table, column, name in (("BatchMaterials", "batch_id", "idx_batch_materials_batch"),
                                     ("BatchOperations", "supplier_id", "idx_batch_operations_supplier"),
                                     ("PartOperations", "supplier_id", "idx_part_operations_supplier")):
             plan = conn.execute("EXPLAIN QUERY PLAN SELECT id FROM " + table + " WHERE " + column + "=?", ("key",))
             assert any(name in row[3] for row in plan)
+        # 资源页的引用计数与校准取“该模板最近一次采用”，按仓储实际发出的语句各自命中索引，不扫整张业务表。
+        statements = []
+        conn.set_trace_callback(statements.append)
+        counts = WorkbenchResourceTableRepository(conn)
+        for kind in ("op_type", "machine", "operator"):
+            counts.assigned_counts(kind, ["R1"])
+        WorkbenchCalibrationAdoptionRepository(conn).latest_adoption("0" * 48)
+        conn.set_trace_callback(None)
+        for read, name in (("FROM PartOperations WHERE op_type_id", "idx_part_operations_op_type"),
+                           ("FROM BatchOperations WHERE op_type_id", "idx_batch_operations_op_type"),
+                           ("FROM BatchOperations WHERE machine_id", "idx_batch_operations_machine"),
+                           ("FROM BatchOperations WHERE operator_id", "idx_batch_operations_operator"),
+                           ("FROM WorkbenchCalibrationAdoptions WHERE template_operation_ref",
+                            "idx_wb_calibration_adoption_template")):
+            [sql] = [statement for statement in statements if read in statement]
+            plan = conn.execute("EXPLAIN QUERY PLAN " + sql)
+            assert any(name in row[3] for row in plan), sql
 
 
-def test_actual_restore_rolls_back_a_current_schema_backup_missing_its_history_head(tmp_path):
-    from core.infrastructure.backup import BackupManager
-    from core.services.system.backup_restore import run_backup_restore
-
-    path = str(tmp_path / "live.db")
-    database.ensure_schema(path, LOGGER)
-    with database.get_connection(path) as conn:
-        _plan(conn)
-    manager = BackupManager(path, str(tmp_path / "backups"), logger=LOGGER)
-    source = manager.backup(suffix="external")
-    _drop_history_head_unconstrained(source)
-    result = run_backup_restore(filename="external", backup_path=source, database_path=path,
-        manager=manager, logger=logging.getLogger(__name__),
-        ensure_schema_func=database.ensure_schema)
-    assert result.result.code == "verify_failed_rolled_back"
-    with database.get_connection(path) as conn:
-        assert conn.execute("SELECT version FROM ScheduleHistory").fetchone()[0] == 1
+@pytest.mark.parametrize(("backup_kind", "reason"), [("v50", "SchemaVersion=50 低于当前程序支持版本"),
+                                                     ("empty", "SchemaVersion=0 低于当前程序支持版本")])
+def test_restore_admission_refuses_a_non_current_backup(tmp_path, backup_kind, reason):
+    """恢复源准入与非空库启动同一套规则：旧版本库与 0 业务表空库在只读源连接上就被拒，不会被补成新库。"""
+    if backup_kind == "v50":
+        # 上一版程序做的备份：SchemaVersion 停在 50；版本号先于结构核对，旧版本一律拒绝。
+        path = str(tmp_path / "live.db")
+        database.ensure_schema(path, LOGGER)
+        with closing(database.get_connection(path)) as conn, conn:
+            _plan(conn)
+        source = BackupManager(path, str(tmp_path / "backups"), logger=LOGGER).backup(suffix="external")
+        with closing(database.get_connection(source)) as conn, conn:
+            conn.execute("UPDATE SchemaVersion SET version = 50 WHERE id = 1")
+    else:
+        source = str(tmp_path / "aps_backup_empty.db")
+        (tmp_path / "aps_backup_empty.db").write_bytes(b"")
+    with pytest.raises(BackupIntegrityError, match=reason) as exc_info:
+        admit_backup(source)
+    if backup_kind == "v50":
+        assert isinstance(exc_info.value, BackupVersionIncompatibleError)
+        assert (exc_info.value.mismatch_kind, exc_info.value.actual_version, exc_info.value.expected_version) == (
+            "older_version",
+            50,
+            CURRENT_SCHEMA_VERSION,
+        )
+    else:
+        assert not isinstance(exc_info.value, BackupVersionIncompatibleError)
 
 
 def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_path):
     from datetime import datetime
 
-    from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+    from core.shared.local_datetime import LocalWindow, datetime_to_us
+    from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository, plan_time_span
+    from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
 
     path = str(tmp_path / "time-readers.db")
     database.ensure_schema(path, LOGGER)
     conn = database.get_connection(path)
     try:
         _plan(conn)
-        conn.executescript("""INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name)
-                VALUES (2,'B-2','B',2,'Turning'),(3,'B-3','B',3,'Turning');
+        conn.executescript("""INSERT INTO Machines(machine_id,name) VALUES ('M1','Lathe');
+            INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours)
+                VALUES (2,'B-2','B',2,'Turning',0,0),(3,'B-3','B',3,'Turning',0,0);
             UPDATE Batches SET due_date='2026-10-15';""")
         insert_schedule_rows(
             conn,
             1,
             [
-                {"id": 2, "op_id": 2, "start_time": "2026-10-15T09:00:00", "end_time": "2026-10-15T09:30:00"},
-                {"id": 3, "op_id": 3, "start_time": "2026-10-15T08:00:00.123456", "end_time": "2026-10-15T08:00:00.123456"},
+                {"id": 2, "op_id": 2, "machine_id": "M1",
+                 "start_time": "2026-10-15T09:00:00", "end_time": "2026-10-15T09:30:00"},
+                {"id": 3, "op_id": 3, "machine_id": "M1",
+                 "start_time": "2026-10-15T08:00:00.123456", "end_time": "2026-10-15T08:00:00.123456"},
             ],
         )
         conn.commit()
         repo = SchedulePlanQueryRepository(conn)
+        basis_repo = SchedulePlannedBasisRepository(conn)
         common = {"version": 1}
-        rows = repo.list_detail_rows_between(**common, start=datetime(2026, 10, 15, 8), end=datetime(2026, 10, 15, 10))
-        assert len(rows) == 3
-        span = repo.get_plan_time_span(**common)
-        assert span is not None
+        rows = repo.list_planned_machine_spans_between(
+            **common, machine_ids=["M1"], start=datetime(2026, 10, 15, 8), end=datetime(2026, 10, 15, 10), limit=10
+        )
+        basis_rows = basis_repo.list_detail_rows_between(
+            **common, start=datetime(2026, 10, 15, 8), end=datetime(2026, 10, 15, 10), limit=10
+        )
+        # 设备 M1 上只读出那段区间，按保存的整数微秒比较；亚秒点事件不占设备时长，在 SQL 里就排除。
+        assert [(row["start_us"], row["end_us"]) for row in rows] == [
+            (datetime_to_us(datetime(2026, 10, 15, 9)), datetime_to_us(datetime(2026, 10, 15, 9, 30)))]
+        # 利用率明细同样只读占资源时长的正时长本厂跨度，在 SQL 层排除亚秒点事件。
+        assert [(row["start_us"], row["end_us"]) for row in basis_rows] == [
+            (datetime_to_us(datetime(2026, 10, 15, 8)), datetime_to_us(datetime(2026, 10, 15, 9))),
+            (datetime_to_us(datetime(2026, 10, 15, 9)), datetime_to_us(datetime(2026, 10, 15, 9, 30))),
+        ]
+        # 完整计划基准查询照样按整数微秒读出这个亚秒点事件。
+        full_basis = basis_repo.list_rows(
+            1,
+            window=LocalWindow(datetime(2026, 10, 15, 8), datetime(2026, 10, 15, 10), end_inclusive=False),
+            finish_bounds_us=None,
+            batch_ids=(),
+            task_ref=None,
+        )
+        point_us = datetime_to_us(datetime(2026, 10, 15, 8, 0, 0, 123456))
+        assert len(full_basis) == 3 and (point_us, point_us) in [(row["start_us"], row["end_us"]) for row in full_basis]
+        history_row = repo.get_history_row(common["version"])
+        assert history_row is not None
+        span = plan_time_span(history_row)
+        assert set(span) == {"start_time", "end_time", "end_includes_point"}
         assert datetime.fromisoformat(span["start_time"]) == datetime(2026, 10, 15, 8, 0)
         assert datetime.fromisoformat(span["end_time"]) == datetime(2026, 10, 15, 9, 30)
         overdue = repo.list_overdue_base_rows(**common)
-        assert datetime.fromisoformat(overdue[0]["finish_time"]) == datetime(2026, 10, 15, 9, 30)
+        assert overdue[0]["finish_dt"] == datetime(2026, 10, 15, 9, 30)
     finally:
         conn.close()
 
@@ -144,29 +189,29 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
     from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 
     monkeypatch.setenv("APS_ENV", "production")
-    records, captures = SystemMaintenanceJournal.records, []
+    json_paths, scans = SystemMaintenanceJournal._json_paths, []
 
-    def capture(journal, **kwargs):
-        captures.append(journal.directory)
-        return records(journal, **kwargs)
+    def count_scans(journal):
+        scans.append(journal.directory)
+        return json_paths(journal)
 
-    monkeypatch.setattr(SystemMaintenanceJournal, "records", capture)
+    monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
     scope = str(tmp_path / "launcher")
     payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable, db_path=db_env)
     runtime = gate = None
     try:
         app = factory.create_app_core()
         gate = app.extensions["workbench_request_lifecycle"]
-        assert app.extensions["workbench_startup_maintenance_records"] == []
+        assert app.extensions["workbench_startup_maintenance_verified"] is True
         runtime = install_run_lifecycle(SimpleNamespace(install_run_runtime=install_workbench_run_runtime),
                                         app, {"payload": payload})
         controller = app.extensions["workbench_system_restore_host"]
-        assert runtime.ready and len(captures) == 1
-        assert "workbench_startup_maintenance_records" not in app.extensions
+        assert runtime.ready and len(scans) == 1
+        assert "workbench_startup_maintenance_verified" not in app.extensions
         calls = {"ownership": 0, "open_maintenance": 0, "presentation_maintenance": 0}
         verify = controller.verify
         boundary = factory.is_maintenance_window_active
-        presentation = workbench_system_restore.is_maintenance_window_active
+        presentation = workbench_system_restore.has_active_maintenance_lock
 
         def ownership():
             calls["ownership"] += 1
@@ -182,7 +227,7 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
 
         monkeypatch.setattr(controller, "verify", ownership)
         monkeypatch.setattr(factory, "is_maintenance_window_active", at_open)
-        monkeypatch.setattr(workbench_system_restore, "is_maintenance_window_active", at_presentation)
+        monkeypatch.setattr(workbench_system_restore, "has_active_maintenance_lock", at_presentation)
         client = app.test_client()
         assert client.get("/api/workbench/v1/not-found", buffered=True).status_code == 404
         assert client.get("/system/health", buffered=True).status_code == 200
@@ -190,7 +235,7 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
         response = client.get("/api/workbench/v1/system/restore-host", buffered=True)
         assert response.status_code == 200 and response.get_json()["data"]["host"]["operations_available"]
         assert calls == {"ownership": 1, "open_maintenance": 1, "presentation_maintenance": 1}
-        assert len(captures) == 1
+        assert len(scans) == 1
     finally:
         if runtime is not None:
             assert runtime.shutdown(timeout=15)
@@ -212,15 +257,16 @@ def test_lifecycle_enters_recovery_without_recapturing_startup_journal(db_env, t
         WorkbenchSystemRestoreRecoveryHost,
     )
 
-    SystemMaintenanceJournal(system_journal_directory(db_env), db_env).begin(
-        "pending-startup-request-001", "create", {}, now=datetime.now())
-    original, captures = SystemMaintenanceJournal.records, []
+    startup_journal = SystemMaintenanceJournal(system_journal_directory(db_env), db_env)
+    startup_scope = startup_journal.admission()
+    startup_journal.begin("create", database_scope=startup_scope, now=datetime.now())
+    json_paths, scans = SystemMaintenanceJournal._json_paths, []
 
-    def records(journal, **kwargs):
-        captures.append(journal.directory)
-        return original(journal, **kwargs)
+    def count_scans(journal):
+        scans.append(journal.directory)
+        return json_paths(journal)
 
-    monkeypatch.setattr(SystemMaintenanceJournal, "records", records)
+    monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
     scope = str(tmp_path / "recovery-launcher")
     payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable, db_path=db_env)
     runtime = None
@@ -232,10 +278,11 @@ def test_lifecycle_enters_recovery_without_recapturing_startup_journal(db_env, t
         deps = SimpleNamespace(install_run_runtime=lambda *args, **kwargs: pytest.fail("Recovery started a worker"))
         runtime = install_run_lifecycle(deps, app, state)
         assert isinstance(runtime, WorkbenchSystemRestoreRecoveryHost)
-        assert app.extensions[RECOVERY] and not runtime.ready
+        assert app.extensions[RECOVERY]
         assert state["runtime"] is runtime
-        assert len(captures) == 1
+        assert len(scans) == 1
         assert app.test_client().get("/api/workbench/v1/system/restore-host").get_json()["data"]["host"]["restart_required"]
+        assert len(scans) == 1
     finally:
         if runtime is not None:
             stop_run_runtime(runtime)
@@ -263,9 +310,9 @@ def test_source_revision_triggers_run_on_updates_of_machines_hours_and_downtimes
             (start_us, start_us + 3600 * 10**6),
         )
         conn.execute(
-            "INSERT INTO WorkbenchProductionReports(report_ref, report_no, operation_ref, recorded_against_task_ref, "
+            "INSERT INTO WorkbenchProductionReports(report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref, "
             "recorded_against_plan_ref, source, recorded_at, effective_processing_hours) "
-            "VALUES (?, 'R1', ?, ?, ?, 'manual', '2026-10-15T09:00:00', '0.1')",
+            "VALUES (?, 'R1', 0, ?, ?, ?, 'manual', '2026-10-15T09:00:00', '0.1')",
             ("a" * 48, operation_ref, task_ref, plan_ref),
         )
         keys = ("machines", "machine_downtimes", "execution_ledger")
@@ -278,12 +325,28 @@ def test_source_revision_triggers_run_on_updates_of_machines_hours_and_downtimes
 
 @pytest.mark.parametrize("statement", [
     "INSERT INTO Machines(machine_id, name, status) VALUES ('M2', 'Mill', 'Active')",
+    "INSERT INTO Machines(machine_id, name) VALUES (' M2 ', 'Mill')",
+    "INSERT INTO Machines(machine_id, name) VALUES ('M2' || char(12288), 'Mill')",
+    "INSERT INTO Machines(machine_id, name) VALUES ('M' || char(0) || '2', 'Mill')",
+    "INSERT INTO WorkbenchMachineGroups(group_id, name) VALUES (' G1', 'Group')",
     "INSERT INTO OperatorMachine(operator_id, machine_id, is_primary) VALUES ('O1', 'M1', '主操')",
     "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('  ', 'B', 2, 'Turning')",
+    "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('B-2 ', 'B', 2, 'Turning')",
+    "INSERT INTO WorkCalendar(date, day_type, efficiency, allow_normal, allow_urgent, periods_json) "
+    "VALUES ('2026-10-15', 'workday', 0, 'yes', 'yes', '[]')",
+    "INSERT INTO WorkCalendar(date, day_type, efficiency, allow_normal, allow_urgent, periods_json) "
+    "VALUES ('2026-10-15', 'workday', 9e999, 'yes', 'yes', '[]')",
+    "UPDATE BatchOperations SET setup_hours = -0.1 WHERE id = 1",
+    "UPDATE BatchOperations SET unit_hours = 9007199254740992 WHERE id = 1",
     "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
     "VALUES ('M1', '2026-10-15 08:00:00', '2026-10-15 08:00:00', 1, 1, 'maintenance')",
     "UPDATE Schedule SET is_point_event = 1",
-], ids=["status-alias", "primary-alias", "blank-op-code", "empty-downtime", "point-event-with-duration"])
+], ids=[
+    "status-alias", "padded-pk", "ideographic-space-pk", "nul-pk", "padded-group-pk",
+    "primary-alias", "blank-op-code", "trailing-space-op-code",
+    "zero-efficiency", "inf-efficiency", "negative-setup-hours", "hours-beyond-2^53",
+    "empty-downtime", "point-event-with-duration",
+])
 def test_storage_rejects_non_canonical_enum_values_and_time_shapes(tmp_path, statement):
     """存储只收规范值：别名只在导入入口翻译，读侧因此不再为脏值留分支。"""
     import sqlite3
@@ -381,21 +444,36 @@ def test_storage_keeps_in_range_cycles_and_bumps_their_source_revisions(tmp_path
         for table, column in _CYCLE_COLUMNS:
             conn.execute("UPDATE " + table + " SET " + column + " = 0.25")
             assert conn.execute("SELECT typeof(" + column + "), " + column + " FROM " + table).fetchone()[:] == ("real", 0.25)
-        for table, column in _CYCLE_COLUMNS[1:]:
+        for table, column in (("PartOperations", "ext_days"), ("BatchOperations", "ext_days")):
             conn.execute("UPDATE " + table + " SET " + column + " = NULL")
+        with pytest.raises(sqlite3.IntegrityError, match="constraint failed"):
+            conn.execute("UPDATE ExternalGroups SET total_days = NULL")
+        conn.execute("UPDATE ExternalGroups SET merge_mode = 'separate', total_days = NULL")
         with pytest.raises(sqlite3.IntegrityError, match="constraint failed"):
             conn.execute("UPDATE Suppliers SET default_days = NULL")
 
 
 def _context_and_arrival(conn):
-    """One batch external operation with its frozen merged-group context, and one material arrival and review."""
+    """One batch external operation with its frozen merged-group context, and one material arrival and reviewed row."""
     _cycles(conn)
-    conn.executescript("""INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, source, supplier_id, ext_days)
-            VALUES ('B-ext', 'B', 1, 'Heat', 'external', 'S', 2);
-        INSERT INTO Materials(material_id, name) VALUES ('MAT', 'Steel');
-        INSERT INTO BatchMaterials(id, batch_id, material_id, required_qty) VALUES (1, 'B', 'MAT', 1);
-        INSERT INTO BatchMaterialArrivals(requirement_id, arrival_date, quantity) VALUES (1, '2026-10-15', 1);
-        INSERT INTO BatchMaterialReviews(requirement_id, batch_quantity) VALUES (1, 5);""")
+    op_id = conn.execute(
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, source, supplier_id, ext_days) "
+        "VALUES ('B-ext', 'B', 1, 'Heat', 'external', 'S', 2)"
+    ).lastrowid
+    tpl_id = conn.execute("SELECT id FROM PartOperations WHERE part_no='P' AND seq=1").fetchone()[0]
+    tpl_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1", (str(tpl_id),)).fetchone()[0]
+    grp_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_external_group' AND entity_key='G' AND active=1").fetchone()[0]
+    conn.execute(
+        "INSERT INTO BatchExternalContexts(operation_id, part_no, sequence, template_operation_id, template_status, "
+        "group_id, start_sequence, end_sequence, merge_mode, total_days, supplier_id, group_ref, "
+        "template_operation_ref, origin, captured_at) "
+        "VALUES (?, 'P', 1, ?, 'active', 'G', 1, 1, 'merged', 2.0, 'S', ?, ?, 'template_copy', CURRENT_TIMESTAMP)",
+        (op_id, tpl_id, grp_ref, tpl_ref),
+    )
+    conn.executescript("""INSERT INTO Materials(material_id, name) VALUES ('MAT', 'Steel');
+        INSERT INTO BatchMaterials(id, batch_id, material_id, required_qty, reviewed_batch_quantity, quantity_review_required)
+            VALUES (1, 'B', 'MAT', 1, 5, 0);
+        INSERT INTO BatchMaterialArrivals(requirement_id, arrival_date, quantity) VALUES (1, '2026-10-15', 1);""")
     assert conn.execute("SELECT merge_mode, total_days FROM BatchExternalContexts").fetchone()[:] == ("merged", 2.0)
 
 
@@ -408,15 +486,30 @@ def _context_and_arrival(conn):
     ("BatchMaterialArrivals", "quantity", "9e999"),
     ("BatchMaterialArrivals", "quantity", "9007199254740992"),
     ("BatchMaterialArrivals", "quantity", "X'01'"),
-    ("BatchMaterialReviews", "batch_quantity", "'later'"),
-    ("BatchMaterialReviews", "batch_quantity", "1.5"),
-    ("BatchMaterialReviews", "batch_quantity", "-1"),
-    ("BatchMaterialReviews", "batch_quantity", "9007199254740992"),
-    ("BatchMaterialReviews", "batch_quantity", "0"),
-    ("BatchMaterialReviews", "batch_quantity", "NULL"),
+    ("BatchMaterials", "required_qty", "0"),
+    ("BatchMaterials", "required_qty", "-1"),
+    ("BatchMaterials", "required_qty", "'later'"),
+    ("BatchMaterials", "required_qty", "9e999"),
+    ("BatchMaterials", "required_qty", "9007199254740992"),
+    ("BatchMaterials", "required_qty", "NULL"),
+    ("BatchMaterials", "available_qty", "-0.1"),
+    ("BatchMaterials", "available_qty", "'later'"),
+    ("BatchMaterials", "available_qty", "9e999"),
+    ("BatchMaterials", "available_qty", "9007199254740992"),
+    ("BatchMaterials", "available_qty", "NULL"),
+    ("BatchMaterials", "reviewed_batch_quantity", "'later'"),
+    ("BatchMaterials", "reviewed_batch_quantity", "1.5"),
+    ("BatchMaterials", "reviewed_batch_quantity", "-1"),
+    ("BatchMaterials", "reviewed_batch_quantity", "9007199254740992"),
+    ("BatchMaterials", "reviewed_batch_quantity", "0"),
+    ("BatchMaterials", "quantity_review_required", "1"),
+    ("BatchMaterials", "quantity_review_required", "2"),
+    ("BatchMaterials", "quantity_review_required", "NULL"),
 ], ids=["merge-alias", "merge-number", "zero-cycle", "text-cycle", "text-arrival", "inf-arrival", "arrival-beyond-2^53",
-        "blob-arrival", "text-review", "fraction-review", "negative-review", "review-beyond-2^53", "zero-review",
-        "null-review"])
+        "blob-arrival", "zero-required", "negative-required", "text-required", "inf-required", "required-beyond-2^53",
+        "null-required", "negative-available", "text-available", "inf-available", "available-beyond-2^53",
+        "null-available", "text-review", "fraction-review", "negative-review", "review-beyond-2^53", "zero-review",
+        "review-and-required-mutex", "bad-review-flag", "null-review-flag"])
 def test_storage_types_frozen_external_context_and_arrival_quantity(tmp_path, table, column, value):
     """外协上下文冻结的合并方式与整组周期取原外协组的同一值域；到料量取存储数量的同一规则 (0, 2**53-1]。
     REAL 亲和存得下文本、+Inf 和 BLOB，原来的 ``quantity > 0`` 也拦不住文本（数字 < 文本），列上的 CHECK 拦住。
@@ -464,8 +557,71 @@ def test_storage_keeps_every_frozen_context_mode_and_in_range_arrival(tmp_path):
             conn.execute("UPDATE BatchExternalContexts SET total_days = " + value)
         for value in ("0.25", "9007199254740991"):
             conn.execute("UPDATE BatchMaterialArrivals SET quantity = " + value)
+            conn.execute("UPDATE BatchMaterials SET required_qty = " + value)
+        for value in ("0", "0.25", "9007199254740991"):
+            conn.execute("UPDATE BatchMaterials SET available_qty = " + value)
         for value in ("1", "9007199254740991"):
-            conn.execute("UPDATE BatchMaterialReviews SET batch_quantity = " + value)
+            conn.execute("UPDATE BatchMaterials SET reviewed_batch_quantity = " + value + ", quantity_review_required = 0")
+        conn.execute("UPDATE BatchMaterials SET reviewed_batch_quantity = NULL, quantity_review_required = 1")
+        conn.execute("UPDATE BatchMaterials SET reviewed_batch_quantity = NULL, quantity_review_required = 0")
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE PartOperations SET seq = 0 WHERE part_no = 'P'",
+    "UPDATE PartOperations SET seq = 1.5 WHERE part_no = 'P'",
+    "UPDATE PartOperations SET seq = 'later' WHERE part_no = 'P'",
+    "UPDATE PartOperations SET seq = 9007199254740992 WHERE part_no = 'P'",
+    "UPDATE ExternalGroups SET start_seq = 0 WHERE group_id = 'G'",
+    "UPDATE ExternalGroups SET end_seq = 1.5 WHERE group_id = 'G'",
+    "UPDATE ExternalGroups SET start_seq = 3, end_seq = 2 WHERE group_id = 'G'",
+    "UPDATE ExternalGroups SET end_seq = 9007199254740992 WHERE group_id = 'G'",
+    "UPDATE BatchOperations SET seq = 0 WHERE id = 1",
+    "UPDATE BatchOperations SET seq = 1.5 WHERE id = 1",
+    "UPDATE BatchOperations SET seq = 'later' WHERE id = 1",
+    "UPDATE BatchOperations SET seq = 9007199254740992 WHERE id = 1",
+    "UPDATE Schedule SET seq = 0 WHERE id = 1",
+    "UPDATE Schedule SET seq = 1.5 WHERE id = 1",
+    "UPDATE Schedule SET seq = 9007199254740992 WHERE id = 1",
+    "UPDATE BatchExternalContexts SET sequence = 0",
+    "UPDATE BatchExternalContexts SET sequence = 1.5",
+    "UPDATE BatchExternalContexts SET sequence = 9007199254740992",
+    "UPDATE BatchExternalContexts SET start_sequence = 1, end_sequence = NULL",
+    "UPDATE BatchExternalContexts SET start_sequence = NULL, end_sequence = 1",
+    "UPDATE BatchExternalContexts SET start_sequence = 3, end_sequence = 2",
+    "UPDATE BatchExternalContexts SET start_sequence = 0, end_sequence = 1",
+    "UPDATE BatchExternalContexts SET start_sequence = 1, end_sequence = 9007199254740992",
+], ids=[
+    "part-op-zero", "part-op-fraction", "part-op-text", "part-op-beyond-2^53",
+    "ext-group-zero", "ext-group-fraction", "ext-group-inverted", "ext-group-beyond-2^53",
+    "batch-op-zero", "batch-op-fraction", "batch-op-text", "batch-op-beyond-2^53",
+    "schedule-zero", "schedule-fraction", "schedule-beyond-2^53",
+    "context-seq-zero", "context-seq-fraction", "context-seq-beyond-2^53",
+    "context-half-null-end", "context-half-null-start",
+    "context-range-inverted", "context-start-zero", "context-end-beyond-2^53",
+])
+def test_storage_types_operation_sequences_and_ordered_ranges(tmp_path, statement):
+    """工序号与外协组起止序在 DDL 定型为 1..2**53-1 的正整数且起止有序；2**53-1 与无分组时的双 NULL 照收，2**53 起拒绝。"""
+    import sqlite3
+
+    path = str(tmp_path / "sequences.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        _plan(conn)
+        _context_and_arrival(conn)
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            conn.execute(statement)
+        high = (1 << 53) - 1
+        low = high - 1
+        conn.execute("UPDATE PartOperations SET seq = ? WHERE part_no = 'P'", (low,))
+        conn.execute("UPDATE ExternalGroups SET start_seq = ?, end_seq = ? WHERE group_id = 'G'", (low, high))
+        conn.execute("UPDATE BatchOperations SET seq = ? WHERE id = 1", (high,))
+        conn.execute("UPDATE Schedule SET seq = ? WHERE id = 1", (high,))
+        conn.execute(
+            "UPDATE BatchExternalContexts SET sequence = ?, start_sequence = ?, end_sequence = ?",
+            (low, low, high),
+        )
+        assert conn.execute("SELECT start_sequence, end_sequence FROM BatchExternalContexts").fetchone()[:] == (low, high)
+        conn.execute("UPDATE BatchExternalContexts SET start_sequence = NULL, end_sequence = NULL")
 
 
 @pytest.mark.parametrize("instant", [-62135596800000000, -1, 0, 1 << 53, 253402300799999999],
@@ -481,19 +637,178 @@ def test_storage_keeps_every_datetime_instant_as_the_same_exact_integer(tmp_path
         assert tuple(stored) == ("integer", instant, "integer", instant)
 
 
-def test_empty_file_db_bootstraps_v50_in_single_pass_and_rejects_full_data_restore(tmp_path):
+def test_empty_file_db_bootstraps_v52_in_single_pass(tmp_path):
     fresh_db = tmp_path / "fresh_single_pass.db"
     fresh_db.touch()
     database.ensure_schema(str(fresh_db), LOGGER)
     with database.get_connection(str(fresh_db)) as conn:
         version_row = conn.execute("SELECT version FROM SchemaVersion WHERE id = 1").fetchone()
-        assert version_row is not None and int(version_row[0]) == 50
-        assert int(version_row[0]) == database.CURRENT_SCHEMA_VERSION
+        assert version_row is not None and version_row[0] == CURRENT_SCHEMA_VERSION == 52
 
-    empty_restore_db = tmp_path / "empty_restore.db"
-    empty_restore_db.touch()
-    with pytest.raises(MigrationContractError, match="没有任何业务表"):
-        database.ensure_schema(str(empty_restore_db), LOGGER, full_data=True)
-    with database.get_connection(str(empty_restore_db)) as conn:
-        tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-        assert tables == []
+
+def test_storage_types_operation_names_and_piece_ids(tmp_path):
+    """PartOperations/BatchOperations 的 op_type_name 保留引号录入的首尾空格原文但禁空串与纯空白串；BatchOperations.piece_id 允许 NULL 与内部空格但禁空串与首尾空白。"""
+    import sqlite3
+
+    path = str(tmp_path / "op_text_checks.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        _plan(conn)
+        conn.execute("INSERT INTO PartOperations(part_no, seq, op_type_name) VALUES ('P', 1, 'Turning')")
+
+        conn.execute("UPDATE PartOperations SET op_type_name = ? WHERE part_no = 'P' AND seq = 1", (" A ",))
+        assert conn.execute("SELECT op_type_name FROM PartOperations WHERE part_no = 'P' AND seq = 1").fetchone()[0] == " A "
+        for bad_name in ("", " \u3000 "):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute("UPDATE PartOperations SET op_type_name = ? WHERE part_no = 'P' AND seq = 1", (bad_name,))
+
+        conn.execute("UPDATE BatchOperations SET op_type_name = ? WHERE id = 1", (" A ",))
+        assert conn.execute("SELECT op_type_name FROM BatchOperations WHERE id = 1").fetchone()[0] == " A "
+        for bad_name in ("", " \u3000 "):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute("UPDATE BatchOperations SET op_type_name = ? WHERE id = 1", (bad_name,))
+
+        for legal_piece in (None, "P 1"):
+            conn.execute("UPDATE BatchOperations SET piece_id = ? WHERE id = 1", (legal_piece,))
+            assert conn.execute("SELECT piece_id FROM BatchOperations WHERE id = 1").fetchone()[0] == legal_piece
+        for bad_piece in ("", " P1 "):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute("UPDATE BatchOperations SET piece_id = ? WHERE id = 1", (bad_piece,))
+
+
+def test_storage_keeps_every_operation_group_on_its_own_part(tmp_path):
+    """PartOperations(part_no, ext_group_id) 是 ExternalGroups(part_no, group_id) 的复合外键：工序只能挂本零件现存的外协组，
+    还挂着成员（含退役工序）的组删不掉；先解绑再删组、整件删除连组带工序级联都照常成功。"""
+    import sqlite3
+
+    path = str(tmp_path / "group_fk.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        conn.executescript("""INSERT INTO Parts(part_no,part_name) VALUES ('P','Part'),('Q','Other');
+            INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq) VALUES ('G','P',1,2),('GQ','Q',1,1);""")
+        insert = ("INSERT INTO PartOperations(part_no,seq,op_type_name,source,ext_group_id,status) "
+                  "VALUES (?,?,'HeatTreat','external',?,?)")
+        conn.execute(insert, ("P", 1, "G", "active"))
+        conn.execute(insert, ("P", 2, "G", "deleted"))
+        conn.execute(insert, ("P", 3, None, "active"))
+        conn.execute(insert, ("Q", 1, "GQ", "active"))
+        for absent_or_other_part in ("MISSING", "GQ"):
+            with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+                conn.execute(insert, ("P", 4, absent_or_other_part, "active"))
+            with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+                conn.execute("UPDATE PartOperations SET ext_group_id = ? WHERE part_no = 'P' AND seq = 3",
+                             (absent_or_other_part,))
+        for detached_seq in (1, 2):
+            with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+                conn.execute("DELETE FROM ExternalGroups WHERE group_id = 'G'")
+            conn.execute("UPDATE PartOperations SET ext_group_id = NULL WHERE part_no = 'P' AND seq = ?", (detached_seq,))
+        conn.execute("DELETE FROM ExternalGroups WHERE group_id = 'G'")
+        conn.execute("DELETE FROM Parts WHERE part_no = 'Q'")
+        assert [tuple(row) for row in conn.execute("SELECT part_no, seq FROM PartOperations ORDER BY seq")] == [
+            ("P", 1), ("P", 2), ("P", 3)]
+        assert conn.execute("SELECT COUNT(*) FROM ExternalGroups").fetchone()[0] == 0
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes_on_invalid_request(
+    db_env, tmp_path, monkeypatch
+):
+    """AOD-27: /restore-host 纯读不清理陈旧维护锁，非法方法/查询串先验返 400 不触发动态检查或冷恢复读盘。"""
+    from datetime import timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from werkzeug.test import Client
+    from werkzeug.wrappers import Response
+
+    from core.infrastructure import maintenance_lock
+    from core.services.workbench.facts.system_journal import SystemMaintenanceJournal, system_journal_directory
+    from web.bootstrap import factory, workbench_system_restore
+    from web.bootstrap.launcher_paths import current_runtime_owner
+    from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
+    from web.bootstrap.workbench_run_lifecycle import install_run_lifecycle
+    from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
+
+    scope = str(tmp_path / "launcher-aod27")
+    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable, db_path=db_env)
+    runtime = gate = None
+    try:
+        monkeypatch.setenv("APS_ENV", "production")
+        app = factory.create_app_core()
+        gate = app.extensions["workbench_request_lifecycle"]
+        runtime = install_run_lifecycle(
+            SimpleNamespace(install_run_runtime=install_workbench_run_runtime), app, {"payload": payload}
+        )
+        controller = app.extensions["workbench_system_restore_host"]
+        lock_path = Path(controller.db_path + ".maintenance.lock")
+        stale_ts = (datetime.now() - timedelta(seconds=600)).isoformat()
+        lock_path.write_text(f"pid=99999999 action=backup ts={stale_ts}", encoding="utf-8")
+        monkeypatch.setattr(maintenance_lock, "_pid_exists", lambda _pid: False)
+
+        verify_calls = 0
+        lock_calls = 0
+        real_verify = controller.verify
+        real_has_lock = workbench_system_restore.has_active_maintenance_lock
+
+        def count_verify():
+            nonlocal verify_calls
+            verify_calls += 1
+            return real_verify()
+
+        def count_lock(path):
+            nonlocal lock_calls
+            lock_calls += 1
+            return real_has_lock(path)
+
+        monkeypatch.setattr(controller, "verify", count_verify)
+        monkeypatch.setattr(workbench_system_restore, "has_active_maintenance_lock", count_lock)
+
+        client = app.test_client()
+        # 非法方法与带查询串的 /restore-host 必须先验 400，0 次触发 verify 与维护锁读取。
+        for bad_resp in (
+            client.post("/api/workbench/v1/system/restore-host"),
+            client.get("/api/workbench/v1/system/restore-host?extra=1"),
+        ):
+            assert bad_resp.status_code == 400
+            assert bad_resp.get_json()["error"]["code"] == "invalid_input"
+        assert (verify_calls, lock_calls) == (0, 0)
+
+        # 合法 GET /restore-host：超龄陈旧锁返回 operations_available=True 且绝不删除磁盘锁文件。
+        ok_resp = client.get("/api/workbench/v1/system/restore-host")
+        assert ok_resp.status_code == 200
+        assert ok_resp.get_json()["data"]["host"]["operations_available"] is True
+        assert lock_path.exists()
+        assert (verify_calls, lock_calls) == (1, 1)
+    finally:
+        if runtime is not None:
+            assert runtime.shutdown(timeout=15)
+        if gate is not None:
+            assert gate.shutdown(timeout=15)
+        release_runtime_lock(scope, expected_payload=payload)
+
+    # 冷恢复宿主（无应用）：非法方法或带查询串访问 /restore-host 或 /jobs/<ref> 必须先验 400，零读盘。
+    cold_db = tmp_path / "cold_aod27.db"
+    journal_dir = Path(system_journal_directory(str(cold_db)))
+    journal_dir.mkdir(parents=True)
+    disk_calls = []
+
+    def forbid_disk(*args, **kwargs):
+        disk_calls.append((args, kwargs))
+        raise AssertionError("Invalid recovery receipt request must not read journal from disk")
+
+    monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", forbid_disk)
+    monkeypatch.setattr(SystemMaintenanceJournal, "lookup_job", forbid_disk)
+    cold_app = workbench_system_restore.make_workbench_system_restore_recovery_app(
+        str(cold_db), str(journal_dir), LOGGER, job_ref=None
+    )
+    cold_client = Client(cold_app, Response)
+    job_ref = "a" * 32
+    for bad_resp in (
+        cold_client.post("/api/workbench/v1/system/restore-host"),
+        cold_client.get("/api/workbench/v1/system/restore-host?x=1"),
+        cold_client.post("/api/workbench/v1/system/jobs/" + job_ref),
+        cold_client.get("/api/workbench/v1/system/jobs/" + job_ref + "?x=1"),
+    ):
+        assert bad_resp.status_code == 400
+        assert bad_resp.json["error"]["code"] == "invalid_input"
+    assert disk_calls == []

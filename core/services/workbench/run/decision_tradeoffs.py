@@ -1,42 +1,60 @@
 """Deterministic business wording for the existing coverage-aware differences."""
 
+from decimal import ROUND_HALF_UP, Decimal
+
 _GROUP_PRIORITY = {"completeness": 0, "delivery": 1, "resources": 2, "preparation": 3, "stability": 4, "time": 5}
 
 
-def _number(value, precision):
-    minimum = 10 ** -precision
-    if 0 < abs(value) < minimum:
-        return "不到 " + format(minimum, "." + str(precision) + "f")
-    return (format(abs(value), "." + str(precision) + "f").rstrip("0").rstrip(".") or "0") if precision else str(abs(int(value)))
+def _number(value, unit, precision):
+    """差值说明里紧跟“增加 / 减少”的数，与页面差值格（``RunDecisionMetrics.jsx`` 的 ``deltaText``）同一规则、同一拼法：
+    取原始差值的绝对值，百分数乘 100 成百分点（不经下载用的 ``percent_number``）；按显示位数四舍五入、半位向远离零进位，
+    千位分组，只去小数部分的尾零，数前空一格；非零值舍入后为零写“不到 ”加最小步长，紧贴动词。调用方只对非零差值取数。"""
+    step = Decimal(1).scaleb(-precision)
+    magnitude = Decimal(str(abs(value) * 100 if unit == "%" else abs(value))).quantize(step, rounding=ROUND_HALF_UP)
+    if not magnitude:
+        return "不到 " + str(step)
+    text = format(magnitude, ",f")
+    return " " + (text.rstrip("0").rstrip(".") if precision else text)
 
 
-def tradeoff_entry(definition, delta, *, scope, source, metric_version, supporting_refs=(), compared_batch_refs=()):
-    """Keep different coverage and missing values visible; never rank units together."""
-    state, value = delta["state"], delta.get("value")
+def _change(label, value, unit, precision):
+    """“〈指标名〉增加 / 减少 N〈单位〉。”，百分数的单位写“个百分点”。调用方只对非零差值取句。"""
+    return label + ("减少" if value < 0 else "增加") + _number(value, unit, precision) + " " + ("个百分点" if unit == "%" else unit) + "。"
+
+
+def tradeoff_entry(definition, delta, *, scope, supporting_refs, compared_batch_refs):
+    """Keep different coverage and missing values visible; never rank units together.
+
+    ``delta`` carries ``metric_delta``'s five keys (a comparable difference, and a work-demand difference over
+    different coverage from ``preparation_delta``, always has a number) and an optional
+    ``reason``. ``compared_batch_refs`` is the sorted common completed set (empty for non-delivery metrics);
+    ``supporting_refs`` holds at most three drill targets.
+
+    A work-demand difference over different coverage only proves that the two sides counted different operations, so
+    its sentence states that and the actual change; it points to the details only when the supports name the
+    recommended candidate's remaining operations (kind ``preparation``), not when they are the bare collection entry."""
+    state, value = delta["state"], delta["value"]
     reason = delta.get("reason")
-    label, unit, precision = definition["label"], definition["unit"], definition["precision"]
-    display_value = value * 100 if value is not None and unit == "%" else value
-    display_unit = "个百分点" if unit == "%" else unit
-    if state == "different_coverage":
-        text = ("少安排的准备需求：" + label + "减少 " + _number(display_value, precision) + " " + display_unit + "；未安排工序及其所需工时见明细。"
-                if source == "runtime_operation_effort" and value is not None and value < 0 else
-                label + "的两侧评价范围不同，按各自范围列出。")
+    label, unit, precision, source = definition["label"], definition["unit"], definition["precision"], definition["source"]
+    if state == "different_coverage" and source == "runtime_operation_effort":
+        text = "两侧计入的工序不同，" + (label + "的工时合计相同。" if value == 0 else _change(label, value, unit, precision))
+        if any(ref["kind"] == "preparation" for ref in supporting_refs):
+            text += "推荐方案未安排工序及已保存的工时见明细。"
+    elif state == "different_coverage":
+        text = label + "的两侧评价范围不同，按各自范围列出。"
     elif state == "unavailable":
         text = label + "：" + reason["message"] if reason else label + "缺少可比较的保存数值。"
     elif state == "not_applicable":
         text = label + "在当前范围不适用。"
     elif value == 0:
         text = label + "与当前基准相同。"
-    elif value is not None:
-        text = label + ("减少 " if value < 0 else "增加 ") + _number(display_value, precision) + " " + display_unit + "。"
     else:
-        text = label + "的差值尚未形成。"
-    refs = sorted(set(compared_batch_refs))
+        text = _change(label, value, unit, precision)
     return {"metric_key": definition["key"], "label": label, "unit": unit, "precision": precision,
-            **{key: delta.get(key) for key in ("value", "reference_value", "selected_value", "state", "direction")},
-            "scope": scope, "source": source, "metric_version": metric_version, "reason": reason, "text": text,
-            "compared_batch_count": len(refs), "sample_compared_batch_refs": refs[:3],
-            "supporting_refs": list(supporting_refs)[:3]}
+            **{key: delta[key] for key in ("value", "reference_value", "selected_value", "state", "direction")},
+            "scope": scope, "source": source, "metric_version": definition["metric_version"], "reason": reason, "text": text,
+            "compared_batch_count": len(compared_batch_refs), "sample_compared_batch_refs": compared_batch_refs[:3],
+            "supporting_refs": supporting_refs}
 
 
 def aggregate_tradeoffs(entries, definitions):

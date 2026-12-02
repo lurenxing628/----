@@ -16,11 +16,17 @@ class _StubCalendarService:
     def adjust_to_working_time(self, dt: datetime, priority=None, operator_id: Optional[str] = None) -> datetime:  # noqa: D401
         return dt
 
-    def add_effective_hours(self, dt: datetime, hours: float, priority=None, operator_id: Optional[str] = None) -> datetime:
-        return dt + timedelta(hours=float(hours))  # round the clock at efficiency 1.0
+    def add_effective_hours(self, start: datetime, hours: float, priority=None, operator_id: Optional[str] = None) -> datetime:
+        return start + timedelta(hours=float(hours))  # round the clock at efficiency 1.0
 
     def working_hours_between(self, start: datetime, end: datetime, priority=None, operator_id: Optional[str] = None) -> float:
         return (end - start).total_seconds() / 3600.0
+
+    def certified_slot_window(self, dt: datetime, *, priority=None, operator_id: Optional[str] = None):
+        return None  # certifies no constant work window, so no busy block is ever skipped
+
+    def get_efficiency(self, dt: datetime, *, operator_id: Optional[str] = None) -> float:
+        return 1.0
 
     def add_calendar_days(self, dt: datetime, days: float) -> datetime:
         return dt + timedelta(days=float(days or 0.0))
@@ -78,7 +84,6 @@ def test_auto_assign_fixed_operator_respects_op_type() -> None:
 
 @pytest.mark.parametrize("failure", ["machine", "qualification"])
 def test_auto_assign_keeps_machine_hours_qualification_failure_order(failure):
-    from core.algorithm_runtime.algo_stats import make_algo_stats
     from core.algorithm_runtime.auto_assign_contract import (
         AUTO_ASSIGN_REASON_MISSING_MACHINE_POOL,
         AUTO_ASSIGN_REASON_NO_OPERATOR_CANDIDATE,
@@ -97,10 +102,11 @@ def test_auto_assign_keeps_machine_hours_qualification_failure_order(failure):
     batches = {"B1": batch}
     preparation = prepare_native_schedule_inputs({}, scheduler=scheduler, operations=[op], batches=batches,
                                                  required_hours_by_op_id=required_hours_by_op_id([op], batches),
-                                                 seed_results=[], resource_pool=pool, graph_ready_context=None)
-    stats = make_algo_stats()
+                                                 seed_results=[], outside_occupancies=(), resource_pool=pool,
+                                                 graph_ready_context=None)
+    fallback_counts = {}
     attempt = auto_assign_internal_resources_attempt(
-        calendar=scheduler.calendar, algo_stats=stats, op=op, batch=batch, batch_progress={},
+        calendar=scheduler.calendar, fallback_counts=fallback_counts, op=op, batch=batch, batch_progress={},
         machine_timeline=OwnedTimeline(), operator_timeline=OwnedTimeline(), base_time=datetime(2026, 1, 1, 8),
         end_dt_exclusive=None, machine_downtimes=None, resource_pool=pool,
         last_op_type_by_machine=MachineTypeState(), machine_busy_hours={}, operator_busy_hours={},
@@ -113,4 +119,4 @@ def test_auto_assign_keeps_machine_hours_qualification_failure_order(failure):
     assert attempt.reason == expected
     assert attempt.pair_tie_occurred is False
     assert attempt.estimate is None
-    assert stats["fallback_counts"] == {counter: 1}
+    assert fallback_counts == {counter: 1}

@@ -13,9 +13,8 @@ if TYPE_CHECKING:
 
 
 class NeighborhoodBudget:
-    def __init__(self, search: LargeIteratedGreedySearch, requested_size):
+    def __init__(self, search: LargeIteratedGreedySearch):
         self.search = search
-        self.size = max(1, requested_size)
 
     def can_try(self):
         """Check the deadline and decode cap before adding an insertion trial."""
@@ -26,22 +25,19 @@ class NeighborhoodBudget:
 class LargeIGIteration(IGIteration):
     search: LargeIteratedGreedySearch
 
-    def _repair(self, reference, removed):
+    def _repair(self, reference, removed, *, generator, features):
         search = self.search
-        budget = NeighborhoodBudget(search, len(removed))
-        self.local_budget = budget
-        selected = search.rotation.selected
-        joint = selected is not None and selected.name == "resource_window" and budget.size >= 2
-        if joint:
-            removed = joint_removed(search, reference, removed, budget.size)
-            improved = yield from self._joint_repair(reference, removed)
+        self.local_budget = NeighborhoodBudget(search)
+        if generator.name == "resource_window" and len(removed) >= 2:
+            removed = joint_removed(search, reference, removed, len(removed), features=features)
+            improved = yield from self._joint_repair(reference, removed, features=features)
             if improved is not None:
                 return improved
-        return (yield from self._screened_repair(reference, removed))
+        return (yield from self._screened_repair(reference, removed, features=features))
 
-    def _joint_repair(self, reference, removed):
+    def _joint_repair(self, reference, removed, *, features):
         search = self.search
-        for order in joint_orders(search, reference, removed):
+        for order in joint_orders(search, reference, removed, features=features):
             if not self.local_budget.can_try():
                 break
             if order in search.scores:
@@ -55,9 +51,9 @@ class LargeIGIteration(IGIteration):
                 return order
         return None
 
-    def _screened_repair(self, reference, removed):
+    def _screened_repair(self, reference, removed, *, features):
         search, order = self.search, reference.order
-        screen = InsertionScreen(search, reference)
+        screen = InsertionScreen(search, reference, features=features)
         explore = search.diversification.consume_exploration()
         self.walk = None
         working = park(order, set(removed), successors=search.parent.successors)
@@ -78,25 +74,24 @@ class LargeIGIteration(IGIteration):
         without = [item for item in working if item != op_id]
         positions = insertion_positions(without, op_id, parent=search.parent, anchor=anchor,
                                         window=search.limits.insertion_window, explore=explore)
-        queue, best_position, best_score = screen.ranked_positions(
+        queue, best_order, best_score = screen.ranked_positions(
             without, op_id, positions, anchor=anchor, diversify=explore)
         # A rejection or non-improvement can advance the bounded queue.
-        for position in queue[:3]:
+        for trial in queue[:3]:
             if not self.local_budget.can_try():
                 break
             search._require_budget()
-            trial = tuple(without[:position] + [op_id] + without[position:])
             before = search.report["decodes"]
             scored = self._score_position(trial, reference)
             if scored is not None and scored[1]:
                 score = scored[0]
                 if best_score is None or score < best_score:
-                    best_position, best_score = position, score
+                    best_order, best_score = trial, score
             if search.report["decodes"] > before or search.last_decode_skip is not None:
                 yield
             if self._position_finished(scored, best_score, reference, explore):
                 break
-        return working if best_position is None else without[:best_position] + [op_id] + without[best_position:]
+        return working if best_order is None else best_order
 
     def _score_position(self, trial, reference):
         scored = self.search._score_trial(trial, reference)

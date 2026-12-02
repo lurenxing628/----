@@ -204,8 +204,8 @@ def _downtimes(resources, start):
         day = start + timedelta(days=1 + index % 4)
         night = index % 3 == 0
         rows.append({"machine_code": machine["business_code"],
-                     "fields": {"start_time": day.isoformat() + (" 22:00:00" if night else " 09:00:00"),
-                                "end_time": (day + timedelta(days=1)).isoformat() + " 02:00:00" if night else day.isoformat() + " 11:00:00",
+                     "fields": {"start_time": day.isoformat() + ("T22:00:00" if night else "T09:00:00"),
+                                "end_time": (day + timedelta(days=1)).isoformat() + "T02:00:00" if night else day.isoformat() + "T11:00:00",
                                 "reason_code": "maintenance" if index % 2 == 0 else "tooling",
                                 "reason_detail": "复杂样例计划维护与工装更换"}})
     return rows

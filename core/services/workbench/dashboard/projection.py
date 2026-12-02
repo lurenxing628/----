@@ -3,13 +3,11 @@
 from collections import defaultdict
 
 from core.models.enums import DueState
-from core.models.workbench_dashboard import MAX_ROWS, bounded
-from core.services.workbench.facts.preflight_checks import PreflightChecks
+from core.services.material.stage_availability import MaterialReadiness
 from core.shared.local_datetime import us_to_iso
 from core.shared.stored_dates import stored_date
-from core.shared.strict_parse import is_stored_number
 
-from .material_views import current_material_views
+from .material_views import project_batch_material_view
 
 
 def category(state="loaded", *, issues=None, assessed=0, unknown=0):
@@ -54,7 +52,6 @@ def _delivery_revisions(facts):
                 batch["due_date"],
                 batch["ready_date"],
                 batch["ready_status"],
-                batch["status"],
                 batch["priority"],
             ],
             "tasks": tasks_by_batch[key],
@@ -73,10 +70,12 @@ def delivery(facts):
                 "kind": "planned_delivery",
                 "batch_ref": row["batch_ref"],
                 "plan_ref": facts.item_plan_ref,
+                "delivery_source": row["delivery_source"],
                 "evaluation": row,
                 "time_basis": "factory_local",
                 "due_boundary": "next_day_exclusive",
             }
+            actual_delivery = row["delivery_source"] != "planned"
             items.append(
                 observation(
                     "delivery",
@@ -96,11 +95,11 @@ def delivery(facts):
                     (
                         "未指定交期，交期评价不适用。"
                         if unspecified
-                        else "正式计划预计超期。"
+                        else ("报工确认完工实际超期。" if actual_delivery else "正式计划预计超期。")
                         if active
                         else "交期或排产数据不够，还判断不了。"
                         if active is None
-                        else "正式计划预计按期完成。"
+                        else ("报工确认完工按期完成。" if actual_delivery else "正式计划预计按期完成。")
                     ),
                     revisions[row["batch_id"]],
                 )
@@ -110,74 +109,66 @@ def delivery(facts):
     summary = facts.delivery["summary"]
     state = "not_applicable" if items and summary["state"] == "not_applicable" else "loaded" if items else "no_data"
     result = category(state, assessed=summary["known_due_count"], unknown=summary["unknown_due_count"])
-    for key in ("due_eligible_count", "excluded_due_count", "invalid_due_count", "due_evaluation_count"):
+    for key in (
+        "due_eligible_count",
+        "excluded_due_count",
+        "invalid_due_count",
+        "due_evaluation_count",
+        "closed_out_batch_count",
+        "completed_actual_batch_count",
+    ):
         result[key] = summary[key]
     return items, result
 
 
-class _MaterialChecks(PreflightChecks):
-    """Reuse the exact readiness rule without loading unrelated resource catalogs."""
-
-    def __init__(self, availability, requirements, stored_batches):
-        self.availability = availability
-        self.requirements = defaultdict(list)
-        for row in requirements:
-            self.requirements[row["batch_id"]].append(row)
-        self.stored_batches = {row["batch_id"]: row for row in stored_batches}
-        self._batch_reviewed = {}
-        self._unreviewed_readiness = {}
-
-    def readiness(self, batch, day):
-        return super().readiness(self.stored_batches[batch["batch_id"]], day)
-
-
-def _material_requirement(row, value, material_refs):
-    required, available, status = row["required_qty"], row["available_qty"], row["ready_status"]
-    labels = {key: value[key] if value and type(value[key]) is str else None for key in ("name", "unit")}
+def project_material_source(stored_batch, status, requirements, availability, diagnosis):
+    reasons = availability.reasons_from_diagnostics(stored_batch, diagnosis)
     return {
-        "material_ref": material_refs[row["material_id"]].ref if value else None,
-        "business_code": row["material_id"],
-        "label": labels["name"],
-        "unit": labels["unit"],
-        "required_quantity": required,
-        "available_quantity": available,
-        "ready_status": status,
-    }, (value is None or required is None or available is None or status is None)
-
-
-def _material_batch(batch, checks, day, refs, by_material, material_refs):
-    batch_id = batch["batch_id"]
-    reasons = checks.readiness(batch, day)
-    rows = checks.requirements[batch_id]
-    projected = [_material_requirement(row, by_material.get(row["material_id"]), material_refs) for row in rows]
-    status = batch["ready_status"]
-    unknown = status is None or any(bad for _, bad in projected)
-    active = None if unknown else bool(reasons)
-    batch_identity = refs[batch_id]
-    ref = batch_identity.ref
-    source = {
         "kind": "batch_readiness",
-        "batch_ref": ref,
-        "batch_id": batch_id,
-        "stored_status": batch["status"],
+        "batch_ref": stored_batch["ref"],
+        "batch_id": stored_batch["batch_id"],
         "ready_status": status,
-        "ready_date": stored_date(batch["ready_date"]),
-        "due_date": stored_date(batch["due_date"]),
-        "quantity": batch["quantity"] if is_stored_number(batch["quantity"], integer=True) else None,
-        "requirements": [row for row, _ in projected],
+        "ready_date": stored_date(stored_batch["ready_date"]),
+        "due_date": stored_date(stored_batch["due_date"]),
+        "quantity": stored_batch["quantity"],
+        "requirements": requirements,
         "readiness_issues": reasons,
         "basis": "batch_material_requirements_not_stock",
     }
+
+
+def project_pending_material_items(facts, pending_batches):
+    if not pending_batches:
+        return []
+    day = facts.now.date().isoformat()
+    availability = MaterialReadiness(
+        requirements=facts.raw["BatchMaterials"],
+        day_arrival_totals=facts.raw["day_arrival_totals"],
+    )
+    by_material = {row["material_id"]: row for row in facts.raw["Materials"]}
+    items = []
+    for batch in pending_batches:
+        diagnosis = availability.readiness_diagnostics(batch, day)
+        status, requirements = project_batch_material_view(batch, availability, by_material, diagnosis)
+        source = project_material_source(batch, status, requirements, availability, diagnosis)
+        items.append({**source, "part_label": batch["part_name"]})
+    return items
+
+
+def _material_batch(stored_batch, status, requirements, availability, diagnosis, by_material):
+    batch_id = stored_batch["batch_id"]
+    ref = stored_batch["ref"]
+    source = project_material_source(stored_batch, status, requirements, availability, diagnosis)
+    unknown = status is None
+    active = None if unknown else bool(source["readiness_issues"])
     code, message = {
         None: ("readiness_unknown", "齐套数据读不完整，算不出缺多少，也不能当作齐套。"),
         True: ("not_ready", "批次或已登记物料需求尚未确认齐套。"),
         False: ("ready", "当前齐套检查无缺口。"),
     }[active]
-    label = batch["part_name"] if type(batch["part_name"]) is str else "未填写名称"
-    stored_batch = checks.stored_batches[batch_id]
-    availability = checks.availability
+    label = stored_batch["part_name"] if type(stored_batch["part_name"]) is str else "未填写名称"
     source_revision = {
-        "batch_revision": batch_identity.revision,
+        "batch_revision": stored_batch["revision"],
         "batch": [
             stored_batch["part_no"],
             stored_batch["part_name"],
@@ -185,7 +176,6 @@ def _material_batch(batch, checks, day, refs, by_material, material_refs):
             stored_batch["due_date"],
             stored_batch["ready_date"],
             stored_batch["ready_status"],
-            stored_batch["status"],
             stored_batch["priority"],
         ],
         "requirements": [
@@ -195,36 +185,37 @@ def _material_batch(batch, checks, day, refs, by_material, material_refs):
                 req["required_qty"],
                 req["available_qty"],
                 req["ready_status"],
-                availability.reviews.get(req["id"]),
-                [[arr["id"], arr["arrival_date"], arr["quantity"]] for arr in availability.arrivals.get(req["id"], ())],
-                material_refs[req["material_id"]].revision if req["material_id"] in by_material else None,
+                req["reviewed_batch_quantity"],
+                req["quantity_review_required"],
+                availability.arrival_revision(req["id"]),
+                by_material[req["material_id"]]["revision"],
             ]
             for req in availability.requirements[batch_id]
         ],
     }
-    return observation("material", ref, batch_id + " · " + label, source, active, code, message, source_revision)
+    return observation(
+        "material",
+        ref,
+        batch_id + " · " + label,
+        source,
+        active,
+        code,
+        message,
+        source_revision,
+    )
 
 
-def safe_material(facts):
-    materials = facts.raw["Materials"]
-    day = facts.now.date().isoformat()
-    batches, requirements, availability = current_material_views(facts.raw, day)
-    bounded(batches, MAX_ROWS)
-    refs, batch_issue = facts.valid_entity_refs("batch", [row["batch_id"] for row in batches])
-    material_refs, material_issue = facts.valid_entity_refs("material", [row["material_id"] for row in materials])
-    by_material = {row["material_id"]: row for row in materials}
-    checks = _MaterialChecks(availability, requirements, facts.raw["Batches"])
-    items = [
-        _material_batch(batch, checks, day, refs, by_material, material_refs)
-        for batch in batches
-        if batch["batch_id"] in refs
-        and all(
-            req["material_id"] not in by_material or req["material_id"] in material_refs
-            for req in checks.requirements[batch["batch_id"]]
-        )
-    ]
-    issue = batch_issue or material_issue
-    if issue is not None:
-        return items, category("unavailable", issues=[issue])
-    unknown = sum(row["risk"]["active"] is None for row in items)
-    return items, category("loaded" if items else "no_data", assessed=len(items) - unknown, unknown=unknown)
+def project_material_batch_observation(stored_batch, availability, mat_rows, day):
+    by_material = {row["material_id"]: row for row in mat_rows}
+    diagnosis = availability.readiness_diagnostics(stored_batch, day)
+    status, batch_reqs = project_batch_material_view(stored_batch, availability, by_material, diagnosis)
+    return _material_batch(stored_batch, status, batch_reqs, availability, diagnosis, by_material)
+
+
+def safe_material(batches, selected_batches, availability, mat_rows, *, unknown):
+    by_material = {row["material_id"]: row for row in mat_rows}
+    items = []
+    for stored_batch, diagnosis in selected_batches:
+        status, batch_reqs = project_batch_material_view(stored_batch, availability, by_material, diagnosis)
+        items.append(_material_batch(stored_batch, status, batch_reqs, availability, diagnosis, by_material))
+    return items, category("loaded" if batches else "no_data", assessed=len(batches) - unknown, unknown=unknown)

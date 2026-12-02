@@ -15,8 +15,8 @@ from core.models.workbench_resource_file import (
     public_columns,
     status_words,
 )
-from core.models.workbench_table_descriptor import extra_sheet_notice
-from core.services.workbench.facts.file_source import source_rows
+from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE, extra_sheet_notice
+from core.services.workbench.facts.file_source import has_extra_columns, source_rows
 
 from .file_lists import decode_code_list
 
@@ -70,7 +70,7 @@ def _decode(kind, value, field, fmt):
         if value.startswith("\\\\"):
             value = value[1:]
         if not value.strip():
-            raise ValidationError("这一格只填了空格。留空表示保持原样，要清除请填 \\N。", field=field)
+            raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=field)
     if field in MULTI_CODES:
         value = decode_code_list(value, field)
     elif field in ENUM_CODES[kind]:
@@ -85,7 +85,7 @@ def _decode(kind, value, field, fmt):
 
 def _parse(kind, number, values, errors, fields, fmt, readonly):
     parsed, issues = {}, []
-    if len(values) > len(fields) and any(v is not None and v != "" for v in values[len(fields):]):
+    if has_extra_columns(values, errors, len(fields)):
         issues.append({"row": number, "field": "columns", "code": "invalid_input", "message": "这一行的列数比表头多，多出来的内容没有导入。请删掉多余的列。"})
     for index, field in enumerate(fields):
         value = values[index] if index < len(values) else None

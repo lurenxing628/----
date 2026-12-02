@@ -13,8 +13,7 @@ function displayValue(key, value) {
 function create(kind) {
   if (!C.own(labels, kind)) throw failure('不支持这类关联资料的文件操作。');
   const label = labels[kind];
-  // 勾选的是人员，一个人可能有多台设备，导出行数本来就不等于勾选条数。
-  const shared = M.create(kind, label, { rowsMatchSelection: false });
+  const shared = M.create(kind, label);
   return {
     ...shared,
     displayValue,

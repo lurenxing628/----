@@ -8,7 +8,7 @@ from core.errors import ValidationError
 from core.models.workbench_action_values import UPSERT_IMPORT_MODES
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import public_action_row, resource_scope_request, wire_resource_scope
-from core.models.workbench_resource_file import INSTRUCTIONS, TEMPLATE_VERSION, public_columns
+from core.models.workbench_resource_file import INSTRUCTIONS, public_columns
 from core.models.workbench_table_descriptor import FILE_FORMATS
 from core.shared.key_sets import keys_conform
 from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token
@@ -23,7 +23,12 @@ from .request_json import (
     rejecter,
     single_value_arguments,
 )
-from .write_context import preview_write_context, retain_action_preview
+from .write_context import (
+    AdmittedPreviewToken,
+    preview_write_context,
+    retain_action_preview,
+    validate_preview_confirmation,
+)
 
 PREVIEW_SCOPE = "workbench-resource-preview-v1"
 EXPORT_SCOPE = "workbench-resource-export-v1"
@@ -81,6 +86,29 @@ def resolve_context(namespace, ref, code, *, expired_message=EXPIRED_MESSAGE):
     return value.document, value.content
 
 
+def retain_export(kind, document, read_binding, *, key):
+    """Retain a resource, relation or calendar export: the three share ``EXPORT_SCOPE``, so the document and its
+    reuse key both lead with ``kind``, the family ``resolve_export`` checks before any family field is read.
+    ``read_binding`` is the list snapshot the preview checked; a calendar export retains ``None`` and resolves its
+    own read snapshot when downloaded."""
+    return retain_context(EXPORT_SCOPE, {"kind": kind, **document}, read_binding, key=(kind,) + key)
+
+
+def resolve_export(ref, kind):
+    """The export document and read binding ``ref`` retained, refused as stale when it was issued for another kind."""
+    document, read_binding = resolve_context(EXPORT_SCOPE, ref, "snapshot_stale")
+    if document["kind"] != kind:
+        raise WorkbenchCommandRejected("snapshot_stale", "这次导出的编号属于另一类记录，没有开始下载。请刷新页面后重新点「导出」。")
+    return document, read_binding
+
+
+def admit_retained_context(namespace, ref, write_token, *, expired_message=EXPIRED_MESSAGE) -> AdmittedPreviewToken:
+    """Step 0 retained-context admission: resolve once and validate write_token before prefetch or write lock."""
+    document, content = resolve_context(namespace, ref, "stale_write", expired_message=expired_message)
+    validate_preview_confirmation(write_token, ref)
+    return AdmittedPreviewToken(namespace, ref, (document, content), expired_message)
+
+
 def issue_preview(kind, preview):
     ref, expires_at = retain_action_preview(PREVIEW_SCOPE, preview)
     body = preview.as_dict()
@@ -90,12 +118,12 @@ def issue_preview(kind, preview):
     if rejected:
         context["capabilities"][action] = False
         context["blocked_reasons"] = [{"action": action, "code": "constraint_conflict", "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。"}]
-    result = {"preview_ref": ref, "expires_at": expires_at, "operation": action, "commit_policy": "atomic",
+    result = {"preview_ref": ref, "expires_at": expires_at, "operation": action,
               "summary": body["summary"], "rows": [public_action_row(row) for row in body["rows"]],
               "can_confirm": not rejected, "write_context": context, "columns": public_columns(kind)}
     if action.endswith(".import"):
         result.update({key: body["request"][key] for key in ("actual_source_ref", "format", "mode")})
-        result.update(template_version=TEMPLATE_VERSION, instructions=INSTRUCTIONS[kind])
+        result["instructions"] = INSTRUCTIONS[kind]
         if kind == "op_type":
             result["category"] = body["request"]["category"]
     else:
@@ -103,7 +131,7 @@ def issue_preview(kind, preview):
     return result
 
 
-def issue_file_preview(preview, *, columns, instructions, template_version):
+def issue_file_preview(preview, *, columns, instructions):
     """导入预检的公开响应。关联资料与日历文件家族共用；资源家族的 issue_preview 还要兼顾批量删除，不并进来。"""
     ref, expires_at = retain_action_preview(PREVIEW_SCOPE, preview)
     body = preview.as_dict()
@@ -114,12 +142,12 @@ def issue_file_preview(preview, *, columns, instructions, template_version):
         context["capabilities"][action] = False
         context["blocked_reasons"] = [{"action": action, "code": "constraint_conflict",
                                        "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。"}]
-    return {"preview_ref": ref, "expires_at": expires_at, "operation": action, "commit_policy": "atomic",
+    return {"preview_ref": ref, "expires_at": expires_at, "operation": action,
             "summary": body["summary"], "rows": [public_action_row(row) for row in body["rows"]],
             "can_confirm": not rejected, "write_context": context, "columns": columns,
             "scope": body["request"]["scope"], "actual_source_ref": body["request"]["actual_source_ref"],
             "format": body["request"]["format"], "mode": body["request"]["mode"],
-            "template_version": template_version, "instructions": instructions}
+            "instructions": instructions}
 
 
 def upload_body():

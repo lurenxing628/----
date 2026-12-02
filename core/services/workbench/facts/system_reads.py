@@ -15,9 +15,12 @@ from data.repositories.operation_log_repo import OperationLogRepository
 from .system_redaction import public_system_text
 
 
-def backup_signature(path):
-    info = stat_regular_file(path)
+def backup_file_signature(info: os.stat_result):
     return {"size": info.st_size, "mtime_ns": info.st_mtime_ns, "inode": info.st_ino, "device": info.st_dev}
+
+
+def backup_signature(path):
+    return backup_file_signature(stat_regular_file(path))
 
 
 def backup_records(directory):
@@ -38,7 +41,6 @@ def backup_records(directory):
         rows.append({"key": canonical_json(["backup_file", name, signature]), "filename": name,
                      "time": datetime.fromtimestamp(signature["mtime_ns"] / 1e9).strftime("%Y-%m-%dT%H:%M:%S"),
                      "size_bytes": signature["size"], "type": kind, "status": "unverified",
-                     "file_exists": True, "verification_state": "not_checked", "last_run_result": None,
                      "summary": name, "body": "这里只读了文件的基本信息，没有做完整性检查。", "_signature": signature})
     return rows, issues
 

@@ -9,7 +9,7 @@ from core.models.workbench_load_limits import MAX_RUN_RECORD_TASKS
 from core.models.workbench_run_candidate import reference
 from core.shared.strict_parse import is_exact_non_negative_number, is_stored_number
 
-from .candidate_values import bounded_size, corrupt, number
+from .candidate_values import bounded_size, corrupt
 
 _HOURS = ("setup_standard_hours", "processing_standard_hours", "required_standard_hours", "external_cycle_days")
 _QUANTITIES = ("target_quantity", "remaining_quantity", "execution_target_quantity")
@@ -66,15 +66,12 @@ def saved_operation_efforts(record, *, identities=None, on_corrupt: Callable[[],
 
 def archived_standard_effort(operation, execution):
     """Keep the existing standard/AJ-target projection distinct from runtime work."""
-    gaps = []
-    setup = number(operation.get("setup_hours"), "setup_hours", gaps)
-    unit = number(operation.get("unit_hours"), "unit_hours", gaps)
-    setup_number = int(setup) if isinstance(setup, str) else setup
-    unit_number = int(unit) if isinstance(unit, str) else unit
+    raw_setup, raw_unit = operation.get("setup_hours"), operation.get("unit_hours")
+    setup = raw_setup if is_exact_non_negative_number(raw_setup) else None
+    unit = raw_unit if is_exact_non_negative_number(raw_unit) else None
     target = execution.get("target_quantity")
     internal = operation.get("source") == SourceType.INTERNAL.value
-    total = (setup_number + unit_number * target
-             if internal and setup_number is not None and unit_number is not None and type(target) is int else None)
+    total = setup + unit * target if internal and setup is not None and unit is not None and type(target) is int else None
     return {"basis": "archived_operation_standard", "setup_standard_hours": setup if internal else None,
             "unit_standard_hours": unit if internal else None, "target_quantity": target, "remaining_quantity": execution.get("remaining_quantity"),
             "standard_total_hours": total, "state": "complete" if total is not None else "not_applicable" if not internal else "unavailable",

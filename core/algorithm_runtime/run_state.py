@@ -72,12 +72,12 @@ class ScheduleRunState:
         self.results.append(result)
         self.seed_count += 1
         self.advance_batch(result.batch_id, result.end_time)
-        self._record_internal_usage(result, seed_mode=True, occupancies=occupancies)
+        self._record_internal_usage(seed_mode=True, occupancies=occupancies)
 
     def record_dispatch_success(self, result: ScheduleResult) -> None:
         self.results.append(result)
         self.advance_batch(result.batch_id, result.end_time)
-        self._record_internal_usage(result, seed_mode=False, occupancies=project_internal_occupancies(result))
+        self._record_internal_usage(seed_mode=False, occupancies=project_internal_occupancies(result))
         self.last_op_type_by_machine.complete(result.op_id)
 
     def record_dispatch_failure(
@@ -152,7 +152,6 @@ class ScheduleRunState:
 
     def _record_internal_usage(
         self,
-        result: ScheduleResult,
         *,
         seed_mode: bool,
         occupancies: Tuple[ResourceOccupancy, ...],
@@ -171,7 +170,6 @@ class ScheduleRunState:
                 last_op_type_by_machine=self.last_op_type_by_machine,
                 machine_id=occ.machine_id,
                 end_time=occ.end_time,
-                op_type_name=result.op_type_name,
                 seed_mode=seed_mode,
                 start_time=occ.start_time,
                 op_id=occ.op_id,

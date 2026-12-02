@@ -4,12 +4,18 @@ import io
 import os
 import sys
 import tempfile
+from contextlib import suppress
 from functools import lru_cache
-from typing import Any, BinaryIO, Dict, List, Optional, cast
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, cast
 
-from core.services.common.excel_templates import ensure_xlsx_cell_length, sanitize_export_cell
+from core.services.common.excel_templates import (
+    mark_xlsx_text_cell,
+    preserve_xlsx_archive_carriage_returns,
+    validate_xlsx_cell,
+)
 from core.services.report.utilization import utilization_availability_note, utilization_percent
-from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE
+from core.services.workbench.facts.bounded_export_stream import save_workbook_archive
+from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
 
 @lru_cache(maxsize=None)
@@ -32,27 +38,22 @@ def _auto_width(ws) -> None:
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max(content_width + 2, 12), 36)
 
 
-def _xlsx_cell(value: Any) -> Any:
-    return ensure_xlsx_cell_length(sanitize_export_cell(value))
-
-
-def _xlsx_identity_cell(value: Any) -> Any:
-    if isinstance(value, str):
-        value = ILLEGAL_XML_CHARS_RE.sub("", value)
-    return ensure_xlsx_cell_length(value)
-
-
 def _append_row(ws, values: List[Any]) -> None:
-    ws.append([_xlsx_cell(v) for v in values])
+    checked = [validate_xlsx_cell(v) for v in values]
+    ws.append(checked)
+    row_idx = ws.max_row
+    for col_idx, value in enumerate(checked, 1):
+        mark_xlsx_text_cell(ws.cell(row_idx, col_idx), value)
 
 
-def append_write_only_row(ws, values: List[Any], *, is_header: bool = False) -> None:
+def append_write_only_row(ws, values: Sequence[Any], *, is_header: bool = False) -> None:
     from openpyxl.cell import WriteOnlyCell
 
     bold, header_alignment, body_alignment = _cell_styles()
     row_cells: List[Any] = []
     for value in values:
-        cell = WriteOnlyCell(ws, value=_xlsx_cell(value))
+        checked = validate_xlsx_cell(value)
+        cell = mark_xlsx_text_cell(WriteOnlyCell(ws, value=checked), checked)
         if is_header:
             cell.font = bold
             cell.alignment = header_alignment
@@ -74,10 +75,27 @@ def _format_sheet(ws) -> None:
     _auto_width(ws)
 
 
-def _make_output_buffer(*, write_only: bool) -> BinaryIO:
+def _save_workbook_buffer(wb, *, write_only: bool) -> BinaryIO:
     if write_only:
-        return cast(BinaryIO, tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b"))
-    return io.BytesIO()
+        for sheet in wb.worksheets:
+            preserve_carriage_returns(sheet)
+        buf = cast(BinaryIO, tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b"))
+        try:
+            save_workbook_archive(wb, buf)
+        except BaseException:
+            with suppress(OSError):
+                buf.close()
+            raise
+        buf.seek(0)
+        return buf
+    buf = io.BytesIO()
+    wb.save(buf)
+    raw = buf.getvalue()
+    patched = preserve_xlsx_archive_carriage_returns(raw)
+    if patched is not raw:
+        return io.BytesIO(patched)
+    buf.seek(0)
+    return buf
 
 
 def close_workbook(wb, *, saved: bool = False) -> None:
@@ -87,17 +105,18 @@ def close_workbook(wb, *, saved: bool = False) -> None:
         for sheet in wb._sheets:
             writer = sheet._writer
             if writer is not None:
-                if sheet._rows is not None:
+                if not sheet.closed:
+                    if sheet._rows is not None:
+                        try:
+                            sheet._rows.close()
+                        except Exception as exc:
+                            if cleanup_error is None:
+                                cleanup_error = exc
                     try:
-                        sheet._rows.close()
+                        writer.close()
                     except Exception as exc:
                         if cleanup_error is None:
                             cleanup_error = exc
-                try:
-                    writer.close()
-                except Exception as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
                 try:
                     if os.path.exists(writer.out):
                         writer.cleanup()
@@ -129,40 +148,19 @@ _EXECUTION_REVIEW_HEADERS = [
 ]
 
 
-# 摘要区里必须按原文落格、不能被 Excel 当公式的编号行标签；workbench 导出器从这里取，保证单一来源。
-SUMMARY_IDENTITY_LABELS = ("计划编号", "数据版本编号")
-
-
-def append_summary_row(ws, values: List[Any], *, write_only: bool) -> None:
-    if len(values) == 2 and values[0] in SUMMARY_IDENTITY_LABELS:
-        from openpyxl.cell import WriteOnlyCell
-
-        body_alignment = _cell_styles()[2]
-        cells = [WriteOnlyCell(ws, value=_xlsx_cell(values[0])),
-                 WriteOnlyCell(ws, value=_xlsx_identity_cell(values[1]))]
-        cells[1].data_type = "s"
-        for cell in cells:
-            cell.alignment = body_alignment
-        ws.append(cells)
-    elif write_only:
-        append_write_only_row(ws, values)
-    else:
-        _append_row(ws, values)
-
-
 def _append_summary_sheet(wb, summary_rows: List[List[Any]], *, write_only: bool) -> None:
     if write_only:
         ws = wb.create_sheet("查询摘要")
         append_write_only_row(ws, ["项目", "内容"], is_header=True)
         for row in summary_rows:
-            append_summary_row(ws, row, write_only=True)
+            append_write_only_row(ws, row)
         return
 
     ws = wb.worksheets[0]
     ws.title = "查询摘要"
     _append_row(ws, ["项目", "内容"])
     for row in summary_rows:
-        append_summary_row(ws, row, write_only=False)
+        _append_row(ws, row)
     ws.freeze_panes = "A2"
     ws.column_dimensions["A"].width = 18
     ws.column_dimensions["B"].width = 42
@@ -189,7 +187,6 @@ def export_overdue_xlsx(
         if write_only:
             append_write_only_row(ws, _OVERDUE_HEADERS, is_header=True)
         else:
-            ws.title = "超期清单"
             _append_row(ws, _OVERDUE_HEADERS)
         append = append_write_only_row if write_only else _append_row
         for item in items:
@@ -200,10 +197,8 @@ def export_overdue_xlsx(
         if not write_only:
             _format_sheet(ws)
 
-        buf = _make_output_buffer(write_only=write_only)
-        wb.save(buf)
+        buf = _save_workbook_buffer(wb, write_only=write_only)
         saved = True
-        buf.seek(0)
         return buf
     finally:
         close_workbook(wb, saved=saved)
@@ -227,7 +222,6 @@ def export_utilization_xlsx(
             ("operator", "人员负荷", ["工号", "姓名"], operators),
         ):
             sheet = wb.create_sheet(title)
-            sheet.title = title
             header = labels + ["班表内占用(小时)", "任务数", "可用工时(小时)", "整窗占用率(%)",
                                "累计负荷(小时)", "重叠负荷(小时)", "班表外占用(小时)", "计算方式版本", "计算说明"]
             if write_only:
@@ -245,10 +239,8 @@ def export_utilization_xlsx(
                     _append_row(sheet, values)
             if not write_only:
                 _format_sheet(sheet)
-        buf = _make_output_buffer(write_only=write_only)
-        wb.save(buf)
+        buf = _save_workbook_buffer(wb, write_only=write_only)
         saved = True
-        buf.seek(0)
         return buf
     finally:
         close_workbook(wb, saved=saved)
@@ -271,7 +263,6 @@ def export_downtime_impact_xlsx(
         if write_only:
             append_write_only_row(ws, header, is_header=True)
         else:
-            ws.title = "停机影响"
             _append_row(ws, header)
         append = append_write_only_row if write_only else _append_row
         for row in machines:
@@ -281,10 +272,8 @@ def export_downtime_impact_xlsx(
         if not write_only:
             _format_sheet(ws)
 
-        buf = _make_output_buffer(write_only=write_only)
-        wb.save(buf)
+        buf = _save_workbook_buffer(wb, write_only=write_only)
         saved = True
-        buf.seek(0)
         return buf
     finally:
         close_workbook(wb, saved=saved)
@@ -313,10 +302,8 @@ def export_execution_review_xlsx(
             for row in rows:
                 append_write_only_row(ws, _execution_review_values(row))
 
-        buf = _make_output_buffer(write_only=write_only)
-        wb.save(buf)
+        buf = _save_workbook_buffer(wb, write_only=write_only)
         saved = True
-        buf.seek(0)
         return buf
     finally:
         close_workbook(wb, saved=saved)

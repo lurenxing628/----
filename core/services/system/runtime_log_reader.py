@@ -17,7 +17,7 @@ import os
 import re
 from typing import BinaryIO, List, Literal, Tuple, TypedDict, Union, overload
 
-from core.infrastructure.safe_files import open_fixed_file_for_read_binary
+from core.infrastructure.safe_files import open_fixed_file_for_read_binary_with_stat
 
 # 页面白名单：只认三个固定文件名，严格相等匹配（目录遍历红线）
 LOG_FILE_CHOICES = ("aps_error.log", "aps.log", "launcher.log")
@@ -85,15 +85,14 @@ def read_log_entries_tail(
     文件不存在抛 FileNotFoundError，供调用方区分 missing/empty。
     IO 失败抛 OSError，由路由层明示。
 
-    统一安全打开拒绝软链接和非普通文件，并核对实际打开的文件；
+    统一安全打开仅允许普通文件，并核对实际打开的文件；
     调用方从这一次打开区分 missing、empty 和 error。
     """
-    f = open_fixed_file_for_read_binary(log_path)
+    f, origin = open_fixed_file_for_read_binary_with_stat(log_path)
     with f:
-        origin = os.fstat(f.fileno()) if include_origin else None
         regions = _scan_tail_regions(f, max_entries)
     entries = [_build_entry(region) for region in regions]
-    if origin is not None:
+    if include_origin:
         entries_with_origin: List[LogEntryWithOrigin] = [
             {**entry, "_origin": {"device": origin.st_dev, "inode": origin.st_ino, "offset": region[-1]}}
             for entry, region in zip(entries, regions)

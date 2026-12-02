@@ -7,26 +7,15 @@ from typing import Any, Dict, Tuple, cast
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.errors import ValidationError
 from core.models.batch import Batch
-
-
-def operation_quantity(op: OpForScheduleAlgo, batch: Batch) -> int:
-    piece = op.piece_id
-    if piece is None:
-        return batch.quantity
-    if type(piece) is not str or not piece or piece.strip() != piece:
-        raise ValidationError("Piece identity must be canonical.", field="piece_id")
-    quantity = batch.quantity
-    if type(quantity) is not int or not 0 < quantity < (1 << 53):
-        raise ValidationError("A piece requires an explicit positive batch quantity.", field="quantity")
-    return 1
+from core.models.target_quantity import target_quantity
 
 
 def operation_batch(op: OpForScheduleAlgo, batch: Batch) -> Batch:
-    qty = operation_quantity(op, batch)
+    """排槽用的批次：整批工序原样用批次，分件工序换成数量为每件目标量的副本。"""
     if op.piece_id is None:
         return batch
     work = copy(batch)
-    work.quantity = qty
+    work.quantity = target_quantity(op.piece_id, batch.quantity)[1]
     return work
 
 

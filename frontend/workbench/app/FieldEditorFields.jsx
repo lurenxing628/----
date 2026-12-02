@@ -3,10 +3,11 @@ import C from './FieldContract.js';
 import { Button } from './FieldControls.jsx';
 import ResourceControls from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import { parseDecimalText } from './shared/contract/kit.js';
 
 function FieldEditorFields({ task, record, action, draft, suggestions, disabled, first, change, error }) {
   const Field = ResourceControls.Field;
-  const readonly = key => disabled || action === 'supplement' && record[key] != null && record[key] !== '';
+  const readonly = key => disabled || C.fieldReadonly(task, record, action, key);
   const original = React.useMemo(() => record ? {
     relationships: {
       actual_machine_ref: record.actual_machine_ref,
@@ -17,7 +18,7 @@ function FieldEditorFields({ task, record, action, draft, suggestions, disabled,
   } : null, [record]);
   const choices = (key, label, kind) => <ResourceControls.Choice field={{ key, label, kind }} value={draft[key]} disabled={readonly(key)} error={error}
     original={original} onChange={value => change(key, value)} />;
-  const amount = value => value !== '' && Number.isFinite(Number(value)) ? Number(value) : null;
+  const amount = value => parseDecimalText(value);
   const quantity = amount(draft.completed_quantity), effectiveHours = amount(draft.effective_processing_hours);
   const previousQuantity = record ? Number(record.completed_quantity) : 0;
   const cumulative = quantity === null || !Number.isSafeInteger(quantity) || quantity < 0 || task.execution.known_completed_quantity === null ? null
@@ -28,9 +29,8 @@ function FieldEditorFields({ task, record, action, draft, suggestions, disabled,
   // Span and difference are checked against entered hours; keep up to three decimals instead of a one-decimal summary.
   const hours = value => WorkbenchFormat.hours(value, { digits: 3, trim: true });
   const timeHints = Object.keys(suggestions).length > 0, reasonLabel = action === 'supplement' ? '补齐原因' : '更正原因';
-  // 外协不占本厂设备和人员，不提供选择；旧记录里已填的仍显示，方便用「更正」清除（写入仍以服务端校验为准）。
-  const external = task.source === 'external', held = key => !!draft[key] || !!(record && record[key]);
-  const resourceShown = key => !external || held(key);
+  // 外协不占本厂设备和人员，不提供实际设备与人员选择。
+  const external = task.source === 'external';
   const quantityReadonly = readonly('completed_quantity');
   return <><div className="field-entry-grid">
     <section><h4>产出数量</h4><Field label="本次完成数量" path="completed_quantity" error={error}><input ref={first} type="number" min="0" step="1" aria-label="本次完成数量" value={draft.completed_quantity} disabled={quantityReadonly} onChange={event => change('completed_quantity', event.target.value)} /></Field>
@@ -47,10 +47,8 @@ function FieldEditorFields({ task, record, action, draft, suggestions, disabled,
       <p className={'field-note' + (difference !== null && difference < 0 ? ' field-hours-warning' : '')}>工时差额 <output aria-label="工时差额">{hours(difference)}</output></p></section>
   </div>
   <details open={action !== 'create'}><summary>{external ? '' : '实际设备 / 人员 / '}备注{record ? ' / 原因' : ''}</summary><div className="field-extra">
-    {external && <p className="field-note" role="note">{held('actual_machine_ref') || held('actual_operator_ref')
-      ? '外协工序不占用本厂设备和人员，实际设备、实际人员要留空；原记录已填的请用「更正」清除。跟进人请填在经办人里。'
-      : '外协工序不占用本厂设备和人员，不用填实际设备和人员；跟进人请填在经办人里。'}</p>}
-    {resourceShown('actual_machine_ref') && choices('actual_machine_ref', '实际设备', 'machine')}{resourceShown('actual_operator_ref') && choices('actual_operator_ref', '实际人员', 'operator')}
+    {external && <p className="field-note" role="note">外协工序不占用本厂设备和人员，不用填实际设备和人员；跟进人请填在经办人里。</p>}
+    {!external && <>{choices('actual_machine_ref', '实际设备', 'machine')}{choices('actual_operator_ref', '实际人员', 'operator')}</>}
     <Field label="作业备注" path="remark" error={error}><textarea aria-label="作业备注" value={draft.remark} disabled={readonly('remark')} onChange={event => change('remark', event.target.value)} /></Field>
     {record && <Field label={reasonLabel} path="reason" error={error} required><textarea required aria-label={reasonLabel} value={draft.reason} disabled={disabled} onChange={event => change('reason', event.target.value)} /></Field>}
     <Field label="经办人" path="declared_operator" error={error}><input aria-label="经办人" value={draft.declared_operator} disabled={disabled} onChange={event => change('declared_operator', event.target.value)} /></Field>

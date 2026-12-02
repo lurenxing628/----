@@ -26,7 +26,8 @@ class SchedulingPreferencesService:
         self.repo = SystemConfigRepository(conn, logger)
 
     def snapshot(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        present, stored = self.repo.get_value_with_presence(SCHEDULING_PREFERENCES_KEY)
+        stored = self.repo.get_value(SCHEDULING_PREFERENCES_KEY)
+        present = stored is not None
         state = {"present": present, "stored": stored}
         if not present:
             return {"input": None}, state
@@ -43,12 +44,12 @@ class SchedulingPreferencesService:
             raise WorkbenchCommandRejected("scheduling_preferences_invalid", "保存的排产范围或条件无法读取，请联系维护人员核对。", 409) from exc
         return {"input": normalized}, state
 
-    def save(self, value, *, request_key, validate_context):
+    def save(self, value, *, request_key, admit_context):
         normalized = normalize_preflight_input(value)
 
-        def guard():
+        def guard(ticket):
             before, state = self.snapshot()
-            validate_context(SCHEDULING_PREFERENCES_SUBJECT, SCHEDULING_PREFERENCES_ACTION, state)
+            ticket.confirm(state)
             return before
 
         def mutate(before):
@@ -62,6 +63,11 @@ class SchedulingPreferencesService:
             return WorkbenchCommandOutcome("committed", {"input": normalized, "audit_persisted": True})
 
         return WorkbenchCommandService(self.conn, self.logger).execute(
-            request_key=request_key, action=SCHEDULING_PREFERENCES_ACTION,
-            context_ref=SCHEDULING_PREFERENCES_SUBJECT, normalized_input=normalized,
-            guard=guard, mutate=mutate)
+            request_key=request_key,
+            action=SCHEDULING_PREFERENCES_ACTION,
+            context_ref=SCHEDULING_PREFERENCES_SUBJECT,
+            normalized_input=normalized,
+            admit_ticket=lambda: admit_context(SCHEDULING_PREFERENCES_SUBJECT, SCHEDULING_PREFERENCES_ACTION),
+            guard=guard,
+            mutate=mutate,
+        )

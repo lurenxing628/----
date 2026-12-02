@@ -1,29 +1,36 @@
-"""Shared SQLite integrity checks for backup creation and restoration."""
+"""Shared SQLite integrity checks for backup creation and database file admission (restore and delivery)."""
 
 from __future__ import annotations
 
-import logging
+import sqlite3
 
 
 class BackupIntegrityError(RuntimeError):
-    """备份/恢复源文件损坏、缺少业务表，或完整性校验无法执行。"""
+    """备份或待准入的数据库文件损坏、缺少业务表，或完整性校验无法执行。"""
 
 
-def run_sqlite_integrity_check(conn, *, logger: logging.Logger, check_label: str, execute_failed_hint: str) -> None:
-    """在同一连接校验 SQLite 完整性与业务表；失败抛出 BackupIntegrityError。"""
+class BackupVersionIncompatibleError(BackupIntegrityError):
+    """备份或待准入的数据库文件物理完整但 SchemaVersion 与当前程序版本不兼容。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        actual_version: int,
+        expected_version: int,
+        mismatch_kind: str,
+    ) -> None:
+        super().__init__(message)
+        self.actual_version = actual_version
+        self.expected_version = expected_version
+        self.mismatch_kind = mismatch_kind
+
+
+def run_sqlite_integrity_check(conn, *, check_label: str, execute_failed_hint: str) -> None:
+    """在同一连接执行 PRAGMA integrity_check 校验物理完整性；失败只抛 BackupIntegrityError，日志由调用方在自己的失败出口记一次。"""
     try:
         rows = conn.execute("PRAGMA integrity_check").fetchall()
-        has_user_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name <> 'SchemaVersion' AND name NOT LIKE 'sqlite_%' LIMIT 1"
-        ).fetchone()
-    except Exception as e:
-        logger.error(f"{check_label}执行失败：{e}")
+    except sqlite3.Error as e:
         raise BackupIntegrityError(f"{check_label}执行失败（{execute_failed_hint}）：{e}") from e
-    msg0 = str(rows[0][0] if rows else "").strip().lower()
-    if msg0 != "ok":
-        logger.error(f"{check_label}未通过：{rows}")
+    if rows != [("ok",)]:
         raise BackupIntegrityError(f"{check_label}失败：{rows}")
-    if has_user_table is None:
-        message = f"{check_label}失败：空数据库或缺少业务表"
-        logger.error(message)
-        raise BackupIntegrityError(message)

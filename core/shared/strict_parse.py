@@ -1,8 +1,7 @@
 """Strict admission of stored and submitted values, and the one wire encoding of integers.
 
 Admission decides what a value means (identity, count, instant, cycle, finite number) and never coerces;
-``wire_int`` is the only place that turns an integer beyond the JavaScript safe range into text, and
-``wire_sequence`` applies it to stored operation sequences that their readers diagnose instead of admit.
+``wire_int`` is the only place that turns an integer beyond the JavaScript safe range into text.
 """
 
 from __future__ import annotations
@@ -35,24 +34,17 @@ def wire_int(value: int) -> Union[int, str]:
     return value if -JS_SAFE_INT_MAX <= value <= JS_SAFE_INT_MAX else str(value)
 
 
-def wire_sequence(value: Any) -> Union[int, str]:
-    """A stored operation sequence (PartOperations / BatchOperations / ExternalGroups / BatchExternalContexts, INTEGER
-    columns without a typeof CHECK) as shown: wire_int for an int; text or real the column kept stays visible as its
-    text, beside the reader's own invalid-sequence issue, so the page still opens and template sync can replace it."""
-    return wire_int(value) if type(value) is int else str(value)
-
-
 def is_blank_input(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value.strip() == "")
 
 
 # A stored integer is admitted by what it means, never by one catch-all rule:
-#   identity, version, sequence -> is_exact_positive_int                 1..2**63-1
-#   one entry's count/quantity  -> is_stored_number(value, integer=True)  0..2**53-1
-#   instant in microseconds     -> is_stored_time_us                      signed, TIME_US_MIN..TIME_US_MAX
-# An external cycle in natural days -> is_external_days                    (0, EXTERNAL_DAYS_MAX], int or float
-# Table columns typed by enums.time_us_check / count_check / external_days_check hold these same ranges; their
-# readers do not re-check.
+#   identity, version           -> is_exact_positive_int                              1..2**63-1
+#   operation/group sequence    -> is_stored_number(value, integer=True, positive=True) 1..2**53-1
+#   one entry's count/quantity  -> is_stored_number(value, integer=True)              0..2**53-1
+# An external cycle in natural days -> is_external_days                               (0, EXTERNAL_DAYS_MAX], int or float
+# Table columns typed by enums.positive_count_check / time_us_check / count_check / external_days_check hold these same
+# ranges; their readers do not re-check.
 
 
 def is_exact_positive_int(value: Any) -> bool:
@@ -60,19 +52,8 @@ def is_exact_positive_int(value: Any) -> bool:
     return type(value) is int and 0 < value <= _INT64_MAX
 
 
-def is_stored_time_us(value: Any) -> bool:
-    """A stored factory-local instant (``local_datetime.datetime_to_us``): an exact int (no bool, text or float)
-    that a datetime can hold. Negative, zero and beyond 2**53-1 are ordinary instants."""
-    return type(value) is int and TIME_US_MIN <= value <= TIME_US_MAX
-
-
 # Shared numeric rules. Callers keep their own exception type, message and error code; these only decide
 # what counts as an integer or a finite number (a bool is neither).
-
-
-def is_number(value: Any) -> bool:
-    """An int or float that is not a bool."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def finite_float(value: Any) -> Optional[float]:
@@ -265,12 +246,6 @@ def parse_required_float(
     if is_blank_input(value):
         _raise_blank_required(field)
     return _ensure_min_float(_parse_finite_float(value, field=field), field=field, min_value=min_value, min_inclusive=min_inclusive)
-
-
-def parse_optional_float(value: Any, *, field: str) -> Optional[float]:
-    if is_blank_input(value):
-        return None
-    return _parse_finite_float(value, field=field)
 
 
 def parse_required_int(

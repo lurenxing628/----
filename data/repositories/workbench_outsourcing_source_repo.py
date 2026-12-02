@@ -19,30 +19,50 @@ SOURCE_TABLES = {
 
 _EXTERNAL_OP_ORDER = "o.batch_id COLLATE NOCASE, o.piece_id COLLATE NOCASE, o.seq, o.id"
 
-_TARGET_IDENTITY_SELECT = (
-    "SELECT r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, "
-    "b.ref AS batch_ref, s.ref AS supplier_ref, m.outsourcing_ref, "
-    "h.batch_ref AS receipt_batch_ref, h.supplier_ref AS receipt_supplier_ref "
-    "FROM BatchOperations o "
-    "LEFT JOIN WorkbenchPlanSourceRefs r ON r.kind='operation' AND r.active=1 AND r.source_key=CAST(o.id AS TEXT) "
-    "LEFT JOIN WorkbenchEntityRefs b ON b.kind='batch' AND b.active=1 AND b.entity_key=o.batch_id "
-    "LEFT JOIN WorkbenchEntityRefs s ON s.kind='supplier' AND s.active=1 AND s.entity_key=o.supplier_id "
+_TARGET_ROW_COLUMNS = (
+    "r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, "
+    "o.batch_id, batch.part_name AS batch_part_name, b.ref AS batch_ref, "
+    "part.part_no, part.part_name, p.ref AS part_ref, "
+    "o.supplier_id, supplier.name AS supplier_name, s.ref AS supplier_ref, "
+    "m.outsourcing_ref"
+)
+
+_TARGET_ROW_JOINS = (
+    "CROSS JOIN Batches batch ON batch.batch_id=o.batch_id "
+    "CROSS JOIN WorkbenchEntityRefs b ON b.kind='batch' AND b.active=1 AND b.entity_key=batch.batch_id "
+    "CROSS JOIN Parts part ON part.part_no=batch.part_no "
+    "CROSS JOIN WorkbenchEntityRefs p ON p.kind='part' AND p.active=1 AND p.entity_key=part.part_no "
+    "LEFT JOIN Suppliers supplier ON supplier.supplier_id=o.supplier_id "
+    "LEFT JOIN WorkbenchEntityRefs s ON s.kind='supplier' AND s.active=1 AND s.entity_key=supplier.supplier_id "
     "LEFT JOIN WorkbenchOutsourcingMembers m ON m.operation_ref=r.ref "
-    "LEFT JOIN WorkbenchOutsourcingReceipts h ON h.outsourcing_ref=m.outsourcing_ref "
+)
+
+_TARGET_IDENTITY_SELECT = (
+    "SELECT " + _TARGET_ROW_COLUMNS + " "
+    "FROM BatchOperations o "
+    "CROSS JOIN WorkbenchPlanSourceRefs r ON r.active=1 AND r.source_key=CAST(o.id AS TEXT) "
+    + _TARGET_ROW_JOINS
+)
+
+_CHECKED_OPERATION_SELECT = (
+    "SELECT o.source, " + _TARGET_ROW_COLUMNS + " "
+    "FROM WorkbenchPlanSourceRefs r "
+    "CROSS JOIN BatchOperations o ON o.id=CAST(r.source_key AS INTEGER) "
+    + _TARGET_ROW_JOINS
 )
 
 _TARGET_SEARCH_JOINS = (
-    "LEFT JOIN Batches batch ON batch.batch_id=o.batch_id "
-    "LEFT JOIN Parts part ON part.part_no=batch.part_no "
+    "CROSS JOIN Batches batch ON batch.batch_id=o.batch_id "
+    "CROSS JOIN Parts part ON part.part_no=batch.part_no "
     "LEFT JOIN Suppliers supplier ON supplier.supplier_id=o.supplier_id "
 )
 
 _TARGET_SEARCH_PREDICATE = (
     "AND ("
-    "instr(lower(COALESCE(o.op_code,'')),lower(?))>0 OR "
-    "instr(lower(COALESCE(o.op_type_name,'')),lower(?))>0 OR "
-    "instr(lower(COALESCE(o.batch_id,'')),lower(?))>0 OR "
-    "instr(lower(COALESCE(batch.part_no,'')),lower(?))>0 OR "
+    "instr(lower(o.op_code),lower(?))>0 OR "
+    "instr(lower(o.op_type_name),lower(?))>0 OR "
+    "instr(lower(o.batch_id),lower(?))>0 OR "
+    "instr(lower(batch.part_no),lower(?))>0 OR "
     "instr(lower(COALESCE(part.part_name,'')),lower(?))>0 OR "
     "instr(lower(COALESCE(o.supplier_id,'')),lower(?))>0 OR "
     "instr(lower(COALESCE(supplier.name,'')),lower(?))>0 OR "
@@ -50,243 +70,194 @@ _TARGET_SEARCH_PREDICATE = (
 )
 
 
-def _key(kind, value):
-    """Keep requested SQLite values distinct until the database compares them."""
-    return kind, type(value), value
-
-
-def _chunks(values, size=400):
-    for start in range(0, len(values), size):
-        yield values[start : start + size]
-
-
-def _requests(values):
-    """One bound value per requested key; the ordinal returns its original Python value."""
-    return ",".join("(" + str(index) + ",?)" for index in range(len(values)))
-
-
 class WorkbenchOutsourcingSourceFacts:
     """Exact, caller-owned source facts captured within one outsourcing transaction."""
 
-    def __init__(self, revision: int):
+    def __init__(self):
         self._entities = {}
-        self._source_rows = {}
-        self._active_refs = {}
+        self._batch_parts = {}
         self._operations = {}
         self._memberships = {}
         self._routes = {}
-        self._revision = revision
 
-    def source_row(self, kind, value):
-        return self._source_rows.get(_key(kind, value))
-
-    def entity_identity(self, ref, kind):
+    def active_entity(self, ref, kind):
         return self._entities.get((ref, kind))
 
-    def active_ref(self, kind, key):
-        return self._active_refs.get(_key(kind, key))
+    def batch_part(self, batch_ref):
+        return self._batch_parts[batch_ref]
 
-    def operation_identity(self, ref):
+    def operation(self, ref):
         return self._operations.get(ref)
 
-    def membership(self, operation_ref):
-        return self._memberships.get(operation_ref)
-
     def memberships(self, operation_refs):
-        """Stored member rows of these operations, ordered by operation ref."""
+        """Stored member rows of these already-sorted unique operation refs."""
         return [
             self._memberships[ref]
-            for ref in sorted(set(operation_refs))
+            for ref in operation_refs
             if ref in self._memberships
         ]
 
-    def plan_identity_revision(self):
-        return self._revision
-
     def route_rows(self, batch_id, piece_id):
-        return self._routes.get((batch_id, piece_id), [])
+        return self._routes[(batch_id, piece_id)]
 
-    def _entity(self, identity):
-        self._entities[(identity["ref"], identity["kind"])] = identity
-        self._active_refs[_key(identity["kind"], identity["entity_key"])] = identity["ref"]
+    def record_batch(self, identity, batch_row, part_identity, part_row):
+        self._entities[(identity["ref"], "batch")] = {"identity": identity, "row": batch_row}
+        self._batch_parts[identity["ref"]] = {"identity": part_identity, "row": part_row}
+
+    def record_supplier(self, identity, supplier_row):
+        self._entities[(identity["ref"], "supplier")] = {"identity": identity, "row": supplier_row}
+
+    def record_operation(self, identity, op_row, batch_ref):
+        self._operations[identity["ref"]] = {"identity": identity, "row": op_row, "batch_ref": batch_ref}
+
+
+_OP_COLUMNS = SOURCE_TABLES["operation"][2]
+_OP_SELECT_COLS = ",".join('+source."' + key + '" AS "op_' + key + '"' for key in _OP_COLUMNS)
+
+_CAPTURE_ENTITIES_SQL = (
+    "WITH requested(value) AS (SELECT value FROM json_each(?)) "
+    "SELECT r.ref, r.kind, r.entity_key, r.revision, r.active, "
+    '+b."batch_id" AS batch_id, +b."part_no" AS batch_part_no, +b."part_name" AS batch_part_name, '
+    "pr.ref AS part_ref, pr.entity_key AS part_entity_key, pr.revision AS part_revision, pr.active AS part_active, "
+    '+p."part_no" AS part_no, +p."part_name" AS part_name, '
+    "NULL AS supplier_id, NULL AS supplier_name "
+    "FROM requested AS j "
+    "CROSS JOIN WorkbenchEntityRefs AS r "
+    "ON r.ref = j.value AND r.active = 1 AND r.kind = 'batch' "
+    'CROSS JOIN "Batches" AS b ON b."batch_id" = r.entity_key '
+    "CROSS JOIN WorkbenchEntityRefs AS pr INDEXED BY idx_workbench_refs_active_key "
+    'ON pr.kind = \'part\' AND pr.active = 1 AND pr.entity_key = +b."part_no" '
+    'CROSS JOIN "Parts" AS p ON p."part_no" = pr.entity_key '
+    "UNION ALL "
+    "SELECT r.ref, r.kind, r.entity_key, r.revision, r.active, "
+    "NULL AS batch_id, NULL AS batch_part_no, NULL AS batch_part_name, "
+    "NULL AS part_ref, NULL AS part_entity_key, NULL AS part_revision, NULL AS part_active, "
+    "NULL AS part_no, NULL AS part_name, "
+    '+s."supplier_id" AS supplier_id, +s."name" AS supplier_name '
+    "FROM requested AS j "
+    "CROSS JOIN WorkbenchEntityRefs AS r "
+    "ON r.ref = j.value AND r.active = 1 AND r.kind = 'supplier' "
+    'CROSS JOIN "Suppliers" AS s ON s."supplier_id" = r.entity_key'
+)
+
+_CAPTURE_OPERATIONS_SQL = (
+    "SELECT r.ref, r.source_key, r.active, "
+    + _OP_SELECT_COLS
+    + ", br.ref AS op_batch_ref "
+    "FROM json_each(?) AS j "
+    "CROSS JOIN WorkbenchPlanSourceRefs AS r "
+    "ON r.ref = j.value AND r.active = 1 "
+    'CROSS JOIN "BatchOperations" AS source ON source."id" = CAST(r.source_key AS INTEGER) '
+    "CROSS JOIN WorkbenchEntityRefs AS br INDEXED BY idx_workbench_refs_active_key "
+    'ON br.kind = \'batch\' AND br.active = 1 AND br.entity_key = +source."batch_id"'
+)
 
 
 class WorkbenchOutsourcingSourceRepository:
     def __init__(self, conn):
         self.conn = conn
 
-    def source_row(self, kind, value):
-        """Stored row of the legacy source table for kind, its read columns verbatim; None when absent."""
+    def active_entity(self, ref, kind):
+        """Active entity identity and its stored source row in one joined lookup; None when absent or retired."""
         table, column, columns = SOURCE_TABLES[kind]
-        selected = ",".join('+"' + key + '" AS "' + key + '"' for key in columns)
+        selected = ",".join('+s."' + key + '" AS "src_' + key + '"' for key in columns)
         row = self.conn.execute(
-            "SELECT " + selected + ' FROM "' + table + '" WHERE "' + column + '"=?',
-            (value,),
-        ).fetchone()
-        return dict(row) if row is not None else None
-
-    def entity_identity(self, ref, kind):
-        """Active entity identity row for ref of kind; None when absent or retired."""
-        row = self.conn.execute(
-            "SELECT * FROM WorkbenchEntityRefs WHERE ref=? AND kind=? AND active=1",
+            "SELECT r.ref, r.kind, r.entity_key, r.revision, r.active, "
+            + selected
+            + ' FROM WorkbenchEntityRefs r CROSS JOIN "'
+            + table
+            + '" s ON s."'
+            + column
+            + '"=r.entity_key WHERE r.ref=? AND r.kind=? AND r.active=1',
             (ref, kind),
         ).fetchone()
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        return {
+            "identity": {key: row[key] for key in ("ref", "kind", "entity_key", "revision", "active")},
+            "row": {key: row["src_" + key] for key in columns},
+        }
 
-    def plan_identity_revision(self):
-        return self.conn.execute(
-            "SELECT revision FROM WorkbenchPlanIdentityClock WHERE singleton=1"
-        ).fetchone()[0]
-
-    def _capture_entities(self, facts, refs):
-        missing = [ref for ref, kind in refs if (ref, kind) not in facts._entities]
-        if not missing:
+    def _capture_entities(self, facts: WorkbenchOutsourcingSourceFacts, unique_refs) -> None:
+        if not unique_refs:
             return
-        rows = self.conn.execute(
-            "SELECT * FROM WorkbenchEntityRefs WHERE active=1 "
-            "AND kind IN ('batch','supplier') AND ref IN (SELECT value FROM json_each(?))",
-            (json.dumps(missing),),
-        )
-        for row in rows:
-            facts._entity(dict(row))
+        for row in self.conn.execute(_CAPTURE_ENTITIES_SQL, (json.dumps(unique_refs),)):
+            identity = {key: row[key] for key in ("ref", "kind", "entity_key", "revision", "active")}
+            if row["kind"] == "batch":
+                part_identity = {
+                    "ref": row["part_ref"],
+                    "kind": "part",
+                    "entity_key": row["part_entity_key"],
+                    "revision": row["part_revision"],
+                    "active": row["part_active"],
+                }
+                facts.record_batch(
+                    identity,
+                    {
+                        "batch_id": row["batch_id"],
+                        "part_no": row["batch_part_no"],
+                        "part_name": row["batch_part_name"],
+                    },
+                    part_identity,
+                    {
+                        "part_no": row["part_no"],
+                        "part_name": row["part_name"],
+                    },
+                )
+            else:
+                facts.record_supplier(
+                    identity,
+                    {
+                        "supplier_id": row["supplier_id"],
+                        "name": row["supplier_name"],
+                    },
+                )
 
-    def _capture_active_refs(self, facts, kind, values):
-        keys = [
-            key
-            for key in dict.fromkeys(_key(kind, value) for value in values)
-            if key not in facts._active_refs
-        ]
-        # Preserve TEXT affinity for entity_key, including non-text legacy relations.
-        for chunk in _chunks(keys):
-            raw_values = [key[2] for key in chunk]
-            rows = self.conn.execute(
-                "WITH requested(request_index,request_key) AS (VALUES "
-                + _requests(raw_values)
-                + ") "
-                "SELECT requested.request_index,r.* FROM requested JOIN WorkbenchEntityRefs r "
-                "ON r.entity_key=requested.request_key WHERE r.kind=? AND r.active=1",
-                [*raw_values, kind],
-            )
-            for key in chunk:
-                facts._active_refs[key] = None
-            for row in rows:
-                identity = dict(row)
-                index = identity.pop("request_index")
-                facts._entity(identity)
-                facts._active_refs[chunk[index]] = identity["ref"]
+    def _capture_operations(self, facts: WorkbenchOutsourcingSourceFacts, op_refs_json: str) -> None:
+        for row in self.conn.execute(_CAPTURE_OPERATIONS_SQL, (op_refs_json,)):
+            identity = {"ref": row["ref"], "source_key": row["source_key"], "active": row["active"]}
+            op_row = {col: row["op_" + col] for col in _OP_COLUMNS}
+            facts.record_operation(identity, op_row, row["op_batch_ref"])
 
-    def _capture_source_rows(self, facts, kind, values):
-        requested = {_key(kind, value): value for value in values}
-        keys = [key for key in requested if key not in facts._source_rows]
-        if not keys:
-            return
-        table, column, columns = SOURCE_TABLES[kind]
-        selected = ",".join('+source."' + key + '"' for key in columns)
-        for chunk in _chunks(keys):
-            raw_values = [key[2] for key in chunk]
-            rows = self.conn.execute(
-                "WITH requested(request_index,request_key) AS (VALUES "
-                + _requests(raw_values)
-                + ") "
-                "SELECT requested.request_index,"
-                + selected
-                + ' FROM requested JOIN "'
-                + table
-                + '" source '
-                'ON source."' + column + '"=requested.request_key',
-                raw_values,
-            )
-            for key in chunk:
-                facts._source_rows[key] = None
-            for row in rows:
-                facts._source_rows[chunk[row[0]]] = dict(zip(columns, row[1:]))
-
-    def capture(self, targets, *, entities=(), include_routes=False, revision: int):
+    def capture(self, targets, *, include_routes=False, include_memberships=False):
         """Read every dependency once for these targets in the caller's current transaction.
 
-        entities contains already-read {identity, row} pairs, such as the selected
-        batch used to limit the target query. No lookup on the result reads SQLite.
+        No lookup on the result reads SQLite.
         """
         if not self.conn.in_transaction:
             raise RuntimeError("Outsourcing source capture requires a caller-owned snapshot")
-        facts = WorkbenchOutsourcingSourceFacts(revision)
-        targets = list(targets)
-        for entity in entities:
-            identity = entity["identity"]
-            facts._entity(identity)
-            facts._source_rows[_key(identity["kind"], identity["entity_key"])] = entity["row"]
-        entity_refs = [
-            (target[kind + "_ref"], kind)
-            for target in targets
-            for kind in ("batch", "supplier")
-        ]
-        op_refs_json = json.dumps([ref for target in targets for ref in target["operation_refs"]])
-        self._capture_entities(facts, entity_refs)
-        for row in self.conn.execute(
-            "SELECT * FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND active=1 "
-            "AND ref IN (SELECT value FROM json_each(?))",
-            (op_refs_json,),
-        ):
-            facts._operations[row["ref"]] = dict(row)
-        for kind in ("batch", "supplier"):
-            self._capture_source_rows(
-                facts,
-                kind,
-                [
-                    identity["entity_key"]
-                    for (_ref, entity_kind), identity in facts._entities.items()
-                    if entity_kind == kind
-                ],
+        facts = WorkbenchOutsourcingSourceFacts()
+        unique_entity_refs = list(
+            dict.fromkeys(
+                target[key]
+                for target in targets
+                for key in ("batch_ref", "supplier_ref")
+                if target[key] is not None
             )
-        self._capture_source_rows(
-            facts,
-            "operation",
-            [identity["source_key"] for identity in facts._operations.values()],
         )
-        operation_rows = [
-            row
-            for (kind, _value_type, _value), row in facts._source_rows.items()
-            if kind == "operation" and row is not None
-        ]
-        self._capture_active_refs(facts, "batch", [row["batch_id"] for row in operation_rows])
-        batch_rows = [
-            row
-            for (kind, _value_type, _value), row in facts._source_rows.items()
-            if kind == "batch" and row is not None
-        ]
-        self._capture_active_refs(facts, "part", [row["part_no"] for row in batch_rows])
-        self._capture_source_rows(
-            facts,
-            "part",
-            [
-                identity["entity_key"]
-                for (_ref, kind), identity in facts._entities.items()
-                if kind == "part"
-            ],
-        )
-        for row in self.conn.execute(
-            "SELECT m.operation_ref, m.outsourcing_ref, r.batch_ref "
-            "FROM WorkbenchOutsourcingMembers m "
-            "JOIN WorkbenchOutsourcingReceipts r ON r.outsourcing_ref=m.outsourcing_ref "
-            "WHERE m.operation_ref IN (SELECT value FROM json_each(?))",
-            (op_refs_json,),
-        ):
-            facts._memberships[row["operation_ref"]] = {
-                "operation_ref": row["operation_ref"],
-                "outsourcing_ref": row["outsourcing_ref"],
-                "batch_ref": row["batch_ref"],
-            }
+        unique_op_refs = list(dict.fromkeys(ref for target in targets for ref in target["operation_refs"]))
+        self._capture_entities(facts, unique_entity_refs)
+        op_refs_json = json.dumps(unique_op_refs) if unique_op_refs else None
+        if op_refs_json is not None:
+            self._capture_operations(facts, op_refs_json)
+        if include_memberships and op_refs_json is not None:
+            for row in self.conn.execute(
+                "SELECT operation_ref, outsourcing_ref "
+                "FROM WorkbenchOutsourcingMembers "
+                "WHERE operation_ref IN (SELECT value FROM json_each(?))",
+                (op_refs_json,),
+            ):
+                facts._memberships[row["operation_ref"]] = {
+                    "operation_ref": row["operation_ref"],
+                    "outsourcing_ref": row["outsourcing_ref"],
+                }
         if include_routes:
             for target in targets:
                 if len(target["operation_refs"]) < 2:
                     continue
-                identity = facts.operation_identity(target["operation_refs"][0])
-                row = (
-                    facts.source_row("operation", identity["source_key"])
-                    if identity is not None
-                    else None
-                )
-                if row is not None:
+                op = facts.operation(target["operation_refs"][0])
+                if op is not None:
+                    row = op["row"]
                     key = row["batch_id"], row["piece_id"]
                     if key not in facts._routes:
                         facts._routes[key] = self.route_rows(*key)
@@ -295,9 +266,9 @@ class WorkbenchOutsourcingSourceRepository:
     def route_rows(self, batch_id, piece_id):
         """Actual operation order for one piece, including shared batch operations."""
         return [
-            dict(row)
+            row[0]
             for row in self.conn.execute(
-                "SELECT id,op_code,seq,piece_id,source,supplier_id FROM BatchOperations "
+                "SELECT id FROM BatchOperations "
                 "WHERE batch_id=? AND (? IS NULL OR piece_id IS ? OR piece_id IS NULL) ORDER BY seq,id",
                 (batch_id, piece_id, piece_id),
             )
@@ -347,17 +318,26 @@ class WorkbenchOutsourcingSourceRepository:
         ).fetchall()
         return [dict(row) for row in rows], total
 
+    def target_rows_by_operation_refs(self, operation_refs):
+        """Batch lookup of active operations by permanent operation_ref, regardless of source or page filter."""
+        if not operation_refs:
+            return {}
+        rows = self.conn.execute(
+            _CHECKED_OPERATION_SELECT
+            + "WHERE r.active=1 AND r.ref IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(operation_refs)),),
+        ).fetchall()
+        return {row["operation_ref"]: dict(row) for row in rows}
+
     def unregistered_operation_rows(self, limit: int):
         """Up to limit + 1 unregistered external operations ordered by idx_wb_outsourcing_external_ops."""
         rows = self.conn.execute(
-            "SELECT r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, "
-            "b.ref AS batch_ref, s.ref AS supplier_ref, m.outsourcing_ref, "
-            "NULL AS receipt_batch_ref, NULL AS receipt_supplier_ref "
+            "SELECT r.ref AS operation_ref, o.op_code, o.op_type_name, s.ref AS supplier_ref "
             "FROM BatchOperations o "
-            "LEFT JOIN WorkbenchPlanSourceRefs r ON r.kind='operation' AND r.active=1 AND r.source_key=CAST(o.id AS TEXT) "
+            "CROSS JOIN WorkbenchPlanSourceRefs r ON r.active=1 AND r.source_key=CAST(o.id AS TEXT) "
             "LEFT JOIN WorkbenchOutsourcingMembers m ON m.operation_ref=r.ref "
-            "LEFT JOIN WorkbenchEntityRefs b ON b.kind='batch' AND b.active=1 AND b.entity_key=o.batch_id "
-            "LEFT JOIN WorkbenchEntityRefs s ON s.kind='supplier' AND s.active=1 AND s.entity_key=o.supplier_id "
+            "LEFT JOIN Suppliers supplier ON supplier.supplier_id=o.supplier_id "
+            "LEFT JOIN WorkbenchEntityRefs s ON s.kind='supplier' AND s.active=1 AND s.entity_key=supplier.supplier_id "
             "WHERE o.source='external' AND m.outsourcing_ref IS NULL "
             "ORDER BY " + _EXTERNAL_OP_ORDER + " LIMIT ?",
             (limit + 1,),

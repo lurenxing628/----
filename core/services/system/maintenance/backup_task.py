@@ -4,7 +4,6 @@ import os
 import time
 import traceback
 from datetime import datetime
-from typing import Callable, Tuple
 
 from core.infrastructure.backup import BackupManager
 from core.infrastructure.logging import safe_log
@@ -18,25 +17,20 @@ from .telemetry import (
 )
 
 
-def maybe_run_auto_backup(
+def run_auto_backup(
     conn,
     *,
     job_repo,
     now: datetime,
-    interval_minutes: int,
     db_path: str,
     backup_dir: str,
     job_key: str,
     logger,
     op_logger,
-    is_due_fn: Callable[..., bool],
-) -> Tuple[bool, bool]:
-    if not is_due_fn(job_repo, job_key, now, interval_minutes):
-        return False, False
-
-    mgr = BackupManager(db_path=db_path, backup_dir=backup_dir, logger=logger)
+) -> bool:
     t0 = time.time()
     try:
+        mgr = BackupManager(db_path=db_path, backup_dir=backup_dir, logger=logger)
         path = mgr.backup(suffix="auto")
         filename = os.path.basename(path)
         time_cost_ms = int((time.time() - t0) * 1000)
@@ -91,7 +85,7 @@ def maybe_run_auto_backup(
             last_run_detail=job_detail,
             logger=logger,
         )
-        return True, True
+        return True
     except Exception as e:
         # B01(3)：失败留全量上下文与堆栈（不再只留一行 message），错误仍进 oplog/job_state 审计链，
         # 返回 False 供调度方（system_maintenance_service）据此跳过本轮自动清理。
@@ -122,4 +116,4 @@ def maybe_run_auto_backup(
             last_run_detail=canonical_json({"error": str(e), "time_cost_ms": time_cost_ms}),
             logger=logger,
         )
-        return True, False
+        return False

@@ -5,6 +5,7 @@ const { compile } = require('../scripts/workbench/compile.cjs');
 const { routeFetch, browser, json, envelope, failure } = require('./workbench/route_fetch.cjs');
 const { createTreeHost, walk: nodes } = require('./_support/hook_host.cjs');
 const { spawnNodeSync } = require('./_support/spawn_node.cjs');
+const { commandStub } = require('./_support/command_stub.cjs');
 const root = path.resolve(__dirname, '..'), app = path.join(root, 'frontend/workbench/app');
 
 const jsSources = [
@@ -92,6 +93,7 @@ const w = {
   CalendarDefaultsDialog: getMod('CalendarDefaultsDialog.jsx'),
   APSResourceContract: getMod('resource-contract.js'),
   kit: getMod('shared/contract/kit.js'),
+  writeBasis: getMod('shared/session/write-basis.js'),
 };
 
 function visible(node) {
@@ -189,36 +191,14 @@ assert.equal(JSON.stringify(w.APSCalendarContract.input(
   w.APSCalendarContract.switchType(w.APSCalendarContract.draft(stoppedHoliday), 'work'), stoppedHoliday).periods),
 JSON.stringify(factoryDefault), '原有时段不变也随类型一起提交');
 
-const validCalendarMonth = {
-  data: {
-    year: 2026, month: 6, time_basis: 'factory_local', default_periods: factoryDefault,
-    days: Array.from({ length: 30 }, (_, i) => ({
-      ...calendarDayDto(i + 1),
-      date: '2026-06-' + String(i + 1).padStart(2, '0'),
-      day: i + 1,
-      weekday: i % 7,
-      is_weekend: i % 7 >= 5
-    })),
-    cells: Array.from({ length: 30 }, (_, i) => ({
-      ...calendarDayDto(i + 1),
-      date: '2026-06-' + String(i + 1).padStart(2, '0'),
-      day: i + 1,
-      weekday: i % 7,
-      is_weekend: i % 7 >= 5
-    })).concat([null, null, null, null, null]),
-    stats: { work_days: 22, configured: 0, overrides: 0, weekend_rest: 8 }
-  }
-};
-assert.equal(w.APSCalendarContract.month(validCalendarMonth, 2026, 6), validCalendarMonth);
-
-// 个人日历：自定义默认时段贯穿草稿、切换与提交。
+// 个人日历：自定义默认时段贯穿草稿、切换与提交。月读只签单日保存与清除，范围清除的能力由范围预检另签。
 const opWriteContext = {
-  write_token: 'tok-op',
-  capabilities: { 'operator.calendar_upsert': true, 'operator.calendar_delete': true, 'operator.calendar_range_clear': true },
+  write_token: 'tok-op', expires_at: '2026-10-15T13:00:00',
+  capabilities: { 'operator.calendar_upsert': true, 'operator.calendar_delete': true },
   blocked_reasons: []
 };
 const date = '2026-10-05', defaults = [{ start: '08:30', end: '11:50', day_offset: 0 }, { start: '13:30', end: '17:30', day_offset: 0 }];
-const blank = { date, day: 5, weekday: 0, is_weekend: false, is_today: false, explicit: false, calendar_ref: null, default_periods: defaults,
+const blank = { date, day: 5, weekday: 0, is_weekend: false, is_today: false, explicit: false, calendar_ref: null, periods: null, default_periods: defaults,
   day_type: null, efficiency: null, allow_normal: null, allow_urgent: null, remark: null };
 const customBlank = { ...blank, default_periods: factoryDefault };
 let operatorDraft = w.APSOperatorCalendar.draftOf(customBlank);
@@ -246,9 +226,19 @@ assert.equal(w.APSOperatorCalendar.tag(explicitDay).tone, 'cfg');
 assert.equal(w.APSOperatorCalendar.tag({ ...explicitDay, periods: [] }).tone, 'rest', '零工时工作日显示休息');
 assert.equal(w.APSOperatorCalendar.tag({ ...explicitDay, allow_normal: 'no', allow_urgent: 'no' }).tone, 'rest');
 const ref = 'a'.repeat(48);
-const validOperatorMonth = { data: { year: 2026, month: 10, operator_ref: ref, days: [blank], cells: [blank, null, null, null, null, null, null],
-  stats: { configured: 0, work_days: 0 }, write_context: opWriteContext, previous_month: null, next_month: null } };
-assert.equal(w.APSOperatorCalendar.month(validOperatorMonth, { year: 2026, month: 10, ref }), validOperatorMonth);
+// 个人日历月读回整月，每天的形状同 web/routes/workbench/operator_calendars.py 的月历（day / weekday / is_weekend / is_today 与默认时段）；
+// 第 5 天没单独设置、带两段默认时段，第 6 天单独设置成上班但没有工作时段（零工时），第 7 天单独设置了两段时段。
+function operatorMonthData(year, month) {
+  const prefix = year + '-' + String(month).padStart(2, '0') + '-', count = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const explicit = { explicit: true, day_type: 'workday', efficiency: 1, allow_normal: 'yes', allow_urgent: 'yes', remark: null };
+  const days = Array.from({ length: count }, (_, index) => {
+    const day = index + 1, weekday = (new Date(Date.UTC(year, month - 1, day)).getUTCDay() + 6) % 7;
+    const value = { ...blank, date: prefix + String(day).padStart(2, '0'), day, weekday, is_weekend: weekday >= 5 };
+    return day === 6 ? { ...value, ...explicit, calendar_ref: 'd'.repeat(48), periods: [] } : day === 7 ? { ...value, ...explicit, calendar_ref: 'e'.repeat(48), periods: defaults } : value;
+  });
+  return { year, month, operator_ref: ref, as_of: prefix + '15T12:00:00', time_basis: 'factory_local', days,
+    stats: { configured: 2, work_days: 1 }, write_context: opWriteContext, previous_month: null, next_month: null };
+}
 
 const overlapPeriods = [{ start: '08:00', end: '12:00', day_offset: 0 }, { start: '11:00', end: '15:00', day_offset: 0 }];
 const incompletePeriods = [{ start: '08:00', end: '', day_offset: 0 }];
@@ -257,7 +247,10 @@ const firstDayOffsetMessage = '首段须从当天开始。';
 const incompleteMessage = '请补齐每段开始和结束时刻。';
 const emptyDefaultMessage = '至少填写一个工作时段。';
 const restToWorkMessage = '10-01 原来是假期或休息日，改成工作日时请填写工作时段。';
-const periodsRejection = (fieldPath, message = restToWorkMessage) => ({
+// 后端准入（core/models/workbench_calendar.py 的 calendar_fields，全局与个人日历共用）：工作日显式送空时段是合法的零工时工作日；
+// 效率不在 (0, 200] 才按 fields.eff 回 422。
+const effMessage = '效率须大于 0 且不超过 200%。';
+const fieldRejection = (fieldPath, message) => ({
   ok: false,
   committed: false,
   error: {
@@ -268,12 +261,29 @@ const periodsRejection = (fieldPath, message = restToWorkMessage) => ({
     request_ref: '1'.repeat(32)
   }
 });
-const serverPeriodsRejection = (fieldPath, message) => w.APSWorkbenchTransport.envelopeFailure(periodsRejection(fieldPath, message), 422);
-const makeCommand = (overrides = {}) => ({
-  locked: false, phase: 'idle', stale: false, error: null, result: null,
-  reset: () => true, clearRejection: () => false, async submit() {},
-  ...overrides
-});
+const serverFieldRejection = (fieldPath, message) => w.APSWorkbenchTransport.envelopeFailure(fieldRejection(fieldPath, message), 422);
+const effInput = tree => nodes(tree).find(node => node.type === 'input' && node.props.type === 'number');
+// 效率错误由效率字段认领：输入框标 aria-invalid，aria-describedby 指向写着中文正文的字段错误，整页只出现 1 次。
+function assertEffError(tree, surface) {
+  const input = effInput(tree);
+  assert.equal(input.props['aria-invalid'], true, surface + ' 效率输入框标 aria-invalid');
+  const described = nodes(tree).find(node => node.props && node.props.id === input.props['aria-describedby']);
+  assert.equal(visible(described), effMessage, surface + ' 效率输入框关联中文错误正文');
+  assert.equal(countVisible(tree, effMessage), 1, surface + ' 效率错误正文只出现 1 次');
+}
+const makeCommand = (overrides = {}) => {
+  const frozenIntent = {};
+  const cmd = commandStub({
+    locked: false, phase: 'idle', busy: false, stale: false, revoked: false, unconfirmed: false, refreshing: false,
+    error: null, result: null,
+    isUnconfirmed: () => Boolean(cmd.unconfirmed),
+    frozen: () => (cmd.unconfirmed ? frozenIntent : null),
+    reset: () => true, abandon: () => true, clearRejection: () => false, runRefresh: fn => fn(),
+    async submit() {}, async replay() {},
+    ...overrides
+  });
+  return cmd;
+};
 const findButton = (tree, label) => nodes(tree).find(node => node.type === 'button' && visible(node).includes(label));
 const clickButton = (tree, label) => findButton(tree, label).props.onClick({ currentTarget: {}, preventDefault() {} });
 const periodSelects = tree => nodes(tree).filter(node => node.type === 'select');
@@ -283,16 +293,19 @@ const unpathedTree = render(w.WorkPeriodFields, {
   value: overlapPeriods,
   disabled: false,
   onChange() {},
-  error: serverPeriodsRejection('fields.periods')
+  error: serverFieldRejection('fields.periods', restToWorkMessage)
 });
 assert.equal(fieldAlerts(unpathedTree).length, 0, '未传 path 的时段组件不认领字段错误');
 assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保留实时灰字校验提示');
 
 (async () => {
-  // 1. CalendarDayDialog：客户端重叠报错只出现 1 次且带 role="alert"；服务端 422 空时段报错完整可见无空红框。
+  // 1. CalendarDayDialog：客户端重叠报错只出现 1 次且带 role="alert"；零工时照常保存，服务端效率 422 标在效率上且只出现 1 次。
+  // 整月写入依据归宿主持有：用真实持有者包一层，宿主当前月读里就是这一天。
+  const dayMonth = { data: { days: [restDay] } };
+  const DayHost = props => context.React.createElement(w.CalendarDayDialog, { ...props, basis: w.writeBasis.useWriteBasis(props.command.ledger, dayMonth) });
   let dayCmd = makeCommand();
-  const dayProps = () => ({ day: restDay, source: 'production', command: dayCmd, onClose() {}, refreshState: {}, onRefresh() {} });
-  const dayPage = mount(w.CalendarDayDialog, dayProps()), renderDay = () => dayPage.render(dayProps());
+  const dayProps = () => ({ day: restDay, command: dayCmd, onClose() {}, refreshState: {}, onRefresh() {} });
+  const dayPage = mount(DayHost, dayProps()), renderDay = () => dayPage.render(dayProps());
   let tree = renderDay();
   clickButton(tree, '工作日');
   tree = renderDay();
@@ -365,30 +378,54 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   assert.equal(periodSelects(tree)[0].props.disabled, true, '切回当天后首段开始日期下拉重新锁定');
   assert.equal(periodSelects(tree)[0].props['aria-invalid'], undefined);
 
-  // 节假日转工作日且时段全部移除（periods=[]），提交后后端返回 422 fields.periods。
+  // 节假日转工作日且时段全部移除：这是明确的零工时工作日，只提醒不拦，保存照常送出空时段。
+  // 同时把效率填成 0：后端按 fields.eff 回 422，错误标在效率上，零工时提醒照旧。
   while (findButton(tree, '移除第 1 段')) {
     findButton(tree, '移除第 1 段').props.onClick({ currentTarget: {} });
     tree = renderDay();
   }
   assert.equal(notes(tree).length, 1, '空时段工作日显示零工时提醒');
+  const daySent = [];
   dayCmd = makeCommand({
-    async submit() { dayCmd = { ...dayCmd, phase: 'rejected', error: serverPeriodsRejection('fields.periods') }; }
+    async submit(...args) { daySent.push(args[4]); dayCmd = { ...dayCmd, phase: 'rejected', error: serverFieldRejection('fields.eff', effMessage) }; }
   });
+  tree = renderDay();
+  effInput(tree).props.onChange({ target: { value: '0' } });
   tree = renderDay();
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   tree = renderDay();
-  assert.equal(fieldAlerts(tree).length, 1, '后端 422 fields.periods 由 WorkPeriodFields 渲染 role="alert"');
-  assert.equal(visible(fieldAlerts(tree)[0]), restToWorkMessage);
-  assert.equal(countVisible(tree, restToWorkMessage), 1, 'CalendarDayDialog 后端 422 空时段报错完整可见且只出现 1 次');
+  assert.equal(JSON.stringify(daySent.map(input => [input.fields.periods, input.fields.eff])), JSON.stringify([[[], 0]]),
+    'CalendarDayDialog 零工时工作日照常送出空时段');
+  assert.equal(notes(tree).length, 1, '被拒后零工时提醒仍在');
+  assert.equal(fieldAlerts(tree).length, 0, '空时段不是错误，时段处不标红');
+  assertEffError(tree, 'CalendarDayDialog');
   dayPage.unmount();
 
-  // 2. CalendarRangeDialog：客户端漏填报错与服务端预检/命令 422 fields.periods 报错唯一呈现。
-  let previewRejection = null, rangeCmd = makeCommand();
-  routes['POST /api/workbench/v1/calendar/range/preview'] = () => json(previewRejection, 422);
-  const rangeProps = () => ({ month: { year: 2026, month: 10 }, defaultPeriods: factoryDefault, source: 'production', command: rangeCmd,
+  // 2. CalendarRangeDialog：日期错误随改日期结束；客户端漏填报错唯一呈现；零工时照常预检，效率 422 标在效率上。
+  // 这一段只会真正发出一次预检（效率填 0 那次），网络应答按后端准入回 fields.eff。
+  const rangePreviews = [], rangeCmd = makeCommand();
+  routes['POST /api/workbench/v1/calendar/range/preview'] = call => { rangePreviews.push(call.body.input); return json(fieldRejection('fields.eff', effMessage), 422); };
+  const rangeProps = () => ({ month: { year: 2026, month: 10 }, defaultPeriods: factoryDefault, command: rangeCmd,
     onClose() {}, refreshState: {}, onRefresh() {} });
   const rangePage = mount(w.CalendarRangeDialog, rangeProps()), renderRange = () => rangePage.render(rangeProps());
   tree = renderRange();
+  // 开始日期放到结束日期之后点预览，得到日期错误；点「当前整月」，两端日期恢复整月，旧的日期错误一起结束。
+  const dateInputs = tree => nodes(tree).filter(node => node.type === 'input' && node.props.type === 'date');
+  const reversedMessage = '结束日期不能早于开始日期。';
+  dateInputs(tree)[0].props.onChange({ target: { value: '2026-10-20' } });
+  tree = renderRange();
+  dateInputs(tree)[1].props.onChange({ target: { value: '2026-10-05' } });
+  tree = renderRange();
+  await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  tree = renderRange();
+  assert.equal(countVisible(tree, reversedMessage), 1, '日期倒置后预览提示结束日期不能早于开始日期');
+  assert.equal(dateInputs(tree)[1].props['aria-invalid'], true, '结束日期标红');
+  clickButton(tree, '当前整月');
+  tree = renderRange();
+  assert.deepEqual(dateInputs(tree).map(input => input.props.value), ['2026-10-01', '2026-10-31'], '「当前整月」恢复整月起止日期');
+  assert.equal(countVisible(tree, reversedMessage), 0, '「当前整月」纠正日期时旧的日期错误一起结束');
+  assert(dateInputs(tree).every(input => input.props['aria-invalid'] === undefined), '纠正后两个日期都不再标红');
+  assert.equal(rangePreviews.length, 0, '日期倒置在本机就拦下，没有发出预检');
   findButton(tree, '新增工作时段').props.onClick({ currentTarget: {} });
   tree = renderRange();
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
@@ -398,43 +435,49 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   assert.equal(countVisible(tree, incompleteMessage), 1, 'CalendarRangeDialog 客户端漏填时段错误只出现 1 次');
   assert(timeInputs(tree).every(input => input.props['aria-invalid'] === true));
 
-  // 清空全部时段提交预检，后端返回 422 fields.periods。
+  // 清空全部时段：零工时提醒显示，预检照常送出空时段；同时把效率填成 0，后端按 fields.eff 回 422。
   while (findButton(tree, '移除第 1 段')) {
     findButton(tree, '移除第 1 段').props.onClick({ currentTarget: {} });
     tree = renderRange();
   }
-  previewRejection = periodsRejection('fields.periods');
+  assert.equal(notes(tree).length, 1, '批量维护清空时段时显示零工时提醒');
+  effInput(tree).props.onChange({ target: { value: '0' } });
+  tree = renderRange();
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   tree = renderRange();
-  assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(visible(fieldAlerts(tree)[0]), restToWorkMessage);
-  assert.equal(countVisible(tree, restToWorkMessage), 1, 'CalendarRangeDialog 预检 422 空时段报错完整可见且只出现 1 次');
-
-  // command.error 携带 fields.periods 时在编辑态同样由 CalendarFields 唯一呈现、Feedback 不重复输出。
-  findButton(tree, '新增工作时段').props.onClick({ currentTarget: {} });
-  tree = renderRange();
-  findButton(tree, '移除第 1 段').props.onClick({ currentTarget: {} });
-  rangeCmd = makeCommand({ phase: 'rejected', error: serverPeriodsRejection('fields.periods') });
-  tree = renderRange();
-  assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(countVisible(tree, restToWorkMessage), 1, 'CalendarRangeDialog command.error 不重复渲染');
+  assert.equal(JSON.stringify(rangePreviews.map(input => [input.fields.periods, input.fields.eff])), JSON.stringify([[[], 0]]),
+    'CalendarRangeDialog 零工时照常送出空时段预检');
+  assert.equal(notes(tree).length, 1, '被拒后零工时提醒仍在');
+  assert.equal(fieldAlerts(tree).length, 0, '空时段不是错误，时段处不标红');
+  assertEffError(tree, 'CalendarRangeDialog');
   rangePage.unmount();
 
-  // 3. OperatorCalendarPanel：零工时提醒、客户端时段错误、服务端 422 空时段报错及休息态防吞错。
-  // 个人日历按当前月份读取：网络层按请求的年月回一个月历，第 5 天没单独设置、带两段默认时段。
-  let panelDate = null;
-  routes['GET /api/workbench/v1/entities/operator/' + ref + '/calendar/month'] = call => {
-    const year = Number(call.query.year), month = Number(call.query.month);
-    panelDate = year + '-' + String(month).padStart(2, '0') + '-05';
-    const day = { ...blank, date: panelDate };
-    return envelope({ year, month, operator_ref: ref, days: [day], cells: [day, null, null, null, null, null, null],
-      stats: { configured: 0, work_days: 0 }, write_context: opWriteContext, previous_month: null, next_month: null });
-  };
+  // 3. OperatorCalendarPanel：月历网格偏移、零工时显示与提醒、客户端时段错误、零工时照常保存与服务端效率 422 及休息态防吞错。
+  // 个人日历按当前月份读取：网络层按请求的年月回整月（operatorMonthData）。
+  const panelMonth = '2026-10', panelDate = panelMonth + '-05';
+  routes['GET /api/workbench/v1/entities/operator/' + ref + '/calendar/month'] = call => envelope(operatorMonthData(Number(call.query.year), Number(call.query.month)));
   let opCmd = makeCommand();
-  const panelProps = () => ({ entity: { ref, business_code: 'OP-1' }, source: 'production', command: opCmd, onClose() {}, refreshState: {}, onRefresh() {},
+  const panelProps = () => ({ entity: { ref, business_code: 'OP-1' }, command: opCmd, onClose() {}, refreshState: {}, onRefresh() {},
     Feedback: w.ResourceForms.Feedback });
+  // 面板读「本月」：挂载时把本机日期定在 2026-10-15。2026 年 10 月 1 日是周四，周一开头的月历首行先空 3 格。
+  const RealDate = context.Date;
+  context.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [2026, 9, 15, 12])); } };
   const panelPage = mount(w.OperatorCalendarPanel, panelProps()), renderPanel = () => panelPage.render(panelProps());
+  context.Date = RealDate;
   tree = await panelPage.settle();
+  const cells = nodes(nodes(tree).find(node => node.props && node.props.className === 'cal-grid')).filter(node => /\bcal-cell\b/.test(node.props && node.props.className || ''));
+  const dayCell = date => cells.find(node => node.props['data-operator-calendar-date'] === date);
+  assert.deepEqual(cells.slice(0, 4).map(node => node.props['data-operator-calendar-date'] || node.props.className), ['cal-cell empty', 'cal-cell empty', 'cal-cell empty', panelMonth + '-01'],
+    '月初按周几补空格：周四开头的月份先空 3 格');
+  assert.deepEqual(cells.filter(node => node.type === 'button').map(node => node.props['data-operator-calendar-date']),
+    Array.from({ length: 31 }, (_, index) => panelMonth + '-' + String(index + 1).padStart(2, '0')), '整月日期按顺序各占一格');
+  assert.equal(cells.length, 35, '末尾补满最后一周');
+  assert.deepEqual(['05', '06', '07'].map(day => [dayCell(panelMonth + '-' + day).props.className.split(' ')[1], dayCell(panelMonth + '-' + day).props['aria-label'].split(' ').slice(1).join(' ')]),
+    [['none', '未单独设置 按班次'], ['rest', '已单独设置 休息'], ['cfg', '已单独设置 ' + w.APSWorkPeriods.describe(defaults)]], '零工时的上班日在月历上显示休息');
+  assert(visible(tree).replace(/\s+/g, '').includes('本月单独设置了2天，其中上班1天。'));
+  await dayCell(panelMonth + '-06').props.onClick();
+  tree = renderPanel();
+  assert.equal(timeInputs(tree).length, 0); assert.equal(notes(tree).length, 1, '打开零工时的上班日即提醒');
   await nodes(tree).find(node => node.props && node.props['data-operator-calendar-date'] === panelDate).props.onClick();
   tree = renderPanel();
   assert.equal(timeInputs(tree).length, 4, '没单独设置的一天默认带两段工作时段');
@@ -451,30 +494,39 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   assert.equal(countVisible(tree, overlapMessage), 1, 'OperatorCalendarPanel 客户端时段错误只出现 1 次');
   assert(timeInputs(tree).every(input => input.props['aria-invalid'] === true));
 
-  // 移除全部时段：零工时提醒显示且不拦保存；后端返回 422 fields.periods 时错误正文完整可见。
+  // 移除全部时段：零工时提醒显示且不拦保存，保存照常送出空时段；同时把效率填成 0，后端按 fields.eff 回 422。
   while (findButton(tree, '移除第 1 段')) {
     findButton(tree, '移除第 1 段').props.onClick({ currentTarget: {} });
     tree = renderPanel();
   }
   assert.equal(notes(tree).length, 1, '上班但工作时段全部移除时提醒');
   assert.equal(findButton(tree, '保存这一天').props.disabled, false, '提醒不拦保存');
-  opCmd = makeCommand({ phase: 'rejected', error: serverPeriodsRejection('fields.periods') });
+  const opSent = [];
+  opCmd = makeCommand({
+    async submit(...args) { opSent.push(args[4]); opCmd = { ...opCmd, phase: 'rejected', error: serverFieldRejection('fields.eff', effMessage) }; }
+  });
   tree = renderPanel();
-  assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(visible(fieldAlerts(tree)[0]), restToWorkMessage);
-  assert.equal(countVisible(tree, restToWorkMessage), 1, 'OperatorCalendarPanel 后端 422 空时段报错完整可见且只出现 1 次');
+  effInput(tree).props.onChange({ target: { value: '0' } });
+  tree = renderPanel();
+  await findButton(tree, '保存这一天').props.onClick({ currentTarget: {} });
+  tree = renderPanel();
+  assert.equal(JSON.stringify(opSent.map(input => [input.fields.periods, input.fields.eff])), JSON.stringify([[[], 0]]),
+    'OperatorCalendarPanel 零工时工作日照常送出空时段');
+  assert.equal(notes(tree).length, 1, '被拒后零工时提醒仍在');
+  assert.equal(fieldAlerts(tree).length, 0, '空时段不是错误，时段处不标红');
+  assertEffError(tree, 'OperatorCalendarPanel');
 
   // 切换到「休息」：效率取消必填并禁用；此时 WorkPeriodFields 已卸载，activePaths 不再排除 fields.periods，避免静默吞错。
-  const effInput = () => nodes(tree).find(node => node.type === 'input' && node.props.type === 'number');
-  assert.equal(effInput().props['aria-required'], true);
-  assert.equal(effInput().props.disabled, false);
-  findButton(tree, '休息').props.onClick();
+  assert.equal(effInput(tree).props['aria-required'], true);
+  assert.equal(effInput(tree).props.disabled, false);
+  // 月历格子里零工时的一天也显示「休息」，这里点的是编辑区的上班/休息切换。
+  nodes(tree).find(node => node.type === 'button' && visible(node) === '休息').props.onClick();
   opCmd = makeCommand();
   tree = renderPanel();
   assert.equal(notes(tree).length, 0, '休息不提醒');
-  assert.equal(effInput().props['aria-required'], undefined, '个人日历切到休息时效率取消必填');
-  assert.equal(effInput().props.disabled, true, '个人日历切到休息时禁用效率输入框');
-  opCmd = makeCommand({ phase: 'rejected', error: serverPeriodsRejection('fields.periods') });
+  assert.equal(effInput(tree).props['aria-required'], undefined, '个人日历切到休息时效率取消必填');
+  assert.equal(effInput(tree).props.disabled, true, '个人日历切到休息时禁用效率输入框');
+  opCmd = makeCommand({ phase: 'rejected', error: serverFieldRejection('fields.periods', restToWorkMessage) });
   tree = renderPanel();
   assert.equal(fieldAlerts(tree).length, 0, '休息态卸载了 WorkPeriodFields');
   assert.equal(countVisible(tree, restToWorkMessage), 1, '休息态下未挂载的 fields.periods 由底部 Feedback 兜底展示，绝不吞错');
@@ -525,20 +577,29 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   times = timeInputs(tree);
   times[2].props.onChange({ target: { value: '13:00' } });
   const serverDefaultMsg = '默认工作时间至少需要一个工作时段。';
-  defaultsCmd = makeCommand({ phase: 'rejected', error: serverPeriodsRejection('periods', serverDefaultMsg) });
+  const submittedAfterLock = [];
+  defaultsCmd = makeCommand({
+    phase: 'rejected',
+    error: serverFieldRejection('periods', serverDefaultMsg),
+    async submit(...args) { submittedAfterLock.push(args); },
+  });
   tree = renderDefaults();
   assert.equal(fieldAlerts(tree).length, 1);
   assert.equal(visible(fieldAlerts(tree)[0]), serverDefaultMsg);
   assert.equal(countVisible(tree, serverDefaultMsg), 1, 'CalendarDefaultsDialog 后端 422 periods 报错只出现 1 次');
 
-  // 被拒后点「采用最新设置，重新填写」重新读取，这次读取失败：读取错误独立完整显示，被拒的 periods 报错也不被吞掉。
+  // 被拒后点「采用最新设置，重新填写」重新读取，这次读取失败：保留原时段表单不提前卸载，读取错误独立完整显示，被拒的 periods 报错也不被吞掉，且旧票锁死禁提交、刷新按钮保持可用。
   const readFailMsg = '默认工作时间读取不完整，请刷新后重试。';
   defaultsAnswer = () => json(failure('calendar_defaults_unavailable', readFailMsg, { retryable: true }), 503);
   clickButton(tree, '采用最新设置，重新填写');
   tree = await defaultsPage.settle();
-  assert.equal(timeInputs(tree).length, 0, '重新读取时先清掉旧时段');
+  assert.equal(timeInputs(tree).length, 4, '重新读取失败时保留原时段表单不提前卸载');
   assert.equal(countVisible(tree, readFailMsg), 1, 'CalendarDefaultsDialog 读取错误独立完整显示');
   assert.equal(countVisible(tree, serverDefaultMsg), 1);
+  assert.equal(findButton(tree, '保存默认工作时间').props.disabled, true, '重新读取 503 后旧票锁死保存按钮');
+  assert.equal(findButton(tree, '采用最新设置，重新填写').props.disabled, false, '重新读取 503 后仍可继续刷新');
+  await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  assert.equal(submittedAfterLock.length, 0, '重新读取 503 后禁止携带旧 write_token 提交');
   defaultsPage.unmount();
 
   // 5. 校验共享当前运行时宿主（静态 React + 实时编译 ESM/JSX）同样具备相同的单点归属契约。
@@ -548,27 +609,57 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
     input: JSON.stringify({
       root,
       program: `
-        const APSWorkbenchTransport = h.module('shared/network/transport.js');
+        const APSResourceAPI = h.module('resource-api.js');
+        const APSResourceSession = h.module('shared/session/command-session.js');
         const CalendarDayDialog = h.module('CalendarDayDialog.jsx').CalendarDayDialog;
         const WorkPeriodFields = h.module('WorkPeriodFields.jsx').WorkPeriodFields;
-        const msg = ${JSON.stringify(restToWorkMessage)};
-        const rejectedErr = APSWorkbenchTransport.envelopeFailure({
-          ok: false, committed: false,
-          error: { code: 'invalid_input', message: msg, fields: [{ path: 'fields.periods', message: msg }], retryable: false, request_ref: '1'.repeat(32) }
-        }, 422);
-        const cmd = { phase: 'rejected', locked: false, stale: false, error: rejectedErr, result: null, reset: () => true, clearRejection: () => false, submit() {} };
+        const msg = ${JSON.stringify(effMessage)};
+        h.runtime.ReactDOM = { createPortal: el => el };
+        h.runtime.localStorage = h.memoryStorage();
+        h.runtime.crypto = { getRandomValues: values => { values.fill(1); return values; } };
+        // 节假日改工作日、移除全部时段并把效率填 0：空时段是合法的零工时工作日，后端只按 fields.eff 回 422。
+        const sent = [];
+        h.serve({
+          'POST /api/workbench/v1/calendar/upsert': call => { sent.push(call.body.input); return h.route.json({
+            ok: false, committed: false,
+            error: { code: 'invalid_input', message: msg, fields: [{ path: 'fields.eff', message: msg }], retryable: false, request_ref: '1'.repeat(32) }
+          }, 422); }
+        });
         const dayDto = {
           date: '2026-10-01', day: 1, weekday: 3, is_weekend: false, is_today: false,
           explicit: true, calendar_ref: 'b'.repeat(48), entity: { ref: 'b'.repeat(48) }, stored: { day_type: 'holiday', efficiency: 1, allow_normal: 'no', allow_urgent: 'no' },
           default_periods: [{ start: '08:00', end: '16:00', day_offset: 0 }],
           write_context: { write_token: 'tok', capabilities: { 'calendar.upsert': true, 'calendar.delete': true }, blocked_reasons: [] },
-          fields: { type: 'work', hours: 0, eff: 100, allowNormal: 'yes', allowUrgent: 'yes', note: null, periods: [] },
+          fields: { type: 'rest', hours: 0, eff: 100, allowNormal: 'no', allowUrgent: 'no', note: null, periods: [] },
           effective: { is_working: false, window_start: '2026-10-01T00:00:00', window_end: '2026-10-01T00:00:00', periods: [] }
         };
-        const tree = h.render(CalendarDayDialog, { day: dayDto, source: 'production', command: cmd, onClose() {}, refreshState: {}, onRefresh() {} });
+        const { useWriteBasis } = h.module('shared/session/write-basis.js');
+        const dayMonth = { data: { days: [dayDto] } };
+        function DayHarness() {
+          const command = APSResourceSession.useCommand(APSResourceAPI.forNamespace('calendar'));
+          return h.runtime.React.createElement(CalendarDayDialog, {
+            day: dayDto, basis: useWriteBasis(command.ledger, dayMonth), command, onClose() {}, refreshState: {}, onRefresh() {}
+          });
+        }
+        const dayMount = h.mount(DayHarness, {});
+        let tree = await dayMount.settle();
+        h.walk(tree).find(n => n.type === 'button' && h.text(n) === '工作日').props.onClick({ currentTarget: {}, preventDefault() {} });
+        tree = dayMount.update();
+        h.walk(tree).find(n => n.type === 'button' && h.text(n).includes('移除第 1 段')).props.onClick({ currentTarget: {}, preventDefault() {} });
+        tree = dayMount.update();
+        const effOf = root => h.walk(root).find(n => n.type === 'input' && n.props.type === 'number');
+        effOf(tree).props.onChange({ target: { value: '0' } });
+        tree = dayMount.update();
+        await h.walk(tree).find(n => n.type === 'form').props.onSubmit({ preventDefault() {} });
+        tree = await dayMount.settle();
+        assert.strictEqual(JSON.stringify(sent.map(input => [input.fields.periods, input.fields.eff])), JSON.stringify([[[], 0]]));
         const alerts = h.walk(tree).filter(n => n.props && n.props.role === 'alert' && /\\bwb-field-error\\b/.test(n.props.className || ''));
-        assert.strictEqual(alerts.length, 1);
-        assert.strictEqual(h.text(alerts[0]), msg);
+        assert.strictEqual(alerts.length, 0);
+        const eff = effOf(tree);
+        assert.strictEqual(eff.props['aria-invalid'], true);
+        assert.strictEqual(h.text(h.walk(tree).find(n => n.props && n.props.id === eff.props['aria-describedby'])), msg);
+        assert.strictEqual(h.text(tree).split(msg).length - 1, 1);
+        dayMount.unmount();
 
         let periods = [
           { start: '22:00', end: '00:00', day_offset: 0 },

@@ -13,6 +13,7 @@ from .value_domains import INTERNAL
 class ResourceOccupancy(NamedTuple):
     op_id: int
     op_type_id: Optional[str]
+    op_type_name: Optional[str]
     start_time: datetime
     end_time: datetime
     machine_id: str
@@ -36,6 +37,7 @@ def project_internal_occupancies(
             ResourceOccupancy(
                 op_id=result.op_id,
                 op_type_id=result.op_type_id,
+                op_type_name=result.op_type_name,
                 start_time=start,
                 end_time=end,
                 machine_id=clean_resource_id(machine),
@@ -48,6 +50,7 @@ def project_internal_occupancies(
             ResourceOccupancy(
                 op_id=result.op_id,
                 op_type_id=result.op_type_id,
+                op_type_name=result.op_type_name,
                 start_time=result.start_time,
                 end_time=result.end_time,
                 machine_id=clean_resource_id(result.machine_id),

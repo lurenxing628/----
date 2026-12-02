@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import calendar as calendar_module
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.errors import ValidationError
 from core.infrastructure.transaction import in_transaction_context
 from core.infrastructure.workbench_metadata_schema import entity_key
 from core.models.calendar import OperatorCalendar
+from core.models.calendar_periods import PeriodFacts, decode_period_facts
 from core.models.workbench_calendar import (
     calendar_date,
     calendar_domain_fields,
@@ -29,12 +30,12 @@ from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_connection
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 
-from .calendar_reading import CalendarProjection, effective_calendar_day, is_working_row
+from .calendar_reading import is_working_row
 
 _PUBLIC_FIELDS = ("day_type", "efficiency", "allow_normal", "allow_urgent", "remark")
 
 
-def _date_key(value: Any) -> str:
+def date_key(value: Any) -> str:
     if type(value) is date:
         return value.isoformat()
     try:
@@ -58,11 +59,7 @@ class WorkbenchOperatorCalendarService:
         return self._engine
 
     def _normalization_context(self) -> CalendarNormalizationContext:
-        return CalendarNormalizationContext(
-            self.conn,
-            logger=self.logger,
-            period_reader=lambda: self._base_engine().default_periods(),
-        )
+        return CalendarNormalizationContext(self.conn, logger=self.logger)
 
     @staticmethod
     def normalize(action: str, payload: Any) -> Dict[str, Any]:
@@ -81,11 +78,11 @@ class WorkbenchOperatorCalendarService:
         """单人读取和文件批读共用同一条日期、永久编号与历史状态规则。"""
         rows: Dict[str, Dict[str, Any]] = {}
         for row in calendar_rows:
-            row["date"] = _date_key(row["date"])
+            row["date"] = date_key(row["date"])
             rows[row["date"]] = row
         histories: Dict[str, List[Dict[str, Any]]] = {}
         for identity in identities:
-            day = _date_key(identity["entity_key"].split(":", 1)[1])
+            day = date_key(identity["entity_key"].split(":", 1)[1])
             histories.setdefault(day, []).append(identity)
         result: Dict[str, Dict[str, Any]] = {}
         for day in sorted(rows.keys() | histories.keys()):
@@ -97,45 +94,66 @@ class WorkbenchOperatorCalendarService:
         return result
 
     @staticmethod
-    def _state(day: str, states: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-        state = states.get(day, {"row": None, "identity": None, "history": []})
-        identity = state["identity"]
-        return {"date": day, "explicit": state["row"] is not None,
-                "calendar_ref": identity["ref"] if identity else None,
-                "revision": identity["revision"] if identity else None, **state}
+    def _raw_day(day: str, states: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """这一天的原始日历事实：个人行、有效永久编号和全部编号历史；没单独设过也没有历史的日子三项都空。"""
+        state = states.get(day)
+        return {"date": day, "row": None, "identity": None, "history": []} if state is None else {"date": day, **state}
 
-    def _listed_state(self, day: str, states: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    @staticmethod
+    def _identified(raw: Dict[str, Any]) -> Dict[str, Any]:
+        """原始事实加上写入要用的派生项：是否单独设过与永久编号。"""
+        identity = raw["identity"]
+        return {**raw, "explicit": raw["row"] is not None,
+                "calendar_ref": identity["ref"] if identity else None}
+
+    def _listed_state(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         """月历和范围预览列出的一天：单独设置过的行经引擎缓存解码一次时段，月合计和 public_day 共用这一份。"""
-        state = self._state(day, states)
-        row = state["row"]
-        state["periods"] = None if row is None else self._base_engine().decoded_periods_for_json(row["periods_json"])
-        return state
+        row = raw["row"]
+        return {**self._identified(raw),
+                "periods": None if row is None else self._base_engine().decoded_periods_for_json(row["periods_json"])}
 
-    def month(self, year: int, month: int, *, as_of: datetime) -> Dict[str, Any]:
-        """一个月的个人日历。没有单独设置的日期只回 explicit=False，不替排产猜它当天怎么上班。"""
-        if type(year) is not int or type(month) is not int or not 1 <= year <= 9999 or not 1 <= month <= 12:
-            raise ValidationError("年月不合法，月份应为 1 至 12。", field="month")
-        first = date(year, month, 1)
-        count = calendar_module.monthrange(year, month)[1]
-        last = first.replace(day=count)
+    def _require_read_transaction(self) -> None:
         if not self.conn.in_transaction:
             raise RuntimeError("个人日历读取必须在快照事务中执行。")
-        states = self.range_states(first.isoformat(), last.isoformat())
+
+    def _month_raw(self, year: int, month: int) -> Tuple[List[date], Dict[str, Any]]:
+        self._require_read_transaction()
+        first = date(year, month, 1)
+        dates = [first + timedelta(days=offset)
+                 for offset in range(calendar_module.monthrange(year, month)[1])]
+        iso_dates = [day.isoformat() for day in dates]
+        states = self.range_states(iso_dates[0], iso_dates[-1])
+        return dates, {"year": year, "month": month,
+                       "days": [self._raw_day(day, states) for day in iso_dates]}
+
+    def month_facts(self, year: int, month: int) -> Dict[str, Any]:
+        """一个月的原始日历事实：年月和这个月每天的原始事实，不读默认时段、不解码时段、不做展示。
+
+        月读的展示和写票、单日写保护核对的写票都从这一份算。年月由调用方边界准入：月读路由 ``_month_input``，
+        单日写保护取 ``calendar_date`` 归一后的日期。"""
+        return self._month_raw(year, month)[1]
+
+    def month(self, year: int, month: int, *, as_of: datetime) -> Dict[str, Any]:
+        """一个月的个人日历。没有单独设置的日期只回 explicit=False，不替排产猜它当天怎么上班。
+
+        ``facts`` 是展示所依据的 ``month_facts``，月读按它签写票。"""
+        dates, facts = self._month_raw(year, month)
         default_periods = self._base_engine().default_periods()
+        today = as_of.date()
         days = []
-        for offset in range(count):
-            day = first + timedelta(days=offset)
-            state = self._listed_state(day.isoformat(), states)
-            days.append({**state, "day": day.day, "weekday": day.weekday(),
-                         "is_weekend": day.weekday() >= 5, "is_today": day == as_of.date()})
-        cells = [None] * first.weekday() + days
-        cells += [None] * (-len(cells) % 7)
+        for day, raw in zip(dates, facts["days"]):
+            days.append({**self._listed_state(raw), "day": day.day, "weekday": day.weekday(),
+                         "is_weekend": day.weekday() >= 5, "is_today": day == today})
         return {"operator_code": self.operator_code, "year": year, "month": month,
                 "as_of": as_of.isoformat(timespec="seconds"), "time_basis": "factory_local",
-                "days": days, "cells": cells, "default_periods": default_periods,
+                "days": days, "default_periods": default_periods, "facts": facts,
                 "previous_month": self._adjacent(year, month, -1), "next_month": self._adjacent(year, month, 1),
                 "stats": {"configured": sum(day["explicit"] for day in days),
                           "work_days": sum(is_working_row(day["row"], day["periods"]) for day in days if day["explicit"])}}
+
+    def checked_day(self, facts: Dict[str, Any], day: str) -> Dict[str, Any]:
+        """单日写保护核对过 ``facts``（``month_facts``）之后，这一天写入前的状态。"""
+        return self._identified(next(raw for raw in facts["days"] if raw["date"] == day))
 
     @staticmethod
     def _adjacent(year: int, month: int, delta: int) -> Optional[Dict[str, int]]:
@@ -148,7 +166,29 @@ class WorkbenchOperatorCalendarService:
 
     def day_state(self, day: str, states: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         """这个人某一天的完整状态。states 必须来自同一次 range_states。"""
-        return self._state(day, states)
+        return self._identified(self._raw_day(day, states))
+
+    def _prepare_operator_payload(
+        self, fields: Dict[str, Any], before: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Optional[PeriodFacts]]:
+        row = before["row"]
+        payload: Dict[str, Any] = {"operator_id": self.operator_code, "date": before["date"]}
+        if row is not None:
+            payload.update({key: row[key] for key in
+                            ("day_type", "efficiency", "allow_normal", "allow_urgent", "remark")})
+        patch = calendar_domain_fields(fields)
+        if row is None and patch["day_type"] == "workday" and "periods" not in patch:
+            raise ValidationError("上班的日子必须填写工作时段。", field="periods")
+        require_periods_when_rest_turns_work(before["date"], row, patch)
+        facts: Optional[PeriodFacts] = None
+        if "periods" in patch:
+            admitted_facts: PeriodFacts = patch.pop("periods")
+            payload["periods_json"] = admitted_facts.periods_json
+            facts = admitted_facts
+        elif row is not None:
+            payload["periods_json"] = row["periods_json"]
+        payload.update(patch)
+        return payload, facts
 
     def proposed_row(
         self,
@@ -156,63 +196,43 @@ class WorkbenchOperatorCalendarService:
         before: Dict[str, Any],
         *,
         context: CalendarNormalizationContext,
-        projection: CalendarProjection,
+        projection: CalendarEngine,
     ) -> OperatorCalendar:
-        """按领域规则算出这一天保存后的行；与人员详情面板走同一条一致性校验，不合规直接抛拒绝。
-
-        fields 用的是界面字段名（type/periods/eff/allowNormal/allowUrgent/note），
-        不经过界面的输入模型，取值合法性由调用方自己校验。
-        """
-        return self._proposed(fields, before, context=context, projection=projection)
-
-    # ---------- 写 ----------
-
-    def _proposed(
-        self,
-        fields: Dict[str, Any],
-        before: Dict[str, Any],
-        *,
-        context: CalendarNormalizationContext,
-        projection: CalendarProjection,
-    ) -> OperatorCalendar:
-        """以这一天的原行为基底再打补丁，没给的项保持原样。
+        """以这一天的原行为基底再打补丁，没给的项保持原样，并复用和登记 ``projection`` 时段缓存。
 
         新增上班的一天必须填工作时段（没有个人行的日子按班次或全局日历走，不替它套默认时段）；
         原来是假期的一天改成上班同样必须填。显式空数组表示明确零工时。
         """
-        row = before["row"]
-        payload: Dict[str, Any] = {"operator_id": self.operator_code, "date": before["date"]}
-        if row is not None:
-            payload.update({key: row[key] for key in
-                            ("day_type", "efficiency", "allow_normal", "allow_urgent", "remark", "periods_json")})
-        patch = calendar_domain_fields(fields)
-        if row is None and patch["day_type"] == "workday" and "periods" not in patch:
-            raise ValidationError("上班的日子必须填写工作时段。", field="periods")
-        require_periods_when_rest_turns_work(before["date"], row, patch)
-        payload.update(patch)
-        model = self._admin.build_operator_calendar_from_payload(payload, context=context)
-        effective_calendar_day(before["date"], model, projection=projection)
-        return model
+        payload, facts = self._prepare_operator_payload(fields, before)
+        if facts is not None:
+            projection.register_period_facts(facts)
+        elif before["row"] is not None:
+            projection.period_entry_for_json(payload["periods_json"])
+        return self._admin.build_operator_calendar_from_payload(payload, context=context)
+
+    # ---------- 写 ----------
 
     def _require_write_transaction(self) -> None:
         if not self.conn.in_transaction or not in_transaction_context(self.conn):
             raise RuntimeError("个人日历写入必须由外层 WorkbenchCommandService 持有写事务。")
 
     def apply_checked(self, action, normalized_input, checked):
-        """The guard has already read and bound these facts under this command lock."""
-        payload = normalized_input
+        """The guard has already read and bound these facts under this command lock.
+
+        ``action`` 是路由注册的动作（单日 upsert/delete、范围 range_clear），入参已经 ``normalize()`` 准入。"""
         if action == "range_clear":
             return self._clear_checked_range(checked)
-        if action not in ("upsert", "delete"):
-            raise ValidationError("不支持的个人日历操作。", field="action")
-        return self._apply_day(action, payload, checked)
+        return self._apply_day(action, normalized_input, checked)
 
     def _apply_day(self, action, payload, before):
+        if action != "upsert":
+            return self._write(before, None)
         context = self._normalization_context()
         try:
-            after = (self._proposed(payload["fields"], before, context=context,
-                                    projection=CalendarProjection({}, engine=self._base_engine()))
-                     if action == "upsert" else None)
+            row_payload, facts = self._prepare_operator_payload(payload["fields"], before)
+            if facts is None and before["row"] is not None:
+                decode_period_facts(row_payload["periods_json"])
+            after = self._admin.build_operator_calendar_from_payload(row_payload, context=context)
         except ValidationError as exc:
             # 表单入口：领域规则报的中立字段名在这里映射成界面路径。
             raise form_field_error(exc) from exc
@@ -226,7 +246,7 @@ class WorkbenchOperatorCalendarService:
         results, calendars, deleted, created = [], [], [], []
         for before, after in changes:
             day, ref = before["date"], before["calendar_ref"]
-            row = after.to_dict() if isinstance(after, OperatorCalendar) else after
+            row = None if after is None else after.to_dict()
             changed = row != before["row"]
             results.append(WorkbenchCommandOutcome("committed" if changed else "unchanged",
                                                    {"date": day, "calendar_ref": ref}))
@@ -251,20 +271,30 @@ class WorkbenchOperatorCalendarService:
                 outcome.data["calendar_ref"] = refs[entity_key(self.operator_code, outcome.data["date"])]
         return results
 
-    def preview_range_clear(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """只读：这段日期里有哪些天是单独设过的，清除后会恢复成班次或全局日历。"""
-        request = self.normalize("range_clear", payload)
-        if not self.conn.in_transaction:
-            raise RuntimeError("个人日历读取必须在快照事务中执行。")
-        states = self.range_states(request["start_date"], request["end_date"])
-        days = [self._listed_state(day, states) for day, state in states.items() if state["row"] is not None]
-        return {"request": request, "days": days, "count": len(days)}
+    def range_facts(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """这段日期里单独设过的天的原始日历事实，不解码时段、不做展示；范围预检的展示和写票、写锁内确认核对的写票
+        都从这一份算。
 
-    def _clear_checked_range(self, current):
-        results = self.write_days([(state, None) for state in current["days"]])
-        return WorkbenchCommandOutcome("committed" if any(item.result == "committed" for item in results) else "unchanged",
-                                       {"dates": [{**item.data, "result": item.result} for item in results],
-                                        "cleared_count": sum(item.result == "committed" for item in results)})
+        ``request`` 是路由边界 ``normalize("range_clear", ...)`` 交出的范围；预检与确认共用这一份，不再归一。"""
+        self._require_read_transaction()
+        states = self.range_states(request["start_date"], request["end_date"])
+        return {"request": request,
+                "days": [self._raw_day(day, states) for day, state in states.items() if state["row"] is not None]}
+
+    def preview_range_clear(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """只读：这段日期里有哪些天是单独设过的，清除后会恢复成班次或全局日历。``facts`` 是预检所依据的
+        ``range_facts``，预检按它签写票。"""
+        facts = self.range_facts(request)
+        days = [self._listed_state(raw) for raw in facts["days"]]
+        return {"request": request, "days": days, "count": len(days), "facts": facts}
+
+    def _clear_checked_range(self, facts):
+        results = self.write_days([(self._identified(raw), None) for raw in facts["days"]])
+        return WorkbenchCommandOutcome(
+            "committed" if results else "unchanged",
+            {"dates": [{**item.data, "result": item.result} for item in results],
+             "cleared_count": len(results)},
+        )
 
     @staticmethod
     def public_day(state: Dict[str, Any]) -> Dict[str, Any]:

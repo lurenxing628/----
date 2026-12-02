@@ -3,9 +3,9 @@ from __future__ import annotations
 import os
 import time
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Dict, Tuple
 
-from core.infrastructure.backup import MIN_KEEP_BACKUPS, protected_recent_backup_paths
+from core.infrastructure.backup import MIN_KEEP_BACKUPS, backup_file_io_lock
 from core.infrastructure.logging import safe_log
 from core.infrastructure.safe_files import UnsafeFixedFileError, remove_fixed_file, stat_regular_file
 from core.infrastructure.transaction import TransactionManager
@@ -47,9 +47,9 @@ def _survey_backup_files(backup_dir: str) -> Tuple[list, Dict[str, Any]]:
             continue
         survey.append((mtime, fn, fp))
     return survey, {
-        "mtime_error_count": int(mtime_error_count),
+        "mtime_error_count": mtime_error_count,
         "mtime_error_sample": mtime_error_sample,
-        "unsafe_backup_count": int(unsafe_backup_count),
+        "unsafe_backup_count": unsafe_backup_count,
         "unsafe_backup_sample": unsafe_backup_sample,
     }
 
@@ -59,29 +59,28 @@ def cleanup_backups_with_limit(
     *,
     keep_days: int,
     max_delete: int,
-    min_keep: int = MIN_KEEP_BACKUPS,
 ) -> Tuple[int, Dict[str, Any]]:
-    cutoff = datetime.now() - timedelta(days=int(keep_days))
-    min_keep = max(0, int(min_keep))
+    cutoff = datetime.now() - timedelta(days=keep_days)
     if not os.path.exists(backup_dir):
         return 0, {"cutoff": format_job_time(cutoff), "skipped": True, "reason": "backup_dir_not_exists"}
 
     survey, scan_meta = _survey_backup_files(backup_dir)
 
-    # B01：数量保底——无论天龄，最新 min_keep 份一律不删，
-    # 防长期停机后所有备份都过期时把唯一好备份剪光（对称于日志清理 min_keep_logs）。
-    protected = protected_recent_backup_paths(survey, min_keep)
-    candidates = [item for item in survey if item[0] < cutoff and item[2] not in protected]
-    kept_recent_count = sum(1 for item in survey if item[0] < cutoff and item[2] in protected)
-
-    candidates.sort(key=lambda x: x[0])
+    # B01：数量保底——单次按 (mtime, 文件名) 升序排序，末尾最新 MIN_KEEP_BACKUPS 份一律不删，
+    # 其余过期项已按最旧优先排好顺序直接作为淘汰候选（防长期停机后剪光唯一好备份）。
+    ordered = sorted(survey, key=lambda item: (item[0], item[1]))
+    keep_start = max(0, len(ordered) - MIN_KEEP_BACKUPS)
+    prunable, protected = ordered[:keep_start], ordered[keep_start:]
+    candidates = [item for item in prunable if item[0] < cutoff]
+    kept_recent_count = sum(1 for item in protected if item[0] < cutoff)
     removed = 0
     removed_sample = []
     delete_error_count = 0
     delete_error_sample = []
-    for _, fn, fp in candidates[: int(max_delete)]:
+    for _, fn, fp in candidates[:max_delete]:
         try:
-            remove_fixed_file(fp, allow_symlink=False)
+            with backup_file_io_lock(fp):
+                remove_fixed_file(fp)
             removed += 1
             if len(removed_sample) < 10:
                 removed_sample.append(fn)
@@ -94,11 +93,11 @@ def cleanup_backups_with_limit(
     return removed, {
         "cutoff": format_job_time(cutoff),
         "candidates": len(candidates),
-        "min_keep": int(min_keep),
-        "kept_recent_count": int(kept_recent_count),
+        "min_keep": MIN_KEEP_BACKUPS,
+        "kept_recent_count": kept_recent_count,
         "removed_sample": removed_sample,
         **scan_meta,
-        "delete_error_count": int(delete_error_count),
+        "delete_error_count": delete_error_count,
         "delete_error_sample": delete_error_sample,
     }
 
@@ -112,57 +111,48 @@ def cleanup_operation_logs_with_limit(
 ) -> Tuple[int, Dict[str, Any]]:
     log_repo = OperationLogRepository(conn)
     total = log_repo.count_all()
-    if int(total) <= int(min_keep_logs):
-        return 0, {"total": int(total), "skipped": True, "reason": "total_le_min_keep"}
+    if total <= min_keep_logs:
+        return 0, {"total": total, "skipped": True, "reason": "total_le_min_keep"}
 
-    cutoff_dt = datetime.utcnow() - timedelta(days=int(keep_days))
+    cutoff_dt = datetime.utcnow() - timedelta(days=keep_days)
     cutoff = format_job_time(cutoff_dt)
 
-    cand = int(log_repo.count_before(cutoff))
+    cand = log_repo.count_before(cutoff)
     if cand <= 0:
-        return 0, {"total": int(total), "cutoff": cutoff, "candidates": 0, "skipped": True, "reason": "no_candidates"}
+        return 0, {"total": total, "cutoff": cutoff, "candidates": 0, "skipped": True, "reason": "no_candidates"}
 
-    allow = min(int(max_delete), int(total) - int(min_keep_logs))
+    allow = min(max_delete, total - min_keep_logs)
     to_delete = min(cand, allow)
-    if to_delete <= 0:
-        return 0, {"total": int(total), "cutoff": cutoff, "candidates": cand, "skipped": True, "reason": "allow_le_0"}
 
-    log_repo.delete_oldest_before(cutoff, int(to_delete))
-    return int(to_delete), {"total": int(total), "cutoff": cutoff, "candidates": cand, "allow": int(allow)}
+    log_repo.delete_oldest_before(cutoff, to_delete)
+    return to_delete, {"total": total, "cutoff": cutoff, "candidates": cand, "allow": allow}
 
 
-def maybe_run_auto_backup_cleanup(
+def run_auto_backup_cleanup(
     conn,
     *,
     job_repo,
     now: datetime,
-    interval_minutes: int,
     backup_dir: str,
     keep_days: int,
     max_backup_delete_per_run: int,
     job_key: str,
     logger,
     op_logger,
-    is_due_fn: Callable[..., bool],
-    min_keep_backups: int = MIN_KEEP_BACKUPS,
 ) -> bool:
-    if not is_due_fn(job_repo, job_key, now, interval_minutes):
-        return False
-
     t0 = time.time()
     try:
         removed, meta = cleanup_backups_with_limit(
-            backup_dir=str(backup_dir),
-            keep_days=int(keep_days),
-            max_delete=int(max_backup_delete_per_run),
-            min_keep=int(min_keep_backups),
+            backup_dir=backup_dir,
+            keep_days=keep_days,
+            max_delete=max_backup_delete_per_run,
         )
         time_cost_ms = int((time.time() - t0) * 1000)
         detail = {
             "mode": "auto",
-            "keep_days": int(keep_days),
-            "removed_count": int(removed),
-            "max_delete_per_run": int(max_backup_delete_per_run),
+            "keep_days": keep_days,
+            "removed_count": removed,
+            "max_delete_per_run": max_backup_delete_per_run,
             "time_cost_ms": time_cost_ms,
             **meta,
         }
@@ -215,39 +205,34 @@ def maybe_run_auto_backup_cleanup(
         return False
 
 
-def maybe_run_auto_log_cleanup(
+def run_auto_log_cleanup(
     conn,
     *,
     job_repo,
     now: datetime,
-    interval_minutes: int,
     keep_days: int,
     min_keep_logs: int,
     max_log_delete_per_run: int,
     job_key: str,
     logger,
     op_logger,
-    is_due_fn: Callable[..., bool],
 ) -> bool:
-    if not is_due_fn(job_repo, job_key, now, interval_minutes):
-        return False
-
     t0 = time.time()
     try:
         with TransactionManager(conn).transaction():
             deleted, meta = cleanup_operation_logs_with_limit(
                 conn,
-                keep_days=int(keep_days),
-                min_keep_logs=int(min_keep_logs),
-                max_delete=int(max_log_delete_per_run),
+                keep_days=keep_days,
+                min_keep_logs=min_keep_logs,
+                max_delete=max_log_delete_per_run,
             )
         time_cost_ms = int((time.time() - t0) * 1000)
         detail = {
             "mode": "auto",
-            "keep_days": int(keep_days),
-            "deleted_count": int(deleted),
-            "min_keep_logs": int(min_keep_logs),
-            "max_delete_per_run": int(max_log_delete_per_run),
+            "keep_days": keep_days,
+            "deleted_count": deleted,
+            "min_keep_logs": min_keep_logs,
+            "max_delete_per_run": max_log_delete_per_run,
             "time_cost_ms": time_cost_ms,
             **meta,
         }

@@ -1,5 +1,5 @@
 {
-  "source_note": "Read-only HTTP200 baseline and paired candidate workspace captured during stage-06-repair-01. Workspace retains only existing RunBaselineAPI.validate inputs; their saved values are unchanged.",
+  "source_note": "Read-only HTTP200 baseline and paired candidate workspace captured during stage-06-repair-01. Workspace retains only the inputs the current RunBaselineAPI.read and RunBaselineModel consume; their saved values are unchanged. Each arranged side also carries the current DTO's occupied_machine_refs, occupied_operator_refs and occupied_segments (no actual report segments: the segments are empty and the occupied refs are the arranged machine and operator).",
   "baseline": {
     "data": {
       "baseline": {
@@ -17,37 +17,9 @@
       },
       "batch_ref": "4c0a10c4918965272b7248fb43c1b1f9d14fa2e3e988ccd1",
       "candidate": {
-        "blocked_reasons": [
-          {
-            "capability": "adopt",
-            "code": "candidate_adoption_preview_required",
-            "message": "正式采用前，请先检查完整候选方案。"
-          },
-          {
-            "capability": "edit_draft",
-            "code": "candidate_draft_not_connected",
-            "message": "调整候选方案需先新增试调草稿。"
-          },
-          {
-            "capability": "report_actual",
-            "code": "candidate_execution_write_not_connected",
-            "message": "正式采用方案后，才能按计划报工。"
-          }
-        ],
         "candidate_ref": "5c49d2b6a3c6e1803490eb74657bc9c2be8e645044c98348",
-        "capabilities": {
-          "adopt": false,
-          "edit_draft": false,
-          "export": true,
-          "report_actual": false,
-          "view": true
-        },
         "completeness": "partial",
         "label": "重点工序优先方案 3/3",
-        "metric_scopes": {
-          "delivery": "completed_batches_only",
-          "resources": "scheduled_results_only"
-        },
         "metrics": {
           "changeover_count": {
             "reason": null,
@@ -102,13 +74,6 @@
         "status": "partial",
         "task_count": 31
       },
-      "capabilities": {
-        "adopt": false,
-        "edit_draft": false,
-        "export": false,
-        "report_actual": false,
-        "view": true
-      },
       "comparisons": [
         {
           "baseline_segment": null,
@@ -125,6 +90,13 @@
               "label": "准备验收分件设备",
               "ref": "9b88e5dc2af0c4aaf4b13b4c3a9dc7dc8b31a419c65b6458"
             },
+            "occupied_machine_refs": [
+              "9b88e5dc2af0c4aaf4b13b4c3a9dc7dc8b31a419c65b6458"
+            ],
+            "occupied_operator_refs": [
+              "ddbae7d0ff5dd18ad1d7b095fb153df0bea5963689fe945e"
+            ],
+            "occupied_segments": [],
             "operator": {
               "label": "准备验收人员 2",
               "ref": "ddbae7d0ff5dd18ad1d7b095fb153df0bea5963689fe945e"
@@ -165,7 +137,6 @@
             "target_quantity": 1,
             "unknown_record_count": 0
           },
-          "improvement_assessment": null,
           "operation_ref": "b65b7b8646097ede4bcb639cf3cbfee9e1bce23277e0c488",
           "part_label": "准备需求验收零件",
           "piece_id": null,
@@ -221,7 +192,6 @@
             "target_quantity": 1,
             "unknown_record_count": 0
           },
-          "improvement_assessment": null,
           "operation_ref": "014e048135e9789ab34aff4390e58a32685f672c9f312059",
           "part_label": "准备需求验收零件",
           "piece_id": null,
@@ -280,8 +250,8 @@
           "completed_policy": "preserve_actuals",
           "end_date": "2026-10-30",
           "hold_window": {
-            "end": "2026-10-13T09:01",
-            "start": "2026-10-13T09:00"
+            "end": "2026-10-13T09:01:00",
+            "start": "2026-10-13T09:00:00"
           },
           "material_strategy": "stage",
           "missing_resource_policy": "auto_assign",
@@ -291,7 +261,6 @@
         "metadata_basis": "captured_at_run_admission",
         "run_ref": "cb290bffcd82d59594e4d629023df19e3b5fd375e9cca4ca"
       },
-      "improvement_assessment": null,
       "operation_count": 2,
       "time_scope": {
         "counterpart_policy": "retain_complete_counterpart",
@@ -317,37 +286,9 @@
   },
   "workspace": {
     "candidate": {
-      "blocked_reasons": [
-        {
-          "capability": "adopt",
-          "code": "candidate_adoption_preview_required",
-          "message": "正式采用前，请先检查完整候选方案。"
-        },
-        {
-          "capability": "edit_draft",
-          "code": "candidate_draft_not_connected",
-          "message": "调整候选方案需先新增试调草稿。"
-        },
-        {
-          "capability": "report_actual",
-          "code": "candidate_execution_write_not_connected",
-          "message": "正式采用方案后，才能按计划报工。"
-        }
-      ],
       "candidate_ref": "5c49d2b6a3c6e1803490eb74657bc9c2be8e645044c98348",
-      "capabilities": {
-        "adopt": false,
-        "edit_draft": false,
-        "export": true,
-        "report_actual": false,
-        "view": true
-      },
       "completeness": "partial",
       "label": "重点工序优先方案 3/3",
-      "metric_scopes": {
-        "delivery": "completed_batches_only",
-        "resources": "scheduled_results_only"
-      },
       "metrics": {
         "changeover_count": {
           "reason": null,
@@ -423,8 +364,8 @@
         "completed_policy": "preserve_actuals",
         "end_date": "2026-10-30",
         "hold_window": {
-          "end": "2026-10-13T09:01",
-          "start": "2026-10-13T09:00"
+          "end": "2026-10-13T09:01:00",
+          "start": "2026-10-13T09:00:00"
         },
         "material_strategy": "stage",
         "missing_resource_policy": "auto_assign",

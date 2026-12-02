@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 
 from core.infrastructure.database import get_connection
-from core.models.workbench_command import WorkbenchCommandRejected, WorkbenchCommandUncertain
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.commands import WorkbenchCommandService
 from tests.workbench.dashboard_external_handling_support import external_handling_case as _handling_case  # noqa: F401
 from tests.workbench.dashboard_external_handling_support import ledger_counts, production_storage
@@ -25,10 +25,11 @@ def test_receipt_write_failure_rolls_back_state_history_and_receipt(external_han
         "CREATE TRIGGER dt_injected_abort BEFORE INSERT ON WorkbenchCommandReceipts"
         " BEGIN SELECT RAISE(ABORT,'injected'); END"
     )
-    with pytest.raises(WorkbenchCommandUncertain):
+    with pytest.raises(WorkbenchCommandRejected) as not_saved:
         case.command(item, follow(), key="external-handling-rollback-01")
+    assert not_saved.value.code == "storage_failure"
     assert not case.conn.in_transaction and ledger_counts(case.conn) == counts
-    assert WorkbenchCommandService(case.conn).lookup("external-handling-rollback-01") is None
+    assert WorkbenchCommandService(case.conn).repo.get("external-handling-rollback-01") is None
     assert production_storage(case.conn) == before
 
 

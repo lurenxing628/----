@@ -6,7 +6,7 @@ from typing import Optional
 from core.errors import AppError
 from core.models.enums import RunState
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_preflight import check_stored_input
+from core.models.workbench_preflight import AdmittedRunInput, check_stored_input
 from core.models.workbench_run_history import inconsistent, local_datetime
 
 from .candidate_values import corrupt
@@ -71,14 +71,13 @@ def failure_reason(row, result):
     return None if error is None else {"code": error["code"], "message": error["message"]}
 
 
-def admitted_run_input(value):
+def admitted_run_input(value) -> AdmittedRunInput:
     """A run's stored normalized input, admitted once wherever it is read: the writer's key set and value
     domains (``check_stored_input``), with no default filled in; anything else is a corrupt archive."""
     try:
-        check_stored_input(value)
+        return check_stored_input(value)
     except WorkbenchCommandRejected:
         corrupt()
-    return value
 
 
 _SCOPE_FIELDS = ("start_date", "end_date", "ready_check", "missing_resource_policy", "completed_policy", "material_strategy")

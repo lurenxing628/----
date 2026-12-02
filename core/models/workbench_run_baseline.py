@@ -1,7 +1,7 @@
 """Admission-baseline read scope and descriptive comparison DTOs, not plan scores."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from core.models.workbench_run_candidate import RunCandidateReadScope
 
@@ -17,36 +17,70 @@ def baseline_reason(code):
         "no_admission_baseline": "排产时没有正式计划可供对比。",
         "no_baseline_operation": "此工序在初始计划中未安排。",
         "candidate_operation_unscheduled": "此候选方案未安排该工序。",
+        "closed_out_batch": "这批在排产起点前已整批完工结案，退出新计划。",
         "outside_selected_batches": "这道工序只在排产时的正式计划里，不在这次选择的范围内。",
         "execution_affected": "排产时此工序已开工或数量不明。",
         "effective_hours_not_recorded": "初始计划未记录有效加工工时。",
-        "historical_supplier_not_recorded": "初始计划未记录供应商安排。",
-        "historical_source_unavailable": "原安排的自制或外协来源缺少可核对依据。",
         "not_an_optimization_score": "安排变动对比。",
         "no_comparable_operations": "这次范围里没有能核对并一一对应的安排。",
-        "resource_identity_unavailable": "有一边没有可核对的设备人员编号，资源有没有变不清楚。",
     }
     return {"code": code, "message": messages[code]}
 
 
-def _resource_identity(side, kind):
-    resource = side[kind]
-    if resource is not None:
-        return resource["ref"] is not None, resource["ref"]
-    known = not any(row["field"] in (kind, kind + ".ref") for row in side["data_gaps"])
-    return known, None
+def occupied_resources(side, kind) -> List[Dict[str, Any]]:
+    """The ``kind`` resources one arrangement occupies in time order: its real occupied segments' (a segment on the
+    previous one's resource merged into it), else the arrangement row's own; none without one. A supplier is the
+    row's own only: occupied segments are actual machine and operator reports."""
+    segments = side["occupied_segments"] if kind != "supplier" else ()
+    if not segments:
+        return [] if side[kind] is None else [side[kind]]
+    result: List[Dict[str, Any]] = []
+    for segment in segments:
+        resource = segment[kind]
+        if not result or result[-1]["ref"] != resource["ref"]:
+            result.append(resource)
+    return result
 
 
-def _resource_change(before, after, kind):
-    previous, current = _resource_identity(before, kind), _resource_identity(after, kind)
-    return previous[1] != current[1] if previous[0] and current[0] else None
+def resource_identity(side, kind) -> Tuple[str, ...]:
+    """The one resource identity every arrangement comparison uses: the permanent refs of ``occupied_resources``,
+    ``()`` when it occupies no ``kind`` resource. Every occupied resource holds its ref: an adopted task records a
+    resource's id, ref and name together (``official_persistence.AdoptedResource``), a candidate task its archived
+    resource (``candidate_tasks.task_resource``) and an occupied segment its archived actual one
+    (``GenerationFacts.actual_resource``)."""
+    return tuple(resource["ref"] for resource in occupied_resources(side, kind))
 
 
-def _comparison_state(candidate, baseline, selected):
+def resource_identity_token(side, kind) -> str:
+    """``resource_identity`` as stored comparison text: ``""`` none, else the refs joined by commas."""
+    return ",".join(resource_identity(side, kind))
+
+
+def occupied_resource_text(side, kind, field) -> Optional[str]:
+    """One export cell: ``field`` (ref or label) of ``occupied_resources`` in order, joined; empty for an unarranged
+    side or one without such a resource. Every occupied resource holds both (``resource_identity``), its label the
+    name its source recorded at that time."""
+    if side is None:
+        return None
+    resources = occupied_resources(side, kind)
+    if not resources:
+        return None
+    return "、".join(resource[field] for resource in resources)
+
+
+def _resource_change(before, after, kind) -> bool:
+    return resource_identity(before, kind) != resource_identity(after, kind)
+
+
+def _comparison_state(candidate, baseline, selected, candidate_status):
     reasons = []
     if candidate is None:
-        status = "unscheduled" if selected else "baseline_only"
-        reasons.append(baseline_reason("candidate_operation_unscheduled" if selected else "outside_selected_batches"))
+        if selected and candidate_status is None:
+            status = "baseline_only"
+            reasons.append(baseline_reason("closed_out_batch"))
+        else:
+            status = "unscheduled" if selected else "baseline_only"
+            reasons.append(baseline_reason("candidate_operation_unscheduled" if selected else "outside_selected_batches"))
     elif baseline is None:
         status = "newly_scheduled"
         reasons.append(baseline_reason("no_baseline_operation"))
@@ -77,8 +111,8 @@ class RunBaselineComparison:
 
     def to_dict(self):
         candidate, baseline = self.candidate, self.baseline_segment
-        status, reasons = _comparison_state(candidate, baseline, self.selected)
-        affected = _execution_affected(self.labels["execution_at_generation"])
+        status, reasons = _comparison_state(candidate, baseline, self.selected, self.candidate_status)
+        affected = _execution_affected(self.labels.get("execution_at_generation"))
         if affected:
             reasons.append(baseline_reason("execution_affected"))
         delta: Dict[str, Any] = dict(start_hours=None, end_hours=None, elapsed_hours=None, machine_changed=None,
@@ -95,12 +129,8 @@ class RunBaselineComparison:
                          machine_changed=_resource_change(baseline, candidate, "machine"),
                          operator_changed=_resource_change(baseline, candidate, "operator"),
                          supplier_changed=_resource_change(baseline, candidate, "supplier"))
-            if delta["machine_changed"] is None or delta["operator_changed"] is None:
-                reasons.append(baseline_reason("resource_identity_unavailable"))
-            if candidate["source"] == "external" and delta["supplier_changed"] is None:
-                reasons.append(baseline_reason("historical_supplier_not_recorded"))
         return {**self.labels, "operation_ref": self.operation_ref, "row_ref": self.row_ref,
                 "candidate": candidate, "baseline_segment": baseline,
                 "selected_at_admission": self.selected, "candidate_operation_status": self.candidate_status,
                 "status": status, "comparison_available": status == "matched", "delta": delta,
-                "execution_affected": affected, "improvement_assessment": None, "reasons": reasons}
+                "execution_affected": affected, "reasons": reasons}

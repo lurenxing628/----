@@ -14,13 +14,12 @@ def accumulate_busy_hours(
     operator_id: str,
     start_time: datetime,
     end_time: datetime,
-) -> float:
+) -> None:
     duration_hours = (end_time - start_time).total_seconds() / 3600.0
     if machine_id:
         machine_busy_hours[machine_id] = machine_busy_hours.get(machine_id, 0.0) + duration_hours
     if operator_id:
         operator_busy_hours[operator_id] = operator_busy_hours.get(operator_id, 0.0) + duration_hours
-    return duration_hours
 
 
 def update_machine_last_state(
@@ -29,18 +28,17 @@ def update_machine_last_state(
     last_op_type_by_machine: MachineTypeState,
     machine_id: str,
     end_time: datetime,
-    op_type_name: Optional[str],
     seed_mode: bool,
     start_time: datetime,
     op_id: int,
-    op_type_id: Optional[str] = None,
+    op_type_id: Optional[str],
 ) -> None:
     if not machine_id:
         return
 
-    # Result rows carry Optional types: seed rows may lack them or keep the stored spelling.
-    op_type = "" if op_type_name is None else op_type_name.strip()
-    last_op_type_by_machine.record(machine_id, start_time, end_time, op_id, "" if op_type_id is None else op_type_id)
+    # Result rows carry Optional op_type_id: seed rows may lack an unbound work-type identity.
+    op_type = "" if op_type_id is None else op_type_id
+    last_op_type_by_machine.record(machine_id, start_time, end_time, op_id, op_type)
     prev_end = last_end_by_machine.get(machine_id)
 
     if seed_mode:

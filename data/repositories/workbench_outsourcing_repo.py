@@ -17,6 +17,13 @@ class RawReceiptFacts(TypedDict):
     latest: Optional[Dict[str, Any]]
 
 
+_RECEIPT_READ_COLUMNS = (
+    "outsourcing_ref,target_kind,batch_ref,supplier_ref,origin_json,created_at,"
+    "latest_fact_ref,history_count,sent,planned,returned,"
+    "confirmed_state,declared_operator,local_operator,reason,recorded_at"
+)
+
+
 class WorkbenchOutsourcingRepository:
     def __init__(self, conn):
         self.conn = conn
@@ -24,7 +31,6 @@ class WorkbenchOutsourcingRepository:
     @staticmethod
     def _header(row, members: List[str]) -> Dict[str, Any]:
         origin = read_stored_json(row["origin_json"], dict)
-        identity = read_stored_json(row["identity_json"], dict)
         return {
             "outsourcing_ref": row["outsourcing_ref"],
             "target_kind": row["target_kind"],
@@ -32,7 +38,6 @@ class WorkbenchOutsourcingRepository:
             "supplier_ref": row["supplier_ref"],
             "created_at": row["created_at"],
             "origin": origin,
-            "identity": identity,
             "target": {
                 "kind": row["target_kind"],
                 "batch_ref": row["batch_ref"],
@@ -75,7 +80,9 @@ class WorkbenchOutsourcingRepository:
         rows = {
             row["outsourcing_ref"]: row
             for row in self.conn.execute(
-                "SELECT * FROM WorkbenchOutsourcingReceipts "
+                "SELECT "
+                + _RECEIPT_READ_COLUMNS
+                + " FROM WorkbenchOutsourcingReceipts "
                 "WHERE outsourcing_ref IN (SELECT value FROM json_each(?))",
                 (json.dumps(list(captured)),),
             )
@@ -93,7 +100,9 @@ class WorkbenchOutsourcingRepository:
     def all_receipt_facts(self, limit: int):
         """Read up to limit + 1 receipt rows; return (count_or_overflow, decoded_map)."""
         rows = self.conn.execute(
-            "SELECT * FROM WorkbenchOutsourcingReceipts ORDER BY outsourcing_ref LIMIT ?",
+            "SELECT "
+            + _RECEIPT_READ_COLUMNS
+            + " FROM WorkbenchOutsourcingReceipts ORDER BY outsourcing_ref LIMIT ?",
             (limit + 1,),
         ).fetchall()
         if len(rows) > limit or not rows:
@@ -138,7 +147,9 @@ class WorkbenchOutsourcingRepository:
         if total == 0 or offset >= total:
             return [], total
         rows = self.conn.execute(
-            "SELECT * FROM WorkbenchOutsourcingReceipts"
+            "SELECT "
+            + _RECEIPT_READ_COLUMNS
+            + " FROM WorkbenchOutsourcingReceipts"
             + where
             + " ORDER BY outsourcing_ref LIMIT ? OFFSET ?",
             [*params, size, offset],
@@ -153,17 +164,16 @@ class WorkbenchOutsourcingRepository:
         ]
         return items, total
 
-    def history(self, ref, number: int, size: int):
-        count = self.conn.execute(
-            "SELECT COUNT(*) FROM WorkbenchOutsourcingFacts WHERE outsourcing_ref=?",
-            (ref,),
-        ).fetchone()[0]
+    def history(self, ref, number: int, size: int, *, total: int):
+        offset = (number - 1) * size
+        if offset >= total:
+            return [], page_meta(number, size, total)
         rows = self.conn.execute(
             "SELECT * FROM WorkbenchOutsourcingFacts WHERE outsourcing_ref=? "
             "ORDER BY sequence DESC LIMIT ? OFFSET ?",
-            (ref, size, (number - 1) * size),
+            (ref, size, offset),
         ).fetchall()
-        return [dict(row) for row in rows], page_meta(number, size, count)
+        return [dict(row) for row in rows], page_meta(number, size, total)
 
     def append(self, prepared, *, request_key, local_operator, now):
         if not self.conn.in_transaction:

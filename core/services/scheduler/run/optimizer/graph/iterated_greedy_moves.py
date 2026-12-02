@@ -4,8 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from core.errors import ValidationError
-
 from .repair_decisions import RepairParentPreparation
 
 
@@ -61,11 +59,8 @@ def insertion_positions(without: List[int], op_id: int, *, parent: IGParent, anc
                         explore: bool = False) -> List[int]:
     """Ranks between the last predecessor and the first successor, nearest to the old rank first."""
     index = {item: position for position, item in enumerate(without)}
-    low = max((index[item] + 1 for item in parent.predecessors[op_id] if item in index), default=0)
-    high = min((index[item] for item in parent.successors[op_id] if item in index), default=len(without))
-    if low > high:
-        raise ValidationError("GraphReady 迭代贪心遇到无法满足前后置关系的工序顺序。", field="graph_ready_iterated_greedy",
-                              details={"reason": "graph_ready_ig_cyclic_order"})
+    low = max((index[item] + 1 for item in parent.predecessors[op_id]), default=0)
+    high = min((index[item] for item in parent.successors[op_id]), default=len(without))
     centre = min(max(anchor, low), high)
     positions = [centre]
     _extend_insertion_probes(positions, low=low, high=high, centre=centre, window=window, double_distance=True)

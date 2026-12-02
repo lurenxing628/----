@@ -3,11 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple
 
-from core.algorithm_runtime.graph_cycle import kahn_unreachable_op_ids
 from core.errors import ValidationError
-from core.shared.strict_parse import finite_float, is_number
 
 from .sgs_priority_keys import ValidatedGraphPriorityKeys
 from .sgs_scoring import collect_batch_head_candidates
@@ -32,64 +30,30 @@ class PreparedGraphReadyTopology:
     initial_ready: FrozenSet[int]
 
 
-def prepare_graph_ready_topology(context: Any, operations: List[OpForScheduleAlgo]) -> PreparedGraphReadyTopology:
-    """Validate the graph input once against the unseeded operations it schedules."""
-    if not isinstance(context, dict) or not context.get("enabled"):
-        raise ValidationError("图 ready 队列上下文无效，不能启用图排产候选。", field="graph_ready_context")
-    op_ids: Set[int] = set()
-    for op in operations:
-        if op.id in op_ids:
-            raise ValidationError(f"图 ready 队列上下文发现重复 op_id：{op.id}", field="graph_ready_context")
-        op_ids.add(op.id)
-    schedulable_ids = _op_id_set(context.get("schedulable_op_ids"), field="schedulable_op_ids")
-    fixed_op_ids = _op_id_set(context.get("fixed_op_ids"), field="fixed_op_ids")
-    overlap = sorted(schedulable_ids.intersection(fixed_op_ids))
-    if overlap:
-        sample = overlap[:20]
-        raise ValidationError(
-            f"图 ready 队列上下文不一致：待排工序不能同时是固定/已完成工序：{sample}",
-            field="graph_ready_context",
-            details={
-                "reason": "schedulable_fixed_overlap",
-                "overlap_count": len(overlap),
-                "overlap_sample": sample,
-            },
-        )
-    if schedulable_ids != op_ids:
-        raise ValidationError("图 ready 队列上下文和本次待排工序不一致。", field="graph_ready_context")
-    predecessor_map, successor_map = _validate_graph_ready_links(
-        op_ids=schedulable_ids.union(fixed_op_ids),
-        predecessor_map=context.get("predecessor_op_ids_by_op_id"),
-        successor_map=context.get("successor_op_ids_by_op_id"),
-    )
+def prepare_graph_ready_topology(context: Dict[str, Any]) -> PreparedGraphReadyTopology:
+    """Freeze the run's graph facts once for the decodes that share them.
+
+    ``build_graph_ready_context`` built ``context`` in this run from the same operations: the schedulable set is
+    exactly the operations to schedule, disjoint from the fixed set, and every link names a graph node.
+    """
+    schedulable_ids = frozenset(context["schedulable_op_ids"])
+    predecessors = {op_id: frozenset(ids) for op_id, ids in context["predecessor_op_ids_by_op_id"].items()}
+    successors = {op_id: frozenset(ids) for op_id, ids in context["successor_op_ids_by_op_id"].items()}
     initial_remaining_counts = {
-        op_id: sum(1 for predecessor_id in predecessor_map[op_id] if predecessor_id in schedulable_ids)
+        op_id: sum(1 for predecessor_id in predecessors[op_id] if predecessor_id in schedulable_ids)
         for op_id in sorted(schedulable_ids)
     }
     initial_ready = frozenset(
         op_id for op_id, count in initial_remaining_counts.items() if count == 0
     )
-    if kahn_unreachable_op_ids(
-        schedulable_ids=schedulable_ids,
-        successor_map=successor_map,
-        initial_remaining_counts=initial_remaining_counts,
-    ):
-        raise ValidationError("图 ready 队列上下文包含环形前后置关系。", field="graph_ready_context")
-    sort_keys = _graph_sort_key_map(context.get("sort_key_by_op_id"), schedulable_ids=schedulable_ids)
     return PreparedGraphReadyTopology(
-        schedulable_ids, fixed_op_ids,
-        MappingProxyType(predecessor_map),
-        MappingProxyType(successor_map),
-        MappingProxyType(sort_keys),
+        schedulable_ids, frozenset(context["fixed_op_ids"]),
+        MappingProxyType(predecessors),
+        MappingProxyType(successors),
+        MappingProxyType(context["sort_key_by_op_id"]),
         MappingProxyType(initial_remaining_counts),
         initial_ready,
     )
-
-
-def _op_id_set(value: Any, *, field: str) -> FrozenSet[int]:
-    if not isinstance(value, (set, frozenset, list, tuple)) or not all(type(item) is int and item > 0 for item in value):
-        raise ValidationError(f"图 ready 队列上下文 {field} 必须是正整数 op_id 集合。", field="graph_ready_context")
-    return frozenset(value)
 
 
 def prepare_graph_ready_state(
@@ -130,110 +94,11 @@ def prepare_graph_ready_state(
     }
 
 
-def _graph_priority_key_number(value: Any) -> float:
-    if not is_number(value):
-        raise ValidationError("图评分 key 必须是数字 tuple。", field="graph_ready_context")
-    number = finite_float(value)
-    if number is None:
-        raise ValidationError("图评分 key 不能包含 NaN 或 Inf。", field="graph_ready_context")
-    return number
-
-
-def graph_priority_key_map(value: Any, *, schedulable_ids: AbstractSet[int]) -> ValidatedGraphPriorityKeys:
-    """Admit keys once per exact operation set, producing their static order and weak order.
-
-    Every producer passes the preparation's own ``topology.schedulable_ids`` instance, so keys
-    already admitted against that instance come back as is. SGS compares ``(penalty, *graph key,
-    *dispatch key)``; one common width keeps the weak order exact, while mixed widths would let a
-    shorter key's prefix swallow dispatch-key positions, so admission rejects them.
-    """
-    if type(value) is ValidatedGraphPriorityKeys and (
-            value.schedulable_ids is schedulable_ids or value.schedulable_ids == schedulable_ids):
-        return value
-    if not isinstance(value, dict):
-        raise ValidationError("图评分上下文缺少 graph_priority_key_by_op_id 映射。", field="graph_ready_context")
-    _validate_exact_key_set(value, schedulable_ids=schedulable_ids, label="图评分 key")
-    normalized: Dict[int, Tuple[float, ...]] = {}
-    width: Optional[int] = None
-    for op_id in sorted(schedulable_ids):
-        raw_key = value[op_id]
-        if not isinstance(raw_key, (tuple, list)):
-            raise ValidationError("图评分 key 必须是数字 tuple。", field="graph_ready_context")
-        key = tuple(_graph_priority_key_number(item) for item in raw_key)
-        if not key:
-            raise ValidationError("图评分 key 不能为空。", field="graph_ready_context")
-        if width is None:
-            width = len(key)
-        elif len(key) != width:
-            raise ValidationError("图评分 key 长度必须一致。", field="graph_ready_context")
-        normalized[op_id] = key
-    order = tuple(sorted(normalized, key=lambda op_id: (normalized[op_id], op_id)))
-    preorder = tuple(tuple(group) for _key, group in groupby(order, key=normalized.__getitem__))
-    return ValidatedGraphPriorityKeys(normalized, schedulable_ids=frozenset(schedulable_ids),
-                                      order=order, preorder=preorder)
-
-
-def _graph_sort_key_map(value: Any, *, schedulable_ids: FrozenSet[int]) -> Dict[int, Tuple[int, int, int]]:
-    if not isinstance(value, dict):
-        raise ValidationError("图 ready 队列上下文 sort_key_by_op_id 必须是映射。", field="graph_ready_context")
-    _validate_exact_key_set(value, schedulable_ids=schedulable_ids, label="图 ready 队列上下文 sort_key_by_op_id")
-    normalized: Dict[int, Tuple[int, int, int]] = {}
-    for op_id in sorted(schedulable_ids):
-        raw_key = value[op_id]
-        if type(raw_key) is not tuple or len(raw_key) != 3 or not all(type(part) is int for part in raw_key):
-            raise ValidationError(f"图 ready 队列工序 {op_id} 的排序 key 必须是三个整数组成的 tuple。",
-                                  field="graph_ready_context")
-        normalized[op_id] = raw_key
-    return normalized
-
-
-def _validate_exact_key_set(value: Dict[Any, Any], *, schedulable_ids: AbstractSet[int], label: str) -> None:
-    """Callers index ``value`` by int op_id next, so keys must already be exact positive ints."""
-    for raw_op_id in value:
-        if type(raw_op_id) is not int or raw_op_id <= 0:
-            raise ValidationError(f"{label} 的 key 必须是正整数 op_id。", field="graph_ready_context")
-    if value.keys() != schedulable_ids:
-        raise ValidationError(f"{label} 的 key 必须和待排工序完全一致。", field="graph_ready_context")
-
-
-def _normalize_link_map(value: Any, *, field: str) -> Dict[int, FrozenSet[int]]:
-    if not isinstance(value, dict):
-        raise ValidationError(f"图 ready 队列上下文缺少 {field} 映射。", field="graph_ready_context")
-    # Unknown or non-integer keys fail the scope check that follows.
-    return {op_id: _op_id_set(linked_ids, field=field) for op_id, linked_ids in value.items()}
-
-
-def _validate_graph_ready_links(
-    *, op_ids: AbstractSet[int], predecessor_map: Any, successor_map: Any,
-) -> Tuple[Dict[int, FrozenSet[int]], Dict[int, FrozenSet[int]]]:
-    predecessors = _normalize_link_map(predecessor_map, field="predecessor_op_ids_by_op_id")
-    successors = _normalize_link_map(successor_map, field="successor_op_ids_by_op_id")
-    _validate_link_scope(
-        link_map=predecessors,
-        known_op_ids=op_ids,
-        link_label="前置工序",
-    )
-    _validate_link_scope(
-        link_map=successors,
-        known_op_ids=op_ids,
-        link_label="后继工序",
-    )
-    for op_id in op_ids:
-        predecessors.setdefault(op_id, frozenset())
-        successors.setdefault(op_id, frozenset())
-    return predecessors, successors
-
-
-def _validate_link_scope(*, link_map: Mapping[int, AbstractSet[int]], known_op_ids: AbstractSet[int], link_label: str) -> None:
-    for op_id, linked_ids in link_map.items():
-        if op_id not in known_op_ids:
-            raise ValidationError(f"图 ready 队列上下文不完整：工序 {op_id} 不在待排或已固定集合里。", field="graph_ready_context")
-        for linked_id in linked_ids:
-            if linked_id not in known_op_ids:
-                raise ValidationError(
-                    f"图 ready 队列上下文不完整：工序 {op_id} 的{link_label} {linked_id} 既不是待排也不是固定/已完成。",
-                    field="graph_ready_context",
-                )
+def graph_priority_key_map(keys: Dict[int, Tuple[float, ...]]) -> ValidatedGraphPriorityKeys:
+    """Freeze one producer's graph priority keys with their static order and weak-order classes."""
+    order = tuple(sorted(keys, key=lambda op_id: (keys[op_id], op_id)))
+    preorder = tuple(tuple(group) for _key, group in groupby(order, key=keys.__getitem__))
+    return ValidatedGraphPriorityKeys(keys, order=order, preorder=preorder)
 
 
 def collect_ready_candidates(

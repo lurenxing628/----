@@ -206,48 +206,48 @@
         "name": "min_overdue",
         "label": "最少超期",
         "primary_metric_key": "overdue_count",
-        "primary_metric_label": "超期批次数",
+        "primary_metric_label": "算法超期批次",
         "unit": "批次",
         "score_fields": [
           {
             "index": 0,
             "key": "failed_ops",
-            "label": "失败工序数",
-            "unit": "工序",
+            "label": "未安排工序",
+            "unit": "道",
             "direction": "lower"
           },
           {
             "index": 1,
             "key": "overdue_count",
-            "label": "超期批次数",
+            "label": "算法超期批次",
             "unit": "批次",
             "direction": "lower"
           },
           {
             "index": 2,
             "key": "weighted_tardiness_hours",
-            "label": "加权拖期小时",
+            "label": "算法加权拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 3,
             "key": "total_tardiness_hours",
-            "label": "总拖期小时",
+            "label": "算法总拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 4,
             "key": "makespan_hours",
-            "label": "总工期小时",
+            "label": "已排跨度",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 5,
             "key": "changeover_count",
-            "label": "算法工种切换次数",
+            "label": "算法工种切换",
             "unit": "次",
             "direction": "lower"
           }
@@ -257,48 +257,48 @@
         "name": "min_tardiness",
         "label": "最少拖期小时",
         "primary_metric_key": "total_tardiness_hours",
-        "primary_metric_label": "总拖期小时",
+        "primary_metric_label": "算法总拖期",
         "unit": "小时",
         "score_fields": [
           {
             "index": 0,
             "key": "failed_ops",
-            "label": "失败工序数",
-            "unit": "工序",
+            "label": "未安排工序",
+            "unit": "道",
             "direction": "lower"
           },
           {
             "index": 1,
             "key": "total_tardiness_hours",
-            "label": "总拖期小时",
+            "label": "算法总拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 2,
             "key": "overdue_count",
-            "label": "超期批次数",
+            "label": "算法超期批次",
             "unit": "批次",
             "direction": "lower"
           },
           {
             "index": 3,
             "key": "weighted_tardiness_hours",
-            "label": "加权拖期小时",
+            "label": "算法加权拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 4,
             "key": "makespan_hours",
-            "label": "总工期小时",
+            "label": "已排跨度",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 5,
             "key": "changeover_count",
-            "label": "算法工种切换次数",
+            "label": "算法工种切换",
             "unit": "次",
             "direction": "lower"
           }
@@ -308,48 +308,48 @@
         "name": "min_changeover",
         "label": "最少算法工种切换次数",
         "primary_metric_key": "changeover_count",
-        "primary_metric_label": "算法工种切换次数",
+        "primary_metric_label": "算法工种切换",
         "unit": "次",
         "score_fields": [
           {
             "index": 0,
             "key": "failed_ops",
-            "label": "失败工序数",
-            "unit": "工序",
+            "label": "未安排工序",
+            "unit": "道",
             "direction": "lower"
           },
           {
             "index": 1,
             "key": "changeover_count",
-            "label": "算法工种切换次数",
+            "label": "算法工种切换",
             "unit": "次",
             "direction": "lower"
           },
           {
             "index": 2,
             "key": "overdue_count",
-            "label": "超期批次数",
+            "label": "算法超期批次",
             "unit": "批次",
             "direction": "lower"
           },
           {
             "index": 3,
             "key": "total_tardiness_hours",
-            "label": "总拖期小时",
+            "label": "算法总拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 4,
             "key": "weighted_tardiness_hours",
-            "label": "加权拖期小时",
+            "label": "算法加权拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 5,
             "key": "makespan_hours",
-            "label": "总工期小时",
+            "label": "已排跨度",
             "unit": "小时",
             "direction": "lower"
           }
@@ -360,48 +360,48 @@
       "name": "min_overdue",
       "label": "最少超期",
       "primary_metric_key": "overdue_count",
-      "primary_metric_label": "超期批次数",
+      "primary_metric_label": "算法超期批次",
       "unit": "批次",
       "score_fields": [
         {
           "index": 0,
           "key": "failed_ops",
-          "label": "失败工序数",
-          "unit": "工序",
+          "label": "未安排工序",
+          "unit": "道",
           "direction": "lower"
         },
         {
           "index": 1,
           "key": "overdue_count",
-          "label": "超期批次数",
+          "label": "算法超期批次",
           "unit": "批次",
           "direction": "lower"
         },
         {
           "index": 2,
           "key": "weighted_tardiness_hours",
-          "label": "加权拖期小时",
+          "label": "算法加权拖期",
           "unit": "小时",
           "direction": "lower"
         },
         {
           "index": 3,
           "key": "total_tardiness_hours",
-          "label": "总拖期小时",
+          "label": "算法总拖期",
           "unit": "小时",
           "direction": "lower"
         },
         {
           "index": 4,
           "key": "makespan_hours",
-          "label": "总工期小时",
+          "label": "已排跨度",
           "unit": "小时",
           "direction": "lower"
         },
         {
           "index": 5,
           "key": "changeover_count",
-          "label": "算法工种切换次数",
+          "label": "算法工种切换",
           "unit": "次",
           "direction": "lower"
         }
@@ -759,6 +759,7 @@
       "number": 1,
       "size": 20,
       "total": 3,
+      "pages": 1,
       "has_more": false
     },
     "filters": {
@@ -988,48 +989,48 @@
         "name": "min_overdue",
         "label": "最少超期",
         "primary_metric_key": "overdue_count",
-        "primary_metric_label": "超期批次数",
+        "primary_metric_label": "算法超期批次",
         "unit": "批次",
         "score_fields": [
           {
             "index": 0,
             "key": "failed_ops",
-            "label": "失败工序数",
-            "unit": "工序",
+            "label": "未安排工序",
+            "unit": "道",
             "direction": "lower"
           },
           {
             "index": 1,
             "key": "overdue_count",
-            "label": "超期批次数",
+            "label": "算法超期批次",
             "unit": "批次",
             "direction": "lower"
           },
           {
             "index": 2,
             "key": "weighted_tardiness_hours",
-            "label": "加权拖期小时",
+            "label": "算法加权拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 3,
             "key": "total_tardiness_hours",
-            "label": "总拖期小时",
+            "label": "算法总拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 4,
             "key": "makespan_hours",
-            "label": "总工期小时",
+            "label": "已排跨度",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 5,
             "key": "changeover_count",
-            "label": "算法工种切换次数",
+            "label": "算法工种切换",
             "unit": "次",
             "direction": "lower"
           }
@@ -1039,48 +1040,48 @@
         "name": "min_tardiness",
         "label": "最少拖期小时",
         "primary_metric_key": "total_tardiness_hours",
-        "primary_metric_label": "总拖期小时",
+        "primary_metric_label": "算法总拖期",
         "unit": "小时",
         "score_fields": [
           {
             "index": 0,
             "key": "failed_ops",
-            "label": "失败工序数",
-            "unit": "工序",
+            "label": "未安排工序",
+            "unit": "道",
             "direction": "lower"
           },
           {
             "index": 1,
             "key": "total_tardiness_hours",
-            "label": "总拖期小时",
+            "label": "算法总拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 2,
             "key": "overdue_count",
-            "label": "超期批次数",
+            "label": "算法超期批次",
             "unit": "批次",
             "direction": "lower"
           },
           {
             "index": 3,
             "key": "weighted_tardiness_hours",
-            "label": "加权拖期小时",
+            "label": "算法加权拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 4,
             "key": "makespan_hours",
-            "label": "总工期小时",
+            "label": "已排跨度",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 5,
             "key": "changeover_count",
-            "label": "算法工种切换次数",
+            "label": "算法工种切换",
             "unit": "次",
             "direction": "lower"
           }
@@ -1090,48 +1091,48 @@
         "name": "min_changeover",
         "label": "最少算法工种切换次数",
         "primary_metric_key": "changeover_count",
-        "primary_metric_label": "算法工种切换次数",
+        "primary_metric_label": "算法工种切换",
         "unit": "次",
         "score_fields": [
           {
             "index": 0,
             "key": "failed_ops",
-            "label": "失败工序数",
-            "unit": "工序",
+            "label": "未安排工序",
+            "unit": "道",
             "direction": "lower"
           },
           {
             "index": 1,
             "key": "changeover_count",
-            "label": "算法工种切换次数",
+            "label": "算法工种切换",
             "unit": "次",
             "direction": "lower"
           },
           {
             "index": 2,
             "key": "overdue_count",
-            "label": "超期批次数",
+            "label": "算法超期批次",
             "unit": "批次",
             "direction": "lower"
           },
           {
             "index": 3,
             "key": "total_tardiness_hours",
-            "label": "总拖期小时",
+            "label": "算法总拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 4,
             "key": "weighted_tardiness_hours",
-            "label": "加权拖期小时",
+            "label": "算法加权拖期",
             "unit": "小时",
             "direction": "lower"
           },
           {
             "index": 5,
             "key": "makespan_hours",
-            "label": "总工期小时",
+            "label": "已排跨度",
             "unit": "小时",
             "direction": "lower"
           }
@@ -1142,48 +1143,48 @@
       "name": "min_overdue",
       "label": "最少超期",
       "primary_metric_key": "overdue_count",
-      "primary_metric_label": "超期批次数",
+      "primary_metric_label": "算法超期批次",
       "unit": "批次",
       "score_fields": [
         {
           "index": 0,
           "key": "failed_ops",
-          "label": "失败工序数",
-          "unit": "工序",
+          "label": "未安排工序",
+          "unit": "道",
           "direction": "lower"
         },
         {
           "index": 1,
           "key": "overdue_count",
-          "label": "超期批次数",
+          "label": "算法超期批次",
           "unit": "批次",
           "direction": "lower"
         },
         {
           "index": 2,
           "key": "weighted_tardiness_hours",
-          "label": "加权拖期小时",
+          "label": "算法加权拖期",
           "unit": "小时",
           "direction": "lower"
         },
         {
           "index": 3,
           "key": "total_tardiness_hours",
-          "label": "总拖期小时",
+          "label": "算法总拖期",
           "unit": "小时",
           "direction": "lower"
         },
         {
           "index": 4,
           "key": "makespan_hours",
-          "label": "总工期小时",
+          "label": "已排跨度",
           "unit": "小时",
           "direction": "lower"
         },
         {
           "index": 5,
           "key": "changeover_count",
-          "label": "算法工种切换次数",
+          "label": "算法工种切换",
           "unit": "次",
           "direction": "lower"
         }
@@ -1479,6 +1480,7 @@
       "number": 1,
       "size": 20,
       "total": 2,
+      "pages": 1,
       "has_more": false
     },
     "filters": {

@@ -87,12 +87,12 @@ def confirm(conn, kind, preview, *, command=None, key=None, guard=None):
         return WorkbenchResourceFileService(conn, kind).confirm_import(preview)
     return (command or WorkbenchCommandService(conn)).execute(
         request_key=key or "resource-file-" + uuid4().hex, action=action, context_ref=request.get("actual_source_ref", action),
-        normalized_input=preview.document, guard=guard or (lambda: None), mutate=mutate)
+        normalized_input=preview.document, admit_ticket=lambda: None, guard=guard or (lambda _ticket: None), mutate=mutate)
 
 
 def exported(conn, kind, fmt, *, category=None):
     service, request = WorkbenchResourceFileService(conn, kind), resource_scope_request(kind, scope(category))
     # 和下载路由一样：读快照里只读行，事务结束后再生成文件。
     with service.reader.read_snapshot() as read_scope:
-        rows = service.export_rows(read_scope, fmt, request=request)
+        rows = service.export_rows(read_scope, request=request)
     return write_resource_file(kind, rows, fmt, category=request.category)

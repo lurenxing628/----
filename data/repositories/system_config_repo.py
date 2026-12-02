@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import json
+from typing import Any, Dict, Iterable, Optional
 
 from .base_repo import BaseRepository
 
@@ -8,23 +9,15 @@ from .base_repo import BaseRepository
 class SystemConfigRepository(BaseRepository):
     """系统配置仓库（SystemConfig）。用于系统管理：自动备份/自动清理等设置项。"""
 
-    def get_value(self, config_key: str) -> Optional[str]:
-        val = self.fetchvalue("SELECT config_value FROM SystemConfig WHERE config_key = ?", (config_key,))
-        return str(val) if val is not None else None
+    def get_value(self, config_key: str) -> Optional[Any]:
+        return self.fetchvalue("SELECT config_value FROM SystemConfig WHERE config_key = ?", (config_key,))
 
-    def get_value_with_presence(self, config_key: str) -> Tuple[bool, Optional[str]]:
-        row = self.fetchone(
-            "SELECT config_value FROM SystemConfig WHERE config_key = ?",
-            (str(config_key),),
+    def read_values(self, keys: Iterable[str]) -> Dict[str, Any]:
+        rows = self.fetchall(
+            "SELECT config_key, config_value FROM SystemConfig WHERE config_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(keys)),),
         )
-        if row is None:
-            return False, None
-        raw = row["config_value"]
-        return True, (None if raw is None else str(raw))
-
-    def read_values(self):
-        return {row["config_key"]: None if row["config_value"] is None else str(row["config_value"])
-                for row in self.fetchall("SELECT config_key, config_value FROM SystemConfig")}
+        return {row["config_key"]: row["config_value"] for row in rows}
 
     def set(self, config_key: str, config_value: str, description: Optional[str] = None) -> None:
         self.execute(
@@ -38,5 +31,5 @@ class SystemConfigRepository(BaseRepository):
             WHERE SystemConfig.config_value IS NOT excluded.config_value
                OR SystemConfig.description IS NOT COALESCE(excluded.description, SystemConfig.description)
             """,
-            (str(config_key), str(config_value), description),
+            (config_key, config_value, description),
         )

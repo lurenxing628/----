@@ -24,7 +24,7 @@ def _read(client, **query):
     response = client.get(_API, query_string=dict(file="aps_error.log", **query) if "file" not in query else query)
     assert response.status_code == 200, response.get_data(as_text=True)
     payload = response.get_json()
-    assert payload["ok"] and payload["data"]["scope"] == "bounded-log-windows"
+    assert payload["ok"] and "scope" not in payload["data"]
     return payload["data"]
 
 

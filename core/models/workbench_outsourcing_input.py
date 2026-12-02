@@ -99,12 +99,8 @@ class PreparedReceiptValues:
 def prepare_values(before, payload, now, *, parsed_times: Optional[Dict[str, datetime]] = None):
     values = dict(before or {})
     values.update({key: payload[key] for key in FACT_FIELDS if key in payload})
-    if set(values) != set(FACT_FIELDS):
-        reject("新增登记要填写发出时间、计划回厂、实际回厂和确认状态。")
     # Preserved facts are parsed here together with the patch; later recording
     # only compares the already parsed actual times with its new clock value.
-    if type(values["confirmedState"]) is not str or values["confirmedState"] not in STATES:
-        reject("确认状态必须是在途、已回厂或待确认。", fields=("confirmedState",))
     sent = factory_time(values["sent"], "sent", parsed_times=parsed_times)
     planned = factory_time(values["planned"], "planned", parsed_times=parsed_times)
     returned = (

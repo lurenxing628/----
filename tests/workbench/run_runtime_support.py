@@ -20,14 +20,37 @@ from web.routes.workbench.scheduling_jobs import register_scheduling_job_routes
 BASE = "/api/workbench/v1/scheduling"
 
 
+def hold_sqlite_lock(conn, kind):
+    """``write``: another writer's reservation makes a claim's BEGIN IMMEDIATE busy. ``read``: in the default
+    rollback journal another reader's shared lock lets the claim write but makes its COMMIT busy."""
+    if kind == "write":
+        conn.execute("BEGIN IMMEDIATE")
+    else:
+        conn.execute("BEGIN")
+        conn.execute("SELECT COUNT(*) FROM WorkbenchRunJobs").fetchone()
+
+
 def wait_runtime_idle(runtime, timeout):
-    """等已受理的排产全部派发完：只读运行时公开的 status；生产停机走 shutdown，不等空闲。"""
+    """等已受理的排产全部落到终态且队列扫描已消费完本次唤醒；生产停机走 shutdown，不维护仅供测试的 busy 标志。"""
+    from contextlib import closing
+
+    from core.models.enums import RUN_UNFINISHED_STATE_VALUES, enum_predicate
+
     deadline = time.monotonic() + timeout
-    while runtime.status["pending"]:
+    unfinished_sql = (
+        "SELECT 1 FROM WorkbenchRunJobs WHERE " + enum_predicate("state", RUN_UNFINISHED_STATE_VALUES) + " LIMIT 1"
+    )
+    while True:
+        with runtime._condition:
+            wake_pending = runtime._wake_pending
+        if not wake_pending:
+            with closing(get_connection(runtime.db_path)) as conn:
+                has_unfinished = conn.execute(unfinished_sql).fetchone() is not None
+            if not has_unfinished:
+                return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.02)
-    return True
 
 
 @pytest.fixture(name="owned_case")

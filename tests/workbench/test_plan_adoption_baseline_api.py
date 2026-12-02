@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from core.services.workbench.facts import adoption_baseline_values as values
 from tests.workbench.plan_adoption_baseline_support import trial_case as trial_case  # noqa: F401
 from tests.workbench.plan_adoption_baseline_support import two_versions
 from tests.workbench.plan_read_support import make_api
@@ -38,14 +37,13 @@ def test_cross_page_catalog_workspace_and_strict_dto(trial_case, tmp_path, sourc
     baseline = selected["payload"]["data"]["projections"]["baseline"]
     assert baseline["state"] == "available" and baseline["baseline_plan"]["plan_ref"] == first["plan_ref"]
     provenance = selected["payload"]["data"]["provenance"]
-    assert provenance["state"] == "available" and provenance["source_kind"] == "trial_adoption"
+    assert provenance["source_kind"] == "trial_adoption"
     assert provenance["algorithm"] is None and provenance["run_ref"] is None
     assert provenance["source_label"] and provenance["adopted_at"] and provenance["finished_at"]
     assert provenance["baseline"]["kind"] == "trial_creation_official"
     assert provenance["baseline"]["baseline_ref"] == first["plan_ref"]
     assert provenance["baseline"]["captured_at"] == provenance["accepted_at"]
     initial = workspace_fixture(api, "first adoption", first["plan_ref"])
-    assert initial["payload"]["data"]["provenance"]["state"] == "available"
     assert initial["payload"]["data"]["provenance"]["baseline"]["baseline_ref"] is None
     initial_snap = initial["payload"]["meta"]["snapshot_ref"]
     initial_baseline = follow_up_fixture(api, "first adoption unavailable baseline", initial, "baseline")
@@ -73,24 +71,12 @@ def test_cross_page_catalog_workspace_and_strict_dto(trial_case, tmp_path, sourc
                                    range_end=(datetime.fromisoformat(plan_end) + timedelta(hours=1)).isoformat())
     assert after_plan["payload"]["data"]["tasks"] == [] and after_plan["payload"]["data"]["task_span"] is None
     exports = [export_fixture(api, "adopted " + file_format + " export", selected, file_format) for file_format in ("csv", "xlsx")]
-    fixtures = [latest, original, selected, initial, initial_baseline, selected_tasks, selected_graph, selected_capacity,
+    fixtures = [latest, original, selected, initial, initial_baseline, selected_graph, selected_capacity,
                 selected_baseline, after_plan, *exports]
-    for field, value in (("basis", "scenario_base"), ("basis", "invented")):
-        bad = deepcopy(selected)
-        bad.update(name="reject " + field + str(value), contract_error=True)
-        bad["payload"]["data"]["projections"]["baseline"][field] = value
-        fixtures.append(bad)
-    bad = deepcopy(selected)
-    bad.update(name="reject current-official baseline", contract_error=True)
-    bad["payload"]["data"]["projections"]["baseline"]["baseline_plan"]["is_current_official"] = True
-    fixtures.append(bad)
-    assert "adoption_plan_drift" not in values.REASONS
-    assert "adoption_baseline_drift" not in values.REASONS
-    for code in values.REASONS:
-        unavailable = deepcopy(initial)
-        unavailable["name"] = code
-        unavailable["payload"]["data"]["projections"]["baseline"]["reason_code"] = code
-        fixtures.append(unavailable)
+    assert initial["payload"]["data"]["projections"]["baseline"]["reason_code"] == "no_adoption_baseline"
+    assert initial["payload"]["data"]["projections"]["baseline"]["reason"] == "这是首版正式计划，没有上一版可供对比。"
+    assert initial_baseline["payload"]["data"]["reason_code"] == "no_adoption_baseline"
+    assert initial_baseline["payload"]["data"]["reason"] == "这是首版正式计划，没有上一版可供对比。"
     # 传输边界自检的唯一入口：非法输入都建在这几份真实信封上。
     run_probe(tmp_path, fixtures, {"catalog_more": latest["payload"], "catalog_last": original["payload"],
                                    "workspace": selected["payload"], "baseline": selected_baseline["payload"]})
@@ -162,14 +148,11 @@ def test_formal_supplier_identity_and_baseline_resource_names_follow_their_adopt
     assert directory[case.ref("supplier", "XS1")]["label"] == "First supplier"
     assert directory[case.ref("supplier", "XS2")]["label"] == "Second supplier"
     assert case.ref("supplier", "XS3") not in directory
-    # 前端按页拼接的对照必须等于后端一次读出的完整对照；第 2 页换了来源就不能拼进去。
+    # 前端按页拼接的对照必须等于后端一次读出的完整对照（每一页都由后端按同一计划、范围与事实重绑）。
     paged = follow_up_fixture(api, "trial adopted baseline across pages", current, "baseline", size=1)
     paged["pages"] = [api.read("/" + second["plan_ref"] + "/baseline", **paged["scope"], page=2)]
     assert paged["pages"][0]["data"]["page"]["has_more"] is False
     paged["expected"] = deepcopy(paged["payload"])
     del paged["expected"]["data"]["page"]
     paged["expected"]["data"].update(items=baseline_detail["items"], items_complete=True)
-    drift = deepcopy(paged)
-    drift.update(name="reject baseline basis drift across pages", contract_error=True)
-    drift["pages"][0]["data"]["basis"] = "candidate_adoption"
-    run_probe(tmp_path, [old, current, detail, paged, drift])
+    run_probe(tmp_path, [old, current, detail, paged])

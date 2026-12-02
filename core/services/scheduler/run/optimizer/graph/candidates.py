@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, FrozenSet, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from core.algorithm_contracts.sort_strategies import WeightedParams
 from core.algorithms.greedy.dispatch.sgs_graph import graph_priority_key_map
 from core.algorithms.greedy.dispatch.sgs_priority_keys import ValidatedGraphPriorityKeys
 from core.models.enums import SortStrategy
 from core.services.scheduler.run.optimizer.graph_ready_feature_basis import (
-    BASELINE_RANK_PREFIX,
     BATCH_WORKLOAD_BASIS,
-    select_profile_metrics,
+    GraphReadyFeatureViews,
 )
 from core.services.scheduler.run.optimizer.graph_ready_profiles import (
     GraphReadyWeightProfile,
@@ -19,54 +18,52 @@ from core.services.scheduler.run.optimizer.shared_decode import SharedDecodeSess
 
 from .candidate_payload import build_graph_ready_candidate_payload
 from .repair_decisions import RepairDecision, RepairParentPreparation, repair_decision_inputs
-from .v2_keys import v2_formula_specs, v2_priority_key_for_metric
-from .v2_ranks import metric_bonus, normalized_v2_metrics_by_op_id
+from .v2_keys import V2_FORMULA_SPECS, v2_priority_key_for_metric
+from .v2_ranks import (
+    build_v2_common_rank_cache,
+    graph_bonus_rank01_by_op_id,
+    metric_bonus,
+    normalized_v2_metrics_by_op_id,
+)
 
 
 def _profile_identity(profile: GraphReadyWeightProfile) -> Tuple[Any, ...]:
+    uses_weights = not _uses_v2_formula(profile) or profile.formula_slug == "graph_due_hybrid"
+    weights = tuple(sorted(profile.effective_weights.items())) if uses_weights else ()
     return (
         profile.formula_version,
         profile.formula_slug,
         profile.feature_basis,
-        tuple(sorted(profile.effective_weights.items())),
+        weights,
         profile.jitter_seed,
     )
 
 
 class PreparedDecisionFeatures:
-    """Admit each effective profile once against one owned, fixed feature set.
+    """Build each effective profile's ordered priority keys once against one owned, fixed pair of feature views
+    and their common ranks."""
 
-    ``schedulable_ids`` is the preparation's own ``topology.schedulable_ids``; keys admitted against it pass
-    every later decode request by identity.
-    """
-
-    def __init__(self, metrics_by_op_id: Dict[int, Dict[str, Any]],
-                 v2_common_rank_cache: Dict[str, Dict[int, float]], *, schedulable_ids: FrozenSet[int]) -> None:
-        self.metrics_by_op_id = metrics_by_op_id
-        self.v2_common_rank_cache = v2_common_rank_cache
-        self.schedulable_ids = schedulable_ids
-        self._baseline_metrics: Optional[Dict[int, Dict[str, Any]]] = None
+    def __init__(self, views: GraphReadyFeatureViews) -> None:
+        self.views = views
+        self.ranks_by_basis = build_v2_common_rank_cache(views)
         self._normalized_metrics_by_basis_seed: Dict[Tuple[str, int], Dict[int, Dict[str, Any]]] = {}
         self._priority_keys_by_profile: Dict[Tuple[Any, ...], ValidatedGraphPriorityKeys] = {}
 
     def selected_metrics(self, profile: GraphReadyWeightProfile) -> Dict[int, Dict[str, Any]]:
-        """The profile's feature set: a v2 basis selection (one shared baseline copy) or the shared metrics."""
-        if _uses_v2_formula(profile) and profile.feature_basis == BATCH_WORKLOAD_BASIS:
-            if self._baseline_metrics is None:
-                self._baseline_metrics = select_profile_metrics(self.metrics_by_op_id, profile=profile)
-            return self._baseline_metrics
-        return select_profile_metrics(self.metrics_by_op_id, profile=profile)
+        """The profile's feature view: the baseline view for a baseline profile, else the successor view (only the
+        v2 baseline profiles carry the batch workload basis)."""
+        return self.views.baseline if profile.feature_basis == BATCH_WORKLOAD_BASIS else self.views.successor
 
     def priority_keys_for_profile(self, profile: GraphReadyWeightProfile) -> ValidatedGraphPriorityKeys:
-        """Keys admitted once against this feature set's operations; decodes reuse them and their weak order."""
+        """Keys ordered once for this feature set's operations; decodes reuse them and their weak order."""
         identity = _profile_identity(profile)
         cached = self._priority_keys_by_profile.get(identity)
         if cached is not None:
             return cached
         keys = graph_priority_key_map(_priority_keys_for_profile(
-            self.selected_metrics(profile), profile=profile, v2_common_rank_cache=self.v2_common_rank_cache,
+            self.selected_metrics(profile), profile=profile, basis_ranks=self.ranks_by_basis[profile.feature_basis],
             normalized_metrics_cache=self._normalized_metrics_by_basis_seed,
-        ), schedulable_ids=self.schedulable_ids)
+        ))
         self._priority_keys_by_profile[identity] = keys
         return keys
 
@@ -133,7 +130,7 @@ def evaluate_graph_ready_candidate(
         order=order,
         dispatch_rule=dispatch_rule,
         objective_name=objective_name,
-        algo_stats=decoded.algo_stats,
+        fallback_counts=decoded.fallback_counts,
         runtime_ms=runtime_ms,
         repair_decision=repair_decision,
         profile_dict=full_profile_payload,
@@ -153,21 +150,27 @@ def _priority_keys_for_profile(
     metrics: Dict[int, Dict[str, Any]],
     *,
     profile: GraphReadyWeightProfile,
-    v2_common_rank_cache: Dict[str, Dict[int, float]],
+    basis_ranks: Dict[str, Dict[int, float]],
     normalized_metrics_cache: Dict[Tuple[str, int], Dict[int, Dict[str, Any]]],
 ) -> Dict[int, Tuple[float, ...]]:
+    # graph_priority_key_map orders the admitted keys once; the keys themselves carry no order.
     if not _uses_v2_formula(profile):
-        return {op_id: _v1_priority_key(metric, profile=profile) for op_id, metric in sorted(metrics.items())}
+        return {op_id: _v1_priority_key(metric, profile=profile) for op_id, metric in metrics.items()}
     normalized = normalized_v2_metrics_by_op_id(
         metrics,
         profile=profile,
-        v2_common_rank_cache=_profile_rank_cache(v2_common_rank_cache, profile),
+        basis_ranks=basis_ranks,
         normalized_metrics_cache=normalized_metrics_cache,
     )
-    if not normalized:
-        return {}
-    specs = v2_formula_specs(profile.formula_slug)
-    return {op_id: v2_priority_key_for_metric(metric, specs=specs) for op_id, metric in sorted(normalized.items())}
+    specs = V2_FORMULA_SPECS[profile.formula_slug]
+    if profile.formula_slug == "graph_due_hybrid":
+        bonus_ranks = graph_bonus_rank01_by_op_id(metrics, weights=profile.effective_weights)
+        tail_specs = specs[1:]
+        return {
+            op_id: (-bonus_ranks[op_id], *v2_priority_key_for_metric(metric, specs=tail_specs))
+            for op_id, metric in normalized.items()
+        }
+    return {op_id: v2_priority_key_for_metric(metric, specs=specs) for op_id, metric in normalized.items()}
 
 
 def _v1_priority_key(metric: Dict[str, Any], *, profile: GraphReadyWeightProfile) -> Tuple[float, ...]:
@@ -177,16 +180,6 @@ def _v1_priority_key(metric: Dict[str, Any], *, profile: GraphReadyWeightProfile
         float(round(-bonus, 6)),
         float(rank if rank is not None else 1_000_000_000.0),
     )
-
-
-def _profile_rank_cache(v2_common_rank_cache: Dict[str, Dict[int, float]],
-                        profile: GraphReadyWeightProfile) -> Dict[str, Dict[int, float]]:
-    is_baseline = profile.feature_basis == BATCH_WORKLOAD_BASIS
-    return {
-        field[len(BASELINE_RANK_PREFIX):] if is_baseline else field: ranks
-        for field, ranks in v2_common_rank_cache.items()
-        if field.startswith(BASELINE_RANK_PREFIX) == is_baseline
-    }
 
 
 def _uses_v2_formula(profile: GraphReadyWeightProfile) -> bool:

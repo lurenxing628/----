@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from .enums import BatchPriority, BatchStatus, ReadyStatus
+from .enums import BatchPriority, ReadyStatus
 
 
 @dataclass
@@ -16,7 +16,6 @@ class Batch:
     priority: str = BatchPriority.NORMAL.value  # normal/urgent/critical
     ready_status: str = ReadyStatus.YES.value  # yes/no/partial
     ready_date: Optional[str] = None  # YYYY-MM-DD（SQLite DATE）；仅启用齐套检查时表示最早可开工日
-    status: str = BatchStatus.PENDING.value  # pending/scheduled/processing/completed/cancelled
     remark: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
@@ -31,7 +30,6 @@ class Batch:
             "priority": self.priority,
             "ready_status": self.ready_status,
             "ready_date": self.ready_date,
-            "status": self.status,
             "remark": self.remark,
             "created_at": self.created_at,
             "updated_at": self.updated_at,

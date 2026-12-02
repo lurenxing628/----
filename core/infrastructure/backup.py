@@ -1,13 +1,13 @@
-"""数据库备份与恢复（BackupManager）。
+"""数据库备份、当前库文件准入与整库复制（BackupManager / admit_backup）。
 
-维护窗互斥锁逻辑已按职责拆到 core/infrastructure/maintenance_lock.py（2026-07-19 B04 批次），
-本模块保留调用方使用的维护窗公共 API。
-
-备份完整性合同（B01/B05，2026-07-19 盲区扫描）：
+备份与恢复合同：
 - 备份创建后必须通过 PRAGMA integrity_check 才能升正式备份（既有 R32/O27 合同）；
-- 恢复（含自动回滚）把任何源文件盖到主库前必须通过 PRAGMA integrity_check，
-  失败抛 BackupIntegrityError，fail-loud 拒绝落地损坏库；
-- 备份轮换由维护清理服务负责，数量保底共用 protected_recent_backup_paths。
+- 恢复源由 admit_backup 在受理时准入：只读打开、PRAGMA integrity_check，再按启动同一套规则
+  （migration_state.require_current_database）核对当前版本与结构；打不开、不完整、版本结构不对或结构读不出来
+  都抛 BackupIntegrityError，此时主库没碰、也没有保护副本。准入过的只读连接直接用来覆盖主库；
+- 备份、覆盖主库与自动回滚共用整库复制原语 _copy_database：分批复制，连续锁忙超过 COPY_LOCK_WAIT_SECONDS 就中止；
+- 自动回滚直接用恢复前保护副本，副本在建立时已通过完整性检查；
+- 备份轮换由维护清理服务负责，数量保底常量为 MIN_KEEP_BACKUPS。
 """
 
 from __future__ import annotations
@@ -15,63 +15,178 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
 import time
-import traceback
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterable, Optional, Set, Tuple
-from urllib.parse import quote
+from pathlib import Path
+from typing import Dict, Iterator, Tuple
 
-from core.infrastructure.maintenance_lock import (
-    MaintenanceWindowError,
-    is_maintenance_window_active,
-    maintenance_window,
+from core.infrastructure.maintenance_lock import maintenance_window
+from core.infrastructure.migration_state import (
+    MigrationContractError,
+    SchemaVersionMismatchError,
+    require_current_database,
 )
 from core.infrastructure.safe_files import (
-    UnsafeFixedFileError,
     create_fixed_file_exclusive,
     guard_fixed_file_open_target,
     remove_fixed_file,
     stat_regular_file,
 )
-from core.infrastructure.sqlite_integrity import BackupIntegrityError
+from core.infrastructure.sqlite_integrity import BackupIntegrityError, BackupVersionIncompatibleError
 from core.infrastructure.sqlite_integrity import run_sqlite_integrity_check as _run_sqlite_integrity_check
 
 __all__ = [
+    "AdmittedBackup",
     "BackupManager",
+    "BackupPrePublishError",
+    "COPY_LOCK_WAIT_SECONDS",
     "MIN_KEEP_BACKUPS",
-    "MaintenanceWindowError",
-    "RestoreResult",
-    "is_maintenance_window_active",
-    "maintenance_window",
-    "protected_recent_backup_paths",
+    "admit_backup",
+    "backup_file_io_lock",
+    "copy_database_snapshot",
 ]
+
+
+class BackupPrePublishError(OSError):
+    """备份在正式文件发布（os.replace）落地前失败；保证未生成正式备份文件且原数据库未改动。"""
+
+
+# 按规范化真实路径索引的进程内备份文件短临界区锁（含引用计数防字典泄漏）：
+# - 下载与自动清理只拿目标文件锁，不拿 maintenance_window；
+# - 手动删除先拿目标旧备份文件锁再进 maintenance_window，等待同文件下载时不阻塞其他请求；
+# - 新增备份与恢复前保护副本只在 maintenance_window 内对新建唯一文件名拿锁，两边目标路径不相交，零死锁。
+_BACKUP_FILE_IO_LOCKS_GUARD = threading.Lock()
+_BACKUP_FILE_IO_LOCKS: Dict[str, Tuple[threading.RLock, int]] = {}
+
+
+def _backup_file_lock_key(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+@contextmanager
+def backup_file_io_lock(path: str) -> Iterator[None]:
+    """协调同一备份文件路径的读字节、删除与原子发布（os.replace），不同备份文件互不阻塞。"""
+    key = _backup_file_lock_key(path)
+    with _BACKUP_FILE_IO_LOCKS_GUARD:
+        entry = _BACKUP_FILE_IO_LOCKS.get(key)
+        if entry is None:
+            lock = threading.RLock()
+            _BACKUP_FILE_IO_LOCKS[key] = (lock, 1)
+        else:
+            lock, count = entry
+            _BACKUP_FILE_IO_LOCKS[key] = (lock, count + 1)
+    acquired = False
+    try:
+        lock.acquire()
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        with _BACKUP_FILE_IO_LOCKS_GUARD:
+            cur_lock, count = _BACKUP_FILE_IO_LOCKS[key]
+            if count == 1:
+                del _BACKUP_FILE_IO_LOCKS[key]
+            else:
+                _BACKUP_FILE_IO_LOCKS[key] = (cur_lock, count - 1)
 
 # 备份轮换修剪的数量保底：无论 keep_days 多短、停机多久，至少保留最新 N 份备份
 #（对称于日志清理的 MIN_KEEP_LOGS 保底）。
 MIN_KEEP_BACKUPS = 3
 
 
+# 整库复制等别的连接放锁的上限（秒）：覆盖主库的连接按它设 busy_timeout，复制进度里连续锁忙超过它就中止这次复制。
+COPY_LOCK_WAIT_SECONDS = 30
+# SQLite 备份接口遇到锁时返回的状态：SQLITE_BUSY、SQLITE_LOCKED。
+_LOCK_WAIT_STATUSES = (5, 6)
+# 整库复制每一步复制的页数：每复制完一批，进度回调就收到一次 SQLITE_OK，锁忙计时从那一刻重新算。
+_COPY_PAGES_PER_STEP = 256
+
+
 @dataclass(frozen=True)
-class RestoreResult:
-    ok: bool
-    code: str
-    message: str
-    before_restore_path: Optional[str] = None
+class AdmittedBackup:
+    """通过恢复准入的备份：connection 是在所选文件上做完全部检查的只读连接，恢复直接从它整库复制；由调用方关闭。"""
+
+    connection: sqlite3.Connection
 
 
-def _connect_existing_sqlite_file(path: str, **kwargs):
-    path_abs = os.path.abspath(str(path))
-    path_for_uri = path_abs.replace("\\", "/")
-    uri = "file:" + quote(path_for_uri, safe="/:") + "?mode=rw"
+def _open_database_file(path: str, mode: str, **kwargs) -> sqlite3.Connection:
+    """按 SQLite URI 的 ``mode``（ro / rw）打开已存在的库文件；文件不在时打开失败，不会新建空库。"""
+    uri = Path(os.path.abspath(path)).as_uri() + "?mode=" + mode
     return sqlite3.connect(uri, uri=True, **kwargs)
 
 
-def protected_recent_backup_paths(survey: Iterable[Tuple[datetime, str, str]], min_keep: int) -> Set[str]:
-    """按 mtime 倒序取最新 min_keep 份的文件路径集合（备份修剪的数量保底，B01）。"""
-    ordered = sorted(survey, key=lambda item: (item[0], item[1]), reverse=True)
-    return {item[2] for item in ordered[: max(0, int(min_keep))]}
+def _copy_database(source: sqlite3.Connection, dest: sqlite3.Connection) -> None:
+    """把 source 整库复制到 dest（备份、覆盖主库与自动回滚共用）。
+
+    CPython 3.8 的 ``backup()`` 遇到 BUSY/LOCKED 每 250ms 无限重试；进度回调在连续锁忙超过 COPY_LOCK_WAIT_SECONDS
+    时抛错中止复制。按 _COPY_PAGES_PER_STEP 分批复制，复制一直有进展时不受这个上限约束。
+    """
+    last_progress = time.monotonic()
+
+    def progress(status: int, _remaining: int, _total: int) -> None:
+        nonlocal last_progress
+        now = time.monotonic()
+        if status not in _LOCK_WAIT_STATUSES:
+            last_progress = now
+        elif now - last_progress >= COPY_LOCK_WAIT_SECONDS:
+            raise sqlite3.OperationalError(f"数据库连续 {COPY_LOCK_WAIT_SECONDS} 秒被其他连接占用，整库复制已中止。")
+
+    source.backup(dest, pages=_COPY_PAGES_PER_STEP, progress=progress)
+
+
+def _copy_to_rollback_snapshot(source: sqlite3.Connection, dest: sqlite3.Connection) -> None:
+    """把 source 整库复制到 dest 并复位为单文件回滚日志模式，避免备份或交付快照携带 WAL 头。"""
+    _copy_database(source, dest)
+    dest.execute("PRAGMA journal_mode=DELETE")
+
+
+def copy_database_snapshot(source: sqlite3.Connection, dest_path: str) -> None:
+    """把已准入只读连接 source 的一致快照整库复制到新建的 dest_path 文件，并复位为单文件回滚日志模式。"""
+    fd = create_fixed_file_exclusive(dest_path)
+    os.close(fd)
+    with closing(_open_database_file(dest_path, "rw")) as dest:
+        _copy_to_rollback_snapshot(source, dest)
+
+
+def admit_backup(path: str) -> AdmittedBackup:
+    """数据库文件准入：只读打开并固定读快照，过 PRAGMA integrity_check，再按启动同一套规则核对当前版本与结构。
+    系统维护恢复的备份与便携交付的预置业务库共用这一条准入。拒绝 0 表无结构空文件，仅完整 v52 结构的备份库可恢复
+    （含业务数据为空的 v52 库）；已标定但与当前程序不兼容的旧版/新版抛 BackupVersionIncompatibleError，
+    其余打不开、不完整、无版本/结构不对、结构读不出来（例如 sqlite_master 里的结构文本损坏，integrity_check 查不出）
+    都抛 BackupIntegrityError，这里不记日志，由拒绝它的调用方处理一次。"""
+    name = os.path.basename(path)
+    try:
+        connection = _open_database_file(path, "ro", isolation_level=None)
+    except sqlite3.Error as exc:
+        raise BackupIntegrityError(f"数据库文件打不开（{name}）：{exc}") from exc
+    try:
+        try:
+            connection.execute("BEGIN")
+            _run_sqlite_integrity_check(
+                connection,
+                check_label=f"数据库文件完整性检查（{name}）",
+                execute_failed_hint="视为不可信数据库文件",
+            )
+            require_current_database(connection)
+        except SchemaVersionMismatchError as exc:
+            raise BackupVersionIncompatibleError(
+                f"数据库文件版本不兼容（{name}）：{exc}",
+                actual_version=exc.actual_version,
+                expected_version=exc.expected_version,
+                mismatch_kind=exc.mismatch_kind,
+            ) from exc
+        except (MigrationContractError, sqlite3.Error) as exc:
+            raise BackupIntegrityError(
+                f"数据库文件的版本或结构不对，或结构读不出来（{name}）：{exc}"
+            ) from exc
+    except BaseException:
+        connection.close()
+        raise
+    return AdmittedBackup(connection)
 
 
 class BackupManager:
@@ -85,12 +200,19 @@ class BackupManager:
         self.db_path = db_path
         self.backup_dir = backup_dir
         self.logger = logger
-        os.makedirs(backup_dir, exist_ok=True)
+        try:
+            os.makedirs(backup_dir, exist_ok=True)
+        except OSError as exc:
+            raise BackupPrePublishError(f"创建备份目录失败（{backup_dir}）：{exc}") from exc
 
-    def backup(self, suffix: Optional[str] = None) -> str:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        suffix_str = f"_{suffix}" if suffix else ""
-        backup_name = f"aps_backup_{timestamp}{suffix_str}.db"
+    @staticmethod
+    def format_filename(suffix: str, *, now: datetime) -> str:
+        return f"aps_backup_{now.strftime('%Y%m%d_%H%M%S')}_{suffix}.db"
+
+    def backup(self, suffix: str) -> str:
+        return self.backup_named(self.format_filename(suffix, now=datetime.now()))
+
+    def backup_named(self, backup_name: str) -> str:
         backup_path = os.path.join(self.backup_dir, backup_name)
         tmp_path = backup_path + ".tmp"
 
@@ -98,165 +220,51 @@ class BackupManager:
             with maintenance_window(self.db_path, logger=self.logger, action="backup"):
                 try:
                     remove_fixed_file(tmp_path)
-                except FileNotFoundError:
-                    pass
-                except Exception as exc:
-                    raise RuntimeError(f"清理备份临时文件失败：{exc}") from exc
-
-                try:
                     fd = create_fixed_file_exclusive(tmp_path)
                     os.close(fd)
-                except Exception as exc:
-                    raise RuntimeError(f"创建备份临时文件失败：{exc}") from exc
 
-                stat_regular_file(self.db_path)
-                with closing(_connect_existing_sqlite_file(self.db_path)) as source:
-                    with closing(_connect_existing_sqlite_file(tmp_path)) as dest:
-                        source.backup(dest)
-                        _run_sqlite_integrity_check(
-                            dest,
-                            logger=self.logger,
-                            check_label="备份后的数据库完整性检查",
-                            execute_failed_hint="视为不可信备份，不落地",
-                        )
-                guard_fixed_file_open_target(backup_path)
-                os.replace(tmp_path, backup_path)
+                    stat_regular_file(self.db_path)
+                    with closing(_open_database_file(self.db_path, "rw")) as source:
+                        with closing(_open_database_file(tmp_path, "rw")) as dest:
+                            _copy_to_rollback_snapshot(source, dest)
+                            _run_sqlite_integrity_check(
+                                dest,
+                                check_label="备份后的数据库完整性检查",
+                                execute_failed_hint="视为不可信备份，不落地",
+                            )
+                except (OSError, sqlite3.Error, BackupIntegrityError) as exc:
+                    raise BackupPrePublishError(f"备份在发布前失败（{backup_name}）：{exc}") from exc
+                with backup_file_io_lock(backup_path):
+                    try:
+                        guard_fixed_file_open_target(backup_path)
+                    except OSError as exc:
+                        raise BackupPrePublishError(f"备份目标路径检查失败（{backup_name}）：{exc}") from exc
+                    try:
+                        os.replace(tmp_path, backup_path)
+                    except OSError as exc:
+                        try:
+                            os.lstat(backup_path)
+                        except FileNotFoundError:
+                            raise BackupPrePublishError(
+                                f"发布备份文件失败且未生成正式文件（{backup_name}）：{exc}"
+                            ) from exc
+                        except OSError:
+                            pass
+                        raise
                 self.logger.info(f"数据库已备份：{backup_path}")
                 return backup_path
         finally:
             try:
                 remove_fixed_file(tmp_path)
-            except FileNotFoundError:
-                pass
-            except Exception as exc:
+            except OSError as exc:
                 self.logger.warning(f"清理备份临时文件失败（{tmp_path}）：{exc}")
 
-    def _copy_db_file(self, source_path: str, *, locked_warning_message: str) -> None:
-        retries = 6
-        for i in range(retries):
-            try:
-                stat_regular_file(source_path)
-                stat_regular_file(self.db_path)
-                with closing(_connect_existing_sqlite_file(source_path)) as source:
-                    # B05：任何源文件（用户选定的备份 / 自动回滚的 before_restore 快照）
-                    # 盖到主库前先过 integrity_check；失败 fail-loud，绝不落地损坏库。
-                    _run_sqlite_integrity_check(
-                        source,
-                        logger=self.logger,
-                        check_label=f"恢复源文件完整性检查（{os.path.basename(source_path)}）",
-                        execute_failed_hint="视为不可信备份，拒绝恢复",
-                    )
-                    # timeout=30 即该连接的 busy_timeout：恢复覆盖主库时最多等 30 秒让其他连接释放。
-                    with closing(_connect_existing_sqlite_file(self.db_path, timeout=30)) as dest:
-                        source.backup(dest)
-                return
-            except (UnsafeFixedFileError, BackupIntegrityError):
-                raise
-            except sqlite3.OperationalError as exc:
-                message = str(exc).lower()
-                if ("locked" in message or "busy" in message) and i < retries - 1:
-                    self.logger.warning(f"{locked_warning_message}：{exc}")
-                    time.sleep(0.2 * (i + 1))
-                    continue
-                raise
+    def overwrite(self, source: sqlite3.Connection) -> None:
+        """把 source 整库盖到主库（恢复覆盖与自动回滚共用）。"""
+        with closing(_open_database_file(self.db_path, "rw", timeout=COPY_LOCK_WAIT_SECONDS)) as dest:
+            _copy_database(source, dest)
 
-    def _auto_rollback(
-        self,
-        before_restore_path: Optional[str],
-        *,
-        failure_subject: str,
-        rolled_back_code: str,
-        rollback_failed_code: str,
-    ) -> Optional[RestoreResult]:
-        if not before_restore_path or not os.path.exists(before_restore_path):
-            self.logger.error(f"{failure_subject}，但缺少恢复前快照，无法自动回滚。")
-            return None
-
-        try:
-            self._copy_db_file(before_restore_path, locked_warning_message="自动回滚时数据库被占用，准备重试")
-        except Exception:
-            self.logger.error(f"{failure_subject}且自动回滚失败\n{traceback.format_exc()}")
-            return RestoreResult(
-                ok=False,
-                code=rollback_failed_code,
-                message=f"{failure_subject}，且自动回滚也失败了，请立即检查日志并手动校验数据库。",
-                before_restore_path=before_restore_path,
-            )
-
-        snapshot_name = os.path.basename(before_restore_path)
-        self.logger.error(f"{failure_subject}，已自动回滚到恢复前备份：{before_restore_path}")
-        return RestoreResult(
-            ok=False,
-            code=rolled_back_code,
-            message=f"{failure_subject}，但已自动回滚到恢复前备份：{snapshot_name}。",
-            before_restore_path=before_restore_path,
-        )
-
-    def restore(self, backup_path: str) -> RestoreResult:
-        try:
-            stat_regular_file(backup_path)
-        except FileNotFoundError:
-            self.logger.error(f"备份文件不存在：{backup_path}")
-            return RestoreResult(ok=False, code="backup_missing", message=f"备份文件不存在：{backup_path}")
-        except OSError as e:
-            self.logger.error(f"备份文件不可读取：{backup_path}：{e}")
-            return RestoreResult(ok=False, code="backup_unreadable", message=f"备份文件不可读取：{backup_path}")
-        try:
-            stat_regular_file(self.db_path)
-        except (OSError, TypeError, ValueError) as e:
-            self.logger.error(f"数据库恢复目标不可写：{self.db_path}：{e}")
-            return RestoreResult(ok=False, code="db_target_unreadable", message=f"数据库恢复目标不可写：{self.db_path}")
-
-        before_restore_path = None
-        try:
-            with maintenance_window(self.db_path, logger=self.logger, action="restore"):
-                try:
-                    before_restore_path = self.backup(suffix="before_restore")
-                except MaintenanceWindowError:
-                    raise
-                except Exception:
-                    self.logger.error(f"恢复前备份创建/完整性检查失败，已中止恢复（原库未改动）\n{traceback.format_exc()}")
-                    return RestoreResult(
-                        ok=False,
-                        code="before_restore_backup_failed",
-                        message="恢复前备份创建或完整性检查失败，数据库未恢复，原数据库没有被修改。请查看日志。",
-                        before_restore_path=None,
-                    )
-
-                self._copy_db_file(backup_path, locked_warning_message="数据库被占用（可能有其它连接未释放），准备重试")
-                self.logger.info(f"数据库文件复制完成，等待后续结构校验：{backup_path}")
-                return RestoreResult(
-                    ok=True,
-                    code="copied_pending_verify",
-                    message=f"数据库文件已复制，等待后续结构校验：{backup_path}",
-                    before_restore_path=before_restore_path,
-                )
-        except MaintenanceWindowError as e:
-            self.logger.log(logging.WARNING if e.code == "busy" else logging.ERROR, e.message)
-            return RestoreResult(ok=False, code=e.code, message=e.message)
-        except BackupIntegrityError as e:
-            # B05：备份文件未通过完整性检查——主库尚未被改动（校验在 source.backup(dest) 之前），
-            # fail-loud 拒绝恢复并把可查原因给到用户，绝不落地损坏库。
-            self.logger.error(f"备份文件完整性检查未通过，已拒绝恢复（原数据库未修改）：{backup_path}：{e}")
-            return RestoreResult(
-                ok=False,
-                code="backup_integrity_failed",
-                message=f"备份文件完整性检查未通过，已拒绝恢复，原数据库未被修改：{os.path.basename(backup_path)}。请查看日志。",
-                before_restore_path=before_restore_path,
-            )
-        except Exception:
-            self.logger.error(f"数据库恢复失败\n{traceback.format_exc()}")
-            rollback_result = self._auto_rollback(
-                before_restore_path,
-                failure_subject="数据库恢复失败",
-                rolled_back_code="restore_failed_rolled_back",
-                rollback_failed_code="restore_failed_rollback_failed",
-            )
-            if rollback_result is not None:
-                return rollback_result
-            return RestoreResult(
-                ok=False,
-                code="restore_failed",
-                message="数据库恢复失败，请查看日志。",
-                before_restore_path=before_restore_path,
-            )
+    def roll_back(self, protection_path: str) -> None:
+        """用恢复前保护副本还原主库；副本建立时已通过完整性检查。"""
+        with closing(_open_database_file(protection_path, "ro")) as source:
+            self.overwrite(source)

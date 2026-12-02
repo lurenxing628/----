@@ -1,16 +1,26 @@
 """Run identity and strict durable artifact serialization, separate from plan identity."""
 
 import math
+from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
-from typing import Any, NoReturn
+from typing import Any
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_system import is_maintenance_job_ref
+from core.models.workbench_preflight import AdmittedRunInput
 from core.shared.refs import is_ref, new_ref
-from core.shared.strict_json import load_strict_json
 
 PROCESS_EXECUTOR_REF = new_ref()
+
+
+@dataclass(frozen=True)
+class AdmittedPreflightInput:
+    """纯内存一次性准入的排产检查续读令牌：携带已解析的绑定内容与注册表绝对到期时间戳。"""
+
+    input_ref: str
+    run_input: AdmittedRunInput
+    fingerprint: str
+    expires_at: float
 
 
 def validate_run_ref(value):
@@ -19,31 +29,14 @@ def validate_run_ref(value):
     return value
 
 
-def _not_data_context() -> NoReturn:
-    raise ValueError("Data context reference is not strict JSON")
-
-
-def valid_data_context_ref(value):
-    """The recorded restore-source content that RunDataContext.ref produces."""
-    if type(value) is not str:
-        return False
-    try:
-        data = load_strict_json(value, on_malformed=_not_data_context)
-    except ValueError:
-        return False
-    return (type(data) is dict and set(data) == {"database_scope", "successful_restores"}
-            and type(data["database_scope"]) is str and bool(data["database_scope"])
-            and type(data["successful_restores"]) is list
-            and all(is_maintenance_job_ref(ref) for ref in data["successful_restores"])
-            and data["successful_restores"] == sorted(set(data["successful_restores"])))
-
-
 def _durable_mapping(value):
-    if any(not isinstance(key, (str, int)) for key in value):
+    keys = [key.value if isinstance(key, Enum) else key for key in value]
+    if any(not isinstance(key, (str, int)) for key in keys):
         raise TypeError("Candidate artifact keys must be text or integer")
-    if len({str(key) for key in value}) != len(value):
+    text_keys = [str(key) for key in keys]
+    if len(set(text_keys)) != len(text_keys):
         raise ValueError("Candidate artifact keys collide after JSON conversion")
-    return {str(key): durable_value(item) for key, item in value.items()}
+    return {text_key: durable_value(item) for text_key, item in zip(text_keys, value.values())}
 
 
 def _durable_container(value):

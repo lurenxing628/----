@@ -40,7 +40,7 @@ def file_bytes(rows, file_format, headers=HEADERS, *, formulas=False):
 def confirm_import(conn, preview, *, key=KEY, guard=None, command=None):
     return (command or WorkbenchCommandService(conn)).execute(
         request_key=key, action="material.import", context_ref="material.collection",
-        normalized_input=preview.document, guard=guard or (lambda: None),
+        normalized_input=preview.document, admit_ticket=lambda: None, guard=guard or (lambda _ticket: None),
         mutate=lambda _: WorkbenchMaterialFileService(conn).confirm_import(preview),
     )
 
@@ -48,7 +48,7 @@ def confirm_import(conn, preview, *, key=KEY, guard=None, command=None):
 def confirm_delete(conn, preview, *, key=KEY, guard=None, command=None):
     return (command or WorkbenchCommandService(conn)).execute(
         request_key=key, action="material.bulk_delete", context_ref="material.collection",
-        normalized_input=preview.document, guard=guard or (lambda: None),
+        normalized_input=preview.document, admit_ticket=lambda: None, guard=guard or (lambda _ticket: None),
         mutate=lambda _: WorkbenchMaterialBulkService(conn).confirm_delete(preview),
     )
 

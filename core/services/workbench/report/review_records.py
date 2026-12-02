@@ -2,7 +2,8 @@
 
 
 def resource_directory(facts):
-    return _resource_directory(facts["resources"], facts["ledger"]["resources"])
+    """逐次报工实际设备、人员的名称目录。工作区读了筛选选项时，选项目录就是按同一份资源建的这张表，直接用。"""
+    return facts["choices"] or _resource_directory(facts["resources"], facts["ledger"]["resources"])
 
 
 def choice_directory(resources, actual_resources):
@@ -19,9 +20,12 @@ def _resource_directory(resources, actual_resources):
 
 
 def actual_resource(directory, kind, ref):
+    """A report's actual resource from ``directory``, which holds every resource the window's effective reports
+    record: a report only records an active ref of its kind and refs are deactivated, never deleted, so the ledger
+    (``ExecutionLedgerReader.resources``) reads back a deleted resource's inactive ref too."""
     if ref is None:
-        return {"ref": None, "label": "未填写", "available": False}
-    return directory[kind].get(ref, {"ref": ref, "label": "原资源资料不可用", "available": False})
+        return {"ref": None, "label": "未填写"}
+    return directory[kind][ref]
 
 
 def project_records(projection, operation, directory):
@@ -29,14 +33,12 @@ def project_records(projection, operation, directory):
     records = []
     incomplete_reports = {gap.get("report_ref") for gap in projection["data_gaps"] if gap.get("report_ref")}
     for report in projection["reports"]:
-        public = {key: value for key, value in report.items() if key != "write_context"}
-        records.append({**public, **common, "projection_index": len(records), "record_kind": "production_report",
+        records.append({**report, **common, "projection_index": len(records), "record_kind": "production_report",
             "record_kind_label": "逐次报工", "event_time": report["actual_end"] or report["actual_start"],
             "recorded_at_time_basis": "factory_local",
             "data_quality": "incomplete" if report["report_ref"] in incomplete_reports else "complete"})
     for row in records:
         for kind in ("machine", "operator"):
             resource = actual_resource(directory, kind, row["actual_" + kind + "_ref"])
-            row.update({kind + "_ref": resource["ref"], kind + "_label": resource["label"],
-                        kind + "_available": resource.get("available", True)})
+            row.update({kind + "_ref": resource["ref"], kind + "_label": resource["label"]})
     return records

@@ -24,7 +24,7 @@ from core.algorithm_contracts.schedule_point_evidence import point_seed_valid
 from core.algorithm_contracts.sort_strategies import StrategyFactory
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult, ScheduleSummary
 from core.algorithm_contracts.value_domains import INTERNAL
-from core.algorithm_runtime.algo_stats import make_algo_stats
+from core.algorithm_runtime.calendar_timing_memo import TimingCalendar
 from core.algorithm_runtime.resource_quality import initialize_resource_quality
 from core.algorithm_runtime.run_state import ScheduleRunState
 from core.algorithm_runtime.seed_results import seed_external_group_keys, seed_resource_segments, seed_result_for_output
@@ -50,23 +50,19 @@ _LOGGER = logging.getLogger(__name__)
 class GreedyScheduler:
     """贪心排产算法：服务层注入日历与配置快照，经已准备好的输入解码。"""
 
-    def __init__(self, calendar_service, config_service: ScheduleConfigSnapshot):
+    def __init__(self, calendar_service: TimingCalendar, config_service: ScheduleConfigSnapshot):
         self.calendar = calendar_service
         self.config = config_service
-        # 本次解码的降级统计由调度器自己持有；每次解码开头重建，优化器与测试读取这里。
-        self.last_algo_stats = make_algo_stats()
 
     def schedule_prepared(
         self, prepared_inputs: NativeSchedulePreparation, *, params: ScheduleParams, batch_order: Dict[str, int],
         operations: List[OpForScheduleAlgo], resource_pool: ResourcePool, graph_ready_context: Any,
         readiness_gate_enabled: bool, decode_resume: Optional[DecodeCheckpoint],
         decode_checkpoints: Optional[DecodeCheckpointRequest],
-    ) -> Tuple[List[ScheduleResult], ScheduleSummary]:
+    ) -> Tuple[List[ScheduleResult], ScheduleSummary, Dict[str, int]]:
         """Decode already prepared run facts; candidate arguments only supply changes."""
-        self.last_algo_stats = algo_stats = make_algo_stats()
+        fallback_counts = dict(prepared_inputs.fallback_counts)
         t0 = datetime.now()
-        for bucket, values in prepared_inputs.algo_stats.items():
-            algo_stats[bucket].update(values)
         warnings = list(prepared_inputs.warnings)
         batches = prepared_inputs.batches
         machine_downtimes = prepared_inputs.normalized_machine_downtimes
@@ -100,7 +96,7 @@ class GreedyScheduler:
         overlap_reuse = SlotOverlapReuse() if params.dispatch_mode_key == "sgs" else None
         ctx = ScheduleRunContext(
             native_preparation=prepared_inputs,
-            algo_stats=algo_stats,
+            fallback_counts=fallback_counts,
             sgs_score_cache=score_cache,
             overlap_reuse=overlap_reuse,
         )
@@ -114,7 +110,7 @@ class GreedyScheduler:
         )
         summary = _build_summary(state=state, warnings=warnings, sorted_ops=sorted_ops, duration=(datetime.now() - t0).total_seconds())
         _LOGGER.info(f"排产结束：成功={summary.scheduled_ops}/{summary.total_ops} 失败={summary.failed_ops} 耗时={summary.duration_seconds:.2f}s")
-        return state.results, summary
+        return state.results, summary, fallback_counts
 
     def _log_start(self, *, batches: Dict[str, Batch], sorted_ops: List[OpForScheduleAlgo], params: ScheduleParams) -> None:
         sorter = StrategyFactory.create(params.strategy, params.weights)
@@ -136,15 +132,18 @@ def _normalize_machine_downtimes(machine_downtimes: Dict[str, List[Tuple[datetim
 def prepare_native_schedule_inputs(
     machine_downtimes: Dict[str, List[Tuple[datetime, datetime]]], *, scheduler: GreedyScheduler,
     operations: List[OpForScheduleAlgo], batches: Dict[str, Batch], required_hours_by_op_id: Mapping[int, float],
-    seed_results: List[ScheduleResult], resource_pool: ResourcePool, graph_ready_context: Any,
+    seed_results: List[ScheduleResult], outside_occupancies: Tuple[ResourceOccupancy, ...],
+    resource_pool: ResourcePool, graph_ready_context: Any,
 ) -> NativeSchedulePreparation:
     """``required_hours_by_op_id`` holds the run's standard hours of every internal operation it schedules.
 
     ``operations`` are the run's operations to schedule; its seeds are the held and completed operations, which the
     run input keeps apart from them and keys by operation ID, one seed per operation (``prepare_runtime_seeds``).
+    ``outside_occupancies`` is completed actual production outside the run that still holds machines and operators
+    in its window: every decode starts with it occupied, and it yields no result row.
     """
     calendar = scheduler.calendar
-    stats: Dict[str, Any] = make_algo_stats()
+    fallback_counts: Dict[str, int] = {}
     warnings: List[str] = []
     seed_applications: List[PreparedSeedApplication] = []
     seed_occupancies_by_op_id: Dict[int, Tuple[ResourceOccupancy, ...]] = {}
@@ -160,20 +159,20 @@ def prepare_native_schedule_inputs(
         seed_applications.append(PreparedSeedApplication(output_result, occupancies))
         seed_occupancies_by_op_id[output_result.op_id] = occupancies
     rebuild_external_group_cache_from_seeds(
-        seed_results=seed_results, operations=operations, external_group_cache=external_seed_cache,
-        warnings=warnings, algo_stats=stats, seed_group_keys=seed_external_group_keys(seed_results),
+        seed_results=seed_results, external_group_cache=external_seed_cache,
+        warnings=warnings, fallback_counts=fallback_counts, seed_group_keys=seed_external_group_keys(seed_results),
     )
     # Each decode request brings its own score switch and keys; only the static graph facts are compiled here.
-    topology = None if graph_ready_context is None else prepare_graph_ready_topology(graph_ready_context, operations)
-    records = list(operations) + list(batches.values())
+    topology = None if graph_ready_context is None else prepare_graph_ready_topology(graph_ready_context)
     preparation = NativeSchedulePreparation(
         normalized_machine_downtimes=_normalize_machine_downtimes(machine_downtimes), calendar=calendar,
-        operations=operations, records_by_token={id(value): value for value in records}, batches=batches,
+        registered_operations={id(op): op for op in operations}, batches=batches,
         seed_results=seed_results, seed_applications=tuple(seed_applications),
         seed_occupancies_by_op_id=MappingProxyType(seed_occupancies_by_op_id),
+        outside_occupancies=outside_occupancies,
         seed_external_group_cache=external_seed_cache, resource_pool=resource_pool,
         graph_ready_context=graph_ready_context,
-        warnings=tuple(warnings), algo_stats=stats, topology=topology,
+        warnings=tuple(warnings), fallback_counts=fallback_counts, topology=topology,
     )
     grouped: Dict[str, List[OpForScheduleAlgo]] = {}
     for op in operations:
@@ -197,21 +196,23 @@ def build_batch_order(
     *,
     batch_order_override: List[str],
     preparation: NativeSchedulePreparation,
-) -> Dict[str, int]:
+) -> Tuple[Tuple[str, ...], Dict[str, int]]:
     if batch_order_override and len(batch_order_override) == len(batches):
-        return {batch_id: index for index, batch_id in enumerate(batch_order_override)}
+        order = tuple(batch_order_override)
+        return order, {batch_id: index for index, batch_id in enumerate(order)}
     sorted_batch_ids = preparation.batch_order(
         start_dt=params.base_time,
         strategy=params.strategy,
         weights=params.weights,
     )
     if not batch_order_override:
-        return {batch_id: index for index, batch_id in enumerate(sorted_batch_ids)}
+        return sorted_batch_ids, {batch_id: index for index, batch_id in enumerate(sorted_batch_ids)}
     # A partial override leads; its own copy is the working list the remaining sorted batches extend.
     override_order = list(batch_order_override)
     seen = set(override_order)
     override_order.extend([batch_id for batch_id in sorted_batch_ids if batch_id not in seen])
-    return {batch_id: index for index, batch_id in enumerate(override_order)}
+    order = tuple(override_order)
+    return order, {batch_id: index for index, batch_id in enumerate(order)}
 
 
 def _build_summary(*, state: ScheduleRunState, warnings: List[str], sorted_ops: List[OpForScheduleAlgo], duration: float) -> ScheduleSummary:

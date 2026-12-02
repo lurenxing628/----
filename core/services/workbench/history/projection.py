@@ -1,20 +1,22 @@
 """Event identities, factual range markers and service-owned trend connections."""
 
 from datetime import datetime
+from typing import Optional
 
 from core.services.workbench.history_entries.conditions import (
     analyze_prepared_history_conditions,
     compare_history_configurations,
+    ensure_history_objective,
     materialize_history_conditions,
     objective_comparison_state,
 )
-from core.services.workbench.history_entries.metric_window import history_window
 from core.services.workbench.history_entries.packets import (
+    EmptyComparisonPacket,
     LightRunPacket,
     RunPacket,
     TrialPacket,
-    UnavailablePacket,
 )
+from core.shared.local_datetime import LocalWindow
 
 from .metric_gate import gate_history_metric
 from .metrics import project_history_metrics
@@ -72,23 +74,14 @@ def _navigation(reader, descriptor):
         )
     if kind != "run":
         # Formal version identity comes from the saved binding, never the current plan.
-        bound = refs["plan_ref"] is not None and not any(
-            row["field"] == "official_plan" for row in descriptor["evidence_gaps"]
-        )
-        add("打开正式甘特", "gantt", {"plan_ref": refs["plan_ref"]}, bound)
+        add("打开正式甘特", "gantt", {"plan_ref": refs["plan_ref"]}, refs["plan_ref"] is not None)
     return result
 
 
-def project_entry(reader, descriptor, query):
-    # Capacity changes remain visible even when the chosen chart is a delivery
-    # metric. These two existing values stay private to the range marker.
-    capacity_keys = ("machine_available_hours", "operator_available_hours")
-    read_query = {**query, "metric_keys": list(dict.fromkeys(query["metric_keys"] + list(capacity_keys)))}
-    raw = project_history_metrics(reader, descriptor, read_query)
-    projected = {**raw, "metrics": {key: raw["metrics"][key] for key in query["metric_keys"]}}
-    reader.history_range_facts[descriptor["entry_ref"]] = {
+def _extract_range_facts(metrics):
+    return {
         key: {
-            field: raw["metrics"][key][field]
+            field: metrics[key][field]
             for field in (
                 "value",
                 "known_subtotal",
@@ -99,26 +92,32 @@ def project_entry(reader, descriptor, query):
                 "covered_resource_refs",
             )
         }
-        for key in capacity_keys
+        for key in ("machine_available_hours", "operator_available_hours")
     }
+
+
+def project_entry(reader, descriptor, query, *, range_facts):
+    # Capacity changes remain visible on multi-point trend charts even when the chosen chart is a delivery metric.
+    if range_facts is not None:
+        capacity_keys = ("machine_available_hours", "operator_available_hours")
+        read_query = {**query, "metric_keys": list(dict.fromkeys(query["metric_keys"] + list(capacity_keys)))}
+        raw = project_history_metrics(reader, descriptor, read_query)
+        projected = {**raw, "metrics": {key: raw["metrics"][key] for key in query["metric_keys"]}}
+        range_facts[descriptor["entry_ref"]] = _extract_range_facts(raw["metrics"])
+    else:
+        projected = project_history_metrics(reader, descriptor, query)
     refs = descriptor["source"]
     identity = {
-        key: refs[key]
-        for key in (
-            "run_ref",
-            "candidate_ref",
-            "scenario_ref",
-            "draft_ref",
-            "plan_ref",
-            "history_id",
-            "receipt_ref",
-            "request_key",
-        )
+        "run_ref": refs["run_ref"],
+        "candidate_ref": refs["candidate_ref"],
+        "scenario_ref": refs["scenario_ref"],
+        "draft_ref": refs["draft_ref"],
+        "plan_ref": refs["plan_ref"],
+        "plan_version": refs["version"],
+        "receipt_ref": refs["receipt_ref"],
+        "request_key": refs["request_key"],
     }
-    identity["plan_version"] = refs["version"]
-    issues = [{key: row[key] for key in ("code", "message")} for row in descriptor["evidence_gaps"]]
-    if projected["source"]["reason"] is not None and projected["source"]["reason"] not in issues:
-        issues.append(projected["source"]["reason"])
+    issues = [projected["source"]["reason"]] if projected["source"]["reason"] is not None else []
     return {
         "entry_ref": descriptor["entry_ref"],
         "timeline": descriptor["timeline"],
@@ -128,7 +127,7 @@ def project_entry(reader, descriptor, query):
         "time_basis": descriptor["time_basis"],
         "state": descriptor["state"],
         "identity": identity,
-        "times": {key: value if type(value) is str else None for key, value in descriptor["times"].items()},
+        "times": descriptor["times"],
         "baseline": descriptor["baseline"],
         **projected,
         "navigation": _navigation(reader, descriptor),
@@ -140,11 +139,7 @@ def window_comparable(before, after, definition):
     if definition["scope"] not in ("fixed_resource_window", "fixed_changeover_window"):
         return True
     previous, selected = (entry["reading_context"]["resource_window"] for entry in (before, after))
-    return (
-        previous["start"] is not None
-        and previous["end"] is not None
-        and all(previous[key] == selected[key] for key in ("start", "end", "time_basis", "boundary", "cohort"))
-    )
+    return all(previous[key] == selected[key] for key in ("start", "end", "time_basis", "boundary", "cohort"))
 
 
 def range_changed(before, after, capacity_before, capacity_after):
@@ -159,83 +154,69 @@ def range_changed(before, after, capacity_before, capacity_after):
     return capacity_before != capacity_after
 
 
-def missing_packet(code="reference_required", message="请选择明确基准运行。"):
-    """A comparison side without a chosen history entry; it carries no saved conditions."""
-    return UnavailablePacket("empty", None, None, reason(code, message))
-
-
-def _shared_window(entry, query, *, descriptor=None, reader=None):
-    if query["range_start"] is not None:
-        return {"start": query["range_start"], "end": query["range_end"]}
-    if entry is not None and "reading_context" in entry:
-        window = entry["reading_context"]["resource_window"]
-    elif descriptor is not None and reader is not None:
-        window = history_window(reader.metric_packet(descriptor), query)
-    else:
-        window = {}
-    return {"start": window.get("start"), "end": window.get("end")}
+def _shared_window(query, *, descriptor, reader) -> Optional[LocalWindow]:
+    if reader.common_window is not None:
+        return reader.common_window
+    if descriptor is None:
+        return None
+    return reader.window_bounds(
+        reader.metric_packet(descriptor),
+        query["resource_window_days"],
+    )
 
 
 def _comparison_packets(reader, before_descriptor, after_descriptor):
-    before = reader.read(before_descriptor) if before_descriptor is not None else missing_packet()
+    before = (
+        reader.read(before_descriptor)
+        if before_descriptor is not None
+        else EmptyComparisonPacket(reason("reference_required", "请选择明确基准运行。"))
+    )
     selected = (
         reader.read(after_descriptor)
         if after_descriptor is not None
-        else missing_packet("selection_required", "请选择实际历史条目。")
+        else EmptyComparisonPacket(reason("selection_required", "请选择实际历史条目。"))
     )
     return before, selected
 
 
 def configuration_pair(reader, before_descriptor, after_descriptor):
+    """The pair's algorithm configurations and objective comparison."""
     before, selected = _comparison_packets(reader, before_descriptor, after_descriptor)
-    configurations, objective = compare_history_configurations(
+    return compare_history_configurations(
         reader.prepared_condition_source(before),
         reader.prepared_condition_source(selected),
     )
-    return {
-        "conditions": {"state": "unavailable", "summary": None},
-        "configurations": configurations,
-        "objective": objective,
-    }
 
 
-def condition_pair(
-    reader,
-    before_descriptor,
-    after_descriptor,
-    after,
-    query,
-    cache,
-    *,
-    include_rows=True,
-    include_configurations=True,
-    all_rows=False,
-):
-    window = _shared_window(after, query, descriptor=after_descriptor, reader=reader)
+def _analyzed_condition_pair(reader, before_descriptor, after_descriptor, query, cache):
+    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
     key = (
         before_descriptor["entry_ref"] if before_descriptor else None,
         after_descriptor["entry_ref"] if after_descriptor else None,
-        window["start"],
-        window["end"],
+        window,
     )
     if key not in cache:
         before, selected = _comparison_packets(reader, before_descriptor, after_descriptor)
         cache[key] = analyze_prepared_history_conditions(
             reader.condition_side(before, window),
             reader.condition_side(selected, window),
-            include_configurations=include_configurations,
         )
-    before_side, after_side, cond_analysis, configurations, objective = cache[key]
-    if include_configurations and configurations is None:
-        configurations, objective = compare_history_configurations(before_side, after_side)
-        cache[key] = (before_side, after_side, cond_analysis, configurations, objective)
-    if not include_rows:
-        return {
-            "conditions": {"state": cond_analysis["state"], "summary": cond_analysis["summary"]},
-            "configurations": configurations,
-            "objective": objective,
-        }
-    conditions = materialize_history_conditions(
+    return cache[key]
+
+
+def condition_pair(
+    reader,
+    before_descriptor,
+    after_descriptor,
+    query,
+    cache,
+    *,
+    all_rows,
+):
+    before_side, after_side, cond_analysis = _analyzed_condition_pair(
+        reader, before_descriptor, after_descriptor, query, cache
+    )
+    return materialize_history_conditions(
         before_side,
         after_side,
         cond_analysis,
@@ -243,7 +224,14 @@ def condition_pair(
         condition_size=query["condition_size"],
         all_rows=all_rows,
     )
-    return {"conditions": conditions, "configurations": configurations, "objective": objective}
+
+
+def _same_comparison_baseline(before, after):
+    if "comparison_baseline" not in before and "comparison_baseline" not in after:
+        return True
+    if "comparison_baseline" not in before or "comparison_baseline" not in after:
+        return False
+    return before["comparison_baseline"] is not None and before["comparison_baseline"] == after["comparison_baseline"]
 
 
 def _observed_connection(before, after):
@@ -253,10 +241,11 @@ def _observed_connection(before, after):
         and before["state"] in ("complete", "partial", "not_applicable")
         and after["state"] in ("complete", "partial", "not_applicable")
         and all(before[key] is not None and before[key] == after[key] for key in ("unit", "metric_version", "scope"))
+        and _same_comparison_baseline(before, after)
     )
 
 
-def _trend_condition_gate(reader, reference_descriptor, after_descriptor, entry, query, cache):
+def _trend_condition_gate(reader, reference_descriptor, after_descriptor, query, cache):
     if reference_descriptor is None:
         return "unknown", "unknown"
     ref_static = reference_descriptor["static_condition_digest"]
@@ -277,13 +266,17 @@ def _trend_condition_gate(reader, reference_descriptor, after_descriptor, entry,
                         reference_descriptor["objective"], after_descriptor["objective"]
                     ),
                 )
-    pair = condition_pair(
-        reader, reference_descriptor, after_descriptor, entry, query, cache, include_rows=False
+    before_side, after_side, cond_analysis = _analyzed_condition_pair(
+        reader, reference_descriptor, after_descriptor, query, cache
     )
-    return pair["conditions"]["state"], pair["objective"]["state"]
+    objective_state = objective_comparison_state(
+        ensure_history_objective(before_side["prepared"]),
+        ensure_history_objective(after_side["prepared"]),
+    )
+    return cond_analysis["state"], objective_state
 
 
-def trend_projection(reader, entries, descriptors, reference, reference_descriptor, query, definitions, cache):
+def trend_projection(reader, entries, descriptors, reference, reference_descriptor, query, definitions, cache, *, range_facts):
     points, previous, previous_allowed = [], None, {}
     for entry in sorted(entries, key=chronological_key):
         state, allowed = "not_compared", {}
@@ -292,7 +285,6 @@ def trend_projection(reader, entries, descriptors, reference, reference_descript
                 reader,
                 reference_descriptor,
                 descriptors[entry["entry_ref"]],
-                entry,
                 query,
                 cache,
             )
@@ -331,8 +323,8 @@ def trend_projection(reader, entries, descriptors, reference, reference_descript
             and range_changed(
                 previous,
                 entry,
-                reader.history_range_facts[previous["entry_ref"]],
-                reader.history_range_facts[entry["entry_ref"]],
+                range_facts[previous["entry_ref"]],
+                range_facts[entry["entry_ref"]],
             ),
             condition_state=state,
             connections=connections,

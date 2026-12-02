@@ -4,21 +4,17 @@ import json
 import sqlite3
 from collections import Counter
 
-from flask import Blueprint
-
 from core.infrastructure.transaction import TransactionManager
-from core.services.workbench.commands import WorkbenchCommandService
+from core.models.workbench_plan_scope import PlanCatalogScope
+from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.plan.read_context import PlanReadContext
 from core.services.workbench.trial.adoption_history import WorkbenchTrialAdoptionHistoryService
-from core.shared.strict_json import canonical_json
-from data.repositories import workbench_plan_identity_repo
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from data.repositories.workbench_trial_repo import HISTORY_REFERENCE_FORMAT, WorkbenchTrialRepository
 from tests.workbench.trial_adoption_support import INTENT, preview, saved_scenario
 from tests.workbench.trial_adoption_support import service as adoption_service
-from tests.workbench.trial_support import api, change, create, service
+from tests.workbench.trial_support import change, create, service
 from tests.workbench.trial_support import trial_case as trial_case
-from web.routes.workbench.commands import register_command_routes
 
 
 def test_change_receipts_replay_original_full_history_through_every_public_reader(trial_case):
@@ -40,26 +36,8 @@ def test_change_receipts_replay_original_full_history_through_every_public_reade
         assert payload["data"]["change_history"] == {
             "format": HISTORY_REFERENCE_FORMAT, "draft_ref": draft["draft_ref"], "through_revision": revision}
         expected = dict(original, replayed=True)
-        assert WorkbenchCommandService(case.conn).lookup(key) == expected
-        assert service(case.conn).lookup(key) == expected
-        # Old inline receipts retain the same complete public validation body.
-        legacy = dict(stored, outcome_json=canonical_json({field: original[field] for field in ("result", "data", "warnings")}))
-        assert repo.public_result(legacy, replayed=True) == expected
+        assert repo.public_result(stored) == expected
     assert change(case, draft, operator="O1", key="trial-history-change-01") == dict(first, replayed=True)
-
-    client = api(case)
-    generic = Blueprint("trial_generic_receipts", __name__)
-    register_command_routes(generic)
-    case.app.register_blueprint(generic)
-    expected_lookup = {
-        "state": "recorded",
-        "receipt": dict(first, replayed=True),
-        "may_be_in_flight": False,
-        "resolution": "recorded",
-    }
-    assert client.get("/api/workbench/v1/commands/trial-history-change-01").get_json() == expected_lookup
-    assert client.get("/api/workbench/v1/trial/commands/trial-history-change-01").get_json() == expected_lookup
-    assert client.get("/api/workbench/v1/trial/commands/trial-history-change-01?extra=1").status_code == 400
 
     # Permanent Changes and Receipts alone restore the result, even if the
     # original mutable workspace and its rows are no longer available.
@@ -72,8 +50,8 @@ def test_change_receipts_replay_original_full_history_through_every_public_reade
             rows = case.conn.execute('SELECT * FROM "' + name + '"').fetchall()
             retained.executemany('INSERT INTO "' + name + '" VALUES (' + ",".join("?" for _ in rows[0]) + ")", rows)
         retained.commit()
-        assert WorkbenchCommandService(retained).lookup("trial-history-change-01") == dict(first, replayed=True)
-        assert service(retained).lookup("trial-history-change-01") == dict(first, replayed=True)
+        retained_repo = WorkbenchCommandRepository(retained)
+        assert retained_repo.public_result(retained_repo.get("trial-history-change-01")) == dict(first, replayed=True)
         value = {"task_ref": draft["tasks"][0]["task_ref"], "machine_ref": case.ref("machine", "M2"),
                  "operator_ref": case.ref("operator", "O1"), "start": "2026-09-09T13:00:00"}
         assert service(retained).change(draft["draft_ref"], value, "expired-token", "trial-history-change-01") == dict(first, replayed=True)
@@ -125,32 +103,35 @@ def test_real_adoptions_batch_history_reads(trial_case, monkeypatch):
         with TransactionManager(case.conn).transaction():
             context = PlanReadContext(case.conn)
             with context.read_scope():
-                context.repo.prefetch_history_rows(versions)
-                assert workbench_plan_identity_repo.WorkbenchPlanIdentityRepository(case.conn).read_revision() == context.references.read_revision()
-                for version, plan_ref in zip(versions, plan_refs):
-                    history = context.history(version)
-                    assert history is not None and history["version"] == version
-                    assert history["plan_ref"] == plan_ref
-                    assert context.resolve(plan_ref).version == version
+                page, next_seek = WorkbenchPlanQueryService(case.conn).catalog_page(
+                    context, PlanCatalogScope(size=20)
+                )
     finally:
         case.conn.set_trace_callback(None)
-    histories = [sql.upper() for sql in statements if "FROM SCHEDULEHISTORY" in sql.upper() and "PLAN_REF" in sql.upper()]
-    assert len(histories) == 1 and "VERSION IN (" in histories[0]
+    assert next_seek is None
+    assert [(row["version"], row["plan_ref"], row["is_current_official"]) for row in page["plans"][:2]] == [
+        (versions[1], plan_refs[1], True),
+        (versions[0], plan_refs[0], False),
+    ]
+    histories = [sql.upper() for sql in statements if "FROM SCHEDULEHISTORY" in sql.upper()]
+    assert len(histories) == 1 and "SELECT VERSION, PLAN_REF FROM SCHEDULEHISTORY" in histories[0]
+    assert "ORDER BY VERSION DESC LIMIT 21" in histories[0]
     assert not any("PRAGMA_SCHEMA_VERSION" in sql.upper() for sql in statements)
 
     statements.clear()
     case.conn.set_trace_callback(statements.append)
     try:
         history, _ = WorkbenchTrialAdoptionHistoryService(case.conn).read(
-            first_saved["scenario_ref"], bind_snapshot=lambda _scope, content: content
+            first_saved["scenario_ref"], status="all", page=1, size=20, bind_snapshot=lambda _scope, content: content
         )
     finally:
         case.conn.set_trace_callback(None)
     entry = history["items"][0]
     assert history["total_adoptions"] == 1
     assert entry["committed_plan"]["plan_ref"] == plan_refs[0]
+    assert "official_plan" not in entry
     assert entry["current_state"] == "historical" and entry["adoption"]["reason"] == INTENT["reason"]
-    assert not any(issue["code"].startswith("audit_") for issue in entry["evidence_gaps"])
+    assert "evidence_gaps" not in entry
     # Every receipt keeps its original intent, so the reader never scans the whole history table.
     assert not any("FROM SCHEDULEHISTORY" in sql.upper() and "WHERE" not in sql.upper() for sql in statements)
     assert adoption_service(case.conn).adopt(first_saved["scenario_ref"], "expired-token", keys[0], INTENT) == dict(first, replayed=True)

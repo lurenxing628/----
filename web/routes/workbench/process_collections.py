@@ -13,11 +13,11 @@ from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
 
 from .api_responses import api_endpoint
-from .process_action_context import action_preview, checked_preview, confirmed_body
+from .process_action_context import action_preview, admit_preview, confirmed_body
 from .process_json import process_command_body, read_process_json
 from .read_context import rebind_read_snapshot
 from .resource_action_context import read_endpoint
-from .write_context import validate_write_context
+from .write_context import admit_write_context
 
 DELETE_COLUMNS = (("business_code", "图号"), ("label", "零件名称"), ("route_raw", "原始路线"),
                   ("route_parsed", "路线解析标记"), ("remark", "备注"),
@@ -39,14 +39,20 @@ def process_create():
     payload = normalize_process_part_create(body["input"])
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
 
-    def guard():
+    def guard(ticket):
         with reader.read_snapshot() as scope:
-            validate_write_context(body["write_token"], "process:create", "process.create", scope.state_fingerprint())
+            ticket.confirm(scope.state_fingerprint())
             return domain.prepare_create(payload)
 
     result = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action="process.create", context_ref="process:create",
-        normalized_input=payload, guard=guard, mutate=domain.apply_create)
+        request_key=body["request_key"],
+        action="process.create",
+        context_ref="process:create",
+        normalized_input=payload,
+        admit_ticket=lambda: admit_write_context(body["write_token"], "process:create", "process.create"),
+        guard=guard,
+        mutate=domain.apply_create,
+    )
     return json_response(result)
 
 
@@ -72,9 +78,14 @@ def process_bulk_confirm():
     body = confirmed_body({"preview_ref"})
     ref = body["input"]["preview_ref"]
     result = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action="process_bulk.confirm", context_ref=ref, normalized_input=body["input"],
-        guard=lambda: checked_preview(ref, "part.bulk_delete", body["write_token"]),
-        mutate=lambda preview: WorkbenchProcessPartActionService(g.db, current_app.logger).confirm_delete(preview))
+        request_key=body["request_key"],
+        action="process_bulk.confirm",
+        context_ref=ref,
+        normalized_input=body["input"],
+        admit_ticket=lambda: admit_preview(ref, "part.bulk_delete", body["write_token"]),
+        guard=lambda ticket: ticket.confirm_live(),
+        mutate=lambda preview: WorkbenchProcessPartActionService(g.db, current_app.logger).confirm_delete(preview),
+    )
     return json_response(result)
 
 

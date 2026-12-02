@@ -26,10 +26,11 @@ def materialized_exports(tmp_path_factory):
         refs = case.history_refs
         run, _snapshot = read_decision_export(case.conn, refs["run_ref"], "overview",
             bind_snapshot=lambda scope, state: state, selected_candidate_ref=refs["candidate_ref"])
-        history, _scope, _state = read_history_all(case.conn, {
+        history, _scope = read_history_all(case.conn, {
             "timeline": "official", "selected_entry_ref": "adoption:" + refs["trial_receipt_ref"],
             "reference_run_ref": refs["run_ref"],
-            "metric_keys": ["expected_operation_count", "overdue_count", "makespan_hours", "machine_utilization_ratio"]})
+            "metric_keys": ["expected_operation_count", "overdue_count", "makespan_hours", "machine_utilization_ratio"]},
+            bind_snapshot=lambda scope, state: scope)
     snapshot = {"snapshot_ref": "s" * 32, "as_of": "2026-10-17T12:00:00"}
     return {"run": (run, snapshot, "overview"), "history": (history, snapshot, "all")}
 
@@ -76,7 +77,6 @@ def test_spawned_xlsx_restores_writer_rejection_code_message_and_status(material
     assert expected.code == "export_format_limit" and expected.status == 422
     assert (spawned.value.code, str(spawned.value), spawned.value.status, spawned.value.fields) == (
         expected.code, str(expected), expected.status, expected.fields)
-    assert spawned.value.committed is expected.committed is False
 
 
 @pytest.mark.parametrize("operation_count", [643, 883, 20000])
@@ -96,6 +96,7 @@ def test_history_files_keep_large_scope_and_metric_reference_collections(materia
     for key in keys:
         entry["metrics"][key].update(covered_batch_refs=None, covered_operation_refs=None, covered_resource_refs=None)
     entry["metrics"]["overdue_count"]["covered_batch_refs"] = [batch_ref]
+    entry["metrics"]["overdue_count"]["closed_out_batch_refs"] = []
     entry["metrics"]["makespan_hours"]["covered_operation_refs"] = operations
     entry["metrics"]["machine_utilization_ratio"]["covered_resource_refs"] = resources
     expected: Dict[Tuple[Any, Optional[str], str], Any] = {(entry["entry_ref"], None, path): value for path, value in (
@@ -103,7 +104,7 @@ def test_history_files_keep_large_scope_and_metric_reference_collections(materia
         ("scope.operation_refs", operations), ("reading_context.resource_window.cohort.machine_refs", resources),
         ("reading_context.resource_window.cohort.operator_refs", []))}
     expected.update({(entry["entry_ref"], key, field): entry["metrics"][key][field] for key in keys
-                     for field in ("covered_batch_refs", "covered_operation_refs", "covered_resource_refs")})
+                     for field in ("covered_batch_refs", "covered_operation_refs", "covered_resource_refs", "closed_out_batch_refs")})
     csv_file = write_history_export(data, snapshot, "csv", "entries")
     csv_rows = list(csv.reader(io.StringIO(csv_file.content.decode("utf-8-sig"))))
     headers, rows = csv_rows[0], csv_rows[1:]

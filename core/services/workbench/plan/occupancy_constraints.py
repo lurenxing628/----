@@ -25,24 +25,20 @@ def _downtime_indexes(rows):
     return lambda machine_id: DowntimeIndex(by_machine[machine_id])
 
 
-_UNSET = object()
-
-
 class TaskConstraints:
     """``calendar_lookup``/``downtime_lookup`` reuse a calendar factory's projections of the
     same captured sources; without them each resource is projected from ``calendar_facts``."""
 
-    def __init__(self, calendar_facts, *, calendar_lookup=None, downtime_lookup=None, point_calendar=_UNSET):
+    def __init__(self, calendar_facts, *, calendar_lookup=None, downtime_lookup=None, point_calendar=None):
         self.available = calendar_facts["sources"] is not None
         self.resources = calendar_facts["resources"]
         self.calendar_lookup = calendar_lookup
         self.issues = defaultdict(set)
         self.indexes, self.qualification_cache, self.skills_cache = {}, {}, {}
-        self.point_calendar = None
         if not self.available:
             return
         facts = calendar_facts["sources"]
-        self.point_calendar = calendar_facts["engine"] if point_calendar is _UNSET else point_calendar
+        self.point_calendar = calendar_facts["engine"] if point_calendar is None else point_calendar
         self.records = {kind: {row[kind + "_id"]: row for row in facts[kind + "s"]}
                         for kind in ("machine", "operator")}
         self.operations = {row["id"]: row for row in facts["operations"]}
@@ -60,6 +56,8 @@ class TaskConstraints:
         self.issues[code].add(op_id)
 
     def check(self, row, start, end, *, row_start, row_end):
+        if row["basis_kind"] == "execution_seed":
+            return
         op_id = row["op_id"]
         if not self.available:
             self._add("assignment_calendar_unavailable", op_id)
@@ -70,13 +68,10 @@ class TaskConstraints:
             self._check_point_calendar(row, priority, start)
         for kind in ("machine", "operator"):
             key = row[kind + "_id"]
-            if key in (None, ""):
+            if key is None:
                 self._add("assignment_resource_missing", op_id)
                 continue
-            raw = self.records[kind].get(key)
-            if raw is None:
-                self._add("assignment_calendar_unavailable", op_id)
-            elif raw["status"] != "active":
+            if self.records[kind][key]["status"] != "active":
                 self._add("assignment_resource_inactive", op_id)
             # CalendarEngine schedules with operator_id, not the global machine
             # capacity denominator. Night-shift personnel do not fail this check
@@ -88,9 +83,6 @@ class TaskConstraints:
         self._check_type_and_qualification(row)
 
     def _check_point_calendar(self, row, priority, at):
-        if self.point_calendar is None:
-            self._add("assignment_calendar_unavailable", row["op_id"])
-            return
         try:
             start, end = estimate_point_event(
                 self.point_calendar,
@@ -104,7 +96,7 @@ class TaskConstraints:
             )
             if start != at or end != at:
                 self._add("assignment_outside_calendar", row["op_id"])
-        except (ValidationError, BusinessError, ValueError, TypeError, OverflowError):
+        except (ValidationError, BusinessError, ValueError):
             self._add("assignment_calendar_unavailable", row["op_id"])
 
     def _check_downtime(self, row, start, end):
@@ -138,28 +130,26 @@ class TaskConstraints:
 
     def _check_type_and_qualification(self, row):
         op_id, mid, oid = row["op_id"], row["machine_id"], row["operator_id"]
-        operation, machine = self.operations.get(op_id), self.records["machine"].get(mid)
-        code = operation["op_type_id"] if operation is not None else None
+        code = self.operations[op_id]["op_type_id"]
         work_type = self.work_types.get(code)
-        if work_type is None or machine is None or not self.machine_types[mid]:
+        if work_type is None or mid is None or not self.machine_types[mid]:
             self._add("assignment_work_type_unknown", op_id)
         elif not supports_source(work_type["category"], "internal") or code not in self.machine_types[mid]:
             self._add("assignment_work_type_mismatch", op_id)
-        if oid in (None, ""):
+        if oid is None:
             return
         cache_key = oid, mid, code
         if cache_key not in self.qualification_cache:
             try:
                 if oid not in self.skills_cache:
                     self.skills_cache.update(OperatorQualificationService.project_facts(
-                        [oid], self.skill_profiles[oid], self.skill_rows[oid]))
+                        self.skill_profiles[oid], self.skill_rows[oid]))
                 require_machine_authorization(self.authorized_pairs, oid, mid)
                 require_work_type_qualification(self.skills_cache, oid, code)
                 failure = None
             except OperatorQualificationError as exc:
                 failure = {"operator_machine_not_authorized": "assignment_not_authorized",
-                           "operator_skill_not_qualified": "assignment_not_qualified"}.get(
-                               exc.details["reason"], "assignment_qualification_invalid")
+                           "operator_skill_not_qualified": "assignment_not_qualified"}[exc.details["reason"]]
             self.qualification_cache[cache_key] = failure
         if self.qualification_cache[cache_key] is not None:
             self._add(self.qualification_cache[cache_key], op_id)

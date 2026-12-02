@@ -1,10 +1,27 @@
 """Counts and public result assembly; no inferred scheduling feasibility."""
 
-from core.models.workbench_preflight import issue, preflight_window
+from core.models.workbench_preflight import issue, preflight_window, window_text
 from core.services.workbench.facts.preflight_dependencies import material_deferred_ids
-from core.shared.strict_parse import wire_sequence
 
-from .input_config import window_text
+_RESOURCE_GAP_CODES = frozenset({
+    "machine_missing",
+    "operator_missing",
+    "operator_skill_missing",
+    "machine_authorization_missing",
+})
+_FIELD_GAP_CODES = frozenset({
+    "op_type_missing",
+    "source_category_mismatch",
+    "hours_missing",
+    "supplier_missing",
+    "supplier_skill_missing",
+    "external_context_invalid",
+    "external_days_missing",
+    "ready_date_invalid",
+    "machine_identity_missing",
+    "operator_identity_missing",
+    "supplier_identity_missing",
+})
 
 
 def result_counts(batches, rows, no_route, unready):
@@ -12,8 +29,7 @@ def result_counts(batches, rows, no_route, unready):
         ("ready_tasks", "eligible"), ("auto_assign_required", "auto_assign_required"), ("skipped_tasks", "skipped"),
         ("blocked_tasks", "blocked"), ("protected_tasks", "protected"))}
     counts.update(selected_batches=len(batches), selected_tasks=len(rows), no_route_batches=len(no_route), unready_batches=len(unready))
-    resource_codes = {"machine_missing", "operator_missing", "operator_skill_missing", "machine_authorization_missing"}
-    counts["missing_resource_tasks"] = sum(any(item["code"] in resource_codes for item in row["issues"]) for row in rows)
+    counts["missing_resource_tasks"] = sum(any(item["code"] in _RESOURCE_GAP_CODES for item in row["issues"]) for row in rows)
     counts["eligible_tasks"] = counts["ready_tasks"] + counts["auto_assign_required"]
     counts["actual_fact_tasks"] = sum(row["has_execution_facts"] for row in rows)
     # 每行的 held 由排产检查逐行写入：None 表示不保留，否则是保留标记。
@@ -25,11 +41,11 @@ def result_counts(batches, rows, no_route, unready):
 def result_blockers(rows, no_route, counts):
     blockers = []
     for row in rows:
-        if row["status"] == "blocked":
-            blockers.append(issue("operation_blocked", "这道工序有必填资料没填。请在下面的明细里补齐后重新检查。", operation_ref=row["operation_ref"], batch_ref=row["batch_ref"]))
+        if row["status"] == "blocked" and any(item["code"] in _FIELD_GAP_CODES for item in row["issues"]):
+            blockers.append(issue("operation_blocked", "这道工序有必填资料没填。请在下面的明细里补齐后重新检查。", operation_ref=row["operation_ref"], operation_code=row["operation_code"], batch_ref=row["batch_ref"]))
         if (row["status"] == "protected" and not row.get("external_execution_cycle")
                 and (row["execution"]["execution_state"] != "complete" or row["execution"]["data_quality"] == "invalid")):
-            blockers.append(issue("execution_review_required", "已开工工序的报工记录要先复核，暂时不能解除保护。请到现场记录核对。", operation_ref=row["operation_ref"], batch_ref=row["batch_ref"]))
+            blockers.append(issue("execution_review_required", "已开工工序的报工记录要先复核，暂时不能解除保护。请到现场记录核对。", operation_ref=row["operation_ref"], operation_code=row["operation_code"], batch_ref=row["batch_ref"]))
     blockers.extend(issue("route_not_generated", "这批还没有生成工艺。请到批次管理按工艺模板生成工序。", batch_ref=row["ref"], batch_id=row["batch_id"]) for row in no_route)
     if not counts["eligible_tasks"] and not any(row["status"] == "protected" and row.get("external_execution_cycle") for row in rows):
         blockers.append(issue("no_eligible_tasks", "当前选择范围里没有能排产的工序。请重新勾选批次，或先补齐缺的资料。"))
@@ -68,23 +84,13 @@ def effective_config(settings, hold):
 _INTERNAL_TASK_KEYS = ("op_id", "external_execution_cycle")
 
 
-def _public_issue(item):
-    if "predecessor_sequence" in item:
-        return {**item, "predecessor_sequence": wire_sequence(item["predecessor_sequence"])}
-    return item
-
-
 def _public_task_row(row):
-    return {
-        **{key: value for key, value in row.items() if key not in _INTERNAL_TASK_KEYS},
-        "sequence": wire_sequence(row["sequence"]),
-        "issues": [_public_issue(item) for item in row["issues"]],
-    }
+    return {key: value for key, value in row.items() if key not in _INTERNAL_TASK_KEYS}
 
 
 def summarize(settings, batches, rows, no_route, unready, dependency_reasons, notes, hold, *, dates):
     """hold 是本次不重排时段 ((开始, 结束) 或 None, 来源 explicit/default)，原样写进 effective_config；
-    dates 是调用方从 settings 转换出的排产日期范围（run_dates）。"""
+    dates 是 settings 准入时定型的排产日期范围（``AdmittedRunInput.dates``）。"""
     counts = result_counts(batches, rows, no_route, unready)
     blockers = result_blockers(rows, no_route, counts)
     blockers.extend(dependency_reasons)

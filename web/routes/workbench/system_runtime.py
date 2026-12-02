@@ -8,7 +8,12 @@ from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, request
 
-from web.runtime_host import request_shutdown, runtime_identity
+from web.runtime_host import (
+    is_local_shutdown_peer,
+    request_shutdown,
+    resolve_bound_host,
+    runtime_identity,
+)
 
 bp = Blueprint("system", __name__)
 
@@ -33,18 +38,15 @@ def health():
 
 @bp.post("/system/runtime/shutdown")
 def runtime_shutdown():
-    remote_addr = str(request.remote_addr or "").strip()
-    if remote_addr not in {"127.0.0.1", "::1"}:
-        payload = {"app": _APP_ID, "status": "forbidden"}
-        return current_app.response_class(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
-            status=403,
-            mimetype="application/json",
-        )
-
+    bound_host = resolve_bound_host(request.environ)
     expected_token = str(current_app.config.get("APS_RUNTIME_SHUTDOWN_TOKEN") or "").strip()
     provided_token = str(request.headers.get("X-APS-Shutdown-Token") or "").strip()
-    if not expected_token or not provided_token or not secrets.compare_digest(expected_token, provided_token):
+    if (
+        not is_local_shutdown_peer(request.remote_addr, bound_host=bound_host)
+        or not expected_token
+        or not provided_token
+        or not secrets.compare_digest(expected_token, provided_token)
+    ):
         payload = {"app": _APP_ID, "status": "forbidden"}
         return current_app.response_class(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False),

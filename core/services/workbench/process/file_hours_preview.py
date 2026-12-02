@@ -1,67 +1,48 @@
-"""Linear snapshot indexing and whole-file validation for sparse hours edits."""
+"""Linear snapshot indexing and whole-file validation for sparse hours edits.
+
+Hours judge only the closure's template rows and their persisted confirmations: no reference catalog, supplier or
+external-group diagnosis is read."""
 
 from collections import defaultdict
 
 from core.errors import ValidationError
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import action_row, reject_action_row
-from core.shared.strict_parse import wire_int
 
 from .file_hours_values import HOURS_FIELDS, assertions, flat_hours, hours_values
-from .part_actions_facts import plain_part_action_facts as _plain
-from .projection import require_ref
-from .template_facts import ProcessFacts
+from .template_facts import ProcessRawFacts, part_workflows
 from .zero_hours import zero_confirmation_required
 
 
 class HoursFilePreview:
-    def __init__(self, facts: ProcessFacts, target_ref):
-        self.workflow, self.target_ref = facts.workflow, target_ref
-        raw = facts.raw
+    def __init__(self, raw: ProcessRawFacts, target_ref):
+        self.workflow, self.target_ref = part_workflows(raw), target_ref
         self.parts = {row["part_no"]: row for row in raw.parts}
-        self.identities = {row["ref"]: row for row in raw.identities}
         self.groups = {row["group_id"]: row for row in raw.groups}
-        self.operations, self.members = defaultdict(list), defaultdict(list)
+        # PartOperations is unique on (part_no, seq).
+        self.operations = {(row["part_no"], row["seq"]): row for row in raw.operations}
+        self.members = defaultdict(list)
         for row in raw.operations:
-            self.operations[(row["part_no"], row["seq"])].append(row)
             if row["status"] == "active" and row["ext_group_id"] is not None:
                 self.members[row["ext_group_id"]].append(row)
 
-    def identity(self, row, kind, key):
-        ref = require_ref(row["ref"], "工艺")
-        current = self.identities.get(ref)
-        if not current or not current["active"] or current["kind"] != kind or current["entity_key"] != str(key):
-            raise WorkbenchCommandRejected("storage_failure", "工艺编号和原记录对不上，请联系维护人员核对资料。", 500)
-        return ref
-
     def resolve(self, code, sequence):
+        """The row's part ref and operation."""
         part = self.parts.get(code)
         if part is None:
+            if self.target_ref is not None:
+                raise ValidationError("这一行不属于当前零件。请只导入当前零件的工序。", field="business_code")
             raise ValidationError("这个图号不存在，工时导入不会新增零件。请先到基础资料新增零件。", field="business_code")
-        part_ref = self.identity(part, "part", code)
-        if self.target_ref is not None and self.target_ref != part_ref:
-            raise ValidationError("这一行不属于当前零件。请只导入当前零件的工序。", field="business_code")
-        found = self.operations.get((code, sequence), [])
-        if len(found) != 1 or found[0]["status"] != "active":
-            raise ValidationError("这道工序不存在、已停用或有重复。请到基础资料核对工序。", field="sequence")
-        operation = found[0]
-        self.identity(operation, "template_operation", operation["id"])
-        return part_ref, operation
+        operation = self.operations.get((code, sequence))
+        if operation is None or operation["status"] != "active":
+            raise ValidationError("这道工序不存在或已停用。请到基础资料核对工序。", field="sequence")
+        return part["ref"], operation
 
     def group(self, operation):
+        """The stored group ``operation`` names, ``None`` when it names none; the composite foreign key keeps it in the
+        operation's own part's closure."""
         key = operation["ext_group_id"]
-        if key is None:
-            return None
-        group = self.groups.get(key)
-        if group is None or group["part_no"] != operation["part_no"]:
-            raise WorkbenchCommandRejected("group_invalid", "这道工序原来的外协组关系缺失或跨了零件。请到基础资料核对外协组。", 422)
-        self.identity(group, "template_external_group", key)
-        if group["merge_mode"] not in ("separate", "merged"):
-            raise WorkbenchCommandRejected("group_invalid", "原外协组用哪种周期算法说不清。请到基础资料核对外协组。", 422)
-        start, end = group["start_seq"], group["end_seq"]
-        if type(start) is not int or type(end) is not int or not 0 < start <= end:
-            raise WorkbenchCommandRejected("group_invalid", "原外协组的工序范围不合法，这次没有改动。请到基础资料核对外协组起止序。", 422)
-        return group
+        return None if key is None else self.groups[key]
 
     def _is_source_ready(self, operation):
         route = self.workflow.parts[operation["part_no"]].workflow["route"]
@@ -72,20 +53,20 @@ class HoursFilePreview:
             raise WorkbenchCommandRejected("stage_not_ready", "目标工序的归属尚未确认或已过期，请先核对归属。", 422)
 
     def row(self, decoded):
+        """The preview row of ``decoded``, plus the operation and external group it revises (``None`` when unlocated)."""
         row = action_row(decoded["row"], action="update")
-        row["errors"] = list(decoded["errors"])
+        row.update(errors=list(decoded["errors"]), route_summary=None)
         values = decoded["values"]
         if "business_code" not in values or "sequence" not in values:
             # 解码层已报过这一格的错；认不出是哪道工序，后面的判定都跑不起来。工序确认同样先认编号再判工时。
-            return row
+            return row, None, None
+        operation = group = None
         try:
             code, sequence = values["business_code"], values["sequence"]
-            row.update(business_code=code, sequence=wire_int(sequence))
+            row.update(business_code=code, sequence=sequence)
             part_ref, operation = self.resolve(code, sequence)
             group = self.group(operation)
-            row.update(entity_ref=part_ref, before=flat_hours(operation, group),
-                       expected={"part_ref": part_ref, "operation_ref": operation["ref"], "operation": _plain(operation),
-                                 "group": _plain(group)})
+            row.update(entity_ref=part_ref, before=flat_hours(operation, group))
             assertions(values, operation, group)
             updates = hours_values(values, operation, group)
             # 归属确认过期只挡真正改工时的行；原样导回的行判不变。
@@ -93,19 +74,19 @@ class HoursFilePreview:
                 self.source_ready(operation)
             row["input"] = {"values": values, "hours": updates}
         except ValidationError as exc:
-            reject_action_row(row, exc.message, field=exc.field or "input")
+            # 认工序、核对列与工时取值的每个拒绝点都指明了字段。
+            reject_action_row(row, exc.message, field=exc.field)
         except WorkbenchCommandRejected as exc:
             if exc.status >= 500:
                 raise
             # A field rejection (the stage-input hours/cycle rules) points at its columns, a whole-row one at input.
             for field in exc.fields or ("input",):
                 reject_action_row(row, str(exc), field=field, code=exc.code)
-        return row
+        return row, operation, group
 
-    def group_values(self, rows):
-        entries, proposals = defaultdict(list), {}
-        for row in rows:
-            group = row["expected"]["group"] if row["expected"] else None
+    def group_values(self, located):
+        entries, proposals, group_updates = defaultdict(list), {}, []
+        for row, _operation, group in located:
             if group is not None:
                 entries[group["group_id"]].append(row)
         for key, related in entries.items():
@@ -123,23 +104,24 @@ class HoursFilePreview:
                 for row in related:
                     reject_action_row(row, "合并组里有不合法的成员，工时导入不能改它的关系。请到基础资料核对外协组。", code="group_invalid")
                 continue
-            if supplied[0] != group["total_days"] and not all(
-                    self._is_source_ready(member) for member in self.members[key]):
+            changed = supplied[0] != group["total_days"]
+            if changed and not all(self._is_source_ready(member) for member in self.members[key]):
                 for row in related:
                     reject_action_row(row, "目标工序的归属尚未确认或已过期，请先核对归属。", code="stage_not_ready")
                 continue
             proposals[key] = supplied[0]
-        return proposals
+            if changed:
+                group_updates.append((group, supplied[0]))
+        return proposals, group_updates
 
     def valid_members(self, group):
-        return all(member["part_no"] == group["part_no"] and member["source"] == "external"
-                   and type(member["seq"]) is int and group["start_seq"] <= member["seq"] <= group["end_seq"]
+        return all(member["source"] == "external" and group["start_seq"] <= member["seq"] <= group["end_seq"]
                    for member in self.members[group["group_id"]])
 
-    def finish(self, row, proposals):
+    def finish(self, row, operation, group, proposals):
         if row["input"] is None:
             return
-        group, updates = row["expected"]["group"], row["input"]["hours"]
+        updates = row["input"]["hours"]
         after = dict(row["before"])
         after.update(updates)
         if group is not None and group["group_id"] in proposals:
@@ -150,15 +132,20 @@ class HoursFilePreview:
         if row["errors"]:
             return
         row["result"] = "update" if row["changes"] else "unchanged"
-        confirmation = self.workflow.confirmation(row["expected"]["operation"])
-        row["requires_confirmation"] = zero_confirmation_required(row["before"], after, confirmation)
+        confirmation = self.workflow.confirmation(operation)
+        row["requires_confirmation"] = bool(row["changes"]) and zero_confirmation_required(
+            row["before"], after, confirmation
+        )
         if row["requires_confirmation"]:
             row["warnings"] = [{"row": row["row"], "field": "unit_hours", "code": "zero_unit_hours_review",
                                 "message": "单件工时为 0，排产只计算换型工时，数量增加不会增加加工时长。"}]
 
     def build(self, decoded_rows):
-        rows = [self.row(decoded) for decoded in decoded_rows]
-        proposals = self.group_values(rows)
-        for row in rows:
-            self.finish(row, proposals)
-        return rows, {"affected_groups": [], "zero_review_required": any(row["requires_confirmation"] for row in rows)}
+        """The preview rows, the public extra, and ``(located_operations, group_updates)`` for ``apply_rows``."""
+        located = [self.row(decoded) for decoded in decoded_rows]
+        rows = [row for row, _operation, _group in located]
+        proposals, group_updates = self.group_values(located)
+        for row, operation, group in located:
+            self.finish(row, operation, group, proposals)
+        extra = {"affected_groups": [], "zero_review_required": any(row["requires_confirmation"] for row in rows)}
+        return rows, extra, ([(row, operation) for row, operation, _group in located], group_updates)

@@ -1,12 +1,9 @@
 """Resource changes prepared once from current rows and explicit relationships."""
 
 from core.errors import BusinessError, ErrorCode
-from core.models.machine import Machine
-from core.models.op_type import OpType
-from core.models.operator import Operator
 from core.models.resource_capabilities import supports_source
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.models.workbench_resource_input import normalize_resource_input
+from core.models.workbench_resource_input import normalize_resource_body, normalize_resource_input
 from core.services.process.workflow_state import invalidate_op_type_confirmations
 from data.repositories.machine_repo import MachineRepository
 from data.repositories.op_type_repo import OpTypeRepository
@@ -14,8 +11,18 @@ from data.repositories.operator_repo import OperatorRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_resource_state_repo import WorkbenchResourceStateRepository
 
+from .file_input import check_selected_record
 from .projection import resource_state_referenced
 from .states import ResourceChange
+
+
+def require_new_resource_code(kind, code, preparation) -> None:
+    """表单新增的唯一重复编号守卫；文件新增分支已通过前置 identity 查无排除存在性，不重复查库内记录。"""
+    if preparation.raw(kind, code) is None:
+        return
+    if kind == "supplier":
+        raise WorkbenchCommandRejected("constraint_conflict", "供应商编号已经存在，请改用其他编号。")
+    raise BusinessError(ErrorCode.DUPLICATE_ENTRY, "资源编号“" + code + "”已存在，请改用其他编号。")
 
 
 class WorkbenchResourceService:
@@ -28,16 +35,19 @@ class WorkbenchResourceService:
     def normalize_input(self, action, payload):
         return normalize_resource_input(self.kind, action, payload)
 
+    def normalize_import_body(self, action, payload):
+        return normalize_resource_body(self.kind, action, payload)
+
     def prepare(self, action, payload, checked, preparation):
         identity = None if action == "create" else preparation.identity(self.kind, checked["identity"]["ref"])
         code = payload["business_code"] if identity is None else identity.entity_key
-        raw = {} if checked is None else checked["record"]
         if action == "delete":
             if resource_state_referenced(self.kind, checked):
                 raise WorkbenchCommandRejected("constraint_conflict", "这个资源还被工序、授权、班表或历史报工使用，请先解除这些关联。")
             return ResourceChange(action, code, identity, {}, {})
-        if action == "create" and preparation.raw(self.kind, code) is not None:
-            raise BusinessError(ErrorCode.DUPLICATE_ENTRY, "资源编号“" + code + "”已存在，请改用其他编号。")
+        if action == "create":
+            require_new_resource_code(self.kind, code, preparation)
+        raw = {} if checked is None else checked["record"]
         fields = dict(payload["fields"])
         if "label" in payload:
             fields["name"] = payload["label"]
@@ -45,11 +55,35 @@ class WorkbenchResourceService:
         if self.kind == "op_type":
             self._prepare_op_type(action, code, raw, fields, checked, preparation, related)
         elif self.kind == "machine":
-            self._prepare_machine(code, raw, fields, payload["relationships"], checked, preparation, related)
+            old_group = checked["profile"]["group_id"] if checked is not None and checked["profile"] else None
+            group_update, desired_caps = self._resolve_machine_relations(payload["relationships"], old_group, preparation)
+            self._finish_machine(code, old_group, group_update, desired_caps, preparation, related)
         else:
-            self._prepare_operator(raw, fields, payload["relationships"], checked, preparation, related)
+            old_shift = checked["profile"]["shift_profile_id"] if checked is not None and checked["profile"] else None
+            shift_update, desired_skills = self._resolve_operator_relations(payload["relationships"], old_shift, preparation)
+            self._finish_operator(raw, fields, checked, shift_update, desired_skills, related)
         changes = fields if action == "create" else {key: value for key, value in fields.items() if raw[key] != value}
         return ResourceChange(action, code, identity, changes, related)
+
+    def prepare_import(self, code, identity, payload, checked, preparation, *, related):
+        action = "create" if identity is None else "update"
+        raw = {} if checked is None else checked["record"]
+        fields = dict(payload["fields"])
+        if "label" in payload:
+            fields["name"] = payload["label"]
+        related_changes = {}
+        if self.kind == "op_type":
+            self._prepare_op_type(action, code, raw, fields, checked, preparation, related_changes)
+        elif self.kind == "machine":
+            old_group = checked["profile"]["group_id"] if checked is not None and checked["profile"] else None
+            group_update, desired_caps = self._import_machine_relations(related, old_group)
+            self._finish_machine(code, old_group, group_update, desired_caps, preparation, related_changes)
+        else:
+            old_shift = checked["profile"]["shift_profile_id"] if checked is not None and checked["profile"] else None
+            shift_update, desired_skills = self._import_operator_relations(related, old_shift)
+            self._finish_operator(raw, fields, checked, shift_update, desired_skills, related_changes)
+        changes = fields if action == "create" else {key: value for key, value in fields.items() if raw[key] != value}
+        return ResourceChange(action, code, identity, changes, related_changes)
 
     def _prepare_op_type(self, action, code, raw, fields, checked, preparation, related):
         if "name" in fields:
@@ -70,32 +104,97 @@ class WorkbenchResourceService:
             raise WorkbenchCommandRejected("constraint_conflict", "还有设备人员或工序在用这个工种，请先解除关联后再修改归属。")
 
     @staticmethod
-    def _prepare_machine(code, raw, fields, relations, checked, preparation, related):
-        profile = checked["profile"] if checked is not None else None
-        old_group = profile["group_id"] if profile else None
-        if "group_ref" in relations:
-            if relations["group_ref"] is None:
-                group = None
-            else:
-                identity = preparation.identity("machine_group", relations["group_ref"])
-                if identity.entity_key != old_group:
-                    preparation.selected_record("machine_group", identity)
-                group = identity.entity_key
-            if group != old_group:
-                related["group"] = group
+    def _resolve_machine_relations(relations, old_group, preparation):
+        if "group_ref" not in relations:
+            group_update = (False, None)
+        elif relations["group_ref"] is None:
+            group_update = (True, None)
+        else:
+            identity = preparation.identity("machine_group", relations["group_ref"])
+            if identity.entity_key != old_group:
+                preparation.selected_record("machine_group", identity)
+            group_update = (True, identity.entity_key)
+        desired = None
         if "op_type_refs" in relations:
-            existing = {row["op_type_id"] for row in preparation.facts.grouped("machine_capabilities", "machine_id")[code]}
             desired = set()
             for ref in relations["op_type_refs"]:
                 identity = preparation.identity("op_type", ref)
-                if identity.entity_key not in existing:
-                    preparation.selected_record("op_type", identity, category="internal")
+                preparation.selected_record("op_type", identity, category="internal")
                 desired.add(identity.entity_key)
-            if existing != desired:
-                related["capabilities"] = existing, desired
+        return group_update, desired
 
     @staticmethod
-    def _prepare_operator(raw, fields, relations, checked, preparation, related):
+    def _import_machine_relations(related, old_group):
+        if "group_code" not in related:
+            group_update = (False, None)
+        elif related["group_code"] is None:
+            group_update = (True, None)
+        else:
+            item = related["group_code"]
+            group_id = item["identity"]["entity_key"]
+            if group_id != old_group:
+                check_selected_record("machine_group", item["record"])
+            group_update = (True, group_id)
+        desired = None
+        if "op_type_codes" in related:
+            desired = set()
+            for item in related["op_type_codes"]:
+                check_selected_record("op_type", item["record"], category="internal")
+                desired.add(item["identity"]["entity_key"])
+        return group_update, desired
+
+    @staticmethod
+    def _finish_machine(code, old_group, group_update, desired_caps, preparation, related):
+        has_group, group = group_update
+        if has_group and group != old_group:
+            related["group"] = group
+        if desired_caps is not None:
+            existing = {row["op_type_id"] for row in preparation.facts.grouped("machine_capabilities", "machine_id")[code]}
+            if existing != desired_caps:
+                related["capabilities"] = existing, desired_caps
+
+    @staticmethod
+    def _resolve_operator_relations(relations, old_shift, preparation):
+        if "shift_profile_ref" not in relations:
+            shift_update = (False, None)
+        elif relations["shift_profile_ref"] is None:
+            shift_update = (True, None)
+        else:
+            identity = preparation.identity("shift_profile", relations["shift_profile_ref"])
+            if identity.entity_key != old_shift:
+                preparation.selected_record("shift_profile", identity)
+            shift_update = (True, identity.entity_key)
+        desired = None
+        if "skill_refs" in relations:
+            desired = set()
+            for ref in relations["skill_refs"]:
+                identity = preparation.identity("op_type", ref)
+                preparation.selected_record("op_type", identity, category="internal")
+                desired.add(identity.entity_key)
+        return shift_update, desired
+
+    @staticmethod
+    def _import_operator_relations(related, old_shift):
+        if "shift_profile_code" not in related:
+            shift_update = (False, None)
+        elif related["shift_profile_code"] is None:
+            shift_update = (True, None)
+        else:
+            item = related["shift_profile_code"]
+            shift_id = item["identity"]["entity_key"]
+            if shift_id != old_shift:
+                check_selected_record("shift_profile", item["record"])
+            shift_update = (True, shift_id)
+        desired = None
+        if "skill_codes" in related:
+            desired = set()
+            for item in related["skill_codes"]:
+                check_selected_record("op_type", item["record"], category="internal")
+                desired.add(item["identity"]["entity_key"])
+        return shift_update, desired
+
+    @staticmethod
+    def _finish_operator(raw, fields, checked, shift_update, desired_skills, related):
         original = checked["profile"] if checked is not None else None
         default = {"shift_profile_id": None, "skills_declared": 0, "inactive_reason": None}
         profile = {key: original[key] for key in default} if original else dict(default)
@@ -106,24 +205,13 @@ class WorkbenchResourceService:
             profile["inactive_reason"] = {"active": None, "leave": "leave", "inactive": "disabled"}[requested]
             if fields["status"] != raw.get("status"):
                 previous["inactive_reason"] = None
-        if "shift_profile_ref" in relations:
-            if relations["shift_profile_ref"] is None:
-                profile["shift_profile_id"] = None
-            else:
-                identity = preparation.identity("shift_profile", relations["shift_profile_ref"])
-                if identity.entity_key != previous["shift_profile_id"]:
-                    preparation.selected_record("shift_profile", identity)
-                profile["shift_profile_id"] = identity.entity_key
-        if "skill_refs" in relations:
+        has_shift, shift_id = shift_update
+        if has_shift:
+            profile["shift_profile_id"] = shift_id
+        if desired_skills is not None:
             existing = {row["op_type_id"] for row in checked["skills"]} if checked is not None else set()
-            desired = set()
-            for ref in relations["skill_refs"]:
-                identity = preparation.identity("op_type", ref)
-                if identity.entity_key not in existing:
-                    preparation.selected_record("op_type", identity, category="internal")
-                desired.add(identity.entity_key)
-            if existing != desired:
-                related["skills"] = existing, desired
+            if existing != desired_skills:
+                related["skills"] = existing, desired_skills
             profile["skills_declared"] = 1
         if profile != previous or original is None and profile != default:
             related["profile"] = profile
@@ -151,16 +239,9 @@ class WorkbenchResourceService:
         if change.action == "delete":
             self.rows.delete(code)
         elif change.action == "create":
-            model, key = {"op_type": (OpType, "op_type_id"), "machine": (Machine, "machine_id"), "operator": (Operator, "operator_id")}[self.kind]
-            values = {key: code, **change.fields}
-            if self.kind == "machine":
-                # 工种集合随 related["capabilities"] 写进 MachineOpTypes；没有选工种就是空集合。
-                values["op_type_ids"] = tuple(sorted(change.related["capabilities"][1])) if "capabilities" in change.related else ()
-            self.rows.create(model(**values))
+            self.rows.create(code, change.fields)
             if read_identity:
                 identity = self.identities.find_active(self.kind, code)
-                if identity is None:
-                    raise RuntimeError("新增资源没有永久引用。")
         elif change.fields:
             self.rows.update(code, change.fields)
             self._invalidate_op_type_if_changed(code, change.fields)

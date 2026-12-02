@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from core.infrastructure.connection_guards import readonly_connection
 from core.infrastructure.sqlite_udf import DETECT_TYPES, configure_connection, ensure_sqlite_runtime
 
 
@@ -17,7 +18,8 @@ def open_readonly_immutable(path: str) -> Iterator[sqlite3.Connection]:
     uri = Path(path).absolute().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True, detect_types=DETECT_TYPES)) as conn:
         configure_connection(conn)
-        yield conn
+        with readonly_connection(conn):
+            yield conn
 
 
 def backup_to_file(source: sqlite3.Connection, path: str) -> None:

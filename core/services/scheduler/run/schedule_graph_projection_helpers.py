@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
-_GRAPH_WARNING_DATA_LIST_SAMPLE_LIMIT = 20
-_GRAPH_WARNING_DATA_DICT_FIELD_LIMIT = 20
+from core.services.scheduler.graph.types import GraphWarning
+
 _GRAPH_WARNING_TEXT_SAMPLE_LIMIT = 500
 
 
@@ -15,81 +15,22 @@ def sample_values(values: List[Any], limit: int) -> List[Any]:
     return values[: int(limit)]
 
 
-def _project_warning_data_value(value: Any) -> Tuple[Any, bool]:
-    if value is None or isinstance(value, (int, float, bool)):
-        return value, False
-    if isinstance(value, str):
-        if len(value) <= _GRAPH_WARNING_TEXT_SAMPLE_LIMIT:
-            return value, False
-        return {
-            "text_sample": value[:_GRAPH_WARNING_TEXT_SAMPLE_LIMIT],
-            "text_length": int(len(value)),
-            "text_truncated": True,
-        }, True
-    if isinstance(value, list):
-        projected_items: List[Any] = []
-        truncated_any = is_truncated(value, _GRAPH_WARNING_DATA_LIST_SAMPLE_LIMIT)
-        for item in sample_values(value, _GRAPH_WARNING_DATA_LIST_SAMPLE_LIMIT):
-            projected_item, item_truncated = _project_warning_data_value(item)
-            projected_items.append(projected_item)
-            truncated_any = truncated_any or item_truncated
-        return projected_items, truncated_any
-    if isinstance(value, dict):
-        items = list(value.items())
-        projected: Dict[str, Any] = {}
-        truncated_any = is_truncated(items, _GRAPH_WARNING_DATA_DICT_FIELD_LIMIT)
-        for raw_key, raw_value in items[:_GRAPH_WARNING_DATA_DICT_FIELD_LIMIT]:
-            projected_value, value_truncated = _project_warning_data_value(raw_value)
-            projected[str(raw_key)] = projected_value
-            truncated_any = truncated_any or value_truncated
-        if len(items) > _GRAPH_WARNING_DATA_DICT_FIELD_LIMIT:
-            projected["_field_count"] = int(len(items))
-            projected["_fields_truncated"] = True
-        return projected, truncated_any
-    raise TypeError(f"Unsupported graph warning value type: {type(value).__name__}")
-
-
-def _project_warning_message(message: str) -> Tuple[str, bool]:
-    if len(message) <= _GRAPH_WARNING_TEXT_SAMPLE_LIMIT:
-        return message, False
-    return message[:_GRAPH_WARNING_TEXT_SAMPLE_LIMIT], True
-
-
-def _project_warning_data(raw_data: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    projected: Dict[str, Any] = {}
-    items = list(raw_data.items())
-    truncated_any = is_truncated(items, _GRAPH_WARNING_DATA_DICT_FIELD_LIMIT)
-    for key, value in items[:_GRAPH_WARNING_DATA_DICT_FIELD_LIMIT]:
-        key_text = str(key)
-        if isinstance(value, list):
-            sample, sample_truncated = _project_warning_data_value(value)
-            projected[f"{key_text}_sample"] = sample
-            projected[f"{key_text}_count"] = int(len(value))
-            truncated = is_truncated(value, _GRAPH_WARNING_DATA_LIST_SAMPLE_LIMIT)
-            projected[f"{key_text}_truncated"] = bool(truncated or sample_truncated)
-            truncated_any = truncated_any or truncated or sample_truncated
-        else:
-            projected_value, value_truncated = _project_warning_data_value(value)
-            projected[key_text] = projected_value
-            truncated_any = truncated_any or value_truncated
-    if len(items) > _GRAPH_WARNING_DATA_DICT_FIELD_LIMIT:
-        projected["_field_count"] = int(len(items))
-        projected["_fields_truncated"] = True
-    return projected, truncated_any
-
-
-def project_graph_warning(warning: Dict[str, Any]) -> Dict[str, Any]:
-    data, warning_data_truncated = _project_warning_data(warning["data"])
-    # GraphWarning.message is a required str (graph/types.py), exported via asdict.
-    raw_message = warning["message"]
-    message, message_truncated = _project_warning_message(raw_message)
+def project_graph_warning(warning: GraphWarning) -> Dict[str, Any]:
+    raw_message = warning.message
+    message_truncated = len(raw_message) > _GRAPH_WARNING_TEXT_SAMPLE_LIMIT
+    message = raw_message[:_GRAPH_WARNING_TEXT_SAMPLE_LIMIT] if message_truncated else raw_message
     return {
-        "code": warning["code"],
+        "code": warning.code,
         "message": message,
         "message_length": len(raw_message),
-        "message_truncated": bool(message_truncated),
-        "data": data,
-        "warning_data_truncated": bool(warning_data_truncated or message_truncated),
+        "message_truncated": message_truncated,
+        "data": {
+            "node_id": warning.data["node_id"],
+            "op_code": warning.data["op_code"],
+            "batch_id": warning.data["batch_id"],
+            "seq": warning.data["seq"],
+        },
+        "warning_data_truncated": message_truncated,
     }
 
 

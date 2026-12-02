@@ -75,7 +75,7 @@ class AppLogger:
         )
 
     def _needs_reconfigure(self) -> bool:
-        handlers = list(self.logger.handlers)
+        handlers = self.logger.handlers
         if not handlers:
             return True
         expected_log, expected_error_log = self._expected_log_files()

@@ -1,18 +1,71 @@
 """Public SELECT-only ledger queries, usable inside an existing plan read snapshot."""
 
-from typing import Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional
 
-from core.services.execution.ledger_reader import ExecutionLedgerReader, ExecutionLedgerReadScope
-from core.services.execution.projection import projection_resource_refs
+from core.services.common.plan_catalog import PlanCatalog
+from core.services.execution.ledger_reader import (
+    ExecutionLedgerReader,
+    ExecutionLedgerReadScope,
+    ReportEventLimit,
+    project_loaded_operation,
+)
+from core.services.execution.projection import correction_view
 from core.services.scheduler.execution.execution_plan_identity import current_execution_plan
-from core.services.workbench.facts.execution_projection import ExecutionContextFactory, attach_context
+
+
+def resource_collections(rows):
+    """Resource rows of ``ExecutionLedgerReader.resources`` split into the machines and operators readers list."""
+    return {
+        "machines": [row for row in rows if row["kind"] == "machine"],
+        "operators": [row for row in rows if row["kind"] == "operator"],
+    }
+
+
+def _effective_resource_refs(facts, *, include_history: bool):
+    """Every machine and operator the loaded effective reports record, as ``project_loaded_operation`` gives
+    them to its reports: a fully read report's latest revision values, an active row's own columns."""
+    voids = facts["voids"]
+    values = [history[-1]["values"] for group in facts["reports"].values()
+              for report_ref, history in group.items() if report_ref not in voids]
+    if not include_history:
+        values.extend(row for rows in facts["active_reports"].values() for row in rows)
+    return {value[key] for value in values for key in ("actual_machine_ref", "actual_operator_ref") if value[key]}
+
+
+@dataclass(frozen=True)
+class LedgerWindow:
+    """A plan window's bounded stored facts and the identities of the resources its effective reports record,
+    both read inside one ledger snapshot. A resource-filtered window holds only its candidate operations' facts
+    but still the resources of the whole window. Projecting it reads nothing more, so it may run after the
+    snapshot."""
+
+    facts: Dict[str, Any]
+    include_history: bool
+    resources: List[Dict[str, Any]]
+
+    def project(self):
+        """Each loaded operation's effective reports as a plain dict keyed by its operation ref, with the window's
+        resources; never voided reports or write contexts. A window read with history gives each report its full
+        correction history."""
+        facts = self.facts
+        if self.include_history:
+            reports = facts["reports"]
+            projections = {ref: correction_view(project_loaded_operation(facts, ref), reports.get(ref, {}))
+                           for ref in facts["operations"]}
+        else:
+            projections = {ref: project_loaded_operation(facts, ref).to_dict() for ref in facts["operations"]}
+        return {"projections": projections, "resources": resource_collections(self.resources)}
 
 
 class ExecutionLedgerService(ExecutionLedgerReader):
-    def __init__(self, conn, *, context_factory: Optional[ExecutionContextFactory] = None,
-                 current_plan_provider=current_execution_plan):
+    def __init__(
+        self,
+        conn,
+        *,
+        current_plan_provider: Optional[Callable[[PlanCatalog], Optional[dict]]] = current_execution_plan,
+    ):
         super().__init__(conn, current_plan_provider=current_plan_provider)
-        self.context_factory = context_factory
 
     @staticmethod
     def fact_snapshot(facts, operation_ref):
@@ -25,46 +78,18 @@ class ExecutionLedgerService(ExecutionLedgerReader):
             "voids": {ref: facts["voids"][ref] for ref in reports if ref in facts["voids"]},
         }
 
-    def project_loaded(self, facts, *, include_history: bool = True):
-        projections = super().project_loaded(facts, include_history=include_history)
-        if self.context_factory is None:
-            return projections
-        return [attach_context(row, self.context_factory,
-                               self.fact_snapshot(facts, row.operation_ref)) for row in projections]
-
-    def operation_workspace_projection(self, scope: ExecutionLedgerReadScope, plan_ref, tasks, operation_ref):
-        refs = [task["operation_ref"] for task in tasks]
-        events_count = self.repo.active_revision_count(refs)
-        if any(ref == operation_ref for ref in refs):
-            facts = self.load(scope, [operation_ref], comparison_plan_ref=plan_ref, include_history=True)
-            projected = self.project_operation(facts, operation_ref, include_history=True)
-            if self.context_factory is not None:
-                projected = attach_context(
-                    projected, self.context_factory, self.fact_snapshot(facts, operation_ref)
-                )
-            raw_resources = self.resources(scope, projection_resource_refs(projected))
-            plain = [projected.to_dict()]
-            resources = {
-                "machines": [row for row in raw_resources if row["kind"] == "machine"],
-                "operators": [row for row in raw_resources if row["kind"] == "operator"],
-            }
-        else:
-            plain = []
-            resources = {"machines": [], "operators": []}
-        return (
-            {"available": True, "time_basis": "factory_local", "projections": plain, "resources": resources},
-            events_count,
-        )
-
-    def workspace_projection(self, scope: ExecutionLedgerReadScope, plan_ref, tasks, *, include_history: bool = True):
-        refs = [task["operation_ref"] for task in tasks]
-        need_history = include_history or self.context_factory is not None
-        facts = self.load_many(scope, refs, comparison_plan_ref=plan_ref, include_history=need_history)
-        projections = self.project_loaded(facts, include_history=include_history)
-        raw_resources = self.resources(scope, {ref for row in projections for ref in projection_resource_refs(row)})
-        resources = {
-            "machines": [row for row in raw_resources if row["kind"] == "machine"],
-            "operators": [row for row in raw_resources if row["kind"] == "operator"],
-        }
-        plain = [row.to_dict() for row in projections]
-        return {"available": True, "time_basis": "factory_local", "projections": plain, "resources": resources}
+    def workspace_window(
+        self,
+        scope: ExecutionLedgerReadScope,
+        plan_ref,
+        operation_refs,
+        *,
+        include_history: bool,
+        event_limit: Optional[ReportEventLimit],
+    ) -> LedgerWindow:
+        """Inside the ledger snapshot: the window's stored facts, charged to ``event_limit`` while they load and
+        before any resource read, and the resources their effective reports record. Nothing is projected."""
+        facts = self.load(scope, operation_refs, comparison_plan_ref=plan_ref, include_history=include_history,
+                          event_limit=event_limit)
+        refs = _effective_resource_refs(facts, include_history=include_history)
+        return LedgerWindow(facts, include_history, self.resources(scope, refs))

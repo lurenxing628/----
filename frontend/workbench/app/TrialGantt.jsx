@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import U from './TrialControls.jsx';
 import { TimelineZoom } from './ResourceControls.jsx';
-import { instant as wall } from './PlanGanttModel.js';
+import { instant as wall } from './PointGanttModel.js';
 import PointContract from './PointContract.js';
 import TrialViewState from './TrialViewState.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
@@ -17,13 +17,19 @@ const resourceNamesCache = new WeakMap();
 function resourceNames(data) {
   let name = resourceNamesCache.get(data.resources);
   if (!name) {
-    const names = new Map(); ['machines', 'operators'].forEach(k => data.resources[k].forEach(r => names.set(r.ref, r.business_code + ' · ' + (r.label || '名称未填写'))));
+    const names = new Map(); ['machines', 'operators'].forEach(k => data.resources[k].forEach(r => names.set(r.ref, r.business_code + ' · ' + r.label)));
     name = ref => ref === null ? '不占设备人员' : names.get(ref) || '原资源名称不可读';
     resourceNamesCache.set(data.resources, name);
   }
   return name;
 }
-const matchesScope = (task, scope, batchRefs) => (!scope.range_start || PointContract.overlaps(task, scope.range_start, scope.range_end))
+const isZeroActualAnchor = t => !PointContract.isPoint(t)
+  && Boolean(t.execution_anchor && t.execution_anchor.basis === 'completed_actuals')
+  && t.start === t.end;
+const matchesScope = (task, scope, batchRefs) => (!scope.range_start
+  || (isZeroActualAnchor(task)
+    ? task.start >= scope.range_start && task.start < scope.range_end
+    : PointContract.overlaps(task, scope.range_start, scope.range_end)))
   && (!batchRefs || batchRefs.has(task.batch_ref))
   && (!scope.resource_ref || (scope.resource_type === 'batch' ? task.batch_ref : task[scope.resource_type + '_ref']) === scope.resource_ref);
 const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -72,7 +78,7 @@ function Gantt({ data, selected, onSelect, detailsOpen, onToggleDetails }) {
     });
     return entries.sort((a, b) => compareText(String(a.group), String(b.group)) || compareText(a.t.start, b.t.start) || compareText(a.t.task_ref, b.t.task_ref));
   }, [filtered, view, baseline]);
-  const current = Math.min(page, Math.max(1, Math.ceil(rows.length / 30))), visible = rows.slice((current - 1) * 30, current * 30);
+  const pages = Math.max(1, Math.ceil(rows.length / 30)), current = Math.min(page, pages), visible = rows.slice((current - 1) * 30, current * 30);
   // Each current and original arrangement is parsed once per task list; pixel widths still follow the measured chart width.
   const { bounds, placement } = React.useMemo(() => {
     let low = Infinity, high = -Infinity;
@@ -83,7 +89,9 @@ function Gantt({ data, selected, onSelect, detailsOpen, onToggleDetails }) {
     const pad = Math.max(60000, (high - low) * .025), bounds = { start: low - pad, end: high + pad }, range = bounds.end - bounds.start;
     const placement = new Map(spans.map(({ value, start, end }) => {
       const share = (end - start) / range;
-      return [value, { share, style: { left: (start - bounds.start) / range * 100 + '%', width: share * 100 + '%' } }];
+      const style = { left: (start - bounds.start) / range * 100 + '%', width: share * 100 + '%' };
+      if (end > start) style.minWidth = '1px';
+      return [value, { share, style }];
     }));
     return { bounds, placement };
   }, [data.tasks]);
@@ -98,10 +106,18 @@ function Gantt({ data, selected, onSelect, detailsOpen, onToggleDetails }) {
   }, []);
   const pointTitle = (t, original) => (original ? '原安排 · ' : '') + taskLabel(t) + '\n'
     + U.timeLabel((original ? t.original : t).start) + '\n零工时工序 · 0 小时 · 不占设备人员';
+  const zeroActualTitle = t => taskLabel(t) + '\n' + U.timeLabel(t.start) + '\n报工零时长完工结案 · 按实绩固定 · 不占设备人员';
   function pointMarker(t, original) {
     const value = original ? t.original : t, title = pointTitle(t, original);
     return <PointGantt.Marker task={original ? { ...t, start: value.start, end: value.end } : t} data-task-ref={original ? undefined : t.task_ref} data-baseline-ref={original ? t.task_ref : undefined}
       title={title} x={placement.get(value).style.left} top={original ? 46 : 15} tone={original ? 'before' : t.issues.length ? 'critical' : t.locked ? 'success' : ''}
+      selected={selected === t.task_ref} onSelect={() => { setHover(null); onSelect(t.task_ref); }}
+      onHover={event => setHover(event ? { title, x: event.clientX, y: event.clientY } : null)} />;
+  }
+  function zeroActualMarker(t) {
+    const title = zeroActualTitle(t);
+    return <PointGantt.Marker task={t} data-task-ref={t.task_ref} data-actual-zero-anchor="true"
+      title={title} x={placement.get(t).style.left} top={15} tone={t.issues.length ? 'critical' : 'success'}
       selected={selected === t.task_ref} onSelect={() => { setHover(null); onSelect(t.task_ref); }}
       onHover={event => setHover(event ? { title, x: event.clientX, y: event.clientY } : null)} />;
   }
@@ -128,7 +144,7 @@ function Gantt({ data, selected, onSelect, detailsOpen, onToggleDetails }) {
   function bar(t) {
     const label = taskLabel(t), place = placement.get(t), width = place.share * chart.width;
     const lines = GanttPresentation.taskLines({ sequence: t.sequence, process: t.process_label, batch: t.batch_id,
-      piece: pieceLabel(t), resource: name(t.machine_ref) }, view, width);
+      piece: pieceLabel(t), resource: GanttPresentation.laneResource(view, kind => name(t[kind + '_ref'])) }, view, width);
     return <button type="button" className={'tt-bar' + (t.issues.length ? ' conflict' : '') + (t.locked ? ' locked' : '')}
       data-task-ref={t.task_ref} aria-label={'安排时段 ' + label} aria-pressed={selected === t.task_ref}
       title={label + '\n本工序目标量 ' + U.number(t.quantity) + ' · 整批量 ' + U.number(t.batch_quantity) + '\n' + U.timeLabel(t.start) + ' 至 ' + U.timeLabel(t.end)} style={place.style} onClick={() => onSelect(t.task_ref)}>
@@ -149,21 +165,21 @@ function Gantt({ data, selected, onSelect, detailsOpen, onToggleDetails }) {
     <div className="tt-board" ref={board} onScroll={() => { setHover(null); measure(); }}><div className="tt-timeline" style={{ width: zoom === 1 ? '100%' : zoom * 100 + '%' }}>
       <div className="tt-axis"><div className="tt-corner">工序 / 资源</div><div className="tt-ticks" ref={axisHost}><GanttPresentationUI.Axis axis={axis} width={chart.width} /></div></div>
       {visible.map((r, i) => {
-        const isPoint = PointContract.isPoint(r.t), label = taskLabel(r.t);
-        return <React.Fragment key={r.t.task_ref + ':' + r.ghost}>{(i === 0 || visible[i - 1].group !== r.group) && <div className="tt-group">{view === 'batch' ? r.t.batch_id + ' · ' + (r.t.part_name || '零件名称未填写') : name(r.group)}</div>}
+        const isPoint = PointContract.isPoint(r.t), origIsPoint = PointContract.isPoint(r.t.original), label = taskLabel(r.t);
+        return <React.Fragment key={r.t.task_ref + ':' + r.ghost}>{(i === 0 || visible[i - 1].group !== r.group) && <div className="tt-group">{view === 'batch' ? r.t.batch_id + ' · ' + r.t.part_name : name(r.group)}</div>}
         <div className={'tt-gantt-row' + (selected === r.t.task_ref ? ' selected' : '')} data-trial-task={r.t.task_ref} data-show-baseline={baseline || undefined}>
           <button type="button" className="tt-task-label" onClick={() => onSelect(r.t.task_ref)} aria-pressed={selected === r.t.task_ref}
             aria-label={'选择工序 ' + label} title={label + '\n本工序目标量 ' + U.number(r.t.quantity) + ' · 整批量 ' + U.number(r.t.batch_quantity)}>
             <strong>{r.t.sequence} {r.t.process_label}</strong><small>{r.t.batch_id} · {pieceLabel(r.t)}{r.ghost ? ' · 原资源' : ''}</small></button>
           <div className="tt-track">{axis.ticks.map(tick => <i key={tick.at} className="tt-gridline" style={{ left: tick.x / chart.width * 100 + '%' }} />)}
-            {!r.ghost && (isPoint ? pointMarker(r.t, false) : bar(r.t))}
-            {baseline && (view === 'batch' || r.ghost || r.t.original[key] === r.group) && (isPoint ? pointMarker(r.t, true) : <span className="tt-baseline" data-baseline-ref={r.t.task_ref} role="img"
+            {!r.ghost && (isPoint ? pointMarker(r.t, false) : isZeroActualAnchor(r.t) ? zeroActualMarker(r.t) : bar(r.t))}
+            {baseline && (view === 'batch' || r.ghost || r.t.original[key] === r.group) && (origIsPoint ? pointMarker(r.t, true) : <span className="tt-baseline" data-baseline-ref={r.t.task_ref} role="img"
               style={placement.get(r.t.original).style} aria-label={'原安排 ' + label + '，' + U.timeLabel(r.t.original.start) + ' 至 ' + U.timeLabel(r.t.original.end)} title={'原安排 ' + label + '\n' + U.timeLabel(r.t.original.start) + ' 至 ' + U.timeLabel(r.t.original.end)} />)}</div></div></React.Fragment>;
       })}
       {!visible.length && <div className="tt-empty">当前显示范围没有匹配工序</div>}</div></div>
     <div className="tt-heading"><div className="tt-legend"><span><i />试调安排</span>{baseline && <span><i className="baseline" />原安排</span>}<span><i className="conflict" />约束问题</span><span><i className="locked" />已锁定</span></div>
       <span className="tt-muted">{filtered.length === data.task_count ? '已安排 ' + data.task_count + ' 道工序' : '显示 ' + filtered.length + ' / ' + data.task_count + ' 道工序'}</span></div>
-    <U.Pager page={{ number: current, size: 30, total: rows.length }} label="甘特" onPage={setPage} />
+    <U.Pager page={{ number: current, size: 30, total: rows.length, pages }} label="甘特" onPage={setPage} />
     {hover && <div role="tooltip" className="tt-point-tooltip" style={{ left: Math.max(8, Math.min(innerWidth - 335, hover.x + 12)), top: Math.max(8, Math.min(innerHeight - 160, hover.y + 14)) }}>{hover.title}</div>}
   </section>;
 }

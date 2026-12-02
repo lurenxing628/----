@@ -12,7 +12,6 @@ from core.errors import AppError
 from core.infrastructure.safe_files import stat_regular_file
 from core.infrastructure.schema_probe import user_table_count
 from core.models.content import StoredJsonCorrupt, read_stored_json
-from core.models.workbench_system import CONFIG_FIELDS
 from core.services.system.maintenance.telemetry import (
     classify_maintenance_result,
     extract_maintenance_result_values,
@@ -23,7 +22,7 @@ from core.services.system.runtime_log_reader import (
     ROTATED_LOG_RE,
     SECRET_FILE_NAME,
 )
-from core.services.system.system_config_service import SystemConfigService
+from core.services.system.system_config_service import SystemConfigService, config_fields_projection
 from data.repositories.operation_log_repo import OperationLogRepository
 from data.repositories.system_job_state_repo import SystemJobStateRepository
 
@@ -146,15 +145,15 @@ def _config(conn, backup_keep_days_default: int) -> Dict[str, Any]:
     try:
         service = SystemConfigService(conn)
         snapshot, raw = service.snapshot_with_storage(backup_keep_days_default)
-    except _READ_ERRORS as exc:
+    except (*_READ_ERRORS, ValueError) as exc:
         result.update(status="error", error=_error(exc))
         return result
-    stored_values = {key: raw[key] for key in CONFIG_FIELDS if key in raw}
+    values, defaulted_fields = config_fields_projection(snapshot, raw)
     result.update(
-        status="available" if stored_values else "empty",
-        values={key: getattr(snapshot, key) for key in CONFIG_FIELDS},
-        stored_values=stored_values, stored_count=len(stored_values),
-        defaulted_fields=[key for key in CONFIG_FIELDS if key not in raw],
+        status="available" if raw else "empty",
+        values=values,
+        stored_values=raw, stored_count=len(raw),
+        defaulted_fields=defaulted_fields,
     )
     return result
 

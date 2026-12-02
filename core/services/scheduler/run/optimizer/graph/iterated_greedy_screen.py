@@ -8,17 +8,14 @@ from __future__ import annotations
 
 
 class InsertionScreen:
-    def __init__(self, search, reference):
+    def __init__(self, search, reference, *, features):
         self.search = search
         self.predecessors = search.parent.predecessors
-        features = reference.features
-        if features is None:
-            features = reference.features = {}
         # Every parent of one search shares its pool's predecessor map and the search's fixed metrics,
         # so an entry's screen depends only on the entry.
         cached = features.get("insertion_screen")
         if cached is not None:
-            self.rows, self.due, self.weights, self.supported = cached
+            self.rows, self.due, self.weights = cached
             return
         self.rows = {}
         self.due = {}
@@ -34,8 +31,7 @@ class InsertionScreen:
             # date) and its batch priority weight (graph/v2_features.py).
             self.due[batch] = metric["due_deadline_hours"]
             self.weights[batch] = float(metric["priority_weight"])
-        self.supported = set(self.rows) == set(reference.order)
-        features["insertion_screen"] = (self.rows, self.due, self.weights, self.supported)
+        features["insertion_screen"] = (self.rows, self.due, self.weights)
 
     def _advance_state(self, ops, ends, machines, operators, batches, families, switches):
         """Point events still finish for successors but occupy no resource and never switch types.
@@ -46,8 +42,12 @@ class InsertionScreen:
         predecessors = self.predecessors
         for op_id in ops:
             batch, machine, operator, duration, family = rows[op_id]
-            ready = max((ends.get(previous, 0.0) for previous in predecessors[op_id]), default=0.0)
-            finish = max(ready, machines.get(machine, 0.0), operators.get(operator, 0.0)) + duration
+            ready = max((ends[previous] for previous in predecessors[op_id]), default=0.0)
+            finish = (
+                max(ready, machines.get(machine, 0.0), operators.get(operator, 0.0)) + duration
+                if duration > 0.0
+                else ready
+            )
             ends[op_id] = finish
             if duration > 0:
                 if machine:
@@ -75,70 +75,69 @@ class InsertionScreen:
             return weighted, total, overdue, makespan
         if objective == "min_changeover":
             return switches, overdue, total, makespan
-        return makespan, overdue, total
+        raise ValueError(f"Unsupported objective: {objective!r}")
 
     def ranked_positions(self, without, op_id, positions, *, anchor, diversify):
         """Retain the queue after its first item; an estimate never rejects a move."""
         ranked = []
-        best_position, best_score = None, None
-        orders = [(position, tuple(without[:position] + [op_id] + without[position:])) for position in positions]
-        targets = (
-            sorted({position for position, order in orders if order not in self.search.scores})
-            if orders and self.supported
-            else ()
-        )
+        best_order, best_score = None, None
+        scores = self.search.scores
+        without_tuple = tuple(without)
+        orders = [
+            (position, order, scores.get(order))
+            for position in positions
+            for order in (without_tuple[:position] + (op_id,) + without_tuple[position:],)
+        ]
+        # insertion_positions yields unique positions nearest-to-anchor first; sort ascending for prefix advancement.
+        targets = sorted(position for position, _order, known in orders if known is None)
         target_idx = 0
         cursor = 0
         c_ends, c_machines, c_operators, c_batches, c_families = {}, {}, {}, {}, {}
         c_switches = 0
         prefix_by_pos = {}
-        for position, order in orders:
+        for position, order, known in orders:
             self.search._require_budget()
-            known = self.search.scores.get(order)
             if known is not None:
                 self.search._record_local_reuse("local_trial_reused")
                 if known[1] and (best_score is None or known[0] < best_score):
-                    best_position, best_score = position, known[0]
+                    best_order, best_score = order, known[0]
                 continue
-            if not self.supported:
-                estimate = ()
-            else:
-                if position not in prefix_by_pos:
-                    while target_idx < len(targets) and targets[target_idx] <= position:
-                        next_pos = targets[target_idx]
-                        c_switches = self._advance_state(
-                            without[cursor:next_pos],
-                            c_ends,
-                            c_machines,
-                            c_operators,
-                            c_batches,
-                            c_families,
-                            c_switches,
-                        )
-                        cursor = next_pos
-                        prefix_by_pos[next_pos] = (
-                            dict(c_ends),
-                            dict(c_machines),
-                            dict(c_operators),
-                            dict(c_batches),
-                            dict(c_families),
-                            c_switches,
-                        )
-                        target_idx += 1
-                ends, machines, operators, batches, families, p_switches = prefix_by_pos.pop(position)
-                switches = self._advance_state(
-                    order[position:], ends, machines, operators, batches, families, p_switches
-                )
-                estimate = self._objective_key(batches, switches)
-            ranked.append((estimate, abs(position - anchor), position))
+            if position not in prefix_by_pos:
+                while target_idx < len(targets) and targets[target_idx] <= position:
+                    next_pos = targets[target_idx]
+                    c_switches = self._advance_state(
+                        without[cursor:next_pos],
+                        c_ends,
+                        c_machines,
+                        c_operators,
+                        c_batches,
+                        c_families,
+                        c_switches,
+                    )
+                    cursor = next_pos
+                    prefix_by_pos[next_pos] = (
+                        dict(c_ends),
+                        dict(c_machines),
+                        dict(c_operators),
+                        dict(c_batches),
+                        dict(c_families),
+                        c_switches,
+                    )
+                    target_idx += 1
+            ends, machines, operators, batches, families, p_switches = prefix_by_pos.pop(position)
+            switches = self._advance_state(
+                order[position:], ends, machines, operators, batches, families, p_switches
+            )
+            estimate = self._objective_key(batches, switches)
+            ranked.append((estimate, abs(position - anchor), position, order))
         if diversify:
             # Change the hint only inside equal estimate tiers. Stronger
             # estimates keep their place; ties need not always keep the old rank.
             self.search.rnd.shuffle(ranked)
             ranked.sort(key=lambda row: row[0])
         else:
-            ranked.sort()
-        return [row[-1] for row in ranked], best_position, best_score
+            ranked.sort(key=lambda row: (row[0], row[1], row[2]))
+        return [row[3] for row in ranked], best_order, best_score
 
 
 __all__ = ["InsertionScreen"]

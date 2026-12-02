@@ -19,8 +19,9 @@ function Conflicts({ rows = [] }) {
 }
 function Feedback({ command, onDone, excludePaths = [] }) {
   return <div aria-live="polite"><ErrorBox error={command.error} excludePaths={excludePaths} />
+    {command.unconfirmed && !command.busy && <Button icon="refresh-cw" className="btn primary" disabled={Boolean(command.refreshing)} onClick={command.replay}>重试核对上次结果</Button>}
     <Conflicts rows={command.error ? command.error.conflicts : undefined} />
-    {command.locked && <div className="field-note">{command.phase === 'sending' ? '正在保存，请保留当前页面。' : WorkbenchTerms.outcomes.pending('报工')} <Button icon="refresh-cw" disabled={command.phase !== 'pending'} onClick={command.check}>{WorkbenchTerms.actions.query_result}</Button></div>}
+    {command.busy && <div className="field-note">正在保存，请稍候…</div>}
     {command.phase === 'done' && <div className="field-note">{command.result.result === 'unchanged' ? '内容没有变化，已确认。' : WorkbenchTerms.outcomes.done('保存')} <Button icon="check" onClick={onDone}>刷新已确认结果</Button></div>}
   </div>;
 }

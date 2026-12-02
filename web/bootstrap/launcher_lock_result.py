@@ -48,9 +48,12 @@ def _parse_key_value_lines(lines: List[str]) -> Tuple[Dict[str, Any], bool]:
     return data, invalid_seen
 
 
-def read_runtime_lock_result(runtime_dir_or_state_dir: str) -> RuntimeLockReadResult:
-    state_dir = resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir)
+def read_runtime_lock_result_from_state_dir(state_dir: str) -> RuntimeLockReadResult:
     return read_runtime_lock_result_from_path(runtime_lock_path(state_dir), state_dir=state_dir)
+
+
+def read_runtime_lock_result(runtime_dir_or_state_dir: str) -> RuntimeLockReadResult:
+    return read_runtime_lock_result_from_state_dir(resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir))
 
 
 def read_runtime_lock_result_from_path(path: str, *, state_dir: str = "") -> RuntimeLockReadResult:

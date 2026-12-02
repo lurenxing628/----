@@ -1,14 +1,16 @@
 """Same-snapshot read reuse keeps stored types, identity guards and local dates."""
 
+import copy
 from datetime import datetime, timezone
 
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.capacity.plan_calendar_intervals import instant
-from core.services.execution.ledger_reader import project_loaded_facts
+from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.workbench.facts.candidate_archive import load_adoption_candidate
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline
+from core.services.workbench.facts.candidate_delivery import captured_actual_operation_ids, project_delivery_detail
 from core.services.workbench.facts.candidate_facts import GenerationFacts
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import (
@@ -17,7 +19,9 @@ from core.services.workbench.facts.candidate_tasks import (
     validate_candidate_tasks,
 )
 from core.services.workbench.facts.decision_delivery import project_decision_delivery
+from core.services.workbench.facts.decision_read_models import expand_resource_tasks
 from core.services.workbench.facts.resource_projection import resource_cohort
+from core.services.workbench.run.candidate_baseline import _comparison_labels
 from core.services.workbench.run.decision_source import DecisionSource
 from core.shared.local_datetime import format_local_datetime, parse_local_datetime
 from core.shared.strict_json import canonical_json
@@ -29,7 +33,7 @@ from tests.workbench.run_candidate_support import compute
 
 
 def _operation_ref(case):
-    return case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key=?",
+    return case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=?",
                              (str(case.op_id),)).fetchone()[0]
 
 
@@ -59,7 +63,7 @@ def test_same_plan_load_keeps_partial_report_and_shared_current_comparison_rows(
         assert current is comparison
         ref = next(iter(current))
         assert current[ref] is comparison[ref]
-        row = project_loaded_facts(facts)[0]
+        row = project_loaded_fact_map(facts).by_ref[ref]
         assert row.current_task_ref == row.comparison_task_ref == case.task(1, case.op_id)
         assert (row.known_completed_quantity, row.remaining_quantity, row.execution_state) == (4, 6, "partial")
     assert all_rows(case.conn) == before
@@ -91,7 +95,7 @@ def test_ledger_snapshot_joins_an_open_transaction_instead_of_nesting_a_savepoin
         case.conn.set_trace_callback(statements.append)
         try:
             with case.ledger.read_snapshot() as scope:
-                facts = case.ledger.load_many(scope, [_operation_ref(case)])
+                facts = case.ledger.load(scope, [_operation_ref(case)])
         finally:
             case.conn.set_trace_callback(None)
         assert case.conn.in_transaction
@@ -101,62 +105,52 @@ def test_ledger_snapshot_joins_an_open_transaction_instead_of_nesting_a_savepoin
 def test_cross_layer_schema_checks_share_leaf_contracts_in_one_snapshot(candidate_case, monkeypatch):
     from collections import Counter
 
-    from core.infrastructure import migration_state
+    from core.infrastructure import schema_registry
+    from core.infrastructure.schema_structure import SchemaStructure
     from core.infrastructure.transaction import TransactionManager
-    from core.services.scheduler.template_lineage_query import TemplateLineageQuery
-    from core.services.workbench.run import preflight_execution
     from core.services.workbench.run.preflight_facts import PreflightFacts
-    from data.repositories import workbench_plan_identity_repo
+    from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
 
+    # Every registered DDL module's leaf contract, counted by the module's DDL source.
     calls = Counter()
-    checks = (
-        ("ledger", "execution_ledger_contract_issues"),
-        ("void", "execution_void_contract_issues"),
-        ("metadata", "workbench_metadata_contract_issues"),
-        ("process", "workbench_process_contract_issues"),
-        ("identity", "workbench_plan_identity_contract_issues"),
-        ("lineage", "template_lineage_contract_issues"),
-    )
-    for name, symbol in checks:
-        original = vars(migration_state)[symbol]
+    wrapped = []
+    for module in vars(schema_registry)["_MODULES"]:
+        def checked(structure, _module=module):
+            calls[_module.objects] += 1
+            return _module.contract_issues(structure)
 
-        def checked(*args, _name=name, _original=original, **kwargs):
-            calls[_name] += 1
-            return _original(*args, **kwargs)
-
-        monkeypatch.setattr(migration_state, symbol, checked)
+        wrapped.append(module._replace(contract_issues=checked))
+    monkeypatch.setattr(schema_registry, "_MODULES", tuple(wrapped))
 
     conn = candidate_case.conn
-    assert migration_state.current_schema_contract_issues(
-        conn, schema_version=migration_state.CURRENT_SCHEMA_VERSION
-    ) == []
-    assert calls == {name: 1 for name, _ in checks}
+
+    def contract_issues():
+        return schema_registry.schema_contract_issues(SchemaStructure(conn))
+
+    assert contract_issues() == []
+    assert calls == {source: 1 for source in schema_registry.DDL_SOURCES}
     conn.execute("SAVEPOINT seq_autoincrement_probe")
     try:
         conn.execute("DROP TABLE ScheduleVersionSeq")
         conn.execute("CREATE TABLE ScheduleVersionSeq (version INTEGER PRIMARY KEY)")
-        issues = migration_state.current_schema_contract_issues(
-            conn, schema_version=migration_state.CURRENT_SCHEMA_VERSION
-        )
+        issues = contract_issues()
         assert "bad_core_schema: ScheduleVersionSeq" in issues
     finally:
         conn.execute("ROLLBACK TO SAVEPOINT seq_autoincrement_probe")
         conn.execute("RELEASE SAVEPOINT seq_autoincrement_probe")
-    identities = workbench_plan_identity_repo.WorkbenchPlanIdentityRepository(conn)
-    lineage = TemplateLineageQuery(conn)
+    lineage_repo = WorkbenchTemplateLineageRepository(conn)
     with TransactionManager(conn).transaction():
         for _ in range(2):
-            assert lineage.read([]) == {"origins": {}, "problems": {}}
-            identities.read_revision()
+            assert lineage_repo.origin_rows([]) == []
             with PreflightFacts.open(conn) as facts:
-                assert preflight_execution.execution_projections(facts, []) == ({}, ())
-        assert calls == {name: 2 for name, _ in checks}
+                assert facts.ledger.reader.project_operation_map(facts.ledger, []).by_ref == {}
+        assert calls == {source: 2 for source in schema_registry.DDL_SOURCES}
 
 
 def _admission(case):
     _, candidates = compute(case)
     run, _, _, scope, _, capture, _, _ = load_adoption_candidate(
-        case.conn, candidates[0], store=CandidateStore(case.conn)
+        candidates[0], store=CandidateStore(case.conn)
     )
     assert scope is not None
     return scope, capture, run["accepted_at"]
@@ -189,30 +183,27 @@ def test_admission_decodes_saved_execution_once_without_replaying_disposition_or
 
 
 def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay(candidate_case, monkeypatch):
-    from core.services.workbench.facts import candidate_projection, candidate_store, candidate_tasks
+    from core.services.workbench.facts import candidate_archive, candidate_projection, candidate_tasks
 
     case = candidate_case
     scope, capture, _accepted_at = _admission(case)
     original = GenerationFacts(capture)
-    AdmissionBaseline(capture, original, scope)
     ref = capture["execution"][0]["operation_ref"]
-    first, _ = operation_labels(original, ref, original.operations[ref])
+    first, archived_op = operation_labels(original, ref, original.operations[ref])
     second, _ = operation_labels(original, ref)
-    assert first == second and first is not second
-    first["data_gaps"].append({"field": "private_probe", "code": "source_missing"})
-    first["execution_at_generation"]["remaining_quantity"] += 1
-    assert second["data_gaps"] == [] and second["execution_at_generation"] != first["execution_at_generation"]
-    missing = GenerationFacts(capture)
-    missing.tables["Parts"].clear()
-    with pytest.raises(WorkbenchCommandRejected) as relation:
-        operation_labels(missing, ref)
-    assert relation.value.code == "candidate_artifact_invalid"
+    base_labels = original.base_operation_labels(ref, archived_op)
+    base_snapshot = copy.deepcopy(base_labels)
+    assert first is second is base_labels
+    AdmissionBaseline(capture, original, scope)
+    compared_labels = _comparison_labels(original, ref)
+    assert compared_labels is not base_labels
+    assert compared_labels["execution_at_generation"] is not base_labels["execution_at_generation"]
     with pytest.raises(WorkbenchCommandRejected) as binding:
         operation_labels(original, ref, original.operations[ref] + 1)
     assert binding.value.code == "candidate_artifact_invalid"
     store = CandidateStore(case.conn)
     run_ref = case.conn.execute("SELECT run_ref FROM WorkbenchRunJobs").fetchone()[0]
-    candidate = store.candidates(run_ref)[0]
+    candidate = store.candidate(store.candidate_manifest(run_ref)[0]["candidate_ref"])
     rows = store.tasks(candidate["candidate_ref"])
     operation_calls, saved_operation = [], GenerationFacts.operation
 
@@ -227,19 +218,22 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
         projected = project_validated_tasks(validated.raw_tasks, original, intervals,
                                             prepared_tasks=validated.prepared_tasks)
     assert operation_calls == [row["operation_ref"] for row in rows]
-    repeated = project_validated_tasks(validated.raw_tasks, original, intervals)
+    assert original.base_operation_labels(ref, archived_op) == base_snapshot
+    repeated = project_validated_tasks(validated.raw_tasks, original, intervals,
+                                       prepared_tasks=validated.prepared_tasks)
     assert projected == repeated
     again = validate_candidate_tasks(store, candidate, original)
     saved_intervals = again.task_intervals
     assert again.scheduled_op_ids == validated.scheduled_op_ids
     assert validated.raw_tasks is rows and saved_intervals == intervals
     delivery = project_decision_delivery(
-        original, repeated, capture["input"]["batch_refs"], deferred_ids=frozenset(), candidate=candidate,
-        intervals=saved_intervals,
+        original, repeated, capture["input"].settings["batch_refs"], deferred_ids=frozenset(), candidate=candidate,
+        intervals=saved_intervals, actual_ids=captured_actual_operation_ids(original),
     )
     source = DecisionSource(store, run_ref)
-    assert not source._projected
-    assert source.resource_cohort["resources"] == resource_cohort([repeated], task_intervals=[intervals])
+    assert not source._candidate_sources
+    occupancy, occupancy_intervals, _ = expand_resource_tasks(repeated, intervals, {})
+    assert source.resource_cohort["resources"] == resource_cohort([occupancy], task_intervals=[occupancy_intervals])
     assert source.delivery(candidate["candidate_ref"]) == delivery
     scheduled_reads, read_scheduled = [], candidate_projection.scheduled_ids
 
@@ -248,23 +242,33 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
         return read_scheduled(row)
 
     with monkeypatch.context() as task_probe:
-        # Both readers of a candidate's validated operations: the saved task check and the store's cache.
+        # Both readers of a candidate's validated operations: the saved task check and adoption archive check.
         task_probe.setattr(candidate_tasks, "scheduled_ids", read_ids)
-        task_probe.setattr(candidate_store, "scheduled_ids", read_ids)
+        task_probe.setattr(candidate_archive, "scheduled_ids", read_ids)
         rich = source.tasks(candidate["candidate_ref"])
         ready_source = source.candidate_source(candidate["candidate_ref"])
-        summary = candidate_projection.candidate_summary(candidate, scope,
-            scheduled_op_ids=ready_source.scheduled_op_ids)
+        summary = candidate_projection.candidate_summary(
+            candidate,
+            scope,
+            scheduled_op_ids=ready_source.scheduled_op_ids,
+            closed_out_ids=ready_source.closed_out_op_ids,
+        )
         assert summary["completeness"] == "complete"
         assert scheduled_reads == [candidate["candidate_ref"]]
-        assert ready_source.scheduled_op_ids is source._validated[candidate["candidate_ref"]].scheduled_op_ids
+        assert ready_source is source._candidate_sources[candidate["candidate_ref"]]
+        assert ready_source.task_intervals is source._task_intervals[candidate["candidate_ref"]]
     assert rich == repeated
     assert source.tasks(candidate["candidate_ref"]) is rich
+    # 候选比较用的交付明细不落盘：读取时以保存的交付行现算，只覆盖受理批次。
+    detail = source.delivery_detail(candidate["candidate_ref"])
+    assert detail == project_delivery_detail(repeated, delivery)
+    saved_rows = {row["batch_ref"]: row for row in delivery}
+    assert {row["batch_ref"] for row in detail} == set(saved_rows) == set(capture["input"].settings["batch_refs"])
+    assert all({key: value for key, value in row.items() if key != "last_operations"} == saved_rows[row["batch_ref"]]
+               for row in detail)
     assert source.delivery(candidate["candidate_ref"]) == delivery
     assert intervals == {row["row_ref"]: (datetime.fromisoformat(row["start"]), datetime.fromisoformat(row["end"])) for row in projected}
     assert all("intervals" not in row and "task_intervals" not in row for row in projected)
-    projected[0]["data_gaps"].append({"field": "private_probe", "code": "source_missing"})
-    assert repeated[0]["data_gaps"] == []
     assert repeated[0]["process_type_ref"] is not None
     quantity = capture["execution"][0]["target_quantity"] + 1
     capture["execution"][0]["target_quantity"] = quantity
@@ -281,7 +285,7 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
     ("2026/09/09 08：30", datetime(2026, 9, 9, 8, 30)),
     ("2026-09-09T08:30:00.000001", datetime(2026, 9, 9, 8, 30, 0, 1)),
     ("2026-09-09 08:30:00.999999", datetime(2026, 9, 9, 8, 30, 0, 999999)),
-    ("0001-01-01 00:00:00", datetime(1, 1, 1)),
+    ("1900-01-01 00:00:00", datetime(1900, 1, 1)),
     (datetime(2026, 9, 9, 8, 30, fold=1), datetime(2026, 9, 9, 8, 30)),
 ])
 def test_calendar_instant_retains_lossless_factory_local_time(value, expected):

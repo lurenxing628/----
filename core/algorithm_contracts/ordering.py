@@ -9,10 +9,7 @@ from .types import OpForScheduleAlgo
 
 
 def clean_resource_id(value: Any) -> str:
-    if value is None:
-        return ""
-    text = str(value)
-    return text if text.strip() else ""
+    return "" if value is None else str(value)
 
 
 def normalize_batch_order_override(
@@ -33,4 +30,4 @@ def normalize_batch_order_override(
 
 
 def operation_sort_key(op: OpForScheduleAlgo, batch_order: Mapping[str, int]) -> Tuple[int, str, int, int]:
-    return batch_order.get(op.batch_id, 999999), op.batch_id, op.seq, op.id
+    return batch_order[op.batch_id], op.batch_id, op.seq, op.id

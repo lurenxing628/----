@@ -1,7 +1,7 @@
-// 工作台唯一的传输通道：地址守卫、取消与超时、信封校验、统一错误对象、命令确定/不确定判定、下载与存盘、request_key。
-// 统一错误对象：{ message, code, fields, conflicts, committed, status, requestRef, requestKey, resultTarget }。
-import WorkbenchTerms from '../../WorkbenchTerms.js';
-import { object, text, localSecond, failure, isFailure } from '../contract/kit.js';
+// 工作台唯一的传输通道：地址守卫、取消与超时、信封校验、统一错误对象、下载与存盘、request_key。
+// 统一错误对象：{ message, code, fields, conflicts, status, requestRef }。
+import { object, text, hex32, token32, localSecond, failure, isFailure } from '../contract/kit.js';
+import { recordArrival } from './read-arrival.js';
 
 const PREFIX = '/api/workbench/v1/';
 // 工作台下载只有这四种文件；领域写 types: [T.types.csv] 这种形式。
@@ -24,19 +24,31 @@ const EXTENSION = { [types.csv]: '.csv', [types.xlsx]: '.xlsx', [types.zip]: '.z
 const ENVELOPE_KEYS = 'data,meta,ok,schema_version,warnings', META_KEYS = 'as_of,request_ref,snapshot_ref,source,time_basis';
 const essence = value => (value || '').split(';')[0].trim().toLowerCase();
 
-const unknown = () => WorkbenchTerms.outcomes.pending('操作');
-const readCopy = {
-  timeout: () => '读取超时，请稍后重试。',
-  network: () => '无法连接本机服务，请确认应用仍在运行后重试。',
-  format: () => '本机服务返回了非预期的数据格式。',
-  parse: () => '本机服务返回的数据无法解析。',
-  failed: () => '本机服务未能完成读取，请重试。'
-};
-// read：读取失败与写入无关；lookup：查回执失败时上次命令仍是“结果未知”；write：发出后没有服务端明确答复，一律按结果未知。
+const disconnected = () => '无法连接本机服务，请确认软件仍在运行后刷新页面核对最新状态。';
+const writeIdempotent = () => '这次提交结果尚未确认，请勿刷新页面，直接点「重试核对上次结果」或原确认按钮按原编号核对；若本机服务未响应，请确认软件仍在运行后再试。';
+const writeMaintenance = () => '这次维护结果尚未确认，请勿重复提交，先查看维护状态与维护记录核对上次结果。';
 const modes = Object.freeze({
-  read: Object.freeze({ committed: false, ...readCopy }),
-  lookup: Object.freeze({ committed: 'unknown', ...readCopy }),
-  write: Object.freeze({ committed: 'unknown', timeout: unknown, network: unknown, format: unknown, parse: unknown, failed: unknown })
+  read: Object.freeze({
+    timeout: () => '读取超时，请稍后重试。',
+    network: disconnected,
+    format: () => '本机服务返回了非预期的数据格式。',
+    parse: () => '本机服务返回的数据无法解析。',
+    failed: () => '本机服务未能完成读取，请重试。'
+  }),
+  write: Object.freeze({
+    timeout: writeIdempotent,
+    network: writeIdempotent,
+    format: writeIdempotent,
+    parse: writeIdempotent,
+    failed: writeIdempotent
+  }),
+  maintenance: Object.freeze({
+    timeout: writeMaintenance,
+    network: writeMaintenance,
+    format: writeMaintenance,
+    parse: writeMaintenance,
+    failed: writeMaintenance
+  })
 });
 
 function url(path, query = {}) {
@@ -50,41 +62,46 @@ function url(path, query = {}) {
 }
 
 // 成功信封唯一的校验点：唯一生产者是 web/api_responses.py 的 query_payload，顶层 5 个键、meta 5 个键都固定。
-function envelope(payload, mode = modes.read) {
+function envelope(payload) {
   const meta = object(payload) && payload.meta;
   if (!object(payload) || Object.keys(payload).sort().join() !== ENVELOPE_KEYS || payload.ok !== true || payload.schema_version !== 1
       || !object(payload.data) || !object(meta) || Object.keys(meta).sort().join() !== META_KEYS
-      || meta.source !== 'production' || meta.time_basis !== 'factory_local' || !text(meta.request_ref) || !/^[0-9a-f]{32}$/.test(meta.request_ref)
-      || !(meta.snapshot_ref === null || text(meta.snapshot_ref) && /^[A-Za-z0-9_-]{32}$/.test(meta.snapshot_ref)) || !localSecond(meta.as_of)
+      || meta.source !== 'production' || meta.time_basis !== 'factory_local' || !hex32(meta.request_ref)
+      || !(meta.snapshot_ref === null || token32(meta.snapshot_ref)) || !localSecond(meta.as_of)
       || !Array.isArray(payload.warnings) || !payload.warnings.every(item => object(item) && text(item.code) && text(item.message)))
-    throw failure('读到的数据不完整，页面没有改动。请刷新后重试。', { code: 'invalid_response', committed: mode.committed });
+    throw failure('读到的数据不完整，页面没有改动。请刷新后重试。', { code: 'invalid_response' });
   return payload;
 }
 
-const ERROR_KEYS = ['code', 'message', 'fields', 'retryable', 'request_ref', 'conflicts', 'row_number', 'request_key', 'result_target'];
+const ERROR_KEYS = ['code', 'message', 'fields', 'retryable', 'request_ref', 'conflicts', 'row_number'];
 function failed(payload) {
   const e = object(payload) && payload.ok === false && payload.error;
   return object(e) && Object.keys(payload).every(key => ['ok', 'committed', 'error', 'status'].includes(key))
-    && [false, true, 'unknown'].includes(payload.committed)
-    && (payload.status === undefined || Number.isInteger(payload.status) && payload.status >= 400 && payload.status <= 599)
+    && payload.committed === false
     && Object.keys(e).every(key => ERROR_KEYS.includes(key))
     && text(e.code) && e.code.length > 0 && text(e.message) && typeof e.retryable === 'boolean'
-    && text(e.request_ref) && /^[0-9a-f]{32}$/.test(e.request_ref)
+    && hex32(e.request_ref)
     && Array.isArray(e.fields) && e.fields.every(row => object(row) && Object.keys(row).length === 2 && text(row.path) && text(row.message))
     && (e.conflicts === undefined || Array.isArray(e.conflicts))
-    && (e.row_number === undefined || Number.isSafeInteger(e.row_number))
-    && (e.request_key === undefined || text(e.request_key)) && (e.result_target === undefined || text(e.result_target));
+    && (e.row_number === undefined || Number.isSafeInteger(e.row_number));
 }
 
+const CONFIRMED_UNCOMMITTED_STATUSES = new Set([400, 404, 409, 413, 422]);
 // 失败信封唯一的解析点：web/api_responses.py 的 failure_payload、pages.py 的统一兜底与 run_decision.py 的内嵌资源失败。
-function envelopeFailure(payload, status, mode = modes.read) {
+// 仅 400/404/409/413/422 的合法失败信封（committed === false）证明服务端未提交（confirmedUncommitted: true）；500/503/超时/响应体读断/非法响应均为结果未知。
+function parseFailure(payload, status) {
   if (!failed(payload) || !Number.isInteger(status) || status < 400 || status > 599 || payload.status !== undefined && payload.status !== status)
-    return failure(mode.failed(), { code: 'invalid_response', committed: mode.committed, status });
+    return null;
   const e = payload.error;
   return failure(e.message, {
-    code: e.code, fields: e.fields, conflicts: e.conflicts || [], committed: payload.committed, status,
-    requestRef: e.request_ref, requestKey: e.request_key || null, resultTarget: e.result_target || null
+    code: e.code, fields: e.fields, conflicts: e.conflicts || [], status,
+    requestRef: e.request_ref,
+    confirmedUncommitted: CONFIRMED_UNCOMMITTED_STATUSES.has(status)
   });
+}
+
+function envelopeFailure(payload, status) {
+  return parseFailure(payload, status) || failure(modes.read.failed(), { code: 'invalid_response', status });
 }
 
 // 请求体的唯一编码：preview、command 与带请求体的 download 共用；accept 只有下载会换成文件类型。
@@ -103,9 +120,9 @@ async function send(target, init, { signal, timeout = 20000 }, mode, consume) {
     const response = await fetch(target, { ...init, signal: controller.signal, credentials: 'same-origin', redirect: 'error', cache: 'no-store' });
     return await consume(response);
   } catch (error) {
-    if (timedOut) throw failure(mode.timeout(), { code: 'timeout', committed: mode.committed });
+    if (timedOut) throw failure(mode.timeout(), { code: 'timeout' });
     if (error.name === 'AbortError' || isFailure(error)) throw error;
-    throw failure(mode.network(), { committed: mode.committed });
+    throw failure(mode.network());
   } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', abort);
@@ -114,58 +131,59 @@ async function send(target, init, { signal, timeout = 20000 }, mode, consume) {
 
 async function parse(response, mode) {
   if (essence(response.headers.get('content-type')) !== 'application/json')
-    throw failure(mode.format(), { code: 'invalid_response', committed: mode.committed, status: response.status });
+    throw failure(mode.format(), { code: 'invalid_response', status: response.status });
   try { return await response.json(); }
   catch (error) {
     if (error.name === 'AbortError') throw error;
-    throw failure(mode.parse(), { code: 'invalid_response', committed: mode.committed, status: response.status });
+    throw failure(mode.parse(), { code: 'invalid_response', status: response.status });
   }
 }
 
-async function answer(response) {
+// 读取（GET 与预检 POST）的唯一应答出口：成功的读取信封在这里登记到达时刻（供写入依据比较先后），原样返回。
+async function answer(response, raw) {
   const payload = await parse(response, modes.read);
-  if (failed(payload)) {
-    if (response.status === 499 && payload.error.code === 'request_superseded') throw new DOMException('筛选条件已更新，前一次读取已取消。', 'AbortError');
-    throw envelopeFailure(payload, response.status);
+  const rejected = parseFailure(payload, response.status);
+  if (rejected) {
+    if (response.status === 499 && rejected.code === 'request_superseded') throw new DOMException('筛选条件已更新，前一次读取已取消。', 'AbortError');
+    throw rejected;
   }
-  if (!response.ok) throw failure(modes.read.failed(), { code: 'invalid_response', status: response.status });
-  return envelope(payload);
+  if (!response.ok || (raw && (!object(payload) || payload.ok === false))) throw failure(modes.read.failed(), { code: 'invalid_response', status: response.status });
+  return raw ? payload : recordArrival(envelope(payload));
 }
 
-async function read(path, query, { signal, timeout, lane } = {}) {
+async function read(path, query, { signal, timeout, lane, raw = false } = {}) {
   const headers = lane ? { Accept: 'application/json', 'X-Workbench-Read-Lane': lane } : { Accept: 'application/json' };
-  return send(url(path, query), { method: 'GET', headers }, { signal, timeout }, modes.read, answer);
+  return send(url(path, query), { method: 'GET', headers }, { signal, timeout }, modes.read, response => answer(response, raw));
 }
 
 async function preview(path, body, { signal, timeout } = {}) {
-  return send(url(path), { method: 'POST', ...encode(body) }, { signal, timeout }, modes.read, answer);
+  return send(url(path), { method: 'POST', ...encode(body) }, { signal, timeout }, modes.read, response => answer(response, false));
 }
 
-// expect 是领域给出的回执地址；失败信封回显的 request_key / result_target 与本次提交对不上时不跟随，按结果未知处理。
-async function command(path, body, { timeout, expect } = {}) {
-  return send(url(path), { method: 'POST', ...encode(body) }, { timeout }, modes.write, async response => {
-    const payload = await parse(response, modes.write);
-    if (failed(payload)) {
-      const error = envelopeFailure(payload, response.status, modes.write);
-      if ((error.requestKey !== null || error.resultTarget !== null) && (error.requestKey !== body.request_key || error.resultTarget !== expect))
-        throw failure('返回的结果编号和上次提交对不上，这里没有读取其他结果。请点「查询结果」。',
-          { code: 'invalid_response', committed: 'unknown', status: response.status, requestRef: error.requestRef });
-      throw error;
+async function command(path, body, { timeout } = {}) {
+  const mode = object(body) && text(body.request_key) && body.request_key.length > 0 ? modes.write : modes.maintenance;
+  return send(url(path), { method: 'POST', ...encode(body) }, { timeout }, mode, async response => {
+    const payload = await parse(response, mode);
+    const rejected = parseFailure(payload, response.status);
+    if (rejected) {
+      if (!rejected.confirmedUncommitted) {
+        const replaceMessage = rejected.status === 500
+          || ['service_unavailable', 'request_failed', 'storage_failure'].includes(rejected.code);
+        if (replaceMessage) {
+          throw failure(mode.failed(), {
+            code: rejected.code,
+            fields: rejected.fields,
+            conflicts: rejected.conflicts,
+            status: rejected.status,
+            requestRef: rejected.requestRef,
+            confirmedUncommitted: false
+          });
+        }
+      }
+      throw rejected;
     }
     if (!response.ok || !object(payload) || payload.ok !== true)
-      throw failure(unknown(), { code: 'invalid_response', committed: 'unknown', status: response.status });
-    return payload;
-  });
-}
-
-// 回执查询返回原始 JSON，由领域校验。
-async function lookup(path, query = {}, { signal, timeout } = {}) {
-  return send(url(path, query), { method: 'GET', headers: { Accept: 'application/json' } }, { signal, timeout }, modes.lookup, async response => {
-    const payload = await parse(response, modes.lookup);
-    if (failed(payload)) {
-      throw Object.assign(envelopeFailure(payload, response.status), { committed: 'unknown' });
-    }
-    if (!response.ok || !object(payload)) throw failure(modes.lookup.failed(), { code: 'invalid_response', committed: 'unknown', status: response.status });
+      throw failure(mode.failed(), { code: 'invalid_response', status: response.status });
     return payload;
   });
 }
@@ -194,7 +212,8 @@ async function download(path, query, { signal, timeout, types: allowedTypes, bod
     const type = essence(response.headers.get('content-type'));
     if (type === 'application/json') {
       const payload = await parse(response, modes.read);
-      if (failed(payload)) throw envelopeFailure(payload, response.status);
+      const rejected = parseFailure(payload, response.status);
+      if (rejected) throw rejected;
       throw failure('下载内容格式不正确，没有保存成文件。', { code: 'invalid_response', status: response.status });
     }
     if (!response.ok) throw failure(modes.read.failed(), { code: 'invalid_response', status: response.status });
@@ -225,17 +244,13 @@ function requestKey(prefix) {
   return prefix + '-' + Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
 }
 
-// 唯一的“确定没有生效”判定：已通过信封校验的明确 committed:false（排除 request_key_conflict），或请求在本地校验阶段就失败、从未发出。
-// 写响应不合法与查回执失败一律是 committed:'unknown'，不会落进这里。
-const rejected = error => error.committed === false && error.code !== 'request_key_conflict';
-
 const APSWorkbenchTransport = {
-  types, modes, url, read, preview, command, lookup, download, saveBlob, downloadJSON,
-  requestKey, rejected, envelope, envelopeFailure
+  types, url, read, preview, command, download, saveBlob, downloadJSON,
+  requestKey, envelope, envelopeFailure
 };
 
 export {
-  types, modes, url, read, preview, command, lookup, download, saveBlob, downloadJSON,
-  requestKey, rejected, envelope, envelopeFailure, APSWorkbenchTransport
+  types, url, read, preview, command, download, saveBlob, downloadJSON,
+  requestKey, envelope, envelopeFailure, APSWorkbenchTransport
 };
 export default APSWorkbenchTransport;

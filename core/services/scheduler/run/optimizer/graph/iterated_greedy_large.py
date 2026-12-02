@@ -5,7 +5,7 @@ insertion queues, exact tail reuse and verified incumbents.
 """
 
 from .iterated_greedy import IteratedGreedySearch
-from .iterated_greedy_diversify import BudgetStagnation, LargeGeneratorRotation
+from .iterated_greedy_diversify import BudgetStagnation
 from .iterated_greedy_iteration import IGIteration
 from .iterated_greedy_local import LargeIGIteration
 from .iterated_greedy_tail import TailCheckpointStore, trial_request
@@ -28,11 +28,9 @@ class LargeIteratedGreedySearch(IteratedGreedySearch):
         for generator in self.generators:
             generator.completion_feedback = True
         self.diversification = BudgetStagnation(self)
-        self.rotation = LargeGeneratorRotation(self.generators)
 
     def _reference_for_iteration(self):
         return self.diversification.reference()
 
     def _decode_trial(self, order, *, resume, reference):
-        checkpoints = trial_request(reference, resume=resume) if self.checkpoints.enabled else None
-        return self._decode(order, resume=resume, checkpoints=checkpoints)
+        return self._decode(order, resume=resume, checkpoints=trial_request(reference, resume=resume))

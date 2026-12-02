@@ -1,7 +1,7 @@
 """Bounded SELECTs of the run ledger. Request-local reuse only; zero global caches."""
 
 from contextlib import contextmanager
-from typing import Optional
+from typing import Any, Dict, Mapping, Optional
 
 from core.models.content import read_stored_json
 from core.models.enums import RUN_RESULT_STATE_VALUES, RUN_UNFINISHED_STATE_VALUES, RunState
@@ -12,6 +12,7 @@ from core.models.workbench_run_candidate import (
     MAX_COLLECTION_BYTES,
     MAX_FACT_BYTES,
     local_time,
+    reference,
     reject,
 )
 from core.models.workbench_run_receipt import (
@@ -23,28 +24,48 @@ from core.models.workbench_run_receipt import (
     RunReceipt,
 )
 from core.shared.key_sets import keys_conform
-from core.shared.local_datetime import row_interval
 from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
+from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
 from .candidate_artifact import admit_artifact
 from .candidate_facts import admit_generation_facts
-from .candidate_projection import scheduled_ids
+from .candidate_tasks import decode_candidate_task_row
 from .candidate_values import bounded_size, corrupt
 from .run_history_projection import admitted_run_input
 from .run_input_readonly import candidate_read_snapshot
 
-_CAPTURE_BYTE_KEYS = (
-    "normalized_input_bytes",
-    "execution_bytes",
-    "baseline_bytes",
-    "revisions_bytes",
-    "conditions_archive_bytes",
+_CANDIDATE_IDENTITY_STATUSES = frozenset(("completed", "partial"))
+
+_CAPTURE_JSON_FIELDS = (
+    ("normalized_input_json", "normalized_input_bytes"),
+    ("execution_json", "execution_bytes"),
+    ("revisions_json", "revisions_bytes"),
+    ("conditions_archive_json", "conditions_archive_bytes"),
 )
 
 
+def decode_capture_row(run_ref: str, row: Mapping[str, Any]) -> Dict[str, Any]:
+    """One read boundary for a job row's four immutable archive documents: check each byte budget, then decode."""
+    for json_key, byte_key in _CAPTURE_JSON_FIELDS:
+        if byte_key in row:
+            size = row[byte_key]
+        else:
+            raw = row[json_key]
+            if type(raw) is not str:
+                corrupt()
+            size = len(raw.encode("utf-8"))
+        bounded_size(size, MAX_FACT_BYTES)
+    return {
+        "run_ref": run_ref,
+        "input": admitted_run_input(read_stored_json(row["normalized_input_json"], dict)),
+        "execution": read_stored_json(row["execution_json"], list),
+        "revisions": read_stored_json(row["revisions_json"], dict),
+        "facts": read_stored_json(row["conditions_archive_json"], dict),
+    }
+
+
 def _candidate_record(row):
-    """The one read boundary of a stored candidate: sizes, the admitted artifact (D3-5), then the row facts the
-    artifact repeats: the same sequence and one validated operation per task row.
+    """The one read boundary of a stored candidate: sizes and the admitted artifact (D3-5).
 
     ``WorkbenchRunCandidates`` DDL holds the candidate ref, the sequence and the task count, and its run ref is the
     key of a ``WorkbenchRunJobs`` row, whose DDL holds that ref.
@@ -52,8 +73,6 @@ def _candidate_record(row):
     bounded_size(row[5], MAX_ARTIFACT_BYTES)
     bounded_size(row[2], MAX_RUN_RECORD_TASKS)
     artifact = admit_artifact(read_stored_json(row[4], dict))
-    if artifact["sequence"] != row[3] or len(artifact["validated_payload"]["scheduled_op_ids"]) != row[2]:
-        corrupt()
     return {
         "candidate_ref": row[0],
         "run_ref": row[1],
@@ -75,8 +94,25 @@ def _receipt_record(state, raw) -> RunReceipt:
         if (not keys_conform(body, PERSISTED_RECEIPT_KEYS) or body["result_persisted"] is not True
                 or body["error"] is not None or body["state"] != state):
             corrupt()
-        return PersistedReceipt(state, body["candidates"], body["selection"], body["dispositions"], body["summary"],
-                                body["unified_process"], body["operation_effort"])
+        candidates = body["candidates"]
+        if type(candidates) is not list or not candidates or len(candidates) > MAX_CANDIDATES:
+            corrupt()
+        candidates_by_ref = {}
+        for row in candidates:
+            if type(row) is not dict:
+                corrupt()
+            ref = reference(row.get("candidate_ref"), stored=True)
+            if ref in candidates_by_ref:
+                corrupt()
+            candidates_by_ref[ref] = row
+        return PersistedReceipt(
+            state,
+            candidates,
+            body["selection"],
+            body["summary"],
+            body["operation_effort"],
+            candidates_by_ref=candidates_by_ref,
+        )
     if (state not in (RunState.FAILED.value, RunState.INTERRUPTED.value)
             or not keys_conform(body, FAILED_RECEIPT_KEYS, FAILED_RECEIPT_OPTIONAL_KEYS)
             or body["result_persisted"] is not False or body["candidates"] != [] or body["state"] != state):
@@ -88,12 +124,14 @@ class CandidateStore:
     def __init__(self, conn):
         self.conn = conn
         self.repo = WorkbenchRunCandidateRepository(conn)
+        self.run_repo = WorkbenchRunRepository(conn)
+        self._run_by_ref = {}
         self._receipt_by_run = {}
-        self._candidates_by_run = {}
+        self._manifest_by_run = {}
         self._candidate_by_ref = {}
         self._capture_by_run = {}
+        self._dispositions_by_run = {}
         self._facts_by_run = {}
-        self._scheduled_ids_by_candidate = {}
         self._tasks_by_candidate = {}
 
     @contextmanager
@@ -102,6 +140,8 @@ class CandidateStore:
             yield
 
     def run(self, run_ref):
+        if run_ref in self._run_by_ref:
+            return self._run_by_ref[run_ref]
         row = self.repo.job_head(run_ref)
         if row is None:
             reject("entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404)
@@ -111,23 +151,20 @@ class CandidateStore:
                 local_time(row[3])
         except (TypeError, ValueError):
             corrupt()
-        return {
+        parsed = {
             "run_ref": row[0],
             "state": row[1],
             "accepted_at": row[2],
             "finished_at": row[3],
         }
+        self._run_by_ref[run_ref] = parsed
+        return parsed
 
     def receipt(self, run) -> Optional[RunReceipt]:
         """The run's receipt, or None while it is queued or running."""
         run_ref = run["run_ref"]
         if run_ref in self._receipt_by_run:
-            result = self._receipt_by_run[run_ref]
-            if result is None and run["state"] not in RUN_UNFINISHED_STATE_VALUES:
-                corrupt()
-            if result is not None and result.state != run["state"]:
-                corrupt()
-            return result
+            return self._receipt_by_run[run_ref]
         row = self.repo.receipt_state_and_result(run_ref)
         if row is None:
             if run["state"] not in RUN_UNFINISHED_STATE_VALUES:
@@ -141,18 +178,24 @@ class CandidateStore:
         self._receipt_by_run[run_ref] = result
         return result
 
-    def candidates(self, run_ref):
-        if run_ref in self._candidates_by_run:
-            return self._candidates_by_run[run_ref]
+    def candidate_manifest(self, run_ref):
+        """Lightweight candidate headers of ``run_ref`` with byte-budget checks, without decoding ``artifact_json``."""
+        if run_ref in self._manifest_by_run:
+            return self._manifest_by_run[run_ref]
         rows, total_bytes = [], 0
-        for row in self.repo.candidate_rows(run_ref, MAX_CANDIDATES + 1):
+        for row in self.repo.candidate_manifest_rows(run_ref, MAX_CANDIDATES + 1):
             bounded_size(len(rows) + 1, MAX_CANDIDATES)
-            record = _candidate_record(row)
-            total_bytes += row[5]
+            bounded_size(row[2], MAX_RUN_RECORD_TASKS)
+            bounded_size(row[4], MAX_ARTIFACT_BYTES)
+            total_bytes += row[4]
             bounded_size(total_bytes, MAX_COLLECTION_BYTES)
-            self._candidate_by_ref[record["candidate_ref"]] = record
-            rows.append(record)
-        self._candidates_by_run[run_ref] = rows
+            rows.append({
+                "candidate_ref": row[0],
+                "run_ref": row[1],
+                "task_count": row[2],
+                "sequence": row[3],
+            })
+        self._manifest_by_run[run_ref] = rows
         return rows
 
     def candidate(self, candidate_ref):
@@ -166,19 +209,19 @@ class CandidateStore:
         return record
 
     def candidate_identity(self, candidate_ref):
-        from .decision_read_models import decode_model
-
-        row = self.repo.candidate_identity(candidate_ref)
+        row = self.repo.candidate_identity(candidate_ref, MAX_COLLECTION_BYTES)
         if row is None:
             reject("entity_not_found", "未找到该永久候选，未改查最新结果。", 404)
-        summary = decode_model(row, ("summary",))["summary"]
-        if summary["candidate_ref"] != row["candidate_ref"] or summary["run_ref"] != row["run_ref"]:
+        if row["summary_typeof"] != "text":
+            corrupt()
+        bounded_size(row["summary_bytes"], MAX_COLLECTION_BYTES)
+        if not row["summary_valid"] or row["status"] not in _CANDIDATE_IDENTITY_STATUSES:
             corrupt()
         return {
             "candidate_ref": row["candidate_ref"],
             "run_ref": row["run_ref"],
-            "label": summary["label"],
-            "status": summary["catalog"]["status"],
+            "label": row["label"],
+            "status": row["status"],
         }
 
     def candidate_run(self, candidate_ref):
@@ -193,17 +236,20 @@ class CandidateStore:
         row = self.repo.job_capture(run_ref)
         if row is None:
             corrupt()
-        for key in _CAPTURE_BYTE_KEYS:
-            bounded_size(row[key], MAX_FACT_BYTES)
-        parsed = {
-            "run_ref": run_ref,
-            "input": admitted_run_input(read_stored_json(row["normalized_input_json"], dict)),
-            "execution": read_stored_json(row["execution_json"], list),
-            "baseline": read_stored_json(row["baseline_json"], dict),
-            "revisions": read_stored_json(row["revisions_json"], dict),
-            "facts": read_stored_json(row["conditions_archive_json"], dict),
-        }
+        parsed = decode_capture_row(run_ref, row)
         self._capture_by_run[run_ref] = parsed
+        return parsed
+
+    def dispositions(self, run_ref):
+        if run_ref in self._dispositions_by_run:
+            return self._dispositions_by_run[run_ref]
+        row = self.run_repo.job_dispositions(run_ref)
+        if row is None:
+            corrupt()
+        raw, size = row
+        bounded_size(size, MAX_FACT_BYTES)
+        parsed = read_stored_json(raw, list)
+        self._dispositions_by_run[run_ref] = parsed
         return parsed
 
     def generation_facts(self, capture):
@@ -213,23 +259,13 @@ class CandidateStore:
             self._facts_by_run[run_ref] = admit_generation_facts(capture)
         return self._facts_by_run[run_ref]
 
-    def scheduled_op_ids(self, candidate):
-        ref = candidate["candidate_ref"]
-        if ref in self._scheduled_ids_by_candidate and self._candidate_by_ref.get(ref) is candidate:
-            return set(self._scheduled_ids_by_candidate[ref])
-        ids = scheduled_ids(candidate)
-        if self._candidate_by_ref.get(ref) is candidate:
-            self._scheduled_ids_by_candidate[ref] = frozenset(ids)
-        return ids
-
     def tasks(self, candidate_ref):
         """The candidate's saved arrangements in ordinal order, typed once here.
 
-        DDL holds the row identities, the source domain, both instants as integers a datetime can hold,
-        start_us <= end_us, the point flag and the lock domain (workbench_run_schema.py:59,64,70-71,73-77);
-        a gapless ordinal and one row per task its candidate row counts are beyond it and are checked here, so the
-        rows are as many as the candidate's validated operations (``_candidate_record``). The text time columns are
-        display only and are not read.
+        The ``WorkbenchRunCandidateTasks`` DDL holds the row identities, the source domain, both instants as integers
+        a datetime can hold, start_us <= end_us and the lock domain; a gapless ordinal and one row per
+        task its candidate row counts are beyond it and are checked here, so the rows are as many as the candidate's
+        validated operations (``_candidate_record``).
         """
         if candidate_ref in self._tasks_by_candidate:
             return self._tasks_by_candidate[candidate_ref]
@@ -238,18 +274,7 @@ class CandidateStore:
             bounded_size(len(result) + 1, MAX_RUN_RECORD_TASKS)
             if row["ordinal"] != len(result):
                 corrupt()
-            start, end = row_interval(row)
-            result.append({
-                "row_ref": row["row_ref"],
-                "operation_ref": row["operation_ref"],
-                "op_id": row["op_id"],
-                "source": row["source"],
-                "machine_id": row["machine_id"],
-                "operator_id": row["operator_id"],
-                "start_time": start,
-                "end_time": end,
-                "locked": row["locked"] == 1,
-            })
+            result.append(decode_candidate_task_row(row))
         if len(result) != self.candidate(candidate_ref)["task_count"]:
             corrupt()
         self._tasks_by_candidate[candidate_ref] = result

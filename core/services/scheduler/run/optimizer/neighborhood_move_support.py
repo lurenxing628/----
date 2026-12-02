@@ -1,21 +1,52 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple
 
 from core.algorithm_contracts.changeover_events import type_transition
+from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
+from core.algorithm_contracts.types import ScheduleResult
 from core.algorithms.evaluation_completion import PreparedBatchDue
 
 _UNSET = object()
 
 
+def resource_occupancy_rows(
+    results: Iterable[ScheduleResult],
+    *,
+    seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
+    outside_occupancies: Tuple[ResourceOccupancy, ...],
+) -> Iterator[ScheduleResult]:
+    """The resource time of a decoded result list as rows, as every decode holds it (``prepare_run_state``).
+
+    A seed holds exactly its prepared occupancies: one row per actual positive segment, on that segment's own
+    machine and operator, and none for a point or external seed. Every other row holds itself while it lasts: a
+    zero-length (point) row holds no resource time, as ``occupy_resource`` never enters it into a decode timeline,
+    so it yields no row here and neither separates nor switches its timed neighbours. The run's outside
+    occupancies follow as read-only rows outside every batch (``batch_id`` ""): they load their machine and
+    operator and set the machine's current type, but name no batch to move. Every yielded row lasts a positive time.
+    """
+    for row in results:
+        occupancies = seed_occupancies_by_op_id.get(row.op_id)
+        if occupancies is not None:
+            for occ in occupancies:
+                # An occupancy names an absent resource "" (clean_resource_id); a result row names it None.
+                yield replace(row, start_time=occ.start_time, end_time=occ.end_time,
+                              machine_id=occ.machine_id or None, operator_id=occ.operator_id or None)
+        elif row.end_time > row.start_time:
+            yield row
+    for occ in outside_occupancies:
+        # An outside occupancy always names both its resources (scan_outside_execution).
+        yield ScheduleResult(op_id=occ.op_id, op_code="", batch_id="", seq=0, machine_id=occ.machine_id,
+                             operator_id=occ.operator_id, start_time=occ.start_time, end_time=occ.end_time,
+                             op_type_name=occ.op_type_name, op_type_id=occ.op_type_id)
+
+
 def _latest_result(results: List[Any]) -> Optional[Any]:
-    # Decoded rows carry their batch id and sequence (ScheduleResult, schedule_seed_contracts).
-    rows = [row for row in results if row.end_time is not None]
-    if not rows:
-        return None
-    return max(rows, key=lambda row: (row.end_time, row.batch_id, row.seq))
+    # Decoded rows carry their batch id, sequence and end time (ScheduleResult, schedule_seed_contracts).
+    return max(results, key=lambda row: (row.end_time, row.batch_id, row.seq), default=None)
 
 
 def _most_tardy_batch(
@@ -57,31 +88,31 @@ def _earliest_due_pressure_batch(
     return best[1] if best is not None else ""
 
 
-def _group_by_machine(results: List[Any]) -> Dict[str, List[Any]]:
-    grouped: Dict[str, List[Any]] = {}
-    for result in results:
-        raw_machine = result.machine_id
-        machine_id = str(raw_machine) if raw_machine is not None and str(raw_machine).strip() else ""
-        if machine_id:
-            grouped.setdefault(machine_id, []).append(result)
+def _group_by_machine(rows: Iterable[ScheduleResult]) -> Dict[str, List[ScheduleResult]]:
+    """Machine timelines in the order their machines first appear; each keeps its rows' order."""
+    grouped: Dict[str, List[ScheduleResult]] = {}
+    for row in rows:
+        if row.machine_id is not None:
+            grouped.setdefault(row.machine_id, []).append(row)
     return grouped
 
 
 def _bottleneck_from_groups(grouped: Dict[str, List[Any]]) -> List[Any]:
-    if not grouped:
+    """The batch rows of the busiest machine that has any: outside occupancies load a machine, never name a batch."""
+    batch_rows = {mid: [row for row in rows if row.batch_id] for mid, rows in grouped.items()}
+    movable = [mid for mid, rows in batch_rows.items() if rows]
+    if not movable:
         return []
-    machine_id = max(grouped, key=lambda mid: (_busy_hours(grouped[mid]), len(grouped[mid]), mid))
-    return grouped[machine_id]
+    machine_id = max(movable, key=lambda mid: (_busy_hours(grouped[mid]), len(grouped[mid]), mid))
+    return batch_rows[machine_id]
 
 
-def _busy_hours(rows: List[Any]) -> float:
+def _busy_hours(rows: List[ScheduleResult]) -> float:
+    # Every resource row lasts a positive time (resource_occupancy_rows).
     total = 0.0
     for row in rows:
-        start = row.start_time
-        end = row.end_time
-        if isinstance(start, datetime) and isinstance(end, datetime) and end > start:
-            total += (end - start).total_seconds() / 3600.0
-    return float(total)
+        total += (row.end_time - row.start_time).total_seconds() / 3600.0
+    return total
 
 
 def _changeover_from_groups(grouped: Dict[str, List[Any]]) -> Optional[Tuple[Any, Any]]:
@@ -89,11 +120,11 @@ def _changeover_from_groups(grouped: Dict[str, List[Any]]) -> Optional[Tuple[Any
         previous = None
         previous_type = ""
         for row in sorted(rows, key=result_time_key):
-            # Point events neither switch nor separate their timed neighbours; an unknown type does.
-            if row.start_time == row.end_time:
-                continue
+            # A point event is no resource row (resource_occupancy_rows); an unknown type separates its neighbours.
             current_type = op_type(row)
-            if previous is not None and type_transition(previous_type, current_type, previous.op_id, row.op_id) == 1:
+            # An outside occupancy sets the machine's type but is no batch the move could reorder.
+            if (previous is not None and previous.batch_id and row.batch_id
+                    and type_transition(previous_type, current_type, previous.op_id, row.op_id) == 1):
                 return previous, row
             previous, previous_type = row, current_type
     return None
@@ -104,6 +135,8 @@ class LocalSearchResultFacts:
 
     ``due_batches`` are the run's prepared evaluation due facts (every batch; ``due_exclusive`` is ``None``
     for no or an invalid due date), and ``finish_by_batch`` comes from the candidate's evaluation metrics.
+    Machine facts read the results' resource time (``resource_occupancy_rows``) under the run's seed occupancies
+    and outside occupancies (its native preparation's).
     """
 
     def __init__(
@@ -112,10 +145,14 @@ class LocalSearchResultFacts:
         *,
         due_batches: Tuple[PreparedBatchDue, ...],
         finish_by_batch: Mapping[str, datetime],
+        seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
+        outside_occupancies: Tuple[ResourceOccupancy, ...],
     ) -> None:
         self.results = results
         self.due_batches = due_batches
         self.finish_by_batch = finish_by_batch
+        self.seed_occupancies_by_op_id = seed_occupancies_by_op_id
+        self.outside_occupancies = outside_occupancies
         self._latest_row: Any = _UNSET
         self._most_tardy_batch_id: Any = _UNSET
         self._earliest_due_pressure_batch_id: Any = _UNSET
@@ -144,7 +181,10 @@ class LocalSearchResultFacts:
 
     def _grouped_by_machine(self) -> Dict[str, List[Any]]:
         if self._machine_groups is _UNSET:
-            self._machine_groups = _group_by_machine(self.results)
+            self._machine_groups = _group_by_machine(resource_occupancy_rows(
+                self.results, seed_occupancies_by_op_id=self.seed_occupancies_by_op_id,
+                outside_occupancies=self.outside_occupancies,
+            ))
         return self._machine_groups
 
     def bottleneck_latest_row(self) -> Optional[Any]:
@@ -187,4 +227,5 @@ def pick_resource_pair(pool: ResourcePool) -> Optional[Tuple[str, str, int]]:
 __all__ = [
     "LocalSearchResultFacts",
     "pick_resource_pair",
+    "resource_occupancy_rows",
 ]

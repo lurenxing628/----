@@ -12,6 +12,7 @@ from core.algorithms.evaluation import objective_score
 from core.models.objective import normalize_objective_name, objective_metric_keys, target_objectives_for
 
 from .candidate_fingerprint import schedule_content_key
+from .graph_ready_profiles import PUBLIC_PROFILE_FIELDS
 
 ContentKey = Tuple[Any, ...]
 PartialScopeKey = Tuple[FrozenSet[int], FrozenSet[str]]
@@ -111,23 +112,33 @@ def decoded_batch_order(results: List[ScheduleResult]) -> Tuple[str, ...]:
     return tuple(order)
 
 
-def _snapshot_candidate(candidate: Dict[str, Any]) -> Dict[str, Any]:
-    # Every container belongs to this completed decode, including its decisions; the run's resource pool is the
-    # decode session's and no candidate holds it (a candidate records only its pair-rank overrides). Search
-    # attempt records still hold the stored algo_stats and summary by reference (multi-start, local search),
-    # so the public copy must not share them.
-    out = {key: deepcopy(value) for key, value in candidate.items() if key not in ("results", "summary", "metrics")}
-    out["results"] = [replace(result) for result in candidate["results"]]
-    out["summary"] = deepcopy(candidate["summary"])
+def _published_candidate(candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """What a published plan takes from its archived decode (``schedule_candidate_runner._business_representative``).
+
+    The search-only fields (batch order, pair-rank overrides, decode receipt, objective score) stay with the
+    archive's search views. Search attempt records still hold the stored fallback_counts and summary by
+    reference (multi-start, local search), so the public copy must not share them; the profile's public fields
+    are scalars and the weighted strategy's ``WeightedParams`` is frozen.
+    """
+    profile = candidate["graph_ready_profile"]
     metrics = candidate["metrics"]
-    out["metrics"] = replace(
-        metrics,
-        invalid_due_batch_ids_sample=list(metrics.invalid_due_batch_ids_sample),
-        unscheduled_batch_ids_sample=list(metrics.unscheduled_batch_ids_sample),
-        _due_by_batch=dict(metrics._due_by_batch),
-        _finish_by_batch=dict(metrics._finish_by_batch),
-    )
-    return out
+    return {
+        "strategy": candidate["strategy"],
+        "params": candidate["params"],
+        "graph_ready_profile": None if profile is None else {key: profile[key] for key in PUBLIC_PROFILE_FIELDS},
+        "dispatch_mode": candidate["dispatch_mode"],
+        "dispatch_rule": candidate["dispatch_rule"],
+        "fallback_counts": dict(candidate["fallback_counts"]),
+        "results": [replace(result) for result in candidate["results"]],
+        "summary": deepcopy(candidate["summary"]),
+        "metrics": replace(
+            metrics,
+            invalid_due_batch_ids_sample=list(metrics.invalid_due_batch_ids_sample),
+            unscheduled_batch_ids_sample=list(metrics.unscheduled_batch_ids_sample),
+            _due_by_batch=dict(metrics._due_by_batch),
+            _finish_by_batch=dict(metrics._finish_by_batch),
+        ),
+    }
 
 
 class SharedScheduleArchive:
@@ -213,14 +224,10 @@ class SharedScheduleArchive:
     def decoded_order(self, entry_id: int) -> Tuple[str, ...]:
         return self._entries[entry_id].payload["decoded_batch_order"]
 
-    def materialize(self, entry_id: int, *, objective: Optional[str] = None) -> Dict[str, Any]:
-        """Give a public result independent ownership at its publication boundary."""
-        objective = self.primary_objective if objective is None else objective
-        self._require_objective(objective)
-        stored = self._entries[entry_id]
-        candidate = _snapshot_candidate(stored.payload)
-        candidate["score"] = stored.evaluations[objective].score
-        return candidate
+    def materialize(self, entry_id: int) -> Dict[str, Any]:
+        """Give a published plan's fields independent ownership at its publication boundary; the plan's
+        objective scores are its entry's ``evaluations``."""
+        return _published_candidate(self._entries[entry_id].payload)
 
     def register_decode(self, candidate: Dict[str, Any], *, verified: bool, elapsed_ms: int) -> ArchiveObservation:
         """Own a new verified decode; unknown trials retain only a temporary number.

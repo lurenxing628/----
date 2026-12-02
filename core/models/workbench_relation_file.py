@@ -11,7 +11,6 @@ from core.models.workbench_table_descriptor import (
 )
 
 IMPORT_ROW_LIMIT = 2000
-TEMPLATE_VERSION = 1
 RELATION_KINDS = ("operator_machine",)
 
 WRITABLE: Dict[str, Tuple[str, ...]] = {

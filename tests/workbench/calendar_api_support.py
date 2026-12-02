@@ -80,6 +80,7 @@ class CalendarApi:
 
 def seed_calendars(api):
     from core.services.scheduler.calendar.admin import CalendarAdmin
+    from tests._support.calendar_normalization import work_calendar_normalization_context
 
     with api.db() as conn:
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('CAL-O','Calendar operator')")
@@ -91,7 +92,7 @@ def seed_calendars(api):
         conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,shift_profile_id) VALUES ('CAL-O','CAL-SP')")
     with api.db() as conn:
         calendar = CalendarAdmin(conn)
-        context = calendar.normalization_context()
+        context = work_calendar_normalization_context(conn)
         calendar.repo.upsert_many([
             calendar.build_work_calendar_from_payload(
                 {

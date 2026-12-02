@@ -47,8 +47,8 @@ class ContinuousCalendar:
     ) -> datetime:
         return dt + timedelta(hours=float(hours))
 
-    def add_effective_hours(self, dt: datetime, hours: float, priority: Any = None, operator_id: Any = None) -> datetime:
-        return self.add_working_hours(dt, hours, priority=priority, operator_id=operator_id)  # constant efficiency 1.0
+    def add_effective_hours(self, start: datetime, hours: float, priority: Any = None, operator_id: Any = None) -> datetime:
+        return self.add_working_hours(start, hours, priority=priority, operator_id=operator_id)  # constant efficiency 1.0
 
     def add_calendar_days(self, dt: datetime, days: float, machine_id: Any = None, operator_id: Any = None) -> datetime:
         return dt + timedelta(days=float(days))
@@ -62,6 +62,12 @@ class ContinuousCalendar:
         operator_id: Any = None,
     ) -> float:
         return (end - start).total_seconds() / 3600.0
+
+    def certified_slot_window(self, dt: datetime, *, priority: Any = None, operator_id: Any = None) -> None:
+        return None  # certifies no constant work window, so no busy block is ever skipped
+
+    def get_efficiency(self, dt: datetime, *, operator_id: Any = None) -> float:
+        return 1.0
 
     def capacity_fraction_between(
         self,
@@ -141,7 +147,6 @@ def graph_ready_benchmark_context() -> Dict[str, Any]:
     }
     op_ids = set(metrics_by_op_id)
     return {
-        "enabled": True,
         "schedulable_op_ids": op_ids,
         "fixed_op_ids": set(),
         "predecessor_op_ids_by_op_id": {op_id: set() for op_id in op_ids},

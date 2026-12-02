@@ -38,7 +38,7 @@ class WorkbenchResourceFileRepository(BaseRepository):
 
     def references_many(self, kind, codes):
         result = {code: {dependency.source: [] for dependency in DEPENDENCIES[kind]} for code in codes}
-        # 空选择（全新资源导入 existing=[]）不发查询：依赖列多数没有索引，空键集仍会整表扫描。
+        # 空选择（全新资源导入 existing=[]）直接返回空结果，不为每类依赖各发一条空查询。
         if not result:
             return result
         encoded = json.dumps(list(result))

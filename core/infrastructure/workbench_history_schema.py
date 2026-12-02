@@ -1,19 +1,23 @@
 """Explicit history catalog schema and contract validation."""
 
-from core.models.enums import nullable_time_us_check
-
-from .schema_structure import SchemaStructure
-from .workbench_metadata_schema import canonical_sql
-
-HISTORY_TABLES = ("WorkbenchHistoryEntries",)
+from core.models.enums import (
+    ADOPTION_SOURCE_KIND_VALUES,
+    RUN_TERMINAL_STATE_VALUES,
+    RUN_UNFINISHED_STATE_VALUES,
+    enum_predicate,
+    nullable_time_us_check,
+)
 
 
 def workbench_history_objects():
+    run_unfinished = enum_predicate("state", RUN_UNFINISHED_STATE_VALUES)
+    run_terminal = enum_predicate("state", RUN_TERMINAL_STATE_VALUES)
+    adoption_kinds = enum_predicate("source_kind", ADOPTION_SOURCE_KIND_VALUES)
     return {
         "WorkbenchHistoryEntries": f"""CREATE TABLE WorkbenchHistoryEntries (
             entry_ref TEXT NOT NULL PRIMARY KEY,
-            timeline TEXT NOT NULL CHECK(timeline IN ('run','official')),
-            source_kind TEXT NOT NULL CHECK(source_kind IN ('run','candidate_adoption','trial_adoption')),
+            timeline TEXT NOT NULL,
+            source_kind TEXT NOT NULL,
             state TEXT NOT NULL,
             occurred_at TEXT,
             occurred_day TEXT,
@@ -33,37 +37,38 @@ def workbench_history_objects():
             selected_candidate_ref TEXT,
             selection_json TEXT NOT NULL,
             times_json TEXT NOT NULL,
-            evidence_gaps_json TEXT NOT NULL,
             objective_json TEXT NOT NULL,
             static_condition_digest TEXT,
-            default_7d_calendar_digest TEXT
+            default_7d_calendar_digest TEXT,
+            CHECK(
+                (timeline = 'run' AND source_kind = 'run'
+                 AND run_ref IS NOT NULL AND length(run_ref) = 48 AND run_ref NOT GLOB '*[^0-9a-f]*'
+                 AND entry_ref = 'run:' || run_ref
+                 AND (({run_unfinished} AND receipt_ref IS NULL)
+                   OR ({run_terminal}
+                       AND receipt_ref IS NOT NULL AND length(receipt_ref) = 48
+                       AND receipt_ref NOT GLOB '*[^0-9a-f]*')))
+                OR
+                (timeline = 'official' AND {adoption_kinds} AND state = 'committed'
+                 AND plan_version IS NOT NULL AND plan_ref IS NOT NULL
+                 AND receipt_ref IS NOT NULL AND length(receipt_ref) = 32
+                 AND receipt_ref NOT GLOB '*[^0-9a-f]*'
+                 AND entry_ref = 'adoption:' || receipt_ref)
+            ),
+            FOREIGN KEY (plan_version) REFERENCES ScheduleHistory(version)
         )""",
         "idx_wb_history_timeline_order": (
             "CREATE INDEX idx_wb_history_timeline_order "
             "ON WorkbenchHistoryEntries(timeline, state, occurred_day, occurred_us, entry_ref)"
         ),
-        "idx_wb_history_run_ref": "CREATE INDEX idx_wb_history_run_ref ON WorkbenchHistoryEntries(run_ref)",
-        "wb_history_entry_bind_adoption_receipt": """CREATE TRIGGER wb_history_entry_bind_adoption_receipt
-            AFTER INSERT ON WorkbenchCommandReceipts
-            WHEN NEW.action IN ('scheduling.candidate.adopt', 'trial.scenario.adopt')
-             AND json_extract(NEW.outcome_json, '$.result') = 'committed'
-            BEGIN
-                UPDATE WorkbenchHistoryEntries
-                SET entry_ref = 'adoption:' || NEW.receipt_ref,
-                    receipt_ref = NEW.receipt_ref,
-                    occurred_at = COALESCE(occurred_at, NEW.committed_at_utc),
-                    occurred_day = COALESCE(occurred_day, substr(NEW.committed_at_utc, 1, 10)),
-                    times_json = json_set(times_json, '$.committed_at_utc', NEW.committed_at_utc)
-                WHERE request_key = NEW.request_key
-                  AND source_kind IN ('candidate_adoption', 'trial_adoption');
-            END""",
+        "idx_wb_history_candidate_adoption": (
+            "CREATE INDEX idx_wb_history_candidate_adoption "
+            "ON WorkbenchHistoryEntries(candidate_ref) "
+            "WHERE timeline = 'official' AND source_kind = 'candidate_adoption'"
+        ),
+        "idx_wb_history_scenario_adoption": (
+            "CREATE INDEX idx_wb_history_scenario_adoption "
+            "ON WorkbenchHistoryEntries(scenario_ref) "
+            "WHERE timeline = 'official' AND source_kind = 'trial_adoption'"
+        ),
     }
-
-
-def workbench_history_contract_issues(structure: SchemaStructure):
-    actual = structure.sql
-    return [
-        ("missing_history_schema:" if name not in actual else "invalid_history_schema:") + name
-        for name, sql in workbench_history_objects().items()
-        if name not in actual or canonical_sql(actual[name]) != canonical_sql(sql)
-    ]

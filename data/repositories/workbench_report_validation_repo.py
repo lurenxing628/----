@@ -1,6 +1,6 @@
 """报工校验只读事实：实体编号连设备能做的工种、完整批次路线、引用了某报工的定额采用记录。
 
-只返回行，上限判断（LIMIT 10001 后的 >10000）归调用方服务。
+只返回行；定额采用记录的上限判断（LIMIT 10001 后的 >10000）归调用方服务。
 """
 
 from __future__ import annotations
@@ -28,11 +28,11 @@ class WorkbenchReportValidationRepository(BaseRepository):
         return result
 
     def batch_operation_rows(self, batch_id: str) -> List[Dict[str, Any]]:
-        """Complete batch route with explicit identity gaps; the service resolves dependencies."""
+        """Complete active batch route with its active permanent operation refs."""
         return self.fetchall("""SELECT bo.*,b.quantity AS batch_quantity,b.part_no,o.ref AS operation_ref
             FROM BatchOperations bo JOIN Batches b ON b.batch_id=bo.batch_id
-            LEFT JOIN WorkbenchPlanSourceRefs o ON o.kind='operation' AND o.active=1 AND o.source_key=CAST(bo.id AS TEXT)
-            WHERE bo.batch_id=? ORDER BY bo.seq,bo.id LIMIT 10001""", (batch_id,))
+            JOIN WorkbenchPlanSourceRefs o ON o.active=1 AND o.source_key=CAST(bo.id AS TEXT)
+            WHERE bo.batch_id=? ORDER BY bo.seq,bo.id""", (batch_id,))
 
     def calibration_adoptions_mentioning(self, report_ref: str) -> List[Dict[str, Any]]:
         """evidence_json 里出现过该报工编号的定额采用记录（最多 10001 行）。"""

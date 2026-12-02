@@ -1,10 +1,8 @@
 """A validated one-run configuration copy with no bootstrap or write service."""
 
 from dataclasses import replace
-from datetime import datetime, timedelta
 
 from core.models.objective import normalize_objective_name, target_objectives_for
-from core.models.workbench_preflight import hold_window_bounds
 
 
 def run_options(settings, snapshot):
@@ -17,38 +15,10 @@ def run_options(settings, snapshot):
 
 
 def candidate_config(settings, *, snapshot):
-    # 工作台不按配置里的冻结开关和天数推算窗口：不重排时段由 hold_window() 定好后显式交给冻结逻辑。
+    # 工作台不按配置里的冻结开关和天数推算窗口：不重排时段由 core.models.workbench_preflight 定好后显式交给冻结逻辑。
     return replace(
         snapshot, time_budget_seconds=settings.get("time_budget_seconds", snapshot.time_budget_seconds),
         auto_assign_enabled=settings["missing_resource_policy"] == "auto_assign",
         freeze_window_enabled=False,
         freeze_window_days=0,
     )
-
-
-def hold_window(settings, *, start, snapshot):
-    """本次不重排时段 ((开始, 结束) 或 None, 来源)。
-
-    本次参数带了 hold_window 就照它（null 即不设，来源 explicit）；没带这个键（旧调用、旧排产记录、页面还没动过）
-    按交付设置推算：「锁定近期排程」开着且天数 N>0 时为 [排产起日 00:00, 起日后 N 天 00:00)，来源 default。
-    start 是调用方从同一份 settings 转换出的排产起日 00:00（run_dates）。
-    """
-    if "hold_window" in settings:
-        return hold_window_bounds(settings["hold_window"]), "explicit"
-    if not snapshot.freeze_window_enabled or snapshot.freeze_window_days <= 0:
-        return None, "default"
-    try:
-        end = start + timedelta(days=snapshot.freeze_window_days)
-    except OverflowError:
-        end = datetime.max.replace(second=0, microsecond=0)  # 天数大到越过 9999 年：按一直保留到最后处理
-    return (start, end), "default"
-
-
-def window_label(window):
-    """不重排时段的提示写法，精确到分。"""
-    return f"{window[0]:%Y-%m-%d %H:%M} 至 {window[1]:%Y-%m-%d %H:%M}" if window else "未设"
-
-
-def window_text(window):
-    """(开始, 结束) 的页面写法，精确到分。"""
-    return {"start": window[0].strftime("%Y-%m-%dT%H:%M"), "end": window[1].strftime("%Y-%m-%dT%H:%M")} if window else None

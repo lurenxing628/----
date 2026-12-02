@@ -1,9 +1,10 @@
-import PlanGanttModel, { instant } from './PlanGanttModel.js';
+import PlanGanttModel from './PlanGanttModel.js';
+import GanttGraph from './GanttGraph.js';
 // 报工状态只有 FieldContract 那一份词表，本页不再另起一套叫法。
 import FieldContract, { quantityReasons, states } from './FieldContract.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import PointContract from './PointContract.js';
-import PointGanttModel from './PointGanttModel.js';
+import PointGanttModel, { instant } from './PointGanttModel.js';
 import Hours from './shared/hours.js';
 
 const HOUR = 3600000;
@@ -16,30 +17,24 @@ const hours = value => WorkbenchFormat.hours(value, { digits: 2 });
 const pieceLabel = task => task.piece_id === null ? '共同工序' : '分件 ' + task.piece_id;
 const taskLabel = task => task.batch_id + ' · ' + task.sequence + ' ' + task.process_label + ' · ' + pieceLabel(task);
 const views = { machine: '设备', operator: '人员', batch: '批次' };
-const lateLabels = { all: '全部工序', finishLate: '已晚完成', unclosed: '到期未确认完成', forecastLate: '剩余安排预计晚完成' };
+const lateLabels = { all: '全部工序', finishLate: '已晚完成', unclosed: '到期未确认完成' };
 const names = data => new Map(data.resources.map(row => [row.ref, row.label || row.business_code]));
 function finishDeviation(item) {
   const value = item.deviation;
-  if (!value || !value.complete) return null;
+  if (!value.complete) return null;
   const minutes = value.finish_deviation_minutes;
   if (minutes === null) return '缺少确认完工时间，请核对现场完工记录';
   return minutes === 0 ? '按计划完成' : (minutes < 0 ? '提前 ' : '延后 ') + WorkbenchFormat.number(Math.abs(minutes), { digits: 2, trim: true }) + ' 分钟';
 }
 function deadlines(item) {
   const value = item.deviation;
-  return { finishLate: value.finish_late, unclosed: value.unclosed, forecastLate: value.forecast_late };
+  return { finishLate: value.finish_late, unclosed: value.unclosed };
 }
 function fieldSearchText(item, labels) {
   const t = item.task, e = item.execution;
   const text = [t.batch_id, t.sequence, t.process_label, t.piece_id, labels.get(t.machine_ref), labels.get(t.operator_ref)];
-  if (e) {
-    e.reports.forEach(r => text.push(r.report_no, labels.get(r.actual_machine_ref), labels.get(r.actual_operator_ref)));
-  }
+  e.reports.forEach(r => text.push(r.report_no, labels.get(r.actual_machine_ref), labels.get(r.actual_operator_ref)));
   return text.map(value => value == null ? '' : value).join(' ').toLowerCase();
-}
-function searchText(item, labels) {
-  const text = fieldSearchText(item, labels), remaining = item.execution && item.execution.remaining_plan;
-  return remaining ? text + ' ' + [labels.get(remaining.machine_ref), labels.get(remaining.operator_ref)].join(' ').toLowerCase() : text;
 }
 function filter(prepared, view) {
   const query = view.query.trim().toLowerCase();
@@ -72,30 +67,38 @@ function tracks(segments) {
   });
   return result;
 }
+// 连线端点在准备时按条的 key 定一次：入边落在最早开工的一条报工（同时开工取报工顺序在前的），出边从最晚结束的一条报工引出
+// （同时结束取顺序在后的），即整道工序确认完工的那一条；没有报工时两端都在原计划细基线上。端点所在分组折叠时对应连线省略。
+function anchorKeys(baseline, reports) {
+  let entry = null, exit = null;
+  for (const { mark } of reports) {
+    if (!mark) continue;
+    if (!entry || mark.start < entry.start) entry = mark;
+    if (!exit || mark.end >= exit.end) exit = mark;
+  }
+  return entry ? { entry: entry.key, exit: exit.key } : { entry: baseline.key, exit: baseline.key };
+}
 function prepare(data, asOf) {
-  const labels = names(data), taskIndex = new Map(), facts = [], planRange = { start: Infinity, end: -Infinity }, reportRange = { start: Infinity, end: -Infinity };
-  const include = (range, value) => { if (Number.isFinite(value)) { range.start = Math.min(range.start, value); range.end = Math.max(range.end, value); } };
+  const labels = names(data), taskIndex = new Map(), facts = [], planRange = { start: Infinity, end: -Infinity };
+  const include = value => { if (Number.isFinite(value)) { planRange.start = Math.min(planRange.start, value); planRange.end = Math.max(planRange.end, value); } };
   for (const item of data.items) {
     const task = item.task, e = item.execution, point = PointContract.isPoint(task);
     const baseline = { key: 'plan', kind: point ? 'plan-point' : 'plan', start: instant(task.start), end: instant(task.end), y: point ? 64 : 74, height: point ? 24 : 7 };
-    const reports = e ? e.reports.map(report => {
+    const reports = e.reports.map(report => {
       const start = instant(report.actual_start), end = instant(report.actual_end || report.actual_start), point = !report.actual_end || start === end;
       return { key: report.report_ref, report, start, end, actual_machine_ref: report.actual_machine_ref, actual_operator_ref: report.actual_operator_ref,
         mark: report.actual_start ? { key: report.report_ref, kind: point ? 'point' : 'actual', report, start, end, y: point ? 20 : 14, height: point ? 24 : 38 } : null };
-    }) : [];
-    const gapRefs = e ? new Set(e.data_gaps.map(gap => gap.report_ref).filter(Boolean)) : null;
-    const gapReports = e && gapRefs.size ? e.reports.filter(row => gapRefs.has(row.report_ref)) : [];
-    const remaining = e && e.remaining_plan ? { key: 'remaining', kind: 'remaining', start: instant(e.remaining_plan.start), end: instant(e.remaining_plan.end), y: 14, height: 34 } : null;
-    include(planRange, baseline.start); include(planRange, baseline.end);
-    for (const report of reports) { include(reportRange, report.start); include(reportRange, report.end); }
-    const fact = { item, baseline, reports, reportIndex: new Map(reports.map(report => [report.report.report_ref, report])), gapReports, remaining, search: searchText(item, labels), deadlines: deadlines(item) };
+    });
+    const gapRefs = new Set(e.data_gaps.map(gap => gap.report_ref).filter(Boolean));
+    const gapReports = gapRefs.size ? e.reports.filter(row => gapRefs.has(row.report_ref)) : [];
+    include(baseline.start); include(baseline.end);
+    const fact = { item, baseline, reports, anchors: anchorKeys(baseline, reports), reportIndex: new Map(reports.map(report => [report.report.report_ref, report])), gapReports, search: fieldSearchText(item, labels), deadlines: deadlines(item) };
     facts.push(fact); taskIndex.set(task.task_ref, fact);
   }
   const hasPoints = facts.some(fact => fact.baseline.kind === 'plan-point' || fact.reports.some(report => report.mark && report.mark.kind === 'point'));
   const axis = PointGanttModel.bounds(instant(data.axis_span.start), instant(data.axis_span.end), hasPoints);
-  const dataRange = Number.isFinite(planRange.start) ? planRange : Number.isFinite(reportRange.start) ? reportRange : null;
-  return { labels, facts, taskIndex, dataRange, start: axis.start, end: axis.end, asOf: instant(asOf),
-    executionAvailable: data.availability.state === 'available' };
+  const dataRange = Number.isFinite(planRange.start) ? planRange : null;
+  return { labels, facts, taskIndex, dataRange, start: axis.start, end: axis.end, asOf: instant(asOf) };
 }
 function groupPrepared(prepared, mode) {
   const groups = new Map(), { labels } = prepared;
@@ -109,9 +112,8 @@ function groupPrepared(prepared, mode) {
   for (const fact of prepared.facts) {
     const item = fact.item, e = item.execution;
     group(fact, item.task).baseline = true;
-    if (!e) continue;
     fact.reports.forEach(report => group(fact, { machine_ref: report.report.actual_machine_ref, operator_ref: report.report.actual_operator_ref }).reports.push(report));
-    if (e.execution_state !== 'complete' && e.remaining_quantity !== 0) group(fact, e.remaining_plan || item.task).remaining = true;
+    if (e.execution_state !== 'complete' && e.remaining_quantity !== 0) group(fact, item.task).remaining = true;
   }
   for (const g of groups.values()) for (const member of g.members.values()) {
     const ts = tracks(member.reports); if (!ts.length) ts.push([]);
@@ -122,7 +124,7 @@ function groupPrepared(prepared, mode) {
       track: i + 1, trackCount: ts.length, planEnd: member.fact.baseline.end,
       marks: (i === 0 && member.baseline ? [member.fact.baseline] : []).concat(segments.map(fact => fact.mark).filter(Boolean)) }));
     if (member.remaining) member.rows.push({ key: g.id + ':' + member.item.task.task_ref + ':remaining', item: member.item,
-      reports: [], baseline: false, kind: 'remaining', height: 64, marks: member.fact.remaining ? [member.fact.remaining] : [] });
+      reports: [], baseline: false, kind: 'remaining', height: 64, marks: [] });
   }
   return { ...prepared, mode, groups: Array.from(groups.values()) };
 }
@@ -151,10 +153,10 @@ function layoutPrepared(prepared, collapsed) {
       row.reports.forEach(report => reportLocations.set(report.report_ref, row));
     }
   }
-  return { labels: prepared.labels, taskIndex: prepared.taskIndex, dataRange: prepared.dataRange, items: prepared.items,
+  return { mode: prepared.mode, labels: prepared.labels, taskIndex: prepared.taskIndex, dataRange: prepared.dataRange, items: prepared.items,
     shownRefs: prepared.shownRefs,
     groups: prepared.groups, rows, height: top, locations, reportLocations,
-    executionAvailable: prepared.executionAvailable, start: prepared.start, end: prepared.end, asOf: prepared.asOf };
+    start: prepared.start, end: prepared.end, asOf: prepared.asOf };
 }
 function visibleRows(rows, top, bottom) {
   let low = 0, high = rows.length;
@@ -165,7 +167,7 @@ function visibleMarks(marks, modelStart, scale, left, viewport) {
   if (!marks.length || !(scale > 0) || !(viewport >= 0)) return marks;
   const minX = left - 12, maxX = left + viewport + 12, result = [];
   let startIndex = 0;
-  if (marks[0].kind === 'plan' || marks[0].kind === 'plan-point' || marks[0].kind === 'plan-baseline') {
+  if (marks[0].kind === 'plan' || marks[0].kind === 'plan-point') {
     startIndex = 1;
     if ((marks[0].end - modelStart) * scale >= minX && (marks[0].start - modelStart) * scale <= maxX) result.push(marks[0]);
   }
@@ -180,20 +182,80 @@ function visibleMarks(marks, modelStart, scale, left, viewport) {
   }
   return result;
 }
-function graphLocations(model) {
-  const result = new Map();
+// 与 GanttGraph.locations 同一份端点结构，彻底解耦两类连线：
+// - related（工艺路线）：走实时报工整道首尾 in / out（fact.anchors，无报工落原计划条），保持 split: false, segments: null；
+// - critical（所选正式版本关键链）：先按 (task_ref, report_ref) 建立 O(1) 画布标记索引，再按 graph 节点的冻结事实
+//   （basis_kind / segments / entry_report_ref / exit_report_ref / start / end）定位 criticalIn / criticalOut /
+//   criticalSplit / criticalSegments：自制正时长 execution_seed 按冻结 seg.report_ref 精确命中 actual 报工条；外协正时长与
+//   零时长点事件 execution_seed 按冻结 entry_report_ref / exit_report_ref 命中对应 actual / point 报工标记；非 execution_seed
+//   （planned 等）严格绑定与 node.start / node.end 一致的 plan / plan-point 基线条，绝不连向计划落库后新产生的报工条。
+function graphLocations(model, graph) {
+  const result = new Map(), reportBoxes = new Map(), planBoxes = new Map();
   for (const row of model.rows) {
     if (row.kind !== 'actual') continue;
-    const candidates = row.marks; let mark = null;
-    for (const candidate of candidates) if (candidate.report && (!mark || candidate.end > mark.end)) mark = candidate;
-    mark = mark || candidates[0];
-    if (!mark) continue;
-    const ref = row.item.task.task_ref, previous = result.get(ref), reported = !!mark.report;
-    if (previous && (previous.reported && !reported || previous.reported === reported && previous.end >= mark.end)) continue;
-    // 连接已绘制的最近报工；没有报工时连接原计划细基线，不借用图节点的计划坐标冒充实际。
-    result.set(ref, { start: mark.start, end: mark.end, y: row.top + mark.y + mark.height / 2,
-      markTop: row.top + mark.y, markBottom: row.top + mark.y + mark.height,
-      top: row.top, bottom: row.top + row.height, reported });
+    const ref = row.item.task.task_ref, anchors = model.taskIndex.get(ref).anchors;
+    for (const mark of row.marks) {
+      // 点标记的 24px 高是点击命中框；画布以 mark.y + 12 为中心画上下各 7px 的菱形，端点取实绘的菱形上下沿。
+      const box = mark.kind === 'point' || mark.kind === 'plan-point'
+        ? GanttGraph.anchorPoint(row, mark.start, mark.end, row.top + mark.y + 5, 14)
+        : GanttGraph.anchorPoint(row, mark.start, mark.end, row.top + mark.y, mark.height);
+      let point = result.get(ref);
+      if (!point) {
+        result.set(ref, point = {
+          in: null, out: null, split: false, segments: null,
+          criticalIn: null, criticalOut: null,
+          criticalSplit: false, criticalSegments: null,
+          boxes: [],
+        });
+      }
+      point.boxes.push(box);
+      if (mark.key === anchors.entry) point.in = box;
+      if (mark.key === anchors.exit) point.out = box;
+      if (mark.key === 'plan') {
+        planBoxes.set(ref, { mark, box });
+      } else {
+        let byReport = reportBoxes.get(ref);
+        if (!byReport) reportBoxes.set(ref, byReport = new Map());
+        byReport.set(mark.key, { mark, box });
+      }
+    }
+  }
+  const graphNodes = graph.nodes;
+  for (const [ref, point] of result) {
+    const node = graphNodes.get(ref);
+    if (!node) continue;
+    if (node.basis_kind === 'execution_seed') {
+      const byReport = reportBoxes.get(ref);
+      if (!byReport) continue;
+      if (node.segments && node.segments.length > 0) {
+        const criticalSplit = node.segments.length > 1;
+        if (criticalSplit) {
+          point.criticalSplit = true;
+          point.criticalSegments = new Map();
+        }
+        const lastIndex = node.segments.length - 1;
+        for (let segIndex = 0; segIndex < node.segments.length; segIndex++) {
+          const found = byReport.get(node.segments[segIndex].report_ref);
+          if (found && found.mark.kind === 'actual') {
+            if (criticalSplit) point.criticalSegments.set(segIndex, found.box);
+            if (segIndex === 0) point.criticalIn = found.box;
+            if (segIndex === lastIndex) point.criticalOut = found.box;
+          }
+        }
+      } else {
+        const expectedKind = node.start === node.end ? 'point' : 'actual';
+        const entry = byReport.get(node.entry_report_ref);
+        const exit = byReport.get(node.exit_report_ref);
+        if (entry && entry.mark.kind === expectedKind) point.criticalIn = entry.box;
+        if (exit && exit.mark.kind === expectedKind) point.criticalOut = exit.box;
+      }
+    } else {
+      const planned = planBoxes.get(ref);
+      if (planned && planned.mark.start === instant(node.start) && planned.mark.end === instant(node.end)) {
+        point.criticalIn = planned.box;
+        point.criticalOut = planned.box;
+      }
+    }
   }
   return result;
 }
@@ -219,21 +281,18 @@ function describeBase(item, labels) {
     '计划资源：' + (labels.get(t.machine_ref) || '设备未填写') + ' / ' + (labels.get(t.operator_ref) || '人员未填写')];
   if (PointContract.isPoint(t)) result.push('零工时工序，无资源占用。');
   if (t.quantity_reason) result.push(quantityReasons[t.quantity_reason]);
-  if (!e) result.push('报工记录不可用');
-  else {
-    result.push(states[e.execution_state] + ' · 已知完成 ' + number(e.known_completed_quantity) + ' 件',
-      '整道实际完工：' + (e.confirmed_finish ? time(e.confirmed_finish) : e.execution_state === 'complete' ? '已标记完工，确认完工时间缺失' : '尚未确认整道完工'),
-      '剩余数量：' + (e.remaining_quantity === null ? '当前记录无法计算，见记录问题' : number(e.remaining_quantity)));
-    if (e.completion_basis) result.push('完成依据：逐次报工记录');
-    const deviation = finishDeviation(item);
-    result.push('整道完工偏差：' + (deviation || '未完工，不计算完成偏差'));
-    e.data_gaps.forEach(gap => result.push('记录问题：' + gap.message));
-  }
+  result.push(states[e.execution_state] + ' · 已知完成 ' + number(e.known_completed_quantity) + ' 件',
+    '整道实际完工：' + (e.confirmed_finish ? time(e.confirmed_finish) : e.execution_state === 'complete' ? '已标记完工，确认完工时间缺失' : '尚未确认整道完工'),
+    '剩余数量：' + (e.remaining_quantity === null ? '当前记录无法计算，见记录问题' : number(e.remaining_quantity)));
+  if (e.completion_basis) result.push('完成依据：逐次报工记录');
+  const deviation = finishDeviation(item);
+  result.push('整道完工偏差：' + (deviation || '未完工，不计算完成偏差'));
+  e.data_gaps.forEach(gap => result.push('记录问题：' + gap.message));
   byItem.set(item, result); return result;
 }
 function describe(item, labels, report) {
   const result = describeBase(item, labels);
-  if (!item.execution || !report) return result;
+  if (!report) return result;
   return result.concat(['本次报工：' + report.report_no, '实际：' + (report.actual_start ? time(report.actual_start) : '本次开工未填写') + ' 至 ' + (report.actual_end ? time(report.actual_end) : '本次结束未填写'),
     '本次数量：' + (report.completed_quantity === null ? '本条报工未填写完成数量' : number(report.completed_quantity) + ' 件') + ' · 有效工时：' + (report.effective_processing_hours === null ? '本条报工未填写有效工时' : hours(report.effective_processing_hours)),
     '实际资源：' + (labels.get(report.actual_machine_ref) || '设备未填写') + ' / ' + (labels.get(report.actual_operator_ref) || '人员未填写'), '备注：' + (report.remark || '未填写')]);
@@ -245,7 +304,7 @@ function markTitle(mark, item, labels) {
   if (!byMark) byItem.set(item, byMark = new WeakMap());
   let title = byMark.get(mark);
   if (title !== undefined) return title;
-  const heading = mark.kind === 'plan-point' ? '原计划 · 零工时工序' : mark.kind === 'plan' ? '原计划' : mark.kind === 'remaining' ? '已有剩余安排' : mark.kind === 'point' ? (mark.report.actual_end ? '报工时刻' : '报工开工时刻 · 结束未填写') : '实际报工时段';
+  const heading = mark.kind === 'plan-point' ? '原计划 · 零工时工序' : mark.kind === 'plan' ? '原计划' : mark.kind === 'point' ? (mark.report.actual_end ? '报工时刻' : '报工开工时刻 · 结束未填写') : '实际报工时段';
   title = [heading].concat(describe(item, labels, mark.report)).join('\n');
   byMark.set(mark, title); return title;
 }
@@ -253,6 +312,6 @@ function metrics(data) {
   const value = data.execution_summary;
   return { complete: value.complete, reported: value.reported, pending: value.pending, average: value.average_finish_deviation_minutes };
 }
-const ActualGanttModel = { instant, wire, time, number, hours, pieceLabel, taskLabel, states, views, lateLabels, names, finishDeviation, deadlines, fieldSearchText, searchText, filter, tracks, prepare, groupPrepared, selectPrepared, layoutPrepared, visibleRows, visibleMarks, graphLocations, tickStep, tickLabel, ticks, describe, markTitle, metrics };
-export { ActualGanttModel, instant, wire, time, number, hours, pieceLabel, taskLabel, states, views, lateLabels, names, finishDeviation, deadlines, fieldSearchText, searchText, filter, tracks, prepare, groupPrepared, selectPrepared, layoutPrepared, visibleRows, visibleMarks, graphLocations, tickStep, tickLabel, ticks, describe, markTitle, metrics };
+const ActualGanttModel = { wire, time, number, hours, pieceLabel, taskLabel, states, views, lateLabels, names, finishDeviation, deadlines, fieldSearchText, filter, tracks, prepare, groupPrepared, selectPrepared, layoutPrepared, visibleRows, visibleMarks, graphLocations, tickStep, tickLabel, ticks, describe, markTitle, metrics };
+export { ActualGanttModel, wire, time, number, hours, pieceLabel, taskLabel, states, views, lateLabels, names, finishDeviation, deadlines, fieldSearchText, filter, tracks, prepare, groupPrepared, selectPrepared, layoutPrepared, visibleRows, visibleMarks, graphLocations, tickStep, tickLabel, ticks, describe, markTitle, metrics };
 export default ActualGanttModel;

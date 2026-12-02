@@ -1,6 +1,7 @@
 """Exact SQL pagination over one durable directory snapshot."""
 
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+from core.shared.pagination import page_dict
 
 from .history_storage import RunHistoryStore
 
@@ -9,7 +10,7 @@ def _catalog_payload(scope, rows, total, run_count):
     offset = (scope.page - 1) * scope.size
     return {
         "runs": rows,
-        "page": {"number": scope.page, "size": scope.size, "total": total, "has_more": offset + scope.size < total},
+        "page": page_dict(scope.page, scope.size, total, has_more=offset + scope.size < total),
         "run_count": run_count,
         "state": scope.state,
         "sort": scope.sort,

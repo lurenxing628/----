@@ -9,9 +9,6 @@ from a dict and defers everything else to the real calendar with exactly the cal
 estimator would have made itself; exceptions propagate and are never memoized. Its keys are
 the call arguments as the estimators pass them: naive datetimes, float hours, the batch
 priority text and an operator id (text, or None for an unassigned operator).
-
-A calendar is native when it is an instance of a registered native calendar type;
-a registered type vouches for its subclasses' timing surface.
 """
 
 import enum
@@ -20,7 +17,7 @@ from typing import Any, Dict, Optional, Protocol, Tuple
 
 
 class TimingCalendar(Protocol):
-    """The calendar calls a slot estimate makes; the decode memo and the native calendar both answer them."""
+    """The calendar calls a slot estimate makes; the decode memo and the run's calendar both answer them."""
 
     def adjust_to_working_time(self, dt: datetime, *, priority: Any, operator_id: Any) -> datetime: ...
 
@@ -29,6 +26,8 @@ class TimingCalendar(Protocol):
     def working_hours_between(self, start: datetime, end: datetime, *, priority: Any, operator_id: Any) -> float: ...
 
     def certified_slot_window(self, dt: datetime, *, priority: Any, operator_id: Any) -> Optional[Tuple[datetime, datetime]]: ...
+
+    def get_efficiency(self, dt: datetime, *, operator_id: Any) -> float: ...
 
 
 class _Sentinel(enum.Enum):
@@ -39,18 +38,6 @@ class _Sentinel(enum.Enum):
 
 _MISSING = _Sentinel.MISSING
 _LIMIT = 32768
-_NATIVE_CALENDAR_TYPES: Tuple[type, ...] = ()
-
-
-def register_native_timing_calendar(calendar_type: type) -> None:
-    """Certify a calendar type's timing methods and calendar-day arithmetic as native."""
-    global _NATIVE_CALENDAR_TYPES
-    if calendar_type not in _NATIVE_CALENDAR_TYPES:
-        _NATIVE_CALENDAR_TYPES += (calendar_type,)
-
-
-def native_timing_calendar(calendar: Any) -> bool:
-    return isinstance(calendar, _NATIVE_CALENDAR_TYPES)
 
 
 def _remember(memo: Dict[Any, Any], key: Any, value: Any) -> Any:
@@ -61,14 +48,14 @@ def _remember(memo: Dict[Any, Any], key: Any, value: Any) -> Any:
 
 
 class MemoizedTimingCalendar:
-    """The estimator-facing timing surface of one certified calendar, with memoized pure answers."""
+    """The estimator-facing timing surface of the run's calendar, with memoized pure answers."""
 
     __slots__ = ("calendar", "_adjust", "_efficiency", "_effective_hours", "_window", "_between")
 
-    def __init__(self, calendar: Any) -> None:
+    def __init__(self, calendar: TimingCalendar) -> None:
         self.calendar = calendar
         self._adjust: Dict[Tuple[Any, ...], datetime] = {}
-        self._efficiency: Dict[Tuple[Any, ...], Any] = {}
+        self._efficiency: Dict[Tuple[Any, ...], float] = {}
         self._effective_hours: Dict[Tuple[Any, ...], datetime] = {}
         self._window: Dict[Tuple[Any, ...], Optional[Tuple[datetime, datetime]]] = {}
         self._between: Dict[Tuple[Any, ...], float] = {}
@@ -88,7 +75,7 @@ class MemoizedTimingCalendar:
             return found
         return _remember(self._adjust, key, self.calendar.adjust_to_working_time(dt, priority=priority, operator_id=operator_id))
 
-    def get_efficiency(self, dt: datetime, *, operator_id: Any) -> Any:
+    def get_efficiency(self, dt: datetime, *, operator_id: Any) -> float:
         key = (dt, operator_id)
         found = self._efficiency.get(key, _MISSING)
         if found is not _MISSING:
@@ -111,4 +98,4 @@ class MemoizedTimingCalendar:
         return _remember(self._window, key, self.calendar.certified_slot_window(dt, priority=priority, operator_id=operator_id))
 
 
-__all__ = ["MemoizedTimingCalendar", "TimingCalendar", "native_timing_calendar", "register_native_timing_calendar"]
+__all__ = ["MemoizedTimingCalendar", "TimingCalendar"]

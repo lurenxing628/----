@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import M from './ResourceCatalogModel.js';
-import { Button, Issues, Field as SharedField, FieldCell, EmptyState } from './ResourceControls.jsx';
+import { Button, Field as SharedField, FieldCell, EmptyState } from './ResourceControls.jsx';
 import APSWorkPeriods from './WorkPeriods.js';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -35,11 +35,11 @@ function Pattern({ value, defaultPeriods, onChange, disabled, error, onValidatio
   function rowChange(index, key, next) {
     const rows = value.pattern.slice(), row = { ...rows[index] }; rows[index] = row; row[key] = next;
     if (key === 'is_rest' && next === true) {
-      if (row.periods.length) priorPeriods.current[index] = APSWorkPeriods.clone(row.periods);
+      if (row.periods.length) priorPeriods.current[index] = row.periods;
       row.periods = [];
     }
     if (key === 'is_rest' && next === false && !row.periods.length) {
-      row.periods = APSWorkPeriods.clone(priorPeriods.current[index] || defaultPeriods);
+      row.periods = priorPeriods.current[index] || defaultPeriods;
     }
     onChange('pattern', rows);
   }
@@ -62,16 +62,16 @@ function Pattern({ value, defaultPeriods, onChange, disabled, error, onValidatio
   </section>;
 }
 function Facts({ kind, entity }) {
-  const count = M.memberCount(kind, entity);
   return <section className="rc-facts"><div className="rc-section-head"><b>{entity.business_code} · {entity.label}</b><span>{entity.status === 'active' ? '启用' : '停用'}</span></div>
-    <p>已关联{kind === 'machine_group' ? '设备' : '人员'}：{count === null ? '未读取' : count}</p>
+    <p>已关联{kind === 'machine_group' ? '设备' : '人员'}：{M.memberCount(kind, entity)}</p>
     {kind === 'shift_profile' && <><p>周期起始日期：{WorkbenchFormat.date(entity.fields.anchor_date)} · 轮换天数：{entity.fields.cycle_days}</p>
       <div className="wb-table-frame rc-pattern-scroll" data-sticky-head data-sticky-actions><table className="tbl wb-table"><caption className="wb-visually-hidden">班次档现有逐日轮换规则</caption><thead><tr><th scope="col" className="wb-col-key">轮换日</th><th scope="col">工作 / 休息</th><th scope="col">开始</th><th scope="col">结束</th></tr></thead><tbody>
         {entity.fields.pattern.map(row => <tr key={row.day_offset}><td className="wb-col-key">第 {row.day_offset + 1} 天</td><td>{row.is_rest ? '休息' : '工作'}</td><td colSpan={2}>{APSWorkPeriods.describe(row.periods)}</td></tr>)}</tbody></table></div></>}
-    <p className="rc-wrap">备注：{entity.fields.remark || '未填写'}</p><Issues issues={entity.issues} /></section>;
+    <p className="rc-wrap">备注：{entity.fields.remark || '未填写'}</p></section>;
 }
-function ResourceCatalogEditor({ kind, editor, disabled, error, onChange, onValidationError, onAcknowledge }) {
-  const { draft: value, action, base } = editor;
+// base：草稿所依据的那条记录（新增时为 null），由目录维护窗按当前读取给出。
+function ResourceCatalogEditor({ kind, editor, base, disabled, error, onChange, onValidationError, onAcknowledge }) {
+  const { draft: value, action } = editor;
   // Deleting takes the same checkbox confirmation as the other delete paths; the host turns an unchecked box into the confirm button's reason.
   if (action === 'delete') return <><p>确认删除该{M.names[kind]}？系统会再次核对关联关系，已被使用的记录不能删除。</p><Facts kind={kind} entity={base} />
     <label className="rm-check"><input type="checkbox" checked={!!editor.acknowledged} disabled={disabled} onChange={event => onAcknowledge(event.target.checked)} />我已核对要删除的资料及其关联关系</label></>;
@@ -85,8 +85,7 @@ function ResourceCatalogEditor({ kind, editor, disabled, error, onChange, onVali
       <option value="" disabled>请选择状态</option><option value="active">启用</option><option value="inactive">停用</option></select></Field>
     {kind === 'shift_profile' && <>{field('anchor_date', '周期起始日期', { required: true, type: 'date' })}{field('cycle_days', '轮换天数', { required: true, type: 'number' })}</>}
     {field('remark', '备注', { area: true, full: true })}</div>
-    {kind === 'shift_profile' && <Pattern value={value} defaultPeriods={editor.defaultPeriods} onChange={onChange} disabled={disabled} error={error} onValidationError={onValidationError} />}
-    <Issues issues={base ? base.issues : undefined} /></>;
+    {kind === 'shift_profile' && <Pattern key={editor.baselineVersion} value={value} defaultPeriods={editor.defaultPeriods} onChange={onChange} disabled={disabled} error={error} onValidationError={onValidationError} />}</>;
 }
 ResourceCatalogEditor.Facts = Facts;
 ResourceCatalogEditor.fieldPaths = fieldPaths;

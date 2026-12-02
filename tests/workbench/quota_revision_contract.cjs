@@ -1,11 +1,11 @@
 'use strict';
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const { compile } = require('../../scripts/workbench/compile.cjs');
-const { routeFetch, envelope: success, meta, browser, loadTransport } = require('./route_fetch.cjs');
+const { routeFetch, envelope: success, browser, loadTransport } = require('./route_fetch.cjs');
 const root = path.resolve(__dirname, '../..'), ref = 'a'.repeat(48), part = 'b'.repeat(48), sample = 'c'.repeat(48);
 const React = { createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
-  useState: value => [value, () => {}], useEffect() {}, Fragment: 'fragment' };
-const terms = { outcomes: { pending: action => action + '结果待核对', done: (action, message) => action + message }, actions: {} };
+  useState: value => [value, () => {}], useEffect() {}, useMemo: factory => factory(), Fragment: 'fragment' };
+const terms = { outcomes: { done: (action, message) => action + message }, actions: {} };
 const window = {};
 const context = vm.createContext({
   window, React, setTimeout, clearTimeout, AbortController,
@@ -18,17 +18,15 @@ const context = vm.createContext({
     'resource-contract.js': {
       object: value => value !== null && typeof value === 'object' && !Array.isArray(value),
       own: (value, key) => Object.hasOwn(value, key),
-      receipt: () => 'terminal',
     },
-    'ProcessActions.js': { ref: value => /^[a-f0-9]{48}$/.test(value), token: value => typeof value === 'string' && !!value },
     'ProcessContract.js': { externalGroup: () => true },
   },
 });
 const routes = {}, fetch = routeFetch(routes); browser(context, fetch); loadTransport(context);
-const names = ['ResourceTableFilterModel.js', 'CalibrationAPI.js', 'CalibrationAdoptionAPI.js', 'CalibrationAdoptionControls.jsx', 'ProcessFileContract.js', 'ProcessFilePreview.jsx'];
+const names = ['CalibrationAdoptionAPI.js', 'CalibrationAdoptionControls.jsx', 'ProcessFileContract.js', 'ProcessFilePreview.jsx'];
 const built = compile({
   sources: names.map(name => ({ path: name, code: fs.readFileSync(path.join(root, 'frontend/workbench/app', name), 'utf8') })), check_combined: true });
-for (const output of built.outputs) vm.runInContext(output.code, context);
+for (const output of built.outputs) vm.runInContext(output.code, context, { filename: path.join(root, 'frontend/workbench/app', output.path) });
 const generated = '2026-10-09T09:00:00', input = { reason: '再次核定', declared_operator: '经办人' };
 const suggestion = { template_operation_ref: ref, template_revision: 3, template_snapshot: 'current-template', part_ref: part, part_no: 'P1', part_name: 'Part',
   sequence: 1, operation_label: 'Turning', source: 'internal', old_unit_hours: 3, suggested_unit_hours: 6, sample_count: 5, eligible_sample_count: 5,
@@ -43,56 +41,97 @@ const preview = { template_operation_ref: ref, suggestion, generated_at: generat
   validation: { can_adopt: true, issues: [] }, write_context: { write_token: 'token', expires_at: '2026-10-09T09:15:00', capabilities: { 'calibration.adopt': true }, blocked_reasons: [] } };
 const envelope = success(preview, { as_of: generated, snapshot_ref: null });
 const receipt = { ok: true, result: 'committed', receipt_ref: 'e'.repeat(32), replayed: false, warnings: [], data: {
-  adoption_ref: 'f'.repeat(48), template_operation_ref: ref, request_key: 'calibration-' + ref, ...input, confirmed: true, application_operator: 'local',
+  adoption_ref: 'f'.repeat(48), template_operation_ref: ref, request_key: 'calibration-' + ref, ...input, application_operator: 'local',
   adopted_at: generated, generated_at: generated, old_unit_hours: 3, new_unit_hours: 6, template_revision_before: 3, template_revision_after: 4,
   method_version: suggestion.method_version, sample_count: 5, sample_refs: suggestion.sample_refs, sample_revisions: suggestion.sample_revisions,
   effect_scope: 'future_template_use_only' } };
-const intent = { request_key: receipt.data.request_key, baseline: suggestion, input: { ...input, confirm: true } };
-Object.assign(routes, { ['POST /api/workbench/v1/calibration/' + ref + '/adopt-preview']: () => envelope, ['POST /api/workbench/v1/calibration/' + ref + '/adopt']: () => receipt,
-  ['GET /api/workbench/v1/calibration/' + ref + '/adopt/receipts/' + intent.request_key]: () => ({ state: 'recorded', receipt, may_be_in_flight: false, resolution: 'recorded' }) });
+Object.assign(routes, {
+  ['POST /api/workbench/v1/calibration/' + ref + '/adopt-preview']: () => envelope,
+  ['POST /api/workbench/v1/calibration/' + ref + '/adopt']: call => ({ ...receipt, data: { ...receipt.data, request_key: call.body.request_key } }),
+});
 function text(node) { if (node == null || typeof node === 'boolean') return ''; if (typeof node !== 'object') return String(node);
   if (Array.isArray(node)) return node.map(text).join(''); if (typeof node.type === 'function') return text(node.type(node.props)); return text(node.props && node.props.children) + (node.type === 'modal' ? text(node.props.footer) : ''); }
 (async () => {
   const api = context.__wbRuntime.getModule('CalibrationAdoptionAPI.js');
-  const calibrationApi = context.__wbRuntime.getModule('CalibrationAPI.js');
   const adoptionControls = context.__wbRuntime.getModule('CalibrationAdoptionControls.jsx');
   assert.equal((await api.preview(suggestion, input)).validation.can_adopt, true);
-  assert.equal((await api.adopt(intent, 'token')).data.new_unit_hours, 6);
-  // Previously saved receipts still render and can be queried after the upgrade.
-  receipt.data.locked = true;
-  assert.equal((await api.lookup(intent)).data.adoption_ref, receipt.data.adoption_ref);
-  // 本机存储边界按 CalibrationAPI.validBinding 校验定额绑定；负定额是数据损坏直接拒绝，偏差百分比可以为负。
-  // 行按后端 build_suggestion 生成：偏差 = (建议 - 原定额) / 原定额 × 100，绝对偏差取其绝对值，再并上读取快照（service.workspace）。
-  const listMeta = meta({ as_of: generated }), blockers = [{ code: 'adoption_preflight_required', message: '请先预检所选模板；通过后可采用建议定额并锁定。' }];
-  const closed = { view: true, export: true, adopt: false, lock: false };
-  const backendRow = (old, suggested) => {
-    const percent = (suggested - old) / old * 100;
-    const { sample_refs: _sr, sample_revisions: _srev, exclusion_reasons: _er, template_snapshot: _ts, ...listRow } = suggestion;
-    return { ...listRow, old_unit_hours: old, suggested_unit_hours: suggested, status: 'suggested', deviation_percent: percent,
-      absolute_deviation_percent: Math.abs(percent), deviation_basis: 'relative', over_20_percent: Math.abs(percent) > 20, generated_at: generated,
-      capabilities: closed, blocked_reasons: blockers, write_context: { write_token: null, expires_at: null, capabilities: [], blocked_reasons: blockers },
-      snapshot_ref: listMeta.snapshot_ref, as_of: listMeta.as_of };
-  };
-  const listView = row => success({ scope: { kind: 'calibration', method_version: suggestion.method_version, query: '', part_ref: null, source: null,
-      status: 'all', deviation: 'all', size: 20, sort: 'part_no', direction: 'asc' }, method_version: suggestion.method_version,
-    source_constraints: [], lineage_available: true, capabilities: closed, blocked_reasons: blockers,
-    summary: { total: 1, suggested: 1, insufficient_data: 0, over_20_percent: Number(row.over_20_percent) },
-    exports: { url: '/api/workbench/v1/calibration/export', formats: ['csv', 'xlsx'], scope: 'all_filtered_suggestions', snapshot_required: true },
-    items: [row], page: { number: 1, size: 20, total: 1, total_pages: 1, has_more: false } }, listMeta);
-  const readList = row => { routes['GET /api/workbench/v1/calibration'] = () => listView(row); return calibrationApi.readView({}); };
-  assert.equal((await readList(backendRow(3, 6))).data.items[0].deviation_percent, 100);
-  assert.equal((await readList(backendRow(12, 6))).data.items[0].deviation_percent, -50, 'A suggestion below the old quota keeps its negative deviation');
-  assert.equal(calibrationApi.validBinding(suggestion), true);
-  assert.equal(calibrationApi.validBinding({ ...suggestion, old_unit_hours: -3 }), false, 'A negative old quota is rejected by validBinding');
-  assert.equal(calibrationApi.validBinding({ ...suggestion, suggested_unit_hours: -6 }), false, 'A negative suggested quota is rejected by validBinding');
-  const session = { preview, draft: input, consent: true, busy: false };
-  const dialog = text(adoptionControls.Dialog({ session, detail: { suggestion, samples }, stale: false }));
+  assert.equal((await api.adopt(preview, 'token', 'calibration-' + 'a'.repeat(48))).data.new_unit_hours, 6);
+  const session = { preview, draft: input, consent: true, busy: false, inactive: false, unconfirmed: false, error: null, refresh() {}, submit() {}, close() {} };
+  const dialog = text(adoptionControls.Dialog({ session, detail: { suggestion, samples }, loading: false, stale: false }));
   assert(dialog.includes('以后可以继续人工修改、导入或采用新建议'));
   assert(dialog.includes('确认采用')); assert(!dialog.includes('锁定')); assert(!dialog.includes('不能再改'));
   const F = context.__wbRuntime.getModule('ProcessFileContract.js');
   const data = { kind: 'hours', rows: [{ row: 2, entity_ref: part, business_code: 'P1', sequence: 1, result: 'committed' }],
     summary: { new: 0, update: 1, unchanged: 0, delete: 0, rejected: 0 }, affected_refs: [part] };
-  assert.equal(F.receipt({ ok: true, result: 'committed', data }, { kind: 'process_hours_import', action: 'confirm' }, 'hours', part), data);
   assert.equal(F.hoursCounts(data).changed, 1); assert(!Object.hasOwn(F.hoursCounts(data), 'skipped'));
-  console.log('PASS: prior adoption allows new preview, current and old receipts remain readable, revision consent and import counts have no permanent lock.');
+  // 文件导入预览的路线摘要与表单预检同口径：落入多工序默认合并外协段的工序显示周期与合并段依据。
+  // 每个差异行自带它那道工序的展示字段；工序号重复时同号的每道工序各占一行，删除行没有工序。
+  // 真实的接口、预检契约与预览组件，只替换网络应答；按钮与问题列表是界面基础件。
+  const fileRoutes = {}, fileContext = vm.createContext({ window: {}, React, setTimeout, clearTimeout, AbortController,
+    __wbStubs: { 'ResourceControls.jsx': { Button: 'button', Issues: 'issues' } } });
+  browser(fileContext, routeFetch(fileRoutes));
+  for (const output of compile({ sources: ['ProcessAPI.js', 'ProcessFileContract.js', 'ProcessFilePreview.jsx'].map(name =>
+    ({ path: name, code: fs.readFileSync(path.join(root, 'frontend/workbench/app', name), 'utf8') })), check_combined: true }).outputs) vm.runInContext(output.code, fileContext, { filename: path.join(root, 'frontend/workbench/app', output.path) });
+  // 依据按生产拼接：route_preview._operation 的类别依据，改绑工序由 route_plan._rebind 前置改绑说明，
+  // 落入多工序默认合并段的再由 _explain_segments 追加合并段说明。原模板工序由路线新建，工时留空；
+  // DUP-01 原 20 序热处理是外协，周期取供应商默认 3.25 天，改绑时提示原周期将被替换。
+  const byCategory = '按工种类别匹配；可在归属步骤修改。', segment = '保存后将归入外协段 10 至 20，按统一周期 3.25 天计算一次。';
+  const rebind = '名称已改为另一已登记工种，将采用本行的工种、归属、供应商和周期，并重新确认归属与工时。';
+  const basis = byCategory + segment, reboundBasis = rebind + basis;
+  const internalRebind = rebind + '原外协周期 3.25 天将改为本行显示的周期，未填写表示需要补齐。', internalBasis = internalRebind + byCategory;
+  // route_plan._report_operation_issues 把每道工序的问题按路线顺序作为 warning 排在路线自身的诊断之后；
+  // 改绑说明即 _rebind 记下的 route_operation_rebound 问题。
+  const reboundWarning = (sequence, message) => ({ code: 'route_operation_rebound', severity: 'warning', sequence, message });
+  const route = { business_code: 'OUT-01', label: '外协件', remark: null }, duplicate = { business_code: 'DUP-01', label: '重号件', remark: null };
+  const outsourced = { source_suggestion: 'external', supplier_label: '热处理厂', external_days: 3.25, basis };
+  const reboundOutsourced = { ...outsourced, basis: reboundBasis };
+  const rebound = { source_suggestion: 'internal', supplier_label: null, external_days: null, basis: internalBasis };
+  // 名称未变的工序按 route_plan._retain 保留原工序已选的归属、供应商与周期，依据是保留文案。
+  const kept = '保留原工序已选的实际工种“车削”、归属、供应商和工时；本次没有重新套用默认值。';
+  const retained = { source_suggestion: 'internal', supplier_label: null, external_days: null, basis: kept };
+  const unknownBasis = '未识别工种“未知工序”，没有建议归属。';
+  const unknownDiagnostic = { code: 'unknown_op_type', severity: 'warning', sequence: 40,
+    message: '这个工种还没登记，工艺路线可以先确认；归属要先建档，暂时不能据此排产。' };
+  const unclassified = { source_suggestion: null, supplier_label: null, external_days: null, basis: unknownBasis };
+  // 含拒绝行的整批预检与正式接口（process_action_context.action_preview）一致：can_confirm 为 false。
+  fileRoutes['POST /api/workbench/v1/process-files/route/preview'] = () => success({ kind: 'route', operation: 'process_route_import.confirm',
+    preview_ref: 'p'.repeat(32), format: 'xlsx', expires_at: '2026-10-09T09:15:00', can_confirm: false, zero_review_required: false, affected_groups: [],
+    columns: [['business_code', '图号'], ['label', '名称'], ['route_raw', '工艺路线'], ['remark', '备注']].map(([key, label]) => ({ key, label })),
+    summary: { new: 0, update: 1, unchanged: 0, delete: 0, rejected: 1 },
+    rows: [{ row: 2, action: 'update', result: 'update', entity_ref: part, business_code: 'OUT-01', reference_count: 0, errors: [],
+      before: { ...route, route_raw: '10车削' }, after: { ...route, route_raw: '10热处理20热处理' },
+      route_summary: { counts: { operations: 2, recognized: 2, unknown: 0 }, diagnostics: [reboundWarning(10, rebind)], can_confirm_route: true,
+        differences: [{ sequence: 10, change: 'changed', before: '车削', after: '热处理', operation: reboundOutsourced },
+          { sequence: 20, change: 'added', before: null, after: '热处理', operation: outsourced }] } },
+    { row: 3, action: 'update', result: 'rejected', entity_ref: sample, business_code: 'DUP-01', reference_count: 0,
+      errors: [{ row: 3, code: 'route_invalid', field: 'route_raw', message: '工艺路线无效，这批不能导入。请按下面的逐条提示改好后重新预检。' }],
+      before: { ...duplicate, route_raw: '10车削20热处理30检验' }, after: { ...duplicate, route_raw: '10: 车削\n20: 车削\n20: 检验\n40: 未知工序' },
+      route_summary: { counts: { operations: 4, recognized: 3, unknown: 1 }, can_confirm_route: false,
+        diagnostics: [{ code: 'duplicate_sequence', severity: 'error', sequence: 20, message: '工序号20重复出现，未自动合并或丢弃。' },
+          reboundWarning(20, internalRebind), reboundWarning(20, internalRebind), unknownDiagnostic],
+        differences: [{ sequence: 10, change: 'retained', before: '车削', after: '车削', operation: retained },
+          { sequence: 20, change: 'changed', before: '热处理', after: '车削', operation: rebound },
+          { sequence: 20, change: 'changed', before: '热处理', after: '检验', operation: rebound },
+          { sequence: 30, change: 'removed', before: '检验', after: null, operation: null },
+          { sequence: 40, change: 'added', before: null, after: '未知工序', operation: unclassified }] } }] });
+  const body = new FormData();
+  const answered = await fileContext.__wbRuntime.getModule('ProcessAPI.js').filePreview('route', 'import', body);
+  const expand = node => node == null || typeof node !== 'object' ? node : Array.isArray(node) ? node.map(expand)
+    : typeof node.type === 'function' ? expand(node.type(node.props)) : { ...node, props: { ...node.props, children: expand(node.props.children) } };
+  const all = (node, match) => node == null || typeof node !== 'object' ? [] : Array.isArray(node) ? node.flatMap(child => all(child, match))
+    : (match(node) ? [node] : []).concat(all(node.props.children, match));
+  const filePreview = fileContext.__wbRuntime.getModule('ProcessFilePreview.jsx');
+  const [routeTable, duplicateTable] = all(expand(filePreview.ProcessFilePreview({ data: answered.data, groups: [], onGroups() {}, disabled: false })),
+    node => node.type === 'table' && node.props['aria-label'] === '导入路线工序变化');
+  const cells = table => all(table, node => node.type === 'tr').slice(1).map(tr => all(tr, node => node.type === 'td').map(text));
+  assert.deepEqual(all(routeTable, node => node.type === 'th').map(text), ['工序号', '处理', '原工序', '导入后工序', '识别归属', '建议供应商', '周期（天）', '依据']);
+  assert.deepEqual(cells(routeTable),
+    [['10', '修改', '车削', '热处理', '外协', '热处理厂', '3.25', reboundBasis], ['20', '新增', '无', '热处理', '外协', '热处理厂', '3.25', basis]]);
+  assert.deepEqual(cells(duplicateTable), [['10', '保留', '车削', '车削', '自制', '—', '未填写', kept],
+    ['20', '修改', '热处理', '车削', '自制', '—', '未填写', internalBasis], ['20', '修改', '热处理', '检验', '自制', '—', '未填写', internalBasis],
+    ['30', '删除', '检验', '将删除', '—', '—', '—', '—'],
+    ['40', '新增', '无', '未知工序', '未归类', '—', '未填写', unknownBasis]]);
+  const duplicateKeys = all(duplicateTable, node => node.type === 'tr').slice(1).map(tr => tr.props.key);
+  assert(duplicateKeys.every(key => key != null) && new Set(duplicateKeys).size === 5, 'Each operation of a repeated sequence renders under its own React key');
+  console.log('PASS: prior adoption allows new preview, current and old receipts remain readable, revision consent and import counts have no permanent lock, file route summary shows merged-segment basis and cycle and every operation of a repeated sequence.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

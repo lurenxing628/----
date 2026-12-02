@@ -27,7 +27,7 @@ def seed(conn, count=1):
     conn.execute("UPDATE Suppliers SET status='active'")
     for index in range(count):
         code = f"PF-{index:04d}"
-        insert_row(conn, "Batches", dict(batch_id=code, part_no="P1", quantity=3, ready_status="yes", status="pending"))
+        insert_row(conn, "Batches", dict(batch_id=code, part_no="P1", quantity=3, ready_status="yes"))
         insert_row(conn, "BatchOperations", dict(op_code=code + "-1", batch_id=code, seq=1, op_type_id="OT1",
                    op_type_name="精加工", source="internal", setup_hours=0, unit_hours=0, machine_id="M1", operator_id="O1"))
     conn.commit()
@@ -53,7 +53,7 @@ def create_app(conn):
 
 @pytest.fixture(name="pf")
 def pf(schema_conn):
-    assert execution_ledger_contract_issues(schema_conn, structure=SchemaStructure(schema_conn)) == []
+    assert execution_ledger_contract_issues(SchemaStructure(schema_conn)) == []
     seed(schema_conn)
     client = create_app(schema_conn).test_client()
     client.conn = schema_conn

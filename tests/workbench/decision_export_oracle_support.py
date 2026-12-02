@@ -1,11 +1,32 @@
 """Independent expectations for decision exports, read only from public API fields.
 
-The field tables below are this oracle's own copy of the export contract; no product row writer is imported.
+The field tables below are this oracle's own copy of the export contract; no product row writer is imported. Only the
+shared vocabularies (the page's words, pinned to the page by the frontend term contract) come from the product.
 """
 
 import json
+from decimal import Decimal
 from urllib.parse import urlencode
 
+from core.models.objective import OBJECTIVE_SPECS
+from core.models.workbench_terms import (
+    BASELINE_KIND_LABELS,
+    BRIDGE_REFERENCE_KIND_LABELS,
+    CANDIDATE_STATUS_LABELS,
+    COMPARISON_MODE_LABELS,
+    DECODE_COST_KIND_LABELS,
+    DISPATCH_MODE_LABELS,
+    DISPATCH_RULE_LABELS,
+    EXECUTION_KIND_LABELS,
+    GRAPH_PROFILE_POLICY_LABELS,
+    OBJECTIVE_STATUS_LABELS,
+    PROCESS_FLAG_LABELS,
+    PROCESS_REASON_LABELS,
+    PROCESS_SCOPE_LABELS,
+    RESOURCE_VIEW_LABELS,
+    SEARCH_STAGE_LABELS,
+    SORT_STRATEGY_LABELS,
+)
 from tests.workbench.run_candidate_support import BASE
 
 UNIFIED_PROCESS_VERSION = "unified-optimization-process-v1"
@@ -116,13 +137,15 @@ def check_overview_export_rows(data, rows, fmt):
                     "所选方案编号": data["scope"]["selected_candidate_ref"],
                     "推荐方案编号": data["recommendation"]["candidate_ref"], "单位": definition["unit"],
                     "缺项说明": None if metric["reason"] is None else metric["reason"]["message"],
-                    "范围起点（含）": data["scope"]["range_start"], "范围终点（不含）": data["scope"]["range_end"],
+                    "范围起点（含）": data["scope"]["range_start"].replace("T", " "),
+                    "范围终点（不含）": data["scope"]["range_end"].replace("T", " "),
                     "数值": metric["value"], "已知小计": metric["known_subtotal"],
                     "基准数值": delta["reference_value"], "差值（候选减基准）": delta["value"]}
         if definition["unit"] == "%":
+            # 比例写成百分数：乘 100 后按十位小数取整、负零归 0，二进制浮点尾巴不进文件（4.4 / 8 写 55，不写 55.00000000000001）。
             for field in ("数值", "已知小计", "基准数值", "差值（候选减基准）"):
                 if expected[field] is not None:
-                    expected[field] *= 100
+                    expected[field] = round(expected[field] * 100, 10) or 0.0
         for field, value in expected.items():
             actual = row[field]
             if fmt == "xlsx" and type(value) in (int, float) and type(actual) not in (int, float):
@@ -142,14 +165,129 @@ def check_overview_export_rows(data, rows, fmt):
 def _process_export_common(document):
     data, meta = document["data"], document["meta"]
     scope, baseline = data["scope"], data["baseline"]
-    return dict(zip(PROCESS_EXPORT_COMMON, [data["run"]["run_ref"], data["capture_ref"], meta["snapshot_ref"], meta["as_of"],
-        data["recommendation"]["candidate_ref"], scope["selected_candidate_ref"], scope["comparison_mode"],
-        baseline["candidate_ref"] if baseline["kind"] == "candidate" else baseline["baseline_ref"], baseline["kind"],
-        scope["range_start"], scope["range_end"], scope["resource_view"], data["recommendation"]["recommendation_version"]]))
+    return dict(zip(PROCESS_EXPORT_COMMON, [data["run"]["run_ref"], data["capture_ref"], meta["snapshot_ref"],
+        _local_time(meta["as_of"]), data["recommendation"]["candidate_ref"], scope["selected_candidate_ref"],
+        COMPARISON_MODE_LABELS[scope["comparison_mode"]],
+        baseline["candidate_ref"] if baseline["kind"] == "candidate" else baseline["baseline_ref"], BASELINE_KIND_LABELS[baseline["kind"]],
+        _local_time(scope["range_start"]), _local_time(scope["range_end"]), RESOURCE_VIEW_LABELS[scope["resource_view"]],
+        data["recommendation"]["recommendation_version"]]))
 
 
-def _process_json(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+# The export's own writing, restated for the oracle: factory times with a space, yes/no as 是/否, numbers as their
+# shortest decimal, name lists joined by “、” (none is 无), and details as “项目：值” joined by “ · ” within one entry
+# and “；” between entries.
+def _local_time(value):
+    return None if value is None else value.replace("T", " ")
+
+
+def _yes_no(value):
+    return None if value is None else "是" if value else "否"
+
+
+def _number(value):
+    return str(value) if type(value) is int else format(Decimal(repr(value)).normalize(), "f")
+
+
+def _optional_number(value):
+    return "无" if value is None else _number(value)
+
+
+def _names(texts):
+    return "、".join(texts) or "无"
+
+
+def _detail(entries):
+    return "；".join(" · ".join(label + "：" + text for label, text in entry) for entry in entries) or "无"
+
+
+def _direction(name):
+    return OBJECTIVE_SPECS[name].process_label
+
+
+def _reason(code):
+    return None if code is None else PROCESS_REASON_LABELS[code]
+
+
+def _by_kind(values, labels, write):
+    return _names(labels[key] + " " + write(value) for key, value in values.items())
+
+
+def _dispatch_rule(token):
+    rule, _, horizon = token.partition(":k=")
+    return DISPATCH_RULE_LABELS[rule] + ("（交期视野 " + horizon + "）" if horizon else "")
+
+
+def _candidate_sources(candidates):
+    entries = []
+    for candidate in candidates:
+        origin, evidence, repair = candidate["origin"], candidate["search_evidence_ref"], candidate["origin"]["repair_decision"]
+        entry = [("候选编号", candidate["candidate_ref"]), ("候选名称", candidate["label"]),
+                 ("状态", CANDIDATE_STATUS_LABELS[candidate["status"]]),
+                 ("代表方向", _names(_direction(name) for name in candidate["representative_objectives"])),
+                 ("首次发现（毫秒）", _number(candidate["first_found_elapsed_ms"])),
+                 ("来源方向", _direction(origin["search_objective"])), ("来源阶段", SEARCH_STAGE_LABELS[origin["phase"]]),
+                 ("来源类型", SEARCH_STAGE_LABELS[origin["origin"]]), ("生成策略", SORT_STRATEGY_LABELS[origin["strategy"]]),
+                 ("派工方式", DISPATCH_MODE_LABELS[origin["dispatch_mode"]]), ("派工规则", _dispatch_rule(origin["dispatch_rule"])),
+                 ("修补决定", "无" if repair is None else "批次顺序 " + _names(repair["batch_order"]) + " / 工序顺序 "
+                  + _names(str(op_id) for op_id in repair["operation_order"]) + " / 资源改派 "
+                  + _names("工序 " + str(op_id) + " 设备 " + machine + " 人员 " + operator
+                           for op_id, machine, operator in repair["resource_overrides"])),
+                 ("计算请求编号", _number(origin["request_id"])), ("计算事件编号", _number(origin["source_event_ref"])),
+                 ("执行方式", EXECUTION_KIND_LABELS[origin["execution_kind"]])]
+        if "graph_ready_profile" in origin:
+            profile = origin["graph_ready_profile"]
+            entry += [("图档来源", SEARCH_STAGE_LABELS[profile["candidate_origin"]]), ("图档权重方案", profile["weight_profile_slug"]),
+                      ("图档生成方式", GRAPH_PROFILE_POLICY_LABELS[profile["candidate_policy"]]),
+                      ("图档格式版本", _number(profile["schema_version"])), ("图档方案上限", _number(profile["max_weight_profiles"]))]
+        entries.append(entry + [("证据排产编号", evidence["run_ref"]), ("证据来源事件编号", _optional_number(evidence["source_event_id"]))])
+    return _detail(entries)
+
+
+def _budget(budget):
+    return _detail([[
+        ("预算规则", budget["policy"]), ("计时来源", "共同计算计时"),
+        *((label, _number(budget[key])) for key, label in (
+            ("configured_seconds", "总计算预算（秒）"), ("elapsed_seconds", "实际用时（秒）"), ("remaining_seconds", "剩余预算（秒）"),
+            ("deadline_overrun_seconds", "超出预算（秒）"), ("actual_decoder_count", "真实排法计算次数"),
+            ("actual_decode_seconds", "排法计算用时（秒）"))),
+        ("各类计算次数", _by_kind(budget["decode_counts_by_kind"], DECODE_COST_KIND_LABELS, _number)),
+        ("各类计算用时样本（秒）", _by_kind(budget["cost_samples"], DECODE_COST_KIND_LABELS,
+                                       lambda samples: "，".join(_number(value) for value in samples) or "无")),
+        ("各类计算预估用时（秒）", _by_kind(budget["cost_estimates"], DECODE_COST_KIND_LABELS, _number)),
+        ("因预算未执行次数", _by_kind(budget["admission_skips"], PROCESS_REASON_LABELS, _number)),
+        *((label, _number(budget[key])) for key, label in (
+            ("action_count", "动作数"), ("new_decisions", "新排法决策"), ("reused_decisions", "复用已核验决策"))),
+        ("各阶段用时（秒）", _by_kind(budget["phase_elapsed_seconds"], SEARCH_STAGE_LABELS, _number)),
+        ("首个完整解（秒）", _optional_number(budget["first_complete_elapsed_seconds"])),
+        *((label, _number(budget[key])) for key, label in (
+            ("last_improvement_elapsed_seconds", "最后进展（秒）"), ("stalled_new_decisions", "无进展新决策数"),
+            ("stall_decision_limit", "无进展决策上限"), ("stall_seconds", "无进展时长上限（秒）"),
+            ("auxiliary_probe_limit", "辅助方向试探上限"))),
+        ("停止判断", "无" if budget["stop_reason"] is None else PROCESS_REASON_LABELS[budget["stop_reason"]]),
+    ]]) + ("；搜索动作列出完整方案评分改善的方向。一个动作只给发起方向计一次改善。"
+           "进步事件按评分改善的方向记录，同一部分安排范围内的改善也计入。")
+
+
+def _sampling(sampling):
+    return _detail([[
+        ("保存方式", sampling["policy"]), ("最多保留点数", _number(sampling["point_budget"])),
+        ("原进展事件数", _number(sampling["event_total_count"])), ("保留点数", _number(sampling["retained_point_count"])),
+        ("分段数", _number(sampling["bucket_count"])), ("分段宽度（毫秒）", _number(sampling["bucket_width_ms"])),
+        ("必留记录", _names(PROCESS_FLAG_LABELS[flag] for flag in sampling["mandatory"])),
+    ]])
+
+
+# How the export writes each saved field that people read; the other fields keep their saved value.
+_GOAL_CELLS = {"objective_status": OBJECTIVE_STATUS_LABELS.__getitem__, "minimum_opportunity": _yes_no, "has_gain": _yes_no,
+               "unavailable_reason": _reason, "budget_reason": _reason}
+_ACTION_CELLS = {"phase": SEARCH_STAGE_LABELS.__getitem__, "initial_construction": _yes_no, "skip_reason": _reason}
+_STAGE_CELLS = {"phase": SEARCH_STAGE_LABELS.__getitem__}
+_BRIDGE_CELLS = {"search_objective": _direction, "phase": SEARCH_STAGE_LABELS.__getitem__, "same_arrangement": _yes_no,
+                 "decoder_executed": _yes_no, "reference_kind": BRIDGE_REFERENCE_KIND_LABELS.__getitem__}
+
+
+def _cells(raw, fields, writers):
+    return {label: writers[key](raw[key]) if key in writers else raw[key] for key, label in fields}
 
 
 def _process_public_pages(client, path, query):
@@ -272,19 +410,19 @@ def process_export_expected(document, saved):
     groups["共同计算"].append({
         "record_kind": "run_process_summary",
         "过程版本": saved["process_version"],
-        "共同计时来源": "shared_monotonic",
+        "共同计时来源": "共同计算计时",
         "共同总耗时（毫秒）": saved["summary"]["elapsed_ms"],
         "首次完整解（毫秒）": saved["summary"]["first_complete_elapsed_ms"],
-        "停止原因": saved["stop_reason"],
-        "主目标": saved["primary_objective"],
-        "目标方向目录": _process_json(saved["target_objectives"]),
+        "停止原因": PROCESS_REASON_LABELS[saved["stop_reason"]],
+        "主目标": _direction(saved["primary_objective"]),
+        "目标方向目录": _names(_direction(name) for name in saved["target_objectives"]),
         "查看过程候选编号": candidate["candidate_ref"],
         "查看过程候选名称": candidate["label"],
         "查看过程来源事件编号": source_event["event_id"] if source_event is not None else None,
-        "共同候选来源目录": _process_json(saved["candidates"]),
-        "共同执行类型计数": _process_json(saved["counts"]["execution_counts"]),
-        "共同预算": _process_json({key: value for key, value in saved["budget"].items()
-                                 if key not in ("objectives", "objective_status")}),
+        "共同候选来源目录": _candidate_sources(saved["candidates"]),
+        "共同执行类型计数": _detail([[(EXECUTION_KIND_LABELS[kind], _number(count))
+                                    for kind, count in saved["counts"]["execution_counts"].items()]]),
+        "共同预算": _budget(saved["budget"]),
         **{label: saved["counts"][key] for key, label in PROCESS_EXPORT_COUNT_FIELDS},
     })
     for name in saved["target_objectives"]:
@@ -300,10 +438,10 @@ def process_export_expected(document, saved):
         groups["目标预算"].append({
             "record_kind": "objective_budget",
             **direction,
-            **{label: projected["budget"][key] for key, label in PROCESS_EXPORT_GOAL_FIELDS},
+            **_cells(projected["budget"], PROCESS_EXPORT_GOAL_FIELDS, _GOAL_CELLS),
             "首次真实评分改善（毫秒）": projected["summary"]["first_improvement_elapsed_ms"],
             "最后真实评分改善（毫秒）": projected["summary"]["last_improvement_elapsed_ms"],
-            "进步采样记录": _process_json(projected["progress"]["sampling"]),
+            "进步采样记录": _sampling(projected["progress"]["sampling"]),
         })
         score_units = {field["key"]: field["unit"] for field in objective["score_fields"]}
         for point in projected["progress"]["points"]:
@@ -313,13 +451,13 @@ def process_export_expected(document, saved):
                 "累计共同耗时（毫秒）": point["elapsed_ms"],
                 "档案条目编号": point["entry_id"],
                 "来源事件编号": point["source_event_id"],
-                "实际搜索方向": point["search_objective"],
-                "实际来源": point["origin"],
-                "阶段": point["phase"],
-                "已验证": point["verified"],
+                "实际搜索方向": _direction(point["search_objective"]),
+                "实际来源": SEARCH_STAGE_LABELS[point["origin"]],
+                "阶段": SEARCH_STAGE_LABELS[point["phase"]],
+                "已验证": _yes_no(point["verified"]),
                 "评价范围编号": point["scope_ref"],
                 "连续段": point["segment"],
-                "进步标记": _process_json(point["flags"]),
+                "进步标记": _names(PROCESS_FLAG_LABELS[flag] for flag in point["flags"]),
                 "业务主值": point["primary_value"],
                 **{label: point["score"][index] if index < len(point["score"]) else None
                    for index, label in enumerate(PROCESS_EXPORT_SCORE_FIELDS)},
@@ -332,29 +470,29 @@ def process_export_expected(document, saved):
             groups["搜索动作"].append({
                 "record_kind": "search_action",
                 **direction,
-                **{label: action[key] for key, label in PROCESS_EXPORT_ACTION_FIELDS},
-                "动作改善方向": _process_json(action["improved_objectives"]),
+                **_cells(action, PROCESS_EXPORT_ACTION_FIELDS, _ACTION_CELLS),
+                "动作改善方向": _names(_direction(name) for name in action["improved_objectives"]),
             })
         for stage in projected["stages"]:
             groups["搜索阶段"].append({
                 "record_kind": "stage",
                 **direction,
-                **{label: stage[key] for key, label in PROCESS_EXPORT_STAGE_FIELDS},
+                **_cells(stage, PROCESS_EXPORT_STAGE_FIELDS, _STAGE_CELLS),
             })
     scope_members = saved["scope_members"]
     for scope_ref, scope in saved["scopes"].items():
         groups["评价范围"].append({
             "record_kind": "score_scope",
             "评价范围编号": scope_ref,
-            "目标评价范围": scope["objective_scope"],
-            "评分分量已知": scope["components_known"],
-            "本次工序已排齐": scope["is_complete"],
+            "目标评价范围": PROCESS_SCOPE_LABELS[scope["objective_scope"]],
+            "评分分量已知": _yes_no(scope["components_known"]),
+            "本次工序已排齐": _yes_no(scope["is_complete"]),
             "已排工序成员数": scope["scheduled_operation_count"],
             "排齐批次成员数": scope["complete_batch_count"],
         })
         raw_scope = scope_members[scope_ref]
-        for kind, members in (("scheduled_operation", raw_scope["scheduled_operation_refs"]),
-                              ("complete_batch", raw_scope["complete_batch_refs"])):
+        for kind, members in (("已安排工序", raw_scope["scheduled_operation_refs"]),
+                              ("已排齐批次", raw_scope["complete_batch_refs"])):
             for index, member in enumerate(members, 1):
                 groups["范围成员"].append({
                     "record_kind": "scope_member",
@@ -366,14 +504,16 @@ def process_export_expected(document, saved):
     for bridge in saved["bridges"]:
         groups["真实桥接"].append({
             "record_kind": "bridge",
-            **{label: bridge[key] for key, label in PROCESS_EXPORT_BRIDGE_FIELDS},
+            **_cells(bridge, PROCESS_EXPORT_BRIDGE_FIELDS, _BRIDGE_CELLS),
         })
     return {title: [{**dict.fromkeys(PROCESS_EXPORT_HEADERS[title]), **common, **values} for values in rows]
             for title, rows in groups.items()}
 
 
 def check_process_export_sheet(sheet, expected, title):
-    """One process export worksheet equals ``expected``: header order, row count, and each cell's value and native type."""
+    """One process export worksheet equals ``expected``: header order, row count, and each cell's value and native type.
+
+    Yes/no cells are text (是 / 否), so a text cell is expected wherever the expected value is text."""
     headers = PROCESS_EXPORT_HEADERS[title]
     # Read-only rows stop at their last filled cell; max_col pads the rest with empty cells.
     rows = list(sheet.iter_rows(min_row=2, max_col=len(headers)))
@@ -384,8 +524,6 @@ def check_process_export_sheet(sheet, expected, title):
             value = values[header]
             if value is None:
                 equal = cell.value is None
-            elif type(value) is bool:
-                equal = cell.value is value and cell.data_type == "b"
             elif type(value) in (int, float):
                 # openpyxl writes numeric cells with sixteen significant digits.
                 equal = (type(cell.value) in (int, float) and cell.data_type == "n"

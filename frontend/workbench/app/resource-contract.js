@@ -1,5 +1,4 @@
-import T from './shared/network/transport.js';
-import { nonempty, failure } from './shared/contract/kit.js';
+import { nonempty, failure, parseDecimalText, sameNumText, sameTrimText, isBlankPySpace, hasSurroundingPySpace, sameRefSet, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 const nodes = {
@@ -37,24 +36,38 @@ const relations = {
 };
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 // 统一错误对象只有一种形状，由 shared/contract/kit.js 的 failure 构造。
-// 服务端说这次操作依据的资料已过期：需要用户刷新，不能静默复位后照旧重提。页面专属的过期码由调用方追加。
-const staleCodes = ['stale_write', 'snapshot_stale'];
+// 服务端说这次操作依据的资料已过期：需要用户刷新，不能静默复位后照旧重提。
+const staleCodes = ['stale_write', 'snapshot_stale', 'context_stale', 'calibration_source_changed', 'entity_not_found', 'downtime_cancelled'];
 // stale / fieldErrors 的调用方在还没有错误时会传 null；字段行的形状已在 transport.envelopeFailure 校验。
-const stale = (error, extraCodes = []) => !!error && (staleCodes.includes(error.code) || extraCodes.includes(error.code));
+const stale = error => !!error && staleCodes.includes(error.code);
 // 字段错误的唯一读取口径：后端 fields 与本地校验用同一套路径（从请求 input 算起、点号连接，不加 input. 前缀），
 // 一个路径对应页面上的一个输入框；rows 是统一错误对象的 fields 或本地拼好的同形行，同一文案只读一次。
 const fieldErrors = error => error && Array.isArray(error.fields) ? error.fields : [];
 const fieldMessages = (rows, path) => Array.from(new Set(rows.filter(row => row.path === path).map(row => row.message)));
-function blocked(context, kind, action, source) {
-  if (source !== 'production') return '当前不是生产数据，不能保存。';
-  if (!context || !nonempty(context.write_token)) return '还没读到可以保存的资料，请点「刷新最新资料」后重试。';
+// 后端每份写入上下文都带 capabilities 和 blocked_reasons（web/routes/workbench/write_context.py）；不带 action 的原因对所有动作生效。
+function actionReason(context, kind, action) {
   const name = kind + '.' + action;
-  // 后端每份写入上下文都带 capabilities 和 blocked_reasons（web/routes/workbench/write_context.py）；不带 action 的原因对所有动作生效。
   if (context.capabilities[name] !== true) {
     const reason = context.blocked_reasons.find(row => !row.action || row.action === name);
     return reason ? reason.message : '当前记录不允许此操作。';
   }
   return '';
+}
+// 列表行的写入上下文只有 capabilities 和 blocked_reasons，不带写令牌（policy_write_context）；
+// 点编辑或删除时弹窗会读这一条的详情拿写令牌，提交前再用 blocked 核对。
+function listBlocked(context, kind, action) {
+  return actionReason(context, kind, action);
+}
+function missingContext(context) {
+  return !context || !nonempty(context.write_token) ? '还没读到可以保存的资料，请点「刷新最新资料」后重试。' : '';
+}
+function blocked(context, kind, action) {
+  return missingContext(context) || actionReason(context, kind, action);
+}
+// 月历网格周一开头：后端按日期给出整月 days，每天带 weekday（0 = 周一）；首日前补空格，末尾补满一周。
+function monthGrid(days) {
+  const cells = Array(days[0].weekday).fill(null).concat(days);
+  return cells.concat(Array((7 - cells.length % 7) % 7).fill(null));
 }
 // 后端只产出各类资料自己的固定状态（core/models/workbench_resource_status.py，其余值直接报存储损坏）。
 function statusLabel(kind, status) {
@@ -95,6 +108,7 @@ function draft(kind, current, category = '') {
   const result = { business_code: current ? current.business_code : '', label: current ? current.label : '', fields: {}, relationships: {} };
   textFields[kind].forEach(key => { result.fields[key] = fields[key] == null ? '' : fields[key]; });
   if (kind === 'op_type' && !current) result.fields.category = category;
+  if (kind === 'op_type' && result.fields.category === 'internal') result.fields.default_merge_mode = '';
   if (statuses[kind]) result.fields.status = current ? current.status : '';
   if (kind === 'material') result.fields.stock_qty = fields.stock_qty == null ? '' : String(fields.stock_qty);
   if (kind === 'supplier') result.fields.default_days = fields.default_days == null ? '' : String(fields.default_days);
@@ -103,21 +117,106 @@ function draft(kind, current, category = '') {
     const value = current ? current.relationships[item.key] : null;
     result.relationships[item.key] = value === null ? (item.multiple ? [] : '') : value;
   });
+  // 人员技能区分“未登记”（skills_declared=false 且空数组）与“明确空集合”（skills_declared=true 且空数组）。
+  if (kind === 'operator') {
+    result.skillsDeclared = current ? Boolean(current.relationships.skills_declared) : false;
+  }
   return result;
 }
-function rebaseDraft(kind, value, before, after, category) {
-  const original = draft(kind, before, category), fresh = draft(kind, after, category);
-  ['business_code', 'label'].forEach(key => { if (value[key] !== original[key]) fresh[key] = value[key]; });
-  ['fields', 'relationships'].forEach(section => {
-    Object.keys(original[section]).forEach(key => {
-      if (JSON.stringify(value[section][key]) !== JSON.stringify(original[section][key])) fresh[section][key] = value[section][key];
-    });
-  });
-  return fresh;
+function relationSemantic(kind, value, item) {
+  const raw = value.relationships[item.key];
+  if (kind === 'operator' && item.key === 'skill_refs') {
+    return !value.skillsDeclared && (!Array.isArray(raw) || raw.length === 0) ? null : raw;
+  }
+  return raw;
 }
-function same(a, b) {
-  if (Array.isArray(a) && Array.isArray(b)) return JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort());
-  return a === b;
+function sameFieldKey(key, a, b) {
+  if (key === 'stock_qty' || key === 'default_days') return sameNumText(a, b);
+  if (key === 'status' || key === 'category' || key === 'default_merge_mode') return a === b;
+  return sameTrimText(a, b);
+}
+function sameRelation(kind, a, b, item) {
+  const va = relationSemantic(kind, a, item), vb = relationSemantic(kind, b, item);
+  return item.multiple ? sameRefSet(va, vb) : va === vb;
+}
+function sameDraft(kind, a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.business_code !== b.business_code || !sameTrimText(a.label, b.label)) return false;
+  const fieldKeys = Object.keys(b.fields).filter(key => !(kind === 'op_type' && key === 'default_merge_mode' && a.fields.category === 'internal' && b.fields.category === 'internal'));
+  if (fieldKeys.some(key => !sameFieldKey(key, a.fields[key], b.fields[key]))) return false;
+  return relations[kind].every(item => sameRelation(kind, a, b, item));
+}
+function rebaseDraft(kind, value, original, after, category) {
+  const fresh = draft(kind, after, category);
+  const labels = fieldLabels(kind, fresh.fields.category || category);
+  const flat = d => {
+    const out = { business_code: d.business_code, label: d.label };
+    Object.keys(d.fields).forEach(k => { out['f:' + k] = d.fields[k]; });
+    if (kind === 'op_type' && d.fields.category === 'internal') out['f:default_merge_mode'] = '';
+    relations[kind].forEach(item => { out['r:' + item.key] = relationSemantic(kind, d, item); });
+    return out;
+  };
+  const groupedFieldKeys = kind === 'material' ? new Set(['unit', 'stock_qty'])
+    : kind === 'op_type' ? new Set(['category', 'default_merge_mode']) : new Set();
+  const extraSpecs = [];
+  if (kind === 'material') {
+    extraSpecs.push({
+      keys: ['f:unit', 'f:stock_qty'],
+      label: '计量单位与当前库存',
+      same: (a, b) => sameTrimText(a['f:unit'], b['f:unit']) && sameNumText(a['f:stock_qty'], b['f:stock_qty'])
+    });
+  } else if (kind === 'op_type') {
+    if (fresh.fields.category === 'internal' && value.fields.category === original.fields.category) {
+      extraSpecs.push(
+        { key: 'f:category', label: '归属', kind: 'exact' },
+        { key: 'f:default_merge_mode', label: '默认周期规则', kind: 'exact', writable: false }
+      );
+    } else {
+      extraSpecs.push({
+        keys: ['f:category', 'f:default_merge_mode'],
+        label: '工种归属与默认周期规则',
+        same: (a, b) => a['f:category'] === b['f:category'] && a['f:default_merge_mode'] === b['f:default_merge_mode']
+      });
+    }
+  }
+  const specs = [
+    { key: 'business_code', label: codeLabel(kind), kind: 'exact', writable: !after },
+    { key: 'label', label: nameLabel(kind), kind: 'trim' },
+    ...Object.keys(fresh.fields)
+      .filter(k => !groupedFieldKeys.has(k))
+      .map(k => ({
+        key: 'f:' + k,
+        label: labels[k] || (k === 'status' ? '状态' : k),
+        kind: (k === 'stock_qty' || k === 'default_days') ? 'number'
+          : k === 'status' ? 'exact' : 'trim'
+      })),
+    ...extraSpecs,
+    ...relations[kind].map(item => ({
+      key: 'r:' + item.key, label: item.label, kind: item.multiple ? 'refSet' : 'exact'
+    }))
+  ];
+  const merged = reconcileDraft(flat(value), flat(original), flat(fresh), specs);
+  const next = {
+    business_code: merged.draft.business_code,
+    label: merged.draft.label,
+    fields: { ...fresh.fields },
+    relationships: { ...fresh.relationships }
+  };
+  Object.keys(fresh.fields).forEach(k => {
+    next.fields[k] = merged.draft['f:' + k];
+  });
+  if (kind === 'op_type' && next.fields.category === 'internal') {
+    next.fields.default_merge_mode = '';
+  }
+  relations[kind].forEach(item => {
+    const val = merged.draft['r:' + item.key];
+    next.relationships[item.key] = val === null ? (item.multiple ? [] : '') : val;
+  });
+  if (kind === 'operator') {
+    next.skillsDeclared = merged.draft['r:skill_refs'] !== null;
+  }
+  return { draft: next, baseline: fresh, conflicts: merged.conflicts, locked: merged.locked, notice: reconcileNotice(merged) };
 }
 function input(kind, value, original, category) {
   if (!own(textFields, kind)) throw failure('不支持这类资料的表单。');
@@ -125,25 +224,27 @@ function input(kind, value, original, category) {
   const result = {}, fields = {}, relationships = {};
   function bad(path, msg) { errors.push({ path, message: msg }); }
   if (create) {
-    result.business_code = value.business_code.trim();
-    if (!result.business_code) bad('business_code', '请填写编号。');
+    result.business_code = value.business_code;
+    if (isBlankPySpace(value.business_code)) bad('business_code', '请填写编号。');
+    else if (hasSurroundingPySpace(value.business_code)) bad('business_code', '编号不能有首尾空格，请重新输入。');
   }
-  if (create || value.label !== base.label) {
-    result.label = value.label.trim(); if (!result.label) bad('label', '请填写名称。');
+  if (create || !sameTrimText(value.label, base.label)) {
+    result.label = value.label.trim();
+    if (!result.label) bad('label', '请填写名称。');
   }
   const writable = textFields[kind].concat(statuses[kind] ? ['status'] : [],
     kind === 'material' ? ['stock_qty'] : kind === 'supplier' ? ['default_days'] : []);
   writable.filter(key => own(value.fields, key) && (key !== 'default_merge_mode' || ['external', 'both'].includes(value.fields.category))).forEach(key => {
     const v = value.fields[key];
-    if (!create && same(v, base.fields[key])) return;
+    if (!create && sameFieldKey(key, v, base.fields[key])) return;
     if (key === 'stock_qty' || key === 'default_days') {
-      if (typeof v === 'string' && v.trim() === '') {
+      if (v == null || (typeof v === 'string' && v.trim() === '')) {
         if (key === 'default_days' || !create) bad('fields.' + key, key === 'stock_qty' ? '库存不能清除；原值未知时可以不改。' : '请填写默认周期。');
         return;
       }
-      // 只把输入转成数；值域由后端校验，422 带字段路径标红。
-      const n = Number(v);
-      if (!Number.isFinite(n)) bad('fields.' + key, key === 'stock_qty' ? '请填写有效的库存数量。' : '请填写有效的周期天数。');
+      // 只把十进制输入转成数；值域由后端校验，422 带字段路径标红。
+      const n = parseDecimalText(v);
+      if (n === null) bad('fields.' + key, key === 'stock_qty' ? '请填写有效的库存数量。' : '请填写有效的周期天数。');
       else fields[key] = n;
     } else if (key === 'status') {
       if (v === '') bad('fields.status', '请明确选择状态。');
@@ -160,45 +261,34 @@ function input(kind, value, original, category) {
   });
   relations[kind].forEach(item => {
     const v = value.relationships[item.key];
-    if (!create && same(v, base.relationships[item.key])) return;
-    if (item.multiple) relationships[item.key] = v;
-    else if (!create || v) relationships[item.key] = v === '' ? null : v;
+    if (!create && sameRelation(kind, value, base, item)) return;
+    if (item.multiple) {
+      if (create && kind === 'operator' && item.key === 'skill_refs' && !value.skillsDeclared && v.length === 0) return;
+      relationships[item.key] = v;
+    } else if (!create || v) relationships[item.key] = v === '' ? null : v;
   });
   if (Object.keys(fields).length) result.fields = fields;
   if (kind !== 'material' && Object.keys(relationships).length) result.relationships = relationships;
   if (errors.length) throw failure('请核对标红的项。', { fields: errors });
   return result;
 }
-// 失败已由 transport 抛出统一错误，这里只区分已完成的回执与仍待确认的结果。
-function receipt(result) {
-  if (!result || result.ok !== true || result.state === 'not_observed') return 'pending';
-  // 命令结果已由 resource-api.js 的 terminal() 校验回执编号与 data。
-  return ['committed', 'unchanged', 'partial'].includes(result.result) ? 'terminal' : 'pending';
-}
-// 只在命令已完成（receipt() 判为 terminal，data 已校验为对象）后调用；个人日历等命令不回 entity_ref，沿用意图里的记录编号。
+// 只在命令已完成（commandReceipt 校验通过，data 已定型为对象）后调用；个人日历等命令不回 entity_ref，沿用意图里的记录编号。
 function resultRef(result, fallback) {
   return result.data.entity_ref || fallback;
 }
-// 批量删除回执带 deleted_count 与逐条 rows；其他回执没有删除记录，给空数组。只在 receipt() 判为 terminal 后调用。
+// 批量删除回执带 deleted_count 与逐条 rows；其他回执没有删除记录，给空数组。只在命令完成后调用。
 function removedRefs(result) {
   return own(result.data, 'deleted_count') ? result.data.rows.map(row => row.entity_ref) : [];
 }
-// category keeps the source list; the entity's category belongs to input.fields.
-function createIntent(kind, action, ref, input, listCategory) {
-  return {
-    kind, action, ref, request_key: T.requestKey('resource'), input, category: listCategory,
-    ...(kind === 'batch' && action === 'operation_update' ? { operation_ref: input.operation_ref } : {})
-  };
-}
 const APSResourceContract = {
-  nodes, statuses, relations, own, blocked,
+  nodes, statuses, relations, own, missingContext, blocked, listBlocked, monthGrid,
   stale, fieldErrors, fieldMessages, statusLabel, resourceName, codeLabel, nameLabel, fieldLabels, fieldValue,
-  draft, rebaseDraft, input, receipt, resultRef, removedRefs, createIntent
+  draft, sameDraft, rebaseDraft, input, resultRef, removedRefs
 };
 export {
   APSResourceContract,
-  nodes, statuses, relations, own, blocked,
+  nodes, statuses, relations, own, missingContext, blocked, listBlocked, monthGrid,
   stale, fieldErrors, fieldMessages, statusLabel, resourceName, codeLabel, nameLabel, fieldLabels, fieldValue,
-  draft, rebaseDraft, input, receipt, resultRef, removedRefs, createIntent
+  draft, sameDraft, rebaseDraft, input, resultRef, removedRefs
 };
 export default APSResourceContract;

@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import F from './WorkbenchFormat.js';
-import M from './PlanGanttModel.js';
+import { instant } from './PointGanttModel.js';
 import A from './DecisionHistoryAPI.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
@@ -15,14 +15,16 @@ function missingText(metric, definition) {
   const partial = metric.known_count > 0 && known(metric.known_subtotal) ? '已知 ' + A.numberText(metric.known_subtotal, metric.unit, definition.precision) + '，另有 ' + metric.unknown_count + ' ' + member + '待确认' : metric.unknown_count > 0 ? metric.unknown_count + ' ' + member + '待确认' : '';
   return [state, metric.reason && metric.reason.message, partial].filter(Boolean).join('；');
 }
-function pointText(point, metricKey, definition) {
+function pointText(point, metricKey, definition, entry) {
   const metric = point.metrics[metricKey], resourceWindow = point.resource_window;
+  const baseline = A.comparisonBaselineLabel(metric, entry.source_kind);
   return point.label + '；' + (point.occurred_at === null ? '发生时间未记录' : F.dateTime(point.occurred_at, { seconds: true, fractions: true }))
     + '；' + (point.scope.batch_count === null ? '批次数待确认' : '共 ' + F.number(point.scope.batch_count, { digits: 0 }) + ' 批')
     + '；' + (point.scope.operation_count === null ? '工序数待确认' : F.number(point.scope.operation_count, { digits: 0 }) + ' 道工序')
     + '；' + definition.label + '：' + valueText(metric, definition)
+    + (baseline ? '；对照基准：' + baseline : '')
     + (!hasValue(metric) ? '；' + missingText(metric, definition) : metric.unknown_count > 0 ? '；' + metric.unknown_count + ' 项待确认' : '')
-    + (A.windowMetric(definition) && resourceWindow.start !== null && resourceWindow.end !== null ? '；统计时间：' + F.dateTime(resourceWindow.start) + ' 至 ' + F.dateTime(resourceWindow.end) + '（不含结束）' : '')
+    + (A.windowMetric(definition) ? '；统计时间：' + F.dateTime(resourceWindow.start) + ' 至 ' + F.dateTime(resourceWindow.end) + '（不含结束）' : '')
     + (point.range_changed ? '；业务范围或资源窗口变化' : '');
 }
 function valueDomain(values, integer) {
@@ -35,9 +37,9 @@ function prepare(data, metricKey) {
   const entries = new Map(data.entries.map(entry => [entry.entry_ref, entry])), indexes = new Map(), labels = new Map(), units = new Map();
   const plotted = [], missing = [], untimed = [], untimedPrefix = [0], changedPrefix = [0], missingPrefix = [0];
   points.forEach((point, index) => {
-    const metric = point.metrics[metricKey], timed = known(M.instant(point.occurred_at)), value = hasValue(metric);
+    const metric = point.metrics[metricKey], timed = known(instant(point.occurred_at)), value = hasValue(metric);
     indexes.set(point.entry_ref, index);
-    labels.set(point.entry_ref, pointText(point, metricKey, definition));
+    labels.set(point.entry_ref, pointText(point, metricKey, definition, entries.get(point.entry_ref)));
     untimedPrefix.push(untimedPrefix[index] + Number(!timed));
     changedPrefix.push(changedPrefix[index] + Number(index > 0 && !A.sameMetricDefinition(points[index - 1].metrics[metricKey], metric)));
     missingPrefix.push(missingPrefix[index] + Number(!value));
@@ -70,6 +72,7 @@ function Chart({ data, metricKey, selectedEntryRef, onSelect, busy = false, miss
   const id = React.useId(), prepared = React.useMemo(() => prepare(data, metricKey), [data, metricKey]);
   const { points, definition, entries, indexes, labels, plotted, missing, untimed, series, hasGaps } = prepared;
   const selectedIndex = indexes.get(selectedEntryRef) ?? -1, selected = points[selectedIndex];
+  const selectedBaseline = selected ? A.comparisonBaselineLabel(selected.metrics[metricKey], entries.get(selected.entry_ref).source_kind) : null;
   function choose(index, reveal = false) { if (!busy && points[index]) onSelect(entries.get(points[index].entry_ref), reveal); }
   function keyboard(event) {
     if (event.defaultPrevented || busy || !points.length || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -103,7 +106,7 @@ function Chart({ data, metricKey, selectedEntryRef, onSelect, busy = false, miss
         </div>;
       })}
       {plotted.length === 0 && <p className="dh-chart-note">本页没有可绘制的数值</p>}{hasGaps && <p className="dh-chart-note">虚线跨过待确认记录。</p>}
-      <div className="dh-chart-selected" id={id + '-selected'} aria-live="polite">{selected ? <><div><small className="dh-muted">当前记录</small><strong>{selected.label}</strong><p className="dh-note">{selected.occurred_at === null ? '发生时间未记录' : F.dateTime(selected.occurred_at, { seconds: true, fractions: true })} · {selected.scope.batch_count === null ? '批次数待确认' : F.number(selected.scope.batch_count, { digits: 0 }) + ' 批'} / {selected.scope.operation_count === null ? '工序数待确认' : F.number(selected.scope.operation_count, { digits: 0 }) + ' 道工序'}</p></div><strong className="dh-chart-selected-value">{definition.label}：{valueText(selected.metrics[metricKey], definition)}</strong>{!hasValue(selected.metrics[metricKey]) && <p className="dh-chart-selected-reason">{missingText(selected.metrics[metricKey], definition)}</p>}</> : <p className="dh-note">选择记录查看结果。</p>}</div>
+      <div className="dh-chart-selected" id={id + '-selected'} aria-live="polite">{selected ? <><div><small className="dh-muted">当前记录</small><strong>{selected.label}</strong><p className="dh-note">{selected.occurred_at === null ? '发生时间未记录' : F.dateTime(selected.occurred_at, { seconds: true, fractions: true })} · {selected.scope.batch_count === null ? '批次数待确认' : F.number(selected.scope.batch_count, { digits: 0 }) + ' 批'} / {selected.scope.operation_count === null ? '工序数待确认' : F.number(selected.scope.operation_count, { digits: 0 }) + ' 道工序'}</p>{selectedBaseline && <p className="dh-note">{'对照基准：' + selectedBaseline}</p>}</div><strong className="dh-chart-selected-value">{definition.label}：{valueText(selected.metrics[metricKey], definition)}</strong>{!hasValue(selected.metrics[metricKey]) && <p className="dh-chart-selected-reason">{missingText(selected.metrics[metricKey], definition)}</p>}</> : <p className="dh-note">选择记录查看结果。</p>}</div>
       {missing.length > 0 && <details className="dh-chart-missing" open={missingOpen} onToggle={event => onMissingToggle && onMissingToggle(event.currentTarget.open)}><summary>另外 {missing.length} 条结果待确认／不适用</summary><div className="dh-chart-missing-list">{missing.map(point => <button type="button" className="dh-chart-missing-entry" key={point.entry_ref} data-dh-chart-choice={point.entry_ref} data-entry-ref={point.entry_ref} aria-pressed={point.entry_ref === selectedEntryRef} disabled={busy} title={labels.get(point.entry_ref)} onClick={() => choose(indexes.get(point.entry_ref), true)}><span>{point.label}<small>{point.occurred_at === null ? '发生时间未记录' : F.dateTime(point.occurred_at, { seconds: true, fractions: true })}</small></span><span>{definition.label}：{valueText(point.metrics[metricKey], definition)}<small>{missingText(point.metrics[metricKey], definition)}</small></span><span>查看</span></button>)}</div></details>}
       {untimed.length > 0 && <section className="dh-chart-untimed" aria-label="发生时间未记录的历史条目"><h4>发生时间未记录</h4><div className="dh-chart-missing-list">{untimed.map(point => <button type="button" className="dh-chart-missing-entry" key={point.entry_ref} data-dh-chart-choice={point.entry_ref} data-entry-ref={point.entry_ref} aria-pressed={point.entry_ref === selectedEntryRef} disabled={busy} title={labels.get(point.entry_ref)} onClick={() => choose(indexes.get(point.entry_ref), true)}><span>{point.label}<small>发生时间未记录</small></span><span>{definition.label}：{valueText(point.metrics[metricKey], definition)}</span><span>查看</span></button>)}</div></section>}
       <p className="wb-visually-hidden" id={id + '-keys'}>方向键切换记录，Home / End 选择首末条，Enter 查看当前记录。</p>

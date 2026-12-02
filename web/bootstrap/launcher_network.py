@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import ipaddress
 import logging
-from typing import List, Optional
+import urllib.request
+from typing import Any, List, Optional, Union
 
 from .launcher_observability import launcher_log_warning
+
+_LOCAL_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def urlopen_local(url_or_request: Union[str, urllib.request.Request], *, timeout: float) -> Any:
+    """直连本机回环 HTTP 端点，显式绕过系统代理，与 aps-launcher.ps1 ($request.Proxy = $null) 对齐。"""
+    return _LOCAL_HTTP_OPENER.open(url_or_request, timeout=timeout)
 
 
 def pick_bind_host(raw_host: Optional[str], *, logger: logging.Logger) -> str:

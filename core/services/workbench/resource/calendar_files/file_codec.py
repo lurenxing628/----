@@ -1,7 +1,7 @@
 """严格解析日历文件。空格子表示不修改，转义空值表示明确清除。
 
-文本日期与批次导入采用相同的年月日格式。Excel 原生 datetime 的既有政策不同：
-日历只接受午夜，批次导入取日期部分；这里保留日历的拒绝规则，不静默截去时间。
+文本日期与批次导入采用相同的年月日格式；Excel 原生日期时间格两处均只接受午夜零点，
+不静默截去时间。
 """
 
 import re
@@ -15,36 +15,29 @@ from core.models.workbench_calendar_file import (
     public_columns,
 )
 from core.models.workbench_table_descriptor import extra_sheet_notice
-from core.services.workbench.facts.file_source import source_rows
+from core.services.common.excel_cell_values import ClockWithHiddenDate, PartialClock
+from core.services.common.excel_validators import parse_spreadsheet_date_cell
+from core.services.workbench.facts.file_source import has_extra_columns, source_rows
 
 NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
-DATE_TEXT = re.compile(r"([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})\Z")
 
 
 def file_error(message, row=1, field="file"):
     return ValidationError(message, field=field, details={"row": row})
 
 
-def read_date(value, field="date"):
+def read_date(value, field="date") -> date:
     """接受文本日期与 Excel 日期格子；带时间的文本一律拒绝，不做截断。"""
-    if type(value) is datetime:
-        if value.time() != time(0, 0):
-            raise ValidationError("日期里不能带时间，请只填年月日。", field=field)
-        return value.date().isoformat()
-    if type(value) is date:
-        return value.isoformat()
-    if type(value) is not str:
-        raise ValidationError("日期必须填成 2026-10-01 这样的年月日。", field=field)
-    text = value.strip()
-    if "T" in text or " " in text:
+    parsed_date, error = parse_spreadsheet_date_cell(value)
+    if parsed_date is not None:
+        return parsed_date
+    if error == "has_time":
         raise ValidationError("日期里不能带时间，请只填年月日。", field=field)
-    matched = DATE_TEXT.match(text)
-    if matched is None:
+    if error == "nonexistent_date":
+        raise ValidationError("这个日期不存在，请核对年月日。", field=field)
+    if error == "bad_format" or (error is None and type(value) is str):
         raise ValidationError("日期必须填成 2026-10-01 或 2026/10/1 这样的年月日。", field=field)
-    try:
-        return date(int(matched.group(1)), int(matched.group(2)), int(matched.group(3))).isoformat()
-    except ValueError as exc:
-        raise ValidationError("这个日期不存在，请核对年月日。", field=field) from exc
+    raise ValidationError("日期必须填成 2026-10-01 这样的年月日。", field=field)
 
 
 def read_clock(value, field="clock"):
@@ -58,8 +51,10 @@ def read_clock(value, field="clock"):
     秒和微秒非零一律拒绝，不做截断（"分钟到分为止"是既有合同）；带日期的格子也拒绝，
     悄悄丢掉用户填的日期属于静默改值。
     """
-    if type(value) is datetime:
-        raise ValidationError("这一格里带了日期，班次起止只填时刻，比如 08:00。", field=field)
+    if type(value) is datetime or isinstance(value, ClockWithHiddenDate):
+        raise ValidationError("这一格里带了日期，班次起止只填时刻（如 08:00，次日零点请填纯 00:00）。", field=field)
+    if isinstance(value, PartialClock):
+        raise ValidationError("时刻格式必须同时显示小时和分钟（如 08:00），请调整单元格格式。", field=field)
     if type(value) is time:
         if value.second or value.microsecond:
             raise ValidationError("时刻只到分钟，请把秒去掉。", field=field)
@@ -70,10 +65,10 @@ def read_clock(value, field="clock"):
 
 
 def read_number(value, field):
-    if type(value) is bool:
-        raise ValidationError("这一项必须填数字。", field=field)
+    if type(value) is float:
+        return value
     try:
-        if type(value) in (int, float):
+        if type(value) is int:
             return float(value)
         if type(value) is str and NUMBER.match(value.strip()) is not None:
             return float(value.strip())
@@ -109,7 +104,7 @@ def _decode(value, fmt):
 
 def _parse(number, values, errors, fields, fmt, readonly):
     parsed, issues = {}, []
-    if len(values) > len(fields) and any(v is not None and v != "" for v in values[len(fields):]):
+    if has_extra_columns(values, errors, len(fields)):
         issues.append({"row": number, "field": "columns", "code": "invalid_input",
                        "message": "这一行的列数比表头多，多出来的内容没有导入。请删掉多余的列。"})
     for index, field in enumerate(fields):

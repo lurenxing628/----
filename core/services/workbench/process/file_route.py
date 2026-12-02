@@ -1,106 +1,60 @@
 """Atomic route-file domain operations, subordinate to the file coordinator.
 
-preview_rows consumes decoded rows and an explicit ProcessFactScope from the caller's
-read snapshot. The coordinator binds the retained source, scope, target and all facts,
-then compares the entire AtomicActionPreview document again under BEGIN IMMEDIATE
-before calling apply_rows. Private row data carries only the selected write inputs.
-Neither method owns the caller's commit, receipt, file token or public stage DTO.
-Affected part refs include unchanged rows for the coordinator's read refresh.
+preview_rows consumes admitted route-file rows and an explicit ProcessFactScope inside the coordinator's
+read snapshot, planning every route a row saves, and hands each row over with its plan. The
+coordinator binds the retained source, scope, target and the facts the preview read, then compares
+the entire AtomicActionPreview document again under its outer BEGIN IMMEDIATE transaction before
+calling apply_rows with the rows and plans of that second preview. Neither method owns the caller's
+transaction, receipt, file token or public stage DTO. Affected part refs include unchanged rows for
+the coordinator's read refresh.
 """
 
-from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.process.workflow_state import record_confirmation
+from typing import List, Optional
+
 from data.repositories.part_repo import PartRepository
 
-from .file_route_preview import RouteFilePreview
-from .group_defaults import default_suppliers
-from .part_actions import WorkbenchProcessPartActionService
-from .route_apply import apply_route, discard_groups
+from .file_route_preview import RouteFilePreview, RouteFileRow
+from .part_actions import new_part
+from .route_plan import RoutePlan, apply_route_plan, confirm_route_plan
 from .scope import ProcessFactScope
 
 
 class ProcessRouteFileOperations:
-    def __init__(self, conn, logger):
-        self.conn, self.logger = conn, logger
+    def __init__(self, conn):
+        self.conn = conn
 
-    def preview_rows(self, decoded_rows, scope: ProcessFactScope, target_ref):
-        if not self.conn.in_transaction:
-            raise RuntimeError("路线文件预检必须在调用方的完整事实快照事务中执行。")
-        preview = RouteFilePreview(self.logger, scope, target_ref)
-        rows = [preview.row(source) for source in decoded_rows]
-        extra = {"affected_groups": preview.affected_groups(rows), "zero_review_required": False}
-        active_facts = preview.facts
-        self.parts = active_facts.parts
-        self.current_identities = active_facts.identities
-        self.references = active_facts.references
-        return rows, extra
+    def preview_rows(self, file_rows: List[RouteFileRow], scope: ProcessFactScope, target_ref):
+        """The rows, the public extra, the referenced shared-dictionary subset (``None`` when no route is saved) and
+        what ``apply_rows`` writes: each row with the plan of the new route it saves, ``None`` for a row saving none.
+        A file that saves no new route depends on its parts' closure only."""
+        preview = RouteFilePreview(scope, target_ref)
+        planned = [preview.row(file_row) for file_row in file_rows]
+        plans = [plan for _row, plan in planned if plan is not None]
+        extra = {"affected_groups": preview.affected_groups(plans), "zero_review_required": False}
+        return [row for row, _plan in planned], extra, preview.shared_references(plans), planned
 
-    def apply_rows(self, rows, *, confirmed_at):
-        """Every row whose route is saved is confirmed with ``confirmed_at``, the command's one stamp."""
-        if not self.conn.in_transaction:
-            raise RuntimeError("路线文件保存必须在外层BEGIN IMMEDIATE事务中执行。")
-        creator = WorkbenchProcessPartActionService(self.conn, self.logger)
-        self.creations = {
-            row["row"]: creator.prepare_create(
-                row["input"],
-                parts=self.parts,
-                route_parsed="yes" if row["related"]["route"] is not None else "no",
-            )
-            for row in rows
-            if row["action"] == "create"
-        }
-        catalog = None
-
-        def default_catalog():
-            nonlocal catalog
-            if catalog is None:
-                catalog = default_suppliers(self.references)
-            return catalog
-
+    def apply_rows(self, planned, *, confirmed_at):
+        """Write each ``planned`` row with its plan (``RouteFilePreview.row``); every row whose route is saved is
+        confirmed with ``confirmed_at``, the command's one stamp. A row that creates a part names a number the preview
+        found among none of the closure's parts."""
         results, affected_refs = [], set()
-        for row in rows:
-            result = self._apply_row(row, default_catalog, creator, confirmed_at)
+        for row, plan in planned:
+            result = self._apply_row(row, plan, confirmed_at)
             results.append(result)
             affected_refs.add(result["entity_ref"])
         return results, sorted(affected_refs)
 
-    def _apply_row(self, row, default_catalog_reader, creator, confirmed_at):
-        route = row["related"]["route"]
+    def _apply_row(self, row, plan: Optional[RoutePlan], confirmed_at):
         fields = {}
         if row["action"] == "create":
-            if route is None:
-                outcome = creator.apply_create(self.creations[row["row"]])
-                return {
-                    "row": row["row"],
-                    "result": "committed",
-                    "entity_ref": outcome.data["entity_ref"],
-                    "business_code": row["business_code"],
-                }
-            PartRepository(self.conn).create(self.creations[row["row"]])
-            part = {"part_no": row["business_code"], "route_raw": row["after"]["route_raw"], "route_parsed": "yes"}
-            operations = []
+            part = new_part(row["input"], route_parsed="no" if plan is None else "yes")
+            ref = PartRepository(self.conn).create(part)
         else:
             ref = row["entity_ref"]
-            part, operations = row["expected"]["part"], row["expected"]["operations"]
             fields = self._text_fields(row)
-        if route is not None:
-            discard_groups(self.conn, row["business_code"], row["related"]["affected_groups"])
-            apply_route(
-                self.conn,
-                part,
-                operations,
-                route,
-                self.current_identities,
-                part_updates=fields,
-                discarded_groups=bool(row["related"]["affected_groups"]),
-                default_catalog_reader=default_catalog_reader,
-            )
-            try:
-                ref = record_confirmation(self.conn, row["business_code"], "route", confirmed_at=confirmed_at)
-            except RuntimeError as exc:
-                raise WorkbenchCommandRejected(
-                    "storage_failure", "工艺确认流程没有建立，这次没有保存零件。请刷新重试；仍不行请联系维护人员。", 500
-                ) from exc
+        if plan is not None:
+            apply_route_plan(self.conn, row["business_code"], plan, part_fields=fields)
+            confirm_route_plan(self.conn, row["business_code"], plan, confirmed_at=confirmed_at)
         elif fields:
             PartRepository(self.conn).update(row["business_code"], fields)
         return {

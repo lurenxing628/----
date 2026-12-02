@@ -9,7 +9,6 @@ import sys
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 import webbrowser
 from contextlib import closing
@@ -47,6 +46,7 @@ from web.bootstrap.launcher_endpoint_result import (  # noqa: E402
 )
 from web.bootstrap.launcher_health import probe_runtime_health_result  # noqa: E402
 from web.bootstrap.launcher_lock_result import LOCK_STATUS_MISSING, read_runtime_lock_result_from_path  # noqa: E402
+from web.bootstrap.launcher_network import urlopen_local  # noqa: E402
 from web.bootstrap.launcher_paths import resolve_runtime_state_paths, runtime_lock_path  # noqa: E402
 from web.bootstrap.launcher_runtime_lock import is_runtime_lock_active, runtime_lock_mutation_guard  # noqa: E402
 from web.bootstrap.sample_http import BASE, SampleClient, SampleProgress  # noqa: E402
@@ -54,7 +54,7 @@ from web.bootstrap.sample_injection import SampleInjector  # noqa: E402
 
 _SYSTEM_METADATA_TABLES = frozenset({
     "sqlite_sequence", "SchemaVersion", "ScheduleConfig", "OperationLogs", "SystemJobState",
-    "WorkbenchSourceRevisions", "WorkbenchPlanIdentityClock", "WorkbenchExecutionLedgerClock",
+    "WorkbenchSourceRevisions", "WorkbenchExecutionLedgerClock",
 })
 _TERMINAL_RUN_STATES = ("complete", "partial", "failed", "cancelled", "interrupted")
 _STALE_STATE_KEYS = ("host_path", "port_path", "db_path", "contract_path", "error_path")
@@ -83,7 +83,7 @@ def _clean_stale_runtime_state_files(paths: Dict[str, str]) -> None:
                 f"Detected active or ambiguous APS runtime lock ({lock_path}, status={lock_res.status}); refusing to remove runtime contract files or start a concurrent instance."
             )
         for key in _STALE_STATE_KEYS:
-            remove_fixed_file(paths[key], missing_ok=True, allow_symlink=False)
+            remove_fixed_file(paths[key], missing_ok=True)
 
 
 def _verify_live_repo_instance(repo_root: Path, target_db_path: str, timeout_s: float = 2.0) -> Optional[Dict[str, Any]]:
@@ -327,12 +327,12 @@ def _seed_and_schedule(base_url: str, wait_seconds: int) -> Dict[str, Any]:
     if run["state"] not in ("complete", "partial"):
         raise RuntimeError(f"Scheduling run {run_ref} did not complete: {run}")
     catalog = client.get(BASE + "/scheduling/runs/" + run_ref + "/candidates?size=50")
-    complete = [row for row in catalog["candidates"] if row["status"] == "completed" and row["completeness"] == "complete"]
+    complete = [row for row in catalog["candidates"] if row["status"] == "completed"]
     if not complete:
         raise RuntimeError(f"Scheduling run {run_ref} produced no complete candidate: {catalog}")
     candidate_ref = str(complete[0]["candidate_ref"])
     adopt_preview = client.post(BASE + "/scheduling/candidates/" + candidate_ref + "/adopt-preview", {})["data"]
-    if adopt_preview["validation"]["can_adopt"] is not True or adopt_preview["scope_complete"] is not True:
+    if adopt_preview["validation"]["can_adopt"] is not True:
         raise RuntimeError(f"Candidate {candidate_ref} failed adopt-preview: {adopt_preview['validation']}")
     receipt = client.command(BASE + "/scheduling/candidates/" + candidate_ref + "/adopt", adopt_preview["write_context"], {"confirm": True, "reason": "ROUTEDEMO 隔离库样例重跑", "declared_operator": "route_demo"})
     official_plan = receipt["data"]["official_plan"]
@@ -341,7 +341,7 @@ def _seed_and_schedule(base_url: str, wait_seconds: int) -> Dict[str, Any]:
 
 def _read_json(url: str) -> Dict[str, Any]:
     try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
+        with urlopen_local(url, timeout=10) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, ValueError) as exc:
         raise RuntimeError(f"Failed to read workbench plan API: {exc}") from exc
@@ -359,9 +359,9 @@ def _read_existing_plan(base_url: str, expected_version: Optional[int] = None) -
     version = plan.get("version")
     if type(version) is not int or version <= 0 or (expected_version is not None and version != expected_version):
         raise RuntimeError("Latest service plan version does not match the requested version; refusing substitution.")
-    plan_ref, caps = plan.get("plan_ref"), plan.get("capabilities")
-    if not isinstance(plan_ref, str) or not plan_ref or not isinstance(caps, dict) or caps.get("view") is not True:
-        raise RuntimeError("Latest official plan cannot be viewed; its identity or details are unavailable.")
+    plan_ref = plan.get("plan_ref")
+    if not isinstance(plan_ref, str) or not plan_ref:
+        raise RuntimeError("Latest official plan has no plan identity; refusing substitution.")
     workspace = _read_json(base_url + "/api/workbench/v1/plans/" + urllib.parse.quote(plan_ref, safe="") + "/workspace")
     selected = workspace.get("plan")
     if not isinstance(selected, dict) or selected.get("plan_ref") != plan_ref or selected.get("version") != version or selected.get("kind") != "official":

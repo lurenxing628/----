@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -15,9 +16,8 @@ from flask import Blueprint
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_run_history import RunHistoryScope
 from core.models.workbench_run_receipt import FailedReceipt
-from core.services.workbench.facts.decision_read_models import decode_model
 from core.services.workbench.run.history import WorkbenchRunHistoryQueryService
-from core.services.workbench.run.terminal import record_terminal_without_results
+from core.services.workbench.run.terminal import prepare_terminal_without_results, record_terminal_without_results
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.refs import new_ref
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
@@ -34,15 +34,17 @@ def test_full_flask_app_actual_engine_run_and_only_temporary_sqlite(history_case
     ref, token = case.intent()
     runner = service(case.conn, clock=lambda: datetime(2026, 9, 10, 12, 0, 0, 50000))
     accepted = runner.accept(ref, token, "run-request-00000001")
-    assert accepted["data"]["accepted_at"] == "2026-09-10T12:00:00.050000"
-    captured_scope = accepted["data"]["scope_summary"]
+    admitted_status = runner.get(accepted["run_ref"])
+    assert admitted_status["accepted_at"] == "2026-09-10T12:00:00.050000"
+    captured_scope = admitted_status["scope_summary"]
     assert (captured_scope["batch_count"], captured_scope["operation_count"]) == (1, 1)
     assert captured_scope["batches"] == [{"batch_ref": case.ref("batch", "B1"), "batch_id": "B1",
-                                         "part_no": "P1", "part_label": "Part"}]
-    assert (captured_scope["objective"], captured_scope["objective_label"]) == ("min_overdue", "最少超期")
+                                         "part_no": "P1", "part_label": "Part", "quantity": 3}]
+    assert (captured_scope["run_options"]["primary_objective"], captured_scope["objective_label"]) == ("min_overdue", "最少超期")
     times = iter((datetime(2026, 9, 10, 12, 1, 0, 125000),))
-    worker_result = WorkbenchRunWorker(case.conn,
-        clock=lambda: next(times, datetime(2026, 9, 10, 12, 1, 0, 875000))).execute(accepted["run_ref"])
+    WorkbenchRunWorker(case.conn,
+        clock=lambda: next(times, datetime(2026, 9, 10, 12, 1, 0, 875000))).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    worker_result = service(case.conn).get(accepted["run_ref"])
     assert worker_result["started_at"] == "2026-09-10T12:01:00.125000"
     assert worker_result["finished_at"] == "2026-09-10T12:01:00.875000"
     assert datetime.fromisoformat(worker_result["finished_at"]) - datetime.fromisoformat(worker_result["started_at"]) == timedelta(seconds=0.75)
@@ -116,15 +118,15 @@ def test_full_flask_app_actual_engine_run_and_only_temporary_sqlite(history_case
 def test_new_process_reopens_history_without_browser_token_cache(history_case):
     case = history_case
     complete = case.accept(new_ref())
-    complete_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(complete["run_ref"])
+    complete_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(complete["run_ref"], admit_claim=nullcontext(True))
     assert complete_result["state"] == "complete"
     refs = [complete["run_ref"]]
-    # A stored skipped operation leaves the real selected candidate short of the admitted scope.
-    skipped = case.operation(seq=2)
-    case.conn.execute("UPDATE BatchOperations SET status='skipped' WHERE id=?", (skipped,))
+    # An operation excluded for its missing machine leaves the real selected candidate short of the admitted scope.
+    case.operation(seq=2, machine_id=None)
     case.conn.commit()
-    partial = case.accept(new_ref())
-    partial_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(partial["run_ref"])
+    partial = case.accept(new_ref(), case.settings(missing_resource_policy="exclude"))
+    WorkbenchRunWorker(case.conn, clock=datetime.now).execute(partial["run_ref"], admit_claim=nullcontext(True))
+    partial_result = service(case.conn).get(partial["run_ref"])
     assert partial_result["state"] == "partial"
     assert partial_result["candidates"]
     assert partial_result["candidates"][0]["task_count"] == 1
@@ -137,14 +139,19 @@ def test_new_process_reopens_history_without_browser_token_cache(history_case):
     for state in ("failed", "interrupted"):
         accepted = case.accept(new_ref())
         run_ref = accepted["run_ref"]
-        when = datetime.fromisoformat(accepted["data"]["accepted_at"])
+        when = datetime.fromisoformat(service(case.conn).get(run_ref)["accepted_at"])
         result = FailedReceipt(state, {"code": "history_fixture_" + state,
                                        "message": "跨进程历史读取测试明确保存的 " + state + " 终态。"}, None)
+        entry_digests = prepare_terminal_without_results(case.conn, run_ref, result)
         with TransactionManager(case.conn).transaction(begin_immediate=True):
-            assert repo.claim(run_ref, new_ref(), (when + timedelta(seconds=1)).isoformat(timespec="microseconds"))
-            admission = decode_model(repo.admission_read_model(run_ref, fields=("decision",)), ("decision",))["decision"]
-            record_terminal_without_results(case.conn, repo.get(run_ref), admission, result,
-                                            (when + timedelta(seconds=2)).isoformat(timespec="microseconds"))
+            repo.claim(run_ref, new_ref(), (when + timedelta(seconds=1)).isoformat(timespec="microseconds"))
+            record_terminal_without_results(
+                case.conn,
+                repo.get(run_ref),
+                result,
+                (when + timedelta(seconds=2)).isoformat(timespec="microseconds"),
+                entry_digests=entry_digests,
+            )
         assert not case.conn.in_transaction
         refs.append(run_ref)
     expected, fingerprint = WorkbenchRunHistoryQueryService(case.conn).catalog_for_snapshot(
@@ -152,14 +159,16 @@ def test_new_process_reopens_history_without_browser_token_cache(history_case):
     )
     before = dump(case.conn)
     code = '''import json, sqlite3, sys
-from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION, current_schema_contract_issues
+from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
+from core.infrastructure.schema_registry import schema_contract_issues
+from core.infrastructure.schema_structure import SchemaStructure
 from core.models.workbench_run_history import RunHistoryScope
 from core.services.workbench.run.history import WorkbenchRunHistoryQueryService
 conn = sqlite3.connect(sys.argv[1])
 conn.row_factory = sqlite3.Row
 conn.execute("PRAGMA foreign_keys=ON")
 assert conn.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
-assert current_schema_contract_issues(conn, schema_version=CURRENT_SCHEMA_VERSION) == []
+assert schema_contract_issues(SchemaStructure(conn)) == []
 conn.execute("PRAGMA query_only=ON")
 data, fingerprint = WorkbenchRunHistoryQueryService(conn).catalog_for_snapshot(
     RunHistoryScope(), bind_snapshot=lambda _scope, state: state

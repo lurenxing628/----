@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .schedule_graph_dispatch_context import build_predecessor_successor_maps
+from core.services.scheduler.graph.resource_matching import (
+    resource_matching_summary_to_diagnostics_dict,
+    resource_matching_summary_to_public_dict,
+    summarize_operation_machine_matching,
+)
 
-GRAPH_RESOURCE_NOT_DAG_REASON = "graph_not_dag"
+from .schedule_graph_dispatch_context import build_predecessor_successor_maps
 
 
 def build_first_wave_ready_nodes(
@@ -27,43 +31,16 @@ def build_first_wave_ready_nodes(
         for op_id in schedulable_op_ids
         if predecessor_map[op_id].issubset(fixed_op_ids)
     }
-    return [node for node in nodes if node.raw["id"] in ready_op_ids]
-
-
-def _resource_matching_status_projection(*, status: str, reason: str) -> Dict[str, Any]:
-    return {
-        "status": status,
-        "reason": reason,
-        "ready_operation_count": 0,
-        "operation_with_candidate_count": 0,
-        "machine_count": 0,
-        "edge_count": 0,
-        "matched_operation_count": 0,
-        "unmatched_operation_count": 0,
-        "bottleneck_machine_count": 0,
-    }
+    return [node for node in nodes if node.op_id in ready_op_ids]
 
 
 def build_graph_resource_matching_projection(
     *,
-    is_dag: bool,
     nodes: List[Any],
     edges: List[Any],
     graph_ready_context: Optional[Dict[str, Any]],
     op_id_sets: Tuple[Set[int], Set[int]],
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    if not is_dag:
-        return _resource_matching_status_projection(
-            status="skipped",
-            reason=GRAPH_RESOURCE_NOT_DAG_REASON,
-        ), {}
-
-    from core.services.scheduler.graph.resource_matching import (
-        resource_matching_summary_to_diagnostics_dict,
-        resource_matching_summary_to_public_dict,
-        summarize_operation_machine_matching,
-    )
-
     ready_nodes = build_first_wave_ready_nodes(
         nodes=nodes,
         edges=edges,

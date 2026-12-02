@@ -7,6 +7,7 @@ from .workbench_request_lifecycle import lookup_workbench_request_lifecycle
 from .workbench_system_restore_recovery import (
     RECOVERY,
     WorkbenchSystemRestoreRecoveryHost,
+    check_system_restore_startup,
     configure_system_restore_recovery,
 )
 
@@ -46,7 +47,8 @@ def install_run_lifecycle(deps, app, lock_state):
         # Never publish that half-assembled runtime as an accepting instance.
         app.logger.exception("Restore host installation failed; closing normal runtime")
         stop_run_runtime(runtime)
-        configure_system_restore_recovery(app)
+        recovery_check = check_system_restore_startup(app.config["DATABASE_PATH"], app.logger)
+        configure_system_restore_recovery(app, job_ref=recovery_check.job_ref)
         return _install_recovery_lifecycle(app, lock_state)
     return runtime
 
@@ -62,8 +64,6 @@ def release_runtime_after_jobs(deps, lock_state, lock_scope):
     stop_run_runtime(runtime)
     directory = lock_state.get("contract_cleanup_dir")
     if directory is not None:
-        if runtime is not None:
-            runtime.proof.verify()
         result = deps.delete_runtime_contract_files(
             directory, expected_lock=lock_state["payload"], expected_contract=lock_state["contract"]
         )

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict
-
-from core.models.operator import Operator
+from typing import Any, Dict, Mapping
 
 from .base_repo import BaseRepository
 
@@ -10,11 +8,11 @@ from .base_repo import BaseRepository
 class OperatorRepository(BaseRepository):
     """人员仓库（Operators）。"""
 
-    def create(self, operator: Operator) -> None:
-        self.execute(
-            "INSERT INTO Operators (operator_id, name, status, remark, team_id) VALUES (?, ?, ?, ?, ?)",
-            (operator.operator_id, operator.name, operator.status, operator.remark, operator.team_id),
-        )
+    def create(self, operator_id: str, fields: Mapping[str, Any]) -> None:
+        """新增人员：写 ``fields`` 给出的列，没给的列取表结构声明的默认值。"""
+        columns = ["operator_id", *fields]
+        sql = f"INSERT INTO Operators ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
+        self.execute(sql, (operator_id, *fields.values()))
 
     def update(self, operator_id: str, updates: Dict[str, Any]) -> None:
         """

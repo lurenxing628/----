@@ -9,13 +9,11 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, 
 
 from core.algorithm_runtime.internal_slot import estimate_internal_slot
 from core.algorithm_runtime.operation_effort import internal_required_hours
-from core.errors import AppError
+from core.errors import BusinessError, ValidationError
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_preflight import window_label
 from core.models.workbench_trial import issue
-from core.services.personnel.operator_qualification import OperatorQualificationError
-from core.shared.stored_dates import stored_date, stored_day
-
-from .input_config import window_label
+from core.shared.stored_dates import stored_date
 
 if TYPE_CHECKING:
     from core.algorithm_contracts.types import OpForScheduleAlgo
@@ -169,30 +167,6 @@ def external_holds_resources(row_or_dict: Any) -> bool:
     return row_or_dict.machine_id is not None or row_or_dict.operator_id is not None
 
 
-def batch_ready_datetime(batch: Mapping[str, Any], cache: Dict[str, datetime]) -> datetime:
-    batch_id = batch["batch_id"]
-    if batch_id not in cache:
-        day = stored_day(batch["ready_date"])
-        if day is None:
-            raise ValueError("Invalid batch ready_date")
-        cache[batch_id] = datetime(day.year, day.month, day.day)
-    return cache[batch_id]
-
-
-def stored_operator_profile_valid(
-    qualification: Any,
-    qualification_cache: Dict[str, bool],
-    operator_id: str,
-) -> bool:
-    if operator_id not in qualification_cache:
-        try:
-            qualification.qualifications_for([operator_id])
-            qualification_cache[operator_id] = True
-        except OperatorQualificationError:
-            qualification_cache[operator_id] = False
-    return qualification_cache[operator_id]
-
-
 def machine_downtime_issues(
     downtime_index: DowntimeIndex, start: datetime, end: datetime, *, task_ref: str
 ) -> List[Dict[str, Any]]:
@@ -252,23 +226,6 @@ def _draft_row_resource_issues(context: Mapping[str, Any], row: Mapping[str, Any
     if protected_cycle:
         return [{**item, "task_ref": ref, "severity": "blocker"} for item in protected_gaps]
     found = [{**item, "task_ref": ref, "severity": "blocker"} for item in field_gaps + res_gaps]
-    if batch["priority"] not in ("normal", "urgent", "critical"):
-        found.append(issue("priority_unknown", "原批次优先级无效，请核对批次资料。", ref))
-    if (
-        op["source"] == "internal"
-        and op["operator_id"]
-        and {item["code"] for item in field_gaps}.isdisjoint({"op_type_missing", "source_category_mismatch"})
-    ):
-        valid_profile = stored_operator_profile_valid(
-            context["qualification"], context["qualification_cache"], op["operator_id"]
-        )
-        res_codes = {item["code"] for item in res_gaps}
-        if not valid_profile or res_codes & {
-            "operator_missing",
-            "operator_skill_missing",
-            "machine_authorization_missing",
-        }:
-            found.append(issue("operator_qualification_invalid", "人员工种资格或设备操作授权不符合真实登记。", ref))
     if op["source"] == "external" and external_holds_resources(current):
         found.append(issue("external_internal_resource", "外协工序不能带内部设备人员安排。", ref))
     return found
@@ -289,31 +246,36 @@ def _draft_row_time_issues(
     trial_intervals = context["trial_intervals"]
     found: List[Dict[str, Any]] = []
     start, end = trial_intervals["current_by_op"][op_ref]
-    try:
-        if effective_protected is None:
-            point_proven = row["row_ref"] in trial_intervals["original_points_by_row"]
+    if effective_protected is None:
+        point_proven = row["row_ref"] in trial_intervals["original_points_by_row"]
+        try:
             est_start, est_end = context["estimate_fn"](row, start, point_proven)
-            if start != est_start or end != est_end:
-                found.append(issue("calendar_duration_conflict", "开完工与原工时、真实日历或效率不一致。", ref))
-        if (
-            not actual
-            and not fixed_cycle
-            and context["settings"]["ready_check"]
-            and batch["ready_date"]
-            and start < batch_ready_datetime(batch, context["batch_ready_dates"])
-        ):
+        except WorkbenchCommandRejected as exc:
+            # 工时估算的业务拒绝记成这一行的问题；停机、日历等存储损坏不是排得对不对，原样上抛成 500。
+            if exc.code == "storage_failure":
+                raise
+            found.append(issue(exc.code, str(exc), ref))
+            return found
+        except (BusinessError, ValidationError, OverflowError):
+            found.append(issue("calendar_unproven", "原工时、真实班次或日期无效，未用默认数补齐。", ref))
+            return found
+        if start != est_start or end != est_end:
+            found.append(issue("calendar_duration_conflict", "开完工与原工时、真实日历或效率不一致。", ref))
+    if (
+        not actual
+        and not fixed_cycle
+        and context["settings"]["ready_check"]
+        and batch["ready_date"]
+    ):
+        ready = context["batch_ready_dates"][batch["batch_id"]]
+        if ready.start_at is None:
+            found.append(issue("calendar_unproven", "原工时、真实班次或日期无效，未用默认数补齐。", ref))
+        elif start < ready.start_at:
             found.append(issue("before_ready_date", "安排早于原批次可开工日期。", ref))
-        if not actual and start != end:
-            found.extend(
-                machine_downtime_issues(calendar.downtime_index(current["machine_id"]), start, end, task_ref=ref)
-            )
-    except WorkbenchCommandRejected as exc:
-        # 工时估算的业务拒绝记成这一行的问题；停机、日历等存储损坏不是排得对不对，原样上抛成 500。
-        if exc.code == "storage_failure":
-            raise
-        found.append(issue(exc.code, str(exc), ref))
-    except (AppError, ValueError, TypeError, OverflowError):
-        found.append(issue("calendar_unproven", "原工时、真实班次或日期无效，未用默认数补齐。", ref))
+    if not actual and start != end:
+        found.extend(
+            machine_downtime_issues(calendar.downtime_index(current["machine_id"]), start, end, task_ref=ref)
+        )
     return found
 
 
@@ -324,7 +286,7 @@ def evaluate_draft_row(
     found = _draft_row_resource_issues(context, row)
     found.extend(_draft_row_time_issues(calendar, row, context, effective_protected))
     if effective_protected is None:
-        policy = {**context["material_policy_base"], "end_date": row["current"]["end"][:10]}
+        policy = {**context["settings"], "end_date": context["readiness_end_for"](row["operation_ref"])}
         original = row["original"]
         problems, late_material_day = readiness_issues(
             context["checks"], original["batch"], original["operation"],
@@ -357,7 +319,7 @@ def collect_draft_predecessor_issues(
         original, current = row["original"], row["current"]
         group = original["external_group"]
         merged_key = (
-            (original["batch"]["batch_id"], group["group_id"], original["operation"]["piece_id"])
+            (original["batch"]["batch_id"], group["group_ref"], original["operation"]["piece_id"])
             if group and group["merge_mode"] == "merged"
             else None
         )

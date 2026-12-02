@@ -3,19 +3,19 @@ import P from './ProcessContract.js';
 import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
 import { useQuery } from './shared/session/query.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
+import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import E from './ProcessStageEditor.jsx';
 import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import ProcessFileButtons from './ProcessControls.jsx';
-import APSProcessActions from './ProcessActionContract.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { Feedback } from './ResourceForms.jsx';
 import ProcessSourceEditor from './ProcessSourceEditor.jsx';
 import ProcessHoursEditor from './ProcessHoursEditor.jsx';
 import ProcessRouteEntry from './ProcessRouteEntry.jsx';
 import ProcessFileActions from './ProcessFileActions.jsx';
-import { failure, object } from './shared/contract/kit.js';
+import { failure } from './shared/contract/kit.js';
 
 function Steps({ entity, stage, onStage, disabled, panelId, sharedPanel = false }) {
   const items = [['route', '工艺路线'], ['source', '归属'], ['hours', '工时定额'], ...(entity.workflow.ready ? [['ready', '汇总']] : [])];
@@ -55,17 +55,15 @@ function Operations({ entity, hours, focusRef = null }) {
 function RouteView({ entity, disabled, onEntry, onFileAction }) {
   return <section className="process-route-section"><div className="toolbar"><h3>工艺路线</h3><span className="tb-spacer" /><Button icon="square-pen" className="btn primary" disabled={disabled} onClick={onEntry}>录入路线</Button><ProcessFileButtons disabled={disabled} routeOnly onAction={onFileAction} /></div>
     <Operations entity={entity} hours={false} />
-    <details className="process-original"><summary>原始导入资料与保存记录</summary><dl className="process-fields">{[['route_raw', '原始路线'], ['route_parsed', '解析状态'], ['remark', '零件备注']].map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{key === 'route_parsed' ? entity.fields[key] === 'yes' ? '已解析' : entity.fields[key] === 'no' ? '未解析' : '解析状态未知' : E.value(entity.fields[key])}</dd></div>)}</dl><E.Confirmation record={entity.workflow.route} /><E.Groups rows={entity.external_groups} /></details></section>;
+    <details className="process-original"><summary>原始导入资料与保存记录</summary><dl className="process-fields">{[['route_raw', '原始路线'], ['route_parsed', '解析状态'], ['remark', '零件备注']].map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{key === 'route_parsed' ? (entity.fields[key] === 'yes' ? '已解析' : '未解析') : E.value(entity.fields[key])}</dd></div>)}</dl><E.Confirmation record={entity.workflow.route} /><E.Groups rows={entity.external_groups} /></details></section>;
 }
-// 读零件工艺详情：只认生产资料；按原零件记录定位浏览时，核对定位到的工序或外协段还在。
+// 读零件工艺详情：按原零件记录定位浏览时，核对定位到的工序或外协段还在。
 async function readPart(partRef, target, locate, signal) {
   if (target.error) throw target.error;
-  const value = P.detail(await APSProcessAPI.detail('part', partRef, signal), partRef);
-  if (value.meta.source !== 'production') throw failure('未取得原零件的生产详情，不能使用样例替代。');
+  const value = await APSProcessAPI.detail('part', partRef, signal);
   if (locate) E.locate(value.data, target);
   return value;
 }
-const defaultStage = entity => entity.workflow.route.state !== 'confirmed' ? 'route' : entity.workflow.stage;
 const prerequisiteOf = (entity, selected) => selected === 'source' && entity.workflow.route.state !== 'confirmed' ? '路线尚未确认；当前只能查看，不能确认归属。'
   : selected === 'hours' && (entity.workflow.route.state !== 'confirmed' || entity.workflow.source.state !== 'confirmed') ? '前置路线或归属尚未确认；当前只能查看，不能确认工时。' : '';
 // 浏览时把焦点放到当前步骤页签上；定位到具体工序或外协段时由 E.useFocus 处理。
@@ -99,7 +97,7 @@ function DetailView({ partRef, onClose, initialStage, templateOperationRef }) {
   const [target] = React.useState(() => { try { return E.location(initialStage, templateOperationRef); } catch (error) { return { error }; } });
   const [stage, setStage] = React.useState(target.stage || null), root = React.useRef(null), panelId = React.useId();
   const detail = useQuery(signal => readPart(partRef, target, true, signal), [partRef]);
-  const result = detail.result, entity = result && result.data, selected = stage || (entity && defaultStage(entity));
+  const result = detail.result, entity = result && result.data, selected = stage || (entity && entity.workflow.stage);
   useBrowseFocus(root, true, entity, selected, target);
   return <div className="plana process-detail" ref={root}>
     <Frame entity={entity} locked={false} suspended={false} onClose={onClose}>
@@ -109,33 +107,99 @@ function DetailView({ partRef, onClose, initialStage, templateOperationRef }) {
     </Frame>
   </div>;
 }
-function DetailSession({ partRef, onClose, onCommitted, disabled = false, initialStage, templateOperationRef, templateExternalGroupRef, navigationReadOnly = false }) {
+function DetailSession({ partRef, initialDetail = null, onClose, onCommitted, disabled = false, initialStage, templateOperationRef, templateExternalGroupRef, navigationReadOnly = false }) {
   const [target] = React.useState(() => { try { return E.location(initialStage, templateOperationRef, templateExternalGroupRef); } catch (error) { return { error }; } });
-  const command = S.useCommand(APSProcessAPI), [stage, setStage] = React.useState(target.stage || null), [current, setCurrent] = React.useState(null);
+  const subject = useSubjectLifecycle(partRef);
+  const command = S.useCommand(APSProcessAPI), [stage, setStage] = React.useState(target.stage || null);
   const [browsing, setBrowsing] = React.useState(navigationReadOnly || !!initialStage || !!templateOperationRef || !!templateExternalGroupRef);
   const [entry, setEntry] = React.useState(false), [entryStarted, setEntryStarted] = React.useState(false), [overlay, setOverlay] = React.useState(false);
-  const [dirty, setDirty] = React.useState({}), [discard, setDiscard] = React.useState(false), [saved, setSaved] = React.useState({ route: 0, source: 0, hours: 0, groups: 0 });
+  const [dirty, setDirty] = React.useState({}), [discard, setDiscard] = React.useState(false), [saved, setSaved] = React.useState({ source: 0, hours: 0 });
   const [refresh, setRefresh] = React.useState({}), [receipt, setReceipt] = React.useState(null);
   const [fileAction, setFileAction] = React.useState(null), [fileReceipt, setFileReceipt] = React.useState(null);
-  const request = React.useRef(null), notified = React.useRef(null), root = React.useRef(null), fileFocus = React.useRef(null);
+  const [reloadingPart, setReloadingPart] = React.useState(false);
+  const partReadController = React.useRef(null), partReadSeq = React.useRef(0), notified = React.useRef(null), root = React.useRef(null), fileFocus = React.useRef(null);
   const panelId = React.useId();
   const onDirty = React.useCallback((key, value) => setDirty(old => old[key] === value ? old : { ...old, [key]: value }), []);
   const loadPart = signal => readPart(partRef, target, browsing, signal);
-  const detail = useQuery(loadPart, [partRef]);
-  React.useEffect(() => { if (detail.result) setCurrent(old => old || detail.result); }, [detail.result]);
-  React.useEffect(() => () => { if (request.current) request.current.abort(); }, []);
-  const intent = command.intent, restored = APSProcessActions.restored(intent), fileKind = restored && restored.fileKind || null;
+  const detail = useQuery(loadPart, [partRef], { enabled: !initialDetail });
+  // 这道零件的权威详情读取：路线、归属、外协段的预检消费它的读快照票，工时直写消费它的写票；
+  // 各阶段刷新、提交后回读与文件导入后回读都向它发布，读取失败（404 以外）记在它身上，404 让主体退役。
+  const basis = useWriteBasis(command.ledger, initialDetail || detail.result);
+  const result = basis.current, entity = result && result.data;
+  // 由 ProcessDetail 唯一持有该零件详情刷新的 AbortController 与递增序号 partReadSeq：
+  // 任何阶段刷新、提交后回读与文件导入后回读共用这一调度原语，取消旧在途读取，仅最新序号的响应发布。
+  const runPartRead = React.useCallback(async ({ locate = false, beforeRead, onSuccess, onError }) => {
+    if (partReadController.current) partReadController.current.abort();
+    const controller = new AbortController();
+    partReadController.current = controller;
+    const seq = ++partReadSeq.current;
+    const isCurrent = () => !controller.signal.aborted && partReadSeq.current === seq;
+    try {
+      beforeRead();
+      const fresh = await readPart(partRef, target, locate, controller.signal);
+      if (!isCurrent()) return null;
+      return onSuccess(fresh);
+    } catch (error) {
+      if (!isCurrent()) return null;
+      onError(error);
+      return null;
+    } finally {
+      if (partReadController.current === controller) partReadController.current = null;
+    }
+  }, [partRef, target]);
+  // 子编辑器刷新详情的纯读取暂存原语：在途不提前发布，待子编辑器发布门通过后调用 commit() 原子发布。
+  const reloadLatestPart = React.useCallback(signal => {
+    if (partReadController.current) partReadController.current.abort();
+    const controller = new AbortController();
+    partReadController.current = controller;
+    const seq = ++partReadSeq.current;
+    const cancel = () => {
+      controller.abort();
+      if (partReadController.current === controller) partReadController.current = null;
+      if (partReadSeq.current === seq) {
+        partReadSeq.current += 1;
+        setReloadingPart(false);
+      }
+    };
+    if (signal.aborted) { cancel(); return Promise.resolve(null); }
+    signal.addEventListener('abort', cancel, { once: true });
+    const isCurrent = () => !controller.signal.aborted && !signal.aborted && partReadSeq.current === seq;
+    setReloadingPart(true);
+    return readPart(partRef, target, false, controller.signal).then(
+      fresh => {
+        if (!isCurrent()) return null;
+        return {
+          fresh,
+          commit() {
+            if (!isCurrent()) return false;
+            basis.publish(fresh);
+            return true;
+          }
+        };
+      },
+      error => {
+        if (!isCurrent()) return null;
+        if (isEntityNotFound(error)) subject.retire(); else basis.fail();
+        throw error;
+      }
+    ).finally(() => {
+      signal.removeEventListener('abort', cancel);
+      if (partReadController.current === controller) partReadController.current = null;
+      if (partReadSeq.current === seq) setReloadingPart(false);
+    });
+  }, [partRef, target, basis.publish, basis.fail, subject.retire]);
+  React.useLayoutEffect(() => {
+    if (isEntityNotFound(detail.error)) subject.retire();
+  }, [detail.error, subject.retire]);
+  React.useEffect(() => () => { partReadSeq.current++; if (partReadController.current) partReadController.current.abort(); }, []);
+  const intent = command.intent;
   const expectedStage = intent && intent.kind === 'process' && ['route_confirm', 'source_confirm', 'hours_confirm', 'groups_confirm'].includes(intent.action) ? intent.action.replace('_confirm', '') : null;
-  const receiptMatches = command.phase === 'done' && expectedStage && command.intent.kind === 'process' && command.intent.ref === partRef &&
-    object(command.result.data) && command.result.data.entity_ref === partRef && command.result.data.stage === expectedStage && ['committed', 'unchanged'].includes(command.result.result);
-  const needsReceiptCheck = command.phase === 'done' && !fileKind && !receiptMatches;
-  const visibleCommand = fileKind ? { ...command, phase: 'idle', result: null, error: null, locked: true } :
-    needsReceiptCheck ? { ...command, phase: 'pending', locked: true, error: failure(WorkbenchTerms.outcomes.pending('保存'), { committed: 'unknown' }) } : command;
-  const hasDraft = Object.values(dirty).some(Boolean);
-  WorkbenchGuards.useDirtyGuard({ dirty: hasDraft, locked: (fileKind ? command.locked : visibleCommand.locked) || needsReceiptCheck,
-    message: '零件工艺的路线、归属或工时输入尚未保存。' });
-  const locked = (fileKind ? command.locked : visibleCommand.locked) || refresh.loading || overlay || !!fileAction;
-  const editingBlocked = disabled || locked || command.phase === 'done' || !!fileReceipt && !refresh.done;
+  const receiptMatches = Boolean(command.phase === 'done' && expectedStage && intent.ref === partRef);
+  const draftDirty = Object.values(dirty).some(Boolean);
+  const hasDraft = subject.guardDirty(draftDirty, { busy: command.busy, unconfirmed: command.unconfirmed });
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ dirty: hasDraft, message: command.unconfirmed ? '上次工艺提交结果尚未确认，离开前请先核对。' : '零件工艺的路线、归属或工时输入尚未保存。' });
+  const locked = command.busy || command.refreshing || refresh.loading || overlay || !!fileAction;
+  const editingBlocked = disabled || locked || subject.retired || command.phase === 'done' || !!fileReceipt && !refresh.done;
   const editorDisabled = disabled || refresh.loading || !!fileAction || !!fileReceipt && !refresh.done;
   React.useEffect(() => {
     if (!fileFocus.current || fileAction || discard || locked || entry) return undefined;
@@ -149,89 +213,134 @@ function DetailSession({ partRef, onClose, onCommitted, disabled = false, initia
     });
     return () => cancelAnimationFrame(frame);
   }, [fileAction, discard, locked, entry]);
-  function fileRequest(recovery = false) {
-    return { target_ref: partRef, source: 'production', refs: [partRef], scope: {}, snapshot_ref: current && current.meta.snapshot_ref, page_size: 20, ...(recovery ? { recovery: true } : {}) };
+  function fileRequest() {
+    return { target_ref: partRef, refs: [partRef], scope: {}, snapshot_ref: result.meta.snapshot_ref, page_size: 20 };
   }
-  React.useEffect(() => {
-    if (fileKind && !fileAction && !fileReceipt) setFileAction({ kind: fileKind, mode: 'import', request: fileRequest(true) });
-  }, [fileKind, fileAction, fileReceipt]);
   function notify(value) {
     if (notified.current === value.receipt_ref) return;
-    notified.current = value.receipt_ref; if (onCommitted) onCommitted(value);
+    notified.current = value.receipt_ref; onCommitted(value);
   }
   function resetDrafts() {
-    setSaved(old => ({ route: old.route + 1, source: old.source + 1, hours: old.hours + 1, groups: old.groups }));
+    setSaved(old => ({ source: old.source + 1, hours: old.hours + 1 }));
     setDirty({}); setEntry(false); setEntryStarted(false);
   }
   function openFile(kind, mode, abandon = false) {
-    if (editingBlocked || !current || !['route', 'hours'].includes(kind) || !['import', 'export'].includes(mode)) return;
+    if (editingBlocked || !result || !['route', 'hours'].includes(kind) || !['import', 'export'].includes(mode)) return;
     if (!abandon) fileFocus.current = document.activeElement;
     if (hasDraft && !abandon) { setDiscard({ kind, mode }); return; }
-    if (!command.reset()) return;
+    if (command.unconfirmed) command.abandon();
+    else if (!command.reset()) return;
     resetDrafts(); setDiscard(false); setRefresh({}); setReceipt(null); setFileReceipt(null);
     setFileAction({ kind, mode, request: fileRequest() });
   }
-  async function readSaved() {
-    if (command.phase !== 'done' || !expectedStage || fileKind || request.current) return;
-    const controller = new AbortController(); request.current = controller; setRefresh({ loading: true });
-    try {
-      if (!receiptMatches) throw failure(WorkbenchTerms.outcomes.pending('保存'), { committed: 'unknown' });
-      notify(command.result);
-      const fresh = await loadPart(controller.signal);
-      if (controller.signal.aborted) return;
-      const key = expectedStage;
-      setCurrent(fresh); setStage(fresh.data.workflow.stage); setSaved(old => ({ ...old, [key]: old[key] + 1 })); onDirty(key, false);
-      if (key === 'route') { setEntry(false); setEntryStarted(false); }
-      setReceipt(command.result); setRefresh({ done: true });
-      if (!command.reset()) setRefresh({ error: failure('保存已确认，但本机还留着上次操作记录。请点「查询结果」重试。') });
-    } catch (error) { if (!controller.signal.aborted) setRefresh({ error }); }
-    finally { if (request.current === controller) request.current = null; }
+  function changeStage(next) {
+    if (next === selected || editingBlocked) return;
+    if (command.unconfirmed) { setDiscard({ stage: next }); return; }
+    setStage(next);
   }
-  React.useEffect(() => { if (command.phase === 'done' && expectedStage && !fileKind) readSaved(); }, [command.phase, command.result]);
-  async function readFileSaved(value) {
-    if (!value || request.current) return;
-    const controller = new AbortController(); request.current = controller; setRefresh({ loading: true });
-    try {
-      const fresh = await loadPart(controller.signal);
-      if (controller.signal.aborted) return;
-      setCurrent(fresh); setStage(fresh.data.workflow.stage); resetDrafts(); setRefresh({ done: true });
-      if (command.reset()) setFileReceipt(null);
-      else setRefresh({ error: failure('文件已保存，但本机还留着上次操作记录。请点「查询结果」重试。') });
-    } catch (error) { if (!controller.signal.aborted) setRefresh({ error, fileRead: true }); }
-    finally { if (request.current === controller) request.current = null; }
+  function refreshDetail() {
+    if (refresh.loading || subject.retired) return;
+    return command.runRefresh(() => runPartRead({
+      locate: browsing,
+      beforeRead: () => { setReloadingPart(false); setRefresh({ loading: true }); },
+      onSuccess: fresh => {
+        basis.publish(fresh); setStage(fresh.data.workflow.stage);
+        setRefresh({ done: true });
+      },
+      onError: error => {
+        if (isEntityNotFound(error)) subject.retire(); else basis.fail();
+        setRefresh({ error });
+      }
+    }));
+  }
+  function closeEntry(detail) {
+    setEntry(false);
+    if (detail && detail.resetDone) {
+      setEntryStarted(false);
+      onDirty('route', false);
+      refreshDetail();
+    }
+  }
+  function readSaved() {
+    if (command.phase !== 'done' || !expectedStage || refresh.loading) return;
+    let requestStarted = false;
+    return runPartRead({
+      locate: browsing,
+      beforeRead: () => {
+        setReloadingPart(false); setRefresh({ loading: true });
+        if (!receiptMatches) throw failure('保存结果不完整，请刷新工艺详情核对最新状态。');
+        onDirty(expectedStage, false);
+        notify(command.result);
+        requestStarted = true;
+      },
+      onSuccess: fresh => {
+        const key = expectedStage;
+        basis.publish(fresh); setStage(fresh.data.workflow.stage);
+        if (key === 'route') { setEntry(false); setEntryStarted(false); }
+        else if (key === 'source' || key === 'hours') setSaved(old => ({ ...old, [key]: old[key] + 1 }));
+        setReceipt(command.result); setRefresh({ done: true });
+        command.reset();
+      },
+      onError: error => {
+        if (requestStarted && !isEntityNotFound(error)) basis.fail();
+        setRefresh({ error });
+      }
+    });
+  }
+  React.useEffect(() => { if (command.phase === 'done' && expectedStage) readSaved(); }, [command.phase, command.result]);
+  function readFileSaved() {
+    if (refresh.loading) return;
+    return runPartRead({
+      locate: browsing,
+      beforeRead: () => { setReloadingPart(false); setRefresh({ loading: true }); },
+      onSuccess: fresh => {
+        basis.publish(fresh); setStage(fresh.data.workflow.stage); resetDrafts(); setRefresh({ done: true });
+        command.reset(); setFileReceipt(null);
+      },
+      onError: error => {
+        if (!isEntityNotFound(error)) basis.fail();
+        setRefresh({ error, fileRead: true });
+      }
+    });
   }
   function fileCommitted(value) {
-    setFileReceipt(value); setReceipt(value); setFileAction(null); notify(value); readFileSaved(value);
+    setFileReceipt(value); setReceipt(value);
+    setFileAction(current => current && current.kind === 'hours' ? current : null);
+    notify(value); readFileSaved();
   }
   function close() {
     if (locked) return;
     if (hasDraft) { setDiscard(true); return; }
-    if (command.reset()) onClose();
+    if (!command.reset()) return;
+    onClose();
   }
-  const result = current, entity = result && result.data;
-  const selected = stage || (entity && defaultStage(entity));
+  const selected = stage || (entity && entity.workflow.stage);
   useBrowseFocus(root, browsing, entity, selected, target);
   return <div className="plana process-detail" ref={root}>
     <Frame entity={entity} locked={locked} suspended={entry || overlay || !!discard || !!fileAction} onClose={close}>
-        {detail.loading && !entity && <p role="status">正在读取工艺详情…</p>}<ErrorBox error={detail.error} />{detail.error && <Button icon="refresh-cw" onClick={detail.reload}>刷新详情</Button>}
-        {!fileKind && !fileReceipt && <Feedback command={visibleCommand} />}
+        {detail.loading && !entity && <p role="status">正在读取工艺详情…</p>}<ErrorBox error={detail.error} />{detail.error && !subject.retired && <Button icon="refresh-cw" onClick={detail.reload}>刷新详情</Button>}
+        {!fileReceipt && <Feedback command={command} />}
         {refresh.loading && (receiptMatches || fileReceipt) && <p role="status">保存已确认，正在刷新工艺详情…</p>}
-        {refresh.fileRead && <p role="alert">文件已保存，但刷新零件详情失败。请点「查询结果」重试；如果这条零件已删除，不能续用同图号的新零件。</p>}<ErrorBox error={refresh.error} />{refresh.error && !needsReceiptCheck && <Button icon="refresh-cw" onClick={fileReceipt ? () => readFileSaved(fileReceipt) : readSaved}>查询结果</Button>}
+        {refresh.fileRead && <p role="alert">文件已保存，但刷新零件详情失败。请点「刷新详情」重试；如果这条零件已删除，不能续用同图号的新零件。</p>}<ErrorBox error={refresh.error} />{refresh.error && (!subject.retired || fileReceipt || command.phase === 'done') && <Button icon="refresh-cw" onClick={fileReceipt ? readFileSaved : command.phase === 'done' ? readSaved : refreshDetail}>刷新详情</Button>}
         {fileReceipt && !refresh.done && !refresh.loading && <p role="status">资料尚未刷新，请刷新后继续编辑。</p>}
         {receipt && refresh.done && command.phase === 'idle' && <p role="status">提交已确认，工艺详情已刷新。</p>}
-        {entity && <><Issues issues={result.warnings} /><Issues issues={entity.issues} /><Steps entity={entity} stage={selected} disabled={editingBlocked} onStage={setStage} panelId={panelId} sharedPanel={browsing} />
+        {entity && <><Issues issues={result.warnings} /><Issues issues={entity.issues} /><Steps entity={entity} stage={selected} disabled={editingBlocked} onStage={changeStage} panelId={panelId} sharedPanel={browsing} />
           {browsing && <Browse entity={entity} selected={selected} panelId={panelId} target={target} disabled={editingBlocked}
             prerequisite={prerequisiteOf(entity, selected)} onStart={() => setBrowsing(false)} />}
-          {!browsing && <>{entity.workflow.ready && <div className="toolbar"><span className="pill ok">三阶段已确认 · 已就绪</span><Button icon="check" onClick={() => setStage('ready')} disabled={editingBlocked}>查看汇总</Button></div>}
-          <div hidden={selected !== 'route'} role="tabpanel" id={panelId + '-route'} aria-labelledby={panelId + '-tab-route'}><RouteView entity={entity} disabled={editingBlocked} onFileAction={openFile} onEntry={() => { setEntryStarted(true); setEntry(true); }} /></div>
-          <div hidden={selected !== 'source'} role="tabpanel" id={panelId + '-source'} aria-labelledby={panelId + '-tab-source'}><ProcessSourceEditor key={saved.source} result={result} command={visibleCommand} disabled={editorDisabled} saved={saved.source} onDirty={onDirty} onOverlay={setOverlay} onResourceCommitted={onCommitted} /></div>
-          <div hidden={selected !== 'hours'} role="tabpanel" id={panelId + '-hours'} aria-labelledby={panelId + '-tab-hours'}><ProcessHoursEditor key={saved.hours} result={result} command={visibleCommand} disabled={editorDisabled} saved={saved.hours} groupSaved={saved.groups} onDirty={onDirty} onOverlay={setOverlay} onFileAction={openFile} /></div>
+          {!browsing && <>{entity.workflow.ready && <div className="toolbar"><span className="pill ok">三阶段已确认 · 已就绪</span><Button icon="check" onClick={() => changeStage('ready')} disabled={editingBlocked}>查看汇总</Button></div>}
+          <div hidden={selected !== 'route'} role="tabpanel" id={panelId + '-route'} aria-labelledby={panelId + '-tab-route'}><RouteView entity={entity} disabled={editingBlocked || command.unconfirmed} onFileAction={openFile} onEntry={() => { setEntryStarted(true); setEntry(true); }} /></div>
+          <div hidden={selected !== 'source'} role="tabpanel" id={panelId + '-source'} aria-labelledby={panelId + '-tab-source'}><ProcessSourceEditor key={saved.source} basis={basis} command={command} guardOwner={guardOwner} disabled={editorDisabled} subjectRetired={subject.retired} onDirty={onDirty} onOverlay={setOverlay} onResourceCommitted={onCommitted} onReloadPart={reloadLatestPart} reloadingPart={reloadingPart} /></div>
+          <div hidden={selected !== 'hours'} role="tabpanel" id={panelId + '-hours'} aria-labelledby={panelId + '-tab-hours'}><ProcessHoursEditor key={saved.hours} basis={basis} command={command} guardOwner={guardOwner} disabled={editorDisabled} subjectRetired={subject.retired} onDirty={onDirty} onOverlay={setOverlay} onFileAction={openFile} onReloadPart={reloadLatestPart} reloadingPart={reloadingPart} /></div>
           {entity.workflow.ready && <div hidden={selected !== 'ready'} role="tabpanel" id={panelId + '-ready'} aria-labelledby={panelId + '-tab-ready'}><Operations entity={entity} hours /><E.Groups rows={entity.external_groups} /><p><E.Confirmation record={entity.workflow.hours} /></p></div>}</>}
         </>}
     </Frame>
-    {entryStarted && result && <div hidden={!entry}><ProcessRouteEntry result={result} command={visibleCommand} active={entry} disabled={disabled || refresh.loading} refreshState={needsReceiptCheck ? {} : refresh} onRefresh={readSaved} onDirty={onDirty} onClose={() => setEntry(false)} /></div>}
+    {entryStarted && result && <div hidden={!entry}><ProcessRouteEntry basis={basis} command={command} guardOwner={guardOwner} active={entry} disabled={disabled || refresh.loading} subjectRetired={subject.retired} refreshState={refresh} onRefresh={readSaved} onDirty={onDirty} onReloadPart={reloadLatestPart} reloadingPart={reloadingPart} onClose={closeEntry} /></div>}
     {fileAction && <ProcessFileActions {...fileAction} onClose={() => setFileAction(null)} onCommitted={fileCommitted} disabled={disabled} />}
-    {discard && <Modal title="放弃未保存的工艺草稿？" icon="square-pen" onClose={() => setDiscard(false)} footer={<><Button onClick={() => setDiscard(false)}>继续编辑</Button><Button className="btn danger" onClick={() => { if (discard.kind) openFile(discard.kind, discard.mode, true); else if (command.reset()) onClose(); }}>{discard.kind ? '放弃草稿并打开文件' : '放弃草稿并关闭'}</Button></>}><div className="modal-b">未保存的路线、归属和工时修改将被丢弃；已经保存成功的内容不受影响。</div></Modal>}
+    {discard && <Modal title={discard.stage ? '放弃未确认提交并切换阶段？' : '放弃未保存的工艺草稿？'} icon="square-pen" onClose={() => setDiscard(false)} footer={<><Button onClick={() => setDiscard(false)}>继续编辑</Button><Button className="btn danger" onClick={() => {
+      if (discard.kind) openFile(discard.kind, discard.mode, true);
+      else if (discard.stage) { if (command.unconfirmed) command.abandon(); setDiscard(false); setStage(discard.stage); }
+      else { if (command.unconfirmed) command.abandon(); else if (!command.reset()) return; onClose(); }
+    }}>{discard.kind ? '放弃草稿并打开文件' : discard.stage ? '放弃并切换阶段' : '放弃草稿并关闭'}</Button></>}><div className="modal-b">{command.unconfirmed ? '上次工艺提交结果尚未确认，放弃将丢失原提交编号，请先刷新核对。' : '未保存的路线、归属和工时修改将被丢弃；已经保存成功的内容不受影响。'}</div></Modal>}
   </div>;
 }
 function ProcessDetail(props) { return <DetailSession key={props.partRef} {...props} />; }

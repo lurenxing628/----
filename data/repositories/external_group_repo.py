@@ -20,8 +20,8 @@ class ExternalGroupRepository(BaseRepository):
             (
                 group["group_id"],
                 group["part_no"],
-                int(group["start_seq"]),
-                int(group["end_seq"]),
+                group["start_seq"],
+                group["end_seq"],
                 group["merge_mode"],
                 group["total_days"],
                 group["supplier_id"],
@@ -44,7 +44,7 @@ class ExternalGroupRepository(BaseRepository):
             raise BusinessError(ErrorCode.EXTERNAL_GROUP_ERROR, f"外协工序组“{group_id}”不存在或已被删除")
 
     def delete_for_part(self, part_no: str, group_id: str) -> None:
-        """删除某零件下的指定外协组（part_no 作为额外防护条件）。"""
+        """删除某零件下的指定外协组；``(part_no, group_id)`` 是工序 ``ext_group_id`` 外键引用的父键。"""
         self.execute("DELETE FROM ExternalGroups WHERE part_no=? AND group_id=?", (part_no, group_id))
 
     def set_total_days(self, group_id: str, total_days: Any) -> None:

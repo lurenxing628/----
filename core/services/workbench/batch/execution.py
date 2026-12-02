@@ -1,55 +1,58 @@
 """Batch adapter for the unique ledger; no execution quantity arithmetic here."""
 
-from core.services.execution.ledger_reader import project_loaded_facts
+from types import MappingProxyType
+from typing import Any, Collection, Mapping
+
+from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.execution.projection import project_execution
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 
+EMPTY_EXECUTION_SNAPSHOT: Mapping[str, Any] = MappingProxyType(
+    {"facts": MappingProxyType({"operations": MappingProxyType({}), "plan": None})}
+)
 
-def load_execution(conn, operation_refs):
+
+def load_execution(conn, operation_refs: Collection[str]) -> Mapping[str, Any]:
     """Read all ledger inputs inside the batch caller's read transaction."""
+    if not operation_refs:
+        return EMPTY_EXECUTION_SNAPSHOT
     ledger = ExecutionLedgerService(conn)
     with ledger.read_snapshot() as scope:
-        return {"facts": ledger.load_many(scope, operation_refs, include_history=False)}
+        return {"facts": ledger.load(scope, operation_refs, include_history=False)}
 
 
 def project_execution_snapshot(raw):
     """The ledger projector consumes captured inputs and performs no SQL."""
-    # load_many 已拒绝缺失的工序，project_loaded_facts 逐个投影载入的工序，这里不再重复核对集合。
-    projections = {
-        row.operation_ref: row
-        for row in project_loaded_facts(raw["facts"], include_history=False)
-    }
+    # load 已拒绝缺失的工序，project_loaded_fact_map 直接按工序键投影载入的工序，这里不再重复核对集合。
     # BatchFacts already includes every projection; global plan/ledger clocks add no
     # batch fact and would invalidate it when an unrelated historical plan changes.
-    return {"projections": projections}
-
-
-def protects_execution(projection):
-    return bool(projection.reports or projection.execution_state != "unreported"
-                or projection.data_quality == "invalid")
+    return {"projections": project_loaded_fact_map(raw["facts"]).by_ref}
 
 
 def copied_execution(row, quantity, plan_identity):
     """复制出的新工序：身份有效（这行会真实插入）、还没有报工、也没排进计划，目标数量按新批次。"""
     operation = {**row, "operation_ref": None, "identity_active": 1, "batch_quantity": quantity}
-    return project_execution(operation, [], current_task=None, comparison_task=None, plan_identity=plan_identity)
+    return project_execution(operation, [], current_task_ref=None, comparison_task_ref=None, plan_identity=plan_identity)
 
 
-def operation_execution_fields(row, execution, *, include_details):
-    gaps = list(execution.data_gaps)
+def operation_progress(execution):
+    """工序进度只认唯一台账：四态 ``execution_state`` 与是否完工。详情工序与列表摘要共用，``batch_progress`` 只读这两项。"""
     state = execution.execution_state
-    quality = execution.data_quality
-    if row["status"] == "completed" and state != "complete":
-        gaps.append({"code": "completion_inconsistent", "message": "工序标着已完工，但报工记录还对不上；系统保留原来的完工标记和删除保护，请核对。"})
-        quality = "invalid"
-    status = {"complete": "completed", "started": "processing", "partial": "processing"}.get(state, row["status"])
-    return {"status": "completed" if row["status"] == "completed" else status,
-            "stored_status": row["status"], "execution": execution.to_dict() if include_details else None, "execution_state": state,
-            "data_quality": quality, "data_gaps": gaps, "completed": state == "complete" or row["status"] == "completed"}
+    return {"execution_state": state, "completed": state == "complete"}
 
 
-def batch_progress(operations, stored_status):
+def operation_execution_fields(execution):
+    """详情工序的执行情况：完整台账投影、进度两项，以及台账给出的数据质量与缺口。"""
+    return {"execution": execution.to_dict(), **operation_progress(execution),
+            "data_quality": execution.data_quality, "data_gaps": execution.data_gaps}
+
+
+def batch_progress(operations):
+    """批次状态由工序台账归约成三态，与批次 Stage-1 SQL 的 ``done_cnt`` / ``derived_status`` 同构：
+    有工序且全部台账完工为 ``completed``，任一工序已有报工为 ``processing``，其余（含没有工序的空批）为 ``pending``。"""
     done = sum(op["completed"] for op in operations)
-    complete = bool(operations) and done == len(operations)
-    started = any(op["execution_state"] not in (None, "unreported") for op in operations)
-    return done, complete, "completed" if complete else "processing" if started else stored_status
+    if operations and done == len(operations):
+        return done, True, "completed"
+    if any(op["execution_state"] != "unreported" for op in operations):
+        return done, False, "processing"
+    return done, False, "pending"

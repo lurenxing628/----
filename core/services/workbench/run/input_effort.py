@@ -15,13 +15,13 @@ def _missing(message):
     }
 
 
-def saved_seed_efforts(facts, seed_results, execution_facts):
+def saved_seed_efforts(facts, seed_results, execution_facts, *, closed_out_op_ids):
     """Read original run/trial work once per actual official version, without math."""
-    if not seed_results:
+    op_ids = list(dict.fromkeys([*(seed["op_id"] for seed in seed_results), *sorted(closed_out_op_ids)]))
+    if not op_ids:
         return {}
     result, sources = {}, {}
-    for seed in seed_results:
-        op_id = seed["op_id"]
+    for op_id in op_ids:
         fact = execution_facts.get(op_id)
         version = fact.schedule_version if fact is not None else None
         if version not in sources:
@@ -40,14 +40,17 @@ def saved_seed_efforts(facts, seed_results, execution_facts):
     return result
 
 
-def prepare_operation_efforts(*, facts, operations, batches, algo_ops, seeds, execution_facts, projections):
+def prepare_operation_efforts(
+    *, facts, operations, batches, algo_ops, seeds, execution_facts, projections, closed_out_op_ids,
+):
     return build_operation_efforts(
         operations=operations,
         batches=batches,
         algo_operations=algo_ops,
         operations_to_schedule=seeds.to_schedule,
-        seed_results=seeds.seed_results,
-        execution_facts=execution_facts,
+        retained_op_ids=seeds.frozen_op_ids,
         execution_projections={op.id: projections[facts.operation_refs[op.id]] for op in operations},
-        saved_efforts=saved_seed_efforts(facts, seeds.seed_results, execution_facts),
+        saved_efforts=saved_seed_efforts(
+            facts, seeds.seed_results, execution_facts, closed_out_op_ids=closed_out_op_ids
+        ),
     )

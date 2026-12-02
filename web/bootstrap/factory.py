@@ -5,16 +5,24 @@ import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
-from flask import Flask, current_app, g, request
+from flask import Flask, Response, current_app, g, request
 from werkzeug.serving import ThreadedWSGIServer
 
-from core.infrastructure.backup import is_maintenance_window_active
 from core.infrastructure.database import ensure_schema_on_connection, get_connection
 from core.infrastructure.logging import AppLogger, safe_log
+from core.infrastructure.maintenance_lock import MaintenanceWindowError, is_maintenance_window_active
+from web.api_responses import (
+    failure as workbench_api_failure,
+)
+from web.api_responses import (
+    log_maintenance_detection_failure,
+    maintenance_detection_failure,
+)
 from web.error_boundary import (
     render_error_template,
     wants_json_error_response,
@@ -28,7 +36,7 @@ from web.runtime_host import install_runtime_host, install_wall_clock
 from .app_config import config as _config_map
 from .json_provider import StrictJSONProvider
 from .launcher_observability import launcher_log_warning
-from .launcher_paths import is_portable_runtime, resolve_runtime_db_path, resolve_shared_data_root
+from .launcher_paths import resolve_runtime_paths
 from .launcher_shutdown import (
     RuntimeExitBackupManager,
     read_exit_backup_enabled,
@@ -45,7 +53,13 @@ from .workbench_request_lifecycle import (
     track_workbench_request_connection,
 )
 from .workbench_request_lifecycle_wsgi import call_on_workbench_request_close
-from .workbench_system_restore_recovery import prepare_system_restore_startup
+from .workbench_system_restore_recovery import (
+    ColdSystemRestoreRecoveryApp,
+    StartupRestoreCheck,
+    check_system_restore_startup,
+    make_cold_system_restore_recovery_host,
+    prepare_system_restore_startup,
+)
 
 if TYPE_CHECKING:
     from .workbench_run_runtime import WorkbenchRunRuntime
@@ -58,6 +72,14 @@ _RUNTIME_SERVER: Any = None
 _RUNTIME_SERVER_LOCK = threading.Lock()
 _RUNTIME_SERVER_SHUTDOWN_REQUESTED = False
 _FACTORY_ONCE_FLAGS_KEY = "aps.factory.once_flags"
+_ENSURE_REQUEST_DB_EXTENSION = "aps.ensure_request_db"
+_CHECK_MAINTENANCE_GATE_EXTENSION = "aps.check_maintenance_gate"
+# 路由在完成纯内存准入后再按需打开正式库连接；全局维护锁门禁仍在 before_request 先执行。
+_DEFERRED_DB_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/scheduling/runs/preview")})
+# 路由在完成纯内存准入后自行执行维护锁门禁与按需开库；挂 g.app_logger 并保留 after_request 空闲维护。
+_SELF_GATED_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/system/config/save")})
+# 纯内存释放端点：保留 WSGI 请求排空屏障与 g.app_logger，跳过文件维护锁、开库与空闲维护触发。
+_MEMORY_ONLY_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/calendar/range/release")})
 
 
 def resolve_startup_debug_flag() -> bool:
@@ -73,21 +95,71 @@ def _app_log_once(app: Flask, key: str, message: str, *args: Any) -> None:
     app.logger.warning(message, *args)
 
 
-
-
-
-def _apply_runtime_config(app: Flask, *, base_dir: str) -> None:
-    app.config["BASE_DIR"] = base_dir
+def _runtime_path_config(*, base_dir: str) -> Dict[str, Any]:
+    values: Dict[str, Any] = {"BASE_DIR": base_dir}
     if os.path.isfile(os.path.join(base_dir, "aps-complex-sample.txt")):
-        app.config["WORKBENCH_INSTANCE_LABEL"] = "复杂样例 · 独立数据"
-    data_root = resolve_shared_data_root(base_dir)
-    overrides = {} if is_portable_runtime(base_dir) else os.environ
-    app.config["DATABASE_PATH"] = resolve_runtime_db_path(base_dir)
-    app.config["LOG_DIR"] = (overrides.get("APS_LOG_DIR") or os.path.join(data_root, "logs"))
-    app.config["BACKUP_DIR"] = (overrides.get("APS_BACKUP_DIR") or os.path.join(data_root, "backups"))
-    app.config["EXCEL_TEMPLATE_DIR"] = (
-        overrides.get("APS_EXCEL_TEMPLATE_DIR") or os.path.join(data_root, "templates_excel")
+        values["WORKBENCH_INSTANCE_LABEL"] = "复杂样例 · 独立数据"
+    paths = resolve_runtime_paths(base_dir)
+    values["DATABASE_PATH"] = paths.database_path
+    values["LOG_DIR"] = paths.log_dir
+    values["BACKUP_DIR"] = paths.backup_dir
+    values["EXCEL_TEMPLATE_DIR"] = paths.excel_template_dir
+    return values
+
+
+@dataclass(frozen=True)
+class StartupContext:
+    base_dir: str
+    cfg_class: Any
+    path_config: Dict[str, Any]
+    app_logger: AppLogger
+    restore_check: StartupRestoreCheck
+
+
+def _build_startup_context(*, base_dir: str) -> StartupContext:
+    cfg_class = resolve_config_class(_config_map)
+    path_config = _runtime_path_config(base_dir=base_dir)
+    # 普通宿主与恢复宿主共用这套文件日志；它只建日志目录和文件，不碰数据库。
+    # 打包宿主没有 stderr，恢复分流记下的维护记录损坏原因只能靠这里落盘。
+    app_logger = AppLogger(
+        app_name=cfg_class.APP_NAME,
+        log_dir=path_config["LOG_DIR"],
+        log_level=cfg_class.LOG_LEVEL,
+        max_bytes=cfg_class.LOG_MAX_BYTES,
+        backup_count=cfg_class.LOG_BACKUP_COUNT,
     )
+    restore_check = check_system_restore_startup(path_config["DATABASE_PATH"], app_logger.logger)
+    return StartupContext(
+        base_dir=base_dir,
+        cfg_class=cfg_class,
+        path_config=path_config,
+        app_logger=app_logger,
+        restore_check=restore_check,
+    )
+
+
+def try_build_cold_recovery_app(
+    *, base_dir: str
+) -> Tuple[Optional[ColdSystemRestoreRecoveryApp], StartupContext]:
+    """Check the external maintenance journal before constructing Flask; return a pure WSGI host if recovery is needed."""
+    startup_context = _build_startup_context(base_dir=base_dir)
+    if not startup_context.restore_check.recovery_required:
+        return None, startup_context
+    cfg_class = startup_context.cfg_class
+    config: Dict[str, Any] = {
+        "DEBUG": bool(cfg_class.DEBUG),
+        "APP_NAME": cfg_class.APP_NAME,
+        "LOG_LEVEL": cfg_class.LOG_LEVEL,
+        "LOG_MAX_BYTES": cfg_class.LOG_MAX_BYTES,
+        "LOG_BACKUP_COUNT": cfg_class.LOG_BACKUP_COUNT,
+        **startup_context.path_config,
+    }
+    host = make_cold_system_restore_recovery_host(
+        config,
+        startup_context.app_logger.logger,
+        check=startup_context.restore_check,
+    )
+    return host, startup_context
 
 
 def should_use_runtime_reloader(debug: bool, frozen: Optional[bool] = None) -> bool:
@@ -124,16 +196,33 @@ def run_exit_backup_now() -> None:
 
 def _maintenance_gate_response():
     message = "系统正在维护中，请稍后重试。"
+    if request.path.startswith("/api/workbench/v1/"):
+        return workbench_api_failure(
+            "service_unavailable",
+            "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。",
+            503,
+        )
     if wants_json_error_response():
         return {"success": False, "error": {"code": "503", "message": message}}, 503
     return render_error_template(title="系统维护中", message=message), 503
 
 
-def _maintenance_detection_failure_response():
-    message = "系统状态检测失败，请稍后重试。"
-    if wants_json_error_response():
-        return {"success": False, "error": {"code": "500", "message": message}}, 500
-    return render_error_template(title="系统状态检测失败", message=message), 500
+def check_request_maintenance_gate(app: Flask, *, force_active: bool = False) -> Optional[Response]:
+    if force_active:
+        return app.make_response(_maintenance_gate_response())
+    try:
+        maintenance_active = bool(is_maintenance_window_active(app.config["DATABASE_PATH"], logger=app.logger))
+    except MaintenanceWindowError as exc:
+        if request.path.startswith("/api/workbench/v1/"):
+            return maintenance_detection_failure(app.logger, exc)
+        log_maintenance_detection_failure(app.logger, exc)
+        message = "系统状态检测失败，请稍后重试。"
+        if wants_json_error_response():
+            return app.make_response(({"success": False, "error": {"code": "500", "message": message}}, 500))
+        return app.make_response((render_error_template(title="系统状态检测失败", message=message), 500))
+    if maintenance_active:
+        return app.make_response(_maintenance_gate_response())
+    return None
 
 
 def _default_anchor_file() -> str:
@@ -205,7 +294,36 @@ def _register_exit_backup(app: Flask) -> None:
         _EXIT_BACKUP_REGISTERED = True
 
 
+def ensure_request_db(app: Flask):
+    """Open and track the request-scoped SQLite connection on ``g.db`` if not already mounted."""
+    if "db" not in g:
+        conn = None
+        try:
+            conn = get_connection(app.config["DATABASE_PATH"])
+            track_workbench_request_connection(conn)
+        except Exception:
+            if conn is not None:
+                try:
+                    close_workbench_request_connection(conn)
+                except Exception as close_exc:
+                    _app_log_once(
+                        app,
+                        "request_scope_mount_close_failed",
+                        "请求级容器装配失败后的数据库关闭失败，已按清理型尽力而为继续：%s",
+                        close_exc,
+                    )
+            raise
+
+        g.db = conn
+    return g.db
+
+
 def _register_request_db_hooks(app: Flask) -> None:
+    app.extensions[_ENSURE_REQUEST_DB_EXTENSION] = lambda: ensure_request_db(app)
+    app.extensions[_CHECK_MAINTENANCE_GATE_EXTENSION] = (
+        lambda *, force_active=False: check_request_maintenance_gate(app, force_active=force_active)
+    )
+
     @app.before_request
     def _open_db():
         g._aps_req_started = time.perf_counter()
@@ -215,38 +333,17 @@ def _register_request_db_hooks(app: Flask) -> None:
         # 若未来某个中间件需要这些请求级对象，则不应复用该白名单短路路径。
         if req_path.startswith("/static") or req_path in {"/system/health", "/system/runtime/shutdown"}:
             return
-        maintenance_active = False
-        maintenance_detection_error = None
-        try:
-            maintenance_active = bool(is_maintenance_window_active(app.config["DATABASE_PATH"], logger=app.logger))
-        except Exception as e:
-            maintenance_detection_error = e
-        if maintenance_detection_error is not None:
-            app.logger.error("系统状态检测失败，已中止请求：%s", maintenance_detection_error)
-            return _maintenance_detection_failure_response()
-        if maintenance_active:
-            return _maintenance_gate_response()
+        endpoint = (request.method, req_path)
+        if endpoint in _MEMORY_ONLY_ENDPOINTS or endpoint in _SELF_GATED_ENDPOINTS:
+            g.app_logger = current_app.logger
+            return
+        blocked = check_request_maintenance_gate(app)
+        if blocked is not None:
+            return blocked
         g.app_logger = current_app.logger
-
-        if "db" not in g:
-            conn = None
-            try:
-                conn = get_connection(app.config["DATABASE_PATH"])
-                track_workbench_request_connection(conn)
-            except Exception:
-                if conn is not None:
-                    try:
-                        close_workbench_request_connection(conn)
-                    except Exception as close_exc:
-                        _app_log_once(
-                            app,
-                            "request_scope_mount_close_failed",
-                            "请求级容器装配失败后的数据库关闭失败，已按清理型尽力而为继续：%s",
-                            close_exc,
-                        )
-                raise
-
-            g.db = conn
+        if endpoint in _DEFERRED_DB_ENDPOINTS:
+            return
+        ensure_request_db(app)
 
     @app.teardown_appcontext
     def _close_db(_exc):
@@ -264,7 +361,8 @@ def _register_after_request_hooks(app: Flask) -> None:
         runtime: Optional[WorkbenchRunRuntime] = app.extensions.get("workbench_run_runtime")
         if (runtime is not None and runtime.ready and resp.status_code < 400
                 and not request.path.startswith("/static/")
-                and request.path not in {"/system/health", "/system/runtime/shutdown"}):
+                and request.path not in {"/system/health", "/system/runtime/shutdown"}
+                and (request.method, request.path) not in _MEMORY_ONLY_ENDPOINTS):
             call_on_workbench_request_close(runtime.request_maintenance_check)
         return resp
 
@@ -291,10 +389,11 @@ def _register_after_request_hooks(app: Flask) -> None:
         return resp
 
 
-def create_app_core() -> Flask:
-    cfg_class = resolve_config_class(_config_map)
+def create_app_core(*, startup_context: Optional[StartupContext] = None) -> Flask:
+    if startup_context is None:
+        startup_context = _build_startup_context(base_dir=runtime_base_dir(anchor_file=_default_anchor_file()))
 
-    base_dir = runtime_base_dir(anchor_file=_default_anchor_file())
+    base_dir = startup_context.base_dir
     static_dir = os.path.join(base_dir, "static")
     templates_dir = os.path.join(base_dir, "templates")
 
@@ -302,20 +401,11 @@ def create_app_core() -> Flask:
     app.json = StrictJSONProvider(app)
     install_runtime_host(app, request_shutdown=request_runtime_server_shutdown)
     install_wall_clock(app, datetime.now)
-    app.config.from_object(cfg_class)
-    _apply_runtime_config(app, base_dir=base_dir)
-    # 普通宿主与恢复宿主共用这套文件日志；它只建日志目录和文件，不碰数据库。
-    # 打包宿主没有 stderr，恢复分流记下的维护记录损坏原因只能靠这里落盘。
-    app_logger = AppLogger(
-        app_name=app.config["APP_NAME"],
-        log_dir=app.config["LOG_DIR"],
-        log_level=app.config["LOG_LEVEL"],
-        max_bytes=app.config["LOG_MAX_BYTES"],
-        backup_count=app.config["LOG_BACKUP_COUNT"],
-    )
-    app.logger.handlers = app_logger.logger.handlers
-    app.logger.setLevel(app_logger.logger.level)
-    if prepare_system_restore_startup(app):
+    app.config.from_object(startup_context.cfg_class)
+    app.config.update(startup_context.path_config)
+    app.logger.handlers = startup_context.app_logger.logger.handlers
+    app.logger.setLevel(startup_context.app_logger.logger.level)
+    if prepare_system_restore_startup(app, startup_check=startup_context.restore_check):
         return app
     # 静态资源长缓存（配合 url_for('static', ...) 版本参数）；只在没配置时给默认值，配成 0 就是不缓存。
     static_max_age = app.config["SEND_FILE_MAX_AGE_DEFAULT"]

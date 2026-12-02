@@ -7,37 +7,48 @@ calendar time or zero capacity. All arithmetic keeps its original precision.
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from datetime import timedelta
-from typing import Any, Dict, NamedTuple, Optional
+from datetime import datetime, timedelta
+from itertools import repeat
+from typing import AbstractSet, Any, Dict, NamedTuple, Optional
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.capacity.plan_calendar_intervals import (
     HOUR_MICROSECONDS,
     IntervalIndex,
     hours,
-    instant,
     intersection,
     union,
 )
 from core.services.capacity.plan_calendar_limits import MAX_CALENDAR_DATES
 from core.services.capacity.resource_utilization_metrics import ResourceUtilizationMetrics
 
-from .resource_calendar import normalize_resource_calendar
+from .resource_calendar import ResourceCalendar
 from .resource_intervals import (
     KINDS,
+    OccupancyKey,
     ResourceIntervals,
+    format_conflict_spans,
     identity_issue,
     occupying_tasks,
     resource_cohort,
-    sweep_details,
+    sweep_conflict_spans,
 )
 from .resource_pressure import DEFAULT_PRESSURE_THRESHOLD, pressure_signal
 from .resource_summary import resource_summary
 
 RESOURCE_METRIC_VERSION = "decision-resource-v4"
-__all__ = ["ResourceTaskIndex", "resource_cohort", "resource_summary", "RESOURCE_METRIC_VERSION"]
+__all__ = [
+    "ResourceTaskIndex",
+    "calendar_period_bounds",
+    "period_identity",
+    "resource_cohort",
+    "resource_summary",
+    "RESOURCE_METRIC_VERSION",
+]
 
 _INSIDE_FIELDS = ("occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours")
+_DETAIL_TASK_FIELDS = ("row_ref", "segment_index", "operation_ref", "batch_ref", "batch_label", "process_label",
+                       "start", "end", "locked")
 _SPAN_FIELDS = ("span_occupied_hours", "span_summed_hours", "span_overlap_hours", "overlap_span_hours")
 
 
@@ -90,15 +101,20 @@ def _daily_signals(capacity, span, *, calendar_available, work_complete, potenti
 
 
 class _ResourceMeasurement:
-    def __init__(self, resource, intervals, calendar, low, high, work_available, source,
+    def __init__(self, resource, intervals, calendar: ResourceCalendar, low, high, work_available, source,
                  *, retain_statistics_values=True):
         self.resource, self.intervals = resource, intervals
         self.low, self.high, self.work_available, self.source = low, high, work_available, source
         self.retain_statistics_values = retain_statistics_values
-        self.calendar = normalize_resource_calendar(calendar, low, high)
+        self.calendar = calendar
         self.days, self.known_days = self.calendar.days, self.calendar.known_days
         self.windows = self.calendar.windows
         self.metrics = ResourceUtilizationMetrics.from_normalized_availability(intervals.intervals, self.windows)
+        self.conflict_metrics = (
+            self.metrics
+            if intervals.conflict_intervals is intervals.intervals
+            else ResourceUtilizationMetrics.from_normalized_availability(intervals.conflict_intervals, self.windows)
+        )
         self.known_span = IntervalIndex.from_normalized(intersection(self.metrics.span.intervals, self.calendar.known_coverage))
         # Every indexed task carries its permanent operation, so the workload is complete exactly when arrangements are.
         self.work_state = "complete" if work_available else "unavailable"
@@ -134,11 +150,17 @@ class _ResourceMeasurement:
         capacity_complete = known_day_count == len(calendar_days)
         if prepared is None:
             raw = self.metrics.window(low, high, precision=None)
+            conflict_raw = (
+                raw
+                if self.conflict_metrics is self.metrics
+                else self.conflict_metrics.window(low, high, precision=None)
+            )
             known_span_hours = self.known_span.hours_between(low, high)
         else:
-            raw, known_span_hours = prepared
-        raw["overlap_span_hours"] = raw["span_overlap_hours"]
-        raw["span_overlap_hours"] = raw["span_summed_hours"] - raw["span_occupied_hours"]
+            raw, conflict_raw, known_span_hours = prepared
+        raw["overlap_hours"] = conflict_raw["overlap_hours"]
+        raw["overlap_span_hours"] = conflict_raw["span_overlap_hours"]
+        raw["span_overlap_hours"] = conflict_raw["span_summed_hours"] - conflict_raw["span_occupied_hours"]
         # Only known natural-day slices support an outside-calendar conclusion.
         raw["outside_calendar_hours"] = known_span_hours - raw["occupied_hours"]
         known_capacity = raw["available_hours"] if known_day_count else None
@@ -182,7 +204,7 @@ class _ResourceMeasurement:
         occupied = result["occupied_hours"]
         complete = capacity_complete and self.work_available
         state = "complete" if complete else "partial" if known_days or self.work_available else "unavailable"
-        result.update({"resource_ref": self.resource["ref"], "resource_kind": self.resource["kind"], "label": self.resource["label"],
+        result.update({"resource_ref": self.resource["ref"], "resource_kind": self.resource["kind"],
                        "state": state, "available_hours": capacity, "known_available_hours": known_capacity,
                        "utilization_ratio": values.ratio, "demand_ratio": values.demand,
                        "known_utilization_ratio": values.known_ratio, "known_demand_ratio": values.known_demand,
@@ -222,16 +244,15 @@ class _ResourceMeasurement:
         result.update(self.window_statistics(low, high, days, threshold))
         return result
 
-    def _full_natural_window(self, low, high, days):
-        return (low < high and low == self.low and high == self.high and self.calendar.natural_day_window
-                and days and days[0].low == low and days[-1].high == high)
+    def _full_natural_window(self, low, high):
+        """Whether [low, high] is the whole non-point index window, whose calendar days are its natural days."""
+        return low < high and low == self.low and high == self.high
 
     def day_filter_summary(self, threshold):
-        """Full natural-day filtering facts at one threshold; None when the window is not whole natural days."""
-        days = self.calendar.days_in(self.low, self.high)
-        if not self._full_natural_window(self.low, self.high, days):
+        """Full natural-day filtering facts at one threshold; None for a point window."""
+        if not self._full_natural_window(self.low, self.high):
             return None
-        self.window_statistics(self.low, self.high, days, threshold)
+        self.window_statistics(self.low, self.high, self.calendar.days_in(self.low, self.high), threshold)
         return self._day_filter_summaries[threshold]
 
     def window_statistics(self, low, high, days, threshold):
@@ -245,20 +266,29 @@ class _ResourceMeasurement:
         high_unknown = overload_unknown = conflict_unknown = False
         unknown_periods, unavailable_periods = 0, 0
         zero_capacity_reason = None
-        full_natural_window = self._full_natural_window(low, high, days)
+        full_natural_window = self._full_natural_window(low, high)
         prepared_days = None
         if full_natural_window and len(days) > 1:
             boundaries = [days[0].low] + [day.high for day in days]
             raw_days = self.metrics.windows_at_boundaries(boundaries, precision=None)
+            conflict_days = (
+                None
+                if self.conflict_metrics is self.metrics
+                else self.conflict_metrics.windows_at_boundaries(boundaries, precision=None)
+            )
             known_prefix = self.known_span.prefix_values_at_sorted(boundaries)
             previous_known = next(known_prefix)
-            prepared_days = zip(raw_days, known_prefix)
+            prepared_days = zip(raw_days, repeat(None) if conflict_days is None else conflict_days, known_prefix)
         for day in days:
             first, last = day.low, day.high
             prepared = None
             if prepared_days is not None:
-                raw_day, current_known = next(prepared_days)
-                prepared = raw_day, (current_known - previous_known) / HOUR_MICROSECONDS
+                raw_day, conflict_day, current_known = next(prepared_days)
+                prepared = (
+                    raw_day,
+                    raw_day if conflict_day is None else conflict_day,
+                    (current_known - previous_known) / HOUR_MICROSECONDS,
+                )
                 previous_known = current_known
             value = self.values(first, last, [day], prepared=prepared,
                                 retain=self.retain_statistics_values if prepared is not None else True)
@@ -339,37 +369,74 @@ class _ResourceMeasurement:
         return result
 
     def details(self, low, high, days):
+        """Rows and conflicts name the saved row; a report-segment row also keeps its 0-based ``segment_index``.
+        Also returns the conflict spans the ``conflicts`` list formats, in its order. Unknown arrangements list
+        none and count no contribution."""
+        if not self.work_available:
+            return {"conflicts": [], "tasks": [], "reservation_overlaps": [], "reservations": [],
+                    "contribution_operation_count": None, "known_contribution_operation_count": None,
+                    "reservation_overlap_basis": "reservation_span_overlap"}, []
         rows = self.intervals.overlapping(low, high)
-        natural = sweep_details(rows, low, high)
+        actual_refs = self.intervals.actual_row_refs
         windows = union(value for day in days if day.available for value in day.windows)
         clipped = [(first, last, task) for start, end, task in rows
                    for first, last in intersection([(max(start, low), min(end, high))], windows)]
-        working = sweep_details(clipped, low, high)
         complete = all(day.available for day in days)
         known_calendar = any(day.available for day in days)
         tasks, reservations = [], []
-        for (start, end, raw), task in zip(rows, natural["tasks"]):
+        for start, end, raw in rows:
             span = hours([(max(start, low), min(end, high))])
             occupied = hours(intersection([(max(start, low), min(end, high))], windows))
-            item = {**task, "span_hours": span, "occupied_hours": occupied if complete else None,
-                    "known_occupied_hours": occupied if known_calendar else None, "locked": raw.get("locked")}
+            item = {**{key: raw[key] for key in _DETAIL_TASK_FIELDS}, "span_hours": span,
+                    "occupied_hours": occupied if complete else None,
+                    "known_occupied_hours": occupied if known_calendar else None}
             reservations.append(item)
             if occupied > 0 or not complete:
                 tasks.append(item)
         known_contributors = {task["operation_ref"] for task in tasks
                               if task["known_occupied_hours"] is not None and task["known_occupied_hours"] > 0}
-        return {"conflicts": working["conflicts"], "tasks": tasks, "reservation_overlaps": natural["conflicts"],
-                "reservations": reservations, "contribution_operation_count": len(known_contributors) if complete and self.work_available else None,
+        conflict_spans = sweep_conflict_spans(clipped, low, high, actual_row_refs=actual_refs)
+        overlap_spans = sweep_conflict_spans(rows, low, high, actual_row_refs=actual_refs)
+        return (
+            {
+                "conflicts": format_conflict_spans(conflict_spans),
+                "tasks": tasks,
+                "reservation_overlaps": format_conflict_spans(overlap_spans),
+                "reservations": reservations,
+                "contribution_operation_count": len(known_contributors) if complete else None,
                 "known_contribution_operation_count": len(known_contributors) if known_calendar else None,
-                "reservation_overlap_basis": "reservation_span_overlap"}
+                "reservation_overlap_basis": "reservation_span_overlap",
+            },
+            conflict_spans,
+        )
+
+
+def calendar_period_bounds(calendar, window_low: datetime, window_high: datetime, grain: str, *,
+                           start: Optional[datetime], end: Optional[datetime]):
+    """The periods ``(start, end, group, placeholder)`` of ``[start, end]`` inside the index window
+    ``[window_low, window_high]`` that ``calendar``'s natural days cover."""
+    low = max(window_low, start) if start is not None else window_low
+    high = min(window_high, end) if end is not None else window_high
+    if low > high:
+        return []
+    return calendar.periods_between(grain, low, high)
+
+
+def period_identity(first, last, group, placeholder, grain):
+    """One period's public identity: its bucket key, the group it pages under (a shift's policy date) and bounds."""
+    key = grain + ":" + first.isoformat() + "/" + last.isoformat()
+    return {"key": key, "bucket_key": key, "group_key": group if grain == "shift" else key,
+            "date": group, "grain": grain, "start": first.isoformat(), "end": last.isoformat(), "placeholder": placeholder}
 
 
 class ResourceTaskIndex:
-    """Normalize each task once; query one resource's window or selected days."""
+    """Normalize each task once; query one resource's window or selected days. Each query takes the resource's
+    ``ResourceCalendar``, which its caller normalized once over this index's window."""
 
-    def __init__(self, tasks, start, end, *, work_available=True, source="archived_resource_calendar",
-                 task_intervals, retain_statistics_values=True):
-        self.low, self.high = instant(start), instant(end)
+    def __init__(self, tasks, start: datetime, end: datetime, *, work_available=True,
+                 source="archived_resource_calendar", task_intervals, retain_statistics_values=True,
+                 actual_occupancy_refs: AbstractSet[OccupancyKey] = frozenset()):
+        self.low, self.high = start, end
         if self.low > self.high:
             raise WorkbenchCommandRejected("invalid_input", "资源比较窗口的结束不能早于开始。", 422)
         last = (self.high - timedelta(microseconds=1)).date() if self.low < self.high else self.low.date()
@@ -381,17 +448,20 @@ class ResourceTaskIndex:
         rows = defaultdict(list)
         for task, interval in occupying_tasks(tasks, self.low, self.high, task_intervals=task_intervals):
             for kind in KINDS:
-                value = task.get(kind)
-                if value is None or value.get("ref") is None:
+                value = task[kind]
+                if value is None:
                     self.identity_issues.append(identity_issue(kind))
                     continue
                 rows[kind, value["ref"]].append((max(interval[0], self.low), min(interval[1], self.high), task))
-        self._resources = {key: ResourceIntervals(value) for key, value in rows.items()}
+        self._resources = {
+            key: ResourceIntervals(value, actual_row_refs=actual_occupancy_refs)
+            for key, value in rows.items()
+        }
         self._empty = ResourceIntervals([])
         self._last_sweep = None
         self._measurements = {}
 
-    def _measurement(self, resource, calendar, *, retain_statistics_values):
+    def _measurement(self, resource, calendar: ResourceCalendar, *, retain_statistics_values):
         key = (resource["kind"], resource["ref"])
         current = self._measurements.get(key)
         if current is not None and current[0] is calendar:
@@ -410,19 +480,18 @@ class ResourceTaskIndex:
         """Drop one resource's calendar measurement once the caller keeps its compact summary."""
         self._measurements.pop((resource["kind"], resource["ref"]))
 
-    def window(self, resource, calendar, *, threshold=DEFAULT_PRESSURE_THRESHOLD, start=None, end=None):
+    def window(self, resource, calendar: ResourceCalendar, *, threshold=DEFAULT_PRESSURE_THRESHOLD,
+               start: Optional[datetime] = None, end: Optional[datetime] = None):
+        """The whole window's fold, or the fold of the sub-window ``start``..``end`` inside it."""
         measurement = self._measurement(resource, calendar, retain_statistics_values=self.retain_statistics_values)
-        return measurement.window(instant(start) if start is not None else None, instant(end) if end is not None else None, threshold)
+        return measurement.window(start, end, threshold)
 
-    def window_with_days(self, resource, calendar):
-        """Whole-window fold and its day rows; this measurement keeps each day's values for the day rows."""
+    def window_with_days(self, resource, calendar: ResourceCalendar):
+        """Whole-window fold and its day cells; this measurement keeps each day's values for the day cells."""
         measurement = self._measurement(resource, calendar, retain_statistics_values=True)
-        return (
-            measurement.window(None, None, DEFAULT_PRESSURE_THRESHOLD),
-            self.periods(resource, calendar, threshold=DEFAULT_PRESSURE_THRESHOLD, grain="day"),
-        )
+        return measurement.window(None, None, DEFAULT_PRESSURE_THRESHOLD), self.day_cells(resource, calendar)
 
-    def day_filter_summary(self, resource, calendar, *, threshold):
+    def day_filter_summary(self, resource, calendar: ResourceCalendar, *, threshold):
         """Full natural-day filtering facts of the whole window at one threshold."""
         return self._measurement(resource, calendar, retain_statistics_values=self.retain_statistics_values).day_filter_summary(threshold)
 
@@ -435,44 +504,34 @@ class ResourceTaskIndex:
         return [{"start": low.isoformat(), "end": high.isoformat(), "concurrent_operations": count}
                 for low, high, count in intervals.swept] if self.work_available else []
 
-    def _period_bounds(self, measurement, grain, start, end):
-        low = max(self.low, instant(start)) if start is not None else self.low
-        high = min(self.high, instant(end)) if end is not None else self.high
-        if measurement.days:
-            low = max(low, measurement.days[0].low)
-            high = min(high, measurement.days[-1].high)
-        if low > high:
-            return []
-        return measurement.calendar.periods_between(grain, low, high)
-
-    @staticmethod
-    def _period_identity(first, last, group, placeholder, grain):
-        key = grain + ":" + first.isoformat() + "/" + last.isoformat()
-        return {"key": key, "bucket_key": key, "group_key": group if grain == "shift" else key,
-                "date": group, "grain": grain, "start": first.isoformat(), "end": last.isoformat(), "placeholder": placeholder}
-
-    def period_facts(self, resource, calendar, *, threshold, grain="day", start=None, end=None):
+    def period_facts(self, resource, calendar: ResourceCalendar, *, threshold, grain, start: datetime, end: datetime):
         measurement = self._measurement(resource, calendar, retain_statistics_values=self.retain_statistics_values)
-        return [{**self._period_identity(first, last, group, placeholder, grain),
-                 **measurement.period_statistics(first, last, measurement.calendar.days_in(first, last), grain, group, threshold,
+        return [{**period_identity(first, last, group, placeholder, grain),
+                 **measurement.period_statistics(first, last, calendar.days_in(first, last), grain, group, threshold,
                     whole=grain == "week" and first == self.low and last == self.high)}
-                for first, last, group, placeholder in self._period_bounds(measurement, grain, start, end)]
+                for first, last, group, placeholder in calendar_period_bounds(
+                    calendar, self.low, self.high, grain, start=start, end=end)]
 
-    def periods(self, resource, calendar, *, threshold, grain="day", start=None, end=None, details=False, group_keys=None):
+    def period_cell(self, resource, calendar: ResourceCalendar, bound, *, grain, threshold):
+        """One period's value cell (``bound`` from ``calendar_period_bounds``): its measure, light statistics and
+        identity, without arrangements."""
+        first, last, group, placeholder = bound
         measurement = self._measurement(resource, calendar, retain_statistics_values=self.retain_statistics_values)
-        result = []
-        for first, last, group, placeholder in self._period_bounds(measurement, grain, start, end):
-            identity = self._period_identity(first, last, group, placeholder, grain)
-            if group_keys is not None and identity["group_key"] not in group_keys:
-                continue
-            days = measurement.calendar.days_in(first, last)
-            whole = grain == "week" and first == self.low and last == self.high
-            cell = measurement.cell(first, last, days, whole=whole)
-            cell.update(measurement.period_statistics(first, last, days, grain, group, threshold, whole=whole), **identity)
-            if details:
-                cell.update(measurement.details(first, last, days) if self.work_available else
-                            {"conflicts": [], "tasks": [], "reservation_overlaps": [], "reservations": [], "contribution_operation_count": None,
-                             "known_contribution_operation_count": None,
-                             "reservation_overlap_basis": "reservation_span_overlap"})
-            result.append(cell)
-        return result
+        days = calendar.days_in(first, last)
+        whole = grain == "week" and first == self.low and last == self.high
+        cell = measurement.cell(first, last, days, whole=whole)
+        cell.update(measurement.period_statistics(first, last, days, grain, group, threshold, whole=whole),
+                    **period_identity(first, last, group, placeholder, grain))
+        return cell
+
+    def day_cells(self, resource, calendar: ResourceCalendar):
+        """The whole window's natural-day value cells at the default attention line."""
+        return [self.period_cell(resource, calendar, bound, grain="day", threshold=DEFAULT_PRESSURE_THRESHOLD)
+                for bound in calendar_period_bounds(calendar, self.low, self.high, "day", start=None, end=None)]
+
+    def period_details(self, resource, calendar: ResourceCalendar, bound):
+        """One period's arrangements for a detail read: its tasks, conflicts and reservations, and the conflict spans
+        its ``conflicts`` list in order (``sweep_conflict_spans``)."""
+        first, last, _group, _placeholder = bound
+        measurement = self._measurement(resource, calendar, retain_statistics_values=self.retain_statistics_values)
+        return measurement.details(first, last, calendar.days_in(first, last))

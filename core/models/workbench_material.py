@@ -6,7 +6,7 @@ from typing import Any, Dict
 
 from core.errors import ValidationError
 from core.models.enums import MATERIAL_STATUS_VALUES
-from core.models.workbench_resource_input import resource_object, resource_text
+from core.models.workbench_resource_input import business_code_text, resource_object, resource_text
 from core.shared.strict_parse import JS_SAFE_INT_MAX, is_stored_number
 
 _CLEARABLE = ("spec", "unit", "remark")
@@ -27,16 +27,8 @@ def _stock_qty(value: Any) -> float:
     return quantity if quantity else 0.0
 
 
-def normalize_material_input(action: str, payload: Any) -> Dict[str, Any]:
-    """Keep omissions distinct from clearing; never inspect current database state."""
-    if type(action) is not str or action not in _TOP_LEVEL:
-        raise ValidationError("不支持的物料操作。", field="action")
-    payload = resource_object(payload, _TOP_LEVEL[action], "input")
-    if action == "delete":
-        return {}
+def normalize_material_body(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
-    if action == "create":
-        result["business_code"] = resource_text(payload.get("business_code"), "business_code")
     if action == "create" or "label" in payload:
         result["label"] = resource_text(payload.get("label"), "label")
     fields = resource_object(payload.get("fields", {}), _FIELDS, "fields")
@@ -52,4 +44,20 @@ def normalize_material_input(action: str, payload: Any) -> Dict[str, Any]:
                 raise ValidationError("状态请选择启用或停用。", field="fields.status")
             normalized[key] = status
     result["fields"] = normalized
+    return result
+
+
+def normalize_material_input(action: str, payload: Any) -> Dict[str, Any]:
+    """Keep omissions distinct from clearing; never inspect current database state."""
+    if type(action) is not str or action not in _TOP_LEVEL:
+        raise ValidationError("不支持的物料操作。", field="action")
+    payload = resource_object(payload, _TOP_LEVEL[action], "input")
+    if action == "delete":
+        return {}
+    result: Dict[str, Any] = {}
+    if action == "create":
+        result["business_code"] = business_code_text(
+            payload.get("business_code"), label="物料编号"
+        )
+    result.update(normalize_material_body(action, payload))
     return result

@@ -7,6 +7,7 @@ from datetime import date, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
 from core.algorithms.evaluation_completion import prepare_evaluation_context
@@ -86,7 +87,6 @@ class SharedSearch:
             "parent_entry_id": self.archive.current_entry(self.search_objective), **fact,
         }
         event["event_id"] = len(self.events) + 1
-        event.setdefault("elapsed_ms", max(int((self.budget.clock() - self.budget.started_at) * 1000), 0))
         self.events.append(event)
         return event["event_id"]
 
@@ -221,7 +221,7 @@ class SharedSearch:
         view.stage_charged_seconds[id(stage)] = view.stage_charged_seconds.get(id(stage), 0.0) + max(
             finished_at - started_at, 0.001)
         skip_reason = skip_reason or next((event.get("reason") for event in reversed(new_events)
-            if event.get("execution_kind") == "request_skipped" or event.get("event_type") == "decode_skipped"), None)
+            if event.get("event_type") == "decode_skipped"), None)
         new_decisions = self.decode_session.new_decisions - before_new
         reused_decisions = self.decode_session.reused_decisions - before_reused
         improvements = list(dict.fromkeys(target for event in new_events for target in event["improved_objectives"]))
@@ -294,6 +294,7 @@ class SharedSearch:
 def open_shared_search(
     *, objective_name: str, scheduler: GreedyScheduler, operations: List[OpForScheduleAlgo], batches: Dict[str, Batch],
     required_hours_by_op_id: Mapping[int, float], seed_results: List[ScheduleResult],
+    outside_occupancies: Tuple[ResourceOccupancy, ...],
     downtime_map: Dict[str, List[Tuple[datetime, datetime]]], resource_pool: ResourcePool,
     graph_ready_context: Optional[Dict[str, Any]], start_dt: datetime, end_date: date, readiness_gate_enabled: bool,
     clock: Callable[[], float], started_at: float, deadline: float, configured_seconds: float,
@@ -316,8 +317,9 @@ def open_shared_search(
     search = SharedSearch(archive=archive, budget=budget)
     search.decode_session = SharedDecodeSession(
         archive=archive, budget=budget, scheduler=scheduler, operations=operations, batches=batches,
-        required_hours_by_op_id=required_hours_by_op_id, seed_results=seed_results, downtime_map=downtime_map,
-        resource_pool=resource_pool, graph_ready_context=graph_ready_context, start_dt=start_dt, end_date=end_date,
+        required_hours_by_op_id=required_hours_by_op_id, seed_results=seed_results,
+        outside_occupancies=outside_occupancies, downtime_map=downtime_map, resource_pool=resource_pool,
+        graph_ready_context=graph_ready_context, start_dt=start_dt, end_date=end_date,
         readiness_gate_enabled=readiness_gate_enabled, event_sink=search.record_event,
         evaluation_context=evaluation_context)
     return search

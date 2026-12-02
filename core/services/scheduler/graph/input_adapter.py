@@ -41,8 +41,8 @@ def _build_operation_node(
     # 这里只做图节点投影，不再逐字段复核。
     return OperationGraphNode(
         node_id=make_operation_node_id(row.id),
+        op_id=row.id,
         batch_id=row.batch_id,
-        piece_id=row.piece_id,
         op_code=row.op_code,
         seq=row.seq,
         duration_minutes=_operation_duration_minutes(row, batches[row.batch_id]),
@@ -54,7 +54,6 @@ def _build_operation_node(
             if row.source == INTERNAL else ()
         ),
         external_group_key=_external_group_key(row),
-        raw={"id": row.id},
     )
 
 

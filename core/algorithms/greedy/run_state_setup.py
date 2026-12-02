@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.algorithm_runtime.downtime import occupy_resource
 from core.algorithm_runtime.run_state import ScheduleRunState
+from core.algorithm_runtime.runtime_state import update_machine_last_state
 from core.errors import ValidationError
 
 from .dispatch.sgs_checkpoint import CHECKPOINT_FIELD, DecodeCheckpoint
@@ -25,6 +26,19 @@ def prepare_run_state(
         _initialize_ready_progress(
             state=state,
             ready_starts=prepared_inputs.parsed_ready_starts(),
+        )
+    for occ in prepared_inputs.outside_occupancies:
+        occupy_resource(state.machine_timeline, occ.machine_id, occ.start_time, occ.end_time)
+        occupy_resource(state.operator_timeline, occ.operator_id, occ.start_time, occ.end_time)
+        update_machine_last_state(
+            last_end_by_machine=state.last_end_by_machine,
+            last_op_type_by_machine=state.last_op_type_by_machine,
+            machine_id=occ.machine_id,
+            end_time=occ.end_time,
+            seed_mode=True,
+            start_time=occ.start_time,
+            op_id=occ.op_id,
+            op_type_id=occ.op_type_id,
         )
     if prepared_inputs.seed_applications:
         for app in prepared_inputs.seed_applications:

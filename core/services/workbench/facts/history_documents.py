@@ -7,7 +7,7 @@
 """
 
 from functools import cached_property
-from typing import Any, Dict, FrozenSet, Mapping, NoReturn, Optional
+from typing import Any, Callable, Dict, FrozenSet, Mapping, NoReturn, Optional
 
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.shared.strict_parse import is_exact_positive_int
@@ -21,12 +21,19 @@ def _corrupt() -> NoReturn:
 
 class HistoryDocuments:
     def __init__(self, row: Mapping[str, Any]) -> None:
-        self._row = row
+        self._read: Callable[[str], Any] = row.__getitem__
+
+    @classmethod
+    def lazy(cls, read_column: Callable[[str], Optional[str]]) -> "HistoryDocuments":
+        """按需仅查询实际访问的那一文档列，由调用方读快照提供单列读取函数。"""
+        instance = object.__new__(cls)
+        instance._read = read_column
+        return instance
 
     @cached_property
     def deferred_operation_ids(self) -> FrozenSet[int]:
         """这一版因等料延后、没有排进计划的工序 id。"""
-        ids = read_stored_json(self._row["deferred_operation_ids_json"], list)
+        ids = read_stored_json(self._read("deferred_operation_ids_json"), list)
         if not all(is_exact_positive_int(op_id) for op_id in ids):
             _corrupt()
         return frozenset(ids)
@@ -37,15 +44,15 @@ class HistoryDocuments:
 
         条目损坏与文档读不出是同一种存储损坏。
         """
-        raw = self._row["operation_effort_json"]
+        raw = self._read("operation_effort_json")
         return None if raw is None else saved_operation_efforts(read_stored_json(raw, dict), on_corrupt=_corrupt)
 
     @cached_property
     def material_policy(self) -> Dict[str, Any]:
-        return read_stored_json(self._row["material_policy_json"], dict)
+        return read_stored_json(self._read("material_policy_json"), dict)
 
     @cached_property
     def algorithm(self) -> Optional[Dict[str, Any]]:
         """候选采用时的算法摘要；试调采用没有算法，存 NULL，读出 None。"""
-        raw = self._row["algorithm_json"]
+        raw = self._read("algorithm_json")
         return None if raw is None else read_stored_json(raw, dict)

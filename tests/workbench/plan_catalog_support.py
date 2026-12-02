@@ -25,7 +25,8 @@ def seed_operation(conn):
     conn.execute("INSERT INTO Parts(part_no, part_name) VALUES ('CAT-P', 'Catalog part')")
     conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('CAT-B', 'CAT-P', 1)")
     return conn.execute(
-        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('CAT-OP', 'CAT-B', 1, 'Catalog op')"
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_hours, unit_hours) "
+        "VALUES ('CAT-OP', 'CAT-B', 1, 'Catalog op', 0, 0)"
     ).lastrowid
 
 
@@ -38,11 +39,8 @@ def ensure_history_head(
     version: int,
     *,
     plan_ref: Optional[str] = None,
-    status: str = "success",
-    strategy: str = "catalog",
     schedule_time: str = START,
     adopted_at: Optional[str] = None,
-    created_by: str = "pytest",
     request_key: Optional[str] = None,
     declared_operator: Optional[str] = None,
     application_operator: Optional[str] = None,
@@ -90,16 +88,16 @@ def ensure_history_head(
     effort_json = canonical_json(operation_effort) if operation_effort is not None else None
     conn.execute(
         """INSERT INTO ScheduleHistory (
-            version, plan_ref, schedule_time, adopted_at, strategy, batch_count, op_count,
-            result_status, created_by, request_key, declared_operator, application_operator, reason,
+            version, plan_ref, schedule_time, adopted_at, batch_count, op_count,
+            request_key, declared_operator, application_operator, reason,
             source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at, finished_at,
             algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
             baseline_captured_task_count, material_policy_json, deferred_operation_ids_json,
             operation_effort_json, plan_start_time, plan_end_time, end_includes_point,
             gantt_node_count, gantt_graph_json
         ) VALUES (
-            ?, ?, ?, ?, ?, 0, 0,
-            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, 0, 0,
+            ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
             ?, ?, ?,
@@ -111,9 +109,6 @@ def ensure_history_head(
             ref,
             schedule_time,
             adopted_iso,
-            strategy,
-            status,
-            created_by,
             request_key,
             declared_operator,
             application_operator,
@@ -158,7 +153,7 @@ def _build_plan_gantt_graph(conn, s_rows) -> Dict[str, Any]:
         """SELECT bo.*, r.ref AS operation_ref
            FROM BatchOperations bo
            JOIN WorkbenchPlanSourceRefs r
-             ON r.kind = 'operation' AND r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
+             ON r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
            WHERE bo.batch_id IN (SELECT value FROM json_each(?))""",
         (batch_json,),
     )
@@ -175,28 +170,45 @@ def _build_plan_gantt_graph(conn, s_rows) -> Dict[str, Any]:
     task_intervals = {}
     for r in s_rows:
         t_ref = r["task_ref"]
-        tasks.append(
-            {
-                "task_ref": t_ref,
-                "operation_ref": r["operation_ref"],
-                "batch_id": r["batch_id"],
-                "piece_id": r["piece_id"],
-                "sequence": r["seq"],
-                "process_label": r["op_type_name"],
-                "start": r["start_time"],
-                "end": r["end_time"],
-                "machine_ref": r["machine_ref"],
-                "operator_ref": r["operator_ref"],
-            }
-        )
-        task_intervals[t_ref] = row_interval(r)
+        interval = row_interval(r)
+        task: Dict[str, Any] = {
+            "task_ref": t_ref,
+            "operation_ref": r["operation_ref"],
+            "batch_id": r["batch_id"],
+            "piece_id": r["piece_id"],
+            "sequence": r["seq"],
+            "process_label": r["op_type_name"],
+            "start": r["start_time"],
+            "end": r["end_time"],
+            "basis_kind": r["basis_kind"],
+            "resource_segments": (
+                ()
+                if interval[0] == interval[1]
+                else ((interval[0], interval[1], r["machine_ref"], r["operator_ref"]),)
+            ),
+        }
+        if r["source"] == "internal" and r["basis_kind"] == "execution_seed" and interval[0] != interval[1]:
+            task["segments"] = [
+                {
+                    "start": r["start_time"],
+                    "end": r["end_time"],
+                    "machine_ref": r["machine_ref"],
+                    "machine_label": r["machine_label"],
+                    "operator_ref": r["operator_ref"],
+                    "operator_label": r["operator_label"],
+                    "report_ref": new_ref(),
+                }
+            ]
+        tasks.append(task)
+        task_intervals[t_ref] = interval
     return build_gantt_graph(tasks, relations, scope="full_plan", task_intervals=task_intervals)
 
 
 def sync_history_from_schedule(conn, version: int) -> None:
     cursor = conn.execute(
         """SELECT task_ref, operation_ref, start_time, end_time, start_us, end_us, is_point_event,
-                  batch_id, piece_id, seq, op_type_name, machine_ref, operator_ref
+                  batch_id, piece_id, seq, op_type_name, machine_ref, machine_label,
+                  operator_ref, operator_label, source, basis_kind
            FROM Schedule
            WHERE version = ?
            ORDER BY start_us ASC, id ASC""",
@@ -285,7 +297,7 @@ def insert_schedule_rows(
            FROM BatchOperations bo
            JOIN Batches b ON b.batch_id = bo.batch_id
            JOIN WorkbenchPlanSourceRefs r
-             ON r.kind = 'operation' AND r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
+             ON r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
            WHERE bo.id IN (SELECT value FROM json_each(?))""",
         (json.dumps(op_ids),),
     )
@@ -354,6 +366,7 @@ def insert_schedule_rows(
         q_basis = item["quantity_basis"] if "quantity_basis" in item else quantity_basis
         q_reason = item["quantity_reason"] if "quantity_reason" in item else None
         lock_status = item["lock_status"] if "lock_status" in item else "unlocked"
+        basis_kind = item["basis_kind"] if "basis_kind" in item else "planned"
         sched_id = item["id"] if "id" in item else None
 
         params.append(
@@ -393,6 +406,7 @@ def insert_schedule_rows(
                 s_ref,
                 s_label,
                 lock_status,
+                basis_kind,
             )
         )
 
@@ -407,7 +421,7 @@ def insert_schedule_rows(
             machine_id, machine_ref, machine_label,
             operator_id, operator_ref, operator_label,
             supplier_id, supplier_ref, supplier_label,
-            lock_status
+            lock_status, basis_kind
         ) VALUES (
             ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
@@ -418,7 +432,7 @@ def insert_schedule_rows(
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, ?,
-            ?
+            ?, ?
         )""",
         params,
     )
@@ -535,7 +549,6 @@ def update_schedule_rows(
 def history(
     conn,
     version: int,
-    status: str = "success",
     *,
     op_id: Optional[int] = None,
     time: str = START,
@@ -545,8 +558,6 @@ def history(
     plan_ref = ensure_history_head(
         conn,
         version,
-        status=status,
-        strategy="catalog",
         schedule_time=time,
         baseline_version=baseline_version,
         baseline_ref=baseline_ref,

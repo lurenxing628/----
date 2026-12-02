@@ -10,18 +10,14 @@ def identity_values(task):
 
 
 def task_index(tasks):
-    by_ref = {}
-    for task in tasks:
-        by_ref.setdefault(task['task_ref'], []).append(task)
-    return by_ref
+    return {task['task_ref']: task for task in tasks}
 
 
 def matched_task(row, by_ref):
     value = row['values']
-    candidates = by_ref.get(value['task_ref'], [])
-    if len(candidates) != 1:
+    task = by_ref.get(value['task_ref'])
+    if task is None:
         raise WorkbenchCommandRejected('invalid_input', '任务编号在当前范围里没有唯一对应的一条，请重新下载模板；不能用自己编的、过期的或范围外的编号。', 422)
-    task = candidates[0]
     expected = identity_values(task)
     if (value['batch_id'] != task['batch_id'] or value['operation_label'] != task['operation_label']
             or value['operation_scope'] != expected['operation_scope']

@@ -7,10 +7,12 @@ const built = compile({
   sources: ['WorkbenchFormat.js', 'ResourceRail.jsx'].map(name => ({ path: name, code: fs.readFileSync(path.join(app, name), 'utf8') })),
   check_combined: false,
 }).outputs;
+const resourceKeys = ['process', 'material', 'op_int', 'machine', 'operator', 'op_ext', 'supplier'];
 const nodes = Object.fromEntries([
   ['process', '工艺', '项'], ['material', '物料', '条'], ['op_int', '自制工种', '个'], ['machine', '设备', '台'],
-  ['operator', '人员', '人'], ['op_ext', '外协工种', '个'], ['supplier', '供应商', '家']
-].map(([key, label, unit]) => [key, { label, unit, icon: key }]));
+  ['operator', '人员', '人'], ['op_ext', '外协工种', '个'], ['supplier', '供应商', '家'],
+  ['calendar', '工作日历', '项']
+].map(([key, label, unit]) => [key, { label, unit, icon: key === 'calendar' ? 'calendar-days' : key }]));
 function runtime(storage = memoryStorage()) {
   let choice;
   const React = { Fragment: 'fragment', createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
@@ -28,7 +30,7 @@ function runtime(storage = memoryStorage()) {
       },
     },
   });
-  for (const out of built) vm.runInContext(out.code, context);
+  for (const out of built) vm.runInContext(out.code, context, { filename: path.join(app, out.path) });
   const render = props => expand(context.__wbRuntime.getModule('ResourceRail.jsx')(props));
   // 与侧栏同一运行时里的 kit：显示层按它认 kit 统一错误对象。
   render.failure = context.__wbRuntime.getModule('shared/contract/kit.js').failure;
@@ -50,24 +52,59 @@ function text(node) {
   return node && typeof node === 'object' ? text(node.props.children) : node == null || node === false ? '' : String(node);
 }
 const hasClass = (node, name) => (node.props.className || '').split(' ').includes(name);
-function fixture() {
-  const items = Object.fromEntries(Object.keys(nodes).map(key => [key, { status: 'recorded', counts: { total: 3, active: 3 }, issues: [] }]));
-  items.process = { status: 'pending', counts: { total: 4, route: 0, source: 4, hours: 0, ready: 0, legacy: 4, managed: 0,
-    legacy_route_present: 4, route_confirmed: 0, source_confirmed: 0, hours_confirmed: 0 }, issues: [] };
-  items.material.counts = { total: 0 };
+function buildCalendarSummary({ allowUrgent = true, saturdayProhibited = false } = {}) {
+  const days = Array.from({ length: 7 }, (_, index) => {
+    const date = '2026-10-' + String(5 + index).padStart(2, '0');
+    const isWorking = index < 5;
+    const explicit = (index < 5 && !allowUrgent) || (index === 5 && saturdayProhibited);
+    const hours = isWorking || (index === 5 && saturdayProhibited) ? 7.3 : 0;
+    return {
+      date, weekday: index, source: explicit ? 'explicit' : 'service_default', status: 'known', explicit, issues: [],
+      effective: {
+        is_working: isWorking,
+        is_rest: !isWorking,
+        rest_reason: index === 5 && saturdayProhibited ? 'priorities_disabled' : !isWorking ? 'zero_hours' : null,
+        hours,
+        efficiency: 1,
+        effective_hours: isWorking ? hours : 0,
+        normal_effective_hours: isWorking ? hours : 0,
+        urgent_effective_hours: isWorking && allowUrgent ? hours : 0,
+        window_start: hours > 0 ? date + 'T08:00:00' : date + 'T00:00:00',
+        window_end: hours > 0 ? date + 'T15:18:00' : date + 'T00:00:00',
+        allow_normal: isWorking,
+        allow_urgent: isWorking && allowUrgent,
+        crosses_midnight: false,
+      },
+    };
+  });
+  const sum = field => Number(days.reduce((acc, day) => acc + day.effective[field], 0).toFixed(4));
+  return {
+    days, week_start: '2026-10-05', week_end: '2026-10-11', factory_today: '2026-10-08', basis: '全局班次按起始日期归到那一天。',
+    standard_hours: { status: 'known', value: 7.3 }, holiday_default_efficiency: { status: 'known', value: 0.8, basis: '假期未填写效率时使用此值。', issues: [] },
+    stats: {
+      work_days: days.filter(day => day.effective.is_working).length,
+      rest_days: days.filter(day => day.effective.is_rest).length,
+      configured_days: days.filter(day => day.explicit).length,
+      default_days: days.filter(day => !day.explicit).length,
+      effective_hours: sum('effective_hours'),
+      normal_effective_hours: sum('normal_effective_hours'),
+      urgent_effective_hours: sum('urgent_effective_hours'),
+      issues: [],
+      unavailable_days: 0,
+    },
+  };
+}
+function fixture(options = {}) {
+  const items = Object.fromEntries(resourceKeys.map(key => [key, { status: 'recorded', counts: { total: 3, active: 3 } }]));
+  items.process = { status: 'pending', counts: { total: 4, route: 0, source: 4, hours: 0, ready: 0,
+    route_confirmed: 4, source_confirmed: 0, hours_confirmed: 0 }, issues: [] };
+  items.material = { status: 'zero', counts: { total: 0 } };
   items.op_int.counts = { total: 3, active: 3, without_machines: 0, available_operators: 3 };
   items.op_ext.counts = { total: 1, active: 1, merge_mode_unset: 1, available_suppliers: 1 };
-  const days = Array.from({ length: 7 }, (_, index) => ({ date: '2026-10-' + String(5 + index).padStart(2, '0'), weekday: index,
-    source: 'service_default', status: 'known', explicit: false, issues: [], effective: { is_rest: index >= 5,
-      rest_reason: index === 5 ? 'priorities_disabled' : index === 6 ? 'zero_hours' : null, effective_hours: index >= 5 ? 0 : 7.3,
-      window_start: '2026-10-05T08:00:00', window_end: '2026-10-05T16:00:00', hours: 8, efficiency: 1,
-      allow_normal: index < 5, allow_urgent: index < 5, crosses_midnight: false } }));
-  const calendar = { days, week_start: '2026-10-05', week_end: '2026-10-11', factory_today: '2026-10-08', basis: '全局班次按起始日期归到那一天。',
-    standard_hours: { status: 'known', value: 7.3 }, holiday_default_efficiency: { status: 'known', value: 0.8, basis: '假期未填写效率时使用此值。', issues: [] },
-    stats: { work_days: 5, rest_days: 2, configured_days: 0, default_days: 7, effective_hours: 36.5,
-      normal_effective_hours: 36.5, urgent_effective_hours: 36.5, issues: [], unavailable_days: 0 } };
+  const calendar = buildCalendarSummary(options);
   const counts = Object.fromEntries(Object.entries(items).map(([key, item]) => [key, { total: item.counts.total }]));
-  counts.summary = { loading: false, error: null, data: { readiness: { items }, calendar } };
+  // counts.summary 是汇总读取本身（useQuery 的返回）：结果在 result，读到的数据在 result.data。
+  counts.summary = { loading: false, error: null, result: { data: { readiness: { items }, calendar } } };
   return { node: 'material', counts, onNode() {}, onNavigate() {} };
 }
 
@@ -95,6 +132,7 @@ assert(!text(tree).includes('匹配设备'));
 find(tree, node => hasClass(node, 'rail-toggle')).props.onClick();
 tree = render({ ...props, node: 'machine' });
 assert.equal(tree.props['data-collapsed'], 'true');
+assert.equal(find(tree, node => node.props['data-rail-node'] === 'calendar').props.title, '工作日历');
 const remount = runtime(storage);
 tree = remount(props);
 assert.equal(tree.props['data-collapsed'], 'true');
@@ -108,7 +146,7 @@ let calendar = find(tree, node => hasClass(node, 'hb-cal-block'));
 const cells = all(calendar).filter(node => node.props['data-calendar-date']);
 assert.equal(cells.length, 7);
 assert.equal(text(find(cells[0], node => hasClass(node, 'rail-day-value'))), '7.3');
-assert.equal(text(find(cells[5], node => hasClass(node, 'rail-day-value'))), '禁排');
+assert.equal(text(find(cells[5], node => hasClass(node, 'rail-day-value'))), '休息');
 assert.equal(text(find(cells[6], node => hasClass(node, 'rail-day-value'))), '休息');
 assert(!text(find(calendar, node => hasClass(node, 'hb-cal-strip'))).includes('默认'));
 assert(!text(find(calendar, node => hasClass(node, 'hb-cal-strip'))).includes('小时'));
@@ -116,19 +154,38 @@ assert(text(calendar).includes('每日折算标准工时（小时）'));
 assert(text(calendar).includes('自制 · 全局'));
 assert(text(calendar).includes('本周全部按默认规则'));
 assert(!text(calendar).includes('普通件'));
-props.counts.summary.data.calendar.stats.urgent_effective_hours = 0;
-tree = remount(props); calendar = find(tree, node => hasClass(node, 'hb-cal-block'));
+tree = remount(fixture({ saturdayProhibited: true })); calendar = find(tree, node => hasClass(node, 'hb-cal-block'));
+assert.equal(text(find(all(calendar).filter(node => node.props['data-calendar-date'])[5], node => hasClass(node, 'rail-day-value'))), '禁排');
+assert(text(calendar).includes('单独设置 1 天 · 按默认 6 天'));
+tree = remount(fixture({ allowUrgent: false })); calendar = find(tree, node => hasClass(node, 'hb-cal-block'));
 assert(text(calendar).includes('普通件折算 36.5 小时 · 急件折算 0.0 小时'));
+assert(text(calendar).includes('单独设置 5 天 · 按默认 2 天'));
+
+const zeroParts = fixture();
+zeroParts.counts.process = { total: 0 };
+zeroParts.counts.summary.result.data.readiness.items.process = {
+  status: 'zero',
+  counts: { total: 0, route: 0, source: 0, hours: 0, ready: 0,
+    route_confirmed: 0, source_confirmed: 0, hours_confirmed: 0 },
+  issues: [],
+};
+assert(text(find(remount(zeroParts), node => node.props['data-rail-node'] === 'process')).includes('暂无零件'));
 
 // Business failures remain visible above both expanded and collapsed navigation, including the actual error.
 const failed = fixture();
-failed.counts.summary.data.readiness.items.process.issues.push({ message: '工艺确认记录读取失败，请联系维护人员核对。' });
-failed.counts.summary.data.calendar.days[0].effective = null;
-failed.counts.summary.data.calendar.days[0].status = 'unavailable';
-failed.counts.summary.data.calendar.days[0].issues.push({ message: '班次时长无效。' });
-Object.assign(failed.counts.summary.data.calendar.stats, { work_days: null, rest_days: null, effective_hours: null, normal_effective_hours: null,
+failed.counts.summary.result.data.readiness.items.process = {
+  status: 'unavailable',
+  counts: { total: 4, route: null, source: null, hours: null, ready: null,
+    route_confirmed: null, source_confirmed: null, hours_confirmed: null },
+  issues: [{ code: 'process_workflow_unavailable', message: '工艺确认记录读取失败，请联系维护人员核对。' }],
+};
+failed.counts.summary.result.data.calendar.days[0].effective = null;
+failed.counts.summary.result.data.calendar.days[0].status = 'unavailable';
+failed.counts.summary.result.data.calendar.days[0].issues.push({ message: '班次时长无效。' });
+Object.assign(failed.counts.summary.result.data.calendar.stats, { work_days: null, rest_days: null, effective_hours: null, normal_effective_hours: null,
   urgent_effective_hours: null, unavailable_days: 1 });
 tree = remount(failed);
+assert(text(find(tree, node => node.props['data-rail-node'] === 'process')).includes('工艺阶段暂无数据'));
 assert.equal(text(find(tree, node => node.props['data-calendar-date'] === '2026-10-05')).includes('未知'), true);
 assert.equal(text(find(tree, node => node.props['data-calendar-week-hours'])), '本周折算标准工时 暂无数据');
 find(tree, node => hasClass(node, 'rail-toggle')).props.onClick(); tree = remount(failed);
@@ -136,24 +193,31 @@ const notices = find(tree, node => hasClass(node, 'rail-notices'));
 assert(text(notices).includes('工艺确认记录读取失败'));
 assert(text(notices).includes('2026-10-05：班次时长无效。'));
 // The summary read error goes through the shared display rule: kit copy is shown as is, anything else shows the rail's fallback.
-failed.counts.summary.error = remount.failure('本机数据库无法读取。');
+failed.counts.summary = { loading: false, error: remount.failure('本机数据库无法读取。'), result: null };
 assert(text(find(remount(failed), node => hasClass(node, 'rail-notices'))).includes('本机数据库无法读取。'));
-failed.counts.summary.error = new TypeError("Cannot read properties of undefined (reading 'counts')");
+failed.counts.summary = { loading: false, error: new TypeError("Cannot read properties of undefined (reading 'counts')"), result: null };
 tree = remount(failed);
 assert(text(find(tree, node => hasClass(node, 'rail-notices'))).includes('产能链读取失败，请刷新后重试。'));
 assert(!JSON.stringify(tree).includes('Cannot read properties'), 'A non-kit error message never reaches the rail');
 
-const loading = fixture(); loading.counts.summary = { loading: true };
+const loading = fixture(); loading.counts.summary = { loading: true, error: null, result: null };
 tree = runtime()(loading);
 assert(text(tree).includes('正在读取…'));
 assert(!text(tree).includes('未知'));
 assert(!text(tree).includes('暂无数据'));
 
-const uncertain = fixture();
-uncertain.counts.summary.data.readiness.items.op_int.counts.available_operators = null;
-uncertain.counts.summary.data.readiness.items.op_ext.counts.available_suppliers = 0;
-tree = runtime()(uncertain);
-assert(text(find(tree, node => node.props['data-resource-source'] === 'op_int')).includes('匹配人员 未知'));
+const zeroSuppliers = fixture();
+zeroSuppliers.counts.summary.result.data.readiness.items.op_ext.counts.available_suppliers = 0;
+tree = runtime()(zeroSuppliers);
 assert(text(find(tree, node => node.props['data-resource-source'] === 'op_ext')).includes('匹配供应商 0'));
+assert(text(find(tree, node => node.props['data-rail-node'] === 'material')).includes('0 条'));
+
+const noSummary = fixture();
+for (const key of resourceKeys) noSummary.counts[key] = { total: null };
+noSummary.counts.summary = { loading: false, error: render.failure('本机数据库无法读取。'), result: null };
+tree = runtime()(noSummary);
+for (const key of resourceKeys) {
+  assert(text(find(tree, node => node.props['data-rail-node'] === key)).includes('暂无数据'), key);
+}
 
 console.log('resource rail presentation contract: passed');

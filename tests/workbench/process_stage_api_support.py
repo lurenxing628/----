@@ -6,7 +6,7 @@ from contextlib import contextmanager
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
-from core.services.process.workflow_state import record_confirmation
+from data.repositories.part_repo import PartRepository
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.plan_catalog_support import insert_schedule_row
 from tests.workbench.process_commands_support import CONFIRMED_AT
@@ -37,7 +37,7 @@ def seed_stage_scale(conn, code, count, *, confirmed_route=True):
     conn.commit()
     if confirmed_route:
         with TransactionManager(conn).transaction(begin_immediate=True):
-            record_confirmation(conn, code, "route", confirmed_at=CONFIRMED_AT)
+            PartRepository(conn).set_stage_confirmed_at(code, "route", CONFIRMED_AT)
 
 
 @pytest.fixture(name="stage_api")

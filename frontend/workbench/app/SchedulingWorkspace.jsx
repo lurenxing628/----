@@ -51,7 +51,7 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
       try {
         const value = await A.get(runRef, localController.signal);
         if (disposed || localController.signal.aborted) return;
-        if (!value.recovery_required) attempt = 0;
+        attempt = 0;
         setRecord(value); setVerified(true); setError(null); unsettledSince = null; done = A.terminal(value);
       } catch (problem) {
         // 只读查询：错误对象原样交给显示层（后端或传输层的中文说明），不套用命令“结果未知”的说法。
@@ -84,7 +84,7 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
     renderTrial={value => trialAction(onNavigate, value)} />;
   return <section className="plana run-job-panel rj-status-workspace" aria-label="本次排产">
     {!validRef ? <><div className="rj-heading rj-business-heading"><h2>本次排产</h2>{navigation}</div><p role="alert">这条排产记录已失效，请点「排产记录」重新选择。</p></> : <>
-      <U.Record run={record} paused={paused} checking={checking} verified={verified} retryPaused={retryPaused} retryHint="请点「刷新本次排产」再次核对。" onNavigate={onNavigate} navigation={navigation}
+      <U.Record run={record} paused={paused} checking={checking} verified={verified} retryPaused={retryPaused} onNavigate={onNavigate} navigation={navigation}
         actions={<U.Button icon="refresh-cw" aria-label="刷新本次排产" busy={checking} onClick={refresh} />} />
       <WorkbenchError error={error} />
     </>}

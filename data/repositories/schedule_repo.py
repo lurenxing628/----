@@ -7,18 +7,23 @@ from core.shared.local_datetime import datetime_to_us, us_to_iso
 
 from .base_repo import BaseRepository
 
-# An arrangement's time columns, shared by Schedule and WorkbenchRunCandidateTasks.
-STORED_INSTANT_COLUMNS = ("start_time", "end_time", "start_us", "end_us", "is_point_event")
+# Schedule's instant columns; Schedule also keeps their
+# display text (``STORED_INSTANT_COLUMNS``).
+INSTANT_US_COLUMNS = ("start_us", "end_us", "is_point_event")
+STORED_INSTANT_COLUMNS = ("start_time", "end_time") + INSTANT_US_COLUMNS
+
+
+def instant_us(start: datetime, end: datetime) -> Tuple[int, int, int]:
+    """One arrangement's instants in ``INSTANT_US_COLUMNS`` order; a point event is one whose start and end coincide."""
+    start_us, end_us = datetime_to_us(start), datetime_to_us(end)
+    return start_us, end_us, int(start_us == end_us)
 
 
 def stored_instants(start: datetime, end: datetime) -> Tuple[str, str, int, int, int]:
-    """The time columns of one arrangement, in ``STORED_INSTANT_COLUMNS`` order.
-
-    The microseconds are the instant; the display text is generated from them by ``us_to_iso`` and
-    a point event is an arrangement whose start and end coincide.
-    """
-    start_us, end_us = datetime_to_us(start), datetime_to_us(end)
-    return us_to_iso(start_us), us_to_iso(end_us), start_us, end_us, int(start_us == end_us)
+    """The time columns of one Schedule arrangement, in ``STORED_INSTANT_COLUMNS`` order: its instants
+    (``instant_us``) and the display text ``us_to_iso`` generates from them."""
+    start_us, end_us, point = instant_us(start, end)
+    return us_to_iso(start_us), us_to_iso(end_us), start_us, end_us, point
 
 
 _ARRANGEMENT_COLUMNS = (
@@ -51,6 +56,7 @@ _ARRANGEMENT_COLUMNS = (
     "supplier_ref",
     "supplier_label",
     "lock_status",
+    "basis_kind",
 )
 
 _INSERT_COLUMNS = _ARRANGEMENT_COLUMNS + STORED_INSTANT_COLUMNS

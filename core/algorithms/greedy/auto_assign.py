@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ResourceCandidates:
-    """One fixed-resource combination's static candidates in the run's pool: deduplicated machines, the
+    """One fixed-resource combination's static candidates in the run's pool: its machines in pool order, the
     diagnosis when there is none (``reason`` and the counters an attempt adds), and per-machine operators."""
 
     machines: Tuple[str, ...]
@@ -39,6 +39,7 @@ class ResourceCandidates:
     counters: Tuple[str, ...]
     _operators_by_machine: Dict[str, Tuple[str, ...]] = field(default_factory=dict, init=False)
     _pairs: Optional[Tuple[Tuple[str, str], ...]] = field(default=None, init=False)
+    _sorted_pairs: Optional[Tuple[Tuple[str, str], ...]] = field(default=None, init=False)
     _eligible_resources: Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]] = field(default=None, init=False)
 
     def operators_for_machine(self, machine_id: str) -> Tuple[str, ...]:
@@ -60,6 +61,14 @@ class ResourceCandidates:
         return pairs
 
     @property
+    def sorted_pairs(self) -> Tuple[Tuple[str, str], ...]:
+        pairs = self._sorted_pairs
+        if pairs is None:
+            pairs = tuple(sorted(self.pairs))
+            object.__setattr__(self, "_sorted_pairs", pairs)
+        return pairs
+
+    @property
     def eligible_resources(self) -> Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]]:
         if not self.machines:
             return None
@@ -69,9 +78,12 @@ class ResourceCandidates:
         return self._eligible_resources
 
 
-def prepare_resource_candidates(op: OpForScheduleAlgo, resource_pool: ResourcePool) -> ResourceCandidates:
-    fixed_machine, fixed_operator, op_type_id = fixed_resource_inputs(op)
-    machines = tuple(dict.fromkeys(resource_pool.static_machine_candidates(fixed_machine, fixed_operator, op_type_id)))
+def prepare_resource_candidates(
+    fixed_inputs: Tuple[Optional[str], Optional[str], str],
+    resource_pool: ResourcePool,
+) -> ResourceCandidates:
+    fixed_machine, fixed_operator, op_type_id = fixed_inputs
+    machines = resource_pool.static_machine_candidates(fixed_machine, fixed_operator, op_type_id)
     if machines:
         reason, counters = AUTO_ASSIGN_REASON_SUCCESS, ()
     elif resource_pool.machines_by_op_type.get(op_type_id):
@@ -85,7 +97,7 @@ def prepare_resource_candidates(op: OpForScheduleAlgo, resource_pool: ResourcePo
 def auto_assign_internal_resources_attempt(
     *,
     calendar: TimingCalendar,
-    algo_stats: Any,
+    fallback_counts: Dict[str, int],
     op: OpForScheduleAlgo,
     batch: Batch,
     batch_progress: Dict[str, datetime],
@@ -103,7 +115,7 @@ def auto_assign_internal_resources_attempt(
     overlap_reuse: Optional[SlotOverlapReuse],
     score_cache: Optional[SgsScoreCache],
 ) -> AutoAssignAttempt:
-    count = (lambda key: None) if probe_only else (lambda key: increment_counter(algo_stats, key))
+    count = (lambda key: None) if probe_only else (lambda key: increment_counter(fallback_counts, key))
     candidates = resource_preparation.resource_candidates_for(op)
     for counter in candidates.counters:
         count(counter)
@@ -113,7 +125,7 @@ def auto_assign_internal_resources_attempt(
 
     machine_candidates = _sort_machine_candidates(
         candidates.machines,
-        current_type=op.op_type_name,
+        current_type=op.op_type_id,
         last_op_type_by_machine=last_op_type_by_machine,
         machine_busy_hours=machine_busy_hours,
     )
@@ -155,7 +167,7 @@ def _sort_machine_candidates(
     return sorted(
         candidates,
         key=lambda mid: (
-            # Machine types are written only non-empty and stripped (runtime_state.update_machine_last_state).
+            # Machine types record only non-empty op_type_id identities (runtime_state.update_machine_last_state).
             0 if last_op_type_by_machine.get(mid) == current_type else 1,
             machine_busy_hours.get(mid, 0.0),
             mid,

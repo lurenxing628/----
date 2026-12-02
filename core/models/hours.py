@@ -1,15 +1,15 @@
 """Effective processing hours: one stored text per report, exact decimal totals, one public encoding.
 
 A report's hours are an admitted ``int`` or ``float`` (``is_stored_number``). Its stored text is ``str()`` of
-that value (``hours_text``), the only text reading accepts, and also the value's exact decimal amount. Totals
-are summed exactly in ``Decimal`` and kept as canonical decimal text. A total or a derived amount is not held
-to the one-entry upper bound; it only has to be finite and non-negative. Public DTOs carry a total as a number
-(``public_hours``).
+that value (``hours_text``), the only text reading accepts, and also the value's exact decimal amount
+(``exact_hours``). Totals are summed and products multiplied exactly in ``Decimal``; totals are kept as
+canonical decimal text. A total or a derived amount is not held to the one-entry upper bound; it only has to
+be finite and non-negative. Public DTOs carry a total as a number (``public_hours``).
 """
 
 import math
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation
 from typing import Iterable, List, NoReturn, Optional, Union
 
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -72,24 +72,14 @@ def stored_exact_hours(text: object) -> Decimal:
     _corrupt()
 
 
-def _exact(amount: HoursAmount) -> Decimal:
+def exact_hours(amount: HoursAmount) -> Decimal:
+    """An amount's exact decimal value: a report's admitted hours are exactly their stored text."""
     return amount if isinstance(amount, Decimal) else Decimal(hours_text(amount))
 
 
-def _exact_sum(amounts: List[Decimal]) -> Decimal:
-    # The context precision covers every digit of the sum, so no addition rounds.
-    with localcontext() as context:
-        context.prec = max(
-            28,
-            max(amount.adjusted() for amount in amounts)
-            - min(int(amount.as_tuple().exponent) for amount in amounts)
-            + len(str(len(amounts)))
-            + 4,
-        )
-        total = Decimal(0)
-        for amount in amounts:
-            total += amount
-        return total
+def hours_product(amount: HoursAmount, factor: HoursAmount) -> Decimal:
+    """The exact product of two amounts (such as unit hours times a quantity)."""
+    return exact_hours(amount) * exact_hours(factor)
 
 
 def sum_hours(amounts: Iterable[Optional[HoursAmount]]) -> HourTotals:
@@ -100,13 +90,13 @@ def sum_hours(amounts: Iterable[Optional[HoursAmount]]) -> HourTotals:
         if amount is None:
             unknown += 1
         else:
-            known.append(_exact(amount))
-    return HourTotals(_exact_sum(known) if known else None, unknown)
+            known.append(exact_hours(amount))
+    return HourTotals(sum(known, Decimal(0)) if known else None, unknown)
 
 
 def exact_hours_text(amount: HoursAmount) -> str:
     """Canonical decimal text of an amount: no exponent, no trailing fractional zeros, zero is ``"0"``."""
-    exact = _exact(amount)
+    exact = exact_hours(amount)
     if exact.is_zero():
         return "0"
     text = format(exact, "f")

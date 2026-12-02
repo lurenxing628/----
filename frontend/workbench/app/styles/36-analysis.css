@@ -133,8 +133,6 @@
       /* compact padding / min-height / value line-height for .mo-domains .wb-metric live in 20-controls.css: workbench-ui.css pins them with !important, so the plain rules here never took effect. */
       .master-overview .mo-domain {cursor:pointer;text-align:left;}
       .master-overview .mo-domain[aria-pressed=true] {outline:2px solid var(--ui-info-text);outline-offset:-2px;}
-      .master-overview .mo-gaps {border-bottom:1px solid var(--ui-border);padding:var(--space-2) 0;color:var(--ui-warning-text);}
-      .master-overview .mo-gaps ul {padding-left:20px;max-height:140px;overflow:auto;}
       .master-overview .mo-tools {display:grid;grid-template-columns:minmax(100px,1fr) minmax(120px,1fr) minmax(160px,2fr) auto minmax(110px,1fr) auto auto;padding:10px 0;align-items:flex-end;}
       .master-overview .mo-tools label {display:flex;flex-wrap:wrap;min-width:0;}
       .master-overview .mo-tools select {width:100%;}

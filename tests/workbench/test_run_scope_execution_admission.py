@@ -3,6 +3,7 @@
 import json
 import threading
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -54,9 +55,11 @@ def scope_server(candidate_case):
     register_scheduling_job_routes(bp)
     register_execution_routes(bp)
     case.app.register_blueprint(bp)
+    from types import SimpleNamespace
+
     dispatched = []
     case.app.config["WORKBENCH_RUN_JOBS_ENABLED"] = True
-    case.app.extensions["workbench_run_dispatcher"] = dispatched.append
+    case.app.extensions["workbench_run_dispatcher"] = SimpleNamespace(wake=lambda: dispatched.append(True))
 
     @case.app.before_request
     def bind_database():
@@ -83,8 +86,14 @@ def intent(base_url, settings):
     return checked, authorization
 
 
+def task_detail(base_url, task_ref):
+    """Recording reads the task's detail for its write context; the task list carries no write token."""
+    return success(base_url, "/execution/tasks/" + task_ref, {})["task"]
+
+
 def report_partial(case, base_url):
-    task = next(row for row in success(base_url, "/execution/tasks", {})["tasks"] if row["batch_id"] == "B1")
+    listed = next(row for row in success(base_url, "/execution/tasks", {})["tasks"] if row["batch_id"] == "B1")
+    task = task_detail(base_url, listed["task_ref"])
     start, end = case.conn.execute("SELECT start_time,end_time FROM Schedule WHERE version=? AND op_id=?",
                                   (case.version, case.op_id)).fetchone()
     start, end = datetime.fromisoformat(start), datetime.fromisoformat(end)
@@ -104,6 +113,7 @@ def report_partial(case, base_url):
 def assert_rejected_without_writes(case, base_url, dispatched, settings, expected, token="current-non-authorizing-token"):
     before = all_rows(case.conn)
     checked, authorization = intent(base_url, settings)
+    assert expected in {row["code"] for row in checked["blockers"]}, checked["blockers"]
     context = authorization["write_context"]
     assert context["capabilities"]["scheduling.run"] is False
     assert context["write_token"] is None
@@ -111,9 +121,8 @@ def assert_rejected_without_writes(case, base_url, dispatched, settings, expecte
     status, outcome = request(base_url, "/scheduling/runs", {"input_ref": checked["input_ref"],
         "write_token": token, "request_key": "scope-blocked-accept-" + uuid.uuid4().hex})
     assert status == 409 and outcome["committed"] is False, outcome
-    assert outcome["error"]["code"] == "constraint_conflict"
+    assert outcome["error"]["code"] == "stale_write"
     assert all_rows(case.conn) == before
-    assert dispatched == []
 
 
 def test_outside_partial_blocks_preview_and_fresh_and_stale_admission(scope_server):
@@ -131,8 +140,8 @@ def test_outside_partial_blocks_preview_and_fresh_and_stale_admission(scope_serv
         "request_key": "scope-stale-accept-" + uuid.uuid4().hex})
     assert status == 409 and outcome["committed"] is False, outcome
     assert outcome["error"]["code"] == "snapshot_stale"
-    assert all_rows(case.conn) == before and dispatched == []
-    current = next(row for row in success(base_url, "/execution/tasks", {})["tasks"] if row["task_ref"] == task["task_ref"])
+    assert all_rows(case.conn) == before
+    current = task_detail(base_url, task["task_ref"])
     status, completed = request(base_url, "/execution/tasks/" + task["task_ref"] + "/reports", {
         "request_key": "scope-complete-report-" + uuid.uuid4().hex,
         "write_token": current["execution"]["write_context"]["write_token"],
@@ -141,7 +150,49 @@ def test_outside_partial_blocks_preview_and_fresh_and_stale_admission(scope_serv
     assert status == 200 and completed["result"] == "committed", completed
     checked, authorization = intent(base_url, case.settings("B2"))
     assert authorization["write_context"]["capabilities"]["scheduling.run"] is True
+    dispatched.clear()
     status, accepted = request(base_url, "/scheduling/runs", {"input_ref": checked["input_ref"],
         "write_token": authorization["write_context"]["write_token"], "request_key": "scope-valid-accept-" + uuid.uuid4().hex})
-    assert status == 202 and dispatched == [accepted["run_ref"]], accepted
-    assert WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"])["state"] == "complete"
+    assert status == 202 and dispatched == [True], accepted
+    assert WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))["state"] == "complete"
+
+
+def test_admitted_execution_snapshot_holds_net_facts_reused_by_adoption_under_matching_revisions(scope_server):
+    """受理保存净执行事实（无写令牌、更正历史与撤销记录）；来源修订向量未变时采用复核直接复用该受理归档完成采用。"""
+    from core.models.workbench_execution import SNAPSHOT_KEYS, ExecutionProjection, ProductionReport
+
+    case, base_url, dispatched = scope_server
+    task, middle, end = report_partial(case, base_url)
+    first = task_detail(base_url, task["task_ref"])["execution"]["reports"][0]
+    status, corrected = request(base_url, "/execution/reports/" + first["report_ref"] + "/correct", {
+        "request_key": "scope-correct-report-" + uuid.uuid4().hex, "write_token": first["write_context"]["write_token"],
+        "input": {"original_revision_ref": first["revision_ref"], "reason": "核对计数", "remark": "已核对"}})
+    assert status == 200 and corrected["result"] == "committed", corrected
+    current = task_detail(base_url, task["task_ref"])
+    status, completed = request(base_url, "/execution/tasks/" + task["task_ref"] + "/reports", {
+        "request_key": "scope-complete-report-" + uuid.uuid4().hex,
+        "write_token": current["execution"]["write_context"]["write_token"],
+        "input": case.values(2, actual_start=middle.isoformat(timespec="seconds"),
+            actual_end=end.isoformat(timespec="seconds"), effective_processing_hours=(end - middle).total_seconds() / 3600)})
+    assert status == 200 and completed["result"] == "committed", completed
+    checked, authorization = intent(base_url, case.settings("B1", "B2"))
+    status, accepted = request(base_url, "/scheduling/runs", {"input_ref": checked["input_ref"],
+        "write_token": authorization["write_context"]["write_token"], "request_key": "scope-net-accept-" + uuid.uuid4().hex})
+    assert status == 202 and dispatched == [True], accepted
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert result["state"] == "complete"
+    # 受理存下的报工快照只有净执行事实：没有写令牌、更正历史和撤销记录，更正过的报工只记修订次数。
+    (stored,) = case.conn.execute("SELECT execution_json FROM WorkbenchRunJobs WHERE run_ref=?",
+                                  (accepted["run_ref"],)).fetchone()
+    reported = next(row for row in json.loads(stored) if row["operation_ref"] == task["operation_ref"])
+    assert set(reported) == SNAPSHOT_KEYS[ExecutionProjection]
+    assert not {"write_context", "remaining_plan", "voided_reports"} & set(reported)
+    assert [set(report) for report in reported["reports"]] == [SNAPSHOT_KEYS[ProductionReport]] * 2
+    assert not {"write_context", "correction_history"} & set(reported["reports"][0])
+    assert sorted(report["revision_count"] for report in reported["reports"]) == [1, 2]
+    # 采用时核对来源修订未变后直接复用受理归档的执行投影，所以这次采用能完成。
+    status_code, run_status = request(base_url, "/scheduling/runs/" + accepted["run_ref"])
+    assert status_code == 200
+    candidate_ref = run_status["data"]["candidates"][0]["candidate_ref"]
+    adopted = service(case.conn).adopt(candidate_ref, preview(case, candidate_ref), "scope-net-adopt-001", INTENT)
+    assert adopted["result"] == "committed", adopted

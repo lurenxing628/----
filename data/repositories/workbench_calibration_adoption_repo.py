@@ -13,8 +13,7 @@ class WorkbenchCalibrationAdoptionRepository(BaseRepository):
             """SELECT o.*, r.ref AS template_operation_ref, r.revision AS template_revision,
                       p.ref AS part_ref, ps.part_name
                FROM WorkbenchEntityRefs r
-               JOIN PartOperations o
-                   ON o.id=CAST(r.entity_key AS INTEGER) AND CAST(o.id AS TEXT)=r.entity_key
+               JOIN PartOperations o ON o.id=CAST(r.entity_key AS INTEGER)
                JOIN Parts ps ON ps.part_no=o.part_no
                JOIN WorkbenchEntityRefs p ON p.kind='part' AND p.active=1 AND p.entity_key=o.part_no
                WHERE r.ref=? AND r.kind='template_operation' AND r.active=1 AND o.status='active'""",
@@ -35,7 +34,7 @@ class WorkbenchCalibrationAdoptionRepository(BaseRepository):
                "request_key": request_key, "template_revision_before": before["template_revision"],
                "template_revision_after": after["template_revision"], "old_unit_hours": before["unit_hours"],
                "new_unit_hours": after["unit_hours"], "reason": intent["reason"],
-               "declared_operator": intent["declared_operator"], "confirmed": intent["confirm"], "application_operator": actor,
+               "declared_operator": intent["declared_operator"], "application_operator": actor,
                "adopted_at": adopted_at, "generated_at": evidence.generated_at,
                "method_version": suggestion["method_version"], "sample_count": suggestion["sample_count"],
                "evidence_json": evidence.audit_document(),

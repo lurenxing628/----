@@ -1,14 +1,12 @@
-"""Real process HTTP requests, complete SQLite oracles and browser contracts."""
+"""Real process HTTP requests and complete SQLite oracles."""
 
 import json
 import uuid
 from contextlib import contextmanager
-from pathlib import Path
 
 import pytest
 
 from core.services.workbench.process.queries import WorkbenchProcessQueryService
-from tests._support.node_runtime_support import run_node
 from tests.workbench.process_query_support import seed_process
 from tests.workbench.process_stage_api_support import BASE, StageAPI, seed_history, success
 from tests.workbench.process_stage_api_support import rejected as rejected
@@ -79,29 +77,6 @@ def enforce_readonly(monkeypatch):
 
     monkeypatch.setattr(WorkbenchProcessQueryService, "read_snapshot", readonly)
     return seen
-
-
-def browser_contract(mode, raw, request=None, *, intent=None, refs=None):
-    script = """
-const fs = require('node:fs'), vm = require('node:vm');
-const { compile } = require('./scripts/workbench/compile.cjs');
-const input = JSON.parse(fs.readFileSync(0, 'utf8')), context = {};
-context.window = context; vm.createContext(context);
-const files = ['resource-contract.js', 'ResourceTableFilterModel.js', 'ResourceMaterialContract.js',
-               'ProcessContract.js', 'ProcessActionContract.js'];
-for (const out of compile({ sources: files.map(file => ({ path: file, code: fs.readFileSync('frontend/workbench/app/' + file, 'utf8') })) }).outputs)
-  vm.runInContext(out.code, context, { filename: out.path });
-try {
-  const A = context.__wbRuntime.getModule('ProcessActionContract.js');
-  if (input.mode === 'delete') A.deletePreview(input.raw, input.request);
-  else A.receipt(input.raw, input.intent, input.refs);
-} catch (error) { throw new Error(String(error.message) + ' ' + JSON.stringify(error)); }
-"""
-    run_node(
-        ["-e", script],
-        input=json.dumps({"mode": mode, "raw": raw, "request": request, "intent": intent, "refs": refs}),
-        cwd=Path(__file__).resolve().parents[2],
-    )
 
 
 def seed_table_rows(api, count, prefix="TABLE-"):

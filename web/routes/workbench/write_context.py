@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, Iterable, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 from core.errors import ValidationError
 from core.models.workbench_action_values import AtomicActionPreview
@@ -34,21 +34,69 @@ class WriteBinding:
     snapshot: tuple
 
 
+@dataclass(frozen=True)
+class AdmittedWriteContext:
+    """Live write-context ticket admitted in memory before reading facts or taking the write lock."""
+
+    token: str
+    binding: WriteBinding
+
+    def confirm_live(self) -> None:
+        """Re-check under the write lock that ``self.token`` has not expired while waiting."""
+        try:
+            resolve_public_token(_SCOPE, self.token, message=messages.STALE, field="write_token")
+        except ValidationError as exc:
+            raise WorkbenchCommandRejected("stale_write", messages.STALE) from exc
+
+    def confirm_snapshot(self, current_snapshot: Any) -> None:
+        """Compare facts against the admitted snapshot after ``confirm_live()`` already ran under the lock."""
+        if self.binding.snapshot != fact_value(current_snapshot):
+            raise WorkbenchCommandRejected("stale_write", messages.STALE)
+
+    def confirm(self, current_snapshot: Any) -> None:
+        """Re-check liveness under the write lock, then compare facts against the admitted snapshot."""
+        self.confirm_live()
+        self.confirm_snapshot(current_snapshot)
+
+
+@dataclass(frozen=True)
+class AdmittedPreviewToken:
+    """Live preview ticket admitted in memory before taking the write lock; lock rechecks liveness only."""
+
+    scope: str
+    ref: str
+    value: Any
+    expired_message: str
+
+    def confirm_live(self) -> Any:
+        """Re-check under the write lock that ``self.ref`` is still live in the token registry."""
+        try:
+            resolve_public_token(self.scope, self.ref, message=self.expired_message, field="preview_ref")
+        except ValidationError as exc:
+            raise WorkbenchCommandRejected("stale_write", self.expired_message) from exc
+        return self.value
+
+
 class WriteContextFactory:
     """A single context or a batch of subjects bound to one canonical snapshot."""
 
-    def __call__(self, subject_ref: str, actions: Iterable[str], snapshot: Any) -> Dict[str, Any]:
-        return self.for_snapshot(snapshot)(subject_ref, actions)
+    def __call__(self, subject_ref: str, actions: Iterable[str], snapshot: Any, *,
+                 max_expires_at: Optional[float] = None) -> Dict[str, Any]:
+        return self.for_snapshot(snapshot, max_expires_at=max_expires_at)(subject_ref, actions)
 
-    def for_snapshot(self, snapshot: Any) -> Callable[[str, Iterable[str]], Dict[str, Any]]:
+    def for_snapshot(self, snapshot: Any, *,
+                     max_expires_at: Optional[float] = None) -> Callable[[str, Iterable[str]], Dict[str, Any]]:
         """The actual page/operation owns this issuer; rows supply only small keys."""
         facts = fact_value(snapshot)
-        issuer = PublicTokenIssuer(_SCOPE, group=facts, ttl_seconds=_TTL_SECONDS)
+        issuer = PublicTokenIssuer(_SCOPE, group=facts, ttl_seconds=_TTL_SECONDS, max_expires_at=max_expires_at)
 
         def issue(subject_ref: str, actions: Iterable[str]) -> Dict[str, Any]:
             actions_value = tuple(sorted(set(actions)))
-            token, expiry = issuer.issue_bound_with_expiry(
-                lambda canonical: WriteBinding(subject_ref, actions_value, canonical), key=(subject_ref, actions_value))
+            try:
+                token, expiry = issuer.issue_bound_with_expiry(
+                    lambda canonical: WriteBinding(subject_ref, actions_value, canonical), key=(subject_ref, actions_value))
+            except ValidationError as exc:
+                raise WorkbenchCommandRejected("snapshot_stale", messages.STALE) from exc
             return {"write_token": token, "expires_at": datetime.fromtimestamp(expiry).isoformat(timespec="seconds"),
                     "capabilities": {action: True for action in actions_value}, "blocked_reasons": []}
 
@@ -58,28 +106,31 @@ class WriteContextFactory:
 issue_write_context = WriteContextFactory()
 
 
+def policy_write_context(policy) -> Dict[str, Any]:
+    """A list row's action availability, without a write token: editing reads the row's detail for one."""
+    _actions, capabilities, blocked_reasons = policy
+    return {"capabilities": capabilities, "blocked_reasons": blocked_reasons}
+
+
 def entity_with_context(record, policy, state) -> Dict[str, Any]:
-    """A list or detail entity with its write context; the family's action policy supplies actions and blocks."""
+    """A detail entity with its write context; the family's action policy supplies actions and blocks."""
     actions, capabilities, blocked_reasons = policy
     context = issue_write_context(record.identity.ref, actions, state)
     context.update(capabilities=capabilities, blocked_reasons=blocked_reasons)
     return {**record.entity, "write_context": context}
 
 
-def validate_write_context(token: str, subject_ref: str, action: str, current_snapshot: Any) -> None:
-    """Call from the command guard, with facts re-read under its write transaction.
-
-    Never refresh a token or repair facts here. A committed request is replayed by
-    the command service before this guard, even if the original context has expired.
-    """
+def admit_write_context(token: str, subject_ref: str, action: str) -> AdmittedWriteContext:
+    """The live context ``token`` names, issued for ``subject_ref`` and permitting ``action``, before any fact is
+    read; ``WorkbenchCommandService`` admits it in Step 0 and passes the returned ticket to ``guard(ticket)`` under
+    the write lock. A committed request is replayed before Step 0, even if the original context has expired."""
     try:
         binding = resolve_public_token(_SCOPE, token, message=messages.STALE, field="write_token")
     except ValidationError as exc:
         raise WorkbenchCommandRejected("stale_write", messages.STALE) from exc
     if binding.subject_ref != subject_ref or action not in binding.actions:
         raise WorkbenchCommandRejected("stale_write", "本页数据和这次操作对不上，还没有保存。请刷新页面后重新填写。")
-    if binding.snapshot != fact_value(current_snapshot):
-        raise WorkbenchCommandRejected("stale_write", messages.STALE)
+    return AdmittedWriteContext(token, binding)
 
 
 def preview_write_context(preview_ref: str, expires_at: str, actions: Iterable[str]) -> Dict[str, Any]:
@@ -105,9 +156,16 @@ def retain_action_preview(scope: str, preview: AtomicActionPreview) -> Tuple[str
     return token, datetime.fromtimestamp(expiry).isoformat(timespec="seconds")
 
 
-def resolve_action_preview(scope: str, ref: str, operation: str, write_token: str, *,
-                           expired_message: str, mismatch_message: str) -> AtomicActionPreview:
-    """The retained preview of this operation, confirmed with its own ref as write token."""
+def admit_action_preview(
+    scope: str,
+    ref: str,
+    operation: str,
+    write_token: str,
+    *,
+    expired_message: str,
+    mismatch_message: str,
+) -> AdmittedPreviewToken:
+    """Admit a retained action preview in Step 0; the write lock only rechecks token liveness via ``confirm_live``."""
     try:
         preview = resolve_public_token(scope, ref, message=expired_message, field="preview_ref")
     except ValidationError as exc:
@@ -115,4 +173,4 @@ def resolve_action_preview(scope: str, ref: str, operation: str, write_token: st
     if preview.as_dict()["operation"] != operation:
         raise WorkbenchCommandRejected("stale_write", mismatch_message)
     validate_preview_confirmation(write_token, ref)
-    return preview
+    return AdmittedPreviewToken(scope, ref, preview, expired_message)

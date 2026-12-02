@@ -68,7 +68,7 @@ def _dispatch_key(
             proc_hours=proc_hours,
             avg_proc_hours=avg_proc_hours,
             changeover_penalty=changeover_penalty,
-            batch_order=batch_order.get(batch_id, 999999),
+            batch_order=batch_order[batch_id],
             seq=seq,
             op_id=op_id,
             atc_k=dispatch_rule.atc_k,

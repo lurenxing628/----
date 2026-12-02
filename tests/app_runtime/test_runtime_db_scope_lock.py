@@ -21,8 +21,15 @@ from web.bootstrap import launcher_cleanup_result as cleanup_mod
 from web.bootstrap import launcher_contracts as contracts_mod
 from web.bootstrap import launcher_stop as stop_mod
 from web.bootstrap.entrypoint import EntryPointDeps
+from web.bootstrap.launcher_contract_result import (
+    CONTRACT_STATUS_MISSING,
+    CONTRACT_STATUS_VALID,
+    read_runtime_contract_result,
+)
+from web.bootstrap.launcher_health import HealthProbeResult
 from web.bootstrap.launcher_lock_result import read_runtime_lock_result
 from web.bootstrap.launcher_paths import db_scope_lock_path, default_chrome_profile_dir, resolve_runtime_db_path
+from web.bootstrap.launcher_stop_state import RuntimeStopStatus
 from web.bootstrap.workbench_run_lifecycle import release_runtime_after_jobs
 from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 
@@ -197,7 +204,7 @@ def test_cleanup_rechecks_mirror_and_preserves_new_primary_instance(tmp_path, mo
         str(logs), expected_lock=old_lock, expected_contract=old_contract,
     )
     assert not result.ok and any(failure.reason == "ownership_changed" for failure in result.failures)
-    assert (contracts_mod.read_runtime_contract_result(str(mirror)).payload or {})["instance_id"] == "new-mirror-instance"
+    assert (read_runtime_contract_result(str(mirror)).payload or {})["instance_id"] == "new-mirror-instance"
     assert not (logs / "aps_runtime.json").exists()
     assert (logs / "aps_runtime.lock").is_file()
     assert lock_mod.release_runtime_lock(str(logs), expected_payload=old_lock)
@@ -250,12 +257,23 @@ def test_shutdown_release_uses_original_three_identities_and_cleans_log_mirror(t
     assert repeated.ok, "服务退出已删除镜像契约，停止命令重复清理应成功"
 
 
+def _stop_status(state, runtime_dir, logs, *, lock, contract) -> RuntimeStopStatus:
+    """停止流程用的分类结果：active 表示本进程的服务仍在，stale / absent 表示进程已退出。"""
+    active = state == "active"
+    return RuntimeStopStatus(
+        runtime_dir=str(runtime_dir), state_dir=str(logs), contract=contract,
+        contract_status=CONTRACT_STATUS_MISSING if contract is None else CONTRACT_STATUS_VALID, lock=lock,
+        host="127.0.0.1", port=6322, endpoint_up=active, pid=os.getpid(), pid_exists=active,
+        pid_match=True if active else None, lock_active=active, state=state,
+    )
+
+
 def test_stop_retains_initial_shell_database_and_contract_through_wait(tmp_path, monkeypatch):
     _distinct_lock_starts(monkeypatch)
     runtime_dir, logs, database = tmp_path / "app", tmp_path / "app" / "logs", tmp_path / "aps.db"
     old_lock = _acquire(runtime_dir, logs, database)
     old_contract = _publish_claim(runtime_dir, logs, database, old_lock, "old-stop-instance")["payload"]
-    original_status = dict(state="active", runtime_dir=str(runtime_dir), state_dir=str(logs), lock=old_lock, contract=old_contract)
+    original_status = _stop_status("active", runtime_dir, logs, lock=old_lock, contract=old_contract)
     new = {}
     monkeypatch.setattr(stop_mod, "_classify_runtime_state", lambda directory: original_status)
     monkeypatch.setattr(stop_mod, "_request_runtime_shutdown", lambda *args, **kwargs: True)
@@ -264,11 +282,11 @@ def test_stop_retains_initial_shell_database_and_contract_through_wait(tmp_path,
         assert lock_mod.release_runtime_lock(str(logs), expected_payload=old_lock)
         new["lock"] = _acquire(runtime_dir, logs, database)
         new["publication"] = _publish_claim(runtime_dir, logs, database, new["lock"], "new-stop-instance")
-        return dict(state="stale", state_dir=str(logs), endpoint_up=False, lock=new["lock"], contract=new["publication"]["payload"])
+        return _stop_status("stale", runtime_dir, logs, lock=new["lock"], contract=new["publication"]["payload"])
 
     monkeypatch.setattr(stop_mod, "_wait_for_runtime_stop", wait_and_replace)
     assert stop_mod.stop_runtime_from_dir(str(runtime_dir)) == 1
-    assert (contracts_mod.read_runtime_contract_result(str(logs)).payload or {})["instance_id"] == "new-stop-instance"
+    assert (read_runtime_contract_result(str(logs)).payload or {})["instance_id"] == "new-stop-instance"
     assert (read_runtime_lock_result(str(logs)).payload or {})["started_at"] == new["lock"]["started_at"]
     assert (lock_mod.read_runtime_lock_result_from_path(db_scope_lock_path(str(database))).payload or {})["started_at"] == new["lock"]["db_lock"]["started_at"]
     assert lock_mod.release_runtime_lock(str(logs), expected_payload=new["lock"])
@@ -280,7 +298,7 @@ def test_stop_succeeds_after_server_exit_cleans_configured_log_mirror(tmp_path, 
     claim = _acquire(runtime_dir, logs, database)
     publication = _publish_claim(runtime_dir, configured_logs, database, claim, "normal-stop-instance")
     contract = publication["payload"]
-    active = dict(state="active", runtime_dir=str(runtime_dir), state_dir=str(logs), lock=claim, contract=contract)
+    active = _stop_status("active", runtime_dir, logs, lock=claim, contract=contract)
     monkeypatch.setattr(stop_mod, "_classify_runtime_state", lambda directory: active)
     monkeypatch.setattr(stop_mod, "_request_runtime_shutdown", lambda *args, **kwargs: True)
 
@@ -290,7 +308,7 @@ def test_stop_succeeds_after_server_exit_cleans_configured_log_mirror(tmp_path, 
         )
         assert result.ok
         assert lock_mod.release_runtime_lock(str(logs), expected_payload=claim)
-        return dict(state="absent", state_dir=str(logs), endpoint_up=False, lock=None, contract=None)
+        return _stop_status("absent", runtime_dir, logs, lock=None, contract=None)
 
     monkeypatch.setattr(stop_mod, "_wait_for_runtime_stop", server_exits)
     assert stop_mod.stop_runtime_from_dir(str(runtime_dir)) == 0
@@ -312,7 +330,7 @@ def test_release_follows_the_database_lock_path_recorded_in_the_claim(tmp_path):
 
 
 def _make_real_lock_deps(tmp_path: Path, events: List[str], *, prelaunch_log_dir: Path) -> EntryPointDeps:
-    def _create_app() -> Flask:
+    def _create_host(_base_dir: str) -> Flask:
         events.append("create_app")
         app = Flask("db-scope-lock-entrypoint-test")
         app.config["LOG_DIR"] = str(prelaunch_log_dir)
@@ -328,7 +346,7 @@ def _make_real_lock_deps(tmp_path: Path, events: List[str], *, prelaunch_log_dir
             events.append("server_close")
 
     return EntryPointDeps(
-        create_app=_create_app,
+        create_host=_create_host,
         clear_launch_error=lambda *a, **k: None,
         current_runtime_owner=lambda: _OWNER,
         resolve_prelaunch_log_dir=lambda runtime_dir: str(prelaunch_log_dir),
@@ -492,7 +510,7 @@ def test_reloader_parent_process_only_supervises_without_runtime_side_effects(tm
         resolve_startup_debug_flag=lambda: True,
         clear_launch_error=lambda *a, **k: side_effects.append("clear_launch_error"),
         acquire_runtime_lock=lambda *a, **k: side_effects.append("acquire_lock"),
-        create_app=lambda: side_effects.append("create_app"),  # type: ignore[arg-type,return-value]
+        create_host=lambda _base_dir: side_effects.append("create_host"),
         prepare_runtime_server=lambda *a, **k: side_effects.append("prepare_server"),
         serve_runtime_app=lambda *, server: side_effects.append("serve"),
     )
@@ -583,7 +601,7 @@ def test_recovery_host_disables_runtime_reloader_even_in_debug_child(tmp_path: P
         EXCEL_TEMPLATE_DIR=str(runtime_dir / "templates"),
         WORKBENCH_SYSTEM_JOURNAL_DIR=str(tmp_path / "journal"),
     )
-    configure_system_restore_recovery(app)
+    configure_system_restore_recovery(app, job_ref=None)
     assert app.config.get("WORKBENCH_RUN_RUNTIME_REASON") == RECOVERY
 
     reloader_constructed: List[str] = []
@@ -610,7 +628,7 @@ def test_recovery_host_disables_runtime_reloader_even_in_debug_child(tmp_path: P
 
     deps = replace(
         entrypoint_mod._default_deps(),
-        create_app=lambda: app,
+        create_host=lambda _base_dir: app,
         resolve_startup_debug_flag=lambda: True,
         should_use_runtime_reloader=lambda debug: True,
         should_own_runtime_resources=lambda debug: True,
@@ -741,7 +759,7 @@ def test_reloader_child_file_change_triggers_ordered_cleanup_and_exit_3_then_nor
         contract_ports.append(int(port))
         return contracts_mod.write_runtime_contract_file(directory, host, port, **kwargs)
 
-    def _make_app() -> Flask:
+    def _make_app(_base_dir: str) -> Flask:
         app = Flask("reloader-cycle-test")
         app.config.update(
             DEBUG=True,
@@ -759,7 +777,7 @@ def test_reloader_child_file_change_triggers_ordered_cleanup_and_exit_3_then_nor
 
     deps = replace(
         entrypoint_mod._default_deps(),
-        create_app=_make_app,
+        create_host=_make_app,
         install_run_runtime=lambda target_app, runtime_lock: _TrackedRuntime(str(db_path)),
         prepare_runtime_server=_prepare_and_track,
         serve_runtime_app=factory_mod.serve_runtime_app,
@@ -971,4 +989,59 @@ def test_diverged_lock_namespace_shared_db_missing_exe_path_blocks_live_pid_and_
         assert (lock_mod.read_runtime_lock_result_from_path(str(db_lock)).payload or {})["owner"] == "owner-b"
     finally:
         assert lock_mod.release_runtime_lock(str(logs2), expected_payload=claim_b)
+
+
+def test_stop_timeout_and_corrupt_db_lock_use_real_state_classification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_dir, logs, database = tmp_path / "app", tmp_path / "app" / "logs", tmp_path / "shared" / "aps.db"
+    claim = _acquire(runtime_dir, logs, database)
+    contract = _publish_claim(runtime_dir, logs, database, claim, "real-classify-stop-instance")["payload"]
+    db_lock = Path(db_scope_lock_path(str(database)))
+
+    try:
+        monkeypatch.setattr(
+            stop_mod,
+            "probe_runtime_health_result",
+            lambda url, timeout_s=0.75: HealthProbeResult(True),
+        )
+        monkeypatch.setattr(stop_mod, "_request_runtime_shutdown", lambda _contract: False)
+        monkeypatch.setattr(stop_mod, "_STOP_GRACE_SECONDS", 0.0)
+
+        status = stop_mod._classify_runtime_state(str(runtime_dir))
+        assert (status.state, status.endpoint_up, status.pid) == ("active", True, os.getpid())
+        assert status.contract == contract
+
+        claims = stop_mod.read_initial_runtime_claims(status)
+        assert claims["db_lock_error"] is None
+        assert claims["expected_database_lock"] is not None
+
+        assert stop_mod.stop_runtime_from_dir(str(runtime_dir)) == 1
+        log_text = (logs / "launcher.log").read_text(encoding="utf-8")
+        assert "runtime_stop_failed reason=shutdown_request_failed state=active" in log_text
+        assert (logs / "aps_runtime.json").is_file()
+        assert (logs / "aps_runtime.lock").is_file()
+        assert db_lock.is_file()
+
+        monkeypatch.setattr(
+            stop_mod,
+            "probe_runtime_health_result",
+            lambda url, timeout_s=0.75: HealthProbeResult(False),
+        )
+        monkeypatch.setattr(stop_mod, "query_pid_state", lambda pid, *, state_dir: False)
+        db_lock.write_text("corrupt_without_equals\n", encoding="utf-8")
+
+        stale_status = stop_mod._classify_runtime_state(str(runtime_dir))
+        assert stale_status.state == "stale"
+        stale_claims = stop_mod.read_initial_runtime_claims(stale_status)
+        assert stale_claims["db_lock_error"] == "lock_invalid_format"
+
+        assert stop_mod.stop_runtime_from_dir(str(runtime_dir)) == 1
+        log_text = (logs / "launcher.log").read_text(encoding="utf-8")
+        assert "原数据库运行锁归属无法确认，已保留当前锁：lock_invalid_format" in log_text
+        assert db_lock.read_text(encoding="utf-8") == "corrupt_without_equals\n"
+    finally:
+        db_lock.unlink(missing_ok=True)
+        (logs / "aps_runtime.lock").unlink(missing_ok=True)
 

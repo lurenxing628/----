@@ -1,11 +1,11 @@
-import { failure } from './shared/contract/kit.js';
+import { failure, hasSurroundingPySpace, isBlankPySpace, trimPySpace } from './shared/contract/kit.js';
 
 function serialize(rows) {
-  if (rows.length === 1 && !rows[0].seq.trim() && !rows[0].op_type_name.trim()) return '';
+  if (rows.length === 1 && isBlankPySpace(rows[0].seq) && isBlankPySpace(rows[0].op_type_name)) return '';
   return rows.map(row => {
     let name = row.op_type_name;
-    if (/[;；\r\n"]/.test(name) || name !== name.trim()) name = '"' + name.replace(/"/g, '""') + '"';
-    return row.seq + ': ' + name;
+    if (/[;；"]/.test(name) || hasSurroundingPySpace(name)) name = '"' + name.replace(/"/g, '""') + '"';
+    return trimPySpace(row.seq) + ': ' + name;
   }).join('；');
 }
 function fromEntity(entity) {

@@ -6,16 +6,20 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterator, List, Optional, Protocol, Set, TypeVar
+from typing import Callable, Iterator, List, Optional, Protocol, Set, TypeVar
 
 from flask import Flask, has_request_context
 
-_LOCAL = threading.local()
+
+class _FrameLocal(threading.local):
+    frame: Optional[RequestFrame] = None
+
+
+_LOCAL = _FrameLocal()
 
 
 def current_frame() -> Optional[RequestFrame]:
-    # threading.local 在没进过请求的线程里没有 frame 属性，那时就是没有当前请求帧。
-    return getattr(_LOCAL, "frame", None)
+    return _LOCAL.frame
 
 
 @contextmanager
@@ -75,6 +79,18 @@ class WorkbenchRequestLifecycle:
         self._state = "accepting"
         self._failures = 0
         self._owner: Optional[MaintenanceOwner] = None
+        self._drain_hooks: List[Callable[[], None]] = []
+
+    def register_drain_hook(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` outside the lifecycle lock once admission leaves ``accepting``."""
+        run_now = False
+        with self._condition:
+            if self._state == "accepting":
+                self._drain_hooks.append(callback)
+            else:
+                run_now = True
+        if run_now:
+            callback()
 
     @property
     def status(self):
@@ -92,6 +108,7 @@ class WorkbenchRequestLifecycle:
             return ticket
 
     def release(self, ticket: RequestTicket) -> None:
+        hooks: List[Callable[[], None]] = []
         with self._condition:
             if ticket.finished:
                 return
@@ -102,7 +119,10 @@ class WorkbenchRequestLifecycle:
             if ticket.failures or not ticket.connections_closed:
                 self._failures += 1
                 self._state = "stopping"
+                hooks, self._drain_hooks = self._drain_hooks, []
             self._condition.notify_all()
+        for hook in hooks:
+            hook()
 
     def shutdown(self, wait=True, timeout=None):
         """Irreversibly stop admission; False never authorizes lock release.
@@ -115,12 +135,18 @@ class WorkbenchRequestLifecycle:
             if any(ticket.thread == threading.get_ident() for ticket in self._active):
                 raise RuntimeError("Request threads cannot shutdown/drain their unclosed HTTP response")
             self._state = "stopping"
+            hooks, self._drain_hooks = self._drain_hooks, []
             self._condition.notify_all()
+        for hook in hooks:
+            hook()
+        with self._condition:
             return self._wait(wait, timeout)
 
     def _wait(self, wait, timeout, owner: Optional[RequestTicket] = None):
-        deadline = None if timeout is None else time.monotonic() + max(0, timeout)
-        while self._active.difference({owner} if owner else set()):
+        if wait and timeout is not None and timeout < 0:
+            return False
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while len(self._active) > (1 if owner is not None and owner in self._active else 0):
             remaining = None if deadline is None else deadline - time.monotonic()
             if not wait or (remaining is not None and remaining <= 0):
                 return False
@@ -144,7 +170,11 @@ class WorkbenchRequestLifecycle:
                 raise RuntimeError("Request lifecycle is already stopping or under maintenance")
             self._owner = MaintenanceOwner(self, ticket)
             self._state = "maintenance"
-            return self._owner
+            hooks, self._drain_hooks = self._drain_hooks, []
+            owner = self._owner
+        for hook in hooks:
+            hook()
+        return owner
 
 
 class MaintenanceOwner:

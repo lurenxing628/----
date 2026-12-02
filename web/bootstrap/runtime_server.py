@@ -19,6 +19,8 @@ class RuntimeBindError(RuntimeError):
 
 
 class _RuntimeServer(ThreadedWSGIServer):
+    request_queue_size = 256
+
     def server_bind(self):
         try:
             # HTTPServer resolves getfqdn here. The runtime publishes the bound

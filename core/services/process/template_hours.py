@@ -1,6 +1,7 @@
-"""Current template hours: stable identity, existing revision and caller transaction."""
+"""The one writer of current template hours, inside the caller's write transaction."""
 
-from core.models.workbench_command import WorkbenchCommandRejected
+from typing import Any, Dict, Sequence, Tuple
+
 from core.services.process.workflow_state import reset_part_confirmations_from
 from data.repositories.workbench_process_hours_repo import WorkbenchProcessHoursRepository
 
@@ -10,15 +11,20 @@ class ProcessTemplateHours:
         self.conn = conn
         self.repo = WorkbenchProcessHoursRepository(conn)
 
-    def revise_current(self, current, values):
-        """Revise a current row already read in the caller's write transaction."""
-        if not self.conn.in_transaction:
-            raise RuntimeError("模板工时修订必须在调用方写事务中执行。")
+    def apply_part_changes(self, part_no: str, op_changes: Sequence[Tuple[int, Dict[str, Any]]]) -> None:
+        """Write already-diffed non-empty template-hour changes for one part and reset its hours confirmation once."""
+        for op_id, changes in op_changes:
+            self.repo.update_operation_hours(op_id, changes)
+        reset_part_confirmations_from(self.conn, part_no, "hours")
+
+    def revise_current(self, current, values) -> bool:
+        """Revise ``current``, a row already read in the caller's write transaction, to ``values``; whether anything
+        changed is judged here alone and returned.
+
+        Only the values that differ are written, and only then is the part's hours confirmation reset. The caller's
+        write transaction read ``current`` under its lock, so no other writer can have changed the row since."""
         changes = {key: value for key, value in values.items() if current[key] != value}
         if not changes:
-            return
-        if self.repo.update_operation_hours(
-            current["id"], changes, ref=current["ref"], revision=current["revision"]
-        ) != 1:
-            raise WorkbenchCommandRejected("stale_write", "模板工序在保存前已变化，请重新核对。")
-        reset_part_confirmations_from(self.conn, current["part_no"], "hours")
+            return False
+        self.apply_part_changes(current["part_no"], [(current["id"], changes)])
+        return True

@@ -33,7 +33,7 @@ def test_export_encodes_after_releasing_the_shared_plan_read_slot(monkeypatch, k
         assert active
         steps.append("read")
         snapshot = _kwargs["bind_snapshot"]({"saved": "scope"}, {"saved": "state"})
-        return ({"saved": "rows"}, snapshot) if kind == "run" else ({"saved": "rows"}, snapshot, {"saved": "state"})
+        return {"saved": "rows"}, snapshot
 
     moment = datetime(2026, 10, 18, 4, 0)
 

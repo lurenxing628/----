@@ -1,10 +1,9 @@
 """Factory-local global shifts, never a resource-specific scheduling preflight."""
 
 import math
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta
 
 from core.errors import ValidationError
-from core.models.calendar_periods import period_hours
 from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.scheduler.config.config_field_spec import coerce_config_field
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_connection
@@ -36,7 +35,7 @@ def owned_hours(engine, day, *, policy=None):
     """
     if policy is None:
         policy = engine._policy_for_date(day.isoformat())
-    midnight = datetime.max if day == date.max else datetime.combine(day + timedelta(days=1), time.min)
+    midnight = datetime.combine(day + timedelta(days=1), time.min)
     windows = policy.work_windows()
     total = sum((min(end, midnight) - start).total_seconds() for start, end in windows if start < midnight)
     if any(end > midnight for _, end in windows):
@@ -108,13 +107,14 @@ def resource_calendar_summary(conn, logger=None, *, as_of: datetime):
     days = [_day_summary(engine, first + timedelta(days=index), rows.get((first + timedelta(days=index)).isoformat()), today)
             for index in range(7)]
     stats = _week_stats(days)
+    default_facts = engine.default_period_entry()
     return {"status": "partial" if stats["unavailable_days"] or stats["issues"] else "known",
             "factory_today": today.isoformat(), "as_of": as_of.isoformat(timespec="seconds"),
             "time_basis": "factory_local", "week_start": first.isoformat(), "week_end": last.isoformat(),
             "basis": "全局班次按起始日期归到那一天；有效工时 = 班次时长 × 效率，普通件和急件按许可分别算。"
                      "跨夜不拆成两天，但与次日班次重叠的部分归次日，不重复计算；"
                      "不算人员专属班表、班次、设备停机和当前占用；外协周期仍按自然日算。",
-            "standard_hours": {"status": "known", "value": period_hours(engine.default_periods()),
+            "standard_hours": {"status": "known", "value": default_facts.hours,
                                "source": "factory_default_calendar", "message": "未单独设置的工作日按默认工作时段计算。"},
-            "default_periods": engine.default_periods(),
+            "default_periods": default_facts.period_dicts(),
             "holiday_default_efficiency": _holiday_efficiency(conn, logger), "days": days, "stats": stats}

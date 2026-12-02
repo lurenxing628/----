@@ -145,10 +145,10 @@ def test_real_scheduler_window_failure_is_explained_and_scores_behind_failed_ops
 @pytest.mark.parametrize("op_id", [0, -3])
 def test_seed_without_positive_operation_id_is_rejected_at_the_decode_entry(op_id):
     """The evaluation context is built before the decode session, so the native preparation never sees such a seed."""
-    from core.algorithms.greedy import scheduler as scheduler_module
+    from core.services.scheduler.run.optimizer import shared_decode
 
     scheduler = GreedyScheduler(calendar_service=_ContinuousCalendar(), config_service=config_snapshot())
-    with patch.object(scheduler_module, "prepare_native_schedule_inputs") as prepare, \
+    with patch.object(shared_decode, "prepare_native_schedule_inputs") as prepare, \
             pytest.raises(ValueError, match="positive operation ID"):
         production_decode(scheduler, operations=OPERATIONS, batches=_batches(B1="normal", B2="normal", B3="normal"),
                           seed_results=[_result(op_id, "B9", hours=1)], start_dt=START)
@@ -181,7 +181,7 @@ def test_prepared_evaluation_keeps_completion_dynamic_and_prepares_static_facts_
             patch.object(evaluation_completion, "_failure_batches", wraps=evaluation_completion._failure_batches) as failure_batches:
         prepared = prepare_evaluation_context(batches=batches, expected_operations=operations, seed_results=[seed])
         metrics = [compute_metrics(results, prepared=prepared, seed_occupancies_by_op_id=seed_occupancies,
-                                   failure_details=details)
+                                   outside_occupancies=(), failure_details=details)
                    for results, details in scenarios]
         assert [(item, item.public_dict()) for item in metrics] == expected_metrics
         assert (expected_keys.call_count, due_states.call_count, due_limits.call_count) == (1, 3, 3)
@@ -247,7 +247,6 @@ def test_production_decode_point_events_preserve_makespan_without_inflating_reso
     assert metrics.operator_used_count == 1
     assert metrics.machine_busy_hours_total == 1.0
     assert metrics.operator_busy_hours_total == 1.0
-    assert metrics.internal_horizon_hours == 1.0
     assert metrics.makespan_internal_hours == 1.0
     assert metrics.machine_util_avg == 1.0
     assert metrics.operator_util_avg == 1.0

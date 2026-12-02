@@ -1,13 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 
 from .base_repo import BaseRepository
-
-_CONFIRMATION_OP_SQL = """SELECT o.*, t.name AS type_name, t.category
-    FROM PartOperations o
-    LEFT JOIN OpTypes t ON t.op_type_id=o.op_type_id
-    WHERE o.status='active'"""
 
 _SUPPLIER_BASE_WHERE = """status='active' AND source='external' AND (
     supplier_id=?
@@ -22,71 +17,6 @@ _SUPPLIER_BASE_WHERE = """status='active' AND source='external' AND (
 
 class PartOperationRepository(BaseRepository):
     """零件工序模板仓库（PartOperations）及关联工艺确认读写。"""
-
-    def _dict_rows(self, sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
-        cursor = self.execute(sql, params)
-        names = [column[0] for column in cursor.description]
-        return [dict(zip(names, row)) for row in cursor]
-
-    def active_operations_with_policies(self, part_no: str) -> List[Dict[str, Any]]:
-        return self._dict_rows(
-            """SELECT o.*, t.category, p.default_merge_mode
-               FROM PartOperations o
-               LEFT JOIN OpTypes t ON t.op_type_id=o.op_type_id
-               LEFT JOIN WorkbenchOpTypePolicies p ON p.op_type_id=t.op_type_id
-               WHERE o.status='active' AND o.part_no=?
-               ORDER BY o.seq, o.id""",
-            (part_no,),
-        )
-
-    def active_confirmation_operations(self, part_no: str) -> List[Dict[str, Any]]:
-        return self._dict_rows(
-            _CONFIRMATION_OP_SQL + " AND o.part_no=? ORDER BY o.seq, o.id",
-            (part_no,),
-        )
-
-    def part_external_group_ids(self, part_no: str) -> List[str]:
-        return [
-            str(row[0])
-            for row in self.execute("SELECT group_id FROM ExternalGroups WHERE part_no=?", (part_no,)).fetchall()
-        ]
-
-    def external_groups_by_ids(self, group_ids_json: str) -> List[Dict[str, Any]]:
-        return self._dict_rows(
-            "SELECT * FROM ExternalGroups WHERE group_id IN (SELECT value FROM json_each(?))",
-            (group_ids_json,),
-        )
-
-    def cross_part_group_operations(self, part_no: str, group_ids_json: str) -> List[Dict[str, Any]]:
-        return self._dict_rows(
-            _CONFIRMATION_OP_SQL + " AND o.part_no<>? AND o.ext_group_id IN (SELECT value FROM json_each(?))",
-            (part_no, group_ids_json),
-        )
-
-    def supplier_confirmation_catalog(
-        self, supplier_ids_json: str
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        suppliers = self._dict_rows(
-            """SELECT s.supplier_id, s.status, p.inactive_reason
-               FROM Suppliers s
-               LEFT JOIN WorkbenchSupplierProfiles p ON p.supplier_id=s.supplier_id
-               WHERE s.supplier_id IN (SELECT value FROM json_each(?))""",
-            (supplier_ids_json,),
-        )
-        capabilities = self._dict_rows(
-            "SELECT supplier_id, op_type_id FROM WorkbenchSupplierOpTypes "
-            "WHERE supplier_id IN (SELECT value FROM json_each(?))",
-            (supplier_ids_json,),
-        )
-        return suppliers, capabilities
-
-    def clear_external_group(self, part_no: str, group_id: str) -> None:
-        """把某外协组下的工序全部解绑（ext_group_id 置 NULL），并同步清空工序归属与工时确认。"""
-        self.execute(
-            "UPDATE PartOperations SET ext_group_id=NULL, source_confirmed_at=NULL, hours_confirmed_at=NULL "
-            "WHERE part_no=? AND ext_group_id=?",
-            (part_no, group_id),
-        )
 
     def mark_deleted_by_id(self, op_id: int) -> None:
         self.execute(
@@ -110,14 +40,15 @@ class PartOperationRepository(BaseRepository):
         op_type_id: Any,
         supplier_id: Any,
         ext_days: Any,
-    ) -> None:
-        """路线确认新增的工序行：工时留空、状态 active。"""
-        self.execute(
+    ) -> int:
+        """路线确认新增的工序行：工时留空、状态 active；返回新行的 id。"""
+        cursor = self.execute(
             """INSERT INTO PartOperations(part_no,seq,op_type_name,source,op_type_id,
             supplier_id,ext_days,setup_hours,unit_hours,status)
             VALUES (?,?,?,?,?,?,?,NULL,NULL,'active')""",
             (part_no, seq, op_type_name, source, op_type_id, supplier_id, ext_days),
         )
+        return cast(int, cursor.lastrowid)
 
     def update_fields_by_id(self, op_id: int, fields: Dict[str, Any]) -> None:
         """按 id 更新指定列。"""
@@ -153,20 +84,17 @@ class PartOperationRepository(BaseRepository):
             (ids_json,),
         )
 
-    def reset_group_hours_confirmations(self, groups_json: str) -> None:
-        self.execute(
-            """UPDATE Parts
-               SET hours_confirmed_at=NULL
-               WHERE hours_confirmed_at IS NOT NULL
-                 AND (
-                     part_no IN (SELECT part_no FROM ExternalGroups WHERE group_id IN (SELECT value FROM json_each(?)))
-                     OR part_no IN (
-                         SELECT part_no FROM PartOperations
-                         WHERE status='active' AND ext_group_id IN (SELECT value FROM json_each(?))
-                     )
-                 )""",
-            (groups_json, groups_json),
-        )
+    def reset_group_hours_confirmations(
+        self, groups_json: str, *, part_nos_json: Optional[str]
+    ) -> None:
+        if part_nos_json is not None:
+            self.execute(
+                """UPDATE Parts
+                   SET hours_confirmed_at=NULL
+                   WHERE hours_confirmed_at IS NOT NULL
+                     AND part_no IN (SELECT value FROM json_each(?))""",
+                (part_nos_json,),
+            )
         self.execute(
             """UPDATE PartOperations
                SET hours_confirmed_at=NULL
@@ -179,7 +107,7 @@ class PartOperationRepository(BaseRepository):
     def invalidate_op_type_confirmations(self, op_type_id: str) -> None:
         self.execute(
             "UPDATE Parts SET source_confirmed_at=NULL, hours_confirmed_at=NULL "
-            "WHERE part_no IN (SELECT DISTINCT part_no FROM PartOperations WHERE op_type_id=? AND status='active') "
+            "WHERE part_no IN (SELECT part_no FROM PartOperations WHERE op_type_id=? AND status='active') "
             "AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)",
             (op_type_id,),
         )
@@ -203,7 +131,7 @@ class PartOperationRepository(BaseRepository):
             return
         self.execute(
             "UPDATE Parts SET source_confirmed_at=NULL, hours_confirmed_at=NULL "
-            "WHERE part_no IN (SELECT DISTINCT part_no FROM PartOperations WHERE " + where + ") "
+            "WHERE part_no IN (SELECT part_no FROM PartOperations WHERE " + where + ") "
             "AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)",
             params,
         )

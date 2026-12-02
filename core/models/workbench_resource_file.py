@@ -1,4 +1,4 @@
-"""Versioned file columns. Read-only columns are reference data, never written."""
+"""File columns. Read-only columns are reference data, never written."""
 
 
 from core.models.enums import (
@@ -18,7 +18,6 @@ from core.models.workbench_table_descriptor import (
 )
 
 IMPORT_ROW_LIMIT = 2000
-TEMPLATE_VERSION = 1
 WRITABLE = {
     "op_type": ("business_code", "label", "category", "default_merge_mode", "remark"),
     "machine": ("business_code", "label", "status", "group_code", "op_type_codes"),
@@ -42,9 +41,9 @@ LABELS = {
     "machine_authorizations": "原设备授权（只读）", "created_at": "创建时间（只读）", "updated_at": "更新时间（只读）",
 }
 MULTI_CODES = {"skill_codes", "op_type_codes"}
-#: 只读的明细列按 JSON 写出，仅供参考，导入时不读。
-JSON_FIELDS = {"skill_details", "machine_authorizations", "skills_declared"}
-NUMERIC_FIELDS = {"default_days", "default_hours"}
+#: 可写的数字列：导入按数字读、按数比较。只读列（含原默认工时）导出时由 resource/file_projection 写成页面同一格的写法，导入时不读值；
+#: 例外是人员“技能已声明”这一列的格子是否为空会参与解释（resource/file_input._declares_empty_skills）。
+NUMERIC_FIELDS = {"default_days"}
 NULLABLE = {"remark", "default_merge_mode", "group_code", "shift_profile_code"}
 RELATIONS = {
     "machine": {"op_type_codes": ("op_type_refs", "op_type", "internal"), "group_code": ("group_ref", "machine_group", None)},
@@ -84,10 +83,10 @@ _VALUE_HINTS = {
     "label": "名称；新增时必须填，已有的留空保持原样",
     "status": "只填固定状态值；新增时必须填，已有的留空保持原样",
     "category": "填写自制、外协或自制和外协都可，与页面上的适用归属相同",
-    "default_merge_mode": "填写分别设置或合并设置；要清除请填 \\N（大写）",
+    "default_merge_mode": "填写分别设置或合并设置；要清除请填 \\N（大写）；归属改为自制时这一项随之清除",
     "remark": "随便写；要清除请填 \\N（大写）",
     "group_code": "设备组编号；要清除请填 \\N（大写）",
-    "skill_codes": "多个工种编号用顿号分开，例如 OT1、OT2；留空保持，填清除表示移除全部技能",
+    "skill_codes": "多个工种编号用顿号分开，例如 OT1、OT2；留空保持，填清除表示移除全部技能（原来没登记技能的人见“技能已声明”列）",
     "shift_profile_code": "班次编号；要清除请填 \\N（大写）",
     # 新增供应商时域层强制要大于 0 的默认周期（core/models/workbench_supplier.py 的 create 校验），
     # 但这一列对已有供应商留空表示保持原样，所以列本身不是必填，必填只发生在新增那一行。
@@ -102,7 +101,10 @@ _READONLY_HINTS = {
     "default_hours": "导出时带出的原默认工时，导入时不看这一列",
     "inactive_reason": "导出时带出的停用原因，导入时不看这一列",
     "team_code": "导出时带出的原班组编号，导入时不看这一列",
-    "skills_declared": "导出时带出的技能声明标记，导入时不看这一列",
+    # 导入器不读这一格的是或否，只看它是否为空来解释“技能工种编号”填的清除（resource/file_input.py 的
+    # _declares_empty_skills）。规则只写在这里，“技能工种编号”和人员的通用规则指向这一列。
+    "skills_declared": "导出时带出的技能声明标记。原来没登记技能的人，“技能工种编号”填“清除”时，保留“技能已声明”这一格原样"
+                       "就仍算没登记；把这一格清空或删掉这一列再导入，就算明确登记为没有技能。",
     "skill_details": "导出时带出的原技能明细，导入时不看这一列",
     "machine_authorizations": "导出时带出的原设备授权，导入时不看这一列；设备授权要到人员详情里改",
     "created_at": "导出时带出的创建时间，导入时不看这一列",
@@ -133,7 +135,7 @@ _MULTI_RULE = "多个工种编号可用顿号、逗号、分号或换行分开�
 _READONLY_RULES = {
     "op_type": "只读列仅供参考，不导入。",
     "machine": "只读列仅供参考，不导入；设备授权要到人员详情里改。",
-    "operator": "只读列仅供参考，不导入；设备授权要到人员详情里改，技能不会自动带出设备权限。",
+    "operator": "只读列仅供参考，不导入（“技能已声明”例外，见这一列的说明）；设备授权要到人员详情里改，技能不会自动带出设备权限。",
     "supplier": "只读列仅供参考，不导入。",
 }
 
@@ -142,8 +144,7 @@ def _general_rules(kind):
     rules = [
         "一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行。",
         "按编号增量更新：编号已有的更新，没有的新增，文件里没写的记录完全不动，不会被删除。",
-        "空格子表示这一项保持原样，不是清除；要清除请填 \\N（大写）"
-        + ("；工种列表填清除。" if MULTI_CODES & set(WRITABLE[kind]) else "。"),
+        "更新已有资料时，可写项目留空会保留原值。可清空的列及填法见各列说明。",
         _CODE_RULES[kind],
     ]
     if MULTI_CODES & set(WRITABLE[kind]):

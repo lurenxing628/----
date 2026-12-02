@@ -4,15 +4,48 @@ Every function reads the run settings the trial's typed source recorded (``Trial
 run input, or the material policy an official plan recorded when it was adopted.
 """
 
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
-from core.models.workbench_preflight import normalize_preflight_input
-from core.shared.stored_dates import stored_date
+from core.models.workbench_preflight import AdmittedRunInput, RunDates
+from core.shared.stored_dates import stored_day
 
 
-def run_policy(source):
-    settings = source.settings
-    return {"ready_check": settings["ready_check"], "material_strategy": settings["material_strategy"]}
+@dataclass(frozen=True)
+class ParsedBatchReadyDate:
+    """原试调批次齐套日的单次定型结果：供待料窗口、行级时间约束与采用输入共用。"""
+
+    day_text: Optional[str]
+    start_at: Optional[datetime]
+    invalid: bool
+
+    @property
+    def admission_pair(self) -> Tuple[Optional[str], bool]:
+        return self.day_text, self.invalid
+
+
+def parse_batch_ready_date(raw: Any) -> ParsedBatchReadyDate:
+    if raw is None:
+        return ParsedBatchReadyDate(None, None, False)
+    if isinstance(raw, date) and not isinstance(raw, datetime):
+        return ParsedBatchReadyDate(raw.isoformat(), datetime(raw.year, raw.month, raw.day), False)
+    if type(raw) is str:
+        day = stored_day(raw)
+        if day is not None:
+            return ParsedBatchReadyDate(raw, datetime(day.year, day.month, day.day), False)
+    return ParsedBatchReadyDate(None, None, True)
+
+
+def parse_trial_batch_ready_dates(rows: Sequence[Mapping[str, Any]]) -> Dict[str, ParsedBatchReadyDate]:
+    """按原批次编号一次性解析试调各行的齐套日期，同批多工序共用一份定型结果。"""
+    parsed: Dict[str, ParsedBatchReadyDate] = {}
+    for row in rows:
+        batch = row["original"]["batch"]
+        batch_id = batch["batch_id"]
+        if batch_id not in parsed:
+            parsed[batch_id] = parse_batch_ready_date(batch["ready_date"])
+    return parsed
 
 
 def run_window(source):
@@ -23,72 +56,41 @@ def run_window(source):
             **({"hold_window": settings["hold_window"]} if "hold_window" in settings else {})}
 
 
-def deferral_policy(source, rows, checks, execution, *, span):
-    """Run policy plus the dates that decide which stage work may stay pending.
+def adoption_input(origin, *, current_bounds: Tuple[datetime, datetime]) -> AdmittedRunInput:
+    """The one-run input a trial adoption is rechecked with, built here with its own run dates.
 
-    ``span`` is the rows' first start day and last end day, taken from their admitted
-    intervals. Work missing from the saved rows is judged by the source run's own end date,
-    not by a later locked or moved row, exactly as the run and a direct adoption
-    judge it. The end only moves later for a material or ready day that a saved,
-    still unreported row waits for, so such a row is not turned into pending
-    work. Rows with actual production keep their arrangement whatever the window
-    and add no day. Without stage deferral the saved span is used.
+    采用的批次是试调来源的全部批次（``TrialOrigin.batches``），整批待料、没有试调行的批次也在内，
+    采用后的正式计划照样记下它们的待料工序；它们都出自来源那次已准入的排产输入，批次数不超过公开上限。
+    ``current_bounds`` 是各行准入后的最早开始与最晚结束
+    （``build_trial_intervals``），起止日取它们所在的日子；每道工序按哪一天判待料与齐套由 ``trial_readiness_end``
+    决定，不读这里的止日。评价日期在这里直接定型，规范输入里的日期文本由它格式化。采用沿用来源排产的不重排时段，
+    所以三态取来源已定型的 ``hold_spec``，规范输入里不带 ``hold_window``。
     """
-    policy = run_policy(source)
-    first, last = span
-    if policy["material_strategy"] != "stage" or policy["ready_check"] is not True:
-        return dict(policy, start_date=first, end_date=last)
-    recorded = run_window(source)["end_date"]
-    waits = [recorded]
-    for row in rows:
-        if not _window_classified(row, execution):
-            continue
-        batch, op = row["original"]["batch"], row["original"]["operation"]
-        _problems, day = checks.operation_readiness(batch, op, dict(policy, end_date=last))
-        waits.extend(value for value in (day, stored_date(batch["ready_date"])) if value)
-    end = max(waits)
-    # Only when every saved row starts after that end does the start move back to it.
-    return dict(policy, start_date=min(first, end), end_date=end)
+    source = origin.source
+    first, last = current_bounds[0].date(), current_bounds[1].date()
+    settings = {
+        "batch_refs": sorted(origin.batches),
+        "missing_resource_policy": "auto_assign",
+        "completed_policy": "preserve_actuals",
+        "ready_check": source.settings["ready_check"],
+        "material_strategy": source.settings["material_strategy"],
+        "start_date": first.isoformat(),
+        "end_date": last.isoformat(),
+    }
+    return AdmittedRunInput(settings, RunDates(datetime.combine(first, datetime.min.time()), last), source.hold_spec)
 
 
-def adoption_settings(source, rows, checks, execution, *, span):
-    """The one-run input a trial adoption is rechecked with.
+def trial_readiness_end(
+    source_end: str, current_by_op: Mapping[str, Tuple[datetime, datetime]], operation_ref: str
+) -> str:
+    """The end day a trial judges one operation's material and batch readiness by; the only place that decides it.
 
-    试调判断哪些原安排不能改也用这份输入：不重排时段沿用来源排产记下的（裁到这次的起止日内；
-    试调各行都在起止日内，裁剪不改变哪些原安排落在时段里）；来源没记的不带这个键，按交付设置推算。
-    ``span`` 是各行准入后的最早开始日与最晚结束日。
-    这份输入在这里按提交侧同一入口（normalize_preflight_input）准入一次，下游（含 prepare_business_input）直接用。
+    An operation a trial row arranges is judged by the day that row ends (``current_by_op``, the rows' admitted
+    current intervals by operation ref), so a row moved later to wait for its material or ready day stays arranged.
+    Work no row arranges is judged by ``source_end``, the source run's own end day, exactly as that run judged it.
+    The draft rows, their split scope and the adoption's classification all read this day; a row's own start is still
+    checked against its release and ready day by its caller.
     """
-    settings = {"batch_refs": sorted({row["original"]["batch_ref"] for row in rows}),
-                "missing_resource_policy": "auto_assign", "completed_policy": "preserve_actuals",
-                **deferral_policy(source, rows, checks, execution, span=span)}
-    recorded = source.settings
-    if "hold_window" in recorded:
-        settings["hold_window"] = _within(recorded["hold_window"], settings["start_date"], settings["end_date"])
-    return normalize_preflight_input(settings)
-
-
-def hold_settings(source, settings):
-    """判断哪些原安排保留时用的排产输入：冻结从来源排产的起日起算，默认时段也从那天推算，
-    与来源排产同一口径，不随试调各行最早的日子挪动。"""
-    window = run_window(source)
-    start = window["start_date"]
-    out = dict(settings, start_date=start)
-    if "hold_window" in window:
-        out["hold_window"] = _within(window["hold_window"], start, max(window["end_date"], settings["end_date"]))
-    return out
-
-
-def _within(window, start_date, end_date):
-    if window is None:
-        return None
-    low = start_date + "T00:00"
-    high = (date.fromisoformat(end_date) + timedelta(days=1)).isoformat() + "T00:00"
-    start, end = max(window["start"], low), min(window["end"], high)
-    return {"start": start, "end": end} if start < end else None
-
-
-def _window_classified(row, execution):
-    # Anchored or reported work is protected (or refused) by the run input before any date check.
-    return (row["original"].get("execution_anchor") is None
-            and execution[row["operation_ref"]]["execution_state"] == "unreported")
+    if operation_ref in current_by_op:
+        return current_by_op[operation_ref][1].date().isoformat()
+    return source_end

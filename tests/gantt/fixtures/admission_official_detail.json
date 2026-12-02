@@ -1,16 +1,8 @@
 {
   "data": {
     "batch_ref": "20fd9d930393fd9fa8afa5839016aa7019559f98205b8bb7",
-    "blocked_reasons": [],
     "candidate": {
       "candidate_ref": "5ca8eb405054988e9ba5c4ea83905e57716c1781b9fd6d84",
-      "capabilities": {
-        "adopt": false,
-        "edit_draft": false,
-        "export": false,
-        "report_actual": false,
-        "view": true
-      },
       "completeness": "complete",
       "data_gaps": [],
       "kind": "admission_official",
@@ -25,13 +17,6 @@
       "start": "2026-10-13T08:00:00"
     },
     "candidate_task_count": 15,
-    "capabilities": {
-      "adopt": false,
-      "edit_draft": false,
-      "export": false,
-      "report_actual": false,
-      "view": true
-    },
     "data_gaps": [],
     "delivery_risks": {
       "batch_count": 1,
@@ -420,6 +405,57 @@
           "ref": "73e0d4c2bb29e6de6e1d095e6b914932cc021601cc6cb4af"
         },
         "official_version": 1,
+        "occupied_machine_refs": [
+          "73e0d4c2bb29e6de6e1d095e6b914932cc021601cc6cb4af"
+        ],
+        "occupied_operator_refs": [
+          "1dc48f8995186078b7b84519bd71bc05a92b447d7c505ebc"
+        ],
+        "occupied_segments": [],
+        "operation_effort": {
+          "allocation_state": "new_schedule",
+          "data_gaps": [],
+          "effort_basis": "runtime_requirement_v1",
+          "evidence_source": {
+            "candidate_ref": "a4183073694ddf7705e6baf6114d3b7e5aa27aa713d37cdb",
+            "kind": "run",
+            "plan_ref": "0d7a9dad1ccd4513a883c1f2173b7de53affc7fad74bf901",
+            "run_ref": "e4f3ff6fa4234ce6cc85473517303b81ff4405ce59509246",
+            "version": 1
+          },
+          "execution_quantity_basis": "batch",
+          "execution_target_quantity": 7,
+          "external_cycle_days": null,
+          "external_group_id": null,
+          "external_merge_mode": null,
+          "processing_standard_hours": 1.75,
+          "quantity_basis": "batch",
+          "remaining_quantity": 7,
+          "required_standard_hours": 2.0,
+          "requirement_role": "new_schedule",
+          "setup_standard_hours": 0.25,
+          "setup_state": "pending",
+          "source": "internal",
+          "standard": {
+            "basis": "archived_operation_standard",
+            "evidence_source": {
+              "candidate_ref": "a4183073694ddf7705e6baf6114d3b7e5aa27aa713d37cdb",
+              "kind": "run",
+              "plan_ref": "0d7a9dad1ccd4513a883c1f2173b7de53affc7fad74bf901",
+              "run_ref": "e4f3ff6fa4234ce6cc85473517303b81ff4405ce59509246",
+              "version": 1
+            },
+            "reason": null,
+            "remaining_quantity": 7,
+            "setup_standard_hours": 0.25,
+            "standard_total_hours": 2.0,
+            "state": "complete",
+            "target_quantity": 7,
+            "unit_standard_hours": 0.25
+          },
+          "state": "complete",
+          "target_quantity": 7
+        },
         "operation_ref": "33c238b3b8fe4c22dea83d88040a2babe5dbab3b83e851f7",
         "operator": {
           "label": "验收计划员 1",

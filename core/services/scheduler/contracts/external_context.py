@@ -1,12 +1,11 @@
 """One interpretation of frozen external facts for scheduling, preflight and display."""
 
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping
 
 from core.errors import ValidationError
-from core.models.batch_external_context import context_group_key as context_group_key
 from core.shared.refs import is_ref
 
-_MISSING_CONTEXT = "批次外协周期记录缺失。请先完成版本升级；已升级的批次请核对来源后从工艺模板更新工序。"
+_MISSING_CONTEXT = "批次外协周期记录缺失。未受计划、报工或外协登记保护的批次，请核对工艺后从工艺模板更新工序；已受保护的批次请联系维护人员核对来源记录。"
 
 
 def context_problem(row, *, operation_id, part_no, sequence):
@@ -18,34 +17,13 @@ def context_problem(row, *, operation_id, part_no, sequence):
         return "建立批次外协周期记录时没有有效的模板工序。请核对来源后从工艺模板更新工序。"
     if not is_ref(row["template_operation_ref"]):
         return "批次外协周期记录缺少模板工序来源编号，请联系维护人员核对。"
-    return _group_problem(row, part_no, sequence)
-
-
-def _group_problem(row, part_no, sequence):
-    if row["group_id"] is None:
-        if any(row[key] is not None for key in ("group_part_no", "start_sequence", "end_sequence", "merge_mode",
-                                               "total_days", "supplier_id", "group_ref")):
-            return "批次保存的外协分组记录不完整，不能改按单道周期推测。"
-        return None
-    if row["group_part_no"] != part_no or row["merge_mode"] not in ("merged", "separate"):
-        return "批次保存的外协分组关系不完整，不能按当前模板猜测。"
-    low, high = row["start_sequence"], row["end_sequence"]
-    if type(low) is not int or type(high) is not int or type(sequence) is not int or not 0 < low <= sequence <= high:
-        return "批次保存的外协分组范围与本工序不一致，请核对批次工序。"
-    if not is_ref(row["group_ref"]):
-        return "批次保存的外协分组缺少来源编号，请联系维护人员核对。"
-    # 整组周期的值域由模板表约束（库内副本随它复制）与归档准入保证，这里只剩没填一种情况。
-    if row["merge_mode"] == "merged" and row["total_days"] is None:
-        return "批次保存的整组外协周期未填写，请核对批次工序。"
     return None
 
 
-def require_context(row: Optional[Mapping[str, Any]], *, operation_id, part_no, sequence) -> Mapping[str, Any]:
+def require_context(row: Mapping[str, Any], *, operation_id, part_no, sequence) -> None:
     problem = context_problem(row, operation_id=operation_id, part_no=part_no, sequence=sequence)
     if problem:
         raise ValidationError(problem, field="external_context")
-    assert row is not None
-    return row
 
 
 def group_from_context(row):
@@ -56,41 +34,17 @@ def group_from_context(row):
             "start_sequence": row["start_sequence"], "end_sequence": row["end_sequence"]}
 
 
-_SUPPLIER_CONFLICT = "合并外协段的供应商与保存的规则不一致。请核对整段供应商后，从工艺模板预览更新批次工序。"
-
-
-def member_index(contexts, operations):
-    """One linear pass; each group stores one verdict rather than repeated member lists."""
-    groups, invalid = {}, set()
-    for op in operations:
-        row = contexts.get(op["id"])
-        if row is None or row["merge_mode"] != "merged":
-            continue
-        identity = (op["batch_id"], row["group_ref"], op.get("piece_id"))
-        if context_problem(row, operation_id=op["id"], part_no=row["part_no"], sequence=op["seq"]):
-            invalid.add(identity)
-            continue
-        key = (op["batch_id"], context_group_key(row), op.get("piece_id"))
-        check = groups.setdefault(key, {"supplier_id": op["supplier_id"], "problem": None, "identity": identity})
-        if (check["supplier_id"] != op["supplier_id"]
-                or row["supplier_id"] is not None and row["supplier_id"] != op["supplier_id"]):
-            check["problem"] = _SUPPLIER_CONFLICT
-        if op["source"] != "external":
-            check["problem"] = "合并外协段包含已改为自制的工序，请先核对整个批次。"
-    for check in groups.values():
-        if check.pop("identity") in invalid:
-            check["problem"] = "合并外协段有成员的周期记录不完整，请先核对整个批次。"
-    return groups
+SUPPLIER_CONFLICT = "合并外协段的供应商与保存的规则不一致。请核对整段供应商后，从工艺模板预览更新批次工序。"
 
 
 def merged_supplier_problem(context, supplier_id, check):
-    """Constant work per operation; all member traversal happens once in member_index."""
-    if context is None or context["merge_mode"] != "merged":
+    """Constant work per operation; all member traversal happens once in merged_members."""
+    if context["merge_mode"] != "merged":
         return None
     if check is None:
         return "找不到合并外协段的完整成员资料，不能猜测供应商和周期。"
     if check["problem"]:
         return check["problem"]
     if check["supplier_id"] != supplier_id:
-        return _SUPPLIER_CONFLICT
+        return SUPPLIER_CONFLICT
     return None

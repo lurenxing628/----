@@ -21,7 +21,7 @@ Installation/lookup never opens a DB or acquires/replaces a launcher lock.
 import os
 import threading
 
-from web.runtime_host import normalize_runtime_db_path
+from web.runtime_host import REQUEST_LIFECYCLE_EXTENSION, normalize_runtime_db_path
 
 from .workbench_request_lifecycle_server import WorkbenchRequestHandler
 from .workbench_request_lifecycle_state import WorkbenchRequestLifecycle
@@ -38,7 +38,6 @@ __all__ = ["install_workbench_request_lifecycle", "lookup_workbench_request_life
 
 _INSTALL_LOCK = threading.RLock()
 _GATES = {}
-_EXTENSION = "workbench_request_lifecycle"
 
 
 def _database_key(path):
@@ -66,7 +65,7 @@ def install_workbench_request_lifecycle(app):
     """
     key = _database_key(app.config["DATABASE_PATH"])
     with _INSTALL_LOCK:
-        existing = app.extensions.get(_EXTENSION)
+        existing = app.extensions.get(REQUEST_LIFECYCLE_EXTENSION)
         if existing is not None:
             if not isinstance(existing, WorkbenchRequestLifecycle) or existing.db_path != key:
                 raise RuntimeError("Request lifecycle already foreign or database changed")
@@ -82,6 +81,6 @@ def install_workbench_request_lifecycle(app):
             gate = WorkbenchRequestLifecycle(key)
         install_admission_hook(app, gate, _database_key)
         wrap_wsgi(app, gate)
-        app.extensions[_EXTENSION] = gate
+        app.extensions[REQUEST_LIFECYCLE_EXTENSION] = gate
         _GATES[key] = gate
         return gate

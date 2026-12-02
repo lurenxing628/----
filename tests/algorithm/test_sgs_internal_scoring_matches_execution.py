@@ -33,11 +33,17 @@ class _Calendar:
     def adjust_to_working_time(self, dt: datetime, priority=None, operator_id=None):
         return dt
 
-    def add_effective_hours(self, dt: datetime, hours: float, priority=None, operator_id=None):
-        return dt + timedelta(hours=float(hours))
+    def add_effective_hours(self, start: datetime, hours: float, priority=None, operator_id=None):
+        return start + timedelta(hours=float(hours))
 
     def working_hours_between(self, start: datetime, end: datetime, priority=None, operator_id=None):
         return (end - start).total_seconds() / 3600.0
+
+    def certified_slot_window(self, dt: datetime, *, priority=None, operator_id=None):
+        return None  # certifies no constant work window, so no busy block is ever skipped
+
+    def get_efficiency(self, dt: datetime, *, operator_id=None):
+        return 1.0
 
     def add_calendar_days(self, dt: datetime, days: float, machine_id=None, operator_id=None):
         return dt + timedelta(days=float(days or 0.0))
@@ -349,7 +355,7 @@ def test_sgs_explicit_handoff_avoids_same_round_rescan_and_preserves_window_bloc
     assert auto_scoring_est.call_count == 0
     assert auto_placement_est.call_count == 0
     assert attempt_spy.call_count == 1
-    assert auto_scheduler.last_algo_stats["fallback_counts"] == {
+    assert decoded_auto.fallback_counts == {
         "internal_auto_assign_attempt_count": 1,
         "internal_auto_assign_success_count": 1,
     }
@@ -362,7 +368,7 @@ def test_sgs_explicit_handoff_avoids_same_round_rescan_and_preserves_window_bloc
     )
     assert decoded_blocked.summary.failed_ops == 1
     assert decoded_blocked.summary.failure_details[0]["code"] == "auto_assign_window_blocked"
-    assert auto_scheduler.last_algo_stats["fallback_counts"] == {
+    assert decoded_blocked.fallback_counts == {
         "internal_auto_assign_attempt_count": 1,
         "auto_assign_window_blocked_count": 1,
         "internal_auto_assign_failed_count": 1,

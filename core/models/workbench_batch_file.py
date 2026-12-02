@@ -14,7 +14,7 @@ REQUIRED = ("business_code",)
 ENUMS = {"priority": tuple(BATCH_PRIORITY_LABELS[value] for value in BATCH_PRIORITY_VALUES),
          "ready_status": tuple(READY_STATUS_LABELS[value] for value in READY_STATUS_VALUES)}
 _VALUE_HINTS = {
-    "business_code": "批次号，例如 B001；不填就不知道改哪一条",
+    "business_code": "批次号，例如 B001；已有批次按原值精确匹配，新建批次号不能有首尾空格",
     "part_no": "已存在的零件图号，例如 A1234",
     "quantity": "数量，填正整数，不要带单位",
     "due_date": "交期，填成 2026-01-25 这样的年月日，不要带时分",
@@ -24,7 +24,7 @@ _VALUE_HINTS = {
     "remark": "随便写",
 }
 _ERROR_HINTS = {
-    "business_code": "留空、有首尾空格、或同一份文件里出现了两次",
+    "business_code": "留空、新建批次号有首尾空格、或同一份文件里出现了两次",
     "part_no": "留空，或者这个图号在系统里找不到",
     "quantity": "不是正整数，或者填了「是/否」",
     "due_date": "不是真实日期、或者带了时分",
@@ -65,7 +65,7 @@ def table_descriptor():
         "key": key, "label": label, "required": False, "readonly": True,
         "value_hint": hint, "error_hint": "只读参考，不参与导入", "enum": None, "nullable": False,
     } for key, label, hint in (
-        ("status", READONLY_HEADERS[0], "当前批次状态；仅导出时填值，不用于修改执行状态"),
+        ("status", READONLY_HEADERS[0], "按报工记录得出的批次状态（未开工 / 加工中 / 已完成）；仅导出时填值，不导入"),
         ("display_ready_status", READONLY_HEADERS[1], "与当前列表相同的有效齐套状态，按当前日期和物料记录计算"),
     )])
     return {

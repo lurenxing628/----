@@ -11,9 +11,8 @@ from core.models.workbench_outsourcing import raw_facts
 from core.services.workbench.outsourcing.commands import WorkbenchOutsourcingCommandService
 from core.services.workbench.outsourcing.service import WorkbenchOutsourcingService
 from tests._support.paths import REPO_ROOT
-from web.routes.workbench.commands import register_command_routes
 from web.routes.workbench.outsourcing import register_outsourcing_routes
-from web.routes.workbench.write_context import issue_write_context, validate_write_context
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import install_wall_clock
 
 NOW = datetime(2026, 9, 10, 12)
@@ -41,7 +40,7 @@ class OutsourcingCase:
 
     def operation_ref(self, code):
         return self.conn.execute("SELECT r.ref FROM WorkbenchPlanSourceRefs r JOIN BatchOperations o ON r.source_key=CAST(o.id AS TEXT) "
-                                 "WHERE r.kind='operation' AND r.active=1 AND o.op_code=?", (code,)).fetchone()[0]
+                                 "WHERE r.active=1 AND o.op_code=?", (code,)).fetchone()[0]
 
     def payload(self, *, merged=False, **patch):
         refs = [self.operation_ref("XO1"), self.operation_ref("XO2")] if merged else [self.operation_ref("XO1")]
@@ -61,7 +60,7 @@ class OutsourcingCase:
         self.counter += 1
         token = preview["write_context"]["write_token"]
         return self.writer(conn).execute(payload or preview["input"], request_key=key or f"outsourcing-key-{self.counter:08d}",
-            validate_context=lambda subject, action, facts: validate_write_context(token, subject, action, facts))
+            admit_context=lambda subject, action: admit_write_context(token, subject, action))
 
     def detail(self, ref):
         with self.reader.read_snapshot():
@@ -97,7 +96,6 @@ def api(case, monkeypatch):
     install_wall_clock(app, lambda: NOW)
     bp = Blueprint("workbench", __name__)
     register_outsourcing_routes(bp)
-    register_command_routes(bp)
     app.register_blueprint(bp)
 
     @app.before_request

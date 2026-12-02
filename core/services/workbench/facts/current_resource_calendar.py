@@ -1,9 +1,11 @@
 """Adapt already-read current transaction facts to the common calendar factory."""
 
+from datetime import datetime
+
 from .archived_calendar import ArchivedCalendar
 
 
-def calendar_from_sources(sources, *, schema_version, identities, plan_ref, scope):
+def calendar_from_sources(sources, *, schema_version, identities, plan_ref, start: datetime, end: datetime):
     """Use one captured calendar source for both task checks and resource analysis."""
     if sources is None:
         return None
@@ -14,8 +16,8 @@ def calendar_from_sources(sources, *, schema_version, identities, plan_ref, scop
               "WorkbenchShiftProfiles": sources["shift_profiles"], "WorkbenchShiftPatternDays": sources["patterns"],
               "Machines": sources["machines"], "Operators": sources["operators"],
               "MachineDowntimes": sources["downtimes"],
-              "WorkbenchEntityRefs": [{"kind": kind, "entity_key": key, "ref": ref, "active": 1}
-                                       for kind in ("machine", "operator") for key, ref, _ in identities[kind]]}
+              "WorkbenchEntityRefs": [{"kind": kind, "entity_key": key, "ref": ref}
+                                       for kind in ("machine", "operator") for key, ref in identities[kind]]}
     return ArchivedCalendar(tables, source_ref=plan_ref,
-                            coverage={"start": scope["range_start"], "end": scope["range_end"]},
+                            coverage=(start, end),
                             metadata_basis="current_transaction_snapshot")

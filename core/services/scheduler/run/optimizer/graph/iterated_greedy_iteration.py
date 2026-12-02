@@ -9,6 +9,7 @@ from typing import Any, Generator, Tuple
 from core.services.scheduler.run.optimizer.shared_budget import SharedSearchSkip
 
 from .iterated_greedy_contract import BudgetExhausted
+from .iterated_greedy_features import entry_features
 from .iterated_greedy_moves import insertion_positions, park
 
 
@@ -38,9 +39,10 @@ class IGIteration:
         generator = search.rotation.pick()
         before, scored_before = report["decodes"], search.scored_decodes
         search.improved_incumbent = False
-        removed = generator.select(reference.order, size=generator.size(), rnd=search.rnd, features=search._features(reference))
+        features = entry_features(search, reference)
+        removed = generator.select(reference.order, size=generator.size(), rnd=search.rnd, features=features)
         try:
-            final = yield from self._repair(reference, removed)
+            final = yield from self._repair(reference, removed, generator=generator, features=features)
             idle = final == reference.order
             entry = None if idle else search._decode_entry(final)
             if not idle and search.last_decode_skip is not None:
@@ -65,7 +67,9 @@ class IGIteration:
         if entry is not None:
             search._accept_walk(entry, reference)
 
-    def _repair(self, reference: Any, removed: Tuple[int, ...]) -> Generator[None, None, Tuple[int, ...]]:
+    def _repair(
+        self, reference: Any, removed: Tuple[int, ...], *, generator: Any, features: Any
+    ) -> Generator[None, None, Tuple[int, ...]]:
         search, order = self.search, reference.order
         working = park(order, set(removed), successors=search.parent.successors)
         pending = list(removed)
@@ -73,20 +77,21 @@ class IGIteration:
         anchors = {op_id: idx for idx, op_id in enumerate(order)}
         for op_id in pending:
             without = [item for item in working if item != op_id]
-            best_position, best_score = None, None
+            best_order, best_score = None, None
             for position in insertion_positions(without, op_id, parent=search.parent, anchor=anchors[op_id],
                                                 window=search.limits.insertion_window):
                 search._require_budget()
                 before = search.report["decodes"]
-                scored = search._score_trial(tuple(without[:position] + [op_id] + without[position:]), reference)
+                trial = tuple(without[:position] + [op_id] + without[position:])
+                scored = search._score_trial(trial, reference)
                 if scored is not None:
                     score, feasible = scored
                     if feasible and (best_score is None or score < best_score):
-                        best_position, best_score = position, score
+                        best_order, best_score = trial, score
                 if search.report["decodes"] > before or search.last_decode_skip is not None:
                     yield
-            if best_position is not None:
-                working = without[:best_position] + [op_id] + without[best_position:]
+            if best_order is not None:
+                working = list(best_order)
         return tuple(working)
 
 

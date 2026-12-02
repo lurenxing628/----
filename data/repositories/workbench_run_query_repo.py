@@ -5,8 +5,11 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from core.infrastructure.efficiency_indexes_schema import run_history_sort_expressions
+from core.models.enums import RUN_UNFINISHED_STATE_VALUES, enum_predicate
 
 from .base_repo import BaseRepository
+
+_ACTIVE_STATE_PREDICATE = enum_predicate("state", RUN_UNFINISHED_STATE_VALUES)
 
 
 class WorkbenchRunHistoryQueryRepository(BaseRepository):
@@ -27,8 +30,9 @@ class WorkbenchRunHistoryQueryRepository(BaseRepository):
         return self.execute("SELECT COUNT(*) FROM WorkbenchRunJobs j" + where, values).fetchone()[0]
 
     def active_jobs(self) -> List[Dict[str, Any]]:
-        return self.fetchall("""SELECT run_ref,state,stage FROM WorkbenchRunJobs
-            WHERE state IN ('queued','running') ORDER BY run_ref""")
+        return self.fetchall(
+            "SELECT run_ref,state FROM WorkbenchRunJobs WHERE " + _ACTIVE_STATE_PREDICATE + " ORDER BY run_ref"
+        )
 
     def list_jobs(self, scope) -> List[Dict[str, Any]]:
         where, values = self._filter(scope)
@@ -39,16 +43,13 @@ class WorkbenchRunHistoryQueryRepository(BaseRepository):
         seconds, fraction = run_history_sort_expressions(field)
         sorting = (seconds + " " + order + " NULLS LAST," + fraction + " " + order + ",j.run_ref " + order)
         values.extend((scope.size, (scope.page - 1) * scope.size))
-        return self.fetchall("""SELECT j.run_ref,j.request_key,j.input_ref,j.state,j.stage,
+        return self.fetchall("""SELECT j.run_ref,j.request_key,j.input_ref,j.state,
             j.accepted_at,j.started_at,j.finished_at,j.executor_ref,
-            a.scope_json,d.header_json,
-            r.receipt_ref,r.state AS receipt_state,r.recorded_at
-            FROM (SELECT j.run_ref,j.request_key,j.input_ref,j.state,j.stage,
+            d.scope_json,d.header_json
+            FROM (SELECT j.run_ref,j.request_key,j.input_ref,j.state,
                 j.accepted_at,j.started_at,j.finished_at,j.executor_ref
                 FROM WorkbenchRunJobs j"""
             + where + " ORDER BY " + sorting + " LIMIT ? OFFSET ?) j\n"
             + """
-            LEFT JOIN WorkbenchRunAdmissionReadModels a ON a.run_ref=j.run_ref
-            LEFT JOIN WorkbenchRunDecisionReadModels d ON d.run_ref=j.run_ref
-            LEFT JOIN WorkbenchRunReceipts r ON r.run_ref=j.run_ref"""
+            LEFT JOIN WorkbenchRunDecisionReadModels d ON d.run_ref=j.run_ref"""
             + " ORDER BY " + sorting, values)

@@ -1,7 +1,6 @@
 import React from './shared/runtime/react.js';
 import CalibrationAPI from './CalibrationAPI.js';
 import CalibrationControls from './CalibrationControls.jsx';
-import APSResourceContract from './resource-contract.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -10,8 +9,9 @@ import { EmptyState } from './ResourceControls.jsx';
 import CalibrationDetail from './CalibrationDetail.jsx';
 import { ProcessDetailView } from './ProcessDetail.jsx';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
-import { failure } from './shared/contract/kit.js';
-import { useQuery } from './shared/session/query.js';
+import { isEntityNotFound } from './shared/session/subject-lifecycle.js';
+
+const isStale = err => Boolean(err && (err.code === 'snapshot_stale' || err.code === 'calibration_source_changed'));
 
 function Workspace({ initialContext, initialInput, onNavigate }) {
   const A = CalibrationAPI, C = CalibrationControls;
@@ -20,64 +20,231 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   const [input, setInput] = React.useState(initialInput);
   const [widths, setWidths] = React.useState(initialContext.table_widths || {});
   const [selected, setSelected] = React.useState(initialContext.selected || null), [sampleRef, setSample] = React.useState(initialContext.sample_ref || null);
-  const [revision, refresh] = React.useReducer(value => value + 1, 0), [format, setFormat] = React.useState('csv');
+  const [format, setFormat] = React.useState('csv');
   const [notice, setNotice] = React.useState(''), [error, setError] = React.useState(null), [downloading, setDownloading] = React.useState(false);
-  const [stale, setStale] = React.useState(false), downloadAbort = React.useRef(null);
-  const request = useQuery(signal => A.readView(input, signal), [JSON.stringify(input), revision]);
-  const result = request.result, data = result && result.data;
-  const bound = { ...input, snapshot_ref: result ? result.meta.snapshot_ref : input.snapshot_ref };
-  const detail = useQuery(signal => A.detail(selected, bound, signal),
-    [selected, JSON.stringify(bound), revision], { enabled: !!(selected && result && data.capabilities.view === true && !stale) });
-  const isStale = error => APSResourceContract.stale(error, ['calibration_source_changed']);
+  const [stale, setStale] = React.useState(false);
+  const [listState, setListState] = React.useState({ loading: true, result: null, error: null });
+  const [detailState, setDetailState] = React.useState({ loading: false, result: null, error: null });
+  const downloadAbort = React.useRef(null), listAbortRef = React.useRef(null), detailAbortRef = React.useRef(null);
+  const mountedRef = React.useRef(true), listGenRef = React.useRef(0), detailGenRef = React.useRef(0);
+  const selectedRef = React.useRef(selected), inputRef = React.useRef(input), listResultRef = React.useRef(null), staleRef = React.useRef(false);
+  selectedRef.current = selected; inputRef.current = input; listResultRef.current = listState.result; staleRef.current = stale;
+  const result = listState.result, data = result && result.data;
+  const currentPage = data ? data.page.number : input.page;
+  const pageRef = React.useRef(currentPage);
+  pageRef.current = currentPage;
+  const bound = { ...input, page: currentPage, snapshot_ref: result ? result.meta.snapshot_ref : input.snapshot_ref };
   // 页面记忆和「执行复盘」的返回链接是同一份状态。
   const remembered = data ? {
     scope: Object.fromEntries(Object.entries(input).filter(([key]) => !['page', 'size', 'sort', 'direction', 'snapshot_ref'].includes(key))),
-    table: { page: input.page, size: input.size, sort: input.sort, direction: input.direction },
+    table: { page: currentPage, size: input.size, sort: input.sort, direction: input.direction },
     selected, sample_ref: sampleRef, table_widths: widths
   } : null;
-  WorkbenchPageContext.useSnapshot(remembered, !!data && !request.loading && !request.error && !stale && (!selected || !!detail.result && !detail.loading && !detail.error));
-  React.useEffect(() => { if (isStale(request.error) || isStale(detail.error)) setStale(true); }, [request.error, detail.error]);
-  React.useEffect(() => () => { if (downloadAbort.current) downloadAbort.current.abort(); }, []);
+  WorkbenchPageContext.useSnapshot(remembered, !!data && !listState.loading && !listState.error && !stale && (!selected || !!detailState.result && !detailState.loading && !detailState.error));
+  function abortDetailRead() {
+    detailGenRef.current += 1;
+    if (detailAbortRef.current) { detailAbortRef.current.abort(); detailAbortRef.current = null; }
+  }
+  function abortAllReads() {
+    listGenRef.current += 1;
+    if (listAbortRef.current) { listAbortRef.current.abort(); listAbortRef.current = null; }
+    abortDetailRead();
+  }
+  function cancelDownload() {
+    if (downloadAbort.current) { downloadAbort.current.abort(); downloadAbort.current = null; }
+    setDownloading(false);
+  }
+  async function loadDetail(templateRef, listResponse, expectedInput) {
+    abortDetailRead();
+    const detailGen = detailGenRef.current;
+    const nextBound = { ...expectedInput, page: listResponse.data.page.number, snapshot_ref: listResponse.meta.snapshot_ref };
+    const detailController = new AbortController();
+    detailAbortRef.current = detailController;
+    setDetailState({ loading: true, result: null, error: null });
+    try {
+      const nextDetail = await A.detail(templateRef, nextBound, detailController.signal);
+      if (!mountedRef.current || detailGenRef.current !== detailGen || detailController.signal.aborted || selectedRef.current !== templateRef || inputRef.current !== expectedInput) return;
+      detailAbortRef.current = null;
+      setDetailState({ loading: false, result: nextDetail, error: null });
+    } catch (detailErr) {
+      if (!mountedRef.current || detailGenRef.current !== detailGen || detailController.signal.aborted) return;
+      detailAbortRef.current = null;
+      setDetailState({ loading: false, result: null, error: detailErr.name === 'AbortError' ? null : detailErr });
+      if (isStale(detailErr)) { staleRef.current = true; setStale(true); }
+    }
+  }
+  async function loadWorkspace(nextInput, resetStale) {
+    abortAllReads();
+    const listGen = listGenRef.current;
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+    inputRef.current = nextInput;
+    listResultRef.current = null;
+    if (resetStale) { staleRef.current = false; setStale(false); }
+    setInput(nextInput);
+    setListState({ loading: true, result: null, error: null });
+    setDetailState({ loading: false, result: null, error: null });
+    let nextList;
+    try {
+      nextList = await A.readView(nextInput, controller.signal);
+    } catch (listErr) {
+      if (mountedRef.current && listGenRef.current === listGen && !controller.signal.aborted) {
+        listAbortRef.current = null;
+        setListState({ loading: false, result: null, error: listErr.name === 'AbortError' ? null : listErr });
+        if (isStale(listErr)) { staleRef.current = true; setStale(true); }
+      }
+      return;
+    }
+    if (!mountedRef.current || listGenRef.current !== listGen || controller.signal.aborted) return;
+    listAbortRef.current = null;
+    pageRef.current = nextList.data.page.number;
+    listResultRef.current = nextList;
+    setListState({ loading: false, result: nextList, error: null });
+    const targetSelected = selectedRef.current;
+    if (!targetSelected || staleRef.current) return;
+    await loadDetail(targetSelected, nextList, nextInput);
+  }
+  function selectTemplate(value) {
+    if (value === selectedRef.current) { setSample(null); return; }
+    selectedRef.current = value;
+    setSelected(value);
+    setSample(null);
+    const currentList = listResultRef.current;
+    if (!value || !currentList || staleRef.current) {
+      abortDetailRead();
+      setDetailState({ loading: false, result: null, error: null });
+      return;
+    }
+    void loadDetail(value, currentList, inputRef.current);
+  }
+  async function stageRefresh(signal) {
+    const capturedInput = inputRef.current;
+    const capturedPage = pageRef.current;
+    const targetSelected = selectedRef.current;
+    const { snapshot_ref: _snap, ...baseInput } = capturedInput;
+    const nextInput = { ...baseInput, page: capturedPage };
+    abortAllReads();
+    setListState(old => old.loading ? { ...old, loading: false } : old);
+    setDetailState(old => old.loading ? { ...old, loading: false } : old);
+    const listGen = listGenRef.current, detailGen = detailGenRef.current;
+    const isCurrentStage = () => (
+      mountedRef.current
+      && listGenRef.current === listGen
+      && detailGenRef.current === detailGen
+      && !signal.aborted
+      && inputRef.current === capturedInput
+      && selectedRef.current === targetSelected
+    );
+    let nextList;
+    try {
+      nextList = await A.readView(nextInput, signal);
+    } catch (listErr) {
+      if (isCurrentStage() && isStale(listErr)) { staleRef.current = true; setStale(true); }
+      throw listErr;
+    }
+    if (!isCurrentStage()) return undefined;
+    const committedInput = { ...baseInput, page: nextList.data.page.number };
+    const nextBound = { ...committedInput, snapshot_ref: nextList.meta.snapshot_ref };
+    let nextDetail;
+    try {
+      nextDetail = await A.detail(targetSelected, nextBound, signal);
+    } catch (detailErr) {
+      if (isCurrentStage()) {
+        if (isEntityNotFound(detailErr)) {
+          cancelDownload();
+          inputRef.current = committedInput;
+          pageRef.current = nextList.data.page.number;
+          listResultRef.current = nextList;
+          staleRef.current = false;
+          setInput(committedInput);
+          setListState({ loading: false, result: nextList, error: null });
+          setDetailState({ loading: false, result: null, error: detailErr });
+          setError(null); setNotice(''); setStale(false);
+          throw Object.assign(detailErr, { templateNotFound: true });
+        }
+        if (isStale(detailErr)) { staleRef.current = true; setStale(true); }
+      }
+      throw detailErr;
+    }
+    if (!isCurrentStage()) return undefined;
+    return {
+      commit() {
+        if (!isCurrentStage()) return false;
+        cancelDownload();
+        inputRef.current = committedInput;
+        pageRef.current = nextList.data.page.number;
+        listResultRef.current = nextList;
+        staleRef.current = false;
+        setInput(committedInput);
+        setListState({ loading: false, result: nextList, error: null });
+        setDetailState({ loading: false, result: nextDetail, error: null });
+        setError(null); setNotice(''); setStale(false);
+        return true;
+      }
+    };
+  }
+  React.useEffect(() => {
+    mountedRef.current = true;
+    loadWorkspace(initialInput, false);
+    return () => {
+      mountedRef.current = false;
+      abortAllReads();
+      if (downloadAbort.current) { downloadAbort.current.abort(); downloadAbort.current = null; }
+    };
+  }, []);
   function reload() {
-    if (downloadAbort.current) downloadAbort.current.abort();
-    setInput(old => ({ ...old, snapshot_ref: undefined })); setError(null); setNotice(''); setStale(false); refresh();
+    cancelDownload();
+    const { snapshot_ref: _snap, ...baseInput } = inputRef.current;
+    const nextInput = { ...baseInput, page: pageRef.current };
+    setError(null); setNotice('');
+    loadWorkspace(nextInput, true);
   }
   function change(patch) {
-    setInput(old => A.input({ ...old, ...patch, page: 1, snapshot_ref: undefined }));
+    cancelDownload();
+    const nextInput = A.input({ ...inputRef.current, ...patch, page: 1, snapshot_ref: undefined });
+    selectedRef.current = null;
     setSelected(null); setSample(null); setError(null); setNotice('');
+    loadWorkspace(nextInput, false);
   }
   function page(patch) {
     if (patch.size !== undefined) return change(patch);
-    setInput(old => A.input({ ...old, ...patch, snapshot_ref: result.meta.snapshot_ref })); setNotice('');
+    const nextInput = { ...inputRef.current, ...patch, snapshot_ref: result.meta.snapshot_ref };
+    setNotice('');
+    loadWorkspace(nextInput, false);
   }
   async function download() {
+    if (downloading || !result || stale) return;
+    if (downloadAbort.current) downloadAbort.current.abort();
     const controller = new AbortController(); downloadAbort.current = controller;
     setDownloading(true); setNotice(''); setError(null);
     try {
       const receipt = await A.download(result, bound, format, controller.signal);
-      if (!controller.signal.aborted) setNotice('已导出 ' + receipt.rows + ' 项。');
-    } catch (error) { if (!controller.signal.aborted) { setError(error); if (isStale(error)) setStale(true); } }
+      if (!controller.signal.aborted && downloadAbort.current === controller) setNotice('已导出 ' + receipt.rows + ' 项。');
+    } catch (error) {
+      if (!controller.signal.aborted && downloadAbort.current === controller && error.name !== 'AbortError') {
+        setError(error); if (isStale(error)) { staleRef.current = true; setStale(true); }
+      }
+    }
     finally { if (downloadAbort.current === controller) { downloadAbort.current = null; setDownloading(false); } }
   }
-  const disabled = request.loading || downloading || stale;
+  const disabled = listState.loading || downloading || stale;
   // 错误正文就是通用“数据已更新”句时，只保留下面带保留说明的过期提示，不重复报两遍；具体原因照常显示。
-  const shownError = request.error || error, staleOnly = !!(stale && shownError && shownError.message === WorkbenchTerms.outcomes.stale);
-  const viewError = selected && data && data.capabilities.view !== true ? failure(C.viewReason + '没有读取完工记录来源。') : null;
+  const shownError = listState.error || error, staleOnly = !!(stale && shownError && shownError.message === WorkbenchTerms.outcomes.stale);
   return <section className="calib-workbench calibration-live" aria-label="工时定额校准" data-ready={!!data} data-source="production" data-stale={stale}>
     <header className="ca-heading"><div><h2 className="wb-page-title">工时定额校准</h2><p className="ca-muted wb-page-context">模板定额与实际加工记录{result ? ' · ' + WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(result.meta.as_of)) : ''}</p></div>
-      <div className="ca-actions"><Button icon="refresh-cw" aria-label="刷新校准数据" busy={request.loading} disabled={downloading} onClick={reload} />
-        <CalibrationAdoptionAction detail={detail.result && detail.result.data} stale={stale || detail.loading} onRefresh={reload} />
+      <div className="ca-actions"><Button icon="refresh-cw" aria-label="刷新校准数据" busy={listState.loading} disabled={downloading} onClick={reload} />
+        <CalibrationAdoptionAction selected={selected} detail={detailState.result && detailState.result.data} loading={listState.loading || detailState.loading} detailError={detailState.error} stale={stale} onStageRefresh={stageRefresh} onCommitted={reload} />
         <Button icon="arrow-right" disabled={!data || disabled} onClick={() => onNavigate('review', { return_to: { view: 'calib', context: remembered } })}>执行复盘</Button></div></header>
     <div className="ca-overview">
       <C.Filters value={input} onChange={change} disabled={disabled} />
       {input.part_ref && <p className="ca-muted">已限定零件来源 <Button icon="x" aria-label="清除零件限定" disabled={disabled} onClick={() => change({ part_ref: null })} /></p>}
-      {data && <div className="ca-metrics">{[['模板工序', 'total'], ['偏差 > 20%', 'over_20_percent'], ['已有建议', 'suggested'], ['数据不足', 'insufficient_data']].map(([label, key]) =>
+      {data && <div className="ca-metrics">{[['模板工序', 'total'], ['绝对偏差 > 20%', 'over_20_percent'], ['已有建议', 'suggested'], ['数据不足', 'insufficient_data']].map(([label, key]) =>
         <div className="ca-metric" key={key}><span>{label}</span><strong>{data.summary[key]}</strong></div>)}</div>}
     </div>
     <ErrorBox error={staleOnly ? null : shownError} />
     {stale && <p className="ca-note" role="alert">{WorkbenchTerms.outcomes.stale}</p>}
-    {(stale || request.error) && <Button icon="refresh-cw" disabled={downloading} onClick={reload}>刷新</Button>}
-    {request.loading && <EmptyState kind="loading" title="正在读取校准记录" />}{notice && <p role="status">{notice}</p>}
+    {(stale || listState.error) && <Button icon="refresh-cw" disabled={downloading} onClick={reload}>刷新</Button>}
+    {listState.loading && <EmptyState kind="loading" title="正在读取校准记录" />}{notice && <p role="status">{notice}</p>}
     <div className={selected ? 'wb-detail-layout' : ''}><div className="ca-list-pane">
       {data && data.source_constraints.map(item => <p className="ca-note" key={item.code}>{item.message}</p>)}
       <div className="ca-tools"><h3>校准明细</h3><label>排序<select aria-label="排序列" disabled={disabled} value={input.sort} onChange={event => change({ sort: event.target.value })}>
@@ -85,13 +252,13 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
         <label>顺序<select aria-label="排序方向" disabled={disabled} value={input.direction} onChange={event => change({ direction: event.target.value })}><option value="asc">升序</option><option value="desc">降序</option></select></label>
         <div className="ca-actions ca-actions-end"><label>格式<select aria-label="导出格式" value={format} disabled={disabled || !data} onChange={event => setFormat(event.target.value)}><option value="csv">CSV</option><option value="xlsx">XLSX</option></select></label>
           <Button transfer="export" busy={downloading} disabled={disabled || !data} reasonDisplay="tooltip" reason={data ? A.exportReason(data, format) : ''} onClick={download}>导出全部筛选</Button></div></div>
-      <C.Table rows={data ? data.items : []} loading={request.loading && !data} selected={selected} disabled={disabled} canView={data ? data.capabilities.view === true : false} onPart={setPart} onSelect={value => { setSelected(value); setSample(null); }}
+      <C.Table rows={data ? data.items : []} hasResult={Boolean(data)} loading={listState.loading && !data} selected={selected} disabled={disabled} onPart={setPart} onSelect={selectTemplate}
         scope={bound} widths={widths} total={data ? data.summary.total : undefined} onResize={(key, value) => setWidths(old => ({ ...old, [key]: value }))}
         onSort={(sort, direction) => change({ sort: direction ? sort : 'part_no', direction: direction || 'asc' })}
         onFilter={(key, rule) => { const filters = { ...input.column_filters }; if (rule === null) delete filters[key]; else filters[key] = rule; change({ column_filters: filters }); }} />
-      <C.Page page={data ? data.page : { number: input.page, size: input.size, total_pages: 1, total: undefined }} onChange={page} disabled={disabled || !data} />
-    </div>{selected && <CalibrationDetail result={detail.result} busy={detail.loading || request.loading} error={detail.error || viewError} stale={stale} selected={selected} sampleRef={sampleRef} onSample={setSample}
-      onClose={() => { setSelected(null); setSample(null); }} onRefresh={reload} />}</div>
+      <C.Page page={data ? data.page : { number: currentPage, size: input.size }} onChange={page} disabled={disabled || !data} />
+    </div>{selected && <CalibrationDetail result={detailState.result} busy={detailState.loading || listState.loading} error={detailState.error} stale={stale} selected={selected} sampleRef={sampleRef} onSample={setSample}
+      onClose={() => selectTemplate(null)} onRefresh={reload} />}</div>
     {part && <ProcessDetailView partRef={part.part_ref} initialStage="hours" templateOperationRef={part.template_operation_ref} onClose={() => setPart(null)} />}
   </section>;
 }

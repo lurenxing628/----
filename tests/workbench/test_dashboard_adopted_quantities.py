@@ -1,5 +1,7 @@
 """Dashboard task quantities come from real adopted work, not today's batch."""
 
+from contextlib import nullcontext
+
 import pytest
 from flask import Blueprint
 
@@ -30,7 +32,7 @@ def _read_quantities(client, case, plan_ref):
     standalone = read(client, DASHBOARD + "/analysis", plan_ref=plan_ref, section="timeline", size=100)["data"]
     assert merged["analysis_error"] is None
     assert merged["analysis"]["tasks"] == [] and merged["analysis"]["pagination"]["totals"]["tasks"] == 8
-    assert actual["items_complete"] is True and actual["task_count"] == 8
+    assert actual["task_count"] == 8 and "items_complete" not in actual and "availability" not in actual
     assert plan["tasks_complete"] is True and plan["task_count"] == 8
     task_sets = {
         "plan": plan["tasks"], "actual": [item["task"] for item in actual["items"]],
@@ -79,3 +81,62 @@ def test_dashboard_retains_adopted_piece_and_common_quantities_after_live_batch_
     refreshed = _read_quantities(client, case, plan_ref)
     for name, rows in refreshed.items():
         assert rows == adopted, name
+
+
+def test_trial_adoption_writes_t1_remaining_quantity_after_t0_to_t1_completion(trial_case):
+    """#20：T0 候选生成时剩 3 件，T1 建试调前窗口内已完工剩 0 件，试调采用落库应写入 T1 remaining_quantity=0。"""
+    from datetime import datetime
+
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_candidate_adoption_support import INTENT
+    from tests.workbench.run_candidate_adoption_support import service as candidate_adopter
+    from tests.workbench.trial_adoption_support import service as trial_adopter
+    from tests.workbench.trial_support import create
+    from tests.workbench.trial_support import service as trial_service
+
+    case = trial_case
+    case.batch("B2")
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.conn.commit()
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    adopter = candidate_adopter(case.conn)
+
+    # T0：B1 与 B2 均未报工（剩余 3 件），生成正式计划 V1 与候选 C0。
+    run_v1 = worker.execute(
+        case.accept(key="q20-v1-run-req-0001", settings=case.settings("B1", "B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True)
+    )
+    cand_t0 = run_v1["candidates"][0]["candidate_ref"]
+    v1_prev = adopter.preview(cand_t0)
+    v1 = adopter.adopt(cand_t0, v1_prev["write_context"]["write_token"], "q20-v1-adopt-req-01", INTENT)["data"]["official_plan"]
+
+    # T0 -> T1：B1 在窗口内报工完工 3 件（剩余量变为 0）。
+    case.command(
+        "create",
+        case.task(v1["version"], case.op_id),
+        case.values(3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=3.0),
+    )
+
+    # T1：基于 T0 候选 C0 建试调、保存并采用；新正式计划 B1 必须记录 T1 的 remaining_quantity=0。
+    draft = create(case, {"base": {"candidate_ref": cand_t0}}, key="q20-trial-create-01")
+    saved = trial_service(case.conn).save(
+        draft["draft_ref"],
+        {"name": "T1 remaining zero"},
+        draft["write_context"]["write_token"],
+        "q20-trial-save-0001",
+    )["data"]
+    t_adopter = trial_adopter(case.conn)
+    prev = t_adopter.preview(saved["scenario_ref"])
+    assert prev["validation"]["can_adopt"] is True, prev
+    adopted = t_adopter.adopt(
+        saved["scenario_ref"],
+        prev["write_context"]["write_token"],
+        "q20-trial-adopt-001",
+        INTENT,
+    )
+    assert adopted["result"] == "committed", adopted
+    new_version = adopted["data"]["official_plan"]["version"]
+    (remaining,) = case.conn.execute(
+        "SELECT remaining_quantity FROM Schedule WHERE version=? AND op_id=?",
+        (new_version, case.op_id),
+    ).fetchone()
+    assert remaining == 0

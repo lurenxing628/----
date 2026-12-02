@@ -12,8 +12,8 @@ class DecodeAcceleration:
         self.tail = request.tail_reuse if request is not None else None
         # Tail reuse compares run state only; the auto-assign demand window is not part of it, so
         # the suffix is only proved for decodes where every operation names its resources.
-        self.tail_eligible = (self.tail is not None and pruning is not None and pruning.supported
-                              and pruning.fixed_resources and all(value > 0 for value in hours.values()))
+        self.tail_eligible = (self.tail is not None and pruning.supported and pruning.fixed_resources
+                              and all(value > 0 for value in hours.values()))
 
     def record(self, op_id, position, *, state, next_idx, graph):
         if self.frontier is not None:

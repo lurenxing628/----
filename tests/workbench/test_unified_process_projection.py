@@ -7,12 +7,13 @@ import pytest
 
 from core.models.objective import best_score_schema
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.scheduler.run.optimizer.shared_budget import SharedSearchBudget
 from core.services.scheduler.run.optimizer.shared_process import (
     UNIFIED_PROCESS_VERSION,
     build_shared_process,
     numeric_score,
 )
-from core.services.workbench.facts.unified_process import project_unified_process
+from core.services.workbench.facts.unified_process import prepare_unified_process, project_unified_process
 from core.services.workbench.run.decision_process import (
     normalize_process_filters,
     process_details,
@@ -40,19 +41,19 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
                     "objective_scope": "all_batches", "components_known": True, "is_complete": True}}
     events = [{"event_id": index, "event_type": "archive_observation", "elapsed_ms": elapsed,
                "search_objective": "min_overdue", "phase": phase, "verified": verified,
-               "entry_id": index, "scope_ref": scope_ref, "origin": "actual-test-construction"}
+               "entry_id": index, "scope_ref": scope_ref, "origin": "multi_start"}
               for index, elapsed, phase, verified, scope_ref in (
-                  (1, 10, "initial_construct", False, "2"), (2, 20, "initial_construct", True, "1"),
-                  (3, 35, "improve", True, "2"))]
+                  (1, 10, "multi_start", False, "2"), (2, 20, "multi_start", True, "1"),
+                  (3, 35, "local_search", True, "2"))]
     actions = [{"action_id": index, "search_objective": objective, "phase": phase,
                 "initial_construction": initial, "started_elapsed_ms": start, "finished_elapsed_ms": end,
                 "elapsed_ms": end - start, "evaluation_count": evaluations, "verified_evaluation_count": verified,
                 "new_decisions": decisions, "reused_decisions": reuses, "skip_reason": reason,
                 "improved_objectives": targets if index == 2 else []}
                for index, objective, phase, initial, start, end, evaluations, verified, decisions, reuses, reason in (
-                   (1, "min_overdue", "initial_construct", True, 0, 25, 2, 1, 2, 0, None),
-                   (2, "min_overdue", "improve", False, 25, 100, 1, 1, 1, 1, None),
-                   (3, "min_changeover", "improve", False, 100, 100, 0, 0, 0, 0, "time_budget"))]
+                   (1, "min_overdue", "multi_start", True, 0, 25, 2, 1, 2, 0, None),
+                   (2, "min_overdue", "local_search", False, 25, 100, 1, 1, 1, 1, None),
+                   (3, "min_changeover", "local_search", False, 100, 100, 0, 0, 0, 0, "time_budget"))]
     goal_budgets = {name: {"objective_status": "searched" if name == "min_overdue" else "not_searched_budget",
         "weight": 0.6 if name == "min_overdue" else 0.2, "elapsed_seconds": 0.1 if name == "min_overdue" else 0,
         "charged_seconds": 0.11 if name == "min_overdue" else 0, "preparation_seconds": 0.01 if name == "min_overdue" else 0,
@@ -63,8 +64,8 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
         "improvement_action_count": 1 if name == "min_overdue" else 0, "has_gain": name == "min_overdue",
         "feedback_rate": 1 if name == "min_overdue" else 0, "feedback_bonus": 0, "unavailable_reason": None,
         "budget_reason": None if name == "min_overdue" else "time_budget",
-        "phase_elapsed_seconds": {"prepare_view": 0.01, "initial_construct": 0.025, "improve": 0.075} if name == "min_overdue"
-                                  else {"improve": 0} if name == "min_changeover" else {}}
+        "phase_elapsed_seconds": {"prepare_view": 0.01, "multi_start": 0.025, "local_search": 0.075} if name == "min_overdue"
+                                  else {"local_search": 0} if name == "min_changeover" else {}}
         for name in targets}
     metric_values = {"failed_ops": 0, "overdue_count": 2, "total_tardiness_hours": 5.5,
                      "weighted_tardiness_hours": 7.75, "makespan_hours": 3, "changeover_count": 4}
@@ -72,7 +73,7 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     for name in targets:
         order = [field["key"] for field in best_score_schema(name)]
         points = [{"elapsed_ms": elapsed, "entry_id": entry_id, "source_event_id": entry_id,
-                   "search_objective": "min_overdue", "origin": "actual-test-construction", "field_order": order,
+                   "search_objective": "min_overdue", "origin": "multi_start", "field_order": order,
                    "score": [699] + [None] * (len(order) - 1) if scope_ref == "1" else [metric_values[key] for key in order],
                    "scope_ref": scope_ref, "segment": segment, "flags": flags}
                   for elapsed, entry_id, scope_ref, segment, flags in (
@@ -83,21 +84,34 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
             "points": points, "sampling": {"policy": "elapsed_bucket_min", "point_budget": 200,
                 "event_total_count": 3, "retained_point_count": 3, "bucket_count": 1, "bucket_width_ms": 0.5,
                 "mandatory": ["first_valid", "first_expected_complete", "final"]}}
-    bridge = {"search_objective": "min_overdue", "phase": "controlled_reference_order", "before_entry_id": 2,
+    bridge = {"search_objective": "min_overdue", "phase": "iterated_greedy", "before_entry_id": 2,
         "after_entry_id": 3, "elapsed_ms": 2.5, "started_elapsed_ms": 33, "finished_elapsed_ms": 35,
-        "same_arrangement": False, "decoder_executed": True, "reference_kind": "controlled_reference_order", "source_event_id": 4}
+        "same_arrangement": False, "decoder_executed": True, "reference_kind": "parent_order", "source_event_id": 4}
     events.append({**bridge, "event_id": 4, "event_type": "reference_capture", "elapsed_ms": 35, "verified": False})
+    # The run budget as the shared budget writes it; this fixture's per-direction ledger replaces its own.
+    budget = SharedSearchBudget(clock=lambda: 0.1, started_at=0.0, deadline=10.0, target_objectives=tuple(targets),
+                                configured_seconds=10).summary()
     process = {"version": UNIFIED_PROCESS_VERSION, "clock": "shared_monotonic", "elapsed_ms": 100,
         "stop_reason": "time_budget", "primary_objective": "min_overdue", "target_objectives": targets,
         "counts": {"actual_decoder_calls": 3, "new_decisions": 3, "decision_reuses": 1, "skipped_requests": 1,
-                   "failed_decoder_calls": 0, "request_count": 4, "execution_counts": {"decoder_executed": 3, "local_reuse": 1}},
-        "budget": {"configured_seconds": 10, "elapsed_seconds": 0.1, "actual_decoder_count": 3,
-                   "first_complete_elapsed_seconds": 0.01, "objectives": goal_budgets},
+                   "failed_decoder_calls": 0, "request_count": 4, "execution_counts": {"new_decision": 2, "trial_decode": 1}},
+        "budget": {**budget, "objectives": goal_budgets},
         "events": events, "actions": actions, "bridges": [bridge], "targets": trajectories, "scopes": scopes}
+    origins = ({"search_objective": "min_overdue", "phase": "multi_start", "origin": "multi_start", "dispatch_mode": "sgs",
+                "dispatch_rule": "slack", "strategy": "priority_first", "repair_decision": None, "request_id": 1,
+                "source_event_ref": 2, "execution_kind": "new_decision"},
+               {"search_objective": "min_changeover", "phase": "elite_repair", "origin": "graph_ready_v2_repaired",
+                "dispatch_mode": "sgs", "dispatch_rule": "atc:k=0.5", "strategy": "due_date_first",
+                "repair_decision": {"batch_order": ["B2", "B1"], "operation_order": [5, 3], "resource_overrides": [[5, "M1", "O1"]]},
+                "request_id": 2, "source_event_ref": 3, "execution_kind": "trial_decode",
+                "graph_ready_profile": {"schema_version": 1, "candidate_origin": "graph_ready_v2_repaired",
+                                        "weight_profile_slug": "v2_repair_operation", "candidate_policy": "elite_repair",
+                                        "max_weight_profiles": 5}})
     candidates = [{"candidate_ref": ref, "label": label, "status": "completed", "representative_objectives": goals,
-                   "origin": "actual-test-construction", "first_found_elapsed_ms": 35,
+                   "origin": origin, "first_found_elapsed_ms": 35,
                    "search_evidence_ref": {"run_ref": run_ref, "source_event_id": 3}}
-                  for ref, label, goals in ((first_ref, "交期优先", targets[:2]), (viewer_ref, "切换更少", targets[2:]))]
+                  for ref, label, goals, origin in ((first_ref, "交期优先", targets[:2], origins[0]),
+                                                    (viewer_ref, "切换更少", targets[2:], origins[1]))]
     original = deepcopy(process)
     projected = project_unified_process(process, objective="min_overdue", candidate=candidates[1], candidates=candidates)
     assert projected["summary"] == {"elapsed_ms": 100, "first_complete_elapsed_ms": 35,
@@ -122,12 +136,15 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     assert projected["actions"] == actions[:2]
     stages = {row["phase"]: row for row in projected["stages"]}
     assert stages["prepare_view"]["start_elapsed_ms"] is None and stages["prepare_view"]["elapsed_ms"] == 10
-    assert stages["improve"]["evaluation_count"] == stages["improve"]["verified_evaluation_count"] == 1
-    assert stages["improve"]["elapsed_ms"] == 75 and stages["improve"]["reused_decisions"] == 1
+    assert stages["local_search"]["evaluation_count"] == stages["local_search"]["verified_evaluation_count"] == 1
+    assert stages["local_search"]["elapsed_ms"] == 75 and stages["local_search"]["reused_decisions"] == 1
     tardiness = project_unified_process(process, objective="min_tardiness", candidate=candidates[1], candidates=candidates)
     changeover = project_unified_process(process, objective="min_changeover", candidate=candidates[1], candidates=candidates)
     assert tardiness["selected_objective"]["unit"] == "小时" and tardiness["progress"]["points"][-1]["primary_value"] == 5.5
     assert changeover["selected_objective"]["unit"] == "次" and changeover["progress"]["points"][-1]["primary_value"] == 4
+    assert [(field["key"], field["label"], field["unit"]) for field in changeover["selected_objective"]["score_fields"]] == [
+        ("failed_ops", "未安排工序", "道"), ("changeover_count", "算法工种切换", "次"), ("overdue_count", "算法超期批次", "批次"),
+        ("total_tardiness_hours", "算法总拖期", "小时"), ("weighted_tardiness_hours", "算法加权拖期", "小时"), ("makespan_hours", "已排跨度", "小时")]
     assert tardiness["actions"] == [] and tardiness["budget"]["objectives"]["min_tardiness"]["objective_status"] == "not_searched_budget"
     for direction in (projected, tardiness, changeover):
         assert direction["summary"]["first_improvement_elapsed_ms"] == direction["summary"]["last_improvement_elapsed_ms"] == 35
@@ -146,7 +163,7 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     assert details["selected_objective"]["name"] == details["filters"]["objective"] == "min_overdue"
     assert "actions" not in first_page and "actions" not in details
     assert first_page["items"] == actions[:2] and all("rank" not in action and "primary_value" not in action for action in first_page["items"])
-    assert details["items"] == [] and details["page"] == {"number": 2, "size": 20, "total": 2, "has_more": False}
+    assert details["items"] == [] and details["page"] == {"number": 2, "size": 20, "total": 2, "pages": 1, "has_more": False}
     progress = process_details(source, resolve_process_filters(source, normalize_process_filters(
         objective="min_tardiness", record_kind="progress", sort="primary_value", order="desc")), size=20)
     assert progress["selected_objective"]["unit"] == "小时" and progress["items"][0]["primary_value"] == 5.5
@@ -186,15 +203,15 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     assert "actions" not in page_one and "actions" not in page_two
     assert [row["action_id"] for row in page_one["items"]] == list(range(1, 21))
     assert [row["action_id"] for row in page_two["items"]] == list(range(21, 26))
-    assert page_one["page"] == {"number": 1, "size": 20, "total": 25, "has_more": True}
-    assert page_two["page"] == {"number": 2, "size": 20, "total": 25, "has_more": False}
+    assert page_one["page"] == {"number": 1, "size": 20, "total": 25, "pages": 2, "has_more": True}
+    assert page_two["page"] == {"number": 2, "size": 20, "total": 25, "pages": 2, "has_more": False}
     assert [row["action_id"] for row in paged_export["projected"]["actions"]] == list(range(1, 26))
 
     data = {"run": {"run_ref": run_ref}, "capture_ref": run_ref,
         "scope": {"selected_candidate_ref": first_ref, "comparison_mode": "candidates", "range_start": None, "range_end": None,
                   "resource_view": "selected_batches"}, "baseline": {"kind": "candidate", "candidate_ref": viewer_ref},
         "recommendation": {"candidate_ref": first_ref, "recommendation_version": "decision-recommendation-v1"},
-        "export_process": {"process": process, "export_objectives": targets, "projected": projected}}
+        "export_process": {"process": process, "shared": prepare_unified_process(process), "export_objectives": targets, "projected": projected}}
     snapshot = {"snapshot_ref": "s" * 32, "as_of": "2026-10-15T01:30:00"}
     tables = process_export_tables(data, snapshot)
     rows = lambda title: [dict(zip(tables[title][0], row)) for row in tables[title][1]]
@@ -217,7 +234,21 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
         assert target["首次真实评分改善（毫秒）"] == target["最后真实评分改善（毫秒）"] == 35
     members = rows("范围成员")
     assert len(members) == sum(len(scope[key]) for scope in scopes.values() for key in ("scheduled_operation_refs", "complete_batch_refs"))
-    assert [row["成员永久编号"] for row in members if row["评价范围编号"] == "2" and row["成员类型"] == "scheduled_operation"] == full_operations
+    assert [row["成员永久编号"] for row in members
+            if row["评价范围编号"] == "2" and row["成员类型"] == "已安排工序"] == full_operations
+    # 共同候选来源目录逐个候选写全：方向用计算过程页面的名字，派工规则带交期视野，修补决定与图档逐项列出，编号照原值。
+    assert rows("共同计算")[0]["共同候选来源目录"] == (
+        "候选编号：" + first_ref + " · 候选名称：交期优先 · 状态：计算完成 · 代表方向：最少超期、最少拖期小时 · 首次发现（毫秒）：35"
+        " · 来源方向：最少超期 · 来源阶段：尝试不同排法 · 来源类型：尝试不同排法 · 生成策略：优先级优先 · 派工方式：智能派工"
+        " · 派工规则：时间余量少的先做 · 修补决定：无 · 计算请求编号：1 · 计算事件编号：2 · 执行方式：新算一次"
+        " · 证据排产编号：" + run_ref + " · 证据来源事件编号：3；"
+        "候选编号：" + viewer_ref + " · 候选名称：切换更少 · 状态：计算完成 · 代表方向：最少算法工种切换次数 · 首次发现（毫秒）：35"
+        " · 来源方向：最少算法工种切换次数 · 来源阶段：局部调整排法 · 来源类型：修整优化排法 · 生成策略：交期优先 · 派工方式：智能派工"
+        " · 派工规则：综合判断更紧急的先做（交期视野 0.5） · 修补决定：批次顺序 B2、B1 / 工序顺序 5、3 / 资源改派 工序 5 设备 M1 人员 O1"
+        " · 计算请求编号：2 · 计算事件编号：3 · 执行方式：尝试调整后重算 · 图档来源：修整优化排法 · 图档权重方案：v2_repair_operation"
+        " · 图档生成方式：局部调整优选排法 · 图档格式版本：1 · 图档方案上限：5 · 证据排产编号：" + run_ref + " · 证据来源事件编号：3")
+    assert rows("共同计算")[0]["共同执行类型计数"] == "新算一次：2 · 尝试调整后重算：1"
+    assert "停止判断：无" in rows("共同计算")[0]["共同预算"] and "各类计算用时样本（秒）：按批次顺序整次计算 无" in rows("共同计算")[0]["共同预算"]
     assert [row["来源事件编号"] for row in rows("进步事件")[:3]] == [2, 3, 3]
     assert rows("真实桥接")[0]["桥接实际耗时（毫秒）"] == 2.5
     assert all("代表排名" not in row and "业务主值" not in row for row in rows("搜索动作"))

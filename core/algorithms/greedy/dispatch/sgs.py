@@ -2,13 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 
-from core.algorithm_contracts.dispatch_rules import (
-    DispatchRule,
-    DispatchRuleSpec,
-    as_dispatch_rule_spec,
-)
+from core.algorithm_contracts.dispatch_rules import DispatchRuleSpec
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.value_domains import EXTERNAL
 from core.algorithm_runtime.piece_input import operation_dispatch_state
@@ -55,7 +51,7 @@ def dispatch_sgs(
     sorted_ops: List[OpForScheduleAlgo],
     batches: Dict[str, Batch],
     batch_order: Dict[str, int],
-    dispatch_rule: Union[DispatchRule, DispatchRuleSpec],
+    dispatch_rule: DispatchRuleSpec,
     end_dt_exclusive: Optional[datetime],
     machine_downtimes: Optional[Dict[str, List[Tuple[datetime, datetime]]]],
     state: ScheduleRunState,
@@ -64,9 +60,8 @@ def dispatch_sgs(
     decode_resume: Optional[DecodeCheckpoint] = None,
     decode_checkpoints: Optional[DecodeCheckpointRequest] = None,
 ) -> None:
-    rule_spec = as_dispatch_rule_spec(dispatch_rule)
     ops_by_batch = _group_sgs_ops(sorted_ops)
-    batch_ids = sorted(ops_by_batch, key=lambda item: (batch_order.get(item, 999999), item))
+    batch_ids = list(ops_by_batch)
     next_idx: Dict[str, int] = {batch_id: 0 for batch_id in batch_ids}
     avg_proc_hours, total_hours_by_op_id = _average_proc_hours(ctx)
     _run_sgs_loop(
@@ -77,7 +72,7 @@ def dispatch_sgs(
         next_idx,
         batches,
         batch_order,
-        rule_spec,
+        dispatch_rule,
         end_dt_exclusive,
         machine_downtimes,
         resource_pool,

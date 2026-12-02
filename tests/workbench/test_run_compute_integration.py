@@ -21,7 +21,7 @@ def test_only_the_hold_window_keeps_an_original_arrangement(run_case, hold):
     case = run_case
     successor = case.operation(seq=2)
     case.plan(1, [case.op_id])
-    settings = case.settings(hold_window={"start": "2026-09-09T09:00", "end": "2026-09-09T09:01"})
+    settings = case.settings(hold_window={"start": "2026-09-09T09:00:00", "end": "2026-09-09T09:01:00"})
     if hold == "old_lock_mark":
         case.conn.execute("UPDATE Schedule SET lock_status='locked'")
         settings = case.settings()
@@ -57,7 +57,7 @@ def test_night_operator_calendar_efficiency_and_downtime_are_real(run_case, quan
         row = payload.schedule_rows[0]
         assert row.start_time == datetime(2026, 9, 10)
         assert row.end_time == finish
-        assert float(CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(case.conn))).capacity_fraction_between(
+        assert float(CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(case.conn), operator_ids=("O1",))).capacity_fraction_between(
             row.start_time, row.end_time, priority="normal", operator_id="O1")) == pytest.approx(quantity * 0.25)
 
 

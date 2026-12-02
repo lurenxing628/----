@@ -1,23 +1,17 @@
 """Append-only calibration adoption history; current template hours remain revisable."""
 
-from core.infrastructure.workbench_metadata_schema import canonical_sql
-
-from .schema_structure import SchemaStructure
+from core.models.enums import nonnegative_amount_check
 
 ADOPTIONS = "WorkbenchCalibrationAdoptions"
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 
 
-def _immutable_triggers(table, stem, keys):
+def _immutable_triggers(table, stem):
     result = {}
     for event in ("update", "delete"):
         name = stem + "_no_" + event
         result[name] = ("CREATE TRIGGER " + name + " BEFORE " + event.upper() + " ON " + table +
                         " BEGIN SELECT RAISE(ABORT,'calibration adoption is immutable'); END")
-    name = stem + "_no_replace"
-    result[name] = ("CREATE TRIGGER " + name + " BEFORE INSERT ON " + table + " WHEN EXISTS (SELECT 1 FROM " + table +
-                    " WHERE " + " OR ".join(key + "=NEW." + key for key in keys) +
-                    ") BEGIN SELECT RAISE(ABORT,'calibration adoption cannot be replaced'); END")
     return result
 
 
@@ -30,10 +24,9 @@ def objects():
             template_revision_before INTEGER NOT NULL CHECK(typeof(template_revision_before)='integer' AND template_revision_before>0),
             template_revision_after INTEGER NOT NULL CHECK(typeof(template_revision_after)='integer' AND template_revision_after>=template_revision_before),
             old_unit_hours,
-            new_unit_hours REAL NOT NULL CHECK(new_unit_hours>=0 AND new_unit_hours<=1.7976931348623157e308),
+            new_unit_hours REAL NOT NULL """ + nonnegative_amount_check("new_unit_hours") + """,
             reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
             declared_operator TEXT NOT NULL CHECK(length(trim(declared_operator)) BETWEEN 1 AND 100),
-            confirmed INTEGER NOT NULL CHECK(typeof(confirmed)='integer' AND confirmed=1),
             application_operator TEXT NOT NULL CHECK(length(trim(application_operator)) BETWEEN 1 AND 512),
             adopted_at TEXT NOT NULL, generated_at TEXT NOT NULL,
             method_version TEXT NOT NULL,
@@ -41,13 +34,8 @@ def objects():
             evidence_json TEXT NOT NULL, template_before TEXT NOT NULL, template_after TEXT NOT NULL,
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
         )""",
+        "idx_wb_calibration_adoption_template": "CREATE INDEX idx_wb_calibration_adoption_template "
+            "ON WorkbenchCalibrationAdoptions(template_operation_ref)",
     }
-    result.update(_immutable_triggers(ADOPTIONS, "wb_calibration_adoption", ("adoption_ref", "request_key")))
+    result.update(_immutable_triggers(ADOPTIONS, "wb_calibration_adoption"))
     return result
-
-
-def contract_issues(structure: SchemaStructure):
-    actual = structure.sql
-    return [("missing_calibration_adoption:" if name not in actual else "invalid_calibration_adoption:") + name
-            for name, sql in objects().items()
-            if name not in actual or canonical_sql(actual[name]) != canonical_sql(sql)]

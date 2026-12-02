@@ -49,14 +49,12 @@ class WorkbenchResourceBulkService:
             row["business_code"] = code
             expected = {"state": states[code], "references": references[code]}
             authorizations = preparation.authorizations(self.kind, code) if self.kind in ("machine", "operator") else ()
-            row.update(expected=expected, before=flat_resource(self.kind, identity, states[code], authorizations),
+            row.update(expected=expected, before=flat_resource(self.kind, identity, preparation.export_state(self.kind, code), authorizations),
                        reference_count=reference_count(expected))
             check_category(self.kind, row["before"], scope["category"])
             change = self.adapter.prepare("delete", {}, states[code], preparation)
             row["result"] = "delete"
         except WorkbenchCommandRejected as exc:
-            if exc.status >= 500:
-                raise
             reject_action_row(row, str(exc), code=exc.code, field="entity_ref")
         return row, change
 

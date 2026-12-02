@@ -8,6 +8,7 @@ from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
 from core.algorithm_runtime.algo_stats import increment_counter
 from core.algorithm_runtime.auto_assign_contract import AutoAssignAttempt
+from core.algorithm_runtime.calendar_timing_memo import TimingCalendar
 from core.algorithm_runtime.resource_quality import MachineTypeState
 from core.algorithm_runtime.slot_overlap_reuse import SlotOverlapReuse
 from core.models.batch import Batch
@@ -25,24 +26,23 @@ if TYPE_CHECKING:
 @dataclass
 class ScheduleRunContext:
     native_preparation: NativeSchedulePreparation
-    algo_stats: Dict[str, Any]
+    fallback_counts: Dict[str, int]
     # Per-decode SGS dispatch-key cache and segment-overlap cache owned by this run; None outside SGS.
     sgs_score_cache: Optional[SgsScoreCache]
     overlap_reuse: Optional[SlotOverlapReuse]
 
     @property
-    def calendar(self) -> Any:
+    def calendar(self) -> TimingCalendar:
         return self.native_preparation.calendar
 
     @property
-    def timing_calendar(self) -> Any:
+    def timing_calendar(self) -> TimingCalendar:
+        """The SGS decode's memo; a batch-order decode has no score cache and times on the run's calendar."""
         cache = self.sgs_score_cache
-        if cache is not None and cache.timing is not None:
-            return cache.timing
-        return self.native_preparation.calendar
+        return self.native_preparation.calendar if cache is None else cache.timing
 
     def increment(self, key: str) -> None:
-        increment_counter(self.algo_stats, key)
+        increment_counter(self.fallback_counts, key)
 
     def schedule_external(
         self,
@@ -81,7 +81,7 @@ class ScheduleRunContext:
     ) -> Tuple[Optional[ScheduleResult], Optional[Dict[str, Any]]]:
         return schedule_internal_operation(
             calendar=self.timing_calendar,
-            algo_stats=self.algo_stats,
+            fallback_counts=self.fallback_counts,
             auto_assign_resources=self.auto_assign_internal_resources_attempt,
             op=op,
             batch=batch,
@@ -120,7 +120,7 @@ class ScheduleRunContext:
     ) -> AutoAssignAttempt:
         return auto_assign_internal_resources_attempt(
             calendar=self.timing_calendar,
-            algo_stats=self.algo_stats,
+            fallback_counts=self.fallback_counts,
             op=op,
             batch=batch,
             batch_progress=batch_progress,

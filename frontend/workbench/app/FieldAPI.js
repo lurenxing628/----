@@ -9,33 +9,12 @@ function initial(value = {}) {
     task_ref: value.task_ref, operation_ref: value.operation_ref,
     page: value.table ? value.table.page : undefined, size: value.table ? value.table.size : 20 };
 }
-function checked(result, input) {
-  const value = result, data = value.data;
-  const invalid = input.snapshot_ref && value.meta.snapshot_ref !== input.snapshot_ref
-    || input.plan_ref && (!data.scope || data.scope.plan_ref !== input.plan_ref)
-    || input.page !== undefined && !input.task_ref && data.page.number !== input.page;
-  if (invalid) throw failure('读到的现场数据与原计划、页码或数据版本不一致，没有替换原来的任务。');
-  return value;
-}
 async function readView(input, signal) {
-  if (input.snapshot_ref) return checked(await list(input, signal), input);
-  if (input.operation_ref && !input.task_ref) throw failure('核对原工序时缺少明确任务，没有改选其他任务。');
-  if (input.page !== undefined && (!Number.isInteger(input.page) || input.page < 1 || input.page > 100000))
-    throw failure('现场原页码无效，未切换到其他页。');
-  if (input.task_ref) {
-    // The backend locates the task within this one freshly captured scope.
-    const query = { ...input, page: 1 };
-    delete query.snapshot_ref;
-    const result = checked(await list(query, signal), input);
-    const original = result.data.tasks.find(task => task.task_ref === input.task_ref);
-    if (input.page !== undefined && result.data.page.number !== input.page || !original
-      || input.operation_ref && original.operation_ref !== input.operation_ref)
-      throw failure('原现场任务、页码或筛选范围已不匹配，没有切换到其他任务。');
-    return result;
-  }
-  const query = { ...input };
-  delete query.snapshot_ref; delete query.task_ref; delete query.operation_ref;
-  return checked(await list(query, signal), input);
+  const result = await list(input, signal);
+  // 恢复的浏览位置记着原任务所在页：给排在它前面的任务报工后，原任务仍在筛选里却挪了页；后端按任务定位到新页，这里不悄悄换页。
+  if (input.task_ref && input.page !== undefined && result.data.page.number !== input.page)
+    throw failure('原任务所在页已变化，没有切换到其他页。');
+  return result;
 }
 const api = APSResourceAPI.forNamespace('execution');
 function target(group, ref) { if (!ref48(ref)) throw failure('报工或任务编号无效。'); return 'execution/' + group + '/' + ref; }
@@ -43,7 +22,6 @@ function target(group, ref) { if (!ref48(ref)) throw failure('报工或任务编
 function list(scope, signal) { return api.preview('execution/tasks', scope, signal); }
 const FieldAPI = {
   initial, readView, list,
-  pendingKey: api.pendingKey, readPending: api.readPending, savePending: api.savePending, clearPending: api.clearPending, lookup: api.lookup,
   detail(ref, scope, signal) { return api.preview(target('tasks', ref), scope, signal); },
   previewVoid(ref, input, signal) { return api.preview(target('reports', ref) + '/void-preview', { input }, signal); },
   previewFile(file, scope, snapshot, signal) {
@@ -55,7 +33,6 @@ const FieldAPI = {
   async command(kind, action, ref, body) {
     if (kind !== 'execution' || !['create', 'supplement', 'correct', 'report_void', 'import_confirm'].includes(action)) throw failure('现场操作不正确。');
     const path = action === 'create' ? target('tasks', ref) + '/reports' : action === 'import_confirm' ? 'execution/files/confirm' : target('reports', ref) + '/' + (action === 'report_void' ? 'void' : action);
-    if (action === 'import_confirm' && ref !== body.input.preview_ref) throw failure('确认与原预检不匹配。');
     return api.execute(path, body);
   }
 };

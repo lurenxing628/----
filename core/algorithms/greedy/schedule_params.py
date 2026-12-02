@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, Optional
 
-from core.algorithm_contracts.date_parsers import due_exclusive
 from core.algorithm_contracts.dispatch_rules import DispatchRuleSpec, parse_dispatch_rule_token
 from core.algorithm_contracts.sort_strategies import WeightedParams
 from core.models.enums import SortStrategy, YesNo
@@ -65,8 +64,7 @@ def resolve_schedule_params(
     """One decode request's parameters; every value is an optimizer-owned choice, not configuration input."""
     return ScheduleParams(
         base_time=start_dt,
-        # 9999-12-31 is the "no deadline" sentinel; due_exclusive maps it to datetime.max instead of overflowing.
-        end_dt_exclusive=due_exclusive(end_date),
+        end_dt_exclusive=datetime.combine(end_date + timedelta(days=1), time.min),
         strategy=strategy,
         weights=strategy_params,
         graph_ready_profile=graph_ready_profile,

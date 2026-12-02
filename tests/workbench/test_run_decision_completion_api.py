@@ -2,10 +2,12 @@
 
 import csv
 import io
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 from openpyxl import load_workbook
 
+from core.models.workbench_terms import PREPARATION_ALLOCATION_LABELS
 from core.services.workbench.facts.completion_scope import project_completion_summary
 from core.services.workbench.run.decision_completion_queries import completion_batches, normalize_completion_filters
 from tests.workbench.run_candidate_support import BASE, api, compute, install_representatives
@@ -29,14 +31,24 @@ def completion_source(deliveries, pending, selected):
              "batch_count": len(batch_refs), "operation_count": len(batch_refs)}
     rows = [{"candidate_ref": key, "label": "候选 " + str(index)} for index, key in enumerate(deliveries, 1)]
     selected_row = next(row for row in rows if row["candidate_ref"] == selected)
+    def paged(candidate_ref, *, batch_refs=None, order="asc", offset, limit):
+        del order
+        allowed = None if batch_refs is None else set(batch_refs)
+        filtered = [
+            row
+            for row in deliveries[candidate_ref]
+            if allowed is None or row["batch_ref"] in allowed
+        ]
+        return filtered[offset:offset + limit], len(filtered)
+
     source = SimpleNamespace(run={"run_ref": RUN}, scope=scope, batch_refs=batch_refs,
                              baseline={"kind": "candidate", "candidate_ref": FIRST, "state": "available"},
                              selected_ref=selected, selected=selected_row, rows=rows, reference_ref=FIRST,
-                             comparison_mode="candidates", resource_view="selected_batches")
+                             comparison_mode="candidates", resource_view="selected_batches",
+                             paged_completion_deliveries=paged)
     source.completion = SimpleNamespace(
         delivery=deliveries.__getitem__, scope=lambda key, coverage=None: scopes[key],
         remaining_batches=lambda key: {row["batch_ref"]: row for row in scopes[key]["remaining_batches"]},
-        remaining_operation_refs=lambda key: set(scopes[key]["unplanned_operation_refs"] + scopes[key]["deferred_operation_refs"]),
     )
     return source
 
@@ -116,7 +128,7 @@ def test_partial_completion_anchor_and_remaining_export_exclude_arranged_prefixe
         if fmt == "csv":
             records = list(csv.DictReader(io.StringIO(response.data.decode("utf-8-sig"))))
             assert {row["工序永久编号"]: float(row["所选所需标准工时"]) for row in records} == hours
-            assert all(row["所选工序安排状态"] == "unplanned" for row in records)
+            assert all(row["所选工序安排状态"] == PREPARATION_ALLOCATION_LABELS["unplanned"] for row in records)
         else:
             book = load_workbook(io.BytesIO(response.data), read_only=True, data_only=False)
             try:
@@ -148,11 +160,13 @@ def test_completion_batches_api_paginates_all_members_under_one_snapshot(candida
     one, two, all_rows = (response["data"] for response in (first, second, wide))
     assert second["meta"]["snapshot_ref"] == wide["meta"]["snapshot_ref"] == token
     assert one["items"] + two["items"] == all_rows["items"]
-    assert one["page"] == {"number": 1, "size": 20, "total": 27, "has_more": True}
-    assert two["page"] == {"number": 2, "size": 20, "total": 27, "has_more": False}
+    assert one["page"] == {"number": 1, "size": 20, "total": 27, "pages": 2, "has_more": True}
+    assert two["page"] == {"number": 2, "size": 20, "total": 27, "pages": 2, "has_more": False}
     assert len(two["items"]) == 7 and all_rows["page"]["has_more"] is False
     expected = sorted((code, case.ref("batch", code)) for code in codes)
     assert [(row["batch_label"], row["batch_ref"]) for row in all_rows["items"]] == expected
+    desc_rows = detail(client, run_ref, "completion-batches", **{**query, "order": "desc", "size": 50})["data"]["items"]
+    assert [(row["batch_label"], row["batch_ref"]) for row in desc_rows] == list(reversed(expected))
     assert len(all_rows["items"]) == len({row["batch_ref"] for row in all_rows["items"]}) == 27
     assert all_rows["scope"]["selected_candidate_ref"] == all_rows["candidate"]["candidate_ref"] == refs[0]
     assert all(row["completion_state"] == "complete" and row["remaining_work"]["operation_count"] == 0
@@ -184,3 +198,51 @@ def test_unknown_arranged_batch_has_no_invented_remaining_work():
     assert item["scheduled_operation_count"] == 1 and item["remaining_work"]["operation_count"] == 0
     assert item["remaining_drill"] is None and "no_admission_baseline" in item["issues"]
     assert known["summary"]["unknown_batch_count"] == 1 and known["summary"]["remaining_work"]["operation_count"] == 0
+
+
+def test_completion_batches_distinguishes_closed_out_batches_and_supports_closed_out_filter(candidate_case):
+    from datetime import datetime
+
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
+
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET due_date='2026-09-08' WHERE batch_id='B1'")
+    case.batch("B2", due_date="2026-09-20")
+    case.operation("B2", unit_hours=1.0)
+    case.conn.commit()
+
+    adopter = service(case.conn)
+    _, v1_cands = compute(case, case.settings("B1", "B2", start_date="2026-09-09"))
+    v1 = adopter.adopt(v1_cands[0], preview(case, v1_cands[0]), "completion-closeout-v1", INTENT)["data"]["official_plan"]
+    case.command(
+        "create",
+        case.task(v1["version"], case.op_id),
+        case.values(3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=2.0),
+    )
+
+    accepted = case.accept(key="completion-closeout-run-02", settings=case.settings("B1", "B2", start_date="2026-09-10"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert result is not None
+    run_ref = result["run_ref"]
+    anchor = result["candidates"][0]["candidate_ref"]
+    b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
+
+    client, _ = api(case)
+    query = {"selected_candidate_ref": anchor, "comparison_mode": "admission_official"}
+    all_data = detail(client, run_ref, "completion-batches", **query)["data"]
+    assert all_data["summary"]["complete_batch_count"] == 1
+    assert all_data["summary"]["closed_out_batch_count"] == 1
+    assert all_data["summary"]["incomplete_batch_count"] == 0
+
+    complete_only = detail(client, run_ref, "completion-batches", **dict(query, completion_filter="complete"))["data"]
+    assert [row["batch_ref"] for row in complete_only["items"]] == [b2_ref]
+    assert complete_only["items"][0]["delivery_source"] == "planned"
+
+    closed_only = detail(client, run_ref, "completion-batches", **dict(query, completion_filter="closed_out"))["data"]
+    assert [row["batch_ref"] for row in closed_only["items"]] == [b1_ref]
+    assert closed_only["items"][0]["delivery_source"] == "closed_out_actual"
+    assert closed_only["items"][0]["scheduled_operation_count"] == 0
+
+    unfinished = detail(client, run_ref, "completion-batches", **dict(query, completion_filter="unfinished"))["data"]
+    assert unfinished["items"] == []

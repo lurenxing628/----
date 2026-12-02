@@ -9,9 +9,9 @@ from core.models.workbench_action_values import FileDownload
 from core.models.workbench_resource_file import (
     ENUM_CODES,
     ENUM_LABELS,
-    JSON_FIELDS,
     MULTI_CODES,
     NUMERIC_FIELDS,
+    READONLY,
     table_descriptor,
 )
 from core.models.workbench_table_descriptor import cell_notes
@@ -20,21 +20,20 @@ from core.services.common.excel_instruction_sheet import (
     append_instruction_sheet,
     close_write_only_sheets,
 )
-from core.shared.strict_json import canonical_json
-from core.shared.strict_parse import (
-    ILLEGAL_XML_CHARS_RE as ILLEGAL,
+from core.services.common.excel_templates import (
+    XLSX_MAX_ROWS,
+    has_invalid_xlsx_text,
+    mark_xlsx_text_cell,
 )
 from core.shared.strict_parse import (
     is_exact_finite_number,
 )
 
+from .bounded_export_stream import save_workbook_bytes
 from .file_codec import file_error
 from .file_lists import encode_code_list
 from .process_file_xml import preserve_carriage_returns
 from .table_cells import number_text
-
-XLSX_MAX_ROWS = 1048576
-XLSX_MAX_CELL_CHARACTERS = 32767
 
 
 def check_capacity(count, fmt):
@@ -43,6 +42,10 @@ def check_capacity(count, fmt):
 
 
 def export_cell_value(value, field, row, fmt, kind=None):
+    if kind is not None and field in READONLY[kind]:
+        # 只读参考列组行时已写成页面同一格的写法（resource/file_projection.file_resource），导入时不读值，不做回导编码；
+        # 例外是人员“技能已声明”这一列的格子是否为空会参与解释（resource/file_input._declares_empty_skills）。
+        return _checked_text(value, field, row, fmt) if type(value) is str else value
     if value is None:
         return r"\N"
     if field in MULTI_CODES:
@@ -50,8 +53,6 @@ def export_cell_value(value, field, row, fmt, kind=None):
             value = encode_code_list(value)
         except ValueError as exc:
             raise file_error("工种编号列表里有无效内容，没有导出。请到资料总览核对。", row, field) from exc
-    elif field in JSON_FIELDS:
-        value = canonical_json(value)
     elif field in NUMERIC_FIELDS:
         if not is_exact_finite_number(value):
             raise file_error("这个格子里存的数字不合法，没有导出，系统也没有替你改成 0。请到资料总览修正后重试。", row, field)
@@ -61,6 +62,20 @@ def export_cell_value(value, field, row, fmt, kind=None):
     if kind is not None and field in ENUM_CODES[kind]:
         value = ENUM_LABELS[field][value]
     return _escaped_text(value, field, row, fmt)
+
+
+def export_row_values(values, row_number, fmt):
+    """只读导出（正式计划、候选方案）的一行，每格按它的实际类型走 ``export_cell_value`` 同一套回导编码：数按数值列
+    （``default_days``）校验、仍是数（XLSX 数值格，CSV 写最短十进制）；文字按文字列校验，开头的反斜杠转义一次；
+    空写 ``\\N``。CSV 里文字一律加一撇。"""
+    cells = [export_cell_value(value, "default_days" if type(value) in (int, float) else "text", row_number, fmt)
+             for value in values]
+    return [_csv_text(cell) for cell in cells] if fmt == "csv" else cells
+
+
+def _csv_text(value):
+    """CSV 格：文字前加一撇防公式和自动转换；数字不加，回导和打开时照样认作数字。"""
+    return "'" + value if type(value) is str else _cell_text(value)
 
 
 def _cell_text(value):
@@ -73,7 +88,11 @@ def _escaped_text(value, field, row, fmt):
     """Keep literal backslashes reversible and validate the selected file format."""
     if value.startswith("\\"):
         value = "\\" + value
-    if fmt == "xlsx" and (ILLEGAL.search(value) or len(value) > XLSX_MAX_CELL_CHARACTERS):
+    return _checked_text(value, field, row, fmt)
+
+
+def _checked_text(value, field, row, fmt):
+    if fmt == "xlsx" and has_invalid_xlsx_text(value):
         raise file_error("这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field)
     if fmt == "csv" and "\x00" in value:
         raise file_error("这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到资料总览修正后重试。", row, field)
@@ -103,9 +122,7 @@ def _csv(kind, rows, filename, descriptor):
         writer = csv.writer(text, lineterminator="\r\n")
         writer.writerow([item["label"] for item in columns])
         for count, row in enumerate(rows, 1):
-            values = [export_cell_value(row[field], field, count + 1, "csv", kind) for field in fields]
-            # 文字前加撇号防公式和自动转换；数字不加，回导照样认。
-            writer.writerow(["'" + value if type(value) is str else _cell_text(value) for value in values])
+            writer.writerow([_csv_text(export_cell_value(row[field], field, count + 1, "csv", kind)) for field in fields])
         text.flush()
         buffer.seek(0)
         return FileDownload(filename + ".csv", "text/csv; charset=utf-8", buffer.read(), count)
@@ -136,7 +153,7 @@ def write_template_xlsx(rows, filename, template, descriptor, *, cell_value, min
     fields = [item["key"] for item in columns]
     wb = openpyxl.Workbook(write_only=True)
     ws = wb.create_sheet(descriptor["sheet_name"])
-    sheets, count = [ws], 0
+    count = 0
     try:
         ws.freeze_panes = "A2"
         for index, column in enumerate(columns, 1):
@@ -146,20 +163,18 @@ def write_template_xlsx(rows, filename, template, descriptor, *, cell_value, min
             cells = []
             for field in fields:
                 value = cell_value(row[field], field, count + 1)
-                cell = WriteOnlyCell(ws, value=value)
-                if type(value) is str:
-                    cell.data_type, cell.number_format = "s", "@"
-                cells.append(cell)
+                cells.append(mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value))
             ws.append(cells)
         ws.auto_filter.ref = "A1:" + get_column_letter(len(fields)) + str(count + 1)
         add_enum_dropdowns(ws, descriptor, count, write_only=True)
         preserve_carriage_returns(ws)
-        sheets.append(append_instruction_sheet(wb, descriptor))
-        with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-            wb.save(buffer)
-            buffer.seek(0)
-            return FileDownload(filename + ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                buffer.read(), count)
+        append_instruction_sheet(wb, descriptor)
+        return FileDownload(
+            filename + ".xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            save_workbook_bytes(wb),
+            count,
+        )
     finally:
-        close_write_only_sheets(sheets)
+        close_write_only_sheets(wb.worksheets)
         wb.close()

@@ -15,10 +15,16 @@ from core.services.workbench.run.candidate_analysis import read_candidate_analys
 from core.services.workbench.run.candidate_export import write_run_candidate_export
 from core.services.workbench.run.candidate_history import read_candidate_history
 from core.services.workbench.run.candidates import WorkbenchRunCandidateQueryService
-from web.api_responses import query_success
+from web.api_responses import encode_json_bytes, query_success_issued_bytes
 
 from .api_responses import api_endpoint
-from .read_context import snapshot_binder
+from .read_context import (
+    fact_value,
+    issue_read_facts,
+    read_snapshot_time,
+    rebind_read_snapshot,
+    snapshot_binder,
+)
 from .request_json import single_value_arguments
 from .run_decision import register_run_decision_routes
 
@@ -38,10 +44,28 @@ def _scope(candidate_ref):
                                  request.args.get("batch_ref"), request.args.get("sort", "sequence"), request.args.get("order", "asc"))
 
 
-def candidate_response(data, snapshot):
-    """候选读取一族（列表、工作区、身份、分析、基准对照）共用的 413 上限与文案。"""
-    return query_success(data, snapshot, byte_limit=MAX_RESPONSE_BYTES, too_large_code="candidate_capacity_exceeded",
-        too_large_message="这次要读的候选方案数据太多，系统没有给出不完整结果。请缩小筛选范围后点「刷新」。")
+def candidate_response(token, run_read):
+    """候选读取一族（列表、工作区、身份、分析、采用历史、基准对照）共用的延迟签票与 413 上限。"""
+    as_of, binding = read_snapshot_time(token)
+    bound = []
+
+    def bind(scope, state):
+        if token is not None:
+            return rebind_read_snapshot(scope, state, token, binding=binding)
+        bound.append((scope, state))
+        return None
+
+    data, snapshot = run_read(bind)
+    as_of_text = as_of.isoformat(timespec="seconds")
+    return query_success_issued_bytes(
+        encode_json_bytes(data),
+        snapshot=snapshot,
+        as_of_text=as_of_text,
+        issue_snapshot=lambda: issue_read_facts(bound[0][0], fact_value(bound[0][1]), as_of=as_of_text),
+        byte_limit=MAX_RESPONSE_BYTES,
+        too_large_code="candidate_capacity_exceeded",
+        too_large_message="这次要读的候选方案数据太多，系统没有给出不完整结果。请缩小筛选范围后点「刷新」。",
+    )
 
 
 @api_endpoint
@@ -49,23 +73,32 @@ def run_candidate_list(run_ref):
     single_value_arguments(("status", "sort", "order", "page", "size", "snapshot_ref"), message=ARGUMENTS_REJECTED)
     scope = RunCandidateCatalogScope(run_ref, request.args.get("status", "all"), request.args.get("sort", "sequence"),
                                      request.args.get("order", "asc"), _integer("page", "1"), _integer("size", "20"))
-    return candidate_response(*WorkbenchRunCandidateQueryService(g.db).catalog(
-        scope, bind_snapshot=snapshot_binder(request.args.get("snapshot_ref"))))
+    return candidate_response(
+        request.args.get("snapshot_ref"),
+        lambda bind: WorkbenchRunCandidateQueryService(g.db).catalog(scope, bind_snapshot=bind),
+    )
 
 
 @api_endpoint
 def run_candidate_workspace(candidate_ref):
     single_value_arguments(WORKSPACE_ARGS, message=ARGUMENTS_REJECTED)
     scope = _scope(candidate_ref)
-    return candidate_response(*WorkbenchRunCandidateQueryService(g.db).workspace(
-        scope, bind_snapshot=snapshot_binder(request.args.get("snapshot_ref"))))
+    token = request.args.get("snapshot_ref")
+    return candidate_response(
+        token,
+        lambda bind: WorkbenchRunCandidateQueryService(g.db).workspace(
+            scope, bind_snapshot=bind, continuation=token is not None
+        ),
+    )
 
 
 @api_endpoint
 def run_candidate_identity(candidate_ref):
     single_value_arguments(("snapshot_ref",), message=ARGUMENTS_REJECTED)
-    return candidate_response(*WorkbenchRunCandidateQueryService(g.db).identity(
-        candidate_ref, bind_snapshot=snapshot_binder(request.args.get("snapshot_ref"))))
+    return candidate_response(
+        request.args.get("snapshot_ref"),
+        lambda bind: WorkbenchRunCandidateQueryService(g.db).identity(candidate_ref, bind_snapshot=bind),
+    )
 
 
 @api_endpoint
@@ -77,8 +110,6 @@ def run_candidate_export(candidate_ref):
     scope = _scope(candidate_ref)
     data, snapshot = WorkbenchRunCandidateQueryService(g.db).export_workspace(scope, bind_snapshot=snapshot_binder(token))
     download = write_run_candidate_export(data, snapshot, fmt)
-    if len(download.content) > MAX_RESPONSE_BYTES:
-        reject("candidate_capacity_exceeded", "候选方案导出文件超过 32 MB，请缩小范围后重新导出。", 413)
     response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
                          download_name=download.filename, max_age=0)
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)
@@ -90,7 +121,10 @@ def run_candidate_export(candidate_ref):
 
 def _analysis_response(candidate_ref, reader):
     single_value_arguments(("snapshot_ref",), message=ARGUMENTS_REJECTED)
-    return candidate_response(*reader(g.db, candidate_ref, bind_snapshot=snapshot_binder(request.args.get("snapshot_ref"))))
+    return candidate_response(
+        request.args.get("snapshot_ref"),
+        lambda bind: reader(g.db, candidate_ref, bind_snapshot=bind),
+    )
 
 
 @api_endpoint

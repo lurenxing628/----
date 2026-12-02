@@ -11,14 +11,10 @@ from core.models.workbench_calibration import (
     METHOD_VERSION,
     MIN_SAMPLES,
     SUGGESTION_BELOW_PRECISION_CODE,
-    closed_capabilities,
     issue,
-    write_blockers,
 )
 
 from .samples import number, quantize
-
-_MAX_FLOAT_FRACTION = Fraction(Decimal("1.7976931348623157e308"))
 
 
 class SampleSummary(NamedTuple):
@@ -64,11 +60,8 @@ def summarize_samples(samples, exact_unit_hours: Mapping[str, Fraction]) -> Samp
 
 def _deviation(old: Optional[Fraction], raw_suggested: Optional[Fraction]):
     deviation = (raw_suggested - old) / old * 100 if old and raw_suggested is not None else None
-    finite_deviation = deviation is not None and abs(deviation) <= _MAX_FLOAT_FRACTION
     basis = "old_unknown" if old is None else "old_zero" if not old else "suggestion_unavailable" if raw_suggested is None else "relative"
-    if deviation is not None and not finite_deviation:
-        basis = "not_representable"
-    percent = float(quantize(deviation)) if deviation is not None and finite_deviation else None
+    percent = float(quantize(deviation)) if deviation is not None else None
     return {"deviation_percent": percent, "absolute_deviation_percent": abs(percent) if percent is not None else None,
             "deviation_basis": basis, "over_20_percent": bool(deviation is not None and abs(deviation) > 20)}
 
@@ -78,7 +71,7 @@ def build_suggestion(template, summary: SampleSummary, *, generated_at):
     old = number(template.old_unit_hours)
     suggested = summary.suggested
     raw_suggested = summary.raw_suggested
-    reasons = write_blockers()
+    reasons = []
     if suggested is None:
         reasons.append(issue("insufficient_samples", "这个模板版本下可用的完工记录不足 5 条，暂时不给建议值。"))
     if raw_suggested is not None and raw_suggested > 0 and suggested == 0:
@@ -95,5 +88,4 @@ def build_suggestion(template, summary: SampleSummary, *, generated_at):
             "status": "suggested" if suggested is not None else "insufficient_data",
             **_deviation(old, raw_suggested),
             "method_version": METHOD_VERSION, "generated_at": generated_at,
-            "capabilities": closed_capabilities(), "blocked_reasons": reasons,
-            "write_context": {"write_token": None, "expires_at": None, "capabilities": [], "blocked_reasons": reasons}}
+            "blocked_reasons": reasons}

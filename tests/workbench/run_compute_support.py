@@ -3,12 +3,15 @@
 import pytest
 
 from core.models.schedule_config_runtime_fields import default_snapshot_values
-from core.models.workbench_preflight import normalize_preflight_input
+from core.models.workbench_preflight import admit_preflight_input
 from core.services.workbench.execution.ledger import ExecutionLedgerService
-from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from core.services.workbench.facts.plan_closeout import closeout_scope
+from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+from core.services.workbench.facts.run_input_rows import admit_run_dispositions
 from core.services.workbench.run.compute import compute_candidate_run
-from core.services.workbench.run.input import prepare_business_input
+from core.services.workbench.run.input import prepare_business_input, select_scope
+from core.services.workbench.run.jobs_facts import closure_projections, run_execution_projections
 from core.services.workbench.run.preflight_facts import PreflightFacts
 from tests.workbench.execution_ledger_support import LedgerCase, all_rows
 from tests.workbench.identity_metadata_support import insert_row
@@ -17,17 +20,39 @@ from tests.workbench.identity_metadata_support import insert_row
 class RunCase(LedgerCase):
     def batch(self, code, **patch):
         values = dict(batch_id=code, part_no="P1", quantity=3,
-                      due_date="2026-09-25", ready_status="yes", priority="normal", status="pending")
+                      due_date="2026-09-25", ready_status="yes", priority="normal")
         values.update(patch)
         insert_row(self.conn, "Batches", values)
 
     def operation(self, batch="B1", seq=1, **patch):
         values = dict(op_code=f"{batch}-{seq}", batch_id=batch, seq=seq, op_type_id="T1",
                       op_type_name="Turning", source="internal", setup_hours=0, unit_hours=0.25,
-                      machine_id="M1", operator_id="O1", status="pending")
+                      machine_id="M1", operator_id="O1")
         values.update(patch)
         insert_row(self.conn, "BatchOperations", values)
-        return self.conn.execute("SELECT id FROM BatchOperations WHERE op_code=?", (values["op_code"],)).fetchone()[0]
+        op_id = self.conn.execute("SELECT id FROM BatchOperations WHERE op_code=?", (values["op_code"],)).fetchone()[0]
+        if values["source"] == "external":
+            self.conn.execute(
+                """INSERT INTO BatchExternalContexts(
+                    operation_id, part_no, sequence, template_operation_id, template_status,
+                    group_id, start_sequence, end_sequence, merge_mode,
+                    total_days, supplier_id, group_ref, template_operation_ref, origin, captured_at
+                )
+                SELECT o.id, b.part_no, o.seq, t.id, t.status, t.ext_group_id,
+                    g.start_seq, g.end_seq, g.merge_mode, g.total_days, g.supplier_id, r.ref, tr.ref,
+                    'template_copy', CURRENT_TIMESTAMP
+                FROM BatchOperations o
+                JOIN Batches b ON b.batch_id = o.batch_id
+                LEFT JOIN PartOperations t ON t.part_no = b.part_no AND t.seq = o.seq
+                LEFT JOIN ExternalGroups g ON g.group_id = t.ext_group_id
+                LEFT JOIN WorkbenchEntityRefs tr ON tr.kind = 'template_operation'
+                    AND tr.entity_key = CAST(t.id AS TEXT) AND tr.active = 1
+                LEFT JOIN WorkbenchEntityRefs r ON r.kind = 'template_external_group'
+                    AND r.entity_key = g.group_id AND r.active = 1
+                WHERE o.id = ?""",
+                (op_id,),
+            )
+        return op_id
 
     def settings(self, *batch_ids, **patch):
         result = dict(batch_refs=[self.ref("batch", code) for code in (batch_ids or ("B1",))],
@@ -36,15 +61,22 @@ class RunCase(LedgerCase):
         result.update(patch)
         return result
 
-    def projections(self, *batch_ids):
-        rows = list(self.conn.execute("""SELECT r.ref,bo.batch_id,
-            EXISTS(SELECT 1 FROM Schedule s WHERE s.op_id=bo.id) AS has_scope
-            FROM WorkbenchPlanSourceRefs r JOIN BatchOperations bo ON CAST(bo.id AS TEXT)=r.source_key
-            WHERE r.kind='operation' AND r.active=1 ORDER BY r.ref"""))
-        refs = [row[0] for row in rows if not batch_ids or row[1] in batch_ids or row[2]]
-        ledger = ExecutionLedgerService(self.conn)
-        with ledger.read_snapshot() as scope:
-            return ledger.project_operations(scope, refs)
+    def projections(self, *batch_ids, start_date="2026-09-09", **patch):
+        # 直接走生产 run_execution_projections：所选批次、上一版正式计划所涉批次与 start_date 之后的范围外非外协报工。
+        selected = batch_ids or tuple(
+            row[0] for row in self.conn.execute("SELECT batch_id FROM Batches ORDER BY batch_id")
+        )
+        run_input = admit_preflight_input(self.settings(*selected, start_date=start_date, **patch))
+        capture = ProductionFactsCapture(self.conn)
+        with ExecutionLedgerService(self.conn).read_snapshot() as scope:
+            # 与生产一样，先在同一读快照里绑定活跃闭包，再读身份与随历史增长的表。
+            capture.bind_scope(resolve_active_scope(self.conn, batch_refs=run_input.settings["batch_refs"]))
+            version = max((row["version"] for row in capture.table("ScheduleHistory")), default=0)
+            closeout_by_batch = closeout_scope(capture.table("BatchOperations"), set(selected),
+                                               capture.latest_plan_rows(version))
+            facts = PreflightFacts(self.conn, ledger=scope, capture=capture)
+            closure = closure_projections(facts, closeout_by_batch)
+            return run_execution_projections(run_input.dates.start, closure, facts=facts)
 
     def config(self, **values):
         for key, value in values.items():
@@ -81,10 +113,12 @@ def admitted_dispositions(conn, settings, projections):
 
 def compute_admitted(conn, settings, projections, dispositions):
     """Worker form: one production capture, its projections and the admission's dispositions in one read snapshot."""
+    admitted = admit_run_dispositions(dispositions)
+    run_input = admit_preflight_input(settings)
     with candidate_read_snapshot(conn):
-        return compute_candidate_run(conn, normalize_preflight_input(settings), projections,
-                                     capture=ProductionFactsCapture(conn),
-                                     dispositions=dispositions)
+        capture = ProductionFactsCapture(conn)
+        capture.bind_scope(resolve_active_scope(conn, batch_refs=run_input.settings["batch_refs"]))
+        return compute_candidate_run(conn, run_input, projections, capture=capture, dispositions=admitted)
 
 
 def compute_run(conn, settings, projections):
@@ -94,8 +128,11 @@ def compute_run(conn, settings, projections):
 
 def prepare_run_input(conn, settings, projections, **kwargs):
     """Production preparation form: input admitted on the submit side, caller-owned facts bound to one capture."""
+    run_input = admit_preflight_input(settings)
     with candidate_read_snapshot(conn), PreflightFacts.open(conn) as facts:
-        return prepare_business_input(conn, normalize_preflight_input(settings), projections, facts=facts, **kwargs)
+        facts.capture.bind_scope(resolve_active_scope(conn, batch_refs=run_input.settings["batch_refs"]))
+        return prepare_business_input(conn, run_input, projections, facts=facts,
+                                      selection=select_scope(facts, run_input.settings["batch_refs"]), **kwargs)
 
 
 def unchanged(case, action):

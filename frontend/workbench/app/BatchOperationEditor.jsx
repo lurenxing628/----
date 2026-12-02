@@ -2,26 +2,51 @@ import React from './shared/runtime/react.js';
 import B from './BatchContract.js';
 import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
-import { Button, Modal, ErrorBox, focusFirstInvalid } from './ResourceControls.jsx';
-import { Field } from './BatchControls.jsx';
+import { useGuardedRun } from './shared/session/preview-session.js';
+import { isEntityNotFound, subjectGuardDirty, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
+import { Button, Modal, ErrorBox, Field, focusFirstInvalid } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchTerms from './WorkbenchTerms.js';
 import { Feedback } from './ResourceForms.jsx';
-import { failure } from './shared/contract/kit.js';
+import { failure, parseDecimalText, sameNumText, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 
-function BatchOperationEditor({ entity, operation, source, command, onCommitted, onClose }) {
-  const internal = operation.source === 'internal', merged = operation.external_group && operation.external_group.merge_mode === 'merged';
+const sameField = (key, a, b) => key.endsWith('_ref') ? a === b : sameNumText(a, b);
+
+const missingOperation = '该工序已不存在或已被替换，请关闭后重新核对批次工序。';
+const missingBatch = '该批次已不存在，请关闭后返回批次列表。';
+// basis 是打开批次的详情持有者；草稿建在开窗时的现值 base 上，工序按永久编号 operationRef 从 base 里取。
+// 刷新读到的整份批次详情一律发布给持有者（兄弟窗下次打开就拿到新票和新工序）；读到的批次里已没有这道工序、
+// 或工序候选读到 404 时，只退役这道工序，保留未决命令，原键仍可重放核对结果。
+// 整批详情读取失败交给宿主的 onReadFailure（整批 404 由宿主退役批次，结论经 subjectRetired 传回）。
+function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetired, command, onCommitted, onClose }) {
+  const [base, setBase] = React.useState(() => basis.current);
+  const entity = base.data, operation = entity.operations.find(op => op.ref === operationRef);
+  const operationLifecycle = useSubjectLifecycle(entity.ref + ':' + operationRef);
+  const retired = subjectRetired || operationLifecycle.retired;
+  const internal = operation.source === 'internal', merged = Boolean(operation.external_group && operation.external_group.merge_mode === 'merged');
   const keys = internal ? ['machine_ref', 'operator_ref', 'setup_hours', 'unit_hours'] : ['supplier_ref'].concat(merged ? [] : ['external_days']);
-  const original = Object.fromEntries(keys.map(key => [key, operation[key] == null ? '' : String(operation[key])]));
+  const original = React.useMemo(() => Object.fromEntries(keys.map(key => [key, operation[key] == null ? '' : String(operation[key])])), [operation, internal, merged]);
   const [draft, setDraft] = React.useState(original), [error, setError] = React.useState(null), seen = React.useRef(null);
-  const form = React.useId(), done = command.phase === 'done', locked = command.locked || done;
+  const form = React.useId(), guardId = React.useId(), done = command.phase === 'done';
+  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity.ref });
+  const locked = command.busy || command.refreshing || done || reread.loading, editLocked = locked || command.unconfirmed || retired || basis.loadFailed;
   const formElement = React.useRef(null), paths = keys.map(key => 'fields.' + key), currentError = error || command.error;
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ dirty: !done && keys.some(key => draft[key] !== original[key]), locked: command.locked,
-    message: '批次工序补充资料尚未保存，离开会丢失本次填写。' });
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: subjectGuardDirty(retired, keys.some(key => !sameField(key, draft[key], original[key])), { done, busy: command.busy || reread.loading, unconfirmed: command.unconfirmed }),
+    message: '批次工序补充资料尚未保存或存在待核对提交，离开会丢失本次填写。' });
   React.useEffect(() => { if (currentError) focusFirstInvalid(formElement.current); }, [currentError]);
-  async function close() { if (!command.locked && await WorkbenchGuards.confirmLeave({ owner: guardOwner })) onClose(); }
+  async function close(detail) {
+    if (command.busy || reread.loading) return;
+    if (!(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
+    if (command.unconfirmed) command.abandon();
+    onClose();
+  }
   const choices = useQuery(signal => APSBatchAPI.operationChoices(entity.ref, operation.ref, signal), [entity.ref, operation.ref]);
+  React.useEffect(() => {
+    if (isEntityNotFound(choices.error)) operationLifecycle.retire();
+  }, [choices.error, operationLifecycle.retire]);
   const catalogs = choices.result && choices.result.data;
+  const choicesReady = Boolean(catalogs && !choices.loading && !choices.error);
   const names = { machine_ref: '设备', operator_ref: '人员', supplier_ref: '供应商', setup_hours: '换型工时（小时）', unit_hours: '单件工时（小时）', external_days: '外协周期（天）' };
   // 资源下拉读的是 choices 里的列表键；这里显式写出对应关系，避免用字符串拼接拼出键名。
   const catalogKeys = { machine_ref: 'machines', operator_ref: 'operators', supplier_ref: 'suppliers' };
@@ -52,24 +77,81 @@ function BatchOperationEditor({ entity, operation, source, command, onCommitted,
   const mismatch = allowedSet && draft.operator_ref && !allowedSet.has(draft.operator_ref);
   const unsuitable = catalogIndex ? keys.filter(key => key.endsWith('_ref') && draft[key]).map(key => {
     const row = catalogIndex.byKey[catalogKeys[key]].get(draft[key]);
-    return row && (row.eligible === false || row.status !== 'active') ? names[key] + '：' + (row.unavailable_reason || '当前不可用') : null;
+    if (!row) return names[key] + '：当前候选已不存在，请重新选择或清空。';
+    return !row.eligible ? names[key] + '：' + row.unavailable_reason : null;
   }).filter(Boolean) : [];
   React.useEffect(() => {
     if (!done || seen.current === command.result.receipt_ref) return;
     seen.current = command.result.receipt_ref; onCommitted(command.result);
   }, [done, command.result]);
+  const latest = !done && basis.current !== null && basis.current !== base ? basis.current : null;
+  const freshOperation = latest && latest.data.operations.find(op => op.ref === operationRef);
+  const review = freshOperation && !reread.loading && !basis.loadFailed && !retired ? freshOperation : null;
+  const hasOperation = read => read.data.operations.some(op => op.ref === operationRef);
+  function reload() {
+    if (locked || retired) return;
+    return reread.run(signal => { setError(null); return APSBatchAPI.detail(entity.ref, signal); }, {
+      keepIntent: read => !hasOperation(read),
+      onCommit: read => {
+        basis.publish(read);
+        if (!hasOperation(read)) { operationLifecycle.retire(); setError(failure(missingOperation)); }
+      },
+      onError: problem => { onReadFailure(problem); setError(problem); }
+    });
+  }
+  function acceptReview() {
+    const freshInternal = review.source === 'internal';
+    const freshMerged = Boolean(review.external_group && review.external_group.merge_mode === 'merged');
+    const freshKeys = freshInternal ? ['machine_ref', 'operator_ref', 'setup_hours', 'unit_hours'] : ['supplier_ref'].concat(freshMerged ? [] : ['external_days']);
+    const fresh = Object.fromEntries(freshKeys.map(key => [key, review[key] == null ? '' : String(review[key])]));
+    let nextDraft = fresh, notice = '';
+    if (freshInternal !== internal || freshMerged !== merged) {
+      notice = '该工序在最新资料中的归属或外协段状态已变化，已更新为最新资料，请核对后再保存。';
+    } else {
+      const specs = internal
+        ? [
+            {
+              keys: ['machine_ref', 'operator_ref'],
+              label: '设备与人员',
+              same: (a, b) => a.machine_ref === b.machine_ref && a.operator_ref === b.operator_ref
+            },
+            { key: 'setup_hours', label: names.setup_hours, kind: 'number' },
+            { key: 'unit_hours', label: names.unit_hours, kind: 'number' }
+          ]
+        : keys.map(key => ({ key, label: names[key], kind: key.endsWith('_ref') ? 'exact' : 'number' }));
+      const mergedDraft = reconcileDraft(draft, original, fresh, specs);
+      nextDraft = mergedDraft.draft;
+      notice = reconcileNotice(mergedDraft);
+    }
+    setDraft(nextDraft);
+    setBase(latest);
+    command.reset(); choices.reload();
+    setError(notice ? failure(notice) : null);
+  }
+  const submitReason = subjectRetired ? missingBatch : operationLifecycle.retired ? missingOperation
+    : review ? '请先核对最新资料。'
+    : basis.loadFailed ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
+    : !basis.usable(entity.write_context.write_token) ? '工序资料已变化，请先刷新并采用最新资料后再保存。' : B.reason(entity.write_context, 'operation_update');
+  const saveBlocked = command.unconfirmed
+    ? (locked || merged)
+    : (locked || merged || Boolean(submitReason) || !choicesReady || Boolean(mismatch) || unsuitable.length > 0);
   async function submit(event) {
-    event.preventDefault(); if (locked || mismatch || unsuitable.length || merged) return;
+    event.preventDefault();
+    if (saveBlocked) return;
+    if (command.unconfirmed) {
+      setError(null); await command.replay(); return;
+    }
     try {
       const fields = {};
       for (const key of keys) {
-        if (draft[key] === original[key]) continue;
-        let value = draft[key] === '' ? null : draft[key];
+        if (sameField(key, draft[key], original[key])) continue;
+        let value = draft[key].trim() === '' ? null : draft[key];
         if (!key.endsWith('_ref') && value !== null) {
-          // 提交前只确认能解析成有限数；工时与外协周期的取值范围由后端校验，422 带字段路径。
-          if (!value.trim() || !Number.isFinite(Number(value)))
+          // 提交前只确认能解析成十进制有限数（空白已归一化为 null，区分空值与 0）；取值范围由后端校验，422 带字段路径。
+          const parsed = parseDecimalText(value);
+          if (parsed === null)
             throw failure('请核对标红的项。', { fields: [{ path: 'fields.' + key, message: names[key] + '必须为有效数字。' }] });
-          value = Number(value);
+          value = parsed;
         }
         fields[key] = value;
       }
@@ -81,22 +163,26 @@ function BatchOperationEditor({ entity, operation, source, command, onCommitted,
     setDraft(current => ({ ...current, [key]: value })); setError(null);
     command.clearRejection();
   }
-  return <Modal title={'工序 ' + operation.sequence + ' · ' + operation.label} icon="wrench" guardOwner={guardOwner} locked={command.locked} onClose={onClose}
-    footer={<><Button onClick={close} disabled={command.locked}>{done || merged ? '关闭' : '取消'}</Button>{!done && !merged && <Button form={form} type="submit" icon="check" className="btn primary"
-      disabled={locked || !catalogs || !!mismatch || unsuitable.length > 0} reason={B.reason(entity.write_context, 'operation_update', source)}>保存工序</Button>}</>}>
+  return <Modal title={'工序 ' + operation.sequence + ' · ' + operation.label} icon="wrench" guardOwner={guardOwner} locked={command.busy || reread.loading} onClose={close}
+    footer={<><Button onClick={close} disabled={command.busy || reread.loading}>{done || merged || retired ? '关闭' : '取消'}</Button>{!done && !merged && <Button form={form} type="submit" icon="check" className="btn primary"
+      disabled={saveBlocked} reason={command.unconfirmed ? '' : submitReason}>保存工序</Button>}</>}>
     <form id={form} ref={formElement} className="modal-b form" onSubmit={submit} noValidate><div className="fgrid batch-fields">
-      {keys.map(key => <Field key={key} label={names[key]} path={'fields.' + key} error={currentError}>{key.endsWith('_ref') ? <select value={draft[key]} disabled={locked || !catalogs || merged} onChange={event => updateField(key, event.target.value)}>
-        <option value="">未选</option>{catalogs && catalogs[catalogKeys[key]].map(row => {
+      {keys.map(key => <Field key={key} label={names[key]} path={'fields.' + key} error={currentError}>{key.endsWith('_ref') ? <select value={draft[key]} disabled={editLocked || !catalogs || merged} onChange={event => updateField(key, event.target.value)}>
+        <option value="">未选</option>
+        {catalogIndex && draft[key] && !catalogIndex.byKey[catalogKeys[key]].has(draft[key]) && <option value={draft[key]} disabled>当前已选（已不存在）</option>}
+        {catalogs && catalogs[catalogKeys[key]].map(row => {
           const unauthorized = key === 'operator_ref' && allowedSet && !allowedSet.has(row.ref);
-          return <option key={row.ref} value={row.ref} disabled={row.eligible === false || row.status !== 'active' || unauthorized}>{row.business_code} · {row.label}{row.unavailable_reason ? '（' + row.unavailable_reason + '）' : unauthorized ? '（未获设备授权）' : ''}</option>;
+          return <option key={row.ref} value={row.ref} disabled={!row.eligible || unauthorized}>{row.business_code} · {row.label}{row.unavailable_reason ? '（' + row.unavailable_reason + '）' : unauthorized ? '（未获设备授权）' : ''}</option>;
         })}</select>
-        : <input value={draft[key]} type="text" inputMode="decimal" disabled={locked} onChange={event => updateField(key, event.target.value)} />}</Field>)}
+        : <input value={draft[key]} type="text" inputMode="decimal" disabled={editLocked} onChange={event => updateField(key, event.target.value)} />}</Field>)}
     </div>{merged && <><p>{operation.external_group.start_sequence != null && operation.external_group.end_sequence != null
       ? '工序 ' + operation.external_group.start_sequence + ' 至 ' + operation.external_group.end_sequence : '合并外协段'} · 整段周期 {WorkbenchFormat.number(operation.external_group.total_days, { digits: 20, trim: true })} 天（只读）</p>
       <p>合并外协段不能逐道更换供应商。请在工艺资料中整段改派，再到批次中预检工序更新。</p></>}
       {allowedSet && <p style={mismatch ? { color: 'var(--ui-danger-text)' } : undefined}>{mismatch ? '所选人员未获设备操作授权。' : '设备授权人员：'}{allowedOperatorLabels.join('、') || '无'}</p>}
       {unsuitable.length > 0 && <p role="status">{unsuitable.join('；')}</p>}
       <ErrorBox error={error} excludePaths={paths} /><ErrorBox error={choices.error} /><Feedback command={command} excludePaths={error ? [] : paths} />
+      {!done && !merged && <Button icon="refresh-cw" disabled={locked || retired} onClick={reload}>{WorkbenchTerms.refresh_latest}</Button>}
+      {review && <div role="status"><p>已读到最新工序资料，未覆盖您已填写的项。</p><Button onClick={acceptReview} disabled={locked}>{WorkbenchTerms.accept_latest}</Button></div>}
     </form>
   </Modal>;
 }

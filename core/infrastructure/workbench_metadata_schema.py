@@ -8,8 +8,6 @@ from typing import Dict, List, Tuple
 
 from core.models.enums import flag_check
 
-from .schema_structure import SchemaStructure
-
 RESOURCE_TABLES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "part": ("Parts", ("part_no",)),
     "op_type": ("OpTypes", ("op_type_id",)),
@@ -20,21 +18,18 @@ RESOURCE_TABLES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "calendar": ("WorkCalendar", ("date",)),
     "operator_calendar": ("OperatorCalendar", ("operator_id", "date")),
     "batch": ("Batches", ("batch_id",)),
-    "resource_team": ("ResourceTeams", ("team_id",)),
 }
-_ALTERNATE_KEYS = {"op_type": "name", "resource_team": "name"}
 
 _TABLES = {
-    "WorkbenchEntityRefs": f"""CREATE TABLE IF NOT EXISTS WorkbenchEntityRefs (
+    "WorkbenchEntityRefs": f"""CREATE TABLE WorkbenchEntityRefs (
         ref TEXT PRIMARY KEY NOT NULL CHECK(length(ref) = 48 AND ref NOT GLOB '*[^0-9a-f]*'),
         kind TEXT NOT NULL,
         entity_key TEXT NOT NULL,
-        alternate_key TEXT,
         revision INTEGER NOT NULL DEFAULT 1 CHECK(typeof(revision) = 'integer' AND revision > 0),
         active INTEGER NOT NULL DEFAULT 1 {flag_check('active')},
         created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     )""",
-    "WorkbenchCommandReceipts": """CREATE TABLE IF NOT EXISTS WorkbenchCommandReceipts (
+    "WorkbenchCommandReceipts": """CREATE TABLE WorkbenchCommandReceipts (
         request_key TEXT PRIMARY KEY NOT NULL CHECK(length(request_key) BETWEEN 16 AND 128),
         receipt_ref TEXT NOT NULL UNIQUE CHECK(length(receipt_ref) = 32 AND receipt_ref NOT GLOB '*[^0-9a-f]*'),
         action TEXT NOT NULL,
@@ -45,10 +40,9 @@ _TABLES = {
     )""",
 }
 _INDEXES = {
-    "idx_workbench_refs_active_key": "CREATE UNIQUE INDEX IF NOT EXISTS idx_workbench_refs_active_key ON WorkbenchEntityRefs(kind, entity_key) WHERE active = 1",
-    "idx_workbench_refs_kind": "CREATE INDEX IF NOT EXISTS idx_workbench_refs_kind ON WorkbenchEntityRefs(kind, active)",
-    "idx_workbench_refs_alternate": "CREATE INDEX IF NOT EXISTS idx_workbench_refs_alternate ON WorkbenchEntityRefs(kind, alternate_key) WHERE active = 1",
-    "idx_workbench_batch_materials_material": "CREATE INDEX IF NOT EXISTS idx_workbench_batch_materials_material ON BatchMaterials(material_id)",
+    "idx_workbench_refs_active_key": "CREATE UNIQUE INDEX idx_workbench_refs_active_key ON WorkbenchEntityRefs(kind, entity_key) WHERE active = 1",
+    "idx_workbench_refs_kind": "CREATE INDEX idx_workbench_refs_kind ON WorkbenchEntityRefs(kind, active)",
+    "idx_workbench_batch_materials_material": "CREATE INDEX idx_workbench_batch_materials_material ON BatchMaterials(material_id)",
 }
 
 
@@ -66,44 +60,26 @@ def entity_key(*values: str) -> str:
     return values[0] if len(values) == 1 else ":".join(value.replace("%", "%25").replace(":", "%3A") for value in values)
 
 
-def _alternate_key_sql(kind: str, prefix: str) -> str:
-    column = _ALTERNATE_KEYS.get(kind)
-    return f'CAST({prefix}."{column}" AS TEXT)' if column else "NULL"
-
-
-def identity_triggers(kind: str, table: str, columns: Tuple[str, ...], alternate_column: str = "", *,
-                      alternate_columns: Tuple[str, ...] = (),
-                      update_columns: Tuple[str, ...] = ()) -> Dict[str, str]:
-    if alternate_column and alternate_columns:
-        raise ValueError("身份备用键不能同时指定单列和复合列。")
+def identity_triggers(
+    kind: str,
+    table: str,
+    columns: Tuple[str, ...],
+    *,
+    update_columns: Tuple[str, ...] = (),
+) -> Dict[str, str]:
     new, old = entity_key_sql(columns, "NEW"), entity_key_sql(columns, "OLD")
-    alternate = (entity_key_sql(alternate_columns, "NEW") if alternate_columns else
-                 f'CAST(NEW."{alternate_column}" AS TEXT)' if alternate_column else _alternate_key_sql(kind, "NEW"))
-    predicates = [f"entity_key = {new}"]
-    if alternate_column or alternate_columns or kind in _ALTERNATE_KEYS:
-        predicates.append(f"alternate_key = {alternate}")
-    where = f"kind = '{kind}' AND active = 1"
     update_clause = " OF " + ", ".join(f'"{column}"' for column in update_columns) if update_columns else ""
-
-    def retire(extra: str) -> str:
-        # Separate indexed lookups avoid scanning the whole kind for each OR match.
-        return "\n".join(
-            "            UPDATE WorkbenchEntityRefs SET active = 0, revision = revision + 1\n"
-            f"                WHERE {where}{extra} AND {predicate};" for predicate in predicates)
-
     stem = "wb_ref_" + kind
     return {
-        stem + "_insert": f"""CREATE TRIGGER IF NOT EXISTS {stem}_insert AFTER INSERT ON "{table}" BEGIN
-{retire('')}
-            INSERT INTO WorkbenchEntityRefs(ref, kind, entity_key, alternate_key)
-                VALUES(lower(hex(randomblob(24))), '{kind}', {new}, {alternate});
+        stem + "_insert": f"""CREATE TRIGGER {stem}_insert AFTER INSERT ON "{table}" BEGIN
+            INSERT INTO WorkbenchEntityRefs(ref, kind, entity_key)
+                VALUES(lower(hex(randomblob(24))), '{kind}', {new});
         END""",
-        stem + "_update": f"""CREATE TRIGGER IF NOT EXISTS {stem}_update AFTER UPDATE{update_clause} ON "{table}" BEGIN
-{retire(' AND entity_key != ' + old)}
-            UPDATE WorkbenchEntityRefs SET entity_key = {new}, alternate_key = {alternate}, revision = revision + 1
+        stem + "_update": f"""CREATE TRIGGER {stem}_update AFTER UPDATE{update_clause} ON "{table}" BEGIN
+            UPDATE WorkbenchEntityRefs SET entity_key = {new}, revision = revision + 1
                 WHERE kind = '{kind}' AND entity_key = {old} AND active = 1;
         END""",
-        stem + "_delete": f"""CREATE TRIGGER IF NOT EXISTS {stem}_delete AFTER DELETE ON "{table}" BEGIN
+        stem + "_delete": f"""CREATE TRIGGER {stem}_delete AFTER DELETE ON "{table}" BEGIN
             UPDATE WorkbenchEntityRefs SET active = 0, revision = revision + 1
                 WHERE kind = '{kind}' AND entity_key = {old} AND active = 1;
         END""",
@@ -126,7 +102,6 @@ def metadata_objects() -> Dict[str, str]:
     return objects
 
 
-_IF_NOT_EXISTS_RE = re.compile(r"\bIF\s+NOT\s+EXISTS\b", re.I)
 _WS_RE = re.compile(r"\s+")
 _PUNCT_WS_RE = re.compile(r"\s*([(),])\s*")
 _QUOTES = {"'": "'", '"': '"', "`": "`", "[": "]"}
@@ -179,14 +154,6 @@ def _split_top_level(body: str) -> List[str]:
     return [part for part in parts if part]
 
 
-@lru_cache(maxsize=1024)
-def _normalized_sql(sql: str) -> str:
-    # Only immutable SQL text is reused. Live schema/clock checks still read SQLite.
-    text = _strip_line_comments(str(sql or ""))
-    text = _IF_NOT_EXISTS_RE.sub("", text)
-    return _PUNCT_WS_RE.sub(r"\1", _WS_RE.sub(" ", text)).strip().rstrip(";").strip()
-
-
 def _table_body_span(text: str) -> Tuple[int, int]:
     if text[:12].upper() == "CREATE TABLE":
         open_index, close_index = text.find("("), text.rfind(")")
@@ -197,20 +164,10 @@ def _table_body_span(text: str) -> Tuple[int, int]:
 
 @lru_cache(maxsize=2048)
 def canonical_sql(sql: str) -> str:
-    """DDL 文本规范化：去 SQL 注释与 IF NOT EXISTS、压空白与标点周围空白；CREATE TABLE 的列/约束按文本排序。"""
-    text = _normalized_sql(sql)
+    """DDL 文本规范化：去 SQL 注释、压空白与标点周围空白；CREATE TABLE 的列/约束按文本排序。"""
+    # Only immutable SQL text is reused. Live schema/clock checks still read SQLite.
+    text = _PUNCT_WS_RE.sub(r"\1", _WS_RE.sub(" ", _strip_line_comments(sql))).strip().rstrip(";").strip()
     start, end = _table_body_span(text)
     if start >= 0:
         text = text[:start] + ",".join(sorted(_split_top_level(text[start:end]))) + text[end:]
     return text
-
-
-def workbench_metadata_contract_issues(structure: SchemaStructure) -> List[str]:
-    actual = structure.sql
-    issues = []
-    for name, sql in metadata_objects().items():
-        if name not in actual:
-            issues.append("missing_workbench_metadata: " + name)
-        elif canonical_sql(actual[name]) != canonical_sql(sql):
-            issues.append("bad_workbench_metadata: " + name)
-    return issues

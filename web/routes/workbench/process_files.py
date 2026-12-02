@@ -5,6 +5,7 @@ from flask import current_app, g
 from core.models.workbench_action_values import UPSERT_IMPORT_MODES
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_process_file import check_format, file_columns
+from core.models.workbench_resource_action import resource_refs
 from core.services.process.workflow_state import confirmation_stamp
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.process import scope as process_scope
@@ -13,9 +14,9 @@ from web.api_responses import json_response, query_success
 from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
-from .process_action_context import action_preview, checked_preview, confirmed_body
+from .process_action_context import action_preview, admit_preview, confirmed_body
 from .process_file_exports import process_file_export, process_file_export_preview, process_file_template
-from .read_context import bind_read_snapshot, current_snapshot_time
+from .read_context import current_snapshot_time, unbound_snapshot
 from .request_json import read_upload_file, read_upload_form
 from .resource_action_context import read_endpoint
 
@@ -44,10 +45,7 @@ def process_file_preview(kind):
     preview, extra = service.preview_import(kind, content, file_format=fmt, mode=mode, target_ref=target)
     body = preview.as_dict()
     data = action_preview(preview, body["operation"], kind=kind, extra=extra)
-    snapshot = bind_read_snapshot({"kind": "process_file_import", "operation": body["operation"],
-                                   "preview_ref": data["preview_ref"], "target_ref": target}, body["request"]["state"],
-                                  as_of=as_of)
-    return query_success(data, snapshot, body["notices"])
+    return query_success(data, unbound_snapshot(as_of), body["notices"])
 
 
 @api_endpoint
@@ -56,13 +54,22 @@ def process_file_confirm(kind):
     operation = file_operation(kind)
     body = confirmed_body({"preview_ref", "discard_group_refs", "confirm_zero_unit_hours"})
     payload = body["input"]
+    discard_refs = resource_refs(payload["discard_group_refs"], allow_empty=True)
+    confirm_zero = payload["confirm_zero_unit_hours"]
+    if type(confirm_zero) is not bool:
+        raise WorkbenchCommandRejected("invalid_input", "请明确是否已复核零工时。", 400)
     result = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action=operation, context_ref=payload["preview_ref"], normalized_input=payload,
-        guard=lambda: checked_preview(payload["preview_ref"], operation, body["write_token"]),
+        request_key=body["request_key"],
+        action=operation,
+        context_ref=payload["preview_ref"],
+        normalized_input=payload,
+        admit_ticket=lambda: admit_preview(payload["preview_ref"], operation, body["write_token"]),
+        guard=lambda ticket: ticket.confirm_live(),
         mutate=lambda preview: WorkbenchProcessFileService(g.db, current_app.logger).confirm_import(
-            preview, discard_group_refs=payload["discard_group_refs"],
-            confirm_zero_unit_hours=payload["confirm_zero_unit_hours"],
-            confirmed_at=confirmation_stamp(wall_clock(current_app)())))
+            preview, discard_group_refs=discard_refs,
+            confirm_zero_unit_hours=confirm_zero,
+            confirmed_at=confirmation_stamp(wall_clock(current_app)())),
+    )
     return json_response(result)
 
 

@@ -1,15 +1,92 @@
-"""Bounded SELECTs with original SQLite storage types."""
+"""Bounded SELECTs with original SQLite storage types and joined active entity refs."""
 
+import hashlib
 import json
+from decimal import Decimal
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from core.infrastructure.schema_probe import table_columns
-from core.models.workbench_dashboard import MAX_FACT_ROWS, bounded
+from core.models.workbench_dashboard import MAX_FACT_ROWS, MAX_ROWS, bounded
+from core.shared.stored_dates import accumulate_arrival_day
+from core.shared.strict_json import canonical_json
 
-TABLES = {"SchemaVersion", "BatchMaterialReviews", "BatchMaterialArrivals", "Batches", "BatchMaterials", "Materials", "MachineDowntimes", "Machines",
-          "WorkbenchDashboardDowntimeRefs"}
+from .sqlite_rows import raw_table_columns_sql, raw_table_select_sql
+
+TABLES = {"SchemaVersion", "BatchMaterialArrivals", "BatchMaterials", "Machines"}
 # Fixed identifier expansion: caller-supplied names only select an entry, never reach SQL text.
-_FROM = {name: ' FROM "' + name + '"' for name in TABLES}
-_WHERE_COLUMNS = {col: '"' + col + '"' for col in ("batch_id", "machine_id", "material_id", "requirement_id", "source_id")}
+_TABLE_SELECTS = {name: raw_table_select_sql(name) for name in TABLES}
+_FULL_TABLE_SELECTS = {
+    name: _TABLE_SELECTS[name] + " ORDER BY rowid LIMIT ?"
+    for name in ("SchemaVersion", "BatchMaterials", "BatchMaterialArrivals")
+}
+_TABLE_COUNTS = {name: f'SELECT COUNT(*) FROM "{name}"' for name in ("BatchMaterials", "BatchMaterialArrivals")}
+_WHERE_COLUMNS = {col: '"' + col + '"' for col in ("batch_id", "machine_id")}
+_BATCHES_WITH_REFS_SQL = (
+    f"SELECT {raw_table_columns_sql('Batches', alias='b')}, r.ref, r.revision "
+    'FROM "Batches" b '
+    'CROSS JOIN "WorkbenchEntityRefs" r '
+    "ON r.kind = 'batch' AND r.active = 1 AND r.entity_key = b.batch_id"
+)
+_ACTIVE_BATCH_BY_REF_SQL = (
+    f"SELECT {raw_table_columns_sql('Batches', alias='b')}, r.ref, r.revision "
+    'FROM "WorkbenchEntityRefs" r '
+    'CROSS JOIN "Batches" b ON b.batch_id = r.entity_key '
+    "WHERE r.ref = ? AND r.kind = 'batch' AND r.active = 1"
+)
+_MATERIALS_IN_WITH_REFS_SQL = (
+    'SELECT m.*, r.ref, r.revision '
+    'FROM json_each(?) j '
+    'CROSS JOIN "Materials" m ON m.material_id = j.value '
+    'CROSS JOIN "WorkbenchEntityRefs" r '
+    "ON r.kind = 'material' AND r.active = 1 AND r.entity_key = m.material_id "
+    "LIMIT ?"
+)
+# 已有有效报工的批次：用 CROSS JOIN 固定先读台账行、再按 ref 主键点查工序身份；
+# active 前的一元 + 只作过滤，不走有效工序部分索引。
+_REPORTED_BATCHES_SQL = (
+    'SELECT o.batch_id FROM "OperationExecutionStates" oes'
+    ' CROSS JOIN "WorkbenchPlanSourceRefs" psr ON psr.ref = oes.operation_ref AND +psr.active=1'
+    ' JOIN "BatchOperations" o ON o.id = CAST(psr.source_key AS INTEGER) WHERE oes.active_report_count > 0'
+)
+_REVIEWED_ARRIVALS_SQL = (
+    'SELECT a.requirement_id, a.arrival_date, a.quantity '
+    'FROM json_each(?) j '
+    'CROSS JOIN "BatchMaterialArrivals" a ON a.requirement_id = j.value'
+)
+_BATCH_ARRIVALS_SQL = (
+    'SELECT a.requirement_id, a.id, a.arrival_date, a.quantity '
+    'FROM json_each(?) j '
+    'CROSS JOIN "BatchMaterialArrivals" a ON a.requirement_id = j.value'
+)
+_WINDOW_DOWNTIMES_SQL = (
+    'SELECT d.*, r.ref, r.revision '
+    'FROM json_each(?) j '
+    'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
+    'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1 '
+    "WHERE d.status = 'active' AND d.start_us < ? AND d.end_us > ? "
+    "LIMIT ?"
+)
+_COUNT_ACTIVE_DOWNTIMES_SQL = (
+    'SELECT COUNT(*) FROM json_each(?) j '
+    'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
+    "WHERE d.status = 'active'"
+)
+_PAGE_ACTIVE_DOWNTIMES_SQL = (
+    "WITH paged_ids AS ("
+    'SELECT d.id FROM json_each(?) j '
+    'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
+    "WHERE d.status = 'active' ORDER BY d.id ASC LIMIT ? OFFSET ?"
+    ") "
+    'SELECT d.*, r.ref, r.revision '
+    "FROM paged_ids p "
+    'CROSS JOIN "MachineDowntimes" d ON d.id = p.id '
+    'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1'
+)
+_MACHINE_DOWNTIME_REVISIONS_SQL = (
+    'SELECT d.machine_id, d.id, d.status, d.start_us, d.end_us, r.ref, r.revision '
+    'FROM json_each(?) j '
+    'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
+    'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1'
+)
 
 
 def rows(conn, sql, params=(), *, limit=None):
@@ -26,36 +103,112 @@ def rows(conn, sql, params=(), *, limit=None):
 class DashboardSourceRepository:
     def __init__(self, conn):
         self.conn = conn
-        self._columns = {}
 
-    def _select_list(self, name):
-        columns = self._columns.get(name)
-        if columns is None:
-            columns = self._columns[name] = table_columns(self.conn, name)
-        return ",".join('+"' + column + '" AS "' + column + '"' for column in columns)
+    def count_rows(self, name):
+        return self.conn.execute(_TABLE_COUNTS[name]).fetchone()[0]
 
     def table(self, name):
-        return rows(self.conn, "SELECT " + self._select_list(name) + _FROM[name] + " ORDER BY rowid LIMIT ?", (MAX_FACT_ROWS + 1,))
+        if name == "Batches":
+            return bounded(
+                rows(self.conn, _BATCHES_WITH_REFS_SQL + " ORDER BY b.rowid LIMIT ?", (MAX_ROWS + 1,), limit=MAX_ROWS + 1),
+                MAX_ROWS,
+            )
+        return rows(self.conn, _FULL_TABLE_SELECTS[name], (MAX_FACT_ROWS + 1,))
+
+    def active_batch_by_ref(self, batch_ref):
+        """Single joined lookup of an active batch row with its (ref, revision); None when absent or retired."""
+        matched = rows(self.conn, _ACTIVE_BATCH_BY_REF_SQL, (batch_ref,), limit=1)
+        return matched[0] if matched else None
 
     def point_rows(self, name, column, value):
         """The row a unique key names, as a list of at most one."""
-        sql = "SELECT " + self._select_list(name) + _FROM[name] + " WHERE " + _WHERE_COLUMNS[column] + "=?"
+        sql = _TABLE_SELECTS[name] + " WHERE " + _WHERE_COLUMNS[column] + "=?"
         return rows(self.conn, sql, (value,), limit=1)
 
     def child_rows(self, name, column, value):
         """Every row referencing value, in rowid order, under the capture bound."""
-        sql = "SELECT " + self._select_list(name) + _FROM[name] + " WHERE " + _WHERE_COLUMNS[column] + "=? ORDER BY rowid LIMIT ?"
+        sql = _TABLE_SELECTS[name] + " WHERE " + _WHERE_COLUMNS[column] + "=? ORDER BY rowid LIMIT ?"
         return rows(self.conn, sql, (value, MAX_FACT_ROWS + 1))
 
     def rows_in(self, name, column, keys):
-        # 空键集不发查询：带 ORDER BY rowid 时规划器对停机引用表走整表扫描，键集为空也照扫。
-        if not keys:
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
             return []
+        if name == "Materials" and column == "material_id":
+            return rows(self.conn, _MATERIALS_IN_WITH_REFS_SQL, (json.dumps(unique_keys), MAX_FACT_ROWS + 1))
         sql = (
-            "SELECT " + self._select_list(name) + _FROM[name]
+            _TABLE_SELECTS[name]
             + " WHERE " + _WHERE_COLUMNS[column] + " IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT ?"
         )
-        return rows(self.conn, sql, (json.dumps(list(keys)), MAX_FACT_ROWS + 1))
+        return rows(self.conn, sql, (json.dumps(unique_keys), MAX_FACT_ROWS + 1))
 
-    def batch_exists(self, batch_id):
-        return self.conn.execute('SELECT 1 FROM "Batches" WHERE batch_id=? LIMIT 1', (batch_id,)).fetchone() is not None
+    def window_downtimes(
+        self,
+        machine_ids: Sequence[str],
+        *,
+        start_us: int,
+        end_us: int,
+    ) -> List[Dict[str, Any]]:
+        unique_keys = list(dict.fromkeys(machine_ids))
+        if not unique_keys or start_us >= end_us:
+            return []
+        return rows(
+            self.conn,
+            _WINDOW_DOWNTIMES_SQL,
+            (json.dumps(unique_keys), end_us, start_us, MAX_FACT_ROWS + 1),
+        )
+
+    def count_active_downtimes(self, machine_ids: Sequence[str]) -> int:
+        if not machine_ids:
+            return 0
+        return self.conn.execute(_COUNT_ACTIVE_DOWNTIMES_SQL, (json.dumps(machine_ids),)).fetchone()[0]
+
+    def page_active_downtimes(
+        self,
+        machine_ids: Sequence[str],
+        *,
+        limit: int,
+        offset: int,
+    ) -> List[Dict[str, Any]]:
+        return rows(
+            self.conn,
+            _PAGE_ACTIVE_DOWNTIMES_SQL,
+            (json.dumps(machine_ids), limit, offset),
+            limit=limit,
+        )
+
+    def machine_downtime_revisions(self, machine_ids: Sequence[str]) -> Dict[str, str]:
+        unique_keys = list(dict.fromkeys(machine_ids))
+        if not unique_keys:
+            return {}
+        hashers = {machine_id: hashlib.blake2b(digest_size=16) for machine_id in unique_keys}
+        for machine_id, d_id, status, start_us, end_us, ref, revision in self.conn.execute(
+            _MACHINE_DOWNTIME_REVISIONS_SQL,
+            (json.dumps(unique_keys),),
+        ):
+            hashers[machine_id].update(
+                canonical_json([d_id, status, start_us, end_us, ref, revision]).encode("utf-8") + b"\n"
+            )
+        return {machine_id: hasher.hexdigest() for machine_id, hasher in hashers.items()}
+
+    def reported_active_batch_ids(self):
+        """已有有效报工的批次（当前版已排程与待料批次由调用方直接从已加载的 Schedule 与交付准入合并）。"""
+        return frozenset(row[0] for row in self.conn.execute(_REPORTED_BATCHES_SQL))
+
+    def reviewed_arrival_totals(self, requirement_ids: Sequence[int], day: str) -> Dict[int, Optional[Decimal]]:
+        """按已复核需求主键集合流式归约 ``<= day`` 的精确到料累计量；任一到料行日期非法则记 ``None``，空集合零 SQL。"""
+        if not requirement_ids:
+            return {}
+        totals: Dict[int, Optional[Decimal]] = {req_id: Decimal(0) for req_id in requirement_ids}
+        for req_id, raw_date, qty in self.conn.execute(_REVIEWED_ARRIVALS_SQL, (json.dumps(requirement_ids),)):
+            totals[req_id] = accumulate_arrival_day(totals[req_id], raw_date, qty, day)
+        return totals
+
+    def iter_arrivals(self, requirement_ids: Sequence[int]) -> Iterator[Tuple[int, int, object, object]]:
+        """按已唯一需求主键集合与 ``idx_material_arrival_requirement``（每需求内按 ``id`` 升序）流式遍历到料行，空集合零 SQL。"""
+        if not requirement_ids:
+            return iter(())
+        return (
+            (row[0], row[1], row[2], row[3])
+            for row in self.conn.execute(_BATCH_ARRIVALS_SQL, (json.dumps(requirement_ids),))
+        )

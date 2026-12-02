@@ -1,7 +1,6 @@
-"""Read-only proof of the launcher's current, exact database lock ownership."""
+"""Read-only startup proof of the launcher's database lock ownership."""
 
 import os
-import stat
 import sys
 
 from web.runtime_host import normalize_runtime_db_path
@@ -20,7 +19,7 @@ def _identity(payload):
 
 def _read_owned(path, db_path):
     result = read_runtime_lock_result_from_path(path)
-    if not result.ok or result.payload is None:
+    if result.payload is None:
         raise RunRuntimeOwnershipError("runtime_lock_" + result.status + ": " + path)
     payload = result.payload
     if (payload["pid"] != os.getpid()
@@ -30,44 +29,28 @@ def _read_owned(path, db_path):
             or normalize_runtime_db_path(payload.get("db_path")) != db_path
             or not payload.get("started_at")):
         raise RunRuntimeOwnershipError("runtime_lock_owner_mismatch: " + path)
-    st = os.stat(path)
-    return _identity(payload), (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    return _identity(payload)
+
+
+def verify_runtime_lock_ownership(db_path, runtime_lock):
+    normalized_db = normalize_runtime_db_path(db_path)
+    if _read_owned(runtime_lock["path"], normalized_db) != _identity(runtime_lock):
+        raise RunRuntimeOwnershipError("runtime_lock_claim_mismatch")
+    _read_owned(db_scope_lock_path(normalized_db), normalized_db)
+    return normalized_db
 
 
 class RunRuntimeLockProof:
-    """A payload is only a claim; both real lock files must still match it.
+    """Startup proof that both launcher lock files match this process's claim.
 
     The launcher acquires shell and DB locks separately, possibly across a clock
-    second. Their started_at values need not match; each is pinned independently.
-    No path here acquires, removes, repairs, or releases a lock.
+    second. Their started_at values need not match; each is verified once at
+    startup. No path here acquires, removes, repairs, or releases a lock.
     """
 
     def __init__(self, db_path, runtime_lock):
-        self.db_path = normalize_runtime_db_path(db_path)
+        self.db_path = verify_runtime_lock_ownership(db_path, runtime_lock)
         self.claim = dict(runtime_lock)
-        self.shell_path = self.claim["path"]
-        self.db_lock_path = db_scope_lock_path(self.db_path)
-        self._require_database()
-        self.shell = _read_owned(self.shell_path, self.db_path)
-        if self.shell[0] != _identity(self.claim):
-            raise RunRuntimeOwnershipError("runtime_lock_claim_mismatch")
-        self.database_lock = _read_owned(self.db_lock_path, self.db_path)
-
-    def _require_database(self):
-        # The legacy lock is lexical. Aliases would have a second lock namespace.
-        try:
-            st = os.stat(self.db_path)
-        except FileNotFoundError as exc:
-            raise RunRuntimeOwnershipError("runtime_database_missing_or_aliased") from exc
-        if (self.db_path != os.path.normcase(os.path.realpath(self.db_path))
-                or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
-            raise RunRuntimeOwnershipError("runtime_database_missing_or_aliased")
-
-    def verify(self):
-        self._require_database()
-        if (_read_owned(self.shell_path, self.db_path) != self.shell
-                or _read_owned(self.db_lock_path, self.db_path) != self.database_lock):
-            raise RunRuntimeOwnershipError("runtime_lock_replaced")
 
     def matches(self, db_path, runtime_lock):
         return self.db_path == normalize_runtime_db_path(db_path) and runtime_lock == self.claim

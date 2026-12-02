@@ -2,7 +2,8 @@
 
 from core.models.content import read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_dashboard import MAX_ROWS, bounded, reference
+from core.models.workbench_dashboard import MAX_ROWS, bounded
+from core.shared.pagination import page_count
 
 
 def mapped_anchors(loaded, refs):
@@ -32,18 +33,13 @@ def read_stored(repo):
     return result, identities
 
 
-def require_identity(repo, item_ref):
-    if not repo.has_item(reference(item_ref)):
-        raise WorkbenchCommandRejected("entity_not_found", "这条处置记录已失效，请刷新后重新选择。", 404)
-
-
-def read_history(repo, item_ref, number, size):
-    total = repo.history_count(item_ref)
-    pages = max(1, (total + size - 1) // size)
+def read_history(repo, item_ref, number, size, *, total):
+    pages = page_count(total, size)
     if number > pages:
         raise WorkbenchCommandRejected("invalid_input", "历史页码超过范围。", 400)
+    rows = repo.history_rows(item_ref, size, (number - 1) * size) if total else ()
     public = []
-    for row in repo.history_rows(item_ref, size, (number - 1) * size):
+    for row in rows:
         before, after = read_stored_json(row["before_json"], dict), read_stored_json(row["after_json"], dict)
         source = read_stored_json(row["source_json"], dict)
         public.append(

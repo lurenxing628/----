@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict
-
-from core.models.machine import Machine
+from typing import Any, Dict, Mapping
 
 from .base_repo import BaseRepository
 
@@ -10,11 +8,11 @@ from .base_repo import BaseRepository
 class MachineRepository(BaseRepository):
     """设备仓库（Machines）；设备能做的工种由 MachineOpTypes 单独存。"""
 
-    def create(self, machine: Machine) -> None:
-        self.execute(
-            "INSERT INTO Machines (machine_id, name, category, status, remark, team_id) VALUES (?, ?, ?, ?, ?, ?)",
-            (machine.machine_id, machine.name, machine.category, machine.status, machine.remark, machine.team_id),
-        )
+    def create(self, machine_id: str, fields: Mapping[str, Any]) -> None:
+        """新增设备：写 ``fields`` 给出的列，没给的列取表结构声明的默认值。"""
+        columns = ["machine_id", *fields]
+        sql = f"INSERT INTO Machines ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
+        self.execute(sql, (machine_id, *fields.values()))
 
     def update(self, machine_id: str, updates: Dict[str, Any]) -> None:
         """

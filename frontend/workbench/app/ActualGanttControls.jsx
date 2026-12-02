@@ -6,12 +6,11 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 function Toolbar({ view, patch, model, data, zoom, width, onZoom, onFit, onLocate, onExport, exportReady, busy }) {
   const allCollapsed = model.groups.length > 0 && model.groups.every(g => view.collapsed[g.id]);
   const counts = React.useMemo(() => {
-    const counts = { all: data.items.length, finishLate: 0, unclosed: 0, forecastLate: 0 };
+    const counts = { all: data.items.length, finishLate: 0, unclosed: 0 };
     for (const item of data.items) {
       const late = M.deadlines(item);
       if (late.finishLate) counts.finishLate++;
       if (late.unclosed) counts.unclosed++;
-      if (late.forecastLate) counts.forecastLate++;
     }
     return counts;
   }, [data]);
@@ -22,9 +21,9 @@ function Toolbar({ view, patch, model, data, zoom, width, onZoom, onFit, onLocat
       <label className="fg-search"><Icon name="search" /><input type="search" aria-label="搜索现场甘特" placeholder="批次 / 工序 / 设备 / 人员" maxLength={200} value={view.query} onChange={e => patch({ query: e.target.value })} /></label>
       <span className="fg-muted" data-actual-count>{model.groups.length} 组 · {model.items.length} / {data.task_count} 道工序</span>
       <label className="fg-late-filter">{WorkbenchTerms.overdue}<select aria-label={WorkbenchTerms.overdue + '筛选'} value={view.late} onChange={e => patch({ late: e.target.value })}>{Object.entries(M.lateLabels).map(([key, label]) => <option key={key} value={key}>{label} ({counts[key]})</option>)}</select></label>
-      <Button transfer="export" busy={busy} disabled={!exportReady || !model.items.length || data.availability.state !== 'available'} onClick={onExport}>导出</Button>
+      <Button transfer="export" busy={busy} disabled={!exportReady || !model.items.length} onClick={onExport}>导出</Button>
     </div>
-    <div className="fg-toolbar-chart"><div className="fg-legend"><span className="fg-lg"><i className="fg-sw-plan" />原计划</span><span className="fg-lg"><i className="fg-sw-act" />实际报工</span><span className="fg-lg"><i className="fg-sw-remaining" />已有剩余安排</span>
+    <div className="fg-toolbar-chart"><div className="fg-legend"><span className="fg-lg"><i className="fg-sw-plan" />原计划</span><span className="fg-lg"><i className="fg-sw-act" />实际报工</span>
       </div>
       <div className="fg-toolbar-chart-actions">
         <Button className="fg-icon-button" icon={allCollapsed ? 'unfold-vertical' : 'fold-vertical'} aria-label={allCollapsed ? '全部展开' : '全部折叠'} disabled={!model.groups.length} onClick={() => patch({ collapsed: allCollapsed ? {} : Object.fromEntries(model.groups.map(g => [g.id, true])) })} />
@@ -40,25 +39,54 @@ const edgeLabels = { process: '工艺先后', machine: '设备接续', operator:
 function Chain({ index, model, onLocate }) {
   const { graph, nodes } = index, locateRef = React.useRef(onLocate);
   locateRef.current = onLocate;
-  const incoming = React.useMemo(() => new Map(graph.critical_edges.map(edge => [edge.to_task_ref, edge])), [graph.critical_edges]);
-  const steps = React.useMemo(() => graph.critical_task_refs.map(ref => {
-    const node = nodes.get(ref), edge = incoming.get(ref);
-    return <div className="fg-chain-step" key={ref}>
+  const sequence = React.useMemo(() => {
+    const edges = graph.critical_edges;
+    if (edges.length) {
+      return [
+        {
+          ref: edges[0].from_task_ref,
+          edge: null,
+          inSeg: null,
+          outSeg: edges[0].from_segment ?? null,
+        },
+        ...edges.map((edge, idx) => {
+          const next = edges[idx + 1];
+          const inSeg = edge.to_segment ?? null;
+          const outSeg = next ? (next.from_segment ?? null) : null;
+          return { ref: edge.to_task_ref, edge, inSeg, outSeg };
+        }),
+      ];
+    }
+    return graph.critical_task_refs.map(ref => ({ ref, edge: null, inSeg: null, outSeg: null }));
+  }, [graph.critical_edges, graph.critical_task_refs]);
+  const steps = React.useMemo(() => sequence.map(({ ref, edge, inSeg, outSeg }, stepIndex) => {
+    const node = nodes.get(ref);
+    const targets = inSeg !== null && outSeg !== null && inSeg !== outSeg
+      ? [{ segIndex: inSeg, role: 'in', prefix: '入段 · ' }, { segIndex: outSeg, role: 'out', prefix: '出段 · ' }]
+      : [{ segIndex: inSeg !== null ? inSeg : outSeg, role: null, prefix: '' }];
+    return <div className="fg-chain-step" key={stepIndex}>
       {edge && <span className="fg-chain-edge-label" data-edge-type={edge.edge_type} data-chain-edge-reason>{edgeLabels[edge.edge_type]}</span>}
-      <Button className="fg-chain-node" icon="search" data-chain-node={ref}
-        title={M.taskLabel(node) + ' · ' + M.time(node.start) + ' 至 ' + M.time(node.end)} onClick={() => locateRef.current(ref)}>
-        <span className="fg-chain-node-label"><span>{node.batch_id} · {M.pieceLabel(node)}</span><small>{node.sequence} {node.process_label}</small>
-          <small>{M.time(node.start)} 至 {M.time(node.end)}{!model.shownRefs.has(ref) && ' · 当前视图外'}</small></span>
-      </Button>
+      {targets.map(({ segIndex, role, prefix }) => {
+        const hasSeg = segIndex !== null;
+        const seg = hasSeg ? node.segments[segIndex] : null;
+        const segText = hasSeg ? prefix + '第 ' + (segIndex + 1) + ' / ' + node.segments.length + ' 段实占' : null;
+        const start = hasSeg ? seg.start : node.start, end = hasSeg ? seg.end : node.end;
+        return <Button key={role || 'single'} className="fg-chain-node" icon="search" data-chain-node={ref} data-chain-segment={segIndex !== null ? segIndex : undefined}
+          data-chain-segment-role={role || undefined}
+          title={M.taskLabel(node) + (segText ? ' · ' + segText : '') + ' · ' + M.time(start) + ' 至 ' + M.time(end)} onClick={() => locateRef.current(ref, segIndex)}>
+          <span className="fg-chain-node-label"><span>{node.batch_id} · {M.pieceLabel(node)}</span><small>{node.sequence} {node.process_label}</small>
+            <small>{segText ? segText + ' · ' : ''}{M.time(start)} 至 {M.time(end)}{!model.shownRefs.has(ref) && ' · 当前视图外'}</small></span>
+        </Button>;
+      })}
     </div>;
-  }), [graph.critical_task_refs, nodes, incoming, model.shownRefs]);
+  }), [sequence, nodes, model.shownRefs]);
   const shownCount = React.useMemo(() => graph.critical_task_refs.reduce((count, ref) => count + (model.shownRefs.has(ref) ? 1 : 0), 0), [graph.critical_task_refs, model.shownRefs]);
   return <div className="fg-chain-strip" aria-label="所选计划关键链">
     <div className="fg-chain-flow" role="group" aria-label="关键链工序">{steps}</div>
     <span className="fg-muted">当前显示 {shownCount} / {graph.critical_task_refs.length} 道关键工序 · 与图中的金色标记一致</span>
   </div>;
 }
-// 批次范围全程是完整批次号的列表：逐个添加、逐个移除，批次号原样保留（可含逗号、全角逗号和首尾空格），不拆分也不去空白。
+// 批次范围全程是完整批次号的列表：逐个添加、逐个移除，批次号原样保留（可含逗号、全角逗号和内部空格），不拆分也不去空白。
 function Range({ scope, resources, onApply, busy }) {
   const [draft, setDraft] = React.useState(scope), [batches, setBatches] = React.useState(scope.batch_ids || []), [entry, setEntry] = React.useState('');
   const [listOpen, setListOpen] = React.useState(false);
@@ -75,6 +103,7 @@ function Range({ scope, resources, onApply, busy }) {
     delete next.snapshot_ref; onApply(next);
   }}>
     {scope.range_start && <span className="fg-muted">原计划时段 {M.time(scope.range_start)} 至 {M.time(scope.range_end)}<small>按原计划时段有重叠来挑工序；选中的工序保留全部有效报工</small></span>}
+    {scope.task_ref && <span className="fg-muted">仅看来源任务<small>点「清除来源范围」查看整份计划</small></span>}
     <label>计划完工日<input type="date" aria-label="计划完工开始日" value={draft.plan_finish_date_from || ''} onChange={e => patch({ plan_finish_date_from: e.target.value })} /></label>
     <label>至<input type="date" aria-label="计划完工结束日" value={draft.plan_finish_date_to || ''} onChange={e => patch({ plan_finish_date_to: e.target.value })} /></label>
     <label>资源<select aria-label="资源范围" value={draft.resource_ref || ''} disabled={resources === null} onChange={e => { const row = resources.find(r => r.ref === e.target.value); patch({ resource_ref: e.target.value, resource_type: row ? row.kind : '' }); }}>

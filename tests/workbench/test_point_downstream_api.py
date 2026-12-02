@@ -1,6 +1,7 @@
 """Actual and field consume only persisted, adopted point witnesses."""
 
 import csv
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from io import StringIO
 from typing import Any
@@ -10,6 +11,8 @@ import pytest
 from core.models.workbench_run_baseline import RunCandidateBaselineScope
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
 from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
+from core.services.workbench.run.decision_queries import normalize_filters, read_decision_details
+from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.plan_transport_support import run_probe
 from tests.workbench.point_downstream_support import ACTUAL, FIELD, adopted, app_for, read, read_body, report
@@ -22,7 +25,7 @@ def test_real_point_report_http_retains_intervals_unknowns_and_readback(trial_ca
     identity = adopted(trial_case)
     client = app_for(trial_case).test_client()
     catalog = read(client, '/api/workbench/v1/plans', collection='history')['data']['plans']
-    assert next(row for row in catalog if row['plan_ref'] == identity['plan']['plan_ref'])['capabilities']['view']
+    assert identity['plan']['plan_ref'] in {row['plan_ref'] for row in catalog}
     scope_reads, require_scope = [], candidate_archive.require_candidate_scope
 
     def scope_once(run, candidate, *args, **kwargs):
@@ -60,7 +63,14 @@ def test_real_point_report_http_retains_intervals_unknowns_and_readback(trial_ca
     response = client.post(ACTUAL + '/export', json={'plan_ref': identity['plan']['plan_ref'], 'format': 'csv', 'snapshot_ref': actual['meta']['snapshot_ref']})
     assert response.status_code == 200
     rows = list(csv.DictReader(StringIO(response.data.decode('utf-8-sig'))))
-    assert len(rows) == 3 and all(row['计划事件类型'] == 'point' for row in rows)
+    # 零工时工序的计划列写页面叫法：安排类型“零工时工序”、不占资源写“否”、数量依据写详情页那句话。
+    assert len(rows) == 3 and all((row['计划事件类型'], row['计划占用资源'], row['计划数量依据'])
+                                  == ('零工时工序', '否', '来自上次排产候选方案的数据，已核对采用记录') for row in rows)
+    # 两条未补齐的报工让这道工序带两条缺项：每条先写它指向的报工单号，再写页面上那句「记录问题」，不写 JSON；时刻写空格。
+    missing = '记录问题：这条逐次报工还有必填项没填，系统按记录不完整处理，请补齐。'
+    assert {row['数据缺项'] for row in rows} == {'报工单号：' + by_ref[instant['report_ref']]['report_no'] + ' · ' + missing + '；'
+                                             + '报工单号：' + by_ref[unknown['report_ref']]['report_no'] + ' · ' + missing}
+    assert next(row for row in rows if row['报工编号'] == instant['report_ref'])['本次开工'] == '2026-09-09 09:10:00'
     assert next(row for row in rows if row['报工编号'] == unknown['report_ref'])['本次数量'] == ''
     assert next(row for row in rows if row['报工编号'] == known['report_ref'])['有效加工工时（小时）'] == '1.25'
 
@@ -110,7 +120,7 @@ def test_candidate_comparison_keeps_original_adopted_point_after_hours_change(tr
     case.conn.execute('UPDATE BatchOperations SET unit_hours=? WHERE id=?', (current_unit_hours, case.op_id))
     case.conn.commit()
     accepted = case.accept(key='point-baseline-rerun-0001', settings=case.settings(start_date='2026-09-10'))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted['run_ref'])
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted['run_ref'], admit_claim=nullcontext(True))
     assert result['state'] == 'complete', result
     ref = result['candidates'][0]['candidate_ref']
     data, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(RunCandidateBaselineScope(ref), bind_snapshot=lambda scope, state: state)
@@ -120,8 +130,25 @@ def test_candidate_comparison_keeps_original_adopted_point_after_hours_change(tr
     assert previous['elapsed_hours'] == 0 and previous['occupies_resources'] is False
     assert row['status'] == 'matched' and row['comparison_available']
     assert row['delta']['start_hours'] == 24 and row['delta']['elapsed_hours'] == current_unit_hours * 3
+    # 零工时工序也选好了设备和人员（只是不占时间），没有供应商：两侧比较都是已知的“没变”。
+    assert previous['machine'] == row['candidate']['machine'] == {'ref': case.ref('machine', 'M1'), 'label': 'Lathe 1'}
+    assert previous['operator'] == row['candidate']['operator'] == {'ref': case.ref('operator', 'O1'), 'label': 'Operator 1'}
+    assert previous['supplier'] is row['candidate']['supplier'] is None
+    assert row['delta']['machine_changed'] is row['delta']['operator_changed'] is row['delta']['supplier_changed'] is False
+    assert row['reasons'] == []
+    details, _ = read_decision_details(
+        case.conn,
+        accepted['run_ref'],
+        'operations',
+        bind_snapshot=lambda scope, state: state,
+        filters=normalize_filters('operations'),
+        admitted_query=admit_decision_query(selected_candidate_ref=ref, comparison_mode='admission_official'),
+    )
+    item, = details['items']
+    assert item['change_kinds'] == ['moved']
+    assert item['machine_changed'] is item['operator_changed'] is item['supplier_changed'] is False
+    assert details['summary']['operation_changes']['machine_change_count']['value'] == 0
     analysis, _ = read_candidate_analysis(case.conn, ref, bind_snapshot=lambda scope, state: state)
-    assert analysis['operations']['unknown_operation_refs'] == []
     assert analysis['operations']['changed_operation_refs'] == [row['operation_ref']]
     assert analysis['metrics']['changed_operation_count']['value'] == 1
     assert analysis['before_metrics']['overdue_count']['unknown_count'] == 0
@@ -138,8 +165,8 @@ def test_held_adopted_point_carries_its_witness_into_runtime_seeds(trial_case):
     case = trial_case
     point = datetime.fromisoformat(adopted(case)['task']['start'])
     successor = case.operation(seq=2)
-    window = {'start': point.isoformat(timespec='minutes'),
-              'end': (point + timedelta(hours=1)).isoformat(timespec='minutes')}
+    window = {'start': point.isoformat(),
+              'end': (point + timedelta(hours=1)).isoformat()}
     result = compute_run(case.conn, case.settings(hold_window=window), case.projections())
     schedule_input: Any = result.schedule_input
     assert schedule_input.seeds.frozen_op_ids == {case.op_id}

@@ -2,14 +2,9 @@ import { check } from './RunCandidateAPI.js';
 import G from './RunGenerationContract.js';
 import T from './shared/network/transport.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { object, ref48, localTime } from './shared/contract/kit.js';
+import { ref48, localTime } from './shared/contract/kit.js';
 
-// 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
-// 本文件另外保证：各读取与请求范围、数据版本一致，参照安排属于所查的排产记录。
 const queryKeys = ['selected_candidate_ref', 'reference_candidate_ref', 'comparison_mode', 'resource_view', 'range_start', 'range_end', 'snapshot_ref'];
-function bindSnapshot(payload, query) {
-  if (query.snapshot_ref) check(payload.meta.snapshot_ref === query.snapshot_ref, '比较资料已更新，请刷新后重试。');
-}
 // 各 *Scope 只保留填了值的筛选（空串、null、undefined 都不进 q）。
 function scope(runRef, query) {
   check(ref48(runRef), '请从排产记录打开方案对比。');
@@ -23,7 +18,7 @@ function scope(runRef, query) {
     check(localTime(value.range_start) && localTime(value.range_end) && value.range_start < value.range_end, '请同时填写开始和结束时间，结束须晚于开始。');
   return value;
 }
-const completionFilters = ['all', 'complete', 'unfinished', 'ordinary', 'deferred', 'unknown'];
+const completionFilters = ['all', 'complete', 'closed_out', 'unfinished', 'ordinary', 'deferred', 'unknown'];
 function completionScope(runRef, query) {
   const value = { ...scope(runRef, query), completion_filter: 'all', sort: 'batch_id', order: 'asc', page: 1, size: 20 };
   ['completion_filter', 'sort', 'order', 'page', 'size'].forEach(key => {
@@ -111,60 +106,33 @@ function resourceScope(runRef, query, section = 'resources') {
 function savedResourceView(query, cohort, comparison) {
   const next = { ...query }, refs = cohort[next.resource_kind || 'machine'];
   if (next.resource_ref && !refs.includes(next.resource_ref)) { delete next.resource_ref; delete next.snapshot_ref; next.page = 1; }
-  if (comparison && next.display_start && (next.display_start < comparison.range_start || next.display_end > comparison.range_end)) {
+  if (next.display_start && (next.display_start < comparison.range_start || next.display_end > comparison.range_end)) {
     delete next.display_start; delete next.display_end; delete next.snapshot_ref; next.heatmap_page = 1;
   }
   return next;
 }
-// 资源首屏的 data 在方案对比首屏之外多带 resource_result（内嵌的资源读取结果）与 resource_query（实际采用的资源筛选）。
-function _validateResourceWorkspace(payload, q, filters) {
-  bindSnapshot(payload, q);
-  // scope.resource_refs 由后端恒定构造为 {machine, operator}（decision_source.py），信封已由传输层校验，这里直接用。
-  const data = payload.data, resources = data.resource_result, cohort = data.scope.resource_refs;
-  const candidate = data.candidates.find(row => row.candidate_ref === data.scope.selected_candidate_ref);
-  if (!candidate) {
-    check(resources === null, '当前方案没有可查看的资源结果，请刷新方案对比。'); return data;
-  }
-  check(object(resources) && typeof resources.ok === 'boolean', '资源读取结果未记录，请刷新方案对比。');
-  // 内嵌的资源结果没有经过传输层：成功时按同一份查询信封核对；失败时原样留给资源页签，由 APSWorkbenchTransport.envelopeFailure 统一解析。
-  if (resources.ok === true) {
-    T.envelope(resources);
-    bindSnapshot(resources, savedResourceView(filters, cohort, data.scope));
-  }
-  return data;
-}
 const BASE = '/api/workbench/v1/scheduling/runs/';
 const read = (runRef, leaf, query, signal) => T.read(BASE + runRef + '/decision' + leaf, query, { signal, timeout: 60000 });
 const RunDecisionAPI = {
-  async decision(runRef, query, signal) { const q = scope(runRef, query), value = await read(runRef, '', q, signal); bindSnapshot(value, q); return value; },
-  async decisionSummary(runRef, query, signal) { const q = scope(runRef, query), value = await read(runRef, '/summary', q, signal); bindSnapshot(value, q); return value; },
-  async resourceWorkspace(runRef, query, savedQuery, signal) {
+  decision(runRef, query, signal) { return read(runRef, '', scope(runRef, query), signal); },
+  decisionSummary(runRef, query, signal) { return read(runRef, '/summary', scope(runRef, query), signal); },
+  resourceWorkspace(runRef, query, savedQuery, signal) {
     const q = scope(runRef, query), filters = resourceFilters(savedQuery), wire = { ...filters }, resourceSnapshot = wire.snapshot_ref;
     delete wire.snapshot_ref;
-    const value = await read(runRef, '/resource-workspace', { ...q, ...wire, ...(resourceSnapshot !== undefined ? { resource_snapshot_ref: resourceSnapshot } : {}) }, signal);
-    _validateResourceWorkspace(value, q, filters); return value;
+    return read(runRef, '/resource-workspace', { ...q, ...wire, ...(resourceSnapshot !== undefined ? { resource_snapshot_ref: resourceSnapshot } : {}) }, signal);
   },
-  async decisionDetails(runRef, query, section, signal) { const q = detailScope(runRef, query, section), value = await read(runRef, '/' + section, q, signal); bindSnapshot(value, q); return value; },
-  async completionBatches(runRef, query, signal) {
-    const q = completionScope(runRef, query), value = await read(runRef, '/completion-batches', q, signal); bindSnapshot(value, q); return value;
-  },
-  async process(runRef, query, signal) { const q = processScope(runRef, query), value = await read(runRef, '/process', q, signal); bindSnapshot(value, q); return value; },
-  async referenceWorkspace(runRef, query, signal) {
+  decisionDetails(runRef, q, section, signal) { return read(runRef, '/' + section, q, signal); },
+  completionBatches(runRef, q, signal) { return read(runRef, '/completion-batches', q, signal); },
+  process(runRef, q, signal) { return read(runRef, '/process', q, signal); },
+  referenceWorkspace(runRef, query, signal) {
     const q = { ...scope(runRef, { ...query, comparison_mode: 'admission_official' }) };
     if (query.batch_ref) q.batch_ref = query.batch_ref;
-    const value = await read(runRef, '/reference-workspace', q, signal); bindSnapshot(value, q);
-    check(value.data.candidate.run_ref === runRef, '候选方案不属于所选排产记录。'); return value;
+    return read(runRef, '/reference-workspace', q, signal);
   },
-  async resources(runRef, query, signal) {
-    const q = resourceScope(runRef, query), value = await read(runRef, '/resources', q, signal);
-    bindSnapshot(value, q); return value;
-  },
-  async resourceDays(runRef, query, signal) {
-    const q = resourceScope(runRef, query, 'resource-days'), value = await read(runRef, '/resource-days', q, signal);
-    bindSnapshot(value, q); return value;
-  },
-  async preparation(runRef, query, signal) { const q = preparationScope(runRef, query), value = await read(runRef, '/preparation', q, signal); bindSnapshot(value, q); return value; },
-  async changeovers(runRef, query, signal) { const q = preparationScope(runRef, query, 'changeovers'), value = await read(runRef, '/changeovers', q, signal); bindSnapshot(value, q); return value; },
+  resources(runRef, q, signal) { return read(runRef, '/resources', q, signal); },
+  resourceDays(runRef, q, signal) { return read(runRef, '/resource-days', q, signal); },
+  preparation(runRef, q, signal) { return read(runRef, '/preparation', q, signal); },
+  changeovers(runRef, q, signal) { return read(runRef, '/changeovers', q, signal); },
   async decisionExport(runRef, query, snapshotRef, format, signal, section) {
     check(['csv', 'xlsx'].includes(format) && typeof snapshotRef === 'string' && snapshotRef.length > 0);
     const detailSection = query.filter_section || (['batches', 'operations', 'resources', 'resource-days', 'preparation', 'changeovers', 'process'].includes(section) ? section : null);

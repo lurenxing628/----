@@ -1,9 +1,11 @@
 """Read scopes for permanent run candidates, never formal plan identities."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NoReturn, Optional
 
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_plan_scope import request_window
+from core.shared.local_datetime import LocalWindow
 from core.shared.refs import is_ref
 from core.shared.stored_dates import stored_local_iso_datetime
 
@@ -12,6 +14,7 @@ MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 MAX_COLLECTION_BYTES = 128 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_CANDIDATES = 256
+_CANDIDATE_WINDOW_MESSAGE = "起止时间要一起填，请按 2026-09-13T08:30:00 这样填写，起点要早于终点。"
 
 
 def reject(code, message, status=409) -> NoReturn:
@@ -62,6 +65,7 @@ class RunCandidateReadScope:
     batch_ref: Optional[str] = None
     sort: str = "sequence"
     order: str = "asc"
+    window: Optional[LocalWindow] = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self):
         reference(self.candidate_ref)
@@ -69,27 +73,35 @@ class RunCandidateReadScope:
             reference(self.batch_ref)
         if self.sort not in ("sequence", "start", "end") or self.order not in ("asc", "desc"):
             reject("invalid_input", "候选任务排序无效。", 400)
-        if self.range_start is not None or self.range_end is not None:
-            try:
-                if local_time(self.range_start) >= local_time(self.range_end):
-                    raise ValueError("Empty time range")
-            except (ValueError, TypeError):
-                reject("invalid_input", "起止时间要一起填，请按 2026-09-13 08:30:00 这样填写，起点要早于终点。", 400)
+        window = request_window(
+            self.range_start,
+            self.range_end,
+            missing_message=_CANDIDATE_WINDOW_MESSAGE,
+            order_message=_CANDIDATE_WINDOW_MESSAGE,
+            format_message=_CANDIDATE_WINDOW_MESSAGE,
+            nonexistent_message=_CANDIDATE_WINDOW_MESSAGE,
+        )
+        if window is not None:
+            object.__setattr__(self, "window", window)
 
     def scope(self):
-        return {"kind": "run-candidate-workspace", **self.__dict__}
-
-
-def read_capabilities():
-    return {"view": True, "export": True, "edit_draft": False, "adopt": False, "report_actual": False}
+        return {
+            "kind": "run-candidate-workspace",
+            "candidate_ref": self.candidate_ref,
+            "range_start": self.range_start,
+            "range_end": self.range_end,
+            "batch_ref": self.batch_ref,
+            "sort": self.sort,
+            "order": self.order,
+        }
 
 
 def blocked_reasons():
     return [
-        {"capability": "adopt", "code": "candidate_adoption_preview_required",
+        {"code": "candidate_adoption_preview_required",
          "message": "正式采用前，请先检查完整候选方案。"},
-        {"capability": "edit_draft", "code": "candidate_draft_not_connected",
+        {"code": "candidate_draft_not_connected",
          "message": "调整候选方案需先新增试调草稿。"},
-        {"capability": "report_actual", "code": "candidate_execution_write_not_connected",
+        {"code": "candidate_execution_write_not_connected",
          "message": "正式采用方案后，才能按计划报工。"},
     ]

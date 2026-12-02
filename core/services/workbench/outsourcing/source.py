@@ -6,15 +6,12 @@ projections of verified, snapshot-local instances. The repository only reads;
 every rejection is here.
 """
 
-from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Union, cast, overload
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, cast
 
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_outsourcing import (
     MAX_ROWS,
     MEMBER_KEYS,
     OPERATION_REVISION_KEYS,
-    label,
     raw_facts,
     reject,
 )
@@ -24,44 +21,36 @@ from data.repositories.workbench_outsourcing_source_repo import (
 )
 
 
-def _target_text(value):
-    return value if type(value) is str and value.strip() and "\x00" not in value else None
-
-
-def _public_source(
-    target, batch, part, supplier, operations, *, include_operations: bool
-) -> Dict[str, Any]:
-    public: Dict[str, Any] = {
+def _public_source(target, batch, part, supplier, operations) -> Dict[str, Any]:
+    return {
         **target,
         "grouping_basis": "explicit_receipt_membership",
         "part": {
             "ref": part["identity"]["ref"],
-            "business_code": _target_text(part["row"]["part_no"]),
-            "label": _target_text(part["row"]["part_name"]),
+            "business_code": part["row"]["part_no"],
+            "label": part["row"]["part_name"],
         },
         "batch": {
             "ref": target["batch_ref"],
-            "business_code": label(batch["row"]["batch_id"]),
-            "label": label(batch["row"]["part_name"]),
+            "business_code": batch["row"]["batch_id"],
+            "label": batch["row"]["part_name"],
         },
         "supplier": {
             "ref": target["supplier_ref"],
-            "business_code": label(supplier["row"]["supplier_id"]),
-            "label": label(supplier["row"]["name"]),
+            "business_code": supplier["row"]["supplier_id"],
+            "label": supplier["row"]["name"],
         },
-    }
-    if include_operations:
-        public["operations"] = [
+        "operations": [
             {
                 "operation_ref": op["identity"]["ref"],
-                "business_code": label(op["row"]["op_code"]),
-                "sequence": label(op["row"]["seq"]),
-                "piece": label(op["row"]["piece_id"]),
-                "label": label(op["row"]["op_type_name"]),
+                "business_code": op["row"]["op_code"],
+                "sequence": op["row"]["seq"],
+                "piece": op["row"]["piece_id"],
+                "label": op["row"]["op_type_name"],
             }
             for op in operations
-        ]
-    return public
+        ],
+    }
 
 
 def _source_identity(target, part, operations) -> Dict[str, Any]:
@@ -84,44 +73,49 @@ def _source_identity(target, part, operations) -> Dict[str, Any]:
     )
 
 
-@dataclass(frozen=True)
-class AdmittedReceiptSource:
-    batch: Dict[str, Any]
-    part: Dict[str, Any]
-    supplier: Dict[str, Any]
-    operations: List[Dict[str, Any]]
-    identity: Dict[str, Any]
+def _scoped_source(target, batch, part, supplier, operations) -> Dict[str, Any]:
+    return {
+        "identity": _source_identity(target, part, operations),
+        "revisions": {
+            "batch": batch["identity"]["revision"],
+            "part": part["identity"]["revision"],
+            "supplier": supplier["identity"]["revision"],
+            "operations": raw_facts(
+                [
+                    [op["row"][key] for key in OPERATION_REVISION_KEYS]
+                    for op in operations
+                ]
+            ),
+        },
+    }
 
-    def to_scoped_source(self) -> Dict[str, Any]:
-        return {
-            "identity": self.identity,
-            "revisions": {
-                "batch": self.batch["identity"]["revision"],
-                "part": self.part["identity"]["revision"],
-                "supplier": self.supplier["identity"]["revision"],
-                "operations": raw_facts(
-                    [
-                        [op["row"][key] for key in OPERATION_REVISION_KEYS]
-                        for op in self.operations
-                    ]
-                ),
-            },
-        }
+
+class RegisteredTarget(NamedTuple):
+    """An existing receipt's target resolved from the snapshot's captured facts and checked against its instance
+    rules; a receipt that has to be signed builds its ScopedSource from these same facts."""
+
+    target: Dict[str, Any]
+    batch: Dict[str, Any]
+    supplier: Dict[str, Any]
+    part: Dict[str, Any]
+    operations: List[Dict[str, Any]]
+
+    def scoped_source(self) -> Dict[str, Any]:
+        return _scoped_source(self.target, self.batch, self.part, self.supplier, self.operations)
 
 
 class WorkbenchOutsourcingSourceService:
     def __init__(self, conn, *, repo=None):
         self.repo = WorkbenchOutsourcingSourceRepository(conn) if repo is None else repo
 
-    def capture(self, targets, *, entities=(), include_routes=False, revision: int):
+    def capture(self, targets, *, include_routes=False, include_memberships=False):
         """Resolve the same source rules from facts owned by this read snapshot."""
         return WorkbenchOutsourcingSourceService(
             None,
             repo=self.repo.capture(
                 targets,
-                entities=entities,
                 include_routes=include_routes,
-                revision=revision,
+                include_memberships=include_memberships,
             ),
         )
 
@@ -130,40 +124,20 @@ class WorkbenchOutsourcingSourceService:
         return self._captured().memberships(operation_refs)
 
     def entity(self, ref, kind):
-        identity = self.repo.entity_identity(ref, kind)
-        if identity is None:
+        loaded = self.repo.active_entity(ref, kind)
+        if loaded is None:
             reject("原批次、零件或供应商已删除，请刷新重选。", "entity_not_found", 404)
-        source = self.repo.source_row(kind, identity["entity_key"])
-        if source is None:
-            reject("原关联记录不存在，请联系维护人员核对。", "identity_missing", 409)
-        return {"identity": identity, "row": source}
+        return loaded
 
     def _captured(self) -> WorkbenchOutsourcingSourceFacts:
         return cast(WorkbenchOutsourcingSourceFacts, self.repo)
 
     @staticmethod
-    def _active_ref(facts: WorkbenchOutsourcingSourceFacts, kind, key):
-        ref = facts.active_ref(kind, key)
-        if ref is None:
-            reject("来源关联资料缺失，请联系维护人员核对。", "identity_missing", 409)
-        return ref
-
-    def operation(self, facts: WorkbenchOutsourcingSourceFacts, ref):
-        identity = facts.operation_identity(ref)
-        if identity is None:
+    def operation(facts: WorkbenchOutsourcingSourceFacts, ref):
+        loaded = facts.operation(ref)
+        if loaded is None:
             reject("原工序已删除，请刷新重选。", "entity_not_found", 404)
-        row = facts.source_row("operation", identity["source_key"])
-        if row is None:
-            raise WorkbenchCommandRejected(
-                "identity_missing",
-                "工序与批次的关联资料缺失，无法核对外协状态，请联系维护人员。",
-                409,
-            )
-        batch_ref = self._active_ref(facts, "batch", row["batch_id"])
-        membership = facts.membership(ref)
-        if membership is not None and membership["batch_ref"] != batch_ref:
-            reject("工序所属批次实例已变化，请核对批次与工序关联。", "identity_drift", 409)
-        return {"identity": identity, "row": row, "batch_ref": batch_ref}
+        return loaded
 
     def require_contiguous(self, operations):
         """Validate new shipment membership; historical receipts keep their original membership."""
@@ -172,59 +146,25 @@ class WorkbenchOutsourcingSourceService:
         first = operations[0]["row"]
         route = self.repo.route_rows(first["batch_id"], first["piece_id"])
         selected = {op["row"]["id"] for op in operations}
-        positions = [index for index, row in enumerate(route) if row["id"] in selected]
-        if len(positions) != len(selected):
-            reject("所选工序的工艺顺序已变化，请刷新后重新选择。", "identity_drift", 409)
+        positions = [index for index, op_id in enumerate(route) if op_id in selected]
         between = route[min(positions) : max(positions) + 1]
-        if any(row["id"] not in selected for row in between):
+        if any(op_id not in selected for op_id in between):
             reject(
                 "合并发出必须选择同一次外协的连续工序，不能跨过自制工序或漏选中间工序。请按实际发出阶段分别登记。",
                 "constraint_conflict",
                 409,
             )
 
-    @overload
-    def load(
-        self,
-        target,
-        *,
-        new_registration: bool = ...,
-        projection: Literal["deferred_scoped"],
-    ) -> AdmittedReceiptSource:
-        ...
-
-    @overload
-    def load(
-        self,
-        target,
-        *,
-        new_registration: bool = ...,
-        projection: Literal["full", "target_row", "identity"] = ...,
-    ) -> Dict[str, Any]:
-        ...
-
-    @overload
-    def load(
-        self,
-        target,
-        *,
-        new_registration: bool = ...,
-        projection: Literal["full", "target_row", "identity", "deferred_scoped"] = ...,
-    ) -> Union[Dict[str, Any], AdmittedReceiptSource]:
-        ...
-
-    def load(
-        self,
-        target,
-        *,
-        new_registration: bool = False,
-        projection: Literal["full", "target_row", "identity", "deferred_scoped"] = "full",
-    ) -> Union[Dict[str, Any], AdmittedReceiptSource]:
+    def _resolve_raw(self, target):
         facts = self._captured()
         batch = self.entity(target["batch_ref"], "batch")
         supplier = self.entity(target["supplier_ref"], "supplier")
-        part = self.entity(self._active_ref(facts, "part", batch["row"]["part_no"]), "part")
+        part = facts.batch_part(target["batch_ref"])
         operations = [self.operation(facts, ref) for ref in target["operation_refs"]]
+        return batch, supplier, part, operations
+
+    def validate_target_rules(self, target, supplier, operations, *, new_registration: bool) -> None:
+        """Same-version business rules checked after fact-snapshot confirmation."""
         for op in operations:
             row = op["row"]
             if row["source"] != "external" or op["batch_ref"] != target["batch_ref"]:
@@ -235,58 +175,31 @@ class WorkbenchOutsourcingSourceService:
             reject("合并发出的工序须属于同一批次分件。", "constraint_conflict", 409)
         if new_registration:
             self.require_contiguous(operations)
-        if projection == "target_row":
-            return {
-                "public": _public_source(
-                    target, batch, part, supplier, operations, include_operations=False
-                )
-            }
-        identity = _source_identity(target, part, operations)
-        if projection == "identity":
-            return {"identity": identity}
-        admitted = AdmittedReceiptSource(
-            batch=batch,
-            part=part,
-            supplier=supplier,
-            operations=operations,
-            identity=identity,
-        )
-        if projection == "deferred_scoped":
-            return admitted
+
+    def load_facts(self, target) -> Dict[str, Any]:
+        """Resolve target identities and signing facts without same-version business conflict checks."""
+        batch, supplier, part, operations = self._resolve_raw(target)
+        scoped = _scoped_source(target, batch, part, supplier, operations)
         return {
-            "public": _public_source(
-                target, batch, part, supplier, operations, include_operations=True
-            ),
-            "identity": identity,
-            "scoped": {
-                **admitted.to_scoped_source(),
-                "source_clock": self.repo.plan_identity_revision(),
-            },
+            "public": _public_source(target, batch, part, supplier, operations),
+            "identity": scoped["identity"],
+            "scoped": scoped,
+            "supplier": supplier,
+            "operations": operations,
         }
 
-    @staticmethod
-    def _target_entity_labels(row, kind, source):
-        ref = row[kind + "_ref"]
-        # A registered member must not display a same-number replacement as its original object.
-        if row["outsourcing_ref"] is not None and row["receipt_" + kind + "_ref"] != ref:
-            return None
-        public = source["public"][kind]
-        return {
-            "ref": ref,
-            "business_code": _target_text(public["business_code"]),
-            "label": _target_text(public["label"]),
-        }
+    def registered_target(self, target) -> RegisteredTarget:
+        """Validate an existing receipt's target instance rules; no signing identity is built here."""
+        batch, supplier, part, operations = self._resolve_raw(target)
+        self.validate_target_rules(target, supplier, operations, new_registration=False)
+        return RegisteredTarget(target, batch, supplier, part, operations)
 
     def target_page(self, batch_ref, query: str, *, number: int, size: int):
-        """Read one SQL page of external operations and retain a selected batch already resolved here."""
+        """Read one SQL page of external operations with joined live identities."""
         batch_id = None
-        entities = []
         if batch_ref is not None:
-            batch = self.entity(batch_ref, "batch")
-            batch_id = batch["row"]["batch_id"]
-            entities.append(batch)
-        rows, total = self.repo.target_page(batch_id, query, number=number, size=size)
-        return rows, total, entities
+            batch_id = self.entity(batch_ref, "batch")["row"]["batch_id"]
+        return self.repo.target_page(batch_id, query, number=number, size=size)
 
     def unregistered_operation_rows(self):
         """Read bounded unregistered external operation rows for dashboard gap evaluation."""
@@ -295,50 +208,54 @@ class WorkbenchOutsourcingSourceService:
             reject(f"外协工序超过{MAX_ROWS}项，请按批次号或工序查找，缩小范围。", "query_too_large", 413)
         return rows
 
-    @staticmethod
-    def target_from_row(row):
-        return {
-            "kind": "single",
-            "batch_ref": row["batch_ref"],
-            "supplier_ref": row["supplier_ref"],
-            "operation_refs": [row["operation_ref"]],
-        }
 
-    def load_target_rows(self, rows):
-        """Project already captured target rows with the shared load/membership judgement."""
-        result = []
-        for row in rows:
-            item = {
-                "operation_ref": row["operation_ref"],
-                "business_code": label(row["op_code"]),
-                "sequence": label(row["seq"]),
-                "piece": label(row["piece_id"]),
-                "label": label(row["op_type_name"]),
-                "batch_ref": row["batch_ref"],
-                "supplier_ref": row["supplier_ref"],
-                "outsourcing_ref": row["outsourcing_ref"],
-                "can_register": False,
-                "issues": [],
-                "batch": None,
-                "supplier": None,
-                "part": None,
+def target_supplier_issues(row: Mapping[str, Any]) -> List[Dict[str, str]]:
+    if row["supplier_ref"] is None:
+        return [
+            {
+                "code": "supplier_missing",
+                "message": "工序尚未配置外协供应商，请先补充供应商后再登记。",
             }
-            if any(row[key] is None for key in ("operation_ref", "batch_ref", "supplier_ref")):
-                item["issues"] = [
-                    {
-                        "code": "identity_missing",
-                        "message": "工序或供应商关联资料缺失，无法登记，请联系维护人员。",
-                    }
-                ]
-            else:
-                # Known per-row identity gaps stay visible; storage failures propagate.
-                try:
-                    source = self.load(self.target_from_row(row), projection="target_row")
-                    item["can_register"] = row["outsourcing_ref"] is None
-                    item["batch"] = self._target_entity_labels(row, "batch", source)
-                    item["supplier"] = self._target_entity_labels(row, "supplier", source)
-                    item["part"] = source["public"]["part"]
-                except WorkbenchCommandRejected as exc:
-                    item["issues"] = [{"code": exc.code, "message": str(exc)}]
-            result.append(item)
-        return result
+        ]
+    return []
+
+
+def project_target_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Project one SQL-joined live external operation row directly into its target DTO."""
+    issues = target_supplier_issues(row)
+    supplier_missing = bool(issues)
+    return {
+        "operation_ref": row["operation_ref"],
+        "business_code": row["op_code"],
+        "sequence": row["seq"],
+        "piece": row["piece_id"],
+        "label": row["op_type_name"],
+        "batch_ref": row["batch_ref"],
+        "supplier_ref": row["supplier_ref"],
+        "outsourcing_ref": row["outsourcing_ref"],
+        "can_register": not supplier_missing and row["outsourcing_ref"] is None,
+        "issues": issues,
+        "batch": {
+            "ref": row["batch_ref"],
+            "business_code": row["batch_id"],
+            "label": row["batch_part_name"],
+        },
+        "supplier": (
+            None
+            if supplier_missing
+            else {
+                "ref": row["supplier_ref"],
+                "business_code": row["supplier_id"],
+                "label": row["supplier_name"],
+            }
+        ),
+        "part": {
+            "ref": row["part_ref"],
+            "business_code": row["part_no"],
+            "label": row["part_name"],
+        },
+    }
+
+
+def project_target_rows(rows: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    return [project_target_row(row) for row in rows]

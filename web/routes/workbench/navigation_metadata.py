@@ -53,19 +53,26 @@ def _state(fields, *, name=None, when=None, required=(), requires=None, excludes
 
 
 # 候选结果、方案对比、候选甘特与受理时正式基准共用一份状态：地址定位键、页面记忆键和后端下钻目标里的键。
+# selected_segment_index 是所选安排行里的实占段序号（多段实绩工序逐段定位），只能跟着 selected_row_ref 出现。
 _CANDIDATE_FIELDS = (
     "run_ref", "candidate_ref", "reference_candidate_ref", "selected_candidate_ref", "comparison_mode",
-    "range_start", "range_end", "batch_ref", "operation_ref", "selected_row_ref", "candidate_tab",
+    "range_start", "range_end", "batch_ref", "operation_ref", "selected_row_ref", "selected_segment_index", "candidate_tab",
     "comparison_tab", "reference_view", "plan_ref", "resource_view", "resource_kind", "resource_ref",
     "selected_batch_ref", "query", "sort", "order", "detail_queries", "detail_query", "drill_range_adjusted", _RETURN,
 )
+_CANDIDATE_REQUIRES = {"selected_segment_index": ["selected_row_ref"]}
 _PLAN_CENTER = [
-    _state(_CANDIDATE_FIELDS, name="candidate", when={"has": ["run_ref", "candidate_ref"]}),
+    _state(_CANDIDATE_FIELDS, name="candidate", when={"has": ["run_ref", "candidate_ref"]}, requires=_CANDIDATE_REQUIRES),
     _state(("source", "history_topic", "history_query", "decision_history_context", _RETURN),
            name="history", when={"is": {"source": "run_history"}}),
-    _state(("plan_ref", "range_start", "range_end", "query", "selected_task_ref", "selected_task_side",
-            "selected_batch_ref", "projection_tab", "projection_page", "resource_kind", _RETURN), name="plan",
-           requires={"selected_task_side": ["selected_task_ref"]}, excludes={"selected_batch_ref": ["selected_task_ref"]}),
+    # selected_segment_index 是所选工序的实占段序号（多段实绩工序逐段定位），只跟着所选工序出现；resource_kind 与 resource_ref
+    # 是负荷行跳转定位的资源类别与资源（多段实绩工序的第二台设备也能定位），两者成对、跟着所选工序出现；gantt_mode 是甘特分组轴。
+    _state(("plan_ref", "range_start", "range_end", "query", "selected_task_ref", "selected_task_side", "selected_segment_index",
+            "selected_batch_ref", "projection_tab", "projection_page", "gantt_mode", "resource_kind", "resource_ref", _RETURN),
+           name="plan",
+           requires={"selected_task_side": ["selected_task_ref"], "selected_segment_index": ["selected_task_ref"],
+                     "resource_kind": ["resource_ref"], "resource_ref": ["selected_task_ref", "resource_kind"]},
+           excludes={"selected_batch_ref": ["selected_task_ref"]}),
 ]
 _REPORT = [_state(("scope", "topic", "table", "selected", "chartsOpen", "catalogOpen", "scroll", "resourceView",
                    "detailView", _RETURN))]
@@ -91,7 +98,7 @@ NAVIGATION_RULES = {
         _state(("entity_ref", "batch_ref", "focus", "batchIds", "read_view", _RETURN),
                excludes={"read_view": ["entity_ref", "batch_ref", "focus", "batchIds"]})]},
     "run": {"url": True, "restore": [
-        _state(_CANDIDATE_FIELDS, name="candidate", when={"has": ["run_ref"]}),
+        _state(_CANDIDATE_FIELDS, name="candidate", when={"has": ["run_ref"]}, requires=_CANDIDATE_REQUIRES),
         _state(("batch_refs", "start_date", "end_date", "ready_check", "material_strategy", "missing_resource_policy",
                 "completed_policy", "hold_window", "time_budget_seconds", "scope", "entity_ref", _RETURN), name="preflight",
                excludes={"scope": ["batch_refs", "entity_ref"], "entity_ref": ["batch_refs"]}),

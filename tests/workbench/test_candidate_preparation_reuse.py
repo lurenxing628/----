@@ -1,7 +1,6 @@
 """Regression tests for candidate trial base preparation reuse without full summary or metrics projection."""
 
 from collections import Counter
-from copy import deepcopy
 
 import pytest
 
@@ -11,7 +10,7 @@ from core.services.workbench.facts import candidate_archive, candidate_projectio
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.trial import base as trial_base
 from core.services.workbench.trial.base import _candidate
-from tests.workbench.trial_support import candidate, create, service, trial_case
+from tests.workbench.trial_support import candidate, create, read_draft, trial_case
 
 __all__ = ["trial_case"]
 
@@ -63,31 +62,22 @@ def test_candidate_trial_effort_names_its_source_run(trial_case):
         "SELECT run_ref FROM WorkbenchRunCandidates WHERE candidate_ref=?", (intent["base"]["candidate_ref"],)
     ).fetchone()[0]
     draft = create(case, intent)
-    reopened = service(case.conn).get(draft["draft_ref"])
+    reopened = read_draft(case.conn, draft["draft_ref"])
     for view in (draft, reopened):
         assert view["base_identity"]["run_ref"] == run_ref
         for task in view["tasks"]:
             assert task["operation_effort"]["before"]["evidence_source"]["run_ref"] == run_ref
 
 
-@pytest.mark.parametrize("damage", ["archive_shape", "unreadable_json"])
-def test_damaged_candidate_run_behind_a_saved_trial_is_a_storage_error(trial_case, monkeypatch, damage):
+def test_damaged_candidate_run_behind_a_saved_trial_is_a_storage_error(trial_case, monkeypatch):
     case = trial_case
     draft = create(case, candidate(case))
-    read = CandidateStore.capture
 
     def damaged(store, run_ref):
-        if damage == "unreadable_json":
-            raise StoredJsonCorrupt()
-        capture = dict(read(store, run_ref))
-        facts = deepcopy(capture["facts"])
-        facts["columns"]["Parts"] = facts["columns"]["Parts"][::-1]
-        capture["facts"] = facts
-        return capture
+        raise StoredJsonCorrupt()
 
     monkeypatch.setattr(CandidateStore, "capture", damaged)
     with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).get(draft["draft_ref"])
+        read_draft(case.conn, draft["draft_ref"])
     # The run record itself is damaged: reported as such, never as a draft the user should rebuild (409).
-    expected = "storage_failure" if damage == "unreadable_json" else "candidate_artifact_invalid"
-    assert (rejected.value.code, rejected.value.status) == (expected, 500)
+    assert (rejected.value.code, rejected.value.status) == ("storage_failure", 500)

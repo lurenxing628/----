@@ -17,3 +17,4 @@
 /scripts/workbench/** text=auto eol=lf
 # Historical migration fixtures are verified by their exact canonical hashes.
 /tests/workbench/fixtures/*.sql text eol=lf
+/schema.sql text eol=lf

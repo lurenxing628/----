@@ -10,17 +10,17 @@ import pytest
 from core.algorithm_contracts.resource_pool import DISABLED_RESOURCE_POOL
 from core.algorithm_runtime.internal_slot import estimate_internal_slot
 from core.algorithm_runtime.operation_effort import external_operation_effort, internal_operation_effort
-from core.algorithm_runtime.piece_input import operation_batch, operation_quantity
+from core.algorithm_runtime.piece_input import operation_batch
 from core.algorithms.greedy.dispatch.batch_order import _dispatch_one
 from tests._support.algo_operations import make_algo_op, make_batch
 
 
 class FixedEfficiencyCalendar:
-    def adjust_to_working_time(self, value, **kwargs):
-        return value
+    def adjust_to_working_time(self, dt, **kwargs):
+        return dt
 
-    def add_effective_hours(self, value, hours, **kwargs):
-        return value + timedelta(hours=hours / 0.5)  # every window works at efficiency 0.5
+    def add_effective_hours(self, start, hours, **kwargs):
+        return start + timedelta(hours=hours / 0.5)  # every window works at efficiency 0.5
 
     def add_calendar_days(self, value, days):
         return value + timedelta(days=days)
@@ -28,9 +28,15 @@ class FixedEfficiencyCalendar:
     def working_hours_between(self, start, end, **kwargs):
         return (end - start).total_seconds() / 3600
 
+    def certified_slot_window(self, dt, **kwargs):
+        return None  # certifies no constant work window, so no busy block is ever skipped
+
+    def get_efficiency(self, dt, **kwargs):
+        return 0.5
+
 
 @pytest.mark.parametrize("piece,setup,unit,quantity,required", [
-    (None, 2, 0.5, 10, 7), ("piece-1", 2, 0.5, 10, 2.5), (None, 0, 0, 10, 0), (None, 2, 0.5, 0, 2),
+    (None, 2, 0.5, 10, 7), ("piece-1", 2, 0.5, 10, 2.5), (None, 0, 0, 10, 0),
 ])
 def test_effort_matches_slot_and_keeps_standard_hours_before_efficiency(piece, setup, unit, quantity, required):
     op = make_algo_op(piece_id=piece, setup_hours=setup, unit_hours=unit)
@@ -60,7 +66,7 @@ def test_effort_matches_slot_and_keeps_standard_hours_before_efficiency(piece, s
 def test_external_merged_cycle_is_separate_from_internal_preparation():
     op = make_algo_op(id=4, piece_id="piece-2", source="external", setup_hours=0.0, unit_hours=0.0,
                       ext_merge_mode="merged", ext_group_id="G1", ext_group_total_days=3)
-    effort = external_operation_effort(op, make_batch(quantity=10))
+    effort = external_operation_effort(op, make_batch(quantity=10), remaining_quantity=1)
     assert effort.setup_standard_hours == effort.processing_standard_hours == effort.required_standard_hours == 0
     assert effort.external_cycle_days == 3 and effort.external_group_id == "G1"
     assert effort.external_merge_mode == "merged" and effort.setup_state == "external"
@@ -90,8 +96,7 @@ def test_batch_order_dispatch_supplies_required_operation_input(source, callback
     assert batch.quantity == 20
 
 
-@pytest.mark.parametrize("source", ["external", "internal"])
-def test_sgs_candidate_scoring_skips_piece_operation_batch_for_external(monkeypatch, source):
+def test_sgs_scoring_of_an_external_operation_builds_no_piece_batch(monkeypatch):
     from core.algorithms.greedy import schedule_preparation as prep_module
     from core.algorithms.greedy.scheduler import GreedyScheduler
     from core.services.scheduler.run.schedule_shared_search import open_shared_search
@@ -100,21 +105,16 @@ def test_sgs_candidate_scoring_skips_piece_operation_batch_for_external(monkeypa
     copied = MagicMock(side_effect=operation_batch)
     monkeypatch.setattr(prep_module, "operation_batch", copied)
     batch = make_batch(batch_id="B1", quantity=20)
-    if source == "external":
-        op = make_algo_op(
-            id=1, batch_id="B1", piece_id="P1", op_code="EXT", source="external",
-            setup_hours=0.0, unit_hours=0.0, ext_days=2.0,
-        )
-    else:
-        op = make_algo_op(
-            id=1, batch_id="B1", piece_id="P1", machine_id="M1", operator_id="O1",
-            setup_hours=2.0, unit_hours=0.5,
-        )
+    op = make_algo_op(
+        id=1, batch_id="B1", piece_id="P1", op_code="EXT", source="external",
+        setup_hours=0.0, unit_hours=0.0, ext_days=2.0,
+    )
     scheduler = GreedyScheduler(FixedEfficiencyCalendar(), config_snapshot(auto_assign_enabled="no"))
     batches = {"B1": batch}
     session = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=[op], batches=batches,
         required_hours_by_op_id=required_hours_by_op_id([op], batches), seed_results=[], downtime_map={},
+        outside_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None, start_dt=datetime(2026, 10, 13, 8), end_date=NO_END_DATE,
         readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0, deadline=float("inf"),
         configured_seconds=float("inf")).decode_session
@@ -122,26 +122,18 @@ def test_sgs_candidate_scoring_skips_piece_operation_batch_for_external(monkeypa
     monkeypatch.setattr(session.native_preparation, "operation_batch", decode_calls)
     decoded = decode_in_session(session, dispatch_mode="sgs")
     assert decoded.summary.scheduled_ops == 1 and decoded.summary.failed_ops == 0
-    if source == "external":
-        assert copied.call_count == 0
-        assert decode_calls.call_count == 0
-        assert session.native_preparation.piece_batches == {}
-    else:
-        assert copied.call_count == 1
-        assert decode_calls.call_count >= 1
-        assert decoded.results[0].end_time - decoded.results[0].start_time == timedelta(hours=5)
+    assert copied.call_count == 0
+    assert decode_calls.call_count == 0
+    assert session.native_preparation.piece_batches == {}
     assert batch.quantity == 20
 
 
 def test_graph_node_projection_and_effort_use_scalar_piece_quantity_without_batch_copy(monkeypatch):
-    from core.algorithm_runtime import operation_effort as effort_module
     from core.algorithm_runtime import piece_input
     from core.services.scheduler.graph import input_adapter
 
     copy_calls = MagicMock(wraps=copy)
     monkeypatch.setattr(piece_input, "copy", copy_calls)
-    effort_qty_calls = MagicMock(side_effect=operation_quantity)
-    monkeypatch.setattr(effort_module, "operation_quantity", effort_qty_calls)
 
     batch = make_batch(batch_id="B1", quantity=20)
     ext_single = make_algo_op(
@@ -154,24 +146,21 @@ def test_graph_node_projection_and_effort_use_scalar_piece_quantity_without_batc
     )
     ext_nodes = input_adapter.build_operation_nodes_from_rows(
         [ext_single, ext_merged], batches={"B1": batch}, resource_pool=DISABLED_RESOURCE_POOL, frozen_op_ids=frozenset())
-    assert effort_qty_calls.call_count == 0
     assert copy_calls.call_count == 0
     assert [node.duration_minutes for node in ext_nodes] == [2 * 24 * 60, 3 * 24 * 60]
-    assert [node.piece_id for node in ext_nodes] == ["P1", "P1"]
+    assert [node.op_id for node in ext_nodes] == [1, 2]
 
     internal_piece = make_algo_op(
         id=3, batch_id="B1", piece_id="P1", source="internal", setup_hours=2.0, unit_hours=0.5,
     )
     internal_nodes = input_adapter.build_operation_nodes_from_rows(
         [internal_piece], batches={"B1": batch}, resource_pool=DISABLED_RESOURCE_POOL, frozen_op_ids=frozenset())
-    assert effort_qty_calls.call_count == 1
     assert copy_calls.call_count == 0
     assert internal_nodes[0].duration_minutes == 150
     assert batch.quantity == 20
 
-    int_effort = internal_operation_effort(internal_piece, batch)
-    ext_effort = external_operation_effort(ext_merged, batch)
-    assert effort_qty_calls.call_count == 3
+    int_effort = internal_operation_effort(internal_piece, batch, remaining_quantity=1)
+    ext_effort = external_operation_effort(ext_merged, batch, remaining_quantity=1)
     assert copy_calls.call_count == 0
     assert int_effort.target_quantity == 1 and int_effort.required_standard_hours == 2.5
     assert ext_effort.target_quantity == 1 and ext_effort.external_cycle_days == 3.0

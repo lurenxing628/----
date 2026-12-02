@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from core.algorithm_contracts.types import ScheduleResult, ScheduleSummary
@@ -58,19 +58,18 @@ class CandidatePlan:
     first_found_elapsed_ms: int
     search_evidence_ref: Dict[str, Any]
     used_params: Dict[str, Any]
-    results: List[ScheduleResult] = field(default_factory=list)
-    graph_analysis_public: Optional[Dict[str, Any]] = None
-    graph_analysis_diagnostics: Optional[Dict[str, Any]] = None
-    used_strategy: Any = None
-    best_order: List[str] = field(default_factory=list)
-    algo_mode: str = ""
-    objective_name: str = ""
-    algo_stats: Dict[str, Any] = field(default_factory=dict)
-    time_budget_seconds: float = 0
+    fallback_counts: Dict[str, int]
+    results: List[ScheduleResult]
+    graph_analysis_public: Optional[Dict[str, Any]]
+    graph_analysis_diagnostics: Optional[Dict[str, Any]]
+    used_strategy: Any
+    algo_mode: str
+    objective_name: str
+    time_budget_seconds: float
     # Dispatch mode the plan really decoded with; a graph tier forces ``sgs`` whatever was configured.
-    dispatch_mode: str = ""
-    representative_objectives: List[str] = field(default_factory=list)
-    evaluations: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    dispatch_mode: str
+    representative_objectives: List[str]
+    evaluations: Dict[str, Dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -81,7 +80,7 @@ class CandidateComparisonOutcome:
     run_time_budget_seconds: float
     primary_objective: str
     unified_process: Dict[str, Any]
-    target_objectives: List[str] = field(default_factory=list)
+    target_objectives: List[str]
 
 
 __all__ = [

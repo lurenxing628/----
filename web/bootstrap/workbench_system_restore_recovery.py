@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import os
-from typing import TYPE_CHECKING, Optional
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from core.services.workbench.facts.system_journal import (
+    SystemMaintenanceJournal,
     assert_system_maintenance_ready,
     system_journal_directory,
 )
-from web.runtime_host import RESTORE_HOST_EXTENSION, normalize_runtime_db_path
+from web.runtime_host import (
+    RESTORE_HOST_EXTENSION,
+    RUN_DISPATCHER_EXTENSION,
+)
 
 from .workbench_request_lifecycle import lookup_workbench_request_lifecycle
-from .workbench_run_runtime_lock import RunRuntimeLockProof, RunRuntimeOwnershipError
+from .workbench_run_runtime_lock import verify_runtime_lock_ownership
 
 if TYPE_CHECKING:
     from .workbench_system_restore import WorkbenchSystemRestoreHost
@@ -20,49 +24,100 @@ if TYPE_CHECKING:
 RECOVERY = "workbench_system_restore_recovery"
 
 
-def prepare_system_restore_startup(app):
-    """Run before templates, schema or any database connection."""
-    directory = system_journal_directory(app.config["DATABASE_PATH"])
-    app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"] = directory
+@dataclass(frozen=True)
+class StartupRestoreCheck:
+    database_path: str
+    journal_dir: str
+    recovery_required: bool
+    job_ref: Optional[str]
+
+
+class ColdSystemRestoreRecoveryApp:
+    """Pure WSGI cold-recovery host: serves journal-only endpoints with zero Flask or SQLite."""
+
+    def __init__(
+        self,
+        *,
+        config: Dict[str, Any],
+        logger: Any,
+        wsgi_app: Callable[..., Any],
+    ):
+        self.config = config
+        self.logger = logger
+        self.extensions: Dict[str, Any] = {RECOVERY: True}
+        self.wsgi_app = wsgi_app
+
+    def __call__(self, environ, start_response):
+        return self.wsgi_app(environ, start_response)
+
+
+def check_system_restore_startup(database_path: str, logger: Any) -> StartupRestoreCheck:
+    """Verify the external maintenance journal before Flask, templates, schema or SQLite."""
+    directory = system_journal_directory(database_path)
     try:
-        app.extensions["workbench_startup_maintenance_records"] = assert_system_maintenance_ready(
-            app.config["DATABASE_PATH"], directory)
-        gate = lookup_workbench_request_lifecycle(app.config["DATABASE_PATH"])
+        unfinished = SystemMaintenanceJournal(directory, database_path).readiness().unfinished
+        if unfinished is not None:
+            logger.warning(
+                "System maintenance unconfirmed (job_ref=%s); starting journal-only recovery host",
+                unfinished["job_ref"],
+            )
+            return StartupRestoreCheck(database_path, directory, True, unfinished["job_ref"])
+        gate = lookup_workbench_request_lifecycle(database_path)
         if gate is not None and gate.status["state"] != "accepting":
             raise RuntimeError("Database lifecycle already stopped; restart the process")
     except Exception:
-        app.logger.exception("System maintenance unconfirmed; starting journal-only recovery host")
-        configure_system_restore_recovery(app)
+        logger.exception("System maintenance unconfirmed; starting journal-only recovery host")
+        return StartupRestoreCheck(database_path, directory, True, None)
+    return StartupRestoreCheck(database_path, directory, False, None)
+
+
+def make_cold_system_restore_recovery_host(
+    config: Dict[str, Any],
+    logger: Any,
+    *,
+    check: StartupRestoreCheck,
+) -> ColdSystemRestoreRecoveryApp:
+    from .workbench_system_restore import make_workbench_system_restore_recovery_app
+
+    host_config = {
+        **config,
+        "WORKBENCH_SYSTEM_JOURNAL_DIR": check.journal_dir,
+        "WORKBENCH_RUN_RUNTIME_REASON": RECOVERY,
+    }
+    wsgi_app = make_workbench_system_restore_recovery_app(
+        check.database_path, check.journal_dir, logger, job_ref=check.job_ref
+    )
+    return ColdSystemRestoreRecoveryApp(
+        config=host_config,
+        logger=logger,
+        wsgi_app=wsgi_app,
+    )
+
+
+def prepare_system_restore_startup(app, *, startup_check: StartupRestoreCheck) -> bool:
+    """Run before templates, schema or any database connection."""
+    app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"] = startup_check.journal_dir
+    if startup_check.recovery_required:
+        configure_system_restore_recovery(app, job_ref=startup_check.job_ref)
         return True
+    app.extensions["workbench_startup_maintenance_verified"] = True
     return False
 
 
-def configure_system_restore_recovery(app):
+def configure_system_restore_recovery(app, *, job_ref):
     from .workbench_system_restore import make_workbench_system_restore_recovery_app
 
     app.config.update(WORKBENCH_RUN_JOBS_ENABLED=False, WORKBENCH_CANDIDATE_ADOPTION_ENABLED=False,
                       WORKBENCH_CALIBRATION_ADOPTION_ENABLED=False, WORKBENCH_RUN_RUNTIME_REASON=RECOVERY)
-    app.extensions.pop("workbench_run_dispatcher", None)
-    app.extensions.pop("workbench_system_restore_guard", None)
+    app.extensions.pop(RUN_DISPATCHER_EXTENSION, None)
     app.extensions[RECOVERY] = True
     app.wsgi_app = make_workbench_system_restore_recovery_app(
-        app.config["DATABASE_PATH"], app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], app.logger)
-
-
-class RecoveryLockProof(RunRuntimeLockProof):
-    def _require_database(self):
-        # Recovery must work even when an interrupted copy left no DB file.
-        # Both original lock files still undergo the full parent ownership proof.
-        if self.db_path != os.path.normcase(os.path.realpath(self.db_path)):
-            raise RunRuntimeOwnershipError("recovery_database_aliased")
+        app.config["DATABASE_PATH"], app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], app.logger, job_ref=job_ref)
 
 
 class WorkbenchSystemRestoreRecoveryHost:
     def __init__(self, app, runtime_lock):
-        self.app = app
-        self.db_path = normalize_runtime_db_path(app.config["DATABASE_PATH"])
-        self.proof = RecoveryLockProof(self.db_path, runtime_lock)
-        self.ready = False
+        self.db_path = verify_runtime_lock_ownership(app.config["DATABASE_PATH"], runtime_lock)
 
     def shutdown(self, wait=True):
         # No worker or DB exists here. The owning server joins its HTTP handlers

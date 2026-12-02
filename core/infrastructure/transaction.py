@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 from contextlib import contextmanager
-from typing import Dict, Optional
+from typing import Dict, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +69,8 @@ def _savepoint_name(conn, depth: int) -> str:
     return f"aps_tx_{id(conn)}_{depth}"
 
 
-def _begin_scope(conn, depth: int, owns_tx: bool, begin_sql: str = "BEGIN") -> Optional[str]:
-    if depth == 1 and owns_tx:
+def _begin_scope(conn, depth: int, owns_tx: bool, begin_sql: str) -> Optional[str]:
+    if owns_tx:
         # 最外层且由我们负责事务边界：必须显式 BEGIN，避免最外层 SAVEPOINT 在 RELEASE 后已提交，
         # 导致后续 commit() 再失败时来不及回滚。
         conn.execute(begin_sql)
@@ -82,33 +82,24 @@ def _begin_scope(conn, depth: int, owns_tx: bool, begin_sql: str = "BEGIN") -> O
 
 
 def _rollback_savepoint(conn, sp_name: str) -> None:
+    """只标出失败的是哪一步；回滚失败由 ``_transaction_scope`` 统一包装并记录一次。"""
     try:
         conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
     except Exception as e:
-        logger.error(f"SAVEPOINT 回滚失败：{e}")
         raise RuntimeError(f"SAVEPOINT 回滚失败：{e}") from e
     try:
         conn.execute(f"RELEASE SAVEPOINT {sp_name}")
     except Exception as e:
-        logger.error(f"SAVEPOINT 释放失败（回滚路径）：{e}")
         raise RuntimeError(f"SAVEPOINT 释放失败（回滚路径）：{e}") from e
 
 
-def _rollback_outer_transaction(conn) -> None:
-    try:
+def _rollback_scope(conn, sp_name: Optional[str]) -> None:
+    if sp_name is None:
+        # 本层开启的最外层事务：整体结束，避免悬挂在半事务状态。
         conn.rollback()
-    except Exception as exc:
-        logger.error(f"事务回滚失败，连接状态不可信：{exc}")
-        raise RuntimeError("事务回滚失败，连接状态不可信") from exc
-
-
-def _rollback_scope(conn, depth: int, owns_tx: bool, sp_name: Optional[str]) -> None:
-    if sp_name is not None:
+    else:
         # 回滚到本层 savepoint（不影响外层）
         _rollback_savepoint(conn, sp_name)
-    elif depth == 1 and owns_tx:
-        # 最外层且由我们启动的事务：结束事务（避免悬挂在半事务状态）
-        _rollback_outer_transaction(conn)
 
 
 def _release_savepoint(conn, sp_name: str) -> None:
@@ -135,7 +126,7 @@ def _commit_outer_transaction(conn) -> None:
         conn.commit()
     except Exception as e:
         try:
-            _rollback_outer_transaction(conn)
+            conn.rollback()
         except Exception as rollback_exc:
             logger.error(f"事务提交失败，且回滚失败；连接状态不可信：commit={e}; rollback={rollback_exc}")
             raise RuntimeError("事务提交失败，且回滚失败；连接状态不可信") from e
@@ -143,53 +134,39 @@ def _commit_outer_transaction(conn) -> None:
         raise
 
 
-def _commit_scope(conn, depth: int, owns_tx: bool, sp_name: Optional[str]) -> None:
-    if sp_name is not None:
+def _commit_scope(conn, sp_name: Optional[str]) -> None:
+    if sp_name is None:
+        _commit_outer_transaction(conn)
+    else:
         # 正常路径：释放本层 savepoint
         _release_savepoint(conn, sp_name)
-    elif depth == 1 and owns_tx:
-        _commit_outer_transaction(conn)
-
-
-def _block_commit_if_poisoned(conn, depth: int, owns_tx: bool, sp_name: Optional[str]) -> None:
-    reason = _poison_reason(conn)
-    if reason is None:
-        return
-    try:
-        _rollback_scope(conn, depth, owns_tx, sp_name)
-    except Exception as rollback_exc:
-        logger.error(f"事务状态不可信后的回滚也失败：{rollback_exc}")
-    raise RuntimeError(f"事务状态不可信，已阻止提交：{reason}") from reason
 
 
 @contextmanager
-def _transaction_scope(conn, begin_sql: str = "BEGIN"):
+def _transaction_scope(conn, begin_sql: str) -> Iterator[None]:
     depth = _inc_depth(conn)
-    sp_name = None
     try:
-        owns_tx = _owns_transaction(conn, depth)
-        sp_name = _begin_scope(conn, depth, owns_tx, begin_sql=begin_sql)
-
+        sp_name = _begin_scope(conn, depth, _owns_transaction(conn, depth), begin_sql)
         try:
-            yield conn
+            yield
+            reason = _poison_reason(conn)
+            if reason is not None:
+                raise RuntimeError(f"事务状态不可信，已阻止提交：{reason}") from reason
         except BaseException as e:
             try:
-                _rollback_scope(conn, depth, owns_tx, sp_name)
+                _rollback_scope(conn, sp_name)
             except Exception as rollback_exc:
                 _mark_poisoned(conn, rollback_exc)
-                logger.error(f"事务回滚失败，事务状态不可信：原始异常={e}; 回滚异常={rollback_exc}")
+                logger.error(f"事务回滚失败，连接状态不可信：原始异常={e}; 回滚异常={rollback_exc}")
                 raise RuntimeError("事务回滚失败，连接状态不可信") from rollback_exc
             # 回滚成功只把原异常交还调用方；它由真正处理它的边界记一次（接口 5xx、后台作业、启动失败），
             # 业务拒绝（4xx）不当错误记录。
             raise
-        else:
-            _block_commit_if_poisoned(conn, depth, owns_tx, sp_name)
-            try:
-                _commit_scope(conn, depth, owns_tx, sp_name)
-            except Exception as commit_exc:
-                _mark_poisoned(conn, commit_exc)
-                raise
-            logger.debug("事务提交成功")
+        try:
+            _commit_scope(conn, sp_name)
+        except Exception as commit_exc:
+            _mark_poisoned(conn, commit_exc)
+            raise
     finally:
         if depth <= 1:
             _clear_poison(conn)
@@ -213,6 +190,9 @@ class TransactionManager:
         - 外层失败：整体回滚。
         - 若进入本上下文前连接已处于事务中（conn.in_transaction=True），则不在外层自动 commit/rollback，
           仅负责本层 SAVEPOINT 的 release/rollback（由外层事务边界负责提交/回滚）。
+        - 内层回滚失败会把连接标成不可信：外层不再提交，改为整体回滚并报错；这次回滚也失败时报回滚失败，
+          异常链依次保留回滚异常、阻止提交的原因和最初的不可信原因。
+        - ``BEGIN``/``COMMIT`` 的 SQLite 原生异常（如锁忙）原样抛出，调用方据此判断能否重试。
         """
         begin_sql = "BEGIN IMMEDIATE" if begin_immediate else "BEGIN"
-        return _transaction_scope(self.conn, begin_sql=begin_sql)
+        return _transaction_scope(self.conn, begin_sql)

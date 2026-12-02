@@ -64,15 +64,6 @@ class WorkbenchDashboardRepository:
                 "_identity": identity,
             }
 
-    def has_item(self, item_ref):
-        return (
-            self.conn.execute(
-                "SELECT 1 FROM WorkbenchDashboardItems WHERE item_ref=?",
-                (item_ref,),
-            ).fetchone()
-            is not None
-        )
-
     def item_by_ref(self, item_ref):
         selected = rows(
             self.conn,
@@ -90,12 +81,6 @@ class WorkbenchDashboardRepository:
             limit=1,
         )
         return selected[0] if selected else None
-
-    def history_count(self, item_ref):
-        return self.conn.execute(
-            "SELECT COUNT(*) FROM WorkbenchDashboardHistory WHERE item_ref=?",
-            (item_ref,),
-        ).fetchone()[0]
 
     def history_rows(self, item_ref, size, offset):
         return rows(

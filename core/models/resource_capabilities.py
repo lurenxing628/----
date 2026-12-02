@@ -1,8 +1,29 @@
 """A work type can support two sources; each operation still chooses one."""
 
+from typing import AbstractSet, Optional
+
 
 def supports_source(category, source):
     return source in ("internal", "external") and category in (source, "both")
+
+
+def skills_are_declared(profile_flag: Optional[int], has_skill_rows: bool) -> bool:
+    """一个人的技能算不算已登记：登记过任何技能行，或档案明确声明过（哪怕声明的是空集）。``profile_flag`` 是
+    档案的 ``skills_declared``，没有档案行时为 ``None``。未登记的人资格按设备授权算。"""
+    return has_skill_rows or profile_flag == 1
+
+
+def has_work_type_qualification(
+    skills: Optional[AbstractSet[str]],
+    op_type_id: Optional[str],
+) -> bool:
+    """``skills`` is an operator's projected skill set (``None`` when undeclared)."""
+    return skills is None or op_type_id in skills
+
+
+def authorization_applies(skills: Optional[AbstractSet[str]], work_types: AbstractSet[str]) -> bool:
+    """这条既有授权是否算数：未声明技能（None）的人一律算；已声明的人要能做这台设备的某个工种。"""
+    return skills is None or bool(work_types & skills)
 
 
 def machine_type_index(machines, capabilities):
@@ -13,16 +34,10 @@ def machine_type_index(machines, capabilities):
     return result
 
 
-def supplier_capability_rows(suppliers, bindings, status=None):
-    """Supplier work-type bindings (WorkbenchSupplierOpTypes) joined with the current supplier rows."""
-    by_id = {row["supplier_id"]: row for row in suppliers}
-    result = []
-    for supplier_id, op_type_id in sorted({(row["supplier_id"], row["op_type_id"]) for row in bindings}):
-        supplier = by_id.get(supplier_id)
-        if status is not None and supplier is not None and supplier["status"] != status:
-            continue
-        result.append({"supplier_id": supplier_id, "op_type_id": op_type_id,
-                       "default_days": supplier["default_days"] if supplier else None,
-                       "status": supplier["status"] if supplier else None,
-                       "missing_supplier": supplier is None})
-    return result
+def active_capability_pairs(suppliers, bindings):
+    """The (supplier, work type) pairs of the bindings (WorkbenchSupplierOpTypes) whose supplier row among
+    ``suppliers`` is active: a supplier's capability for source confirmations, default segments, supplier suggestions
+    and batch operation checks. Both tables are read in one snapshot, where the bindings' foreign key keeps the supplier
+    row each pair names."""
+    active = {row["supplier_id"] for row in suppliers if row["status"] == "active"}
+    return {(row["supplier_id"], row["op_type_id"]) for row in bindings if row["supplier_id"] in active}

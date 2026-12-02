@@ -6,17 +6,17 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
+from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.sort_strategies import WeightedParams
 from core.algorithm_contracts.types import OpForScheduleAlgo
-from core.errors import ValidationError
 from core.models.batch import Batch
 from core.models.enums import SortStrategy
 
 from .optimizer.candidate_profile import derive_grasp_ig_limits
 from .optimizer.config import resolve_optimizer_config
+from .optimizer.graph.candidates import PreparedDecisionFeatures
 from .optimizer.graph.ready import (
-    SharedGraphFeatures,
     build_graph_search_stages,
     prepare_shared_graph_features,
 )
@@ -36,12 +36,15 @@ from .schedule_shared_search import GoalView, open_shared_search
 if TYPE_CHECKING:
     from core.algorithms.greedy.scheduler import GreedyScheduler
 
+    from .schedule_graph_report import ScheduleGraphDispatchPreparation
+
 
 @dataclass
 class SharedOptimizationResult:
     archive: SharedScheduleArchive
     target_objectives: Tuple[str, ...]
     process_facts: Dict[str, Any]
+    preparation: ScheduleGraphDispatchPreparation
 
 
 def _business_neighborhoods(objective: str) -> Tuple[str, ...]:
@@ -91,9 +94,9 @@ def optimize_shared_schedule(
     *, scheduler: GreedyScheduler, algo_ops_to_schedule: List[OpForScheduleAlgo],
     batches: Dict[str, Batch], required_hours_by_op_id: Mapping[int, float], start_dt: datetime, end_date: date,
     downtime_map: Dict[str, List[Tuple[datetime, datetime]]], seed_results: List[Dict[str, Any]],
-    resource_pool: ResourcePool, version: int,
+    outside_occupancies: Tuple[ResourceOccupancy, ...], resource_pool: ResourcePool, version: int,
     readiness_gate_enabled: bool,
-    graph_prepare: Callable[[], Any], search_budget: SearchBudget,
+    graph_prepare: Callable[[], ScheduleGraphDispatchPreparation], search_budget: SearchBudget,
 ) -> SharedOptimizationResult:
     """Construct once, then rotate one action at a time over all target generators.
 
@@ -111,16 +114,12 @@ def optimize_shared_schedule(
 
     preparation = graph_prepare()
     graph_ready_context: Optional[Any] = preparation.graph_ready_context
-    graph_dispatch_mode_override: Optional[str] = preparation.graph_dispatch_mode_override
     piece = bool(graph_ready_context is not None and graph_ready_context.get("piece_scope"))
-    if any(op.piece_id is not None for op in algo_ops_to_schedule) and not piece:
-        raise ValidationError("分件排产需要真实工艺依赖图。", field="graph_ready_context")
-    ordinary_context = dict(cast(Dict[str, Any], graph_ready_context), score_enabled=False) if piece else None
-    forced_sgs = piece or graph_dispatch_mode_override == "sgs"
-    dispatch_modes = ["sgs"] if forced_sgs else config.dispatch_modes()
+    dispatch_modes = ["sgs"] if piece else config.dispatch_modes()
     session = open_shared_search(
         objective_name=config.objective_name, scheduler=scheduler, operations=algo_ops_to_schedule,
         batches=batches, required_hours_by_op_id=required_hours_by_op_id, seed_results=seeds,
+        outside_occupancies=outside_occupancies,
         downtime_map=downtime_map, resource_pool=resource_pool, graph_ready_context=graph_ready_context,
         start_dt=start_dt, end_date=end_date, readiness_gate_enabled=readiness_gate_enabled,
         clock=search_budget.clock, started_at=started_at, deadline=deadline,
@@ -138,7 +137,7 @@ def optimize_shared_schedule(
     primary = session.views[targets[0]]
     construction = MultiStartStage(cfg=cfg, keys=config.strategy_keys(), dispatch_modes=dispatch_modes,
         dispatch_rule_cfg=config.dispatch_rule, valid_dispatch_rules=list(config.valid_dispatch_rules),
-        objective_name=targets[0], build_order=build_order, graph_ready_context=ordinary_context,
+        objective_name=targets[0], build_order=build_order, graph_enabled=piece,
         state=primary.state, search_report_state=primary.report, decode_session=decode_session)
     primary.stages.append(construction)
     if not construction.available():
@@ -147,16 +146,12 @@ def optimize_shared_schedule(
     shared_budget.charge_preparation(targets[0], "preparation", preparation_finished_at - started_at)
     session.run_action(primary, construction, initial=True)
     initial_construction_count = construction.index
-    prepared_features: Optional[SharedGraphFeatures] = None
+    prepared_features: Optional[PreparedDecisionFeatures] = None
     feature_preparation_calls = 0
     graph_features_attempted = False
-    graph_enabled = (
-        cfg.graph_analysis_mode == "on"
-        and graph_ready_context is not None
-        and graph_ready_context.get("score_enabled") is not False
-    )
+    graph_enabled = graph_ready_context is not None
 
-    def prepare_graph_features() -> Optional[SharedGraphFeatures]:
+    def prepare_graph_features() -> Optional[PreparedDecisionFeatures]:
         nonlocal prepared_features, feature_preparation_calls, graph_features_attempted
         if graph_features_attempted:
             return prepared_features
@@ -263,7 +258,7 @@ def optimize_shared_schedule(
     }
     facts["unified_process"] = build_shared_process(session, runtime_ms=runtime_ms, stop_reason=stop_reason,
         decode_stats=decode_stats, budget_stats=budget_stats)
-    return SharedOptimizationResult(archive, targets, facts)
+    return SharedOptimizationResult(archive, targets, facts, preparation)
 
 
 __all__ = ["SharedOptimizationResult", "optimize_shared_schedule"]

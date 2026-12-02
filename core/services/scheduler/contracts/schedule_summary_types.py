@@ -3,13 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Set
 
 from core.algorithm_contracts.types import ScheduleResult, ScheduleSummary
 from core.models.batch import Batch
 from core.models.batch_operation import BatchOperation
 from core.models.enums import SortStrategy
 from core.models.schedule_config_runtime_snapshot import ScheduleConfigSnapshot
+from core.services.scheduler.run.freeze_window import FreezeWindowOutcome
 
 
 class SummaryMetrics(Protocol):
@@ -48,19 +49,16 @@ class SummaryBuildContext:
     algo_mode: str
     objective_name: str
     time_budget_seconds: int
-    best_score: Tuple[float, ...]
     best_metrics: SummaryMetrics
-    frozen_op_ids: Set[int]
     scheduled_op_ids: Set[int]
-    freeze_meta: Dict[str, Any]
+    freeze: FreezeWindowOutcome
     missing_internal_resource_op_ids: Set[int]
     t0: float
     readiness_gate_enabled: bool
-    algo_stats: Dict[str, Any]
+    fallback_counts: Dict[str, int]
     graph_analysis_public: Optional[Dict[str, Any]]
     graph_analysis_diagnostics: Optional[Dict[str, Any]]
-    candidate_comparison_public: Optional[Dict[str, Any]]
-    execution_snapshot_revision: Optional[str]
+    candidate_comparison_public: Dict[str, Any]
     execution_snapshot_op_ids: List[int]
     execution_snapshot_op_count: int
 
@@ -81,6 +79,3 @@ class RuntimeState:
 class AlgorithmSummaryState:
     ctx: SummaryBuildContext
     hard_constraints: List[str]
-    freeze_state: Dict[str, Any]
-    frozen_batch_ids: List[str]
-    fallback_counts: Dict[str, int]

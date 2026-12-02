@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from datetime import datetime
 from statistics import median
 
 from core.models.hours import public_hours, sum_hours
@@ -32,15 +33,17 @@ def _deviation_summary(operations):
             "finish_sample": len(deviations), "tolerance_minutes": 10}
 
 
-def summary(operations, records):
+def summary(operations, reports):
+    """``reports`` 是这些工序的全部有效报工（原报工，或每笔恰产一行、工时原样的逐次报工展示行）：逐次报工数与工时合计
+    （未知工时、已知小计）都按它算。资源分组行排除外协、可见页只是一段，都不能代替它。"""
     return {"operations": len(operations),
-            "production_reports": len(records),
+            "production_reports": len(reports),
             **_completion_summary(operations), **_deviation_summary(operations),
             "unclosed_due": sum(row["unclosed"] for row in operations),
             "late_open": sum(row["late_open"] for row in operations), "finish_late": sum(row["finish_late"] for row in operations),
             "unreported": sum(row["execution_state"] == "unreported" for row in operations),
             "reported_operations": sum(row["production_report_count"] > 0 for row in operations),
-            **hour_fields(records)}
+            **hour_fields(reports)}
 
 
 def resource_rows(records, kind):
@@ -59,18 +62,19 @@ def resource_rows(records, kind):
              **hour_fields(events_by_key[key])} for key, group in groups.items()]
 
 
-def _trend(operations, as_of):
+def _trend(operations, as_of: datetime):
+    cutoff_day = as_of.date().isoformat()
     planned = Counter(row["planned_end"][:10] for row in operations if row["planned_end"])
     actual = Counter(row["confirmed_finish"][:10] for row in operations if row["confirmed_finish"])
     planned_count, actual_count, result = 0, 0, []
     for day in sorted(set(planned) | set(actual)):
         planned_count += planned[day]
         actual_count += actual[day]
-        result.append({"date": day, "planned": planned_count, "actual": actual_count if day <= as_of[:10] else None})
+        result.append({"date": day, "planned": planned_count, "actual": actual_count if day <= cutoff_day else None})
     return result
 
 
-def charts(operations, as_of):
+def charts(operations, as_of: datetime):
     completed = [row for row in operations if row["finish_deviation_minutes"] is not None]
     finish = [{"label": label, "count": sum(test(row["finish_deviation_minutes"]) for row in completed)} for label, test in (
         ("提前超过 10 分钟", lambda value: value < -10), ("按时（偏差不超过 10 分钟）", lambda value: -10 <= value <= 10),

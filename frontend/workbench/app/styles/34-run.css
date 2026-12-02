@@ -156,7 +156,7 @@
 .rc-gantt .plan-search{position:relative;display:block;flex:1;min-width:140px;max-width:280px}
 .rc-gantt .plan-search .ic{position:absolute;left:10px;top:50%;transform:translateY(-50%);pointer-events:none;display:flex}
 .run-candidate-workspace .rc-gantt .plan-search input{width:100%;padding-left:32px}
-.rc-gantt>.rc-heading,.rc-gantt>[data-candidate-change-unknown]{padding:5px 10px;font-size:var(--font-size-1)}
+.rc-gantt>.rc-heading{padding:5px 10px;font-size:var(--font-size-1)}
 .rc-gantt .rb-panel{padding:0 10px}
 .run-candidate-workspace .rc-expanded{position:fixed;inset:16px;z-index:var(--wb-z-modal);display:flex;flex-direction:column;padding:12px}
 .rc-expanded .rc-scroll{flex:1;min-height:0;max-height:none}
@@ -190,7 +190,7 @@
       .run-adoption-action .ra-notice{padding:10px var(--space-3);margin:var(--space-2) 0;border-left:3px solid var(--ui-warning);background:var(--ui-surface-muted);overflow-wrap:anywhere}
       .run-adoption-action .ra-records{padding-top:10px;color:var(--ui-info-muted);font-size:var(--font-size-1);overflow-wrap:anywhere}
       .run-adoption-action .ra-result{color:var(--ui-success-text);padding:10px 0}.run-adoption-action .ra-result p{color:var(--ui-info-muted);font-size:var(--font-size-1);margin:var(--space-1) 0}
-      .run-adoption-action button{white-space:normal;max-width:100%}.run-adoption-action .ra-inline{font-size:var(--font-size-1);color:var(--ui-info-muted);max-width:480px;overflow-wrap:anywhere}
+      .run-adoption-action button{white-space:normal;max-width:100%}
       @media(max-width:600px){.run-adoption-action .ra-body{padding:var(--space-3)}.run-adoption-action .ra-scope{grid-template-columns:1fr}.run-adoption-action .modal-f{padding:var(--space-3)}}
 
 /* SchedulingWorkspace.jsx */

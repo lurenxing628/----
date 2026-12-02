@@ -1,13 +1,13 @@
 """Retain exact process previews in memory; only confirmed commands write SQLite."""
 
-from core.models.workbench_process_file import INSTRUCTIONS, TEMPLATE_VERSION, public_columns
+from core.models.workbench_process_file import INSTRUCTIONS, public_columns
 from core.models.workbench_resource_action import public_action_row
 from core.shared.key_sets import keys_conform
 
 from .process_json import process_command_body
 from .request_json import rejecter
 from .resource_action_context import EXPIRED_MESSAGE
-from .write_context import preview_write_context, resolve_action_preview, retain_action_preview
+from .write_context import admit_action_preview, preview_write_context, retain_action_preview
 
 # 工艺文件导入和零件批量删除出了预检结果后，弹窗里的预检按钮都改叫「重新预检」；这里的提示都在那之后出现。
 PREVIEW_SCOPE = "workbench-process-action-preview-v1"
@@ -22,12 +22,12 @@ def action_preview(preview, command, *, kind=None, extra):
     if rejected:
         context["capabilities"][command] = False
         context["blocked_reasons"] = [{"action": command, "code": "constraint_conflict", "message": "预检里有不能保存的行，工艺资料没有改动。请修好标红的行后点「重新预检」。"}]
-    result = {"preview_ref": ref, "expires_at": expiry, "operation": body["operation"], "commit_policy": "atomic",
+    result = {"preview_ref": ref, "expires_at": expiry, "operation": body["operation"],
               "summary": body["summary"], "rows": [public_action_row(row) for row in body["rows"]],
               "can_confirm": not rejected, "write_context": context,
               "columns": public_columns(kind or "route"), "scope": body["request"]["scope"]}
     if kind is not None:
-        result.update(kind=kind, template_version=TEMPLATE_VERSION, instructions=INSTRUCTIONS[kind])
+        result.update(kind=kind, instructions=INSTRUCTIONS[kind])
         result.update({key: body["request"][key] for key in ("format", "mode")})
     result.update(extra)
     return result
@@ -45,6 +45,6 @@ def confirmed_body(input_keys):
     return body
 
 
-def checked_preview(ref, operation, write_token):
-    return resolve_action_preview(PREVIEW_SCOPE, ref, operation, write_token, expired_message=EXPIRED_MESSAGE,
-                                  mismatch_message="预检结果和这次工艺操作对不上，工艺资料没有改动。请点「重新预检」。")
+def admit_preview(ref, operation, write_token):
+    return admit_action_preview(PREVIEW_SCOPE, ref, operation, write_token, expired_message=EXPIRED_MESSAGE,
+                                mismatch_message="预检结果和这次工艺操作对不上，工艺资料没有改动。请点「重新预检」。")

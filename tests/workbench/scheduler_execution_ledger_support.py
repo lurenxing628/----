@@ -14,10 +14,10 @@ def plan_rows(conn, version):
 def read_facts(conn, version=1):
     """The guard's read: one formal plan's facts with that plan's ledger projections supplied, as the run input does."""
     rows = plan_rows(conn, version)
-    refs = WorkbenchPlanIdentityRepository(conn).get_operation_refs(row["op_id"] for row in rows)
+    refs = WorkbenchPlanIdentityRepository(conn).operation_refs_by_ids(row["op_id"] for row in rows)
     reader = ExecutionLedgerReader(conn, current_plan_provider=current_execution_plan)
     with reader.read_snapshot() as scope:
-        projections = reader.project_operations(scope, sorted({refs[row["op_id"]] for row in rows}))
+        projections = reader.project_operation_map(scope, sorted({refs[row["op_id"]] for row in rows}))
         return ExecutionFactProvider(ledger=scope).facts_by_op_id_for_plan_rows(
             rows, execution_projections=projections
         )

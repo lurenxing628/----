@@ -15,7 +15,7 @@ def entry_features(search: Any, entry: Any) -> Dict[str, Any]:
         for op_id in search.parent.order:
             row = rows[op_id]
             starts[op_id] = (row.start_time - search.start_dt).total_seconds() / 3600.0
-            machines[op_id] = row.machine_id or ""
+            machines[op_id] = (row.machine_id or "") if row.end_time > row.start_time else ""
         by_start = tuple(sorted(entry.order, key=starts.__getitem__))
         loaded = [op_id for op_id in entry.order if machines[op_id]]
         grouped: Dict[str, List[int]] = {}

@@ -8,17 +8,28 @@ workbook even when a caller rejects the header or stops at its row limit.
 
 import csv
 from dataclasses import dataclass
+from datetime import date, datetime, time
 from io import BytesIO, StringIO
-from typing import Any
+from typing import Any, Tuple
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from core.errors import ValidationError
-from core.services.common.excel_cell_values import cell_value, is_formula_or_error
+from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_table_descriptor import DEFAULT_IMPORT_BYTE_LIMIT
+from core.services.common.excel_cell_values import (
+    ExcelCellDecodeError,
+    cell_number_format,
+    cell_value,
+    is_formula_or_error,
+    open_readonly_xlsx_workbook,
+    xlsx_read_errors,
+)
 from core.services.workbench.facts.process_file_xml import check_sheet_order
 
 XLSX_EXPANDED_BYTE_LIMIT = 64 * 1024 * 1024
 _WORKBOOK_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+csv.field_size_limit(max(csv.field_size_limit(), DEFAULT_IMPORT_BYTE_LIMIT))
 
 
 @dataclass(frozen=True)
@@ -38,6 +49,21 @@ DEFAULT_READ_MESSAGES = FileReadMessages(
     xlsx_read="这个 XLSX 打不开，没有导入。请确认文件完整后重新上传。",
     xlsx_cell="这个格子是公式或者显示为错误值，没有导入。请改成纯文本后重新上传。",
 )
+
+
+def has_extra_columns(values, errors, header_count: int) -> bool:
+    """数据行在表头范围之外是否还有非空单元格或格级错误（公式、错误值、超界/非法日期时间）。"""
+    return any(v is not None and v != "" for v in values[header_count:]) or any(
+        index >= header_count for index in errors
+    )
+
+
+def _cell_decode_message(exc: ExcelCellDecodeError) -> str:
+    if exc.reason == "weekday_or_era":
+        return "这个格子只显示星期或纪元，没有导入。请改成完整的日期或时刻格式后重新上传。"
+    if exc.reason == "invalid_serial_date":
+        return f"日期格式单元格的值“{exc.raw_value}”不是有效日期，请核对单元格格式与内容。"
+    return f"日期或时间格式单元格的值“{exc.raw_value}”超出有效范围，请核对单元格格式与内容。"
 
 
 def source_rows(content, fmt, state, *, error, messages=DEFAULT_READ_MESSAGES):
@@ -94,26 +120,59 @@ def _check_xlsx_package(content, error):
                     check_sheet_order(stream, error=error)
 
 
-def _xlsx_rows(content, state, error, messages):
-    import openpyxl
+def _read_raw_cell(cell: Any) -> Tuple[bool, Any, Any]:
+    """在 openpyxl 读取边界内提取原始值与生效数字格式，把惰性样式表的损坏隔离在文件读取层。"""
+    if is_formula_or_error(cell):
+        return True, cell.value, None
+    raw_value = cell.value
+    if isinstance(raw_value, (datetime, date, time)) or type(raw_value) in (int, float):
+        return False, raw_value, cell_number_format(cell)
+    return False, raw_value, None
 
+
+def _xlsx_rows(content, state, error, messages):
+    read_errors = xlsx_read_errors()
     wb: Any = None
     try:
-        _check_xlsx_package(content, error)
-        wb = openpyxl.load_workbook(BytesIO(content), read_only=True, data_only=False, keep_links=False)
-        if not wb.worksheets:
-            raise error(messages.xlsx_empty)
-        # Templates include an instruction sheet; import only their data sheet.
-        state["sheets"] = len(wb.worksheets)
-        ws = wb.worksheets[0]
-        ws.reset_dimensions()
-        for number, cells in enumerate(ws.iter_rows(), 1):
-            errors = {index: messages.xlsx_cell for index, cell in enumerate(cells) if is_formula_or_error(cell)}
-            yield number, [cell_value(cell) for cell in cells], errors
-    except ValidationError:
-        raise
-    except Exception as exc:
-        raise error(messages.xlsx_read) from exc
+        try:
+            _check_xlsx_package(content, error)
+            wb = open_readonly_xlsx_workbook(content)
+            if not wb.worksheets:
+                raise error(messages.xlsx_empty)
+            # Templates include an instruction sheet; import only their data sheet.
+            state["sheets"] = len(wb.worksheets)
+            ws = wb.worksheets[0]
+            ws.reset_dimensions()
+            epoch = wb.epoch
+            row_iter = ws.iter_rows()
+        except (ValidationError, WorkbenchCommandRejected):
+            raise
+        except read_errors as exc:
+            raise error(messages.xlsx_read) from exc
+
+        number = 0
+        while True:
+            try:
+                cells = next(row_iter, None)
+                if cells is None:
+                    return
+                raw_cells = [_read_raw_cell(cell) for cell in cells]
+            except read_errors as exc:
+                raise error(messages.xlsx_read) from exc
+            number += 1
+            errors = {}
+            values = []
+            for index, (is_bad, raw_value, number_format) in enumerate(raw_cells):
+                if is_bad:
+                    errors[index] = messages.xlsx_cell
+                    values.append(raw_value)
+                else:
+                    try:
+                        values.append(cell_value(raw_value, number_format, epoch=epoch))
+                    except ExcelCellDecodeError as exc:
+                        errors[index] = _cell_decode_message(exc)
+                        values.append(None)
+            yield number, values, errors
     finally:
         if wb is not None:
             wb.close()

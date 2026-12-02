@@ -9,6 +9,8 @@ from core.models.hours import Hours
 _IMMUTABLE_SCALARS = frozenset((str, int, float, bool, bytes, type(None)))
 # The DTO classes below, mapped to (field names, one C-level reader for all of them). ``to_dict`` is the one
 # stored form of an execution snapshot: written at run admission and rebuilt for the adoption comparison.
+# The DTOs hold net execution facts only; a detail response adds report histories, voided reports and write
+# contexts to its own copy of this form.
 _DTO_FIELDS: Dict[type, Any] = {}
 
 
@@ -16,7 +18,7 @@ def _snapshot_value(value: Any) -> Any:
     # Python 3.8 asdict calls deepcopy for every immutable scalar. A ledger read
     # serializes thousands of projections several times for its existing size
     # guards and response; these scalars need no copying. Mutable children still
-    # receive independent snapshots, including report histories and write tokens.
+    # receive independent snapshots.
     # Plain dicts, plain lists and the DTOs here are built in one pass that takes
     # scalar children as they are; unsupported value types are rejected.
     kind = type(value)
@@ -51,8 +53,6 @@ class ProductionReport:
     actual_operator_ref: Optional[str]
     remark: str
     recorded_at: str
-    correction_history: List[Dict[str, Any]]
-    write_context: Dict[str, Any]
     revision_ref: str
     local_operator: str = ""
     declared_operator: str = ""
@@ -81,10 +81,7 @@ class ExecutionProjection:
     data_quality: str
     reports: List[ProductionReport] = field(default_factory=list)
     remaining_quantity: Optional[int] = None
-    remaining_plan: Optional[Dict[str, Any]] = None
     data_gaps: List[Dict[str, Any]] = field(default_factory=list)
-    write_context: Dict[str, Any] = field(default_factory=dict)
-    voided_reports: List[Dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_cache", {})

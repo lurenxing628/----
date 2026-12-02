@@ -100,13 +100,12 @@ def test_invalid_calendar_periods_reject_runtime_admission_without_polluting_cap
     conn.commit()
     with PreflightFacts.open(conn) as facts:
         with pytest.raises(StoredJsonCorrupt):
-            facts.calendar().policy_for_datetime(datetime(2026, 10, 14, 9), operator_id=None)
-        assert facts.capture.decoded_periods == {}
+            facts.calendar(frozenset()).policy_for_datetime(datetime(2026, 10, 14, 9), operator_id=None)
+        assert facts.capture.period_facts == {}
 
 
 def test_runtime_admission_and_calendar_engine_share_decoded_periods_once(schema_conn, monkeypatch):
     from core.models import calendar_periods
-    from core.services.scheduler.calendar import engine as engine_module
 
     conn = schema_conn
     shared_json = calendar_periods.encode_periods([{"start": "08:00", "end": "16:00", "day_offset": 0}])
@@ -118,40 +117,39 @@ def test_runtime_admission_and_calendar_engine_share_decoded_periods_once(schema
     conn.commit()
 
     decoded = []
-    real_decode = calendar_periods.decode_periods
+    real_decode = calendar_periods.decode_periods_with_bounds
 
     def counted_decode(raw):
         decoded.append(raw)
         return real_decode(raw)
 
-    for module in (calendar_periods, engine_module):
-        monkeypatch.setattr(module, "decode_periods", counted_decode)
+    monkeypatch.setattr(calendar_periods, "decode_periods_with_bounds", counted_decode)
 
     with PreflightFacts.open(conn) as facts:
         runtime_resource_inputs(facts)
-        first_policy = facts.calendar().policy_for_datetime(datetime(2026, 10, 14, 9), operator_id=None)
-        second_policy = facts.calendar().policy_for_datetime(datetime(2026, 10, 15, 9), operator_id=None)
+        first_policy = facts.calendar(frozenset()).policy_for_datetime(datetime(2026, 10, 14, 9), operator_id=None)
+        second_policy = facts.calendar(frozenset()).policy_for_datetime(datetime(2026, 10, 15, 9), operator_id=None)
         assert first_policy.hours == 8.0
         assert second_policy.hours == 8.0
     assert decoded.count(shared_json) == 1
 
 
-def test_padded_machine_downtime_stays_on_its_own_machine(schema_conn):
+def test_spaced_machine_downtime_stays_on_its_own_machine(schema_conn):
     conn = schema_conn
-    conn.executemany("INSERT INTO Machines(machine_id, name) VALUES (?, ?)", [(" M1 ", "padded"), ("M1", "plain")])
-    _insert_downtime(conn, " M1 ", datetime(2026, 10, 14, 9), datetime(2026, 10, 14, 10))
+    conn.executemany("INSERT INTO Machines(machine_id, name) VALUES (?, ?)", [("M 1", "spaced"), ("M1", "plain")])
+    _insert_downtime(conn, "M 1", datetime(2026, 10, 14, 9), datetime(2026, 10, 14, 10))
     conn.commit()
-    padded, plain = ({"op_id": op_id, "op_code": "OP" + str(op_id), "batch_id": "B1", "seq": op_id,
+    spaced, plain = ({"op_id": op_id, "op_code": "OP" + str(op_id), "batch_id": "B1", "seq": op_id,
                       "machine_id": mid, "operator_id": "O1", "start_time": START, "end_time": datetime(2026, 10, 14, 11),
                       "source": "internal", "op_type_name": "T", "op_type_id": "T1", "seed_source": "freeze_window"}
-                     for op_id, mid in ((1, " M1 "), (2, "M1")))
+                     for op_id, mid in ((1, "M 1"), (2, "M1")))
     stop = (datetime(2026, 10, 14, 9), datetime(2026, 10, 14, 10))
     with PreflightFacts.open(conn) as facts:
-        assert runtime_resource_inputs(facts).downtimes == {" M1 ": [stop]}
+        assert runtime_resource_inputs(facts).downtimes == {"M 1": [stop]}
         assert held_machine_downtimes([plain], facts=facts) == {"M1": []}
-        downtimes = held_machine_downtimes([padded, plain], facts=facts)
-    assert downtimes == {" M1 ": [stop], "M1": []}
-    assert downtime_overlap(padded, downtimes) == stop
+        downtimes = held_machine_downtimes([spaced, plain], facts=facts)
+    assert downtimes == {"M 1": [stop], "M1": []}
+    assert downtime_overlap(spaced, downtimes) == stop
     assert downtime_overlap(plain, downtimes) is None
 
 
@@ -183,16 +181,16 @@ def _seed_multi_work_type_pool(conn):
 def test_multi_work_type_pool_loads_qualifications_once_and_keeps_selection(schema_conn, monkeypatch):
     conn = schema_conn
     _seed_multi_work_type_pool(conn)
-    conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('OT_UNUSED','unused','external')")
+    conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('OT_UNUSED','unused','internal')")
     conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O_UNUSED','unused')")
     conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O_UNUSED','OT_UNUSED')")
     conn.commit()
     loads = []
     original = OperatorQualificationService.project_facts
 
-    def project(operator_ids, profiles, skills):
-        loads.append(list(operator_ids))
-        return original(operator_ids, profiles, skills)
+    def project(profiles, skills):
+        loads.append([row["operator_id"] for row in profiles])
+        return original(profiles, skills)
 
     monkeypatch.setattr(OperatorQualificationService, "project_facts", staticmethod(project))
     sql = []
@@ -224,20 +222,20 @@ def test_multi_work_type_pool_loads_qualifications_once_and_keeps_selection(sche
     )
 
 
-def test_padded_resource_identities_pass_preflight_and_candidate_input(run_case):
+def test_spaced_resource_identities_pass_preflight_and_candidate_input(run_case):
     conn = run_case.conn
-    conn.execute("INSERT INTO Machines(machine_id, name) VALUES (' M1 ', 'Padded lathe')")
-    conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES (' M1 ', 'T1')")
-    conn.execute("INSERT INTO Operators(operator_id, name) VALUES (' O1 ', 'Padded operator')")
-    conn.execute("INSERT INTO OperatorMachine(operator_id, machine_id) VALUES (' O1 ', ' M1 ')")
-    conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id, skills_declared) VALUES (' O1 ', 1)")
-    conn.execute("INSERT INTO OperatorSkill(operator_id, op_type_id) VALUES (' O1 ', 'T1')")
-    conn.execute("UPDATE BatchOperations SET machine_id=' M1 ', operator_id=' O1 ' WHERE id=?", (run_case.op_id,))
+    conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M 1', 'Spaced lathe')")
+    conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M 1', 'T1')")
+    conn.execute("INSERT INTO Operators(operator_id, name) VALUES ('O 1', 'Spaced operator')")
+    conn.execute("INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O 1', 'M 1')")
+    conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id, skills_declared) VALUES ('O 1', 1)")
+    conn.execute("INSERT INTO OperatorSkill(operator_id, op_type_id) VALUES ('O 1', 'T1')")
+    conn.execute("UPDATE BatchOperations SET machine_id='M 1', operator_id='O 1' WHERE id=?", (run_case.op_id,))
     conn.commit()
     assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
     fixed_settings = run_case.settings("B1", missing_resource_policy="exclude")
-    preflight_fixed, _ = PreflightService(conn).evaluate(fixed_settings, material_day=date.today().isoformat())
+    preflight_fixed = PreflightService(conn).evaluate_input(fixed_settings, material_day=date.today().isoformat()).data
     assert preflight_fixed["counts"]["ready_tasks"] == 1
     assert preflight_fixed["counts"]["blocked_tasks"] == 0
     assert preflight_fixed["blockers"] == []
@@ -245,15 +243,15 @@ def test_padded_resource_identities_pass_preflight_and_candidate_input(run_case)
     assert preflight_fixed["tasks"][0]["issues"] == []
 
     prepared_fixed = prepare_run_input(conn, fixed_settings, run_case.projections("B1"))
-    assert prepared_fixed.operations[0].machine_id == " M1 "
-    assert prepared_fixed.operations[0].operator_id == " O1 "
-    assert prepared_fixed.seeds.to_schedule[0].machine_id == " M1 "
-    assert prepared_fixed.seeds.to_schedule[0].operator_id == " O1 "
+    assert prepared_fixed.operations[0].machine_id == "M 1"
+    assert prepared_fixed.operations[0].operator_id == "O 1"
+    assert prepared_fixed.seeds.to_schedule[0].machine_id == "M 1"
+    assert prepared_fixed.seeds.to_schedule[0].operator_id == "O 1"
 
     conn.execute("UPDATE BatchOperations SET machine_id=NULL, operator_id=NULL WHERE id=?", (run_case.op_id,))
     conn.commit()
     auto_settings = run_case.settings("B1", missing_resource_policy="auto_assign")
-    preflight_auto, _ = PreflightService(conn).evaluate(auto_settings, material_day=date.today().isoformat())
+    preflight_auto = PreflightService(conn).evaluate_input(auto_settings, material_day=date.today().isoformat()).data
     assert preflight_auto["counts"]["auto_assign_required"] == 1
     assert preflight_auto["counts"]["eligible_tasks"] == 1
     assert preflight_auto["counts"]["blocked_tasks"] == 0
@@ -264,7 +262,7 @@ def test_padded_resource_identities_pass_preflight_and_candidate_input(run_case)
     with conn:
         pool = prepare_solver_resources(prepared_auto, prepare_solver_input(prepared_auto)).resource_pool
     assert pool.enabled
-    assert " M1 " in pool.machines_by_op_type["T1"]
-    assert pool.operators_by_machine[" M1 "] == (" O1 ",)
-    assert pool.machines_by_operator[" O1 "] == (" M1 ",)
-    assert (" O1 ", " M1 ") in pool.pair_rank
+    assert "M 1" in pool.machines_by_op_type["T1"]
+    assert pool.operators_by_machine["M 1"] == ("O 1",)
+    assert pool.machines_by_operator["O 1"] == ("M 1",)
+    assert ("O 1", "M 1") in pool.pair_rank

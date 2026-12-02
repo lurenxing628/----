@@ -1,6 +1,6 @@
 """Live bounded resource reservation hints over prepared static eligibility claims."""
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Optional, Tuple
 
@@ -38,47 +38,46 @@ class ResourceDemand:
 
     def __init__(self, claims: Any) -> None:
         self.revision = 0
-        self._groups = {}  # type: Dict[Tuple[str, Optional[str]], Any]
-        self._by_id = {}  # type: Dict[Any, Any]
+        self._groups = defaultdict(deque)  # type: Dict[Tuple[str, Optional[str]], Any]
+        self._by_id = defaultdict(list)  # type: Dict[Any, Any]
         self._by_token = {}  # type: Dict[int, ResourceClaim]
-        self._by_batch = {}  # type: Dict[str, Any]
+        self._by_batch = defaultdict(set)  # type: Dict[str, Any]
         self._window_revision = -1
         self._window_tokens = set()
         self._window = ()
         self._blocking_counts = {}  # type: Dict[Tuple[str, str], int]
         for record in claims:
-            self._groups.setdefault(record.group, deque()).append(record)
-            self._by_id.setdefault(record.op_id, []).append(record)
+            self._groups[record.group].append(record)
+            self._by_id[record.op_id].append(record)
             self._by_token[record.token] = record
-            self._by_batch.setdefault(record.batch_id, set()).add(record.group)
+            self._by_batch[record.batch_id].add(record.group)
 
-    def comparison_is_neutral(self, op: OpForScheduleAlgo, first: Tuple[str, str], second: Tuple[str, str]) -> bool:
-        """Skip equal reservation hints before forming the tie-break score."""
+    def pair_penalties(
+        self, op: OpForScheduleAlgo, first: Tuple[str, str], second: Tuple[str, str],
+    ) -> Optional[Tuple[int, int]]:
+        """Score a tied resource pair once against the current decode window; None when neutral or untracked."""
         current = self._by_token.get(id(op))
         if current is None:
-            return True
+            return None
         self._refresh_window()
-        return self._score(current, *first) == self._score(current, *second)
+        first_score = self._score(current, *first)
+        second_score = self._score(current, *second)
+        if first_score == second_score:
+            return None
+        return first_score, second_score
 
-    def penalties(self, op: OpForScheduleAlgo, pairs: Tuple[Tuple[str, str], ...]) -> Tuple[float, ...]:
-        """Compare tied pairs against the current decode window."""
-        current = self._by_token.get(id(op))
-        if current is None:
-            return tuple(0.0 for _ in pairs)
-        self._refresh_window()
-        return tuple(self._score(current, mid, oid) for mid, oid in pairs)
-
-    def _score(self, current: ResourceClaim, machine_id: str, operator_id: str) -> float:
+    def _score(self, current: ResourceClaim, machine_id: str, operator_id: str) -> int:
         # Losing some alternatives is not the same as blocking a ready head.
         # Count only heads whose every qualified pair conflicts with this pair.
         # This remains a bounded, local hint; it predicts no global due-date gain.
         pair = (machine_id, operator_id)
-        if pair not in self._blocking_counts:
-            self._blocking_counts[pair] = sum(record.blocks_all_pairs(machine_id, operator_id) for record in self._window)
-        count = self._blocking_counts[pair]
+        count = self._blocking_counts.get(pair)
+        if count is None:
+            count = sum(record.blocks_all_pairs(machine_id, operator_id) for record in self._window)
+            self._blocking_counts[pair] = count
         if current.token in self._window_tokens:
             count -= int(current.blocks_all_pairs(machine_id, operator_id))
-        return float(count)
+        return count
 
     def complete(self, op_id: int) -> None:
         records = self._by_id.pop(op_id, ())

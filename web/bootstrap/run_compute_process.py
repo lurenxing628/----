@@ -12,7 +12,6 @@ import threading
 from pathlib import Path
 
 from core.errors import AppError, ErrorCode
-from core.infrastructure.connection_guards import query_only
 from core.infrastructure.snapshot_connection import backup_to_file, open_readonly_immutable
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_compute import CandidateRunInputError
@@ -59,15 +58,15 @@ def _raise_remote(error):
     raise RuntimeError("Candidate child failed: " + error[1] + ": " + error[2])
 
 
-def _compute_child(snapshot_path, row, admission, sender, control):
+def _compute_child(snapshot_path, row, sender, control):
     threading.Thread(target=_parent_watchdog, args=(control,), daemon=True).start()
     try:
         from core.services.workbench.run.worker import compute_owned_snapshot
 
         # Only this owned, consistent copy enters the child. The production path,
         # host runtime locks, the parent's writable connection and its clock are not passed.
-        with open_readonly_immutable(snapshot_path) as snapshot, query_only(snapshot):
-            result = compute_owned_snapshot(snapshot, row, admission)
+        with open_readonly_immutable(snapshot_path) as snapshot:
+            result = compute_owned_snapshot(snapshot, row)
         sender.send(("result", result))
     except Exception as exc:
         sender.send(("error", _error_message(exc)))
@@ -95,7 +94,7 @@ def _receive(process, receiver):
         return message[1]
 
 
-def run_compute_in_process(source, row, *, admission):
+def run_compute_in_process(source, row):
     if source.in_transaction:
         raise RuntimeError("Candidate process snapshot requires no active transaction")
     # TemporaryDirectory owns this fresh directory; nothing supplied by HTTP is
@@ -107,7 +106,7 @@ def run_compute_in_process(source, row, *, admission):
         receiver, sender = context.Pipe(duplex=False)
         child_control, parent_control = context.Pipe(duplex=False)
         process = context.Process(target=_compute_child,
-            args=(path, row, admission, sender, child_control), name="aps-candidate-compute", daemon=True)
+            args=(path, row, sender, child_control), name="aps-candidate-compute", daemon=True)
         try:
             process.start()
             _LOGGER.info("Candidate read-only computation started: run_ref=%s child_pid=%s", row["run_ref"], process.pid)

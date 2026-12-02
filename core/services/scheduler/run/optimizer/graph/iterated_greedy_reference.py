@@ -46,7 +46,12 @@ def seed_solution_pool(search: Any) -> None:
 
 def activate_entry(search: Any, entry: PoolEntry) -> None:
     """Make the entry the walk's parent."""
-    parent = replace(search.parent, order=entry.order, batch_order=entry.batch_order, inherited=entry.resource_overrides)
+    parent = replace(
+        search.parent,
+        order=entry.order,
+        batch_order=entry.batch_order,
+        inherited=entry.resource_overrides,
+    )
     search._set_parent(parent, entry.profile or search.profile)
 
 

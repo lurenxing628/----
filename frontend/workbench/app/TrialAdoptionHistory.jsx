@@ -9,11 +9,10 @@ import { useQuery } from './shared/session/query.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { failure } from './shared/contract/kit.js';
 
-const labels = { all: '全部采用', current: WorkbenchTerms.current_official, historical: WorkbenchTerms.historical_official, unavailable: '计划不可用' };
-const text = value => value === null ? '暂无数据' : value;
+const labels = { all: '全部采用', current: WorkbenchTerms.current_official, historical: WorkbenchTerms.historical_official };
 function Evidence({ item, source }) {
   return <details className="wb-ref"><summary>来源与编号</summary><dl className="tah-refs">
-    <dt>原来源</dt><dd>{U.sourceLabel(source.base_identity)}<br />{Object.values(source.base)[0]}</dd>
+    <dt>原来源</dt><dd>{WorkbenchTerms.trial_source_label(source.base_identity)}<br />{Object.values(source.base)[0]}</dd>
     <dt>当时的正式计划</dt><dd>{source.baseline.plan_ref ? '第 ' + source.baseline.version + ' 版 · ' + source.baseline.plan_ref : '当时还没有正式计划'}</dd>
     <dt>试调方案编号</dt><dd>{source.scenario_ref}</dd><dt>试调草稿编号</dt><dd>{source.draft_ref}</dd>
     <dt>保存来源</dt><dd>{source.saved_by} · {U.timeLabel(source.saved_at)}</dd><dt>保存操作编号</dt><dd>{source.save_request_key}</dd>
@@ -57,16 +56,18 @@ function History({ data }) {
       {!d.items.length && <p className="tt-empty" role="status">{d.total_adoptions ? '当前筛选没有采用记录。' : '这个试调方案还没有正式采用记录。'}</p>}
       <ol className="tah-list">{d.items.map(item => <li key={item.receipt_ref} data-adoption-receipt={item.receipt_ref}>
         <div className="tah-head"><strong>正式计划第 {item.committed_plan.version} 版</strong><span className={'tah-state tah-' + item.current_state}>{labels[item.current_state]}</span>
-          <span>{item.committed_plan.row_count} 道工序</span><U.Button icon="arrow-right" disabled={item.current_state === 'unavailable'}
+          <span>{item.committed_plan.row_count} 道工序</span><U.Button icon="arrow-right"
             onClick={async () => { try { await S.openPlan(ref, item.committed_plan.plan_ref, navigate); } catch (error) { setError(error); } }}>查看正式计划</U.Button></div>
-        <p>采用人：{text(item.adoption.application_operator)} · 经办人：{text(item.adoption.declared_operator)}</p>
-        <p>采用原因：{text(item.adoption.reason)}</p><p className="tah-meta">{U.timeLabel(item.adoption.adopted_at)} · 当时的正式计划 {d.source.baseline.plan_ref ? '第 ' + d.source.baseline.version + ' 版' : '无'}</p>
-        {item.evidence_gaps.map((issue, index) => <p className="tah-gap" key={index}>{issue.message}</p>)}<Evidence item={item} source={d.source} />
+        <p>采用人：{item.adoption.application_operator} · 经办人：{item.adoption.declared_operator}</p>
+        <p>采用原因：{item.adoption.reason}</p><p className="tah-meta">{U.timeLabel(item.adoption.adopted_at)} · 当时的正式计划 {d.source.baseline.plan_ref ? '第 ' + d.source.baseline.version + ' 版' : '无'}</p>
+        <Evidence item={item} source={d.source} />
       </li>)}</ol><U.Pager label="采用记录" page={d.page} busy={read.loading} onPage={page => update({ page }, false)} /></>}
   </section>;
 }
-const TrialAdoptionHistory = function TrialAdoptionHistory({ data }) {
-  return data.scenario_ref ? <History key={data.scenario_ref} data={data} /> : <p className="tt-empty">当前是试调草稿，还没有已保存试调方案的采用记录。</p>;
+// adoptions 是本页确收采用的次数：每确收一次，宿主先让存下的查看状态丢弃旧读票（TrialAdoptionHistoryState.restart），
+// 这里随之重建，打开着的记录立即从第一页无票重读；页签收起时没有挂载，下次打开读到的也是新的。
+const TrialAdoptionHistory = function TrialAdoptionHistory({ data, adoptions }) {
+  return data.scenario_ref ? <History key={data.scenario_ref + ':' + adoptions} data={data} /> : <p className="tt-empty">当前是试调草稿，还没有已保存试调方案的采用记录。</p>;
 };
 export { TrialAdoptionHistory };
 export default TrialAdoptionHistory;

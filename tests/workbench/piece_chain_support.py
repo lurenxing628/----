@@ -48,7 +48,7 @@ def saved_trial(case, base, *, op_id=None):
     draft = create(case, {"base": base}, key="ef-piece-trial-create-0001")
     assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
     operation_ref = None if op_id is None else case.conn.execute(
-        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key=? AND active=1", (str(op_id),)).fetchone()[0]
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1", (str(op_id),)).fetchone()[0]
     index = len(draft["tasks"]) - 1 if op_id is None else next(
         index for index, row in enumerate(draft["tasks"])
         if row["operation_ref"] == operation_ref)

@@ -11,7 +11,7 @@ def _chain(size):
     refs = [f"OP{i:04d}" for i in range(size)]
     parents = {ref: refs[index - 1:index] if index else [] for index, ref in enumerate(refs)}
     children = {ref: refs[index + 1:index + 2] for index, ref in enumerate(refs)}
-    dependencies = ReportDependencies(SimpleNamespace(conn=None), [SimpleNamespace(operation_ref=ref) for ref in refs])
+    dependencies = ReportDependencies(SimpleNamespace(conn=None), {ref: SimpleNamespace(operation_ref=ref) for ref in refs})
     dependencies.routes["B"] = parents, children
     return dependencies, [{"batch_id": "B", "operation_ref": ref} for ref in refs]
 
@@ -51,9 +51,9 @@ def test_prefetch_preserves_merged_cycle_peers_and_shared_branch_dependencies():
     dependencies.cycles[cycle] = ["OP0001", "OP0002"]
     dependencies.sequences.update({"OP0001": 1, "OP0002": 2})
     requested = []
-    dependencies.projections = lambda refs: (requested.append(set(refs)), [])[1]
+    dependencies._load = requested.append
     dependencies.prepare([operations[1]])
-    assert requested == [set(row["operation_ref"] for row in operations)]
+    assert requested == [sorted(row["operation_ref"] for row in operations)]
     assert dependencies.relatives(operations[1], predecessors=True) == ["OP0000"]
     assert dependencies.relatives(operations[1]) == ["OP0003", "OP0004"]
 
@@ -75,16 +75,28 @@ def test_batch_preparation_computes_execution_change_once_per_operation(ledger_c
 
     monkeypatch.setattr(production_report_prepare, "execution_facts_changed", captured)
     monkeypatch.setattr(production_report_validation, "execution_facts_changed", unexpected)
+    task_op_refs = {
+        row[0]: row[1]
+        for row in case.conn.execute("SELECT task_ref, operation_ref FROM Schedule WHERE version=2").fetchall()
+    }
+
     with case.writer.ledger.read_snapshot() as ledger_scope:
-        prepared = case.writer.prepare_batch_in_scope(ledger_scope, [
-            {"action": "create", "ref": case.task(2, op), "payload": case.values(1)} for op in (case.op_id, second)])
-    assert len(calls) == len(set(calls)) == len(prepared.projections) == 2
+        prepared = case.writer.prepare_batch_in_scope(
+            ledger_scope,
+            [{"action": "create", "ref": case.task(2, op), "payload": case.values(1)} for op in (case.op_id, second)],
+            task_operation_refs=task_op_refs,
+            preloaded_by_number={},
+            supplement_targets=[None, None],
+            generated_report_nos=frozenset(),
+            parsed_times={},
+        )
+    assert len(prepared.appended) == len(calls) == len(set(calls)) == 2
 
 
 def test_batch_preparation_prefetches_operator_machine_authorizations_once(ledger_case, monkeypatch):
     import pytest
 
-    from core.services.workbench.execution.production_report_prepare import ReportBatchRejected
+    from core.models.workbench_command import WorkbenchCommandRejected
     from data.repositories.operator_machine_repo import OperatorMachineRepository
 
     case = ledger_case
@@ -104,20 +116,40 @@ def test_batch_preparation_prefetches_operator_machine_authorizations_once(ledge
     monkeypatch.setattr(OperatorMachineRepository, "list_simple_rows_for_operators", tracked_list)
     m1, m2 = case.ref("machine", "M1"), case.ref("machine", "M2")
     o1, o2 = case.ref("operator", "O1"), case.ref("operator", "O2")
+    task_op_refs = {
+        row[0]: row[1]
+        for row in case.conn.execute("SELECT task_ref, operation_ref FROM Schedule WHERE version=2").fetchall()
+    }
     with case.writer.ledger.read_snapshot() as ledger_scope:
-        prepared = case.writer.prepare_batch_in_scope(ledger_scope, [
-            {"action": "create", "ref": case.task(2, case.op_id), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o1)},
-            {"action": "create", "ref": case.task(2, second), "payload": case.values(1, actual_machine_ref=m2, actual_operator_ref=o1)},
-            {"action": "create", "ref": case.task(2, third), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o2)},
-        ])
+        prepared = case.writer.prepare_batch_in_scope(
+            ledger_scope,
+            [
+                {"action": "create", "ref": case.task(2, case.op_id), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o1)},
+                {"action": "create", "ref": case.task(2, second), "payload": case.values(1, actual_machine_ref=m2, actual_operator_ref=o1)},
+                {"action": "create", "ref": case.task(2, third), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o2)},
+            ],
+            task_operation_refs=task_op_refs,
+            preloaded_by_number={},
+            supplement_targets=[None, None, None],
+            generated_report_nos=frozenset(),
+            parsed_times={},
+        )
     assert len(prepared.appended) == 3
     assert batch_calls == [["O1", "O2"]]
 
     batch_calls.clear()
-    with pytest.raises(ReportBatchRejected) as rejected, case.writer.ledger.read_snapshot() as ledger_scope:
-        case.writer.prepare_batch_in_scope(ledger_scope, [
-            {"action": "create", "ref": case.task(2, case.op_id), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o1)},
-            {"action": "create", "ref": case.task(2, second), "payload": case.values(1, actual_machine_ref=m2, actual_operator_ref=o2)},
-        ])
+    with pytest.raises(WorkbenchCommandRejected) as rejected, case.writer.ledger.read_snapshot() as ledger_scope:
+        case.writer.prepare_batch_in_scope(
+            ledger_scope,
+            [
+                {"action": "create", "ref": case.task(2, case.op_id), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o1)},
+                {"action": "create", "ref": case.task(2, second), "payload": case.values(1, actual_machine_ref=m2, actual_operator_ref=o2)},
+            ],
+            task_operation_refs=task_op_refs,
+            preloaded_by_number={},
+            supplement_targets=[None, None],
+            generated_report_nos=frozenset(),
+            parsed_times={},
+        )
     assert rejected.value.code == "constraint_conflict" and rejected.value.row_number == 2
     assert batch_calls == [["O1", "O2"]]

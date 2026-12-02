@@ -17,13 +17,13 @@ const compiledMap = new Map(
   }).outputs.map(out => [out.path, out.code])
 );
 const context = vm.createContext({ window: {} });
-vm.runInContext(compiledMap.get('WorkbenchFormat.js'), context);
+vm.runInContext(compiledMap.get('WorkbenchFormat.js'), context, { filename: path.join(appDir, 'WorkbenchFormat.js') });
 const F = context.__wbRuntime.getModule('WorkbenchFormat.js').default;
 const invalid = action => assert.throws(action, error => error.name === 'TypeError');
 
 let formatterBuilds = 0;
 const countedContext = vm.createContext({ window: {}, Intl: { NumberFormat: class { constructor(...args) { formatterBuilds++; return new Intl.NumberFormat(...args); } } } });
-vm.runInContext(compiledMap.get('WorkbenchFormat.js'), countedContext);
+vm.runInContext(compiledMap.get('WorkbenchFormat.js'), countedContext, { filename: path.join(appDir, 'WorkbenchFormat.js') });
 const counted = countedContext.__wbRuntime.getModule('WorkbenchFormat.js').default;
 counted.number(1.25, { digits: 2 }); counted.hours(1.25, { digits: 2 }); counted.number(2.5, { digits: 2 });
 assert.equal(formatterBuilds, 1, 'Number and hours with the same options share their Intl formatter');
@@ -43,19 +43,48 @@ if (process.argv[2] === '--timezone') {
 } else {
   for (const empty of [null, undefined, '']) {
     for (const format of [F.date, F.dateTime, F.instant, F.number, F.integerText, F.percent, F.hours]) assert.equal(format(empty), '未知');
+    assert.deepEqual({ ...F.dateTimeWithTitle(empty) }, { text: '未知', title: '未知' });
   }
   assert.equal(F.date('2024-02-29'), '2024-02-29');
   assert.equal(F.date('2024-02-29T23:59:59.123456'), '2024-02-29');
   assert.equal(F.dateTime('2000-02-29T08:03', { seconds: true }), '2000-02-29 08:03:00');
-  assert.equal(F.dateTime('0001-01-01 00:00'), '0001-01-01 00:00');
+  assert.equal(F.dateTime('1900-01-01 00:00'), '1900-01-01 00:00');
   assert.equal(F.dateTime('2026-09-12T08:03:00.123456', { fractions: true }), '2026-09-12 08:03:00.123456');
   assert.equal(F.dateTime('2026-09-12T08:03:09.000001', { seconds: true, fractions: true }), '2026-09-12 08:03:09.000001');
   assert.equal(F.dateTime('2026-09-12T08:03:09', { seconds: true, fractions: true }), '2026-09-12 08:03:09');
+  assert.deepEqual(
+    { ...F.dateTimeWithTitle('2026-09-12T08:03:09.123456') },
+    { text: '2026-09-12 08:03', title: '2026-09-12 08:03:09.123456' }
+  );
+  assert.deepEqual(
+    { ...F.dateTimeWithTitle('2026-09-12T08:03:09.000000') },
+    { text: '2026-09-12 08:03', title: '2026-09-12 08:03:09' }
+  );
+  assert.deepEqual(
+    { ...F.dateTimeWithTitle('2026-09-12T08:03') },
+    { text: '2026-09-12 08:03', title: '2026-09-12 08:03:00' }
+  );
+  assert.equal(F.compactRange('2026-09-12T08:00:00', '2026-09-12T10:30:00'), '09-12 08:00 至 10:30');
+  assert.equal(F.compactRange('2026-09-12T08:00:00.100000', '2026-09-12T08:00:00.900000'), '09-12 08:00:00.100000 至 08:00:00.900000');
+  assert.equal(F.compactRange(null, '2026-09-12T10:30:00'), '未知 至 2026-09-12 10:30');
+  assert.deepEqual(
+    { ...F.rangeWithTitle('2026-12-31T23:30:00', '2027-01-01T01:15:00') },
+    { text: '2026-12-31 23:30 至 2027-01-01 01:15', title: '2026-12-31 23:30:00 至 2027-01-01 01:15:00' }
+  );
+  assert.deepEqual(
+    { ...F.rangeParts('2026-09-12T08:00:00.125000', '2026-09-12T10:30:00.625000') },
+    {
+      startExact: '2026-09-12 08:00:00.125000',
+      endExact: '2026-09-12 10:30:00.625000',
+      text: '09-12 08:00 至 10:30',
+      title: '2026-09-12 08:00:00.125000 至 2026-09-12 10:30:00.625000',
+    }
+  );
   invalid(() => F.dateTime('2026-09-12T08:03:09.123456\n', { fractions: true }));
   invalid(() => F.dateTime('2026-09-12T08:03:09', { fractions: 1 }));
   // The shared picker and both plan range forms retain exact factory-local microseconds.
   for (const name of ['CalendarContract.js', 'WorkbenchDatePickerModel.js'])
-    vm.runInContext(compiledMap.get(name), context);
+    vm.runInContext(compiledMap.get(name), context, { filename: path.join(appDir, name) });
   const picker = context.__wbRuntime.getModule('WorkbenchDatePickerModel.js'), precise = '2026-09-12T08:03:09.123456';
   assert.equal(picker.factoryTime('2026-09-12 08:03'), '2026-09-12T08:03:00');
   assert.equal(picker.factoryTime('2026-09-12 08:03:09.8'), '2026-09-12T08:03:09.800000');
@@ -76,7 +105,37 @@ if (process.argv[2] === '--timezone') {
   for (const value of ['2026-02-29', '1900-02-29', '2026-04-31', '2026-00-01', '2026-13-01', '2026-01-00',
     '0000-01-01', '2026-9-12', '2026/09/12', ' 2026-09-12', '2026-09-12 ', 0, false, {}, []]) invalid(() => F.date(value));
   for (const value of ['2026-09-12', '2026-09-12T24:00', '2026-09-12T08:60', '2026-09-12T08:00:60',
-    '2026-09-12T08:00:00Z', '2026-09-12T08:00:00+08:00', '2026-09-12T08:00:00.1234567', '2026-09-12T08:00.1']) invalid(() => F.dateTime(value));
+    '2026-09-12T08:00:00Z', '2026-09-12T08:00:00+08:00', '2026-09-12T08:00:00.1234567', '2026-09-12T08:00.1']) {
+    invalid(() => F.dateTime(value));
+    invalid(() => F.dateTimeWithTitle(value));
+  }
+  {
+    const parseCtx = vm.createContext({ window: {}, __partsExecs: 0 });
+    vm.runInContext(
+      'const origExec = RegExp.prototype.exec; RegExp.prototype.exec = function (s) { if (this.source.startsWith("^(\\\\d{4})")) globalThis.__partsExecs++; return origExec.call(this, s); };',
+      parseCtx
+    );
+    vm.runInContext(compiledMap.get('WorkbenchFormat.js'), parseCtx, { filename: path.join(appDir, 'WorkbenchFormat.js') });
+    const parseMod = parseCtx.__wbRuntime.getModule('WorkbenchFormat.js').default;
+    const singlePass = parseMod.dateTimeWithTitle('2026-09-12T08:03:09.123456');
+    assert.deepEqual({ ...singlePass }, { text: '2026-09-12 08:03', title: '2026-09-12 08:03:09.123456' });
+    assert.equal(parseCtx.__partsExecs, 1, 'R6-OD-32: dateTimeWithTitle parses timestamp parts once');
+    parseCtx.__partsExecs = 0;
+    const zeroParts = parseMod.rangeParts('2026-09-12T08:03:09.123456', '2026-09-12T08:03:09.123456');
+    assert.deepEqual(
+      { ...zeroParts },
+      {
+        startExact: '2026-09-12 08:03:09.123456',
+        endExact: '2026-09-12 08:03:09.123456',
+        text: '09-12 08:03 至 08:03',
+        title: '2026-09-12 08:03:09.123456 至 2026-09-12 08:03:09.123456',
+      }
+    );
+    assert.equal(parseCtx.__partsExecs, 1, 'R7-OD-20e: rangeParts formats zero-duration point instant once');
+    parseCtx.__partsExecs = 0;
+    assert.equal(parseMod.compactRange('2026-09-12T08:03:09.123456', '2026-09-12T08:03:09.123456'), '09-12 08:03 至 08:03');
+    assert.equal(parseCtx.__partsExecs, 1, 'R7-OD-20e: compactRange formats zero-duration point instant once');
+  }
   for (const value of ['2026-09-12T08:00:00', '2026-02-29T08:00:00Z', '2026-09-12T24:00:00Z',
     '2026-09-12T08:00:00+24:00', '2026-09-12T08:00:00+08:60', '2026-09-12 08:00:00Z', '2026-09-12T08:00Z', 0]) invalid(() => F.instant(value));
   invalid(() => F.dateTime('2026-09-12T08:00', { seconds: 1 }));

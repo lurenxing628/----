@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
                                   "workbench/scheduling_preferences_contract.cjs", "workbench/gantt_graph_contract.cjs",
                                   "workbench/decision_comparison_contract.cjs", "workbench/decision_resource_contract.cjs",
                                   "workbench/decision_preparation_contract.cjs", "workbench/decision_history_contract.cjs",
-                                  "workbench/system_source_contract.cjs", "workbench/storage_write_contract.cjs"))
+                                  "workbench/system_source_contract.cjs"))
 def test_shared_ui_node_contract(name):
     # 导航契约读后端唯一的受控导航声明，不在测试里另存一份。
     env = dict(os.environ, WORKBENCH_NAVIGATION_RULES=json.dumps(NAVIGATION_RULES))

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_command import WorkbenchCommandOutcome
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_material_file import (
     MaterialPreview,
@@ -29,19 +29,13 @@ from core.models.workbench_material_file import (
 )
 from data.repositories.workbench_material_file_repo import WorkbenchMaterialFileRepository
 
-from .service import WorkbenchMaterialService, material_action_policy
+from .service import PreparedMaterialChange, WorkbenchMaterialService, material_action_policy
 
 
-def full_material_snapshot(captured, identity):
-    material = captured["materials"].get(identity.entity_key)
-    if material is None:
-        raise WorkbenchCommandRejected("entity_not_found", "该物料已不存在，请刷新。", 404)
-    if (material["material_id"], material["ref"], material["revision"]) != (
-            identity.entity_key, identity.ref, identity.revision):
-        raise WorkbenchCommandRejected("stale_write", "物料和选中的记录对不上，请刷新后重新核对。")
+def full_material_snapshot(captured, identity: WorkbenchEntityIdentity):
     return {
         "identity": asdict(identity),
-        "material": material,
+        "material": captured["materials"][identity.entity_key],
         "requirements": captured["requirements"].get(identity.entity_key, []),
     }
 
@@ -60,38 +54,35 @@ class WorkbenchMaterialBulkService:
         return preview
 
     def _prepare_delete(self, request):
-        """The preview rows and, beside each, the typed identity its confirmation writes against."""
-        captured = self.repo.capture(refs=request["refs"])
-        planned = [self._delete_row(index, ref, captured) for index, ref in enumerate(request["refs"], 1)]
-        return MaterialPreview.build("material.bulk_delete", request, [row for row, _identity in planned]), planned
+        """The preview rows and, beside each, the prepared delete change its confirmation writes."""
+        captured = self.repo.capture_by_refs(request["refs"])
+        by_ref = {row["ref"]: row for row in captured["materials"].values()}
+        planned = [self._delete_row(index, ref, captured, by_ref) for index, ref in enumerate(request["refs"], 1)]
+        return MaterialPreview.build("material.bulk_delete", request, [row for row, _change in planned]), planned
 
-    def _delete_row(self, number, ref, captured):
+    def _delete_row(self, number, ref, captured, by_ref):
         row = preview_row(number, action="delete", normalized={})
         row["entity_ref"] = ref
-        raw = captured["identities"].get(ref)
-        identity = WorkbenchEntityIdentity.from_row(raw) if raw else None
-        if identity is None or identity.kind != "material" or not identity.active:
+        raw = by_ref.get(ref)
+        if raw is None:
             reject_row(row, "这条物料记录已失效，请重新选择。", field="entity_ref", code="entity_not_found")
             return row, None
+        identity = WorkbenchEntityIdentity(raw["ref"], "material", raw["material_id"], raw["revision"], True)
         row["business_code"] = identity.entity_key
         row["expected"] = full_material_snapshot(captured, identity)
         _, capabilities, blocked = material_action_policy(row["expected"]["material"]["requirement_count"])
         if not capabilities["material.delete"]:
             reject_row(row, blocked[0]["message"], field="entity_ref", code=blocked[0]["code"])
-        else:
-            row["result"] = "delete"
-        return row, identity
+            return row, None
+        row["result"] = "delete"
+        return row, PreparedMaterialChange("delete", identity, identity.entity_key, {})
 
     def confirm_delete(self, preview):
         if not self.conn.in_transaction:
             raise RuntimeError("批量删除必须在外层工作台写事务中执行。")
         current, planned = self._prepare_delete(preview.as_dict()["request"])
         preview.check_current(current)
-        prepared = [
-            self.adapter.prepare_checked("delete", row["input"], {**row["expected"], "identity": identity})
-            for row, identity in planned
-        ]
-        outcomes = self.adapter.apply_prepared_many(prepared)
+        outcomes = self.adapter.apply_prepared_many([change for _row, change in planned])
         results = [{"row": row["row"], "result": outcome.result, **outcome.data}
-                   for (row, _identity), outcome in zip(planned, outcomes)]
+                   for (row, _change), outcome in zip(planned, outcomes)]
         return WorkbenchCommandOutcome("committed", {"rows": results, "deleted_count": len(results)})

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlencode
 
+from core.shared.pagination import page_count
 from core.shared.strict_json import canonical_json
 from web.api_responses import query_payload
 from web.routes.workbench.read_context import unbound_snapshot
@@ -22,7 +23,7 @@ def _too_large(error):
 
 def _complete_tasks(client: SampleClient, path: str, document: dict, extra_query: Optional[dict] = None) -> dict:
     data = document["data"]
-    if data.get("tasks_complete") is not False:
+    if data["tasks_complete"]:
         return document
     total = data["task_count"]
     tasks = list(data["tasks"])
@@ -30,7 +31,7 @@ def _complete_tasks(client: SampleClient, path: str, document: dict, extra_query
     as_of = document["meta"]["as_of"]
     require(bool(token) and bool(as_of), "正式计划工作区缺少快照，无法分页拉齐完整工序。")
     size = 5000
-    pages = max(1, (total + size - 1) // size)
+    pages = page_count(total, size)
     tasks_path = path[:-len("/workspace")] + "/tasks"
     for page in range(2, pages + 1):
         page_query = {**(extra_query or {}), "snapshot_ref": token, "page": page, "size": size}

@@ -5,9 +5,8 @@ from typing import Optional, Tuple
 from core.algorithm_contracts.operation_effort import OperationEffort
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.models.batch import Batch
-from core.models.enums import MergeMode, OperationQuantityBasis, OperationSetupState, SourceType
-
-from .piece_input import operation_quantity
+from core.models.enums import MergeMode, OperationSetupState, SourceType
+from core.models.target_quantity import target_quantity
 
 
 def _requirement_parts_for_quantity(op: OpForScheduleAlgo, quantity: int) -> Tuple[float, float, float]:
@@ -22,39 +21,36 @@ def _requirement_parts_for_quantity(op: OpForScheduleAlgo, quantity: int) -> Tup
     return setup, processing, setup + processing
 
 
-def _quantity_basis(op: OpForScheduleAlgo) -> str:
-    return OperationQuantityBasis.BATCH.value if op.piece_id is None else OperationQuantityBasis.PIECE.value
-
-
 def internal_required_hours(op: OpForScheduleAlgo, batch: Batch) -> float:
     """An internal operation's required standard hours, as ``internal_operation_effort`` gives them."""
-    return _requirement_parts_for_quantity(op, operation_quantity(op, batch))[2]
+    return _requirement_parts_for_quantity(op, target_quantity(op.piece_id, batch.quantity)[1])[2]
 
 
 def internal_operation_effort(
-    op: OpForScheduleAlgo, batch: Batch, *, remaining_quantity: Optional[int] = None,
+    op: OpForScheduleAlgo, batch: Batch, *, remaining_quantity: Optional[int],
 ) -> OperationEffort:
     """Apply the same piece quantity rule used by the actual dispatcher."""
-    quantity = operation_quantity(op, batch)
+    basis, quantity = target_quantity(op.piece_id, batch.quantity)
     setup, processing, required = _requirement_parts_for_quantity(op, quantity)
     return OperationEffort(
         op_id=op.id, batch_id=op.batch_id, piece_id=op.piece_id,
         source=SourceType.INTERNAL.value, target_quantity=quantity,
         remaining_quantity=remaining_quantity,
         setup_standard_hours=setup, processing_standard_hours=processing, required_standard_hours=required,
-        setup_state=OperationSetupState.PENDING.value, quantity_basis=_quantity_basis(op),
+        setup_state=OperationSetupState.PENDING.value, quantity_basis=basis,
     )
 
 
-def external_operation_effort(op: OpForScheduleAlgo, batch: Batch, *, remaining_quantity: Optional[int] = None) -> OperationEffort:
+def external_operation_effort(op: OpForScheduleAlgo, batch: Batch, *, remaining_quantity: Optional[int]) -> OperationEffort:
     """External calendar cycles remain separate from internal standard hours."""
     mode = op.ext_merge_mode
+    basis, quantity = target_quantity(op.piece_id, batch.quantity)
     return OperationEffort(
         op_id=op.id, batch_id=op.batch_id, piece_id=op.piece_id,
-        source=SourceType.EXTERNAL.value, target_quantity=operation_quantity(op, batch),
+        source=SourceType.EXTERNAL.value, target_quantity=quantity,
         remaining_quantity=remaining_quantity,
         setup_standard_hours=0.0, processing_standard_hours=0.0, required_standard_hours=0.0,
-        setup_state=OperationSetupState.EXTERNAL.value, quantity_basis=_quantity_basis(op),
+        setup_state=OperationSetupState.EXTERNAL.value, quantity_basis=basis,
         external_cycle_days=op.ext_group_total_days if mode == MergeMode.MERGED.value else op.ext_days,
         external_group_id=op.ext_group_id, external_merge_mode=mode,
     )

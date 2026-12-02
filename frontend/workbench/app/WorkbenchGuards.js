@@ -3,12 +3,29 @@ import React from './shared/runtime/react.js';
 const entries = new Map(), listeners = new Set();
 let pending = null, listening = false, externalPermit = null, nextPrompt = 0;
 
-function affected(options = {}) {
-  return Array.from(entries.values()).filter(entry => (options.owner === undefined || entry.owner === options.owner)
-    && (entry.dirty || entry.locked));
+function matchesOwner(entry, options) {
+  if (options.owners !== undefined) return options.owners.includes(entry.owner);
+  return options.owner === undefined || entry.owner === options.owner;
 }
 
-function hasDirty(options) { return affected(options).length > 0; }
+function affected(options = {}) {
+  const rows = [];
+  for (const entry of entries.values()) {
+    if (entry.dirty && matchesOwner(entry, options)) rows.push(entry);
+  }
+  return rows;
+}
+
+function hasDirty() {
+  for (const entry of entries.values()) {
+    if (entry.dirty) return true;
+  }
+  return false;
+}
+
+function promptFor(request, rows) {
+  return { id: request.id, messages: Array.from(new Set(rows.map(entry => entry.message))) };
+}
 
 function beforeLeave(event) {
   if (externalPermit) { externalPermit = null; return; }
@@ -18,11 +35,10 @@ function beforeLeave(event) {
 
 function getPrompt() {
   if (!pending) return null;
-  const rows = affected(pending.options);
-  return { id: pending.id, locked: rows.some(entry => entry.locked), messages: Array.from(new Set(rows.map(entry => entry.message))) };
+  return promptFor(pending, affected(pending.options));
 }
 
-function notify(prompt = getPrompt()) { listeners.forEach(listener => listener(prompt)); }
+function notify(prompt) { listeners.forEach(listener => listener(prompt)); }
 
 function subscribe(listener) {
   listeners.add(listener);
@@ -31,19 +47,24 @@ function subscribe(listener) {
 
 function sync() {
   externalPermit = null;
-  const needed = hasDirty();
-  if (needed !== listening) {
-    if (needed) window.addEventListener('beforeunload', beforeLeave);
+  let anyDirty = false;
+  const matched = pending ? [] : null;
+  for (const entry of entries.values()) {
+    if (!entry.dirty) continue;
+    anyDirty = true;
+    if (matched && matchesOwner(entry, pending.options)) matched.push(entry);
+  }
+  if (anyDirty !== listening) {
+    if (anyDirty) window.addEventListener('beforeunload', beforeLeave);
     else window.removeEventListener('beforeunload', beforeLeave);
-    listening = needed;
+    listening = anyDirty;
   }
   if (pending) {
-    const rows = affected(pending.options);
-    if (!rows.length) {
+    if (!matched.length) {
       // Everything the prompt protected has been saved or unmounted; leaving is safe, so close the empty prompt.
       const request = pending; pending = null; notify(null); request.resolve(true); return;
     }
-    notify({ id: pending.id, locked: rows.some(entry => entry.locked), messages: Array.from(new Set(rows.map(entry => entry.message))) });
+    notify(promptFor(pending, matched));
   }
 }
 
@@ -52,21 +73,25 @@ function register(entry) {
   return () => { entries.delete(token); sync(); };
 }
 
-function useDirtyGuard({ owner, dirty, message, locked = false }) {
+function useDirtyGuard({ owner, dirty, message }) {
   const generated = React.useId(), scope = owner || generated, value = React.useRef(null);
-  if (!value.current) value.current = { owner: scope, dirty, message, locked };
+  if (!value.current) value.current = { owner: scope, dirty: !!dirty, message };
   React.useLayoutEffect(() => {
-    Object.assign(value.current, { owner: scope, dirty: !!dirty, message, locked: !!locked }); sync();
-  }, [scope, dirty, message, locked]);
+    Object.assign(value.current, { owner: scope, dirty: !!dirty, message }); sync();
+  }, [scope, dirty, message]);
   React.useLayoutEffect(() => register(value.current), []);
   return scope;
 }
 
 // 提示框由 WorkbenchGuardHost 承接：它与所有页面同挂在工作台根上，挂载即订阅，先于任何离开操作。
 function confirmLeave(options = {}) {
-  if (!hasDirty(options)) return Promise.resolve(true);
+  const rows = affected(options);
+  if (!rows.length) return Promise.resolve(true);
   if (pending) return Promise.resolve(false);
-  return new Promise(resolve => { pending = { id: ++nextPrompt, options, resolve }; notify(); });
+  return new Promise(resolve => {
+    pending = { id: ++nextPrompt, options, resolve };
+    notify(promptFor(pending, rows));
+  });
 }
 
 async function leaveExternal(navigate) {
@@ -80,10 +105,17 @@ async function leaveExternal(navigate) {
 function resolvePrompt(id, leave) {
   if (!pending || pending.id !== id) return;
   const request = pending;
-  if (leave && affected(request.options).some(entry => entry.locked)) return;
-  pending = null; notify(); request.resolve(leave);
+  pending = null; notify(null); request.resolve(leave);
 }
 
-const WorkbenchGuards = { register, useDirtyGuard, hasDirty, confirmLeave, leaveExternal, getPrompt, subscribe, resolvePrompt };
-export { register, useDirtyGuard, hasDirty, confirmLeave, leaveExternal, getPrompt, subscribe, resolvePrompt, WorkbenchGuards };
+function clearOwner(owner) {
+  let changed = false;
+  entries.forEach(entry => {
+    if (entry.owner === owner && entry.dirty) { entry.dirty = false; changed = true; }
+  });
+  if (changed) sync();
+}
+
+const WorkbenchGuards = { register, useDirtyGuard, clearOwner, hasDirty, confirmLeave, leaveExternal, getPrompt, subscribe, resolvePrompt };
+export { register, useDirtyGuard, clearOwner, hasDirty, confirmLeave, leaveExternal, getPrompt, subscribe, resolvePrompt, WorkbenchGuards };
 export default WorkbenchGuards;

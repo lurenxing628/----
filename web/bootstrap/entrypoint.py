@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Optional
 
 from flask import Flask
 
+from core.infrastructure.migration_state import SchemaVersionMismatchError
 from web.runtime_host import runtime_identity
 
 from . import factory as _factory
@@ -47,7 +48,7 @@ PUBLIC_LAUNCH_ERROR_MESSAGE = "应用启动失败：程序没有正常启动，�
 
 @dataclass(frozen=True)
 class EntryPointDeps:
-    create_app: Callable[[], Flask]
+    create_host: Callable[[str], Any]
     clear_launch_error: Callable[..., Any]
     current_runtime_owner: Callable[[], str]
     resolve_prelaunch_log_dir: Callable[[str], str]
@@ -64,7 +65,7 @@ class EntryPointDeps:
     install_run_runtime: Callable[..., Any]
     # 锁先于 create_app 的归属判定所需（app 尚不存在时解析 DEBUG）。
     resolve_startup_debug_flag: Callable[[], bool]
-    # B03 锁命名空间与 DB 绑定：db-scope 锁所需的 DB 路径解析（与 factory._apply_runtime_config
+    # B03 锁命名空间与 DB 绑定：db-scope 锁所需的 DB 路径解析（与 factory._runtime_path_config
     # 同源，合同测试锁定）。
     resolve_runtime_db_path: Callable[[str], str]
     # 预先占住监听端口并作为唯一监听端点事实源。
@@ -73,6 +74,11 @@ class EntryPointDeps:
 
 def create_app() -> Flask:
     return create_app_core()
+
+
+def create_runtime_host(base_dir: str) -> Any:
+    cold_app, startup_context = _factory.try_build_cold_recovery_app(base_dir=base_dir)
+    return cold_app if cold_app is not None else create_app_core(startup_context=startup_context)
 
 
 def _parse_cli_args(argv):
@@ -87,7 +93,7 @@ def _default_deps() -> EntryPointDeps:
     from .workbench_run_runtime import install_workbench_run_runtime
 
     return EntryPointDeps(
-        create_app=create_app,
+        create_host=create_runtime_host,
         clear_launch_error=clear_launch_error,
         current_runtime_owner=current_runtime_owner,
         resolve_prelaunch_log_dir=resolve_prelaunch_log_dir,
@@ -109,7 +115,7 @@ def _default_deps() -> EntryPointDeps:
 
 
 def configure_runtime_contract(
-    app: Flask,
+    app: Any,
     runtime_dir: str,
     host: str,
     port: int,
@@ -203,11 +209,16 @@ def app_main(
     try:
         deps.clear_launch_error(prelaunch_log_dir)
         try:
-            app = deps.create_app()
+            app = deps.create_host(runtime_dir)
         except Exception as e:
+            public_message = (
+                str(e)
+                if isinstance(e, SchemaVersionMismatchError)
+                else PUBLIC_LAUNCH_ERROR_MESSAGE
+            )
             write_launch_error(
                 None, "应用启动失败：%s", e, state_dir=prelaunch_log_dir, runtime_dir=runtime_dir,
-                public_message=PUBLIC_LAUNCH_ERROR_MESSAGE,
+                public_message=public_message,
             )
             return 14
         return _serve_created_app(
@@ -227,7 +238,7 @@ def app_main(
 
 def _serve_created_app(
     deps: EntryPointDeps,
-    app: Flask,
+    app: Any,
     *,
     runtime_dir: str,
     lock_scope_target: str,
@@ -381,7 +392,7 @@ def _acquire_runtime_lock_before_app(
     # 13 只允许启动器等待当前壳目录的同一实例。拿锁前本进程没有发布共享启动错误的所有权。
     # B03：壳锁命名空间锚定日志目录（bat/stop 读取端合同），与 DB 的 env 锚点（APS_DB_PATH/shared-data root）
     # 可被分叉——同库双开的真互斥由 acquire_runtime_lock(db_path=...) 在 DB 同路径追加的 db-scope 锁承担；
-    # db 路径解析必须与 factory._apply_runtime_config 同源（resolve_runtime_db_path，合同测试锁定）。
+    # db 路径解析必须与 factory._runtime_path_config 同源（resolve_runtime_db_path，合同测试锁定）。
     try:
         runtime_db_path = deps.resolve_runtime_db_path(runtime_dir)
         acquired = deps.acquire_runtime_lock(

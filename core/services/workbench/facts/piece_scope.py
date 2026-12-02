@@ -7,82 +7,92 @@ one operation for every piece; common stages join and then fan out again.
 """
 
 from collections import defaultdict
-from typing import NoReturn
+from typing import Dict, List, NoReturn, Optional
 
 from core.models.workbench_piece_adoption import (
     PieceAdoptionBlocked,
     PieceAdoptionScope,
     PieceOperationWork,
 )
-from core.shared.strict_parse import is_exact_positive_int, is_stored_number
 
 
 def block(code, message, *, batch_id=None) -> NoReturn:
     raise PieceAdoptionBlocked(code, message, batch_id=batch_id)
 
 
-def build_piece_adoption_scope(operations, quantities):
-    """Pure adapter usable before computation; it does not prove DB freshness.
-
-    ``quantities`` maps every selected batch ID to its batch quantity.
-    """
+def build_piece_operation_work(operations, quantities) -> List[PieceOperationWork]:
+    """Validate and build per-stage ``PieceOperationWork`` rows (in ascending sequence order per batch) without sorting
+    by ``op_id`` yet; callers that need a ``PieceAdoptionScope`` assemble it once via ``piece_adoption_scope``."""
     by_batch = defaultdict(list)
-    ids = set()
     for op in operations:
-        if (not is_exact_positive_int(op.id) or op.id in ids
-                or not is_exact_positive_int(op.seq) or op.batch_id not in quantities):
-            block("piece_identity_invalid", "工序编号或工序顺序号无效、重复，本次没有采用。请到批次管理核对本批工序。", batch_id=op.batch_id)
-        if op.piece_id is not None and (
-            type(op.piece_id) is not str or not op.piece_id or op.piece_id.strip() != op.piece_id
-        ):
-            block("piece_identity_invalid", "分件号必须明确填写，不能留空白，本次没有采用。请到批次管理核对本批工序。", batch_id=op.batch_id)
-        ids.add(op.id)
-        by_batch[op.batch_id].append(op)
+        by_batch[op["batch_id"]].append(op)
     if set(by_batch) != set(quantities):
         block("piece_scope_incomplete", "所选批次里有批次缺工序，本次没有采用。请到批次管理核对本批工序。")
-    work = []
+    work: List[PieceOperationWork] = []
     for batch_id, ops in sorted(by_batch.items()):
-        quantity = quantities[batch_id]
-        if not is_stored_number(quantity, integer=True):
-            block("piece_quantity_unknown", "批次数量必须是明确的非负整数，本次没有采用。请到批次管理补填数量。", batch_id=batch_id)
-        work.extend(_batch_stages(batch_id, ops, quantity))
+        work.extend(_batch_stages(batch_id, ops, quantities[batch_id]))
+    return work
+
+
+def build_piece_adoption_scope(operations, quantities) -> PieceAdoptionScope:
+    """Pure adapter usable before computation; it does not prove DB freshness.
+
+    ``operations`` are stored ``BatchOperations`` mappings; ``quantities`` maps every selected batch ID to its batch
+    quantity.
+    """
+    return piece_adoption_scope(build_piece_operation_work(operations, quantities))
+
+
+def piece_adoption_scope(work) -> PieceAdoptionScope:
+    """The scope of these batches' operation work; each batch's work depends only on that batch, so the scope of a
+    selection is its batches' work together, in operation id order."""
     return PieceAdoptionScope(tuple(sorted(work, key=lambda item: item.op_id)))
 
 
 def _batch_stages(batch_id, ops, quantity):
-    pieces = {op.piece_id for op in ops if op.piece_id is not None}
+    pieces = {op["piece_id"] for op in ops if op["piece_id"] is not None}
     if pieces and len(pieces) != quantity:
         block("piece_scope_incomplete", "分件号的个数和批次数量不一致，本次没有采用。请到批次管理核对分件和数量。", batch_id=batch_id)
     stages = defaultdict(list)
     for op in ops:
-        stages[op.seq].append(op)
-    frontier = {piece: None for piece in pieces} if pieces else {None: None}
+        stages[op["seq"]].append(op)
+    # 前沿：连续共同工序之间只是一道工序 ``joined``（批次开头为 None）；进入分件阶段才逐件记 ``by_piece``，
+    # 下一道共同工序汇合时收束一次。
+    joined: Optional[int] = None
+    by_piece: Optional[Dict[str, int]] = None
     result = []
     for seq, stage in sorted(stages.items()):
-        if any(op.piece_id is None for op in stage):
-            work, frontier = _common_stage(batch_id, seq, stage, quantity, frontier)
+        if any(op["piece_id"] is None for op in stage):
+            op = _common_operation(batch_id, stage)
+            op_id = op["id"]
+            if by_piece is not None:
+                predecessors = tuple(sorted(by_piece.values()))
+            else:
+                predecessors = () if joined is None else (joined,)
+            result.append(PieceOperationWork(op_id, batch_id, None, seq, quantity, predecessors))
+            joined, by_piece = op_id, None
         else:
-            work = _split_stage(batch_id, seq, stage, frontier)
-        result.extend(work)
+            work, by_piece = _split_stage(batch_id, seq, stage, pieces, joined, by_piece)
+            result.extend(work)
     return result
 
 
-def _common_stage(batch_id, seq, stage, quantity, frontier):
+def _common_operation(batch_id, stage):
     if len(stage) != 1:
         block("piece_dependency_ambiguous", "同一个工序顺序里既有共同工序又有分件工序，分不清归属，本次没有采用。请到批次管理核对工序顺序。", batch_id=batch_id)
-    op = stage[0]
-    predecessors = tuple(sorted({value for value in frontier.values() if value is not None}))
-    work = PieceOperationWork(op.id, batch_id, None, seq, quantity, predecessors)
-    return [work], {piece: op.id for piece in frontier}
+    return stage[0]
 
 
-def _split_stage(batch_id, seq, stage, frontier):
-    if len(stage) != len(frontier) or {op.piece_id for op in stage} != set(frontier):
+def _split_stage(batch_id, seq, stage, pieces, joined, by_piece):
+    """One operation for every piece, each after that piece's frontier: its last split operation, or ``joined`` when
+    the previous stage was common. Returns the stage's work and the advanced per-piece frontier."""
+    if len(stage) != len(pieces) or {op["piece_id"] for op in stage} != pieces:
         block("piece_stage_incomplete", "分件工序有缺漏或重复，系统不猜工艺路线，本次没有采用。请到批次管理核对本批工序。", batch_id=batch_id)
-    result = []
+    work, advanced = [], {}
     for op in stage:
-        previous = frontier[op.piece_id]
-        predecessors = () if previous is None else (previous,)
-        result.append(PieceOperationWork(op.id, batch_id, op.piece_id, seq, 1, predecessors))
-        frontier[op.piece_id] = op.id
-    return result
+        piece_id = op["piece_id"]
+        op_id = op["id"]
+        previous = joined if by_piece is None else by_piece[piece_id]
+        work.append(PieceOperationWork(op_id, batch_id, piece_id, seq, 1, () if previous is None else (previous,)))
+        advanced[piece_id] = op_id
+    return work, advanced

@@ -5,18 +5,20 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Dict
 
-from .state_projection import machine_write_state, operator_write_state, supplier_write_state
+from .state_projection import machine_write_state, operator_write_state
 
 if TYPE_CHECKING:
     from .table_facts import ResourceTableFacts
 
 
-def resource_table_states(facts: ResourceTableFacts, kind, codes, *, dependencies=None):
+def resource_table_states(facts: ResourceTableFacts, kind, codes, *, dependencies=None, revisions=None):
+    """``dependencies`` 是写命令已读出引用证据数好的完整计数；``revisions`` 是列表页所在读快照的资源修订，
+    其中逐台停机、逐人日历的条数直接复用。两者都没给就当次取数。"""
     if kind in ("machine_group", "shift_profile"):
         return _catalog_states(facts, kind, codes)
     if kind not in ("machine", "operator", "supplier"):
         raise ValueError("Unsupported resource batch state")
-    counts = facts.repo.assigned_counts(kind, codes) if dependencies is None else dependencies
+    counts = facts.repo.assigned_counts(kind, codes, revisions=revisions) if dependencies is None else dependencies
     if kind == "supplier":
         return {code: _supplier_state(facts, code, counts[code]) for code in codes}
     patterns = {}
@@ -61,17 +63,14 @@ def _resource_state(facts: ResourceTableFacts, kind, code, counts, patterns):
     return operator_write_state(facts.identity(kind, code), raw, profile, counts, skills,
                                 [facts.raw_related("op_type", row["op_type_id"]) for row in skills], authorizations,
                                 [facts.raw_related("machine", row["machine_id"]) for row in authorizations],
-                                facts.raw_related("shift_profile", shift), patterns.get(shift, []))
+                                None if shift is None else facts.raw_related("shift_profile", shift),
+                                patterns.get(shift, []))
 
 
 def _supplier_state(facts: ResourceTableFacts, code, counts):
-    identity = facts.identity("supplier", code)
-    supplier: Dict[str, Any] = dict(facts.raw_record("supplier", code), ref=identity.ref, revision=identity.revision)
-    supplier["profile"] = facts.raw_lookup("supplier_profiles", "supplier_id").get(code)
-    op_types = []
-    for key in facts.supplier_types(code):
-        op_type = facts.identity("op_type", key)
-        op_types.append(dict(facts.raw_record("op_type", key), ref=op_type.ref, revision=op_type.revision))
-    supplier["op_types"] = op_types
-    supplier["counts"] = counts
-    return supplier_write_state(identity, supplier)
+    """供应商写状态：身份，以及原记录连同档案、外协工种关联资料和引用计数。"""
+    supplier = dict(facts.raw_record("supplier", code),
+                    profile=facts.raw_lookup("supplier_profiles", "supplier_id").get(code),
+                    op_types=[facts.raw_related("op_type", key) for key in facts.supplier_types(code)],
+                    counts=counts)
+    return {"identity": asdict(facts.identity("supplier", code)), "supplier": supplier}

@@ -53,7 +53,7 @@ class CalendarFacts:
         shift_profiles = {}
         for row in self.rows["profiles"]:
             profile_id = row["profile_id"]
-            if profile_id is not None and profile_id not in shift_profiles:
+            if profile_id not in shift_profiles:
                 shift_profiles[profile_id] = {
                     "profile_id": profile_id,
                     "anchor_date": row["anchor_date"],

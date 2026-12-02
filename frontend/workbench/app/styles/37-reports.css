@@ -117,7 +117,7 @@
 
 
         .er-resource-hours .er-resource-row { display:grid; grid-template-columns:minmax(120px,1fr) minmax(100px,2fr) minmax(160px,1fr); align-items:center; gap:var(--space-3); padding:var(--space-2) 0; border-bottom:1px solid var(--ui-border); }
-        .er-resource-hours .er-resource-name { white-space:normal; overflow-wrap:anywhere; text-align:left; }
+        .er-resource-hours .er-resource-name { white-space:pre-wrap; overflow-wrap:anywhere; text-align:left; }
         .er-resource-hours .er-resource-bar { width:100%; height:26px; position:relative; background:var(--ui-surface-muted); border:0; padding:0; border-radius:0; }
         .er-resource-hours .er-resource-bar i { position:absolute; top:0; bottom:0; left:0; background:var(--ui-info-text); }
         .er-resource-hours .er-resource-value { font-size:var(--font-size-1); overflow-wrap:anywhere; }
@@ -135,6 +135,7 @@
 .rw-workbench .rw-no-feedback-value {color:var(--ui-info-muted);}
 /* 工序详情抽屉：单条记录的折叠证据要能在 320px 抽屉里折行；记录分页行紧凑（按钮 mini 档在 20-controls 覆盖合同里）。 */
 .rw-workbench .rw-record-evidence {overflow-wrap:anywhere;}
+.rw-workbench .rw-record-evidence :is(summary, p) {white-space:pre-wrap;}
 .rw-workbench .rw-detail-pager {margin-top:var(--space-2);}
 .rw-workbench .rw-detail-pager .wb-pager {padding:0;flex-wrap:wrap;gap:var(--space-2);}
 .rw-workbench .rw-detail-pager .wb-pager select {--wb-field-height:var(--wb-control-mini-height);}
@@ -188,7 +189,6 @@
       .calibration-adoption .cad-success{color:var(--ui-success-text)}.calibration-adoption .cad-records{font-size:var(--font-size-1);color:var(--ui-info-muted);overflow-wrap:anywhere;padding-top:10px}
       .calibration-adoption h4{font-size:var(--font-size-2);margin:var(--space-3) 0 var(--space-2)}.calibration-adoption .cad-samples{min-width:0}.calibration-adoption .ca-table{min-width:0;font-size:var(--font-size-1)}
       .calibration-adoption .ca-table th,.calibration-adoption .ca-table td{padding:7px var(--space-2)}.calibration-adoption button{white-space:normal;max-width:100%}
-      .calibration-adoption .cad-inline{font-size:var(--font-size-1);color:var(--ui-info-muted);max-width:380px;overflow-wrap:anywhere}
       @media(max-width:700px){.calibration-adoption .cad-fields,.calibration-adoption .cad-facts{grid-template-columns:1fr}.calibration-adoption .cad-body{padding:var(--space-3)}}
 
 /* Distribution bars carry a 0 / half / max axis so a bar length can be read without hovering it. */

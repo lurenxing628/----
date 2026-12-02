@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence
 
 from core.algorithm_contracts.operation_effort import OperationEffort
 from core.algorithm_contracts.types import OpForScheduleAlgo
@@ -11,11 +11,7 @@ from core.algorithm_runtime.operation_effort import external_operation_effort, i
 from core.models.batch import Batch
 from core.models.batch_operation import BatchOperation
 from core.models.enums import OperationQuantityBasis, OperationRequirementRole, OperationSetupState, SourceType
-from core.models.operation_execution_scope import EXECUTION_STATUS_COMPLETED
 from core.models.workbench_execution import ExecutionProjection
-
-if TYPE_CHECKING:
-    from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
 
 
 def _saved_field(saved: Optional[Mapping[str, Any]], field: str) -> Any:
@@ -27,34 +23,24 @@ def _gap(field: str, code: str, message: str) -> Dict[str, str]:
     return {"field": field, "code": code, "message": message}
 
 
-def _role(op_id: int, slots: AbstractSet[int], seeds: Mapping[int, Mapping[str, Any]],
-          fact: Optional[ExecutionFact], projection: ExecutionProjection) -> str:
-    completed = (projection.execution_state == "complete"
-                 or (fact is not None and fact.actual_status == EXECUTION_STATUS_COMPLETED))
-    if completed:
+def _role(op_id: int, slots: AbstractSet[int], retained_op_ids: AbstractSet[int],
+          projection: ExecutionProjection) -> str:
+    """执行保护只把已完工工序沿用成种子，已报工未完工的工序在建工时账之前就被拒绝重排。"""
+    if projection.execution_state == "complete":
         return OperationRequirementRole.COMPLETED.value
     if op_id in slots:
         return OperationRequirementRole.NEW_SCHEDULE.value
-    if op_id in seeds:
-        executing = (seeds[op_id].get("seed_source") == "execution_fact"
-                     or (fact is not None and fact.actual_start_time is not None)
-                     or projection.first_actual_start is not None)
-        return OperationRequirementRole.EXECUTION.value if executing else OperationRequirementRole.RETAINED.value
+    if op_id in retained_op_ids:
+        return OperationRequirementRole.RETAINED.value
     return OperationRequirementRole.NOT_SCHEDULED.value
-
-
-def _execution_quantities(projection: ExecutionProjection) -> Tuple[Optional[int], Optional[int], str]:
-    return projection.target_quantity, projection.remaining_quantity, projection.target_basis
 
 
 def _seed_effort(op: BatchOperation, role: str, saved: Optional[Mapping[str, Any]],
                  projection: ExecutionProjection) -> OperationEffort:
-    execution_target, remaining, execution_basis = _execution_quantities(projection)
     known = _saved_field(saved, "required_standard_hours") is not None
     source: str = op.source
     state = (OperationSetupState.EXTERNAL.value if source == SourceType.EXTERNAL.value else
              OperationSetupState.ALREADY_COMPLETED.value if role == OperationRequirementRole.COMPLETED.value else
-             OperationSetupState.RETAINED_IN_EXECUTION.value if role == OperationRequirementRole.EXECUTION.value and known else
              _saved_field(saved, "setup_state") if known else OperationSetupState.UNKNOWN.value)
     gaps = tuple(_saved_field(saved, "data_gaps") or ())
     if not known and source != SourceType.EXTERNAL.value:
@@ -70,10 +56,9 @@ def _seed_effort(op: BatchOperation, role: str, saved: Optional[Mapping[str, Any
         gaps += (gap,)
     return OperationEffort(
         op_id=op.id, batch_id=op.batch_id, piece_id=op.piece_id, source=source,
-        target_quantity=_saved_field(saved, "target_quantity"), remaining_quantity=remaining,
+        target_quantity=_saved_field(saved, "target_quantity"), remaining_quantity=projection.remaining_quantity,
         quantity_basis=_saved_field(saved, "quantity_basis") or OperationQuantityBasis.UNKNOWN.value,
-        execution_target_quantity=execution_target,
-        execution_quantity_basis=execution_basis or OperationQuantityBasis.UNKNOWN.value,
+        execution_target_quantity=projection.target_quantity, execution_quantity_basis=projection.target_basis,
         setup_standard_hours=_saved_field(saved, "setup_standard_hours"),
         processing_standard_hours=_saved_field(saved, "processing_standard_hours"),
         required_standard_hours=_saved_field(saved, "required_standard_hours"), setup_state=state,
@@ -84,33 +69,32 @@ def _seed_effort(op: BatchOperation, role: str, saved: Optional[Mapping[str, Any
 
 def build_operation_efforts(
     *, operations: Sequence[BatchOperation], batches: Mapping[str, Batch], algo_operations: Sequence[OpForScheduleAlgo],
-    operations_to_schedule: Sequence[OpForScheduleAlgo], seed_results: Sequence[Mapping[str, Any]],
-    execution_facts: Mapping[int, ExecutionFact], execution_projections: Mapping[int, ExecutionProjection],
-    saved_efforts: Mapping[int, Mapping[str, Any]],
+    operations_to_schedule: Sequence[OpForScheduleAlgo], retained_op_ids: AbstractSet[int],
+    execution_projections: Mapping[int, ExecutionProjection], saved_efforts: Mapping[int, Mapping[str, Any]],
 ) -> List[OperationEffort]:
     """One item per input operation; saved seed decomposition stays immutable.
 
-    ``saved_efforts`` must come from the authenticated source of that retained
-    arrangement. The caller binds permanent operation references when saving.
+    ``retained_op_ids`` is the run's fixed set of retained arrangements (``SeedPreparation.frozen_op_ids``: hold window,
+    plan locks and merged external members derived from their group's actuals). ``saved_efforts`` must come from the
+    authenticated source of that retained arrangement. The caller binds permanent operation references when saving.
     """
     algo = {op.id: op for op in algo_operations}
     slots = {op.id for op in operations_to_schedule}
-    seeds = {row["op_id"]: row for row in seed_results}
     result = []
     for op in operations:
         projection = execution_projections[op.id]
-        role = _role(op.id, slots, seeds, execution_facts.get(op.id), projection)
+        role = _role(op.id, slots, retained_op_ids, projection)
         if role != OperationRequirementRole.NEW_SCHEDULE.value:
             result.append(_seed_effort(op, role, saved_efforts.get(op.id), projection))
             continue
         # 排槽工序来自本次输入构建：所属批次必在本次批次里，来源只会是自制或外协。
         runtime_op = algo[op.id]
         batch = batches[runtime_op.batch_id]
-        target, remaining, basis = _execution_quantities(projection)
+        remaining = projection.remaining_quantity
         if runtime_op.source == SourceType.INTERNAL.value:
             effort = internal_operation_effort(runtime_op, batch, remaining_quantity=remaining)
         else:
             effort = external_operation_effort(runtime_op, batch, remaining_quantity=remaining)
-        result.append(replace(effort, requirement_role=role, execution_target_quantity=target,
-                              execution_quantity_basis=basis or OperationQuantityBasis.UNKNOWN.value))
+        result.append(replace(effort, requirement_role=role, execution_target_quantity=projection.target_quantity,
+                              execution_quantity_basis=projection.target_basis))
     return result

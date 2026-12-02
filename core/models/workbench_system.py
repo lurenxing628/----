@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from typing import Dict, FrozenSet, Optional, TypedDict, overload
 
-from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected, validate_request_key
+from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
 from core.shared.key_sets import keys_conform
 
 CONFIG_FIELDS = (
@@ -14,7 +14,7 @@ CONFIG_FIELDS = (
 )
 TERMINAL_STATES = frozenset(("succeeded", "failed", "rolled_back"))
 JOB_STATES = TERMINAL_STATES | frozenset((
-    "accepted", "checking", "protecting", "restoring", "verifying", "rolling_back",
+    "accepted", "checking", "protecting", "restoring", "rolling_back",
     "rollback_failed", "recovery_required",
 ))
 RESTORE_DISABLED = "此功能尚未开通，现在不能切换数据库。"
@@ -76,42 +76,43 @@ def is_maintenance_job_ref(value: object) -> bool:
     return type(value) is str and _MAINTENANCE_JOB_REF.fullmatch(value) is not None
 
 
-def validate_maintenance_reference(kind, reference):
-    """维护记录查询编号：按操作编号（request）或作业编号（job，``is_maintenance_job_ref``）核对。"""
-    if kind == "request":
-        validate_request_key(reference)
-    elif not is_maintenance_job_ref(reference):
+def validate_maintenance_job_ref(reference):
+    """维护记录查询编号：32 位小写十六进制作业编号（``is_maintenance_job_ref``）。"""
+    if not is_maintenance_job_ref(reference):
         raise WorkbenchCommandRejected("invalid_input", "这个维护记录编号无效，请重新打开维护页。", 400)
+    return reference
 
 
-def system_object(value, required, optional=()):
-    if not keys_conform(value, required, optional):
+def system_object(value, required):
+    if not keys_conform(value, required):
         raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
     return value
 
 
+def config_int_max(key: str) -> int:
+    return 365 if key.endswith("_days") else 1440
+
+
 def config_input(value):
     system_object(value, CONFIG_FIELDS)
-    result = {}
     for key in CONFIG_FIELDS:
         raw = value[key]
         if key.endswith("_enabled"):
             valid = isinstance(raw, str) and raw in ("yes", "no")
         else:
-            maximum = 365 if key.endswith("_days") else 1440
-            valid = type(raw) is int and 1 <= raw <= maximum
+            valid = type(raw) is int and 1 <= raw <= config_int_max(key)
         if not valid:
             raise WorkbenchCommandRejected("invalid_input", "维护设置里有一项填写不对，这次保存没有生效。请检查开关和天数、分钟数后重新保存。", 422,
                                            fields=(key,))
-        result[key] = raw
-    return result
+    return value
 
 
 def _query_dates(result):
     for key in ("start", "end"):
         if result[key]:
             try:
-                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", result[key]):
+                # 只认 ASCII 数字：Python 的 \d 和 strptime 都会放过全角数字，全角日期会按字符串比较筛错。
+                if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", result[key]):
                     raise ValueError()
                 datetime.strptime(result[key], "%Y-%m-%d")
             except ValueError as exc:
@@ -124,7 +125,8 @@ def _query_pagination(value: Dict[str, str]):
     result = {}
     for key, default in (("page", 1), ("page_size", 10)):
         raw = value.get(key, str(default))
-        if not re.fullmatch(r"[1-9]\d{0,6}", raw):
+        # 全角数字会被 int() 读成别的页码，只认 ASCII 数字。
+        if not re.fullmatch(r"[1-9][0-9]{0,6}", raw):
             raise WorkbenchCommandRejected("invalid_input", "翻页位置已失效，请回到第 1 页重新查询。", 400)
         result[key] = int(raw)
     if result["page_size"] not in (10, 25, 50):
@@ -143,7 +145,7 @@ def query_input(value: Dict[str, str], kind) -> SystemQuery:
     _query_dates(result)
     result["level"] = normalize_log_level(result["level"])
     choices = {"type": ("", "runtime", "operation") if kind == "logs" else
-               ("", "manual", "auto", "before_restore", "unknown", "restore", "cleanup"),
+               ("", "manual", "auto", "before_restore", "unknown", "restore", "backup_create", "backup_delete", "cleanup"),
                "status": ("", "recorded") if kind == "logs" else ("", "unverified", "partial", "skipped", "unknown") + tuple(sorted(JOB_STATES)),
                "level": ("",) + LOG_LEVELS,
                "file": ("", "aps.log", "aps_error.log", "launcher.log", "OperationLogs")}

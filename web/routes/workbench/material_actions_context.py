@@ -49,12 +49,11 @@ def issue_preview(preview):
     if rejected:
         context["capabilities"][action] = False
         context["blocked_reasons"] = [{"action": action, "code": "constraint_conflict", "message": "这一批里有不能提交的行，物料没有改动。请修好标红的行后重新预检。"}]
-    result = {"preview_ref": ref, "expires_at": expires_at, "operation": action, "commit_policy": "atomic",
+    result = {"preview_ref": ref, "expires_at": expires_at, "operation": action,
               "summary": document["summary"], "rows": [public_row(row) for row in document["rows"]],
               "can_confirm": not rejected, "write_context": context}
     if action == "material.import":
         result.update({key: document["request"][key] for key in ("actual_source_ref", "format", "mode")})
-        result["template_version"] = 1
     return result
 
 

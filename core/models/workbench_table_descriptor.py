@@ -1,6 +1,7 @@
 """12 张导入表共用的表描述协议，以及「填写说明」表的内容生成。
 
-各家族的列目录模块各自导出 `table_descriptor(kind)`，形状由这里定死并由门禁逐张校验。
+各家族的列目录模块各自导出 `table_descriptor(kind)`，形状由这里定死；用户说明书里的列说明由
+`python -m tools.generate_table_docs --write` 从这些描述生成，`--check` 核对两者一致。
 模板和导出文件里的第二张表只由这里生成一份，不让各家族各写一段说明文字，避免同一条规则
 在说明表、弹窗提示、用户文档里各写各的。
 
@@ -11,6 +12,10 @@ from typing import Any, Dict, List, Sequence, Tuple
 
 #: 第二张工作表的固定名字。读取器一律只读第一张，所以这个名字不参与导入判定，只给用户看。
 INSTRUCTION_SHEET = "填写说明"
+
+#: 资源、物料和两种日历导入里，一格只填了空格时的共同提示。纯空格和真正的空格子在文件里看不出区别，
+#: 不替用户猜；必填编号等列也会走到这里，所以只让人删掉空格、按本列说明填，不说“留空保持原样”。
+WHITESPACE_ONLY_CELL_MESSAGE = "这一格只填了空格。请删除空格，按这一列的填写说明填写。"
 
 #: 上传文件本体的默认大小上限。多数表用它，批次和报工在自己的列目录里给更小的值。
 #: `web/bootstrap/app_config.py` 的 EXCEL_MAX_UPLOAD_BYTES 从这里取，不再各写一份：
@@ -27,6 +32,9 @@ UPSERT_ONLY = ("已有的就更新，没有的就新增",)
 FILE_FORMATS = ("csv", "xlsx")
 
 _HEADER = ("列名", "必填", "能填什么", "会报错的情况")
+#: 只读列里唯一一个“格子是否为空”会参与导入解释的：人员的“技能已声明”（规则写在它自己的列说明里，
+#: 见 workbench_resource_file.py）。它的职责与表头批注不能说“不导入”“导入时不看”；其余只读列确实不参与导入。
+_BLANK_READ_COLUMN = "skills_declared"
 
 
 def extra_sheet_notice(sheet_count: int) -> List[Dict[str, str]]:
@@ -54,16 +62,18 @@ def enum_columns(descriptor: Dict[str, Any]) -> List[Tuple[int, Sequence[str]]]:
 
 def _duty(column: Dict[str, Any]) -> str:
     if column["readonly"]:
-        return "只读，不导入"
+        return "只读" if column["key"] == _BLANK_READ_COLUMN else "只读，不导入"
     return "必填" if column["required"] else "选填"
 
 
 def cell_notes(descriptor: Dict[str, Any]) -> List[str]:
-    """模板表头每一列的批注。只留一句示例值，规则一律去说明表看，避免同一段话贴满整行。"""
+    """模板表头每一列的批注。只留一句示例值，规则一律去说明表看，避免同一段话贴满整行。
+    “技能已声明”只在原来没登记技能的人身上改变结果，批注直接用它的列说明，不另写一句漏掉前提的。"""
     sample, position, notes = descriptor["sample_rows"][0], 0, []
     for column in descriptor["columns"]:
         if column["readonly"]:
-            notes.append("这是只读列，导入时不看这一列。规则见「" + INSTRUCTION_SHEET + "」表。")
+            notes.append((column["value_hint"] if column["key"] == _BLANK_READ_COLUMN
+                          else "这是只读列，导入时不看这一列。") + "规则见「" + INSTRUCTION_SHEET + "」表。")
             continue
         value = sample[position]
         position += 1

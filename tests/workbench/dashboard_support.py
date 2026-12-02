@@ -8,14 +8,15 @@ from flask import Blueprint, Flask, g
 
 from core.models.workbench_dashboard import DashboardQuery
 from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
+from core.services.workbench.dashboard.policy import read_history
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 from core.shared.local_datetime import datetime_to_us
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.execution_ledger_support import publish_official_plan
-from web.routes.workbench.commands import register_command_routes
 from web.routes.workbench.dashboard import register_dashboard_routes
-from web.routes.workbench.write_context import issue_write_context, validate_write_context
+from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import install_wall_clock
 
 NOW = datetime(2026, 9, 10, 12)
@@ -35,8 +36,9 @@ class DashboardCase:
     def read(self, query=None):
         reader = WorkbenchDashboardService(self.conn, context_factory=issue_write_context)
         with reader.read_snapshot():
-            data = reader.read(NOW)
-            return reader.workspace(data, query or DashboardQuery(size=100)), data
+            sources = reader.load(NOW)
+        data = reader.project(sources)
+        return reader.prepare_workspace(data, query or DashboardQuery(size=100))[0], data
 
     def item(self, category="delivery"):
         return next(row for row in self.read()[0]["items"] if row["category"] == category)
@@ -45,12 +47,13 @@ class DashboardCase:
         self.counter += 1
         writer = WorkbenchDashboardCommandService(conn or self.conn, clock=lambda: NOW, actor_provider=lambda: "local-test-operator")
         return writer.execute(action, item["item_ref"], payload, request_key=key or f"dashboard-test-{self.counter:08d}",
-            validate_context=lambda ref, verb, facts: validate_write_context(item["write_context"]["write_token"], ref, verb, facts))
+            admission=PLAN_READ_SLOTS.slot, admit_context=lambda ref, verb: admit_write_context(item["write_context"]["write_token"], ref, verb))
 
     def history(self, ref):
         reader = WorkbenchDashboardService(self.conn)
         with reader.read_snapshot():
-            return reader.history(ref, 1, 100)["items"]
+            saved = reader.repo.stored_by_ref(ref)
+            return read_history(reader.repo, ref, 1, 100, total=saved["revision"] if saved else 0)["items"]
 
     def plan(self, version):
         publish_official_plan(self.conn, version, [{"op_id": self.op, "machine_id": "DM1", "operator_id": "DO1",
@@ -63,9 +66,12 @@ class DashboardCase:
         values = {"actual_start": "2026-09-09T08:00:00", "actual_end": "2026-09-09T10:20:00", "completed_quantity": quantity,
                   "effective_processing_hours": 1.5, "actual_machine_ref": resource("machine"), "actual_operator_ref": resource("operator"),
                   "remark": "real fixture report", **patch}
+        from types import SimpleNamespace
+
+        noop = SimpleNamespace(confirm=lambda _snap: None, confirm_live=lambda: None)
         self.counter += 1
         return WorkbenchProductionReportService(self.conn, clock=lambda: NOW).execute("create", task, values,
-            request_key=f"dashboard-report-{self.counter:08d}", validate_context=lambda *_: None)
+            request_key=f"dashboard-report-{self.counter:08d}", admit_context=lambda *_: noop)
 
 
 @pytest.fixture(name="dashboard_case")
@@ -115,7 +121,6 @@ def api(case, *, connect_factory=connect):
     install_wall_clock(app, lambda: NOW)
     bp = Blueprint("workbench", __name__)
     register_dashboard_routes(bp)
-    register_command_routes(bp)
     app.register_blueprint(bp)
 
     @app.before_request

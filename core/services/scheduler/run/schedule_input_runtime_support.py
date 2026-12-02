@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from itertools import groupby
-from typing import Any, Dict, List, Mapping, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NoReturn, Sequence, Set, Tuple
 
 from core.algorithm_contracts.ordering import clean_resource_id
 from core.errors import AppError, ErrorCode
@@ -21,8 +21,7 @@ def _resolve_algo_ops_to_schedule(
     algo_ops: List[Any],
     frozen_op_ids: Set[int],
     execution_completed_op_ids: Set[int],
-    run_label: str,
-    raise_schedule_empty_result_fn: Any,
+    raise_schedule_empty_result_fn: Callable[..., NoReturn],
     derived_group_op_ids: Set[int],
 ) -> List[Any]:
     fixed_seed_op_ids = frozen_op_ids | execution_completed_op_ids
@@ -36,27 +35,25 @@ def _resolve_algo_ops_to_schedule(
     algo_op_ids = {op.id for op in algo_ops}
     if algo_op_ids and algo_op_ids <= execution_completed_op_ids:
         raise_schedule_empty_result_fn(
-            f"所选工序都已经完工，不能自动移动，本次未执行{run_label}。请先按现场情况处理。",
+            "所选工序都已经完工，不能自动移动，本次未执行排产计算。请先按现场情况处理。",
             reason="all_operations_fixed_by_execution_facts",
         )
     raise_schedule_empty_result_fn(
-        f"冻结窗口内无可调整工序，本次未执行{run_label}。",
+        "冻结窗口内无可调整工序，本次未执行排产计算。",
         reason="all_operations_frozen",
     )
-    return []
 
 
 def prepare_runtime_seeds(
     *,
-    run_label: str,
     operations: List[BatchOperation],
     algo_ops: List[Any],
-    frozen_op_ids: Set[int],
-    freeze_seed_results: List[Dict[str, Any]],
+    frozen_op_ids: AbstractSet[int],
+    freeze_seed_results: Sequence[Dict[str, Any]],
     execution_completed_op_ids: Set[int],
-    execution_seed_results: List[Dict[str, Any]],
+    execution_seed_results: Sequence[Dict[str, Any]],
     actual_group_intervals: Mapping[Any, Tuple[datetime, datetime]],
-    raise_schedule_empty_result_fn: Any,
+    raise_schedule_empty_result_fn: Callable[..., NoReturn],
     validate_fixed_operator_qualifications_fn: Any,
     validate_completed_seed_constraints_fn: Any = None,
 ) -> Tuple[Set[int], List[Dict[str, Any]], List[Any], Dict[int, Tuple[datetime, datetime]]]:
@@ -73,8 +70,8 @@ def prepare_runtime_seeds(
         actual_op_ids=execution_completed_op_ids,
         actual_group_intervals=actual_group_intervals,
     )
-    frozen_op_ids = frozen_op_ids | derived_group_ids
-    seed_results = with_external_seed_metadata(seed_results, algo_ops=algo_ops)
+    fixed_frozen_op_ids = derived_group_ids | frozen_op_ids
+    seed_results = with_external_seed_metadata(seed_results, groups=groups)
     if validate_completed_seed_constraints_fn is not None:
         validate_completed_seed_constraints_fn(
             seed_results=seed_results,
@@ -89,14 +86,13 @@ def prepare_runtime_seeds(
         )
     algo_ops_to_schedule = _resolve_algo_ops_to_schedule(
         algo_ops=algo_ops,
-        frozen_op_ids=frozen_op_ids,
+        frozen_op_ids=fixed_frozen_op_ids,
         execution_completed_op_ids=execution_completed_op_ids,
-        run_label=run_label,
         raise_schedule_empty_result_fn=raise_schedule_empty_result_fn,
         derived_group_op_ids=derived_group_ids,
     )
     validate_fixed_operator_qualifications_fn(algo_ops_to_schedule)
-    return frozen_op_ids, seed_results, algo_ops_to_schedule, external_intervals
+    return fixed_frozen_op_ids, seed_results, algo_ops_to_schedule, external_intervals
 
 
 def _raise_downstream_seed_conflict(*, op_id: int, completed_op_id: int) -> None:
@@ -225,8 +221,8 @@ def _raise_seed_conflict(op_id: int) -> None:
 
 def _merge_execution_and_freeze_seed_results(
     *,
-    execution_seed_results: List[Dict[str, Any]],
-    freeze_seed_results: List[Dict[str, Any]],
+    execution_seed_results: Sequence[Dict[str, Any]],
+    freeze_seed_results: Sequence[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     execution_by_op_id = {
         int(seed["op_id"]): seed

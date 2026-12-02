@@ -76,7 +76,7 @@ class RepairPortfolio:
             order[source], order[target] = order[target], order[source]
         else:
             order.insert(target, order.pop(source))
-        return kind, RepairDecision(tuple(order), resource_overrides=self.inherited_resources)
+        return kind, RepairDecision(tuple(order), (), self.inherited_resources)
 
 
 @dataclass(frozen=True)

@@ -1,12 +1,16 @@
-"""Read and copy the exact external context captured for one operation."""
+"""Read and write the exact external context captured for one operation."""
 
 import json
 
 from .base_repo import BaseRepository
 
-COPY_COLUMNS = ("operation_id", "part_no", "sequence", "template_operation_id", "template_status", "group_id",
-                "group_part_no", "start_sequence", "end_sequence", "merge_mode", "total_days", "supplier_id",
-                "group_ref", "template_operation_ref", "origin", "captured_at")
+TEMPLATE_COLUMNS = (
+    "operation_id", "part_no", "sequence", "template_operation_id", "template_status", "group_id",
+    "start_sequence", "end_sequence", "merge_mode", "total_days", "supplier_id", "group_ref",
+    "template_operation_ref",
+)
+_CONTEXT_COLUMNS = TEMPLATE_COLUMNS[1:]
+COPY_COLUMNS = TEMPLATE_COLUMNS + ("origin", "captured_at")
 
 
 class BatchExternalContextRepository(BaseRepository):
@@ -16,12 +20,22 @@ class BatchExternalContextRepository(BaseRepository):
             (json.dumps(list(operation_ids)),),
         )
 
-    def mark_template_copy(self, operation_id):
-        return self.execute("UPDATE BatchExternalContexts SET origin='template_copy' WHERE operation_id=?", (operation_id,)).rowcount
+    def insert_template_context(self, operation_id, context):
+        self.execute(
+            "INSERT INTO BatchExternalContexts ("
+            + ",".join(COPY_COLUMNS)
+            + ") VALUES ("
+            + ",".join("?" for _ in TEMPLATE_COLUMNS)
+            + ",'template_copy',CURRENT_TIMESTAMP)",
+            (operation_id, *(context[key] for key in _CONTEXT_COLUMNS)),
+        )
 
     def copy_captured(self, source, destination_id):
-        self.execute("DELETE FROM BatchExternalContexts WHERE operation_id=?", (destination_id,))
-        values = dict(source, operation_id=destination_id,
-                      origin="instance_copy")
-        self.execute("INSERT INTO BatchExternalContexts (" + ",".join(COPY_COLUMNS) + ") VALUES (" +
-                     ",".join("?" for _ in COPY_COLUMNS) + ")", tuple(values[key] for key in COPY_COLUMNS))
+        self.execute(
+            "INSERT INTO BatchExternalContexts ("
+            + ",".join(COPY_COLUMNS)
+            + ") VALUES ("
+            + ",".join("?" for _ in COPY_COLUMNS)
+            + ")",
+            (destination_id, *(source[key] for key in _CONTEXT_COLUMNS), "instance_copy", source["captured_at"]),
+        )

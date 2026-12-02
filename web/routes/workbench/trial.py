@@ -5,22 +5,27 @@ import re
 from flask import current_app, g, request
 
 from core.models.content import content_text
-from core.models.workbench_command import SHAPE_REJECTED, validate_request_key
+from core.models.workbench_command import SHAPE_REJECTED
 from core.models.workbench_trial import reference, reject
 from core.models.workbench_trial_catalog import TrialCatalogScope
 from core.services.workbench import messages
-from core.services.workbench.commands import command_lookup_payload
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.facts.source_revisions import TRIAL_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.trial.catalog import WorkbenchTrialCatalogService
+from core.services.workbench.trial.facts import trial_source_state
 from web.api_responses import json_response, query_success
 from web.runtime_host import wall_clock
 
-from .api_responses import api_endpoint, read_endpoint
-from .data_context import request_data_context
-from .read_context import bind_read_snapshot, current_snapshot_time, read_snapshot_time
+from .api_responses import api_endpoint
+from .read_context import (
+    bind_read_snapshot,
+    current_snapshot_time,
+    read_snapshot_time,
+    rebind_read_snapshot,
+    resolve_read_snapshot,
+    unbound_snapshot,
+)
 from .request_json import BodyTexts, command_body, read_json_body, single_value_arguments
-from .write_context import issue_write_context, validate_write_context
+from .write_context import admit_write_context, issue_write_context
 
 
 def _service():
@@ -29,8 +34,7 @@ def _service():
     return WorkbenchTrialService(
         g.db,
         context_factory=issue_write_context,
-        context_validator=validate_write_context,
-        data_context=request_data_context(),
+        context_admitter=admit_write_context,
         clock=wall_clock(current_app),
     )
 
@@ -40,44 +44,44 @@ _BODY = BodyTexts(transport=_UNREADABLE, malformed=_UNREADABLE, incomplete=SHAPE
 
 
 def _command():
-    value = command_body(_BODY, stale="本页数据已过期，试调还没有保存。请刷新页面后重新填写。")
-    g.workbench_result_target = "/api/workbench/v1/trial/commands/" + value["request_key"]
-    return value
+    return command_body(_BODY, stale="本页数据已过期，试调还没有保存。请刷新页面后重新填写。")
 
 
-def _query(read, scope, *, data_context, precheck=None):
+def _draft_state():
+    state = trial_source_state(g.db)
+    return state, {"revisions": state}
+
+
+def _scenario_state(header):
+    return None, {
+        "scenario_ref": header["scenario_ref"],
+        "draft_ref": header["draft_ref"],
+        "revision": header["revision"],
+    }
+
+
+def _query(read, scope, *, precheck, bind_state):
+    """One read transaction: ``precheck`` (the entity header), ``bind_state(header)`` producing
+    ``(state, fingerprint)`` bound or checked as the read snapshot before any heavy read, then ``read(header, state)``."""
     allowed = {"snapshot_ref"}
     single_value_arguments(allowed, message=messages.STALE)
     token = request.args.get("snapshot_ref")
     as_of, binding = read_snapshot_time(token)
     with candidate_read_snapshot(g.db):
-        checked = precheck() if precheck is not None else None
-        state = {
-            "revisions": read_source_revisions(g.db, TRIAL_SOURCE_KEYS),
-            "data_context_ref": data_context.ref(),
-        }
-        snapshot = bind_read_snapshot(scope, content_text(state), token, as_of=as_of, binding=binding)
-        data = read(checked) if precheck is not None else read()
+        checked = precheck()
+        state, fingerprint = bind_state(checked)
+        snapshot = bind_read_snapshot(scope, content_text(fingerprint), token, as_of=as_of, binding=binding)
+        data = read(checked, state)
     return query_success(data, snapshot)
 
 
-@read_endpoint
+@api_endpoint
 def trial_create_preview():
     body = read_json_body(_BODY)
     as_of = current_snapshot_time()
-    service = _service()
-    with candidate_read_snapshot(g.db):
-        data = service.preview_create(body)
-        state = {
-            "revisions": read_source_revisions(g.db, TRIAL_SOURCE_KEYS),
-            "data_context_ref": service.data_context.ref(),
-        }
-        snapshot = bind_read_snapshot(
-            {"kind": "trial_create_preview", "scope": data["scope"]},
-            content_text(state),
-            as_of=as_of,
-        )
-    return query_success(data, snapshot)
+    # 预检的读快照由 preview_create 自己持有；创建预检不续读，创建时由写令牌核对预检时的数据没变。
+    data = _service().preview_create(body)
+    return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
@@ -91,10 +95,10 @@ def trial_read(draft_ref):
     reference(draft_ref)
     service = _service()
     return _query(
-        lambda header: service.get(draft_ref, header=header),
-        {"draft_ref": draft_ref},
-        data_context=service.data_context,
+        lambda header, state: service.get(draft_ref, header=header, source_state=state),
+        {"kind": "trial_draft", "draft_ref": draft_ref},
         precheck=lambda: service.require_draft_header(draft_ref),
+        bind_state=lambda _header: _draft_state(),
     )
 
 
@@ -118,22 +122,13 @@ def trial_discard(draft_ref):
 
 @api_endpoint
 def trial_scenario(scenario_ref):
-    reference(scenario_ref)
     service = _service()
     return _query(
-        lambda header: service.scenario(scenario_ref, header=header),
-        {"scenario_ref": scenario_ref},
-        data_context=service.data_context,
-        precheck=lambda: service.require_scenario_header(scenario_ref),
+        lambda header, _state: service.scenario(scenario_ref, header=header),
+        {"kind": "trial_scenario", "scenario_ref": scenario_ref},
+        precheck=lambda: service.require_scenario_scalar_header(scenario_ref),
+        bind_state=lambda header: _scenario_state(header),
     )
-
-
-@api_endpoint
-def trial_receipt(request_key):
-    if request.args:
-        reject("invalid_input", "查询保存结果时不需要其他筛选条件。请直接点「查询结果」。", 400)
-    validate_request_key(request_key)
-    return json_response(command_lookup_payload(_service().lookup(request_key)))
 
 
 def _catalog(collection):
@@ -148,11 +143,20 @@ def _catalog(collection):
     scope = TrialCatalogScope(collection, status=request.args.get("status", "all"),
         base_kind=request.args.get("base_kind"), base_ref=request.args.get("base_ref"), **numbers)
     token = request.args.get("snapshot_ref")
-    as_of, binding = read_snapshot_time(token)
-    data, snapshot = WorkbenchTrialCatalogService(g.db).catalog(
-        scope,
-        bind_snapshot=lambda content: bind_read_snapshot(scope.scope(), content, token, as_of=as_of, binding=binding),
-    )
+    service = WorkbenchTrialCatalogService(g.db)
+    if token is not None:
+        binding = resolve_read_snapshot(token)
+        data, snapshot = service.catalog(
+            scope,
+            bind_snapshot=lambda read_scope, content: rebind_read_snapshot(read_scope, content, token, binding=binding),
+            continuation=True,
+        )
+    else:
+        as_of = current_snapshot_time()
+        data, snapshot = service.catalog(
+            scope,
+            bind_snapshot=lambda read_scope, content: bind_read_snapshot(read_scope, content, None, as_of=as_of),
+        )
     return query_success(data, snapshot)
 
 
@@ -173,6 +177,6 @@ def register_trial_routes(bp):
         ("/drafts/preview", trial_create_preview, ["POST"]), ("/drafts", trial_create, ["POST"]),
         ("/drafts/<draft_ref>", trial_read, ["GET"]), ("/drafts/<draft_ref>/change", trial_change, ["POST"]),
         ("/drafts/<draft_ref>/save", trial_save, ["POST"]), ("/drafts/<draft_ref>/discard", trial_discard, ["POST"]),
-        ("/scenarios/<scenario_ref>", trial_scenario, ["GET"]), ("/commands/<request_key>", trial_receipt, ["GET"]),
+        ("/scenarios/<scenario_ref>", trial_scenario, ["GET"]),
     ):
         bp.add_url_rule(base + suffix, view_func=function, methods=methods)

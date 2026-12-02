@@ -24,7 +24,7 @@ def test_freeze_window_bounds(run_case):
     ):
         update_schedule_rows(case.conn, 1, where="op_id = ?", params=(ids[batch],), start_time=start, end_time=end)
     case.conn.commit()
-    settings = case.settings("B1", "inside", "after", hold_window={"start": "2026-09-09T08:00", "end": "2026-09-10T08:00"})
+    settings = case.settings("B1", "inside", "after", hold_window={"start": "2026-09-09T08:00:00", "end": "2026-09-10T08:00:00"})
     result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections()))
     assert result.schedule_input.seeds.frozen_op_ids == {ids["inside"]}
     for outcome in result.candidate_outcomes.values():
@@ -108,17 +108,15 @@ def test_point_prefix_carries_its_witness_and_a_mismatched_witness_rejects_the_w
                                     setup_hours=0, unit_hours=0, quantity=3)
 
     def freeze(point_work):
-        meta = {}
         facts = Op(official_source=lambda version: {"point_work": lambda: point_work})
-        frozen, seeds = build_freeze_window_seed(
-            prev_version=1, start_dt=datetime(2026, 9, 9), reschedulable_operations=ops, meta=meta,
+        return build_freeze_window_seed(
+            prev_version=1, start_dt=datetime(2026, 9, 9), reschedulable_operations=ops,
             point_validator=stored_point_validator(facts, 1), schedule_rows_reader=lambda **_: rows,
             hold_window=(datetime(2026, 9, 9, 9), datetime(2026, 9, 9, 11)))
-        return frozen, seeds, meta
 
-    frozen, seeds, meta = freeze({2: {"witness": witness}})
-    assert frozen == {1, 2} and meta["freeze_state"] == "active"
-    interval, point = seeds
+    outcome = freeze({2: {"witness": witness}})
+    assert outcome.frozen_op_ids == frozenset({1, 2}) and outcome.applied is True
+    interval, point = outcome.seed_results
     assert "_point_evidence" not in interval
     assert point["_point_evidence"] is witness
     assert type(coerce_seed_result_item(point)) is PointSeedResult
@@ -127,3 +125,140 @@ def test_point_prefix_carries_its_witness_and_a_mismatched_witness_rejects_the_w
     with pytest.raises(CandidateRunInputError) as exc:
         freeze(bad)
     assert exc.value.code == "point_evidence_unproven"
+
+
+def test_merged_external_derived_seed_does_not_inflate_freeze_window_summary():
+    """无不重排时段时，合并外协实际派生的兄弟工序种子由求解器固定，但不计入 algo.freeze_window 的冻结计数。"""
+    import time
+    from datetime import date
+    from types import SimpleNamespace as Op
+
+    from core.algorithm_contracts.types import ScheduleResult, ScheduleSummary
+    from core.algorithms.evaluation import compute_metrics
+    from core.algorithms.evaluation_completion import prepare_evaluation_context
+    from core.models.batch import Batch
+    from core.models.enums import SortStrategy
+    from core.models.schedule_config_runtime_fields import default_snapshot_values
+    from core.models.schedule_config_runtime_snapshot import snapshot_from_values
+    from core.services.scheduler.contracts.schedule_summary_types import SummaryBuildContext
+    from core.services.scheduler.run.freeze_window import build_freeze_window_seed
+    from core.services.scheduler.run.schedule_input_runtime_support import prepare_runtime_seeds
+    from core.services.scheduler.run.schedule_input_seed_metadata import merged_external_group_identity
+    from core.services.scheduler.summary.schedule_summary import build_result_summary
+
+    completed_op = Op(
+        id=10, op_code="B1-10", batch_id="B1", seq=10, piece_id=None, source="external",
+        supplier_id="S1", op_type_id="T-EXT", op_type_name="外协", ext_merge_mode="merged", ext_group_id="G1",
+        external_days=1.0, machine_id=None, operator_id=None,
+    )
+    sibling_op = Op(
+        id=20, op_code="B1-20", batch_id="B1", seq=20, piece_id=None, source="external",
+        supplier_id="S1", op_type_id="T-EXT", op_type_name="外协", ext_merge_mode="merged", ext_group_id="G1",
+        external_days=1.0, machine_id=None, operator_id=None,
+    )
+    ops = [completed_op, sibling_op]
+    start, end = datetime(2026, 9, 10, 8), datetime(2026, 9, 11, 8)
+    outcome = build_freeze_window_seed(
+        prev_version=1, start_dt=start, reschedulable_operations=[sibling_op],
+        point_validator=lambda row: None, schedule_rows_reader=lambda **_: [], hold_window=None,
+    )
+    assert outcome.enabled is False and outcome.frozen_op_ids == frozenset()
+    assert outcome.disabled_reason == "config_disabled"
+
+    exec_seed = {
+        "op_id": 10, "batch_id": "B1", "seq": 10, "op_code": "B1-10", "source": "external",
+        "start_time": start, "end_time": end, "machine_id": None, "operator_id": None,
+        "supplier_id": "S1", "seed_source": "execution_fact",
+    }
+    group_key = merged_external_group_identity(completed_op)
+    assert group_key is not None
+    fixed_ids, seeds, to_schedule, _ = prepare_runtime_seeds(
+        operations=ops,
+        algo_ops=ops,
+        frozen_op_ids=outcome.frozen_op_ids,
+        freeze_seed_results=outcome.seed_results,
+        execution_completed_op_ids={10},
+        execution_seed_results=[exec_seed],
+        actual_group_intervals={group_key: (start, end)},
+        raise_schedule_empty_result_fn=lambda msg, *, reason: (_ for _ in ()).throw(AssertionError(f"{reason}: {msg}")),
+        validate_fixed_operator_qualifications_fn=lambda rows: None,
+    )
+    # 求解器仍固定派生的兄弟工序 20
+    assert fixed_ids == {20}
+    assert to_schedule == []
+    assert any(row["op_id"] == 20 for row in seeds)
+    # 经由真实 build_result_summary 端到端验证：algo.freeze_window 只统计不重排时段冻结的工序（0）
+    batch = Batch(batch_id="B1", part_no="P1", due_date="2026-09-20", priority="normal", quantity=1)
+    result_rows = [
+        ScheduleResult(
+            op_id=row["op_id"],
+            op_code=row["op_code"],
+            batch_id=row["batch_id"],
+            seq=row["seq"],
+            machine_id=row["machine_id"],
+            operator_id=row["operator_id"],
+            start_time=row["start_time"],
+            end_time=row["end_time"],
+            source=row["source"],
+            op_type_name="外协",
+        )
+        for row in seeds
+    ]
+    prepared = prepare_evaluation_context(batches={"B1": batch}, expected_operations=[], seed_results=result_rows)
+    metrics = compute_metrics(
+        result_rows, prepared=prepared, seed_occupancies_by_op_id={}, outside_occupancies=(), failure_details=[]
+    )
+    cfg = snapshot_from_values(
+        dict(default_snapshot_values(), freeze_window_enabled="no", auto_assign_enabled="no", freeze_window_days=0)
+    )
+    summary = ScheduleSummary(
+        success=True,
+        total_ops=len(result_rows),
+        scheduled_ops=len(result_rows),
+        failed_ops=0,
+        warnings=[],
+        errors=[],
+        duration_seconds=0.0,
+    )
+    out = build_result_summary(
+        ctx=SummaryBuildContext(
+            cfg=cfg,
+            version=1,
+            normalized_batch_ids=["B1"],
+            start_dt=start,
+            end_date=date(2026, 9, 20),
+            batches={"B1": batch},
+            operations=ops,
+            results=result_rows,
+            summary=summary,
+            used_strategy=SortStrategy.PRIORITY_FIRST,
+            used_params={},
+            algo_mode="greedy",
+            objective_name="min_overdue",
+            time_budget_seconds=5,
+            best_metrics=metrics,
+            scheduled_op_ids={row.op_id for row in result_rows},
+            freeze=outcome,
+            missing_internal_resource_op_ids=set(),
+            t0=time.monotonic(),
+            readiness_gate_enabled=False,
+            fallback_counts={},
+            graph_analysis_public=None,
+            graph_analysis_diagnostics=None,
+            candidate_comparison_public={
+                "primary_objective": "min_overdue",
+                "target_objectives": ["min_overdue"],
+                "selection": {"selected_score": [0.0]},
+            },
+            execution_snapshot_op_ids=[],
+            execution_snapshot_op_count=0,
+        )
+    )
+    assert out["algo"]["freeze_window"] == {
+        "enabled": "no",
+        "days": 0,
+        "frozen_op_count": 0,
+        "frozen_batch_count": 0,
+        "freeze_disabled_reason": "config_disabled",
+    }
+    assert "freeze_window" not in out["algo"]["hard_constraints"]

@@ -1,14 +1,146 @@
-// 工作台前端唯一的契约原语：形状谓词、工厂日历日期、工厂本地时间与统一错误对象。
-// 统一错误对象：{ message, code, fields, conflicts, committed, status, requestRef, requestKey, resultTarget }。
-// committed 默认 false（请求没有发出或明确没有生效）；命令或回执查询之后的结果校验一律显式传 'unknown'。
+// 工作台前端唯一的契约原语：形状谓词、深比较、工厂日历日期、工厂本地时间与统一错误对象。
+// 统一错误对象：{ message, code, fields, conflicts, status, requestRef }。
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string';
 const nonempty = value => typeof value === 'string' && value.length > 0;
 // 后端永久编号：48 位小写十六进制。
 const ref48 = value => typeof value === 'string' && /^[0-9a-f]{48}$/.test(value);
+// 后端回执与请求编号：32 位小写十六进制。
+const hex32 = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
 // 后端快照、预检与写入令牌：32 位 URL 安全字符。十六进制的回执编号不用它。
 const token32 = value => typeof value === 'string' && /^[A-Za-z0-9_-]{32}$/.test(value);
+
+function canonical(value) {
+  return JSON.stringify(value, (_, item) => object(item) ? Object.keys(item).sort().reduce((out, key) => { out[key] = item[key]; return out; }, {}) : item);
+}
+const equal = (a, b) => canonical(a) === canonical(b);
+// 十进制数值字面量：允许可选正负号、小数与科学计数法（如 1e1、.5、1.），排除空白、0x/0b/0o 进制字面量与 Infinity/NaN。
+const DECIMAL_TEXT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+function parseDecimalText(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || !DECIMAL_TEXT.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+function sameNumText(a, b) {
+  const ta = a == null ? '' : String(a).trim();
+  const tb = b == null ? '' : String(b).trim();
+  if (ta === '' && tb === '') return true;
+  const na = parseDecimalText(ta), nb = parseDecimalText(tb);
+  if (na !== null && nb !== null) return na === nb;
+  return ta === tb;
+}
+function sameTrimText(a, b) {
+  return (a == null ? '' : String(a).trim()) === (b == null ? '' : String(b).trim());
+}
+// Python 3.8 str.isspace() 的精确 29 个空白码点（与 core/models/enums.py:PYTHON38_ISSPACE_CODEPOINTS 同源）。
+const PY_SPACE = '[\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
+const BLANK_PY_SPACE = new RegExp('^' + PY_SPACE + '*$');
+const TRIM_PY_SPACE = new RegExp('^' + PY_SPACE + '+|' + PY_SPACE + '+$', 'g');
+const SURROUNDING_PY_SPACE = new RegExp('^' + PY_SPACE + '|' + PY_SPACE + '$');
+const trimPySpace = value => value.replace(TRIM_PY_SPACE, '');
+const isBlankPySpace = value => BLANK_PY_SPACE.test(value);
+const hasSurroundingPySpace = value => SURROUNDING_PY_SPACE.test(value);
+function normalizeSecondText(value) {
+  const raw = value == null ? '' : String(value).trim().replace(' ', 'T');
+  if (!raw) return '';
+  const padded = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(raw) ? raw + ':00' : raw;
+  return localSecond(padded) ? padded : raw;
+}
+const sameSecondText = (a, b) => normalizeSecondText(a) === normalizeSecondText(b);
+function normalizeLocalTimeText(value) {
+  const raw = value == null ? '' : String(value).trim().replace(' ', 'T');
+  if (!raw) return '';
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?$/.exec(raw);
+  if (!match) return raw;
+  const second = match[2] || '00';
+  const fraction = (match[3] || '').padEnd(6, '0');
+  const normalized = match[1] + ':' + second + (fraction === '000000' ? '' : '.' + fraction);
+  return localTime(normalized) ? normalized : raw;
+}
+const sameLocalTimeText = (a, b) => normalizeLocalTimeText(a) === normalizeLocalTimeText(b);
+// 无序引用集合：严格区分 null/undefined（未登记）与 []（明确空集合）。
+function sameRefSet(a, b) {
+  if (a == null && b == null) return true;
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  const sa = new Set(a), sb = new Set(b);
+  if (sa.size !== sb.size) return false;
+  for (const item of sa) if (!sb.has(item)) return false;
+  return true;
+}
+function samePeriods(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  return a.every((p, i) => {
+    const q = b[i];
+    return p === q || Boolean(p && q && p.start === q.start && p.end === q.end && p.day_offset === q.day_offset);
+  });
+}
+function sameMultiset(a, b, sameItem) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const used = new Array(b.length).fill(false);
+  for (const left of a) {
+    let matched = false;
+    for (let i = 0; i < b.length; i++) {
+      if (!used[i] && sameItem(left, b[i])) { used[i] = true; matched = true; break; }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+function sameFieldValue(kind, a, b) {
+  if (kind === 'number') return sameNumText(a, b);
+  if (kind === 'trim') return sameTrimText(a, b);
+  if (kind === 'second') return sameSecondText(a, b);
+  if (kind === 'localTime') return sameLocalTimeText(a, b);
+  if (kind === 'refSet') return sameRefSet(a, b);
+  if (kind === 'periods') return samePeriods(a, b);
+  return a === b;
+}
+// 通用三路合并：按业务字段/联动组算三方差异，服从新基线可写权限（writable=false 强制采用新基线并记入 locked）。
+// 双方都改且不等价时按新基线对齐并在 conflicts 中返回纯中文业务字段名，交由调用方提示核对。
+function reconcileDraft(local, base, fresh, specs) {
+  const next = { ...fresh };
+  const conflicts = [], locked = [];
+  for (const spec of specs) {
+    const writable = spec.writable !== false;
+    if (Array.isArray(spec.keys)) {
+      const localChanged = !spec.same(local, base);
+      const remoteChanged = !spec.same(fresh, base);
+      const sameAsFresh = spec.same(local, fresh);
+      if (!writable) {
+        if (localChanged && !sameAsFresh) locked.push(spec.label);
+      } else if (localChanged && !remoteChanged) {
+        for (const k of spec.keys) next[k] = local[k];
+      } else if (localChanged && remoteChanged && !sameAsFresh) {
+        conflicts.push(spec.label);
+      }
+      continue;
+    }
+    const key = spec.key;
+    const localChanged = !sameFieldValue(spec.kind, local[key], base[key]);
+    const remoteChanged = !sameFieldValue(spec.kind, fresh[key], base[key]);
+    const sameAsFresh = sameFieldValue(spec.kind, local[key], fresh[key]);
+    if (!writable) {
+      if (localChanged && !sameAsFresh) locked.push(spec.label);
+    } else if (localChanged && !remoteChanged) {
+      next[key] = local[key];
+    } else if (localChanged && remoteChanged && !sameAsFresh) {
+      conflicts.push(spec.label);
+    }
+  }
+  return { draft: next, conflicts, locked };
+}
+function reconcileNotice({ conflicts = [], locked = [] }) {
+  const parts = [];
+  if (conflicts.length) parts.push('以下项与最新资料同时被修改，已先按最新资料对齐：' + conflicts.join('、'));
+  if (locked.length) parts.push('以下项因最新状态已锁定或改为只读，未沿用旧草稿：' + locked.join('、'));
+  return parts.length ? parts.join('；') + '。请核对后再保存。' : '';
+}
 
 // 工厂日历日只做年月日算术，不经过本机 Date，结果与浏览器时区无关。
 function monthDays(year, month) {
@@ -23,13 +155,21 @@ function calendarDay(year, month, day) {
 }
 const isDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
   && calendarDay(Number(value.slice(0, 4)), Number(value.slice(5, 7)), Number(value.slice(8)));
-// 按日历逐日挪动 YYYY-MM-DD；到 0001-01-01 或 9999-12-31 就停。
+function dateRange(value, prefix = '') {
+  const validStart = object(value) && isDate(value.start_date);
+  if (!validStart || !isDate(value.end_date))
+    throw failure('请选择正确的开始和结束日期。',
+      { fields: [{ path: prefix + (!validStart ? 'start_date' : 'end_date'), message: '请按 2026-09-13 这样填写日期。' }] });
+  if (value.start_date > value.end_date)
+    throw failure('结束日期不能早于开始日期。',
+      { fields: [{ path: prefix + 'end_date', message: '结束日期不能早于开始日期。' }] });
+  return { start_date: value.start_date, end_date: value.end_date };
+}
+// 按日历逐日挪动 YYYY-MM-DD。
 function moveDay(value, offset) {
   let [year, month, day] = value.split('-').map(Number);
   const direction = Math.sign(offset);
   for (let i = 0; i < Math.abs(offset); i++) {
-    if (direction < 0 && year === 1 && month === 1 && day === 1) break;
-    if (direction > 0 && year === 9999 && month === 12 && day === 31) break;
     day += direction;
     if (day < 1) { month--; if (month === 0) { year--; month = 12; } day = monthDays(year, month); }
     if (day > monthDays(year, month)) { day = 1; month++; if (month === 13) { year++; month = 1; } }
@@ -56,25 +196,34 @@ function localTime(value) {
 const localSecond = value => localTime(value) && value.length === 19;
 
 const failures = new WeakSet();
-function failure(message, { code = null, fields = [], conflicts = [], committed = false, status = null,
-  requestRef = null, requestKey = null, resultTarget = null } = {}) {
-  const error = Object.assign(new Error(message), { code, fields, conflicts, committed, status, requestRef, requestKey, resultTarget });
+function failure(message, { code = null, fields = [], conflicts = [], status = null,
+  requestRef = null, confirmedUncommitted = false } = {}) {
+  const error = Object.assign(new Error(message), { code, fields, conflicts, status, requestRef, confirmedUncommitted: Boolean(confirmedUncommitted) });
   failures.add(error);
   return error;
 }
 const isFailure = error => failures.has(error);
 // 领域校验函数：领域给出本领域数据不完整时的通用文案与错误选项，调用处可换成具体文案。
-// 命令或回执查询之后的结果校验用 checker(文案, { committed: 'unknown' }) 单独绑定一份。
 const checker = (fallback, details) => (valid, message = fallback) => { if (!valid) throw failure(message, details); };
+// 唯一共享 SQLite 命令回执定型点：T.command 已保证 payload 为 ok===true 对象，这里校验 result / 32 位十六进制 receipt_ref / data 对象，交出定型回执。
+function commandReceipt(payload, allowedResults, message = '保存结果不完整，请刷新页面核对最新状态。') {
+  if (!allowedResults.includes(payload.result) || !hex32(payload.receipt_ref) || !object(payload.data))
+    throw failure(message);
+  return payload;
+}
 
 const APSContractKit = {
-  object, text, nonempty, ref48, token32,
-  monthDays, monthKey, dateKey, monthRange, isDate, moveDay, today, thisMonth,
-  localTime, localSecond, failure, isFailure, checker
+  object, text, nonempty, ref48, hex32, token32, canonical, equal,
+  parseDecimalText, sameNumText, sameTrimText, trimPySpace, isBlankPySpace, hasSurroundingPySpace, sameSecondText, sameLocalTimeText,
+  sameRefSet, samePeriods, sameMultiset, sameFieldValue, reconcileDraft, reconcileNotice,
+  monthDays, monthKey, dateKey, monthRange, isDate, dateRange, moveDay, today, thisMonth,
+  localTime, localSecond, failure, isFailure, checker, commandReceipt
 };
 export {
-  object, text, nonempty, ref48, token32,
-  monthDays, monthKey, dateKey, monthRange, isDate, moveDay, today, thisMonth,
-  localTime, localSecond, failure, isFailure, checker, APSContractKit
+  object, text, nonempty, ref48, hex32, token32, canonical, equal,
+  parseDecimalText, sameNumText, sameTrimText, trimPySpace, isBlankPySpace, hasSurroundingPySpace, sameSecondText, sameLocalTimeText,
+  sameRefSet, samePeriods, sameMultiset, sameFieldValue, reconcileDraft, reconcileNotice,
+  monthDays, monthKey, dateKey, monthRange, isDate, dateRange, moveDay, today, thisMonth,
+  localTime, localSecond, failure, isFailure, checker, commandReceipt, APSContractKit
 };
 export default APSContractKit;

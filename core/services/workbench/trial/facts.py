@@ -1,98 +1,181 @@
 """Complete production evidence, with no trial/command bookkeeping feedback loop."""
 
-from typing import Any, Dict, NamedTuple, Tuple
+from datetime import datetime
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
-from core.models.workbench_execution import ExecutionProjection
-from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
-from core.models.workbench_trial import reject
-from core.services.execution.ledger_reader import ExecutionLedgerReadScope
-from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from core.services.execution.ledger_reader import AdmittedExecutionProjections, ExecutionLedgerReadScope
+from core.services.workbench.facts.plan_closeout import closeout_operation_refs, closeout_scope, official_scope
+from core.services.workbench.facts.production_capture import (
+    CaptureScope,
+    ProductionFactsCapture,
+    scope_at_version,
+)
 from core.services.workbench.facts.source_revisions import TRIAL_SOURCE_KEYS, read_source_revisions
-from core.services.workbench.run.jobs_facts import run_baseline
+from core.services.workbench.run import reported_execution
 from core.services.workbench.run.preflight_facts import PreflightFacts
+from core.services.workbench.run.reported_execution import load_execution, reported_since, require_protection_window
 
 from .occupancy import ReportedExecution, reported_projection
 
 LIVE_TRIAL_SOURCE_KEYS = tuple(key for key in TRIAL_SOURCE_KEYS if key != "trial_records")
 
 
+def trial_source_state(conn) -> Dict[str, int]:
+    """One read transaction's trial source revisions (``TRIAL_SOURCE_KEYS``), read once and handed to every reader."""
+    return read_source_revisions(conn, TRIAL_SOURCE_KEYS)
+
+
 class TrialExecutionFacts(NamedTuple):
-    projections: Tuple[ExecutionProjection, ...]
+    projections: AdmittedExecutionProjections
     snapshots: Dict[str, Dict[str, Any]]
     reported: Dict[str, ReportedExecution]
     operations: Dict[str, Dict[str, Any]]
+    outside_reported_count: int
 
 
 class LiveTables:
-    """Read and cache only the live tables required by trial validation and projection."""
+    """Read and cache only the live tables required by trial validation and projection; the capture's repository
+    rejects a name that is not a live table."""
 
     def __init__(self, capture):
         self._capture = capture
 
     def __getitem__(self, name):
-        if name not in self._capture.table_names:
-            raise KeyError(name)
         return self._capture.table(name)
 
-    def get(self, name, default=None):
-        return self._capture.table(name) if name in self._capture.table_names else default
 
+def execution_facts(
+    selected_refs, plan_rows, closure_refs, *, window_start, operation_refs, ledger: ExecutionLedgerReadScope
+) -> TrialExecutionFacts:
+    """试调要核对的执行范围：试调来源的全部工序、当前正式计划自身的工序（``plan_rows``），以及实际占用可能伸进
+    来源窗口的范围外非外协工序（``reported_since(window_start)``）。这份范围的执行快照是草稿准入记下的比较基准。
 
-def facts_unchanged(admission, live):
-    """Whether production still has the draft admission's source revisions."""
-    return live["capture"].matches_admitted(admission["facts"])
-
-
-def execution_facts(tables, selected_refs, *, operation_refs, ledger: ExecutionLedgerReadScope) -> TrialExecutionFacts:
-    refs = set(selected_refs)
-    refs.update(operation_refs[row["op_id"]] for row in tables["Schedule"])
-    for row in tables["WorkbenchProductionReports"]:
-        refs.add(row["operation_ref"])
-    if len(refs) > MAX_WINDOW_OPERATIONS:
-        reject("query_too_large", f"试调及真实执行保护范围超过{MAX_WINDOW_OPERATIONS}道工序，未遗漏范围外占用。", 413)
-    loaded = ledger.reader.load_many(ledger, sorted(refs))
-    values = ledger.reader.project_loaded(loaded, include_history=False)
+    ``closure_refs`` 是结案判定的整批闭包（试调批次与当前正式计划所涉批次的全部现有工序，含建稿后新增的同步工序）；
+    它和准入范围一次读出，全部投影交给结案判定，``snapshots``/``reported``/``operations`` 只留准入范围，比较基准不变。
+    试调各行挪到来源窗口之前时，那段时间里的历史实占由 ``occupancy_live`` 在核对时按各行最早开始补读。
+    """
+    base_refs = set(selected_refs)
+    base_refs.update(operation_refs[op_id] for op_id in plan_rows)
+    outside_refs = reported_since(ledger, window_start, exclude_refs=base_refs, scene="试调")
+    admitted = base_refs | set(outside_refs)
+    projections, operations = load_execution(ledger, admitted | closure_refs)
     snapshots: Dict[str, Dict[str, Any]] = {}
     reported: Dict[str, ReportedExecution] = {}
-    for row in values:
-        snap = row.to_dict()
-        snapshots[row.operation_ref] = snap
-        reported[row.operation_ref] = reported_projection(row, snap)
-    return TrialExecutionFacts(tuple(values), snapshots, reported, loaded["operations"])
+    for ref, row in projections.by_ref.items():
+        if ref in admitted:
+            snap = row.to_dict()
+            snapshots[ref] = snap
+            reported[ref] = reported_projection(row, snap)
+    admitted_operations = {ref: row for ref, row in operations.items() if ref in admitted}
+    return TrialExecutionFacts(projections, snapshots, reported, admitted_operations, len(outside_refs))
 
 
-def saved_capture(conn, admission):
-    """This transaction's capture, pre-seeded with complete un-cropped tables when revisions still match."""
-    capture = ProductionFactsCapture(conn)
-    capture.prefill_from_admitted(admission["facts"])
-    return capture
+def occupancy_live(live, since: datetime):
+    """核对占用用的现场上下文：执行占用覆盖实际占用伸进 ``since`` 之后的全部非外协工序。
 
-
-def live_context(conn, origin, capture, *, ledger: ExecutionLedgerReadScope, data_context):
-    """Live production plus the execution of the trial's whole operation scope."""
-    facts = {"tables": LiveTables(capture)}
-    preflight = PreflightFacts(conn, ledger=ledger, capture=capture)
-    exec_facts = execution_facts(
-        facts["tables"],
-        origin.operation_refs,
-        operation_refs=preflight.operation_refs,
-        ledger=ledger,
+    ``since`` 是来源排产起日零点与非执行锚试调行最早开始中更早的那个（工厂本地时间）。
+    未早于来源窗口起点时零额外查询；更早时只补读新增的范围外非外协历史报工，准入比较基准（``live["execution"]``）不变。
+    """
+    if since >= live["window_start"]:
+        return live
+    reported = live["execution_reported"]
+    outside_count = live["outside_reported_count"]
+    ledger = live["preflight_facts"].ledger
+    extra = ledger.reader.repo.internal_operations_reported_since(
+        since.isoformat(),
+        exclude_refs=reported,
+        limit=reported_execution.MAX_WINDOW_OPERATIONS - outside_count + 1,
     )
-    preflight.execution_projections.update((row.operation_ref, row) for row in exec_facts.projections)
+    require_protection_window(outside_count + len(extra), "试调")
+    if not extra:
+        return live
+    projections, operations = load_execution(ledger, extra)
     return {
-        "facts": facts,
-        "capture": capture,
-        "execution": exec_facts.snapshots,
-        "execution_reported": exec_facts.reported,
-        "execution_operations": exec_facts.operations,
-        "revisions": read_source_revisions(conn, LIVE_TRIAL_SOURCE_KEYS),
-        "data_context_ref": data_context.ref(),
-        "resource_facts": capture.resource_facts(),
-        "baseline": run_baseline(capture=capture),
-        "preflight_facts": preflight,
-        "origin": origin,
+        **live,
+        "execution_reported": {
+            **reported,
+            **{ref: reported_projection(row, row.to_dict()) for ref, row in projections.by_ref.items()},
+        },
+        "execution_operations": {**live["execution_operations"], **operations},
     }
 
 
-def entity_maps(tables):
-    return {(row["kind"], row["entity_key"]): row["ref"] for row in tables["WorkbenchEntityRefs"] if row["active"] == 1}
+def saved_capture(conn, admission, source_state: Dict[str, int]) -> Tuple[ProductionFactsCapture, bool]:
+    """This transaction's capture under ``source_state``'s revisions, pre-seeded with complete un-cropped tables when
+    they still match the admission's, plus whether production still matches."""
+    capture = ProductionFactsCapture.under_revisions(conn, source_state)
+    return capture, capture.prefill_from_admitted(admission["facts"])
+
+
+def stored_trial_scope(conn, origin, latest_version) -> CaptureScope:
+    """The live closure a stored trial reads: the current official version's batches and the trial's own;
+    ``latest_version`` is that current official version, read by the caller in this read snapshot."""
+    return scope_at_version(conn, latest_version, extra_batch_ids=[batch["batch_id"] for batch in origin.batches.values()])
+
+
+def live_context(
+    conn,
+    origin,
+    capture,
+    *,
+    ledger: ExecutionLedgerReadScope,
+    source_state: Dict[str, int],
+    baseline,
+    facts_unchanged: bool,
+    live_operation_refs: Optional[Dict[int, str]] = None,
+):
+    """Live production plus the execution of the trial's whole operation scope.
+
+    ``capture`` is bound to the trial's live closure and ``baseline`` is its current official plan, both taken in
+    this transaction by the caller, as is ``source_state``. ``live_operation_refs`` is the live
+    ``WorkbenchPlanSourceRefs`` index already built from ``capture`` when creating a new draft (never the
+    ``TrialOrigin.refs_by_op_id`` view that may carry archived deferred-batch entries). The execution of every
+    operation the closeout of the trial's and the official plan's batches covers is read here once, and that closeout
+    (``official_scope``) is judged here once, at the source run's start, for every reader of this context.
+    """
+    facts = {"tables": LiveTables(capture)}
+    preflight = PreflightFacts(conn, ledger=ledger, capture=capture, operation_refs=live_operation_refs)
+    start = origin.source.dates.start
+    version = baseline["version"] or 0
+    plan_rows = preflight.latest_plan_rows(version)
+    trial_batch_ids = frozenset(batch["batch_id"] for batch in origin.batches.values())
+    closeout_by_batch = closeout_scope(preflight.tables["BatchOperations"], trial_batch_ids, plan_rows)
+    exec_facts = execution_facts(
+        origin.operation_refs,
+        plan_rows,
+        closeout_operation_refs(closeout_by_batch, preflight.operation_refs),
+        window_start=start.isoformat(),
+        operation_refs=preflight.operation_refs,
+        ledger=ledger,
+    )
+    preflight.bind_execution_projections(exec_facts.projections)
+    scope = official_scope(
+        preflight.tables["BatchOperations"],
+        preflight.operation_refs,
+        plan_rows,
+        preflight.execution_projections,
+        start,
+        prev_version=version,
+        context_verdicts=preflight.context_verdicts,
+        batches_by_id=capture.index("Batches", "batch_id"),
+        closeout_by_batch=closeout_by_batch,
+    )
+    return {
+        "facts": facts,
+        "capture": capture,
+        "facts_unchanged": facts_unchanged,
+        "execution": exec_facts.snapshots,
+        "execution_reported": exec_facts.reported,
+        "execution_operations": exec_facts.operations,
+        "outside_reported_count": exec_facts.outside_reported_count,
+        # 结案退出判定与执行准入范围的起点：来源排产起日零点。
+        "window_start": start,
+        "official_scope": scope,
+        "closeout_by_batch": closeout_by_batch,
+        "trial_batch_ids": trial_batch_ids,
+        "revisions": {key: source_state[key] for key in LIVE_TRIAL_SOURCE_KEYS},
+        "resource_facts": capture.resource_facts(),
+        "baseline": baseline,
+        "preflight_facts": preflight,
+        "origin": origin,
+    }

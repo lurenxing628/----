@@ -13,7 +13,7 @@ class OperatorQualificationRepository(BaseRepository):
         encoded = (json.dumps(list(operator_ids)),)
         profiles = self.fetchall(
             """
-            SELECT o.operator_id, p.operator_id AS profile_operator_id, p.skills_declared
+            SELECT o.operator_id, p.skills_declared
             FROM Operators AS o
             LEFT JOIN WorkbenchOperatorProfiles AS p ON p.operator_id = o.operator_id
             WHERE o.operator_id IN (SELECT value FROM json_each(?))
@@ -22,9 +22,8 @@ class OperatorQualificationRepository(BaseRepository):
         )
         skills = self.fetchall(
             """
-            SELECT s.operator_id, s.op_type_id, t.category
+            SELECT s.operator_id, s.op_type_id
             FROM OperatorSkill AS s
-            LEFT JOIN OpTypes AS t ON t.op_type_id = s.op_type_id
             WHERE s.operator_id IN (SELECT value FROM json_each(?))
             """,
             encoded,

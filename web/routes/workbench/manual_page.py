@@ -97,7 +97,7 @@ def _load_manual_source(manual_path: Optional[str], candidates: List[str]) -> Tu
     """返回 (正文或错误提示, 文件时间, 说明书是否可用)；不可用时正文就是给用户看的提示句。"""
     if not manual_path:
         current_app.logger.warning("系统使用说明文件不存在（candidates=%s）", candidates)
-        return "找不到说明书文件，可能安装包里没带或文件被删了。请联系维护人员。", None, False
+        return "找不到说明书文件，可能交付包里没带或文件被删了。请联系维护人员。", None, False
 
     try:
         with open(manual_path, encoding="utf-8") as f:

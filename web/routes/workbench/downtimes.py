@@ -10,10 +10,10 @@ from core.services.workbench.resource.downtimes import WorkbenchDowntimeService
 from web.api_responses import json_response, query_success
 
 from .api_responses import api_endpoint
-from .read_context import bind_read_snapshot, current_snapshot_time
+from .read_context import current_snapshot_time, unbound_snapshot
 from .request_json import command_body
 from .resource_action_context import BODY, PAGE_STALE_MESSAGE
-from .write_context import issue_write_context, validate_write_context
+from .write_context import admit_write_context, issue_write_context
 
 ACTIONS = ["machine.downtime_" + action for action in ("create", "update", "cancel")]
 
@@ -27,8 +27,8 @@ def machine_downtimes(ref):
     with TransactionManager(g.db).transaction():
         state = service.snapshot(ref)
         data = {"entity_ref": ref, **service.public(state), "write_context": issue_write_context(ref, ACTIONS, state)}
-        snapshot = bind_read_snapshot({"kind": "machine_downtimes", "ref": ref}, state, as_of=as_of)
-    return query_success(data, snapshot)
+    # 停机记录只读这一次、不续读；保存时由写令牌核对它没变。
+    return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
@@ -38,14 +38,21 @@ def machine_downtime_command(ref, action):
     service = WorkbenchDowntimeService(g.db, current_app.logger)
     name = "machine.downtime_" + action
 
-    def guard():
+    def guard(ticket):
         state = service.snapshot(ref)
-        validate_write_context(body["write_token"], ref, name, state)
-        return state
+        row = service.require_target(action, payload, state)
+        ticket.confirm(state)
+        return state, row
 
     return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action=name, context_ref=ref, normalized_input=payload,
-        guard=guard, mutate=lambda state: service.apply_normalized(ref, action, payload, state)))
+        request_key=body["request_key"],
+        action=name,
+        context_ref=ref,
+        normalized_input=payload,
+        admit_ticket=lambda: admit_write_context(body["write_token"], ref, name),
+        guard=guard,
+        mutate=lambda checked: service.apply_normalized(ref, action, payload, checked[0], checked[1]),
+    ))
 
 
 def register_downtime_routes(bp):

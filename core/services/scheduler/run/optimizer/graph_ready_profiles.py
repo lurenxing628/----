@@ -44,10 +44,10 @@ class GraphReadyWeightProfile:
     effective_weights: Dict[str, float]
     candidate_origin: str
     candidate_policy: str
+    objective_name: str
     formula_slug: str = "v1_weighted_graph"
     formula_version: str = "graph_ready_v1"
     jitter_seed: int = 0
-    objective_name: str = "min_overdue"
     feature_basis: str = SUCCESSOR_WORKLOAD_BASIS
 
 
@@ -82,21 +82,27 @@ def profile_payload(profile: GraphReadyWeightProfile, *, version: Optional[int])
     return payload
 
 
+# The part of ``profile_payload`` a published plan records; the decode and the optimizer archive's search views keep
+# the full payload with its weights.
+PUBLIC_PROFILE_FIELDS = ("schema_version", "candidate_origin", "weight_profile_slug", "candidate_policy",
+                         "max_weight_profiles")
+
+
 def _build_profile(index: int, raw: Dict[str, Any]) -> GraphReadyWeightProfile:
-    # raw comes only from this module's constant tables: each names a literal slug and all four float weights.
+    # raw comes only from this module's constant tables: each names a literal slug, objective_name, and all four float weights.
     raw_weights = {field: raw[field] for field in _WEIGHT_FIELDS}
     return GraphReadyWeightProfile(
         slug=raw["slug"],
         profile_order=index,
         raw_weights=raw_weights,
         effective_weights=dict(raw_weights),
-        candidate_origin=str(raw.get("candidate_origin") or GRAPH_READY_WEIGHT_GRID_ORIGIN),
-        candidate_policy=str(raw.get("candidate_policy") or "weight_grid"),
-        formula_slug=str(raw.get("formula_slug") or "v1_weighted_graph"),
-        formula_version=str(raw.get("formula_version") or "graph_ready_v1"),
-        jitter_seed=int(raw.get("jitter_seed") or 0),
-        objective_name=str(raw.get("objective_name") or "min_overdue"),
-        feature_basis=str(raw.get("feature_basis") or SUCCESSOR_WORKLOAD_BASIS),
+        candidate_origin=raw.get("candidate_origin", GRAPH_READY_WEIGHT_GRID_ORIGIN),
+        candidate_policy=raw.get("candidate_policy", "weight_grid"),
+        objective_name=raw["objective_name"],
+        formula_slug=raw.get("formula_slug", "v1_weighted_graph"),
+        formula_version=raw.get("formula_version", "graph_ready_v1"),
+        jitter_seed=raw.get("jitter_seed", 0),
+        feature_basis=raw.get("feature_basis", SUCCESSOR_WORKLOAD_BASIS),
     )
 
 

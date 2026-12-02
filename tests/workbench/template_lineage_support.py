@@ -7,9 +7,10 @@ import pytest
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_calibration import CalibrationQuery
 from core.services.scheduler.template_lineage import TemplateLineageWriter
-from core.services.scheduler.template_lineage_query import TemplateLineageQuery
+from core.services.scheduler.template_lineage_query import lineage_problems
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.scope import BatchFactScope
+from core.services.workbench.calibration.facts import evaluate_calibration
 from core.services.workbench.calibration.service import WorkbenchCalibrationService
 from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
 from tests.workbench.execution_ledger_support import NOW, LedgerCase, current_database
@@ -60,7 +61,7 @@ def instance_for(case, op_id):
            JOIN Batches b ON b.batch_id=o.batch_id
            LEFT JOIN WorkbenchEntityRefs br ON br.kind='batch' AND br.active=1 AND br.entity_key=b.batch_id
            LEFT JOIN WorkbenchEntityRefs pr ON pr.kind='part' AND pr.active=1 AND pr.entity_key=b.part_no
-           WHERE r.kind='operation' AND r.active=1 AND r.source_key=?""",
+           WHERE r.active=1 AND r.source_key=?""",
         (str(op_id),),
     ).fetchone()
     assert row is not None
@@ -73,8 +74,8 @@ def create(case, code="COPY-001", *, quantity=10):
         writer = TemplateLineageWriter(case.conn)
         facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["part_no"] == "P1" and row["status"] == "active"]
-        for template in writer.prepare_templates(rows, facts=facts):
-            writer.copy_prepared_template(code, template)
+        groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P1"}
+        writer.copy_prepared_templates(code, writer.prepare_templates(rows, facts=facts, groups=groups))
     return case.conn.execute("SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq", (code,)).fetchone()[0]
 
 
@@ -83,9 +84,19 @@ def origin(case, op_id):
     return case.lineage_repo.origin_rows([ref])[0]
 
 
+def lineage_problems_for_ref(conn, ref):
+    [origin_row] = WorkbenchTemplateLineageRepository(conn).origin_rows([ref])
+    active_row = conn.execute("SELECT active FROM WorkbenchPlanSourceRefs WHERE ref=?", (ref,)).fetchone()
+    return lineage_problems(
+        source_eligible=bool(origin_row["source_eligible"]),
+        operation_active=bool(active_row["active"]),
+        instance_modified=bool(origin_row["instance_modified"]),
+    )
+
+
 def lineage(case, op_id):
     ref = instance_for(case, op_id)["operation_ref"]
-    return TemplateLineageQuery(case.conn).read([ref])
+    return lineage_problems_for_ref(case.conn, ref)
 
 
 def completed(case, hours, *, prefix="COPY", version=2):
@@ -111,6 +122,8 @@ def completed(case, hours, *, prefix="COPY", version=2):
 
 
 def calibration(case):
+    """Every template's evaluated samples and suggestions, read the way the list route reads them."""
     service = WorkbenchCalibrationService(case.conn)
-    with service.read_snapshot() as ledger_scope:
-        return service.read(ledger_scope, CalibrationQuery(), as_of=NOW)
+    with service.read_snapshot():
+        rows = service.read(CalibrationQuery())
+    return evaluate_calibration(rows, as_of=NOW)

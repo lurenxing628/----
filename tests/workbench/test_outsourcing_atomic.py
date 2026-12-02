@@ -3,10 +3,7 @@
 import pytest
 
 from core.infrastructure.database import get_connection
-from core.models.workbench_command import (
-    WorkbenchCommandRejected,
-    WorkbenchCommandUncertain,
-)
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.commands import WorkbenchCommandService
 from tests.workbench.outsourcing_support import original_rows
 from tests.workbench.outsourcing_support import (
@@ -75,15 +72,15 @@ def test_double_connection_stale_and_replay_before_expired_context(outsourcing_c
         replay = writer.execute(
             preview["input"],
             request_key=key,
-            validate_context=lambda *_: pytest.fail(
+            admit_context=lambda *_: pytest.fail(
                 "committed replay must not resolve expired preview"
             ),
         )
         assert replay["replayed"] is True
         assert replay["receipt_ref"] == first["receipt_ref"]
-        receipt = WorkbenchCommandService(other).lookup(key)
+        receipt = WorkbenchCommandService(other).repo.get(key)
         assert receipt is not None
-        assert receipt["data"] == first["data"]
+        assert WorkbenchCommandService(other).repo.public_result(receipt)["data"] == first["data"]
         with pytest.raises(WorkbenchCommandRejected) as conflict:
             case.confirm(
                 preview, key=key, payload={**preview["input"], "reason": "different intent"}
@@ -122,14 +119,15 @@ def test_receipt_write_failure_rolls_back_header_group_facts_and_receipt(outsour
         " BEGIN SELECT RAISE(ABORT,'injected failure'); END"
     )
     case.conn.commit()
-    with pytest.raises(WorkbenchCommandUncertain):
+    with pytest.raises(WorkbenchCommandRejected) as not_saved:
         case.confirm(preview, key="outsourcing-fault-rollback-key")
+    assert not_saved.value.code == "storage_failure"
     for name in ("Receipts", "Members", "Facts"):
         assert (
             case.conn.execute("SELECT COUNT(*) FROM WorkbenchOutsourcing" + name).fetchone()[0]
             == 0
         )
-    assert WorkbenchCommandService(case.conn).lookup("outsourcing-fault-rollback-key") is None
+    assert WorkbenchCommandService(case.conn).repo.get("outsourcing-fault-rollback-key") is None
     assert case.conn.in_transaction is False
     assert original_rows(case.conn) == source
     case.conn.execute("DROP TRIGGER injected_outsourcing_failure")
@@ -171,7 +169,7 @@ def test_saved_receipt_documents_enforce_size_limit_while_unrelated_part_remark_
         case.confirm(second_preview, key="outsourcing-real-document-limit")
     assert oversized.value.code == "query_too_large" and oversized.value.status == 413
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchOutsourcingReceipts").fetchone()[0] == 1
-    assert WorkbenchCommandService(case.conn).lookup("outsourcing-real-document-limit") is None
+    assert WorkbenchCommandService(case.conn).repo.get("outsourcing-real-document-limit") is None
 
 
 def test_http_preview_enforces_its_actual_utf8_envelope_limit(outsourcing_case, monkeypatch):
@@ -225,3 +223,111 @@ def test_http_preview_and_confirm_point_at_the_receipt_fields(outsourcing_case, 
         assert error["fields"] == [{"path": field, "message": message} for field in paths]
     assert original_rows(case.conn) == before
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts").fetchone()[0] == 0
+
+
+def test_concurrent_new_registration_reports_stale_write_instead_of_constraint_conflict(outsourcing_case):
+    """双窗同时预览登记同一外协工序：窗口 A 先提交后，窗口 B 核票时应报 stale_write 而非同版本 constraint_conflict。"""
+    case = outsourcing_case
+    other = get_connection(str(case.path))
+    try:
+        payload = case.payload()
+        left = case.preview(payload)
+        right = case.preview(payload, other)
+        committed = case.confirm(left, key="outsourcing-concurrent-left-001")
+        assert committed["result"] == "committed"
+        with pytest.raises(WorkbenchCommandRejected) as stale:
+            case.confirm(right, conn=other, key="outsourcing-concurrent-right-001")
+        assert (stale.value.code, stale.value.status) == ("stale_write", 409)
+    finally:
+        other.close()
+
+
+def test_outsourcing_five_key_source_revisions_enforce_three_way_read_contract(
+    outsourcing_case, monkeypatch
+):
+    """三向修订契约：无关域写入保持 200 续读一致；5 个真实源表写入返 409 snapshot_stale 且新读事实更新；换查询范围返 409。"""
+    from core.services.workbench.facts.source_revisions import (
+        OUTSOURCING_SOURCE_KEYS,
+        read_source_revisions,
+    )
+    from tests.workbench.outsourcing_support import ROOT, api
+
+    assert OUTSOURCING_SOURCE_KEYS == (
+        "outsourcing",
+        "batches",
+        "batch_operations",
+        "parts",
+        "suppliers",
+    )
+    case = outsourcing_case
+    committed = case.confirm(case.preview(case.payload()), key="outsourcing-three-way-seed-001")
+    ref = committed["data"]["outsourcing_ref"]
+    client = api(case, monkeypatch)
+
+    targets_init = client.get(ROOT + "/targets", query_string={"size": 10}).get_json()
+    receipts_init = client.get(ROOT + "/receipts", query_string={"size": 10}).get_json()
+    detail_init = client.get(f"{ROOT}/receipts/{ref}").get_json()
+    history_init = client.get(f"{ROOT}/receipts/{ref}/history", query_string={"size": 10}).get_json()
+    assert "execution" not in detail_init["data"]["item"]
+    assert "execution" not in receipts_init["data"]["items"][0]
+
+    # 1. 无关表变更（设备、人员、物料、工种、供应商档案/工种映射）：4 条外协读接口旧票全部继续 200 且数据一致。
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M_UNREL','无关设备')")
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O_UNREL','无关人员')")
+    case.conn.execute("INSERT INTO Materials(material_id,name) VALUES ('MAT_UNREL','无关物料')")
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('XT2','Other external','external')")
+    case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('XS1','XT2')")
+    case.conn.execute("INSERT INTO WorkbenchSupplierProfiles(supplier_id,inactive_reason) VALUES ('XS1',NULL)")
+    case.conn.commit()
+    for path, query, init in (
+        (ROOT + "/targets", {"size": 10}, targets_init),
+        (ROOT + "/receipts", {"size": 10}, receipts_init),
+        (f"{ROOT}/receipts/{ref}", {}, detail_init),
+        (f"{ROOT}/receipts/{ref}/history", {"size": 10}, history_init),
+    ):
+        rebound = client.get(
+            path, query_string={**query, "snapshot_ref": init["meta"]["snapshot_ref"]}
+        )
+        assert rebound.status_code == 200, rebound.get_json()
+        assert rebound.get_json()["data"] == init["data"]
+        assert rebound.get_json()["meta"]["as_of"] == init["meta"]["as_of"]
+
+    # 2. 查询范围变更：同一读票换筛选参数返回 409 snapshot_stale。
+    wrong_status = client.get(
+        ROOT + "/receipts",
+        query_string={"size": 10, "status": "returned", "snapshot_ref": receipts_init["meta"]["snapshot_ref"]},
+    )
+    assert wrong_status.status_code == 409 and wrong_status.get_json()["error"]["code"] == "snapshot_stale"
+
+    # 3. 真实外协 5 源键变更（Suppliers.name 更新）：先验证事务内触发器推进修订后 ROLLBACK 恢复，旧票 HTTP 读仍 200 且数据不变；再真实提交断言 409 snapshot_stale 且重读无票返新名称。
+    before_sup_rev = read_source_revisions(case.conn, ("suppliers",))["suppliers"]
+    case.conn.execute("UPDATE Suppliers SET name='回滚测试厂名' WHERE supplier_id='XS1'")
+    assert read_source_revisions(case.conn, ("suppliers",))["suppliers"] > before_sup_rev
+    case.conn.rollback()
+    assert read_source_revisions(case.conn, ("suppliers",))["suppliers"] == before_sup_rev
+    for path, query, init in (
+        (ROOT + "/targets", {"size": 10}, targets_init),
+        (ROOT + "/receipts", {"size": 10}, receipts_init),
+        (f"{ROOT}/receipts/{ref}", {}, detail_init),
+        (f"{ROOT}/receipts/{ref}/history", {"size": 10}, history_init),
+    ):
+        rolled_back = client.get(
+            path, query_string={**query, "snapshot_ref": init["meta"]["snapshot_ref"]}
+        )
+        assert rolled_back.status_code == 200, rolled_back.get_json()
+        assert rolled_back.get_json()["data"] == init["data"]
+
+    case.conn.execute("UPDATE Suppliers SET name='外协新厂名' WHERE supplier_id='XS1'")
+    case.conn.commit()
+    for path, query, init in (
+        (ROOT + "/targets", {"size": 10}, targets_init),
+        (ROOT + "/receipts", {"size": 10}, receipts_init),
+        (f"{ROOT}/receipts/{ref}", {}, detail_init),
+        (f"{ROOT}/receipts/{ref}/history", {"size": 10}, history_init),
+    ):
+        stale = client.get(
+            path, query_string={**query, "snapshot_ref": init["meta"]["snapshot_ref"]}
+        )
+        assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
+    fresh_targets = client.get(ROOT + "/targets", query_string={"size": 10}).get_json()["data"]["items"]
+    assert fresh_targets[0]["supplier"]["label"] == "外协新厂名"

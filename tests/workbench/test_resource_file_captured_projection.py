@@ -4,6 +4,7 @@ import re
 
 import pytest
 
+from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.services.workbench.resource.file_projection import flat_resource
 from core.services.workbench.resource.metrics import WorkbenchResourceMetricsService
 from core.services.workbench.resource.states import ResourceChangePreparation
@@ -12,9 +13,14 @@ from data.repositories.workbench_resource_table_repo import WorkbenchResourceTab
 from tests.workbench.resource_entity_support import resource_database  # noqa: F401
 
 
-def _preparation(conn):
-    identities = WorkbenchResourceTableRepository(conn).identities()
-    return ResourceChangePreparation(ResourceTableFacts(WorkbenchResourceMetricsService(conn), identities))
+def _preparation(conn, kind, code):
+    repo = WorkbenchResourceTableRepository(conn)
+    identities = [WorkbenchEntityIdentity.from_row(row) for row in repo.identities_by_codes(kind, [code])]
+    return ResourceChangePreparation(
+        ResourceTableFacts(WorkbenchResourceMetricsService(conn), identities),
+        name_reader=repo.name_owners,
+        names={},
+    )
 
 
 @pytest.fixture
@@ -43,7 +49,7 @@ def file_resource_conn(resource_conn):
 ))
 def test_captured_file_projection_preserves_columns_without_dependency_reads(file_resource_conn, kind, code, expected):
     conn = file_resource_conn
-    preparation = _preparation(conn)
+    preparation = _preparation(conn, kind, code)
     reads = []
     conn.set_trace_callback(reads.append)
     try:
@@ -65,3 +71,7 @@ def test_captured_file_projection_preserves_columns_without_dependency_reads(fil
                                          "created_at": "2020-02-03 12:05:06"}]
     assert not any(re.search(r"\b(?:PartOperations|BatchOperations|ExternalGroups|Schedule|WorkbenchShiftPatternDays)\b",
                              query, re.IGNORECASE) for query in reads)
+    if kind == "supplier":
+        assert not any(re.search(r"\bOpTypes\b", query, re.IGNORECASE) for query in reads)
+    if kind == "operator":
+        assert not any(re.search(r"\b(?:OpTypes|Machines)\b", query, re.IGNORECASE) for query in reads)

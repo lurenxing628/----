@@ -55,7 +55,7 @@ def workspace_fixture(api, name, ref, **scope):
 def follow_up_fixture(api, name, workspace, kind, **scope):
     """A read pinned to ``workspace``'s snapshot; the probe checks it against that workspace fixture's data."""
     query = {"snapshot_ref": workspace["payload"]["meta"]["snapshot_ref"], **scope}
-    return {"name": name, "kind": kind, "plan_ref": workspace["plan_ref"], "workspace": workspace["name"], "scope": query,
+    return {"name": name, "kind": kind, "plan_ref": workspace["plan_ref"], "scope": query,
             "payload": api.read("/" + workspace["plan_ref"] + FOLLOW_UP_PATHS[kind], **query)}
 
 def export_fixture(api, name, workspace, file_format, **scope):

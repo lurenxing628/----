@@ -144,22 +144,6 @@ _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
         description="工序先后关系分析：关闭 / 只看分析报告 / 检查通过后参与排产",
         choice_labels=dict(_GRAPH_ANALYSIS_MODE_LABELS),
     ),
-    ConfigFieldSpec(
-        key="graph_block_on_cycle",
-        label="工序关系互相卡住时停止排产",
-        description="工序先后关系互相卡住时是否停止排产；默认不停止",
-        choice_labels=_YES_NO_LABELS,
-    ),
-    ConfigFieldSpec(
-        key="graph_critical_weight",
-        label="重点工序提前权重",
-        description="选择“参与排产”且工序关系可用时，影响完工时间的工序会更靠前；填 0 表示不按这项加分",
-    ),
-    ConfigFieldSpec(
-        key="graph_impact_weight",
-        label="后续影响权重",
-        description="选择“参与排产”且工序关系可用时，会影响更多后续工序的当前工序会更靠前；填 0 表示不按影响范围加分",
-    ),
 )
 
 _FIELD_SPEC_BY_KEY: Dict[str, ConfigFieldSpec] = {spec.key: spec for spec in _FIELD_SPECS}

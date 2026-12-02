@@ -26,7 +26,7 @@ def decision_history():
     with PLAN_READ_SLOTS.slot():
         from core.services.workbench.history.queries import read_decision_history
 
-        data, snapshot, _state = read_decision_history(
+        data, snapshot = read_decision_history(
             g.db, values, bind_snapshot=snapshot_binder(token)
         )
     return query_success(data, snapshot)
@@ -47,10 +47,10 @@ def decision_history_export():
         )
         from core.services.workbench.history.queries import read_history_all
 
-        data, snapshot, _state = read_history_all(
+        data, snapshot = read_history_all(
             g.db,
             values,
-            section=section if fmt == "csv" else None,
+            section=None if section == "all" else section,
             bind_snapshot=snapshot_binder(token),
         )
     download = (write_decision_xlsx(write_history_export, data, snapshot, section) if fmt == "xlsx" else

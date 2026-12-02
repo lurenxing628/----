@@ -1,12 +1,15 @@
 """Selectors over one run's saved shared optimization process."""
 
-from typing import Union
-
 from core.models.workbench_run_candidate import reference, reject
-from core.services.workbench.facts.unified_process import PROCESS_CANDIDATE_FIELDS, project_unified_process
+from core.services.workbench.facts.unified_process import (
+    PROCESS_CANDIDATE_FIELDS,
+    prepare_unified_process,
+    project_unified_process,
+)
+from core.shared.pagination import page_dict
 
-from .decision_queries import parse_page
 from .decision_session import decision_read, decision_snapshot_scope
+from .decision_source import AdmittedDecisionQuery
 
 
 def normalize_process_filters(*, process_candidate_ref=None, objective=None, record_kind="attempts", sort=None, order="asc"):
@@ -22,10 +25,12 @@ def normalize_process_filters(*, process_candidate_ref=None, objective=None, rec
             "record_kind": record_kind, "sort": sort, "order": order}
 
 
-def _shared_projection(source, anchor, objective):
+def _shared_projection(source, anchor, objective, *, shared=None):
     candidates = [source.saved_candidate_catalog(row["candidate_ref"], fields=PROCESS_CANDIDATE_FIELDS) for row in source.rows]
     candidate = next(row for row in candidates if row["candidate_ref"] == anchor)
-    return project_unified_process(source.saved_process, objective=objective, candidate=candidate, candidates=candidates)
+    return project_unified_process(
+        source.saved_process, objective=objective, candidate=candidate, candidates=candidates, shared=shared
+    )
 
 
 def _shared_ordered(rows, filters):
@@ -54,16 +59,15 @@ def resolve_process_filters(source, filters):
     return {**filters, "process_candidate_ref": anchor, "objective": objective}
 
 
-def process_details(source, filters, *, page: Union[int, str] = 1, size: Union[int, str] = 20):
+def process_details(source, filters, *, page: int = 1, size: int = 20):
     """One page of the resolved view's records projected from the saved process."""
-    page, size = parse_page(page), parse_page(size, size=True)
     offset = (page - 1) * size
     saved = _shared_projection(source, filters["process_candidate_ref"], filters["objective"])
     rows = _shared_ordered(saved["actions"] if filters["record_kind"] == "attempts" else saved["progress"]["points"], filters)
     screen = {key: value for key, value in saved.items() if key != "actions"}
     return {"run_ref": source.run["run_ref"], "capture_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
             **screen, "items": rows[offset:offset + size],
-            "page": {"number": page, "size": size, "total": len(rows), "has_more": offset + size < len(rows)}, "filters": filters}
+            "page": page_dict(page, size, len(rows), has_more=offset + size < len(rows)), "filters": filters}
 
 
 def process_export_records(source, filters, *, include_all_objectives):
@@ -71,22 +75,31 @@ def process_export_records(source, filters, *, include_all_objectives):
 
     filters are the exported process view's resolved filters.
     """
-    saved = _shared_projection(source, filters["process_candidate_ref"], filters["objective"])
     process = source.saved_process
+    shared = prepare_unified_process(process)
+    saved = _shared_projection(source, filters["process_candidate_ref"], filters["objective"], shared=shared)
     actions_filters = filters if filters["record_kind"] == "attempts" else {**filters, "record_kind": "attempts", "sort": "rank"}
     progress_filters = filters if filters["record_kind"] == "progress" else {**filters, "record_kind": "progress", "sort": "elapsed_ms"}
     selected = {**saved,
         "actions": _shared_ordered(saved["actions"], actions_filters),
         "progress": {**saved["progress"], "points": _shared_ordered(saved["progress"]["points"], progress_filters)}}
     return {"process": process,
+            "shared": shared,
             "export_objectives": process["target_objectives"] if include_all_objectives else [filters["objective"]],
             "projected": selected}
 
 
-def read_process_details(conn, run_ref, *, bind_snapshot, process_candidate_ref=None, objective=None, record_kind="attempts",
-                         sort=None, order="asc", page: Union[int, str] = 1, size: Union[int, str] = 20, **query):
-    filters = normalize_process_filters(process_candidate_ref=process_candidate_ref, objective=objective, record_kind=record_kind, sort=sort, order=order)
-    with decision_read(conn, run_ref, **query) as source:
+def read_process_details(
+    conn,
+    run_ref,
+    *,
+    bind_snapshot,
+    filters,
+    admitted_query: AdmittedDecisionQuery,
+    page: int = 1,
+    size: int = 20,
+):
+    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
         filters = resolve_process_filters(source, filters)
         snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
         return process_details(source, filters, page=page, size=size), snapshot

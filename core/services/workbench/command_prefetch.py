@@ -38,20 +38,3 @@ class Prefetched:
         if not self.final:
             raise FactsChanged()
         return recompute()
-
-
-def run_prefetched(conn, prefetch, command):
-    """prefetch() -> (value, stamp) runs outside any write lock; command(Prefetched) runs the write command.
-
-    Only the last attempt recomputes under the lock, so other writers committing during
-    every prefetch cannot starve the command; earlier attempts never hold the lock long.
-    """
-    attempt = 1
-    while True:
-        value, stamp = prefetch()
-        try:
-            return command(Prefetched(conn, value, stamp, attempt >= 2))
-        except FactsChanged:
-            if attempt >= 2:
-                raise
-            attempt += 1

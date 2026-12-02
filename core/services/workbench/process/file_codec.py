@@ -19,7 +19,8 @@ None emits \\N. Literal leading backslashes are doubled. CSV prefixes every
 nonempty cell with one reversible apostrophe. XLSX explicitly types text,
 including decimal numbers to preserve precision. Source exports use Chinese.
 Hours/days decode to finite floats; sequence/group bounds to exact positive
-int64 (text digits or safe XLSX integers). Null legality, hour/cycle value
+safe integers 1..2**53-1 (text digits or safe XLSX integers, matching
+positive_count_check). Null legality, hour/cycle value
 ranges (the stage-input rules) and group/source/name assertions belong to the
 domain; this codec never fills absent fields.
 """
@@ -33,7 +34,7 @@ from core.models.workbench_process_file import (
     file_error,
 )
 from core.models.workbench_table_descriptor import extra_sheet_notice
-from core.services.workbench.facts.file_source import FileReadMessages, source_rows
+from core.services.workbench.facts.file_source import FileReadMessages, has_extra_columns, source_rows
 
 from .file_values import decode_value
 from .file_writer import write_csv, write_xlsx
@@ -75,7 +76,7 @@ def _issue(row, field, message, code="invalid_input"):
 
 def _parse_row(kind, number, values, cell_errors, fields, file_format):
     row = {"row": number, "values": {}, "errors": []}
-    if len(values) > len(fields):
+    if has_extra_columns(values, cell_errors, len(fields)):
         _issue(row, "columns", "这一行有表头里没有的多余列。请删掉多余的列后重新导入。")
     for index, field in enumerate(fields):
         value = values[index] if index < len(values) else None
@@ -101,8 +102,9 @@ def _parse_row(kind, number, values, cell_errors, fields, file_format):
 def _duplicates(kind, rows):
     occurrences = {}
     for row in rows:
+        # _parse_row has already dropped a missing or blank key cell, so only a missing one is left to skip.
         key = tuple(row["values"].get(field) for field in REQUIRED[kind])
-        if any(value is None or type(value) is str and not value.strip() for value in key):
+        if None in key:
             continue
         occurrences.setdefault(key, []).append(row)
     for repeated in occurrences.values():

@@ -38,8 +38,7 @@ class ScheduleMetrics:
     operator_util_avg: float = 0.0
     machine_load_cv: float = 0.0
     operator_load_cv: float = 0.0
-    # P2：指标边界语义（向后兼容新增字段）
-    internal_horizon_hours: float = 0.0  # internal 利用率的时间窗（=makespan_internal_hours）
+    # P2：指标边界语义
     util_defined: bool = False  # horizon>0 才为 True；否则 util_avg 仅为 0.0 占位
     invalid_due_count: int = 0
     unscheduled_batch_count: int = 0
@@ -70,7 +69,6 @@ class ScheduleMetrics:
             "operator_util_avg": _round_finite("operator_util_avg", self.operator_util_avg, 6),
             "machine_load_cv": _round_finite("machine_load_cv", self.machine_load_cv, 6),
             "operator_load_cv": _round_finite("operator_load_cv", self.operator_load_cv, 6),
-            "internal_horizon_hours": _round_finite("internal_horizon_hours", self.internal_horizon_hours, 4),
             "invalid_due_count": int(self.invalid_due_count),
             "unscheduled_batch_count": int(self.unscheduled_batch_count),
         }
@@ -121,6 +119,7 @@ def compute_metrics(
     prepared: PreparedEvaluationContext,
     failure_details: Iterable[Dict[str, Any]],
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
+    outside_occupancies: Tuple[ResourceOccupancy, ...],
 ) -> ScheduleMetrics:
     """Use the run's prepared evaluation facts to distinguish completion from a partial result.
 
@@ -131,6 +130,7 @@ def compute_metrics(
     result_state = _collect_result_metric_state(
         results,
         seed_occupancies_by_op_id=seed_occupancies_by_op_id,
+        outside_occupancies=outside_occupancies,
     )
     due_state = _compute_due_metrics(prepared, result_state.finish_by_batch, completion=completion)
     utilization = _build_utilization_metrics(result_state)
@@ -147,7 +147,10 @@ def compute_metrics(
         makespan_hours=float(_hours_between(result_state.min_start, result_state.max_end)),
         # The public algorithm metric is an integer. Saved-event consumers retain the
         # shared projection's separate completeness and known subtotal.
-        changeover_count=count_known_changeovers(result_state.by_machine),
+        changeover_count=count_known_changeovers(
+            result_state.by_machine,
+            candidate_op_ids={result.op_id for result in results},
+        ),
         weighted_tardiness_hours=float(due_state.weighted_tardiness_hours),
         makespan_internal_hours=float(utilization.makespan_internal_hours),
         machine_used_count=len(utilization.machine_hours),
@@ -158,7 +161,6 @@ def compute_metrics(
         operator_util_avg=float(utilization.operator_util_avg),
         machine_load_cv=float(_cv(utilization.machine_hours)),
         operator_load_cv=float(_cv(utilization.operator_hours)),
-        internal_horizon_hours=float(utilization.makespan_internal_hours),
         util_defined=utilization.util_defined,
         invalid_due_count=int(due_state.invalid_due_count),
         unscheduled_batch_count=int(due_state.unscheduled_batch_count),
@@ -174,11 +176,14 @@ def _collect_result_metric_state(
     results: List[ScheduleResult],
     *,
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
+    outside_occupancies: Tuple[ResourceOccupancy, ...],
 ) -> _ResultMetricState:
     # A18: this maximum describes observed output only. _compute_due_metrics
     # checks completion evidence before treating it as the batch finish time;
     # partial output still contributes real resource usage, never a forecast.
     state = _ResultMetricState()
+    for occ in outside_occupancies:
+        state.by_machine.setdefault(occ.machine_id, []).append(occ)
     for result in results:
         st, et = result.start_time, result.end_time
         _record_batch_finish(state, bid=result.batch_id, start_time=st, end_time=et)

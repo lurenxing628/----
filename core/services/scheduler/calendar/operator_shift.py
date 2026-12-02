@@ -100,15 +100,15 @@ class OperatorShiftCalendar:
         key = profile["profile_id"], offset
         if key not in self._patterns:
             self._patterns[key] = self._pattern(profile["profile_id"], offset, prepare_periods)
-        hours, periods_json, offsets = self._patterns[key]
-        return replace(policy, hours=min(policy.hours, hours), periods_json=periods_json, _period_offsets=offsets)
+        minutes, periods_json, offsets = self._patterns[key]
+        return replace(policy, work_minutes=min(policy.work_minutes, minutes), periods_json=periods_json, _period_offsets=offsets)
 
     def _pattern(self, profile_id, offset, prepare_periods):
         # _validate_profile 核过第 0 至周期末一天各有一条；(profile_id, day_offset) 是主键（库里与归档准入都不重复）。
         day = self.facts.patterns[profile_id, offset]
         periods_json = day["periods_json"]
-        offsets, full_hours = prepare_periods(periods_json)
-        return (0.0 if day["is_rest"] else full_hours), periods_json, offsets
+        offsets, full_minutes = prepare_periods(periods_json)
+        return (0 if day["is_rest"] else full_minutes), periods_json, offsets
 
     @staticmethod
     def _validate_profile(profile):

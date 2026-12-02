@@ -1,94 +1,47 @@
 """Interpret acceptance-time facts only; current replacement entities are irrelevant."""
 
-import base64
 from collections import defaultdict
-from collections.abc import Mapping
+from datetime import datetime
 from functools import cached_property
-from typing import Any, Callable, List, NoReturn, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
-from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.target_quantity import target_quantity
 from core.models.workbench_run_candidate import reference
+from core.models.workbench_run_compute import CandidateRunInputError
+from core.services.execution.projection import ordered_positive_segments
 
-from .candidate_values import corrupt, gap, is_blob_metadata, number, text
+from .candidate_values import corrupt, gap, is_blob_metadata, number
 from .delivery_projection import parse_stored_due_date
-from .production_capture import ArchivedTables, validate_production_archive
+from .plan_closeout import is_valid_completed_execution
+from .preflight_checks import ExternalContextVerdicts
+from .production_capture import ArchivedTables, official_baseline_and_history, validate_production_archive
+from .run_input_codec import PreparedExecutionArchive, prepare_execution_projections
+
+OccupiedSegmentTuple = Tuple[datetime, datetime, Dict[str, str], Dict[str, str]]
 
 # The key column each archived table besides ``BatchOperations`` is read by.
 TABLE_KEYS = {"Batches": "batch_id", "Parts": "part_no", "Machines": "machine_id",
               "Operators": "operator_id", "Suppliers": "supplier_id", "OpTypes": "op_type_id"}
 
 
-def _stored_reference(value, on_corrupt: Callable[[], NoReturn]) -> str:
-    try:
-        return reference(value, stored=True)
-    except WorkbenchCommandRejected:
-        if on_corrupt is corrupt:
-            raise
-        on_corrupt()
+def index_rows(rows, key):
+    return {row[key]: row for row in rows}
 
 
-def index_rows(rows, key, *, on_corrupt: Callable[[], NoReturn] = corrupt):
-    if type(rows) is not list:
-        on_corrupt()
-    result = {}
-    for row in rows:
-        if type(row) is not dict:
-            on_corrupt()
-        value = row.get(key)
-        if type(value) not in (int, str) or value in result:
-            on_corrupt()
-        result[value] = row
-    return result
+def batch_operation_rows(rows):
+    return {row["id"]: row for row in rows}
 
 
-def batch_operation_rows(rows, *, on_corrupt: Callable[[], NoReturn] = corrupt):
-    indexed = index_rows(rows, "id", on_corrupt=on_corrupt)
-    for op_id, row in indexed.items():
-        if type(op_id) is not int or type(row.get("batch_id")) is not str:
-            on_corrupt()
-    return indexed
+def entity_ref_rows(rows):
+    return {(row["kind"], row["entity_key"]): row["ref"] for row in rows}
 
 
-def entity_ref_rows(rows, *, on_corrupt: Callable[[], NoReturn] = corrupt):
-    if type(rows) is not list:
-        on_corrupt()
-    result = {}
-    for row in rows:
-        if type(row) is not dict:
-            on_corrupt()
-        if row.get("active") != 1:
-            continue
-        key = (row.get("kind"), row.get("entity_key"))
-        if any(type(item) is not str for item in key) or key in result:
-            on_corrupt()
-        result[key] = _stored_reference(row.get("ref"), on_corrupt)
-    return result
+def operation_ref_rows(rows):
+    return {row["ref"]: int(row["source_key"]) for row in rows}
 
 
-def operation_ref_rows(rows, *, on_corrupt: Callable[[], NoReturn] = corrupt):
-    if type(rows) is not list:
-        on_corrupt()
-    result = {}
-    for row in rows:
-        if type(row) is not dict:
-            on_corrupt()
-        # 来源编号表只有工序一种、ref 是主键（建表约束与归档准入），只按是否仍有效筛选。
-        if row.get("active") != 1:
-            continue
-        ref, key = _stored_reference(row.get("ref"), on_corrupt), row.get("source_key")
-        if type(key) is not str or not key.isascii() or not key.isdigit() or str(int(key)) != key:
-            on_corrupt()
-        result[ref] = int(key)
-    return result
-
-
-def operation_refs_by_id(operations, *, on_corrupt: Callable[[], NoReturn] = corrupt):
-    result = {}
-    for ref, op_id in operations.items():
-        if op_id in result:
-            on_corrupt()
-        result[op_id] = ref
-    return result
+def operation_refs_by_id(operations):
+    return {op_id: ref for ref, op_id in operations.items()}
 
 
 def operation_type_identity(refs, op_types, type_id):
@@ -102,76 +55,41 @@ def operation_type_identity(refs, op_types, type_id):
     return refs[("op_type", type_id)], op_types[type_id]["name"]
 
 
-def require_arranged_type(operation):
-    """An operation a saved arrangement scheduled has a type: preflight blocks an untyped one (``op_type_missing``)
-    and a batch operation's type is fixed from its template copy, so an arranged one without a type is corrupt."""
-    if operation["op_type_id"] is None:
-        corrupt()
-
-
-def _raw_sql_value(value):
-    if isinstance(value, Mapping) and set(value) == {"$sqlite_blob"} and type(value["$sqlite_blob"]) is str:
-        return base64.b64decode(value["$sqlite_blob"], validate=True)
-    return value
-
-
 # The archived table of each resource kind an operation or arrangement assigns.
 RESOURCE_TABLES = {"machine": "Machines", "operator": "Operators", "supplier": "Suppliers"}
 
 
-def _archived_resource(facts: "GenerationFacts", kind, key):
-    """An operation's assigned resource (``BatchOperations`` keeps it nullable) as its ref and stored label."""
-    if key is None:
-        return None, None
-    return facts.entity_ref(kind, key), text(facts.related(RESOURCE_TABLES[kind], key)["name"], kind + ".label", [])
-
-
-def build_run_archive_rows(run_ref: str, facts: "GenerationFacts") -> Tuple[List[Tuple[Any, ...]], List[Tuple[Any, ...]]]:
-    """Build structured WorkbenchRunBatches and WorkbenchRunOperations tuples from an archive just captured."""
-    batches: List[Tuple[Any, ...]] = []
-    for batch_id in sorted(facts.tables["Batches"]):
-        batch = facts.tables["Batches"][batch_id]
-        part_no = batch["part_no"]
-        batches.append((
-            run_ref, facts.entity_ref("batch", batch_id), batch_id, part_no, facts.entity_ref("part", part_no),
-            batch["part_name"], batch["quantity"], _raw_sql_value(batch["due_date"]), batch["priority"],
-            batch["ready_status"], batch["ready_date"], batch["status"],
-        ))
-    operations: List[Tuple[Any, ...]] = []
-    for op_id in sorted(facts.tables["BatchOperations"]):
-        op = facts.tables["BatchOperations"][op_id]
-        batch_id = op["batch_id"]
-        op_type_ref, op_type_label = operation_type_identity(facts.entity_refs, facts.tables["OpTypes"], op["op_type_id"])
-        operations.append((
-            run_ref, facts.operation_refs[op_id], op_id, op["op_code"], batch_id, facts.entity_ref("batch", batch_id),
-            op["piece_id"], op["seq"], op["op_type_id"], op["op_type_name"], op_type_ref, op_type_label,
-            op["source"], op["setup_hours"], op["unit_hours"], op["ext_days"],
-            op["machine_id"], *_archived_resource(facts, "machine", op["machine_id"]),
-            op["operator_id"], *_archived_resource(facts, "operator", op["operator_id"]),
-            op["supplier_id"], *_archived_resource(facts, "supplier", op["supplier_id"]),
-            op["status"],
-        ))
-    return batches, operations
-
-
-def admit_generation_facts(capture) -> "GenerationFacts":
+def admit_generation_facts(
+    capture, *, admitted_execution: Optional[PreparedExecutionArchive] = None
+) -> "GenerationFacts":
     """The one admission of a stored generation capture, at its storage boundary: the production archive
-    (``validate_production_archive``) and the permanent refs its execution rows are keyed by. An archive this
-    process has just built is indexed as it is (``GenerationFacts``)."""
+    (``validate_production_archive``) and the permanent refs its execution rows are keyed by, each belonging to an
+    archived operation. An archive this process has just built is indexed as it is (``GenerationFacts``)."""
     try:
         validate_production_archive(capture["facts"])
     except ValueError:
         corrupt()
-    facts = GenerationFacts(capture)
+    facts = GenerationFacts(capture, admitted_execution=admitted_execution)
     for ref in facts.execution:
         reference(ref, stored=True)
+        if ref not in facts.operations:
+            corrupt()
     return facts
 
 
 class GenerationFacts:
-    def __init__(self, capture):
+    def __init__(self, capture, *, admitted_execution: Optional[PreparedExecutionArchive] = None):
         """Index an admitted compact production archive's original tables and the capture's execution rows."""
-        facts = capture["facts"]
+        self._init_archive(capture["facts"])
+        if admitted_execution is None:
+            try:
+                admitted_execution = prepare_execution_projections(capture["execution"])
+            except CandidateRunInputError:
+                corrupt()
+        self.execution_archive: PreparedExecutionArchive = admitted_execution
+        self.execution: Dict[str, Dict[str, Any]] = admitted_execution.by_ref
+
+    def _init_archive(self, facts):
         self.archive = facts
         self._tables = ArchivedTables(facts)
         self.tables = {
@@ -180,19 +98,33 @@ class GenerationFacts:
         }
         self.entity_refs = entity_ref_rows(self.table("WorkbenchEntityRefs"))
         self.operations = operation_ref_rows(self.table("WorkbenchPlanSourceRefs"))
-        self.execution = index_rows(capture["execution"], "operation_ref")
         self._operation_labels = {}
+        self._execution_occupied: Dict[str, Optional[Tuple[OccupiedSegmentTuple, ...]]] = {}
 
     def table(self, name):
         """An immutable saved table, decoded once for all consumers of this source."""
         return self._tables[name]
 
     @cached_property
-    def operations_by_batch(self):
-        result = defaultdict(list)
+    def _official_baseline_pair(self) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        return official_baseline_and_history(self)
+
+    @property
+    def baseline(self) -> Dict[str, Any]:
+        """The official plan the admission captured, read from this archive (``official_baseline``)."""
+        return self._official_baseline_pair[0]
+
+    @property
+    def baseline_history(self) -> Optional[Dict[str, Any]]:
+        """The ``ScheduleHistory`` row of ``baseline``, located in the same single pass."""
+        return self._official_baseline_pair[1]
+
+    @cached_property
+    def operation_ids_by_batch(self) -> Dict[str, FrozenSet[int]]:
+        grouped: Dict[str, List[int]] = defaultdict(list)
         for operation in self.tables["BatchOperations"].values():
-            result[operation["batch_id"]].append(dict(operation, op_id=operation["id"]))
-        return dict(result)
+            grouped[operation["batch_id"]].append(operation["id"])
+        return {batch_id: frozenset(op_ids) for batch_id, op_ids in grouped.items()}
 
     @cached_property
     def batch_ids_by_ref(self):
@@ -201,6 +133,61 @@ class GenerationFacts:
     @cached_property
     def operation_refs(self):
         return operation_refs_by_id(self.operations)
+
+    @cached_property
+    def external_contexts(self):
+        """The archived ``BatchExternalContexts`` by operation id, indexed once for this source's closeout judgement
+        and original external relations."""
+        return {row["operation_id"]: row for row in self.table("BatchExternalContexts")}
+
+    @cached_property
+    def context_verdicts(self) -> ExternalContextVerdicts:
+        """The archived external contexts' own verdicts, judged once for every closeout judgement of this source."""
+        return ExternalContextVerdicts(self.external_contexts)
+
+    @cached_property
+    def resources_by_ref(self) -> Dict[Tuple[str, str], Dict[str, str]]:
+        """Archived machines and operators by permanent ref with their archived names (``name`` is ``NOT NULL`` and
+        every write entry rejects a blank one)."""
+        return {
+            (kind, ref): {"ref": ref, "label": self.related(RESOURCE_TABLES[kind], key)["name"]}
+            for (kind, key), ref in self.entity_refs.items()
+            if kind in ("machine", "operator")
+        }
+
+    def actual_resource(self, kind: str, ref: str) -> Dict[str, str]:
+        """A completed internal report's archived machine or operator; its ref is the archive's (``resources_by_ref``)."""
+        found = self.resources_by_ref.get((kind, ref))
+        if found is None:
+            corrupt()
+        return found
+
+    def execution_occupied_tuples(self, operation_ref: str) -> Optional[Tuple[OccupiedSegmentTuple, ...]]:
+        """Occupied ``(start, end, machine, operator)`` tuples of an archived operation's valid completed execution
+        record, parsed and cached once per ``operation_ref`` on this capture."""
+        if operation_ref not in self._execution_occupied:
+            record = self.execution.get(operation_ref)
+            if record is None or not is_valid_completed_execution(record):
+                self._execution_occupied[operation_ref] = None
+            else:
+                segs = ordered_positive_segments(
+                    (
+                        datetime.fromisoformat(report["actual_start"]),
+                        datetime.fromisoformat(report["actual_end"]),
+                        report,
+                    )
+                    for report in record["reports"]
+                )
+                self._execution_occupied[operation_ref] = tuple(
+                    (
+                        seg_start,
+                        seg_end,
+                        self.actual_resource("machine", report["actual_machine_ref"]),
+                        self.actual_resource("operator", report["actual_operator_ref"]),
+                    )
+                    for seg_start, seg_end, report in segs
+                )
+        return self._execution_occupied[operation_ref]
 
     # The archive's relations, read only through these: ``ProductionFactsCapture.scoped_archive`` keeps, in one
     # transaction, every operation of its batches with the batches and parts they belong to (foreign keys), the
@@ -249,19 +236,17 @@ class GenerationFacts:
         batch = self.related("Batches", op["batch_id"])
         part = self.related("Parts", batch["part_no"])
         piece_id = op["piece_id"]
-        if piece_id is not None:
-            piece_id = text(piece_id, "piece_id", gaps)
+        basis, _ = target_quantity(piece_id, batch["quantity"])
         execution = self._execution_at_generation(ref, gaps)
         quantity = execution["target_quantity"] if execution is not None else None
-        if (any(item["field"] == "piece_id" for item in gaps) or execution is None
-                or execution["target_basis"] != ("piece" if piece_id is not None else "batch")):
+        if execution is None or execution["target_basis"] != basis:
             quantity = None
             gaps.append(gap("quantity", "source_missing"))
         result = {"operation_ref": ref, "batch_ref": self.entity_ref("batch", op["batch_id"]),
-                  "batch_label": text(batch["batch_id"], "batch_label", gaps),
-                  "part_label": text(part["part_name"], "part_label", gaps),
-                  "sequence": number(op["seq"], "sequence", gaps, integer=True),
-                  "process_label": text(op["op_type_name"], "process_label", gaps),
+                  "batch_label": batch["batch_id"],
+                  "part_label": part["part_name"],
+                  "sequence": op["seq"],
+                  "process_label": op["op_type_name"],
                   "piece_id": piece_id, "quantity": quantity,
                   "batch_quantity": batch["quantity"],
                   **_stored_date(batch["due_date"], "due_date", gaps),

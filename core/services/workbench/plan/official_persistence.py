@@ -4,18 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, Mapping, NoReturn, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from core.infrastructure.operation_logging import OperationLogger
 from core.services.workbench.facts.candidate_facts import RESOURCE_TABLES, TABLE_KEYS
-from core.services.workbench.facts.candidate_values import corrupt, is_stored_text
 from core.services.workbench.facts.gantt_graph import build_gantt_graph
 from core.services.workbench.facts.preflight_dependencies import material_deferred_ids
 from core.services.workbench.facts.production_capture import ArchivedTables
 from core.shared.local_datetime import datetime_to_us, us_to_iso
 from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
-from core.shared.strict_parse import wire_int
 from data.repositories.schedule_history_repo import ScheduleHistoryRepository
 from data.repositories.schedule_repo import ScheduleRepository
 
@@ -24,9 +22,10 @@ from data.repositories.schedule_repo import ScheduleRepository
 class AdoptedResource:
     """A machine, operator or supplier as an adopted task records it: its permanent ref and its name.
 
-    Taken from the facts the adoption was validated against; an official plan source's supplier keeps the ref and
-    label its plan stored (``Schedule`` columns, nullable). A task without the resource records neither. A recorded
-    resource is admitted by ``adopted_resource``.
+    Taken from the facts the adoption was validated against: a run's generation facts keep each resource's archived
+    ``NOT NULL`` name, which every write entry admits (``generation_resource``); a trial records the name its source
+    saved at the time it chose (``trial.adoption_validation``), an official plan source's supplier keeping the ref and
+    label its plan stored (``Schedule`` columns, nullable). A task without the resource records neither.
     """
 
     ref: Optional[str]
@@ -36,36 +35,19 @@ class AdoptedResource:
 NO_RESOURCE = AdoptedResource(None, None)
 
 
-def adopted_label(value: Any, on_corrupt: Callable[[], NoReturn]) -> str:
-    """A name an adopted task records (its resource's or its operation type's), kept as its archive stored it. One
-    readers would not show (``candidate_values.is_stored_text``, the readers' ``text`` rule) is that archive's
-    corruption: ``on_corrupt`` rejects it and the official plan is not written."""
-    if not is_stored_text(value):
-        on_corrupt()
-    return value
-
-
-def adopted_resource(ref: str, name: Any, on_corrupt: Callable[[], NoReturn]) -> AdoptedResource:
-    """The resource an adopted task records under the name its archive stored (``adopted_label``)."""
-    return AdoptedResource(ref, adopted_label(name, on_corrupt))
-
-
 def generation_resource(facts, kind: str, key: Optional[str]) -> AdoptedResource:
-    """One resource of a run's generation facts, read through their archive relations; a task without one
-    (``key`` empty) has none."""
+    """One resource of a run's generation facts, read through their archive relations, under its archived name; a
+    task without one (``key`` empty) has none."""
     if not key:
         return NO_RESOURCE
-    return adopted_resource(facts.entity_ref(kind, key), facts.related(RESOURCE_TABLES[kind], key)["name"], corrupt)
+    return AdoptedResource(facts.entity_ref(kind, key), facts.related(RESOURCE_TABLES[kind], key)["name"])
 
 
 def archived_resources(tables: ArchivedTables) -> Dict[Tuple[str, str], Tuple[str, Any]]:
     """Every machine, operator and supplier of an admitted archive's tables by ``(kind, key)``: its ref and stored
-    name, admitted (``adopted_resource``) only for a resource a task records."""
-    refs = {
-        (row["kind"], row["entity_key"]): row["ref"]
-        for row in tables["WorkbenchEntityRefs"]
-        if row["active"] == 1
-    }
+    ``NOT NULL`` name, which the resource and file inputs admitted when it was entered. The archive holds active refs
+    only (``ProductionFactsCapture.scoped_archive`` reads under its bound closure)."""
+    refs = {(row["kind"], row["entity_key"]): row["ref"] for row in tables["WorkbenchEntityRefs"]}
     result = {}
     for kind, name in RESOURCE_TABLES.items():
         column = TABLE_KEYS[name]
@@ -81,7 +63,7 @@ class OfficialPlanWrite:
 
     official_plan: Dict[str, Any]
     row_count: int
-    adopted_at: str
+    adopted_second: datetime
     schedule_time: str
 
 
@@ -97,8 +79,8 @@ def build_task_snapshot(
     operator: AdoptedResource,
     supplier: AdoptedResource,
 ) -> Dict[str, Any]:
-    """One adopted task's recorded facts; ``op_type_label`` is already admitted (``adopted_label``) by the caller,
-    which knows its archive, or None where that archive records no type name."""
+    """One adopted task's recorded facts; ``op_type_label`` is the name the caller's archive records for the
+    operation's type (a trial's the one it saved at the time it chose), or None where it records no type."""
     remaining_raw = execution["remaining_quantity"]
     remaining_quantity = int(remaining_raw) if remaining_raw is not None else None
     return {
@@ -145,11 +127,16 @@ def persist_official_plan_in_tx(
     history = ScheduleHistoryRepository(conn)
     version = history.allocate_next_version()
     plan_ref = new_ref()
-    adopted_text = adopted_at.isoformat(timespec="seconds")
+    adopted_second = adopted_at.replace(microsecond=0)
+    adopted_text = adopted_second.isoformat(timespec="seconds")
 
     # 锁定只标已开工、做完的工序（它们由报工记录保护）。因不重排时段保留的不锁：时段只管这一次排产
     # （另记在 material_policy 里，试调据此判断），否则一旦采用就钉死，以后填"不设"也放不开。
     locked_ids = prepared.execution_guard.execution_completed_op_ids
+    execution_facts = prepared.execution_guard.execution_facts
+    entity_refs = prepared.facts.refs
+    machine_names = {row["machine_id"]: row["name"] for row in prepared.facts.tables["Machines"]}
+    operator_names = {row["operator_id"]: row["name"] for row in prepared.facts.tables["Operators"]}
     ops_by_id = {op.id: op for op in prepared.operations}
     dispositions_by_op_id = {item["op_id"]: item for item in prepared.dispositions}
     relations = {
@@ -157,15 +144,18 @@ def persist_official_plan_in_tx(
         for item in prepared.dispositions
     }
 
+    # 候选生成与试调采用准入均已剔除结案批次行，payload.schedule_rows 即为写入新正式计划的排程行。
+    retained = payload.schedule_rows
     rows = []
     graph_tasks = []
     task_intervals = {}
-    for row in payload.schedule_rows:
+    for row in retained:
         op = ops_by_id[row.op_id]
         batch = prepared.batches[op.batch_id]
         disposition = dispositions_by_op_id[row.op_id]
         operation_ref = disposition["operation_ref"]
         snapshot = task_snapshots[row.op_id]
+        basis_kind = prepared.basis_kind_by_op_id[row.op_id]
         task_ref = new_ref()
         rows.append(
             {
@@ -183,8 +173,8 @@ def persist_official_plan_in_tx(
                 "op_type_ref": snapshot["op_type_ref"],
                 "op_type_label": snapshot["op_type_label"],
                 "source": row.source,
-                "setup_hours": float(op.setup_hours) if op.setup_hours is not None else None,
-                "unit_hours": float(op.unit_hours) if op.unit_hours is not None else None,
+                "setup_hours": op.setup_hours,
+                "unit_hours": op.unit_hours,
                 "quantity": snapshot["quantity"],
                 "remaining_quantity": snapshot["remaining_quantity"],
                 "batch_quantity": snapshot["batch_quantity"],
@@ -200,22 +190,54 @@ def persist_official_plan_in_tx(
                 "supplier_ref": snapshot["supplier_ref"],
                 "supplier_label": snapshot["supplier_label"],
                 "lock_status": "locked" if row.op_id in locked_ids else "unlocked",
+                "basis_kind": basis_kind,
             }
         )
-        graph_tasks.append(
-            {
-                "task_ref": task_ref,
-                "operation_ref": operation_ref,
-                "batch_id": op.batch_id,
-                "piece_id": op.piece_id,
-                "sequence": wire_int(op.seq),
-                "process_label": op.op_type_name,
-                "start": row.start_time.isoformat(),
-                "end": row.end_time.isoformat(),
-                "machine_ref": row.machine_id,
-                "operator_ref": row.operator_id,
-            }
-        )
+        exec_fact = execution_facts[row.op_id] if basis_kind == "execution_seed" else None
+        if row.start_time == row.end_time:
+            resource_segments = ()
+            frozen_segments = None
+        elif exec_fact is not None and row.source == "internal":
+            frozen_raw = exec_fact.execution_frozen_segments
+            resource_segments = tuple(
+                (seg_start, seg_end, m_id, o_id)
+                for seg_start, seg_end, m_id, o_id, _ in frozen_raw
+            )
+            frozen_segments = [
+                {
+                    "start": seg_start.isoformat(),
+                    "end": seg_end.isoformat(),
+                    "machine_ref": entity_refs["machine", m_id],
+                    "machine_label": machine_names[m_id],
+                    "operator_ref": entity_refs["operator", o_id],
+                    "operator_label": operator_names[o_id],
+                    "report_ref": seg_report_ref,
+                }
+                for seg_start, seg_end, m_id, o_id, seg_report_ref in frozen_raw
+            ]
+        else:
+            resource_segments = (
+                (row.start_time, row.end_time, row.machine_id, row.operator_id),
+            )
+            frozen_segments = None
+        graph_node = {
+            "task_ref": task_ref,
+            "operation_ref": operation_ref,
+            "batch_id": op.batch_id,
+            "piece_id": op.piece_id,
+            "sequence": op.seq,
+            "process_label": op.op_type_name,
+            "start": row.start_time.isoformat(),
+            "end": row.end_time.isoformat(),
+            "basis_kind": basis_kind,
+            "resource_segments": resource_segments,
+        }
+        if exec_fact is not None:
+            graph_node["entry_report_ref"] = exec_fact.entry_report_ref
+            graph_node["exit_report_ref"] = exec_fact.exit_report_ref
+        if frozen_segments is not None:
+            graph_node["segments"] = frozen_segments
+        graph_tasks.append(graph_node)
         task_intervals[task_ref] = (row.start_time, row.end_time)
 
     gantt_graph = build_gantt_graph(
@@ -224,15 +246,18 @@ def persist_official_plan_in_tx(
         scope="full_plan",
         task_intervals=task_intervals,
     )
-    plan_start = min(row.start_time for row in payload.schedule_rows)
-    plan_end = max(row.end_time for row in payload.schedule_rows)
+    plan_start = min(row.start_time for row in retained)
+    plan_end = max(row.end_time for row in retained)
     plan_start_time = us_to_iso(datetime_to_us(plan_start))
     plan_end_time = us_to_iso(datetime_to_us(plan_end))
     end_includes_point = int(
-        any(row.end_time == plan_end and row.start_time == row.end_time for row in payload.schedule_rows)
+        any(row.end_time == plan_end and row.start_time == row.end_time for row in retained)
     )
     material_policy = _material_policy(prepared.settings, run_window)
     deferred_operation_ids = sorted(material_deferred_ids(prepared.dispositions, prepared.settings))
+    # 结案批次的工序全部台账完工，不会待料；新计划的批次就是保留行与待料工序所属的批次。
+    batch_count = len({ops_by_id[op_id].batch_id for op_id in deferred_operation_ids}
+                      | {ops_by_id[row.op_id].batch_id for row in retained})
 
     # Must insert ScheduleHistory head FIRST so Schedule(version) FK is satisfied.
     schedule_time = history.create(
@@ -240,11 +265,8 @@ def persist_official_plan_in_tx(
             "version": version,
             "plan_ref": plan_ref,
             "adopted_at": adopted_text,
-            "strategy": "manual",
-            "batch_count": len(prepared.batches),
+            "batch_count": batch_count,
             "op_count": len(rows),
-            "result_status": "success",
-            "created_by": application_operator,
             "request_key": log_detail["request_key"],
             "declared_operator": log_detail["declared_operator"],
             "application_operator": application_operator,
@@ -306,13 +328,9 @@ def persist_official_plan_in_tx(
         "version": version,
         "kind": "official",
         "is_current_official": True,
-        "display_name": "正式计划 v" + str(version),
         "baseline_ref": baseline["plan_ref"],
-        "completeness": "complete",
-        "capabilities": {"view": True, "edit_draft": False, "adopt": False, "report_actual": True},
-        "blocked_reasons": [],
     }
-    return OfficialPlanWrite(identity, len(rows), adopted_text, schedule_time)
+    return OfficialPlanWrite(identity, len(rows), adopted_second, schedule_time)
 
 
 def _material_policy(settings, run_window):

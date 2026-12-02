@@ -12,7 +12,7 @@ from core.models.enums import (
     positive_count_check,
 )
 
-from .schema_structure import SchemaStructure
+from .schema_structure import SchemaStructure, contract_issues_for, declared_objects
 
 _REF = "TEXT NOT NULL CHECK(length({0}) = 48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 
@@ -21,12 +21,12 @@ def execution_ledger_objects():
     objects = {
         "WorkbenchExecutionLedgerClock": """CREATE TABLE WorkbenchExecutionLedgerClock (
             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-            revision INTEGER NOT NULL CHECK(typeof(revision) = 'integer' AND revision > 0),
             next_report_no INTEGER NOT NULL CHECK(typeof(next_report_no) = 'integer' AND next_report_no > 0)
         )""",
         "WorkbenchProductionReports": f"""CREATE TABLE WorkbenchProductionReports (
             report_ref {_REF.format('report_ref')} PRIMARY KEY,
             report_no TEXT NOT NULL UNIQUE CHECK(length(report_no) BETWEEN 1 AND 64),
+            report_no_generated INTEGER NOT NULL {flag_check('report_no_generated')},
             operation_ref TEXT NOT NULL,
             recorded_against_task_ref {_REF.format('recorded_against_task_ref')},
             recorded_against_plan_ref TEXT NOT NULL,
@@ -75,7 +75,6 @@ def execution_ledger_objects():
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref)
         )""",
         "idx_wb_execution_reports_operation": "CREATE INDEX idx_wb_execution_reports_operation ON WorkbenchProductionReports(operation_ref, recorded_at, report_ref)",
-        "idx_wb_execution_reports_task": "CREATE INDEX idx_wb_execution_reports_task ON WorkbenchProductionReports(recorded_against_task_ref)",
         "idx_wb_exec_reports_active_op": "CREATE INDEX idx_wb_exec_reports_active_op ON WorkbenchProductionReports(operation_ref, recorded_at, report_no) WHERE voided = 0",
         "idx_wb_exec_reports_active_machine": "CREATE INDEX idx_wb_exec_reports_active_machine ON WorkbenchProductionReports(actual_machine_ref, operation_ref) WHERE voided = 0 AND actual_machine_ref IS NOT NULL",
         "idx_wb_exec_reports_active_operator": "CREATE INDEX idx_wb_exec_reports_active_operator ON WorkbenchProductionReports(actual_operator_ref, operation_ref) WHERE voided = 0 AND actual_operator_ref IS NOT NULL",
@@ -84,6 +83,7 @@ def execution_ledger_objects():
         "wb_execution_reports_identity_immutable": """CREATE TRIGGER wb_execution_reports_identity_immutable BEFORE UPDATE ON WorkbenchProductionReports
             WHEN NEW.report_ref IS NOT OLD.report_ref
               OR NEW.report_no IS NOT OLD.report_no
+              OR NEW.report_no_generated IS NOT OLD.report_no_generated
               OR NEW.operation_ref IS NOT OLD.operation_ref
               OR NEW.recorded_against_task_ref IS NOT OLD.recorded_against_task_ref
               OR NEW.recorded_against_plan_ref IS NOT OLD.recorded_against_plan_ref
@@ -91,46 +91,27 @@ def execution_ledger_objects():
               OR NEW.recorded_at IS NOT OLD.recorded_at
             BEGIN SELECT RAISE(ABORT, 'execution report identity is immutable'); END""",
         "wb_execution_reports_no_delete": "CREATE TRIGGER wb_execution_reports_no_delete BEFORE DELETE ON WorkbenchProductionReports BEGIN SELECT RAISE(ABORT, 'execution ledger is append-only'); END",
-        "wb_execution_reports_clock": "CREATE TRIGGER wb_execution_reports_clock AFTER INSERT ON WorkbenchProductionReports BEGIN UPDATE WorkbenchExecutionLedgerClock SET revision = revision + 1 WHERE singleton = 1; END",
     }
     for event in ("update", "delete"):
         name = "wb_execution_revisions_no_" + event
         objects[name] = f"CREATE TRIGGER {name} BEFORE {event.upper()} ON WorkbenchProductionReportRevisions BEGIN SELECT RAISE(ABORT, 'execution ledger is append-only'); END"
-    objects["wb_execution_revisions_clock"] = "CREATE TRIGGER wb_execution_revisions_clock AFTER INSERT ON WorkbenchProductionReportRevisions BEGIN UPDATE WorkbenchExecutionLedgerClock SET revision = revision + 1 WHERE singleton = 1; END"
     return objects
 
 
-def execution_ledger_contract_issues(conn, *, structure: SchemaStructure):
+def execution_ledger_contract_issues(structure: SchemaStructure):
     """SELECT-only structural check. Missing/partial schemas are never repaired."""
-    actual = structure.sql
-    issues = []
-    declared = execution_ledger_objects()
-    for name, sql in declared.items():
-        if name not in actual:
-            issues.append("missing_execution_ledger:" + name)
-        elif canonical_sql(sql) != canonical_sql(actual[name]):
-            issues.append("invalid_execution_ledger:" + name)
-    if not issues:
-        rows = conn.execute("SELECT singleton, revision, next_report_no FROM WorkbenchExecutionLedgerClock LIMIT 2").fetchall()
-        if len(rows) != 1 or rows[0][0] != 1 or any(type(x) is not int or x < 1 for x in rows[0][1:]):
-            issues.append("invalid_execution_ledger:clock")
+    issues = contract_issues_for(
+        structure,
+        declared_objects(execution_ledger_objects, canonical_sql),
+        canonical=canonical_sql,
+        missing_prefix="missing_execution_ledger:",
+        invalid_prefix="invalid_execution_ledger:",
+    )
+    if not issues and structure.conn.execute("SELECT 1 FROM WorkbenchExecutionLedgerClock WHERE singleton = 1").fetchone() is None:
+        issues.append("invalid_execution_ledger:clock")
     return issues
 
 
-_INITIALIZATION_EMPTY_CHECKS = (
-    "NOT EXISTS (SELECT 1 FROM WorkbenchProductionReports LIMIT 1)",
-    "NOT EXISTS (SELECT 1 FROM WorkbenchProductionReportRevisions LIMIT 1)",
-    "NOT EXISTS (SELECT 1 FROM OperationExecutionStates LIMIT 1)",
-    "NOT EXISTS (SELECT 1 FROM WorkbenchCommandReceipts WHERE action GLOB 'execution.*' LIMIT 1)",
-)
-
-
 def execution_ledger_initialization_sql() -> str:
-    """Seed for the end of a NEW database's DDL script (schema.sql), never a repair script.
-
-    A brand-new database gets clock revision 1 and report number 1; when any ledger source already
-    exists the revision CHECK deliberately aborts the initialization instead of guessing a state.
-    """
-    return ("INSERT INTO WorkbenchExecutionLedgerClock(singleton, revision, next_report_no) "
-            "SELECT 1, CASE WHEN " + " AND ".join(_INITIALIZATION_EMPTY_CHECKS) + " THEN 1 ELSE 0 END, 1 "
-            "WHERE NOT EXISTS (SELECT 1 FROM WorkbenchExecutionLedgerClock);")
+    """Seed for the end of a NEW database's DDL script (schema.sql)."""
+    return "INSERT INTO WorkbenchExecutionLedgerClock(singleton, next_report_no) VALUES (1, 1);"

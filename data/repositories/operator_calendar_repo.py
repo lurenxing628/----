@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import Iterable
 
 from core.models.calendar import OperatorCalendar
 
@@ -9,17 +9,6 @@ from .base_repo import BaseRepository
 
 class OperatorCalendarRepository(BaseRepository):
     """人员专属工作日历仓库（OperatorCalendar）。"""
-
-    def get(self, operator_id: str, date: str) -> Optional[OperatorCalendar]:
-        row = self.fetchone(
-            """
-            SELECT operator_id, date, day_type, efficiency, allow_normal, allow_urgent, remark, periods_json
-            FROM OperatorCalendar
-            WHERE operator_id = ? AND date = ?
-            """,
-            (operator_id, date),
-        )
-        return OperatorCalendar.from_row(row) if row else None
 
     def upsert_many(self, calendars: Iterable[OperatorCalendar]) -> None:
         self.executemany(

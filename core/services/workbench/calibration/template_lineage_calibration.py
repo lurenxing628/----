@@ -4,11 +4,10 @@ from collections import defaultdict
 from fractions import Fraction
 from typing import Dict
 
-from core.models.workbench_calibration import CalibrationCandidate, CalibrationLineage, issue
-from core.services.scheduler.template_lineage_query import lineage_problems
+from core.models.workbench_calibration import CalibrationCandidate, issue
 
 from .method import build_suggestion, summarize_samples
-from .samples import ensure_sample_revision, review_sample, review_state_sample, template_snapshot_text
+from .samples import project_instance_lineage, review_sample, review_state_sample, template_snapshot_text
 
 
 def _merge_exclusion_reasons(first, second):
@@ -36,13 +35,12 @@ def _build_template_rows(templates, samples_by_template, unbound, exact_unit_hou
                 summary.public["exclusion_reasons"], missing.public["exclusion_reasons"]
             )
         rows.append(build_suggestion(template, summary, generated_at=generated_at))
-    unbound_count = sum(map(len, unbound.values()))
     constraints = (
         [issue("template_lineage_missing", "部分完工记录未关联工艺模板，未参与校准。")]
-        if unbound_count
+        if any(unbound.values())
         else []
     )
-    return rows, unbound_count, constraints
+    return rows, constraints
 
 
 def project_state_calibration(templates, instances, *, as_of):
@@ -51,24 +49,21 @@ def project_state_calibration(templates, instances, *, as_of):
     samples_by_ref = {}
     exact_unit_hours: Dict[str, Fraction] = {}
     for row in instances:
-        template = by_ref.get(row["template_operation_ref"]) if row["lineage_ref"] is not None else None
-        sample, exact_ratio = review_state_sample(row, template=template, as_of=as_of)
+        sample, exact_ratio = review_state_sample(row, by_ref=by_ref, as_of=as_of)
         samples_by_ref[sample["sample_ref"]] = sample
         if exact_ratio is not None:
             exact_unit_hours[sample["sample_ref"]] = exact_ratio
-        if row["lineage_ref"] is not None:
-            samples_by_template[row["template_operation_ref"]].append(sample)
+        if sample["template_operation_ref"] is not None:
+            samples_by_template[sample["template_operation_ref"]].append(sample)
         else:
             unbound[row["part_no"]].append(sample)
-    rows, unbound_count, constraints = _build_template_rows(
+    rows, constraints = _build_template_rows(
         templates, samples_by_template, unbound, exact_unit_hours, as_of=as_of
     )
     return {
         "rows": rows,
         "samples_by_ref": samples_by_ref,
-        "unbound_instance_count": unbound_count,
         "source_constraints": constraints,
-        "lineage_available": True,
     }
 
 
@@ -77,24 +72,9 @@ def project_single_template_calibration(template, instances, projections, *, as_
     exact_unit_hours: Dict[str, Fraction] = {}
     for row in instances:
         ref = row["operation_ref"]
-        has_lineage = row["lineage_ref"] is not None
-        origin = (
-            CalibrationLineage(row["template_operation_ref"], row["template_revision"], row["lineage_ref"])
-            if has_lineage
-            else None
-        )
-        problems = (
-            lineage_problems(
-                source_eligible=bool(row["source_eligible"]),
-                operation_active=bool(row["identity_active"]),
-                instance_modified=bool(row["instance_modified"]),
-            )
-            if has_lineage
-            else []
-        )
+        origin, problems = project_instance_lineage(row)
         candidate = CalibrationCandidate(
             projections[ref],
-            row["part_no"],
             row["batch_id"],
             row["op_code"],
             row["source"],
@@ -102,18 +82,17 @@ def project_single_template_calibration(template, instances, projections, *, as_
         )
         sample, exact_ratio = review_sample(
             candidate,
-            template=template if (origin and origin.template_operation_ref == template.operation_ref) else None,
+            template=template,
             as_of=as_of,
-            lineage_origin=row if has_lineage else None,
             problems=problems,
         )
         if exact_ratio is not None:
             exact_unit_hours[sample["sample_ref"]] = exact_ratio
-        if has_lineage:
+        if origin is not None:
             linked.append(sample)
         else:
             unbound.append(sample)
-    rows, _, constraints = _build_template_rows(
+    rows, constraints = _build_template_rows(
         [template],
         {template.operation_ref: linked},
         {template.part_no: unbound} if unbound else {},
@@ -122,7 +101,7 @@ def project_single_template_calibration(template, instances, projections, *, as_
     )
     row = rows[0]
     linked_by_ref = {sample["sample_ref"]: sample for sample in linked}
-    selected_samples = [ensure_sample_revision(linked_by_ref[ref]) for ref in row["sample_refs"]]
+    selected_samples = [linked_by_ref[ref] for ref in row["sample_refs"]]
     row["template_snapshot"] = template_snapshot_text(template.operation_ref, template.revision)
     row["sample_revisions"] = [
         {
@@ -138,5 +117,4 @@ def project_single_template_calibration(template, instances, projections, *, as_
         "linked_samples": linked,
         "unbound_samples": unbound,
         "source_constraints": constraints,
-        "lineage_available": True,
     }

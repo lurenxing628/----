@@ -14,7 +14,6 @@ from core.algorithms.greedy import scheduler as scheduler_module
 from core.algorithms.greedy.dispatch.sgs_graph import graph_priority_key_map, prepare_graph_ready_state
 from core.algorithms.greedy.dispatch.sgs_priority_pruning import GraphPriorityPruning
 from core.algorithms.greedy.dispatch.sgs_score_cache import SgsScoreCache
-from core.errors import ValidationError
 from core.services.scheduler.calendar.engine import CalendarEngine
 from tests._support.algo_operations import make_algo_op, make_batch
 from tests._support.busy_block_case import BASE, native_calendar
@@ -51,7 +50,6 @@ def _saturated_case(batch_count: int = 30, ops_per_batch: int = 3) -> Dict[str, 
             predecessors[oid] = [oid - 1] if seq else []
             successors[oid] = [oid + 1] if seq + 1 < ops_per_batch else []
     context = {
-        "enabled": True,
         "schedulable_op_ids": list(predecessors),
         "fixed_op_ids": [],
         "score_enabled": True,
@@ -104,13 +102,14 @@ def _payload(rows, summary):
 class _FullScoringCache(SgsScoreCache):
     """Reference decode: every candidate and slot is scored from scratch on the raw calendar, nothing is pruned.
 
-    Without the memoized timing surface ``GraphPriorityPruning.for_cache`` declines, so every ready
-    operation is scored; no key, pair or shared-slot memo is ever consulted.
+    It times on the run's calendar itself instead of the decode memo, and ``_decode`` certifies no graph
+    priority pruning for it, so every ready operation is scored; no key, pair or shared-slot memo is
+    ever consulted.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.timing = None
+        self.timing = self.preparation.calendar
 
     def resolve(self, op, batch_id, graph_state, score):
         return score()
@@ -148,7 +147,11 @@ def _memo_answers():
 
 
 def _decode(calendar, case, *, cache_type=SgsScoreCache):
-    with patch.object(SgsScoreCache, "for_preparation", side_effect=cache_type.for_preparation):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(SgsScoreCache, "for_preparation", side_effect=cache_type.for_preparation))
+        if cache_type is _FullScoringCache:
+            # The reference prunes nothing: no graph priority frontier, ready queue or tail reuse.
+            stack.enter_context(patch.object(GraphPriorityPruning, "_prepare", autospec=True, return_value=False))
         scheduler = scheduler_module.GreedyScheduler(
             calendar_service=calendar,
             config_service=config_snapshot(auto_assign_enabled="no"),
@@ -165,21 +168,20 @@ def _pruning(case, calendar):
     preparation = scheduler_module.prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=case["operations"], batches=case["batches"],
         required_hours_by_op_id=required_hours_by_op_id(case["operations"], case["batches"]), seed_results=[],
+        outside_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=case["graph_ready_context"],
     )
     cache = SgsScoreCache.for_preparation(preparation, state=ScheduleRunState(base_time=BASE))
     ops_by_batch: Dict[str, list] = {}
     for op in case["operations"]:
         ops_by_batch.setdefault(op.batch_id, []).append(op)
-    # The same request context a decode receives: the run's graph input with this request's admitted keys.
+    # The same request context a decode receives: the run's graph input with this request's ordered keys.
     topology = preparation.graph_topology()
     context = case["graph_ready_context"]
     request = dict(context, score_enabled=True, graph_priority_key_by_op_id=graph_priority_key_map(
-        context["graph_priority_key_by_op_id"], schedulable_ids=topology.schedulable_ids))
+        context["graph_priority_key_by_op_id"]))
     graph = prepare_graph_ready_state(topology, request, ops_by_batch=ops_by_batch, skip_initial_frontier=False)
-    pruning = GraphPriorityPruning.for_cache(cache, graph)
-    assert pruning is not None
-    return pruning, graph
+    return GraphPriorityPruning.for_cache(cache, graph), graph
 
 
 @pytest.mark.parametrize("case_builder", [_saturated_case, _mixed_case])
@@ -223,7 +225,7 @@ def test_saturated_fixed_resources_retire_key_reuse_and_stay_exact():
     assert retirements[0][1] >= 256
 
 
-def test_priority_pruning_selects_lowest_admitted_key_group_and_rejects_missing_keys_at_admission():
+def test_priority_pruning_selects_lowest_key_group_and_yields_static_orders():
     case = _saturated_case(batch_count=4, ops_per_batch=1)
     keys: Any = {op.id: (float((op.id - 1) // 2), 0.0) for op in case["operations"]}
     case["graph_ready_context"]["graph_priority_key_by_op_id"] = keys
@@ -238,33 +240,8 @@ def test_priority_pruning_selects_lowest_admitted_key_group_and_rejects_missing_
             [1, 2],
             [2],
         ]
-        missing = dict(keys)
-        missing.pop(1)
-        with pytest.raises(ValidationError) as exc:
-            graph_priority_key_map(missing, schedulable_ids=set(keys))
-        assert exc.value.field == "graph_ready_context"
-
-
-def test_priority_key_admission_rejects_mixed_widths_and_yields_static_orders():
-    admitted = graph_priority_key_map({3: (1.0, 0.0), 1: (0.0, 5.0), 2: (1.0, 0.0)}, schedulable_ids=frozenset({1, 2, 3}))
-    assert admitted.order == (1, 2, 3) and admitted.preorder == ((1,), (2, 3))
-    assert graph_priority_key_map(admitted, schedulable_ids=admitted.schedulable_ids) is admitted
-    case = _saturated_case(batch_count=2, ops_per_batch=1)
-    case["graph_ready_context"]["graph_priority_key_by_op_id"] = {1: (0.0,), 2: (1.0, 0.0)}
-    with native_calendar() as calendar, pytest.raises(ValidationError) as exc:
-        _decode(calendar, case)
-    assert exc.value.field == "graph_ready_context"
-    assert exc.value.message == "图评分 key 长度必须一致。"
-
-
-@pytest.mark.parametrize("invalid", [float("nan"), float("inf")])
-def test_priority_key_admission_keeps_nonfinite_input_error(invalid):
-    case = _saturated_case(batch_count=2, ops_per_batch=1)
-    case["graph_ready_context"]["graph_priority_key_by_op_id"][1] = (invalid, 0.0)
-    with native_calendar() as calendar, pytest.raises(ValidationError) as exc:
-        _decode(calendar, case)
-    assert exc.value.field == "graph_ready_context"
-    assert exc.value.message == "图评分 key 不能包含 NaN 或 Inf。"
+    ordered = graph_priority_key_map({3: (1.0, 0.0), 1: (0.0, 5.0), 2: (1.0, 0.0)})
+    assert ordered.order == (1, 2, 3) and ordered.preorder == ((1,), (2, 3))
 
 
 def test_blocked_lowest_external_group_still_scores_the_other_ready_operations():

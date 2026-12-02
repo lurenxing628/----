@@ -1,21 +1,21 @@
 """跨午夜重叠班段只计算一次，当前班段优先。"""
 
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from core.errors import BusinessError, ErrorCode
 from core.infrastructure.database import get_connection
-from core.models.calendar_periods import decode_periods
-from core.services.scheduler.calendar import engine as engine_module
+from core.models import calendar_periods
+from core.models.calendar_periods import DEFAULT_WORK_PERIODS, admit_periods, decode_period_facts
 from core.services.scheduler.calendar.admin import CalendarAdmin
 from core.services.scheduler.calendar.day_policy import DayPolicy
 from core.services.scheduler.calendar.engine import CalendarEngine
-from core.services.scheduler.calendar.period_offsets import period_offsets
+from core.services.scheduler.calendar.working_hours import WorkingHoursPrefix
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_capture
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from tests._support.calendar_normalization import work_calendar_normalization_context
 
 # A normal-priority batch on the factory calendar (no person).
 FACTORY_NORMAL = {"priority": "normal", "operator_id": None}
@@ -74,21 +74,21 @@ def test_people_share_public_dates_and_shift_facts_then_maintenance_reloads(sche
     admin.repo.upsert_many([
         admin.build_work_calendar_from_payload(
             {"date": "2026-10-12", "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}]},
-            context=admin.normalization_context(),
+            context=work_calendar_normalization_context(conn),
         )
     ])
     conn.commit()
     built, parsed, counts = [], [], {}
-    decode = engine_module.decode_periods
+    decode = calendar_periods.decode_periods_with_bounds
 
     def parse(raw):
         parsed.append(raw)
         return decode(raw)
 
-    monkeypatch.setattr(engine_module, "decode_periods", parse)
+    monkeypatch.setattr(calendar_periods, "decode_periods_with_bounds", parse)
 
     def bind_engine():
-        engine_inst = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+        engine_inst = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=("O1", "O2")))
         original_build = engine_inst._policy_from_calendar
 
         def build_policy(row):
@@ -116,8 +116,9 @@ def test_people_share_public_dates_and_shift_facts_then_maintenance_reloads(sche
         '[{"start":"08:00","end":"16:00","day_offset":0}]',
         '[{"start":"09:00","end":"12:00","day_offset":0},{"start":"13:00","end":"17:00","day_offset":0}]',
     ]
-    defaults = cal.default_periods()
-    assert cal.default_periods() is defaults
+    default_entry = cal.default_period_entry()
+    assert cal.default_period_entry() is default_entry
+    assert cal.default_periods() == DEFAULT_WORK_PERIODS
     assert cal._public_policy_cache[days[0]].hours == 8
 
     conn.execute("INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
@@ -130,7 +131,7 @@ def test_people_share_public_dates_and_shift_facts_then_maintenance_reloads(sche
     admin.repo.upsert_many([
         admin.build_work_calendar_from_payload(
             {"date": "2026-10-12", "periods": [{"start": "08:00", "end": "12:00", "day_offset": 0}]},
-            context=admin.normalization_context(),
+            context=work_calendar_normalization_context(conn),
         )
     ])
     conn.commit()
@@ -144,7 +145,7 @@ def test_people_share_public_dates_and_shift_facts_then_maintenance_reloads(sche
     assert counts == {"profile": 4, "pattern": 2}
     assert len(parsed) == 5
     assert cal.default_periods() == [{"start": "09:00", "end": "15:00", "day_offset": 0}]
-    assert cal.default_periods() is not defaults
+    assert cal.default_period_entry() is not default_entry
     admin.operator_calendar_repo.upsert_many(
         [admin.build_operator_calendar_from_payload(
             {
@@ -152,7 +153,7 @@ def test_people_share_public_dates_and_shift_facts_then_maintenance_reloads(sche
                 "date": "2026-10-13",
                 "periods": [{"start": "11:00", "end": "13:00", "day_offset": 0}],
             },
-            context=admin.normalization_context(),
+            context=work_calendar_normalization_context(conn),
         )]
     )
     conn.commit()
@@ -162,12 +163,17 @@ def test_people_share_public_dates_and_shift_facts_then_maintenance_reloads(sche
 
 
 def test_independent_day_policy_keeps_legacy_stop_and_night():
-    common = {"date_str": "2026-10-12", "day_type": "workday", "hours": 4,
+    common = {"date_str": "2026-10-12", "day_type": "workday",
               "efficiency": 1, "allow_normal": "no", "allow_urgent": "yes"}
-    stopped = DayPolicy(**common, periods_json="[]", _period_offsets=period_offsets([]))
+    stopped = DayPolicy(**common, work_minutes=0, periods_json="[]", _period_offsets=admit_periods([]).offsets)
     assert stopped._period_offsets == () and stopped.work_windows() == ()
     raw = '[{"start":"22:00","end":"01:00","day_offset":0},{"start":"02:00","end":"06:00","day_offset":1}]'
-    night = DayPolicy(**common, periods_json=raw, _period_offsets=period_offsets(decode_periods(raw)))
+    night = DayPolicy(
+        **common,
+        work_minutes=240,
+        periods_json=raw,
+        _period_offsets=decode_period_facts(raw).offsets,
+    )
     assert night._period_offsets == ((1320, 1500), (1560, 1800))
     for day in (12, 13, 14):
         policy = replace(night, date_str="2026-10-" + str(day))
@@ -200,7 +206,7 @@ def test_captured_rows_keep_live_null_override_cycle_defaults_and_source_errors(
     )
     conn.commit()
 
-    captured = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+    captured = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=("O1", "O2", "O3")))
     assert captured._policy_for_date("2026-10-12", "O3").work_window()[0].hour == 8
     assert captured._policy_for_date("2026-10-13", "O2").hours == 2
     assert captured._policy_for_date("2026-10-23", "O1").hours == 0
@@ -315,11 +321,97 @@ def test_capacity_hours_between_accumulates_microseconds_without_piecewise_drift
     assert daily_sum == 172.5
 
 
-def test_calendar_days_past_the_last_representable_instant_is_a_calendar_rejection():
-    # 外协回厂时刻越过可表示日期上限时，与按工时推进同一口径报日历拒绝，不是裸溢出。
-    calendar = CalendarEngine()
-    last_day = datetime.max - timedelta(days=1)
-    assert calendar.add_calendar_days(last_day, 1) == datetime.max
-    with pytest.raises(BusinessError) as caught:
-        calendar.add_calendar_days(last_day, 1.5)
-    assert (caught.value.code, caught.value.message) == (ErrorCode.CALENDAR_ERROR, "已到可表示日期上限，没有后续可排产时间。")
+def test_capacity_up_to_a_midnight_never_reads_that_midnight_day():
+    resolved = []
+
+    def night_shift(date_str, op_id=None):
+        resolved.append(date_str)
+        return SimpleNamespace(date=date_str, day_type="workday", efficiency=1.0, allow_normal="yes",
+                               allow_urgent="yes", periods_json='[{"start":"22:00","end":"06:00","day_offset":0}]')
+
+    cal = CalendarEngine()
+    cal._resolve_calendar_row = night_shift
+    # 10-06's night shift runs on until 06:00 on 10-07; 10-07's own starts at 22:00 and leaves the span at midnight.
+    assert cal.capacity_fraction_between(dt('07 00:00'), dt('08 00:00'), **FACTORY_NORMAL) == 8
+    assert cal.capacity_fraction_between(dt('08 00:00'), dt('08 00:00'), **FACTORY_NORMAL) == 0
+    assert '2026-10-08' not in resolved
+
+
+def test_working_hours_up_to_a_midnight_count_the_same_without_reading_that_day():
+    resolved = []
+
+    def day_shift(day):
+        resolved.append(day)
+        midnight = datetime.combine(day, time.min)
+        return ((midnight + timedelta(hours=8), midnight + timedelta(hours=12)),
+                (midnight + timedelta(hours=13), midnight + timedelta(hours=17)))
+
+    prefix = WorkingHoursPrefix(day_shift)
+    start = datetime(2026, 1, 5, 10)
+    # 2h + 4h on the first day, 8h on the second; the third day adds 1h up to 09:00 and nothing up to its midnight.
+    assert prefix.between(start, datetime(2026, 1, 7, 9)) == 15.0
+    assert prefix.between(start, datetime(2026, 1, 7)) == 14.0
+    assert prefix.between(datetime(2026, 1, 7), start) == -14.0
+
+    resolved.clear()
+    assert WorkingHoursPrefix(day_shift).between(start, datetime(2026, 1, 8)) == 22.0
+    assert max(resolved) == date(2026, 1, 7)
+
+
+def test_day_policy_windows_cap_hours_without_float_residue_zero_length_window():
+    # 3 段班次 08:00-11:40 (220m) + 13:00-17:20 (260m) + 18:00-20:00 按 480 分钟（8h）封顶时，
+    # 全程使用整数分钟裁剪，不产生任何零长窗口或包络终点漂移。
+    periods = [
+        {"start": "08:00", "end": "11:40", "day_offset": 0},
+        {"start": "13:00", "end": "17:20", "day_offset": 0},
+        {"start": "18:00", "end": "20:00", "day_offset": 0},
+    ]
+    facts = admit_periods(periods)
+    periods_json, offsets = facts.periods_json, facts.offsets
+    policy = DayPolicy(
+        date_str="2026-10-01",
+        day_type="workday",
+        work_minutes=480,
+        efficiency=1.0,
+        allow_normal="yes",
+        allow_urgent="yes",
+        periods_json=periods_json,
+        _period_offsets=offsets,
+    )
+    assert policy.hours == 8.0
+    assert policy.work_windows() == (
+        (datetime(2026, 10, 1, 8, 0), datetime(2026, 10, 1, 11, 40)),
+        (datetime(2026, 10, 1, 13, 0), datetime(2026, 10, 1, 17, 20)),
+    )
+    assert policy.work_window() == (datetime(2026, 10, 1, 8, 0), datetime(2026, 10, 1, 17, 20))
+
+    # 44 分钟跨夜截断与公共日停排（人员仍有班次、封顶 0 分钟）保持精确
+    night_periods = [{"start": "23:30", "end": "01:00", "day_offset": 0}]
+    night_facts = admit_periods(night_periods)
+    night_json, night_offsets = night_facts.periods_json, night_facts.offsets
+    short_night = DayPolicy(
+        date_str="2026-10-01",
+        day_type="workday",
+        work_minutes=44,
+        efficiency=1.0,
+        allow_normal="yes",
+        allow_urgent="yes",
+        periods_json=night_json,
+        _period_offsets=night_offsets,
+    )
+    assert short_night.work_windows() == (
+        (datetime(2026, 10, 1, 23, 30), datetime(2026, 10, 2, 0, 14)),
+    )
+    public_holiday = DayPolicy(
+        date_str="2026-10-01",
+        day_type="holiday",
+        work_minutes=0,
+        efficiency=1.0,
+        allow_normal="no",
+        allow_urgent="no",
+        periods_json="[]",
+        _period_offsets=(),
+    )
+    zero_day = replace(public_holiday, work_minutes=0, periods_json=periods_json, _period_offsets=offsets)
+    assert zero_day.work_windows() == ()
+    assert zero_day.work_window() == (datetime(2026, 10, 1, 0, 0), datetime(2026, 10, 1, 0, 0))

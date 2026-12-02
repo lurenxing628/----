@@ -3,37 +3,60 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Callable, Dict, Optional, Tuple, Type, Union
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
+from typing import Any, Callable, Dict, Generic, Iterator, Optional, Tuple, TypeVar, Union
 
 from core.errors import BusinessError, ValidationError
 from core.infrastructure.transaction import TransactionManager
-from core.models.content import StoredJsonCorrupt, content_text
-from core.models.workbench_command import (
-    WorkbenchCommandOutcome,
-    WorkbenchCommandRejected,
-    WorkbenchCommandUncertain,
-    validate_request_key,
-)
+from core.models.content import content_text
+from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.services.workbench.command_prefetch import FactsChanged, Prefetched
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 
 _DEFAULT_CONFLICT_MESSAGE = "这个操作编号对应的内容和上次提交的不一样，请先核对上次的结果。"
+_NOT_SAVED_MESSAGE = "这次保存结果尚未确认，请直接重试核对上次结果；仍不行请联系维护人员。"
+_TicketT = TypeVar("_TicketT")
 
 
-def command_lookup_payload(
-    receipt: Optional[Dict[str, Any]],
-    *,
-    may_be_in_flight: bool = True,
-    **extra: Any,
-) -> Dict[str, Any]:
-    if receipt is not None:
-        return {"state": "recorded", "receipt": receipt, "may_be_in_flight": False, "resolution": "recorded", **extra}
-    return {
-        "state": "not_observed",
-        "receipt": None,
-        "may_be_in_flight": may_be_in_flight,
-        "resolution": "unresolved" if may_be_in_flight else "context_replaced",
-        **extra,
-    }
+@dataclass(frozen=True)
+class PreparedCommandIntent:
+    """One command intent validated and canonicalized once for replay and commit."""
+
+    action: str
+    context_ref: str
+    input_text: str
+
+
+@dataclass(frozen=True)
+class AdmittedTicket(Generic[_TicketT]):
+    """Step 0 ticket admitted in memory before taking any domain or SQLite write lock."""
+
+    ticket: _TicketT
+
+
+def admit_command_intent(*, action: object, context_ref: object, normalized_input: Any) -> PreparedCommandIntent:
+    """Validate action/context_ref and serialize ``normalized_input`` once without touching SQLite."""
+    # ``request_key`` was admitted with the command envelope (``command_body``). The action and context ref are
+    # judged here: some routes pass raw request-body values as the context ref (for example a preview_ref).
+    if not isinstance(action, str) or not action or not isinstance(context_ref, str) or not context_ref:
+        raise WorkbenchCommandRejected("invalid_input", "没有指定要操作哪条记录或做什么操作。", 400)
+    try:
+        input_text = content_text(normalized_input, json_input=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise WorkbenchCommandRejected("invalid_input", "提交的内容里有存不下来的数据，操作没有完成。", 400) from exc
+    return PreparedCommandIntent(action, context_ref, input_text)
+
+
+@contextmanager
+def _command_storage_boundary() -> Iterator[None]:
+    try:
+        yield
+    except (WorkbenchCommandRejected, BusinessError, ValidationError):
+        raise
+    except Exception as exc:
+        raise WorkbenchCommandRejected("storage_failure", _NOT_SAVED_MESSAGE, 500) from exc
 
 
 class WorkbenchCommandService:
@@ -42,114 +65,212 @@ class WorkbenchCommandService:
         self.repo = WorkbenchCommandRepository(conn, logger=logger)
         self.tx = TransactionManager(conn)
 
-    def lookup(
+    def replay_prepared(self, *, request_key: str, intent: PreparedCommandIntent) -> Optional[Dict[str, Any]]:
+        """Read-only replay using an already canonicalized ``PreparedCommandIntent``."""
+        with _command_storage_boundary():
+            return self._replay(request_key, intent.action, intent.context_ref, intent.input_text)
+
+    def admit_ticket_or_replay(
         self,
-        request_key: str,
         *,
-        action: Any = None,
-        context_ref: Optional[str] = None,
-        conflict_message: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        row = self.repo.get(validate_request_key(request_key))
-        if row is None:
-            return None
-        message = conflict_message or _DEFAULT_CONFLICT_MESSAGE
-        if action is not None:
-            allowed = (action,) if isinstance(action, str) else tuple(action)
-            if row["action"] not in allowed:
-                raise WorkbenchCommandRejected("request_key_conflict", message)
-        if context_ref is not None and row["context_ref"] != context_ref:
-            raise WorkbenchCommandRejected("request_key_conflict", message)
-        return self.repo.public_result(row, replayed=True)
-
-    def has_receipt(self, request_key: str) -> bool:
-        return self.repo.exists(validate_request_key(request_key))
-
-    def replay(self, *, request_key: str, action: object, context_ref: object, normalized_input: Any) -> Optional[Dict[str, Any]]:
-        """Read-only: the committed result of this same intent, or None when none is observed.
-
-        Callers that refuse new work before ``execute`` (for example while a
-        scheduling run holds the scheduler lock) check this first, so a retry of
-        an already committed request still replays instead of being refused.
-        """
-        action, context_ref, input_text, input_shape = self._admit(request_key, action, context_ref, normalized_input)
+        request_key: str,
+        intent: PreparedCommandIntent,
+        admit_ticket: Callable[[], _TicketT],
+    ) -> Union[Dict[str, Any], AdmittedTicket[_TicketT]]:
+        """Step 0 ticket admission before any domain lock or SQL read, with concurrent replay reconciliation."""
         try:
-            return self._replay(request_key, action, context_ref, input_text, input_shape)
-        except (WorkbenchCommandRejected, WorkbenchCommandUncertain, BusinessError, ValidationError):
+            ticket = admit_ticket()
+        except (WorkbenchCommandRejected, BusinessError, ValidationError):
+            with _command_storage_boundary():
+                with self.tx.transaction(begin_immediate=True):
+                    row = self._replay_row(request_key, intent.action, intent.context_ref, intent.input_text)
+                if row is not None:
+                    return self.repo.public_result(row)
             raise
-        except Exception as exc:
-            raise WorkbenchCommandUncertain(request_key) from exc
+        return AdmittedTicket(ticket)
 
-    def execute(self, *, request_key: str, action: object, context_ref: object, normalized_input: Any,
-                guard: Callable[[], Any], mutate: Callable[[Any], WorkbenchCommandOutcome]) -> Dict[str, Any]:
-        """Own the outer transaction; replay before checking a now-expired edit token.
-
-        ``guard`` re-reads and validates current facts under the acquired write lock.
-        ``mutate`` uses this same connection and existing nested domain transactions.
-        It must not perform file/remote actions or commit the connection directly.
-        A missing lookup means no committed receipt was observed, not that an in-flight
-        request cannot still complete. A retry must retain its original request key.
-        """
-        action, context_ref, input_text, input_shape = self._admit(request_key, action, context_ref, normalized_input)
-        try:
-            # Receipts are immutable and committed atomically with their mutation.
-            # A completed SELECT is enough to replay one: taking a write lock here
-            # needlessly competes with the worker and long-lived DELETE readers.
-            result = self._replay(request_key, action, context_ref, input_text, input_shape)
-            if result is not None:
-                return result
-            with self.tx.transaction(begin_immediate=True):
-                # Another connection may have admitted this intent after the
-                # read-only lookup. Keep the second lookup under the write lock.
-                result = self._replay(request_key, action, context_ref, input_text, input_shape)
-                if result is None:
-                    result = self._apply(request_key, action, context_ref, input_text, guard, mutate)
-            return result
-        except (WorkbenchCommandRejected, WorkbenchCommandUncertain, BusinessError, ValidationError):
-            raise
-        except Exception as exc:
-            raise WorkbenchCommandUncertain(request_key) from exc
-
-    def _admit(self, request_key: str, action: object, context_ref: object,
-               normalized_input: Any) -> Tuple[str, str, str, Union[Type[dict], Type[list]]]:
-        # Admission boundary: some routes pass raw request-body values (for example a preview_ref).
-        validate_request_key(request_key)
-        if not isinstance(action, str) or not action or not isinstance(context_ref, str) or not context_ref:
-            raise WorkbenchCommandRejected("invalid_input", "没有指定要操作哪条记录或做什么操作。", 400)
-        try:
-            input_text = content_text(normalized_input, json_input=True)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise WorkbenchCommandRejected("invalid_input", "提交的内容里有存不下来的数据，操作没有完成。", 400) from exc
+    def execute_prepared(
+        self,
+        *,
+        request_key: str,
+        intent: PreparedCommandIntent,
+        admitted_ticket: AdmittedTicket[_TicketT],
+        guard: Callable[[_TicketT], Any],
+        mutate: Callable[[Any], WorkbenchCommandOutcome],
+    ) -> Dict[str, Any]:
+        """Commit an already canonicalized ``PreparedCommandIntent`` after pre-lock replay and ``admit_ticket_or_replay``."""
         if self.conn.in_transaction:
             raise RuntimeError("工作台命令必须拥有最外层事务，不能在调用方未提交的事务中声称已保存。")
-        # 同一命令的输入形状固定：报工逐行提交是行列表，其余命令是对象；重放按这个形状读回执里存的原提交。
-        input_shape = dict if type(normalized_input) is dict else list
-        return action, context_ref, input_text, input_shape
+        with _command_storage_boundary():
+            return self._commit(
+                request_key,
+                intent.action,
+                intent.context_ref,
+                intent.input_text,
+                partial(guard, admitted_ticket.ticket),
+                mutate,
+            )
 
-    def _replay(self, request_key: str, action: str, context_ref: str, input_text: str,
-                input_shape: Union[Type[dict], Type[list]]) -> Optional[Dict[str, Any]]:
+    def execute(
+        self,
+        *,
+        request_key: str,
+        action: object,
+        context_ref: object,
+        normalized_input: Any,
+        admit_ticket: Callable[[], _TicketT],
+        guard: Callable[[_TicketT], Any],
+        mutate: Callable[[Any], WorkbenchCommandOutcome],
+    ) -> Dict[str, Any]:
+        """Own the outer transaction; replay before checking a now-expired edit token.
+
+        ``admit_ticket`` runs in memory after replay and before ``BEGIN IMMEDIATE``, then passes its
+        admitted ticket to ``guard(ticket)`` under the write lock.
+        ``mutate`` uses this same connection and existing nested domain transactions.
+        It must not perform file/remote actions or commit the connection directly.
+        """
+        intent = admit_command_intent(action=action, context_ref=context_ref, normalized_input=normalized_input)
+        if self.conn.in_transaction:
+            raise RuntimeError("工作台命令必须拥有最外层事务，不能在调用方未提交的事务中声称已保存。")
+        with _command_storage_boundary():
+            result = self._replay(request_key, intent.action, intent.context_ref, intent.input_text)
+            if result is not None:
+                return result
+            admitted = self.admit_ticket_or_replay(
+                request_key=request_key, intent=intent, admit_ticket=admit_ticket
+            )
+            if not isinstance(admitted, AdmittedTicket):
+                return admitted
+            return self._commit(
+                request_key,
+                intent.action,
+                intent.context_ref,
+                intent.input_text,
+                partial(guard, admitted.ticket),
+                mutate,
+            )
+
+    def execute_prefetched(
+        self,
+        *,
+        request_key: str,
+        action: object,
+        context_ref: object,
+        normalized_input: Any,
+        admit_ticket: Callable[[], _TicketT],
+        prefetch: Callable[[_TicketT], Tuple[Any, Any]],
+        guard: Callable[[Prefetched, _TicketT], Any],
+        mutate: Callable[[Any], WorkbenchCommandOutcome],
+    ) -> Dict[str, Any]:
+        """Own Step 0 ticket admission, pre-lock prefetch, concurrent replay reconciliation, and the outer write lock.
+
+        Replays before admitting the ticket or prefetching, re-checks the receipt under ``BEGIN IMMEDIATE`` if
+        ticket admission or prefetch rejects after a concurrent commit, and re-checks again before ``guard``.
+        Only the second attempt recomputes inside the write lock when facts change between read and lock.
+        """
+        intent = admit_command_intent(action=action, context_ref=context_ref, normalized_input=normalized_input)
+        if self.conn.in_transaction:
+            raise RuntimeError("工作台命令必须拥有最外层事务，不能在调用方未提交的事务中声称已保存。")
+        action_name, ctx_ref, input_text = intent.action, intent.context_ref, intent.input_text
+        with _command_storage_boundary():
+            result = self._replay(request_key, action_name, ctx_ref, input_text)
+            if result is not None:
+                return result
+            admitted = self.admit_ticket_or_replay(
+                request_key=request_key, intent=intent, admit_ticket=admit_ticket
+            )
+            if not isinstance(admitted, AdmittedTicket):
+                return admitted
+            ticket = admitted.ticket
+            prefetch_call = partial(prefetch, ticket)
+            replayed, value, stamp = self._prefetch_or_replay(
+                request_key, action_name, ctx_ref, input_text, prefetch_call
+            )
+            if replayed is not None:
+                return replayed
+            try:
+                return self._commit(
+                    request_key,
+                    action_name,
+                    ctx_ref,
+                    input_text,
+                    partial(guard, Prefetched(self.conn, value, stamp, final=False), ticket),
+                    mutate,
+                )
+            except FactsChanged:
+                replayed, value, stamp = self._prefetch_or_replay(
+                    request_key, action_name, ctx_ref, input_text, prefetch_call
+                )
+                if replayed is not None:
+                    return replayed
+                return self._commit(
+                    request_key,
+                    action_name,
+                    ctx_ref,
+                    input_text,
+                    partial(guard, Prefetched(self.conn, value, stamp, final=True), ticket),
+                    mutate,
+                )
+
+    def _prefetch_or_replay(
+        self,
+        request_key: str,
+        action: str,
+        context_ref: str,
+        input_text: str,
+        prefetch: Callable[[], Tuple[Any, Any]],
+    ) -> Tuple[Optional[Dict[str, Any]], Any, Any]:
+        try:
+            value, stamp = prefetch()
+        except (WorkbenchCommandRejected, BusinessError, ValidationError):
+            with self.tx.transaction(begin_immediate=True):
+                row = self._replay_row(request_key, action, context_ref, input_text)
+            if row is not None:
+                return self.repo.public_result(row), None, None
+            raise
+        return None, value, stamp
+
+    def _commit(
+        self,
+        request_key: str,
+        action: str,
+        context_ref: str,
+        input_text: str,
+        guard: Callable[[], Any],
+        mutate: Callable[[Any], WorkbenchCommandOutcome],
+    ) -> Dict[str, Any]:
+        replayed_row = None
+        with self.tx.transaction(begin_immediate=True):
+            # Another connection may have admitted this intent after the
+            # read-only lookup. Keep the second lookup under the write lock.
+            replayed_row = self._replay_row(request_key, action, context_ref, input_text)
+            if replayed_row is None:
+                return self._apply(request_key, action, context_ref, input_text, guard, mutate)
+        return self.repo.public_result(replayed_row)
+
+    def _replay_row(self, request_key: str, action: str, context_ref: str, input_text: str) -> Optional[Dict[str, Any]]:
         row = self.repo.get(request_key)
         if not row:
             return None
-        try:
-            self._check_replay(row, action, context_ref, input_text, input_shape)
-            return self.repo.public_result(row, replayed=True)
-        except StoredJsonCorrupt as exc:
-            # 回执在，这个编号就有一次提交已经生效；回执读不出来就核不了是不是同一次提交，只能报结果未知，不能说没提交。
-            raise WorkbenchCommandUncertain(request_key) from exc
+        self._check_replay(row, action, context_ref, input_text)
+        return row
 
-    def _check_replay(self, row, action: str, context_ref: str, input_text: str,
-                      input_shape: Union[Type[dict], Type[list]]) -> None:
-        if (row["action"], row["context_ref"]) != (action, context_ref):
-            raise WorkbenchCommandRejected("request_key_conflict", "这个操作编号对应的内容和上次提交的不一样，请先核对上次的结果。")
-        if self.repo.input_content(row, input_shape) != input_text:
-            raise WorkbenchCommandRejected("request_key_conflict", "这个操作编号对应的内容和上次提交的不一样，请先核对上次的结果。")
+    def _replay(self, request_key: str, action: str, context_ref: str, input_text: str) -> Optional[Dict[str, Any]]:
+        row = self._replay_row(request_key, action, context_ref, input_text)
+        return None if row is None else self.repo.public_result(row)
+
+    def _check_replay(self, row, action: str, context_ref: str, input_text: str) -> None:
+        if (row["action"], row["context_ref"]) != (action, context_ref) or row["input_json"] != input_text:
+            raise WorkbenchCommandRejected("request_key_conflict", _DEFAULT_CONFLICT_MESSAGE)
 
     def _apply(self, request_key, action, context_ref, input_text, guard, mutate):
         checked = guard()
         outcome = mutate(checked)
-        if not isinstance(outcome, WorkbenchCommandOutcome):
-            raise TypeError("领域动作必须返回明确的数据库命令结果。")
         receipt_ref = uuid.uuid4().hex
-        return self.repo.insert(request_key=request_key, receipt_ref=receipt_ref, action=action,
-                                context_ref=context_ref, input_json=input_text, outcome=outcome)
+        public_result, committed_at_utc = self.repo.insert(
+            request_key=request_key, receipt_ref=receipt_ref, action=action,
+            context_ref=context_ref, input_json=input_text, outcome=outcome,
+        )
+        if outcome.after_receipt is not None:
+            outcome.after_receipt(receipt_ref, committed_at_utc)
+        return public_result

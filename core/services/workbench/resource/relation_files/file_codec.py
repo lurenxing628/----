@@ -10,7 +10,7 @@ from core.models.workbench_relation_file import (
     public_columns,
 )
 from core.models.workbench_table_descriptor import extra_sheet_notice
-from core.services.workbench.facts.file_source import source_rows
+from core.services.workbench.facts.file_source import has_extra_columns, source_rows
 
 
 def file_error(message, row=1, field="file"):
@@ -46,7 +46,7 @@ def _decode(value, field, fmt):
 
 def _parse(number, values, errors, fields, fmt, readonly):
     parsed, issues = {}, []
-    if len(values) > len(fields) and any(v is not None and v != "" for v in values[len(fields):]):
+    if has_extra_columns(values, errors, len(fields)):
         issues.append({"row": number, "field": "columns", "code": "invalid_input",
                        "message": "这一行的列数比表头多，多出来的内容没有导入。请删掉多余的列。"})
     for index, field in enumerate(fields):

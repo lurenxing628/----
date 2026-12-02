@@ -71,14 +71,13 @@ class AppError(Exception):
 
 
 class ValidationError(AppError):
-    field: Optional[str]
+    field: str
 
-    def __init__(self, message: str, field: Optional[str] = None, details: Optional[Dict[str, Any]] = None, **kwargs):
+    def __init__(self, message: str, field: str, details: Optional[Dict[str, Any]] = None, **kwargs):
         self.field = field
         payload = dict(details or {})
-        if field:
-            payload.setdefault("field", field)
-        super().__init__(code=ErrorCode.VALIDATION_ERROR, message=message, details=(payload or None), **kwargs)
+        payload.setdefault("field", field)
+        super().__init__(code=ErrorCode.VALIDATION_ERROR, message=message, details=payload, **kwargs)
 
 
 class BusinessError(AppError):

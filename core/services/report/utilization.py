@@ -9,8 +9,6 @@ from core.services.capacity.plan_calendar_windows import available_intervals
 from core.services.capacity.resource_utilization_metrics import ResourceUtilizationMetrics
 from core.shared.local_datetime import row_interval
 
-from .calculation_helpers import is_internal_source
-
 
 class _ResourceGroup(TypedDict):
     """One resource's clipped intervals keyed per operation, plus its task count and last seen label."""
@@ -34,13 +32,15 @@ def utilization_from_groups(groups, *, start_dt, end_dt_excl, calendars, degrada
 
 
 def group_utilization_rows(schedule_rows, start, end):
-    """Clip internal rows to the window and group their intervals per resource, then per operation."""
+    """Clip the time-occupying rows to the window [start, end) and group their intervals per resource, then per operation.
+
+    The window query returns only internal positive-duration rows overlapping the window, so each row keeps a positive
+    clipped interval."""
     groups: DefaultDict[Tuple[str, str], _ResourceGroup] = defaultdict(
         lambda: {"operations": defaultdict(list), "task_count": 0, "label": None})
     for row in schedule_rows:
-        interval = clipped_occupancy(row, start, end)
-        if interval is None:
-            continue
+        row_start, row_end = row_interval(row)
+        interval = (max(row_start, start), min(row_end, end))
         for kind in ("machine", "operator"):
             key = row[kind + "_id"]
             if key is None:
@@ -72,17 +72,12 @@ def utilization_availability_note(row: Mapping[str, Any]) -> str:
     if reason == "zero_available_capacity":
         return "此范围无可用工时"
     if reason == "calendar_unavailable":
-        return "；".join(issue["message"] for issue in row["calendar_issues"]) or "日历资料不完整"
+        return "；".join(issue["message"] for issue in row["calendar_issues"])
     return ""
 
 
-def clipped_occupancy(row, start, end):
-    """One internal row's positive occupancy clipped to [start, end); None when it occupies nothing there.
-
-    Other sources, point events and rows outside the window occupy nothing.
-    """
-    if not is_internal_source(row["source"]) or row["is_point_event"]:
-        return None
-    row_start, row_end = row_interval(row)
-    low, high = max(row_start, start), min(row_end, end)
-    return (low, high) if low < high else None
+def occupied_resource_keys(schedule_rows):
+    """Each ``(kind, id)`` the window's internal positive-duration rows occupy, found without clipping or grouping any
+    interval: exactly the resources ``group_utilization_rows`` groups the same rows under."""
+    return {(kind, row[kind + "_id"]) for row in schedule_rows
+            for kind in ("machine", "operator") if row[kind + "_id"] is not None}

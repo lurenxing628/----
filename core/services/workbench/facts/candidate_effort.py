@@ -9,7 +9,7 @@ def candidate_operation_effort_projection(source):
     facts = source.facts
     runtime = saved_operation_efforts(source.receipt.operation_effort, identities=facts.operations)
     arranged = {row["operation_ref"]: row for row in source.raw_tasks}
-    deferred = material_deferred_ids(source.disposition.values(), source.capture["input"])
+    deferred = material_deferred_ids(source.disposition.values(), source.capture["input"].settings)
     result = {}
     for ref in sorted(set(arranged) | set(source.disposition)):
         operation, execution = facts.operation(ref), facts.execution[ref]

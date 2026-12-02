@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from heapq import heappop, heappush
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.algorithm_contracts.ordering import clean_resource_id
+
+_ResourceCandidate = Tuple[datetime, int, str, str, Optional[int], Optional[int]]
 
 
 def _build_nodes(
@@ -14,35 +16,67 @@ def _build_nodes(
     for task in tasks:
         ref = task["task_ref"]
         start, end = task_intervals[ref]
+        raw_segments = task["resource_segments"]
+        multi = len(raw_segments) > 1
+        segments = tuple(
+            (
+                seg_start,
+                seg_end,
+                clean_resource_id(machine_id),
+                clean_resource_id(operator_id),
+                idx if multi else None,
+            )
+            for idx, (seg_start, seg_end, machine_id, operator_id) in enumerate(raw_segments)
+        )
         nodes[ref] = {
             "id": ref,
             "sort_id": task["operation_ref"],
             "start": start,
             "end": end,
-            "machine_id": clean_resource_id(task["machine_ref"]),
-            "operator_id": clean_resource_id(task["operator_ref"]),
+            "segments": segments,
         }
     return nodes
 
 
-def _build_prev_by_resource(nodes: Dict[str, Dict[str, Any]], *, resource_key: str) -> Dict[str, str]:
-    groups: Dict[str, List[Dict[str, Any]]] = {}
+def _build_prev_by_resource(
+    nodes: Dict[str, Dict[str, Any]], *, resource_index: int, edge_type: str
+) -> Dict[str, List[_ResourceCandidate]]:
+    groups: Dict[str, List[Tuple[datetime, datetime, int, str, Optional[int]]]] = {}
     for n in nodes.values():
-        if n["start"] == n["end"]:
-            continue
-        rid = n[resource_key]
-        if not rid:
-            continue
-        groups.setdefault(rid, []).append(n)
+        order = n["order"]
+        node_id = n["id"]
+        for seg in n["segments"]:
+            rid = seg[resource_index]
+            if not rid:
+                continue
+            groups.setdefault(rid, []).append((seg[0], seg[1], order, node_id, seg[4]))
 
-    prev_map: Dict[str, str] = {}
-    for _, items in groups.items():
-        items.sort(key=lambda x: (x["start"], x["end"], x["order"], x["id"]))
-        prev: Optional[Dict[str, Any]] = None
-        for n in items:
-            if prev:
-                prev_map[n["id"]] = prev["id"]
-            prev = n
+    prev_map: Dict[str, List[_ResourceCandidate]] = {}
+    for items in groups.values():
+        items.sort(key=lambda x: (x[0], x[1], x[2], x[3], -1 if x[4] is None else x[4]))
+        active: List[Tuple[datetime, int, str, int, Optional[int]]] = []
+        # 正时长段按 (start, ...) 升序入堆，最小堆按 (end, order, node_id, seg_sort) 严格单调弹出；
+        # 仅保留最近 2 个不同 node_id 的已释放段，即可 O(1) 为任意当前段选出异节点最晚释放段。
+        latest: Optional[Tuple[datetime, int, str, Optional[int]]] = None
+        second_latest: Optional[Tuple[datetime, int, str, Optional[int]]] = None
+        for cur_start, cur_end, cur_order, cur_node_id, cur_seg_idx in items:
+            while active and active[0][0] <= cur_start:
+                fin_end, fin_order, fin_node_id, _, fin_seg_idx = heappop(active)
+                if latest is not None and latest[2] != fin_node_id:
+                    second_latest = latest
+                latest = (fin_end, fin_order, fin_node_id, fin_seg_idx)
+
+            chosen = latest if (latest is not None and latest[2] != cur_node_id) else second_latest
+            if chosen is not None:
+                fin_end, fin_order, fin_node_id, fin_seg_idx = chosen
+                prev_map.setdefault(cur_node_id, []).append(
+                    (fin_end, fin_order, fin_node_id, edge_type, fin_seg_idx, cur_seg_idx)
+                )
+
+            heappush(
+                active,
+                (cur_end, cur_order, cur_node_id, -1 if cur_seg_idx is None else cur_seg_idx, cur_seg_idx),
+            )
 
     return prev_map
 
@@ -52,35 +86,27 @@ def _eligible_process_edge(pn: Dict[str, Any], n: Dict[str, Any]) -> bool:
     return (pn["end"] <= n["start"]) or (pn["start"] == n["start"] and pn["end"] == n["end"])
 
 
-def _eligible_resource_edge(pn: Dict[str, Any], n: Dict[str, Any]) -> bool:
-    # 资源前驱：必须满足 pn.end <= n.start（不允许重叠）
-    return pn["end"] <= n["start"]
-
-
 def _choose_control_prev(
     nodes: Dict[str, Dict[str, Any]],
     *,
     proc_prev: Dict[str, List[str]],
-    mach_prev: Dict[str, str],
-    op_prev: Dict[str, str],
-) -> Dict[str, Tuple[str, str]]:
-    ctrl_prev: Dict[str, Tuple[str, str]] = {}
+    mach_prev: Dict[str, List[_ResourceCandidate]],
+    op_prev: Dict[str, List[_ResourceCandidate]],
+) -> Dict[str, List[_ResourceCandidate]]:
+    ctrl_prev: Dict[str, List[_ResourceCandidate]] = {}
     for tid, n in nodes.items():
-        cands: List[Tuple[datetime, int, str, str]] = []
+        cands: List[_ResourceCandidate] = []
         for pid in proc_prev[tid]:
             pn = nodes[pid]
             if _eligible_process_edge(pn, n):
-                cands.append((pn["end"], pn["order"], pid, "process"))
-        for edge_type, prev_map in (("machine", mach_prev), ("operator", op_prev)):
-            pid = prev_map.get(tid)
-            if pid:
-                pn = nodes[pid]
-                if _eligible_resource_edge(pn, n):
-                    cands.append((pn["end"], pn["order"], pid, edge_type))
+                cands.append((pn["end"], pn["order"], pid, "process", None, None))
+        for prev_map in (mach_prev, op_prev):
+            res_cands = prev_map.get(tid)
+            if res_cands:
+                cands.extend(res_cands)
         if cands:
             cands.sort(key=lambda candidate: candidate[:3])
-            _, _, from_id, edge_type = cands[-1]
-            ctrl_prev[tid] = from_id, edge_type
+            ctrl_prev[tid] = cands
     return ctrl_prev
 
 
@@ -89,28 +115,55 @@ def _sink_id(nodes: Dict[str, Dict[str, Any]]) -> str:
     return sink["id"]
 
 
+def _select_candidate(
+    cands: Optional[List[_ResourceCandidate]],
+    *,
+    upto_seg: Optional[int],
+    visited: Set[Tuple[str, Optional[int]]],
+) -> Optional[_ResourceCandidate]:
+    if not cands:
+        return None
+    for cand in reversed(cands):
+        if (cand[2], cand[4]) in visited:
+            continue
+        to_seg = cand[5]
+        if upto_seg is not None and to_seg is not None and to_seg > upto_seg:
+            continue
+        return cand
+    return None
+
+
 def _backtrace_chain(
-    sink_id: str, *, ctrl_prev: Dict[str, Tuple[str, str]]
+    sink_id: str, *, ctrl_prev: Dict[str, List[_ResourceCandidate]]
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
     chain_rev: List[str] = []
     edges_rev: List[Dict[str, Any]] = []
+    visited: Set[Tuple[str, Optional[int]]] = set()
 
     cur = sink_id
+    upto_seg: Optional[int] = None
     while True:
         chain_rev.append(cur)
-        control = ctrl_prev.get(cur)
+        visited.add((cur, upto_seg))
+        control = _select_candidate(ctrl_prev.get(cur), upto_seg=upto_seg, visited=visited)
         if control is None:
             break
-        pred, edge_type = control
-        edges_rev.append({"from": pred, "to": cur, "edge_type": edge_type})
+        _, _, pred, edge_type, from_seg, to_seg = control
+        edge: Dict[str, Any] = {"from": pred, "to": cur, "edge_type": edge_type}
+        if from_seg is not None:
+            edge["from_segment"] = from_seg
+        if to_seg is not None:
+            edge["to_segment"] = to_seg
+        edges_rev.append(edge)
         cur = pred
+        upto_seg = from_seg
 
-    return list(reversed(chain_rev)), list(reversed(edges_rev))
+    return list(dict.fromkeys(reversed(chain_rev))), list(reversed(edges_rev))
 
 
 def _chain_result(nodes, proc_prev):
-    mach_prev = _build_prev_by_resource(nodes, resource_key="machine_id")
-    op_prev = _build_prev_by_resource(nodes, resource_key="operator_id")
+    mach_prev = _build_prev_by_resource(nodes, resource_index=2, edge_type="machine")
+    op_prev = _build_prev_by_resource(nodes, resource_index=3, edge_type="operator")
 
     ctrl_prev = _choose_control_prev(nodes, proc_prev=proc_prev, mach_prev=mach_prev, op_prev=op_prev)
     chain, edges = _backtrace_chain(_sink_id(nodes), ctrl_prev=ctrl_prev)

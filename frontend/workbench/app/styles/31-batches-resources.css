@@ -270,8 +270,6 @@ body.aps-workbench .wb-filter-pop-foot { margin: 0; padding: 6px 0 0; justify-co
 .rm-actions .tmpl-row > div { min-width: 0; flex: 1; }
 @media(max-width:1280px) { .plana.rm-actions .modal-bg { padding: var(--space-2); } .rm-actions .tmpl-row { flex-wrap: wrap; } }
 
-/* 资料工作区“上次操作未处理完”的提示：原型 .match-note 外边距 0 0 14px，这里四边 12px。 */
-body.aps-workbench .wb-resource-live-note { margin: var(--space-3); }
 .wb-resource-association { margin-top: 20px; border-top: 1px solid var(--ui-border); padding-top: var(--space-4); }
 .wb-resource-association-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .wb-resource-association-head h4 { flex: 1 1 auto; margin: 0; font-size: var(--font-size-3); }

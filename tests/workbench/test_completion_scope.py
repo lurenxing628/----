@@ -7,7 +7,7 @@ from typing import Optional
 import pytest
 
 from core.algorithm_runtime.operation_effort import internal_operation_effort
-from core.services.workbench.facts.common_completed_delivery import common_completed_delivery
+from core.services.workbench.facts.common_completed_delivery import common_completed_delivery_from_maps
 from core.services.workbench.facts.completion_scope import (
     attach_remaining_operations,
     completion_groups,
@@ -41,13 +41,15 @@ def batch_item(
 
 def work_item(ref, batch_ref, *, arranged=False, allocation="unplanned", runtime=True, sequence=1):
     operation = make_algo_op(id=sequence, batch_id=batch_ref, setup_hours=2, unit_hours=0.5)
-    effort = internal_operation_effort(operation, make_batch(batch_id=batch_ref, quantity=10)).to_dict() if runtime else None
+    effort = (internal_operation_effort(operation, make_batch(batch_id=batch_ref, quantity=10), remaining_quantity=10).to_dict()
+              if runtime else None)
     standard = {"basis": "archived_operation_standard", "setup_standard_hours": 2, "unit_standard_hours": 0.5,
                 "target_quantity": 10, "remaining_quantity": 10, "standard_total_hours": 7,
                 "state": "complete", "reason": None}
     row = project_operation_effort(effort, standard, allocation_state=allocation, source="internal",
                                   execution={"execution_state": "unreported", "target_quantity": 10,
-                                             "target_basis": "batch", "remaining_quantity": 10})
+                                             "target_basis": "batch", "remaining_quantity": 10},
+                                  evidence_source=None)
     return {**row, "operation_ref": ref, "batch_ref": batch_ref, "sequence": sequence, "process_label": "工序",
             "arranged": arranged, "disposition": {"status": "skipped" if allocation == "deferred" else "eligible",
                 "issues": [{"code": "material_not_ready", "message": "等待物料。"}] if allocation == "deferred" else []}}
@@ -62,7 +64,10 @@ def test_different_partial_results_compare_delivery_only_on_the_nonempty_common_
     assert first["complete_batch_refs"] == ["A", "C"] and first["incomplete_batch_refs"] == ["B"]
     assert second["complete_batch_refs"] == ["B", "C"] and second["incomplete_batch_refs"] == ["A"]
     original = deepcopy((before, after))
-    pair = common_completed_delivery(before, after)
+    pair = common_completed_delivery_from_maps(
+        {row["batch_ref"]: row for row in before},
+        {row["batch_ref"]: row for row in after},
+    )
     assert pair["common_completed_batch_refs"] == ["C"]
     assert pair["common_delivery"]["delay_delta_hours"] == -3
     assert pair["common_delivery"]["overdue_delta_count"] == -1
@@ -125,7 +130,10 @@ def test_empty_unspecified_and_invalid_common_due_scopes_never_create_zero_benef
     due = "9999-12-31" if case == "unspecified" else None if case == "invalid" else "2026-10-13"
     before = [batch_item("B", due=due)]
     after = [batch_item("B", arranged=() if case == "empty" else (1,), due=due)]
-    pair = common_completed_delivery(before, after)
+    pair = common_completed_delivery_from_maps(
+        {row["batch_ref"]: row for row in before},
+        {row["batch_ref"]: row for row in after},
+    )
     assert pair["common_completed_batch_refs"] == refs
     common = pair["common_delivery"]
     assert common["before"]["state"] == common["after"]["state"] == state

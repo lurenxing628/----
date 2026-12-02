@@ -5,6 +5,7 @@ const { compile, normalizeRelPath } = require('../../scripts/workbench/compile.c
 const { createTreeHost, walk } = require('./hook_host.cjs');
 const route = require('../workbench/route_fetch.cjs');
 const { memoryStorage } = require('./memory_storage.cjs');
+const { commandStub } = require('./command_stub.cjs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const root = path.resolve(input.root), loaded = [];
 const document = {body: {style: {}}, documentElement: {setAttribute() {}}, addEventListener() {}, removeEventListener() {}, elementFromPoint: () => null,
@@ -22,6 +23,10 @@ runtime.matchMedia = query => ({media: String(query), matches: String(query).tri
 runtime.location = {origin: 'http://localhost', href: 'http://localhost/workbench'};
 // Mounted trees run their effects (h.mount(...).settle()); layout effects observe these browser surfaces.
 runtime.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+// 挂载后的甘特画布照常重绘：主题观察、计算样式与 2D 绘制都是空操作（measureText 量出 0 宽）。
+runtime.MutationObserver = class { observe() {} disconnect() {} };
+runtime.getComputedStyle = () => ({getPropertyValue: () => ''});
+const canvasContext = new Proxy({}, {get: (target, key) => key in target ? target[key] : key === 'measureText' ? () => ({width: 0}) : () => {}});
 runtime.history = {state: null, replaceState() {}, pushState() {}};
 runtime.requestAnimationFrame = callback => setTimeout(callback, 0); runtime.cancelAnimationFrame = clearTimeout;
 function load(relative) {
@@ -35,7 +40,8 @@ const realReact = runtime.React;
 const fixtureAsOf = '2026-05-11T12:00:00';
 // Stub DOM nodes for object refs: the harness has no parent chain, so ancestor lookups find nothing.
 const stubNode = () => ({scrollLeft: 0, scrollTop: 0, clientWidth: 1000, clientHeight: 440,
-  focus() {}, closest: () => null, getBoundingClientRect: () => ({left:0, top:0, width:1000, height:440}), querySelector: () => null, querySelectorAll: () => []});
+  focus() {}, closest: () => null, getBoundingClientRect: () => ({left:0, top:0, width:1000, height:440}), querySelector: () => null, querySelectorAll: () => [],
+  getContext: () => canvasContext});
 // Mounted trees (h.mount) keep hook state per component instance; tests/_support/hook_host.cjs describes the identities.
 const treeHost = createTreeHost(realReact, {refNode: stubNode}), mountTree = treeHost.mount;
 runtime.React = Object.assign({}, realReact, treeHost.hooks);
@@ -98,15 +104,19 @@ function fixture(specs) {
     .map(([label,start,end], index) => ({plan_ref:reference(100), task_ref:reference(index+1), operation_ref:reference(index+20),
       batch_id:'B1', sequence:(index+1)*10, process_label:label, piece_id:'piece-a', quantity:null, batch_quantity:null,
       quantity_reason:'plan_target_not_recorded', quantity_basis:null, start, end,
-      machine_ref:reference(200), operator_ref:reference(201), supplier_ref:null}));
-  return {plan:{plan_ref:reference(100),kind:'official',version:5}, tasks, task_count:tasks.length, tasks_complete:true,
-    provenance:{state:'unavailable',reason:'No generation evidence',source_kind:null,source_ref:null,source_label:null,run_ref:null,accepted_at:null,finished_at:null,adopted_at:null,algorithm:null,baseline:null},
+      machine_ref:reference(200), operator_ref:reference(201), supplier_ref:null, occupied_segments:[]}));
+  // 正式计划的身份与来源按 plan/projection.py 的 project_official_plan、build_plan_provenance：采用候选生成的第 5 版，排产受理时自动保存了原安排。
+  return {plan:{plan_ref:reference(100),kind:'official',version:5,is_current_official:true,display_name:'正式采用方案'}, tasks, task_count:tasks.length, tasks_complete:true,
+    provenance:{source_kind:'candidate_adoption',source_ref:reference(300),source_label:'候选 A',run_ref:reference(301),
+      accepted_at:'2026-05-11T07:00:00',finished_at:'2026-05-11T07:01:00',adopted_at:'2026-05-11T07:05:00',
+      algorithm:{mode:'greedy',mode_label:'快速计算',strategy:'priority_first',strategy_label:'优先级优先'},
+      baseline:{baseline_ref:reference(99),version:4,kind:'admission_official',captured_at:'2026-05-11T07:00:00',captured_task_count:2}},
     gantt_graph:{state:'unavailable',reason:'Frozen process order unavailable',scope:'full_plan',nodes:[],critical_task_refs:[],critical_edges:[]},
     scope:{plan_ref:reference(100),range_start:null,range_end:null},
     plan_span:{start:tasks[0].start,end:tasks[tasks.length-1].end},
     time_scope:{range_start:tasks[0].start,range_end:tasks[tasks.length-1].end,selection:'overlap',boundary:'half_open',time_basis:'factory_local'},
     resources:[{ref:reference(200),label:'Machine 1',business_code:'M1'}, {ref:reference(201),label:'Operator 1',business_code:'O1'}],
-    projections:{baseline:{state:'unavailable',items:[],reason:'Initial plan not recorded'},
+    projections:{baseline:{state:'unavailable',baseline_plan:null,items:[],reason:'Initial plan not recorded'},
       calendar:{state:'unavailable',resources:[],issues:[]}, occupancy:{state:'available',resources:[],issues:[]},
       delivery_risks:{state:'unavailable',items:[],issues:[]},
       process_order:{state:'unavailable',basis:null,issues:[{code:'process_order_unavailable',message:'Frozen process order unavailable'}]}}};
@@ -115,7 +125,7 @@ function prepare(model, data, ...args) {
   const planGanttModel = getModule('PlanGanttModel.js');
   if (model === planGanttModel || model === planGanttModel.default) {
     const taskFacts = model.prepareTasks(data);
-    return model.combinePrepared(taskFacts, model.prepareBaseline(data, taskFacts, ...args), model.prepareOccupancy(data, null, null, taskFacts.labels));
+    return model.combinePrepared(taskFacts, model.prepareBaseline(data, taskFacts, ...args), model.prepareOccupancy(data, null));
   }
   const facts = model.prepare(data, ...args);
   facts.graph = getModule('GanttGraph.js').create(data.gantt_graph);
@@ -129,7 +139,7 @@ function gantt(data, options = {}) {
   const asOf = options.asOf === undefined ? input.data && input.data.meta && input.data.meta.as_of || fixtureAsOf : options.asOf;
   const planGanttModel = getModule('PlanGanttModel.js');
   const mounted = mountTree(getModule('PlanGantt.jsx').default, {data,prepared:prepare(planGanttModel,data),graph:getModule('GanttGraph.js').create(data.gantt_graph),asOf,query:options.query || '',selected:options.selected || null,
-    baselineSlice:slice(),graphSlice:slice(),onSelect:(task,before) => selections.push({task,before}),onQuery:value => queries.push(value)});
+    mode:'machine',onModeChange:() => {},baselineSlice:slice(),graphSlice:slice(),onSelect:(task,before) => selections.push({task,before}),onQuery:value => queries.push(value)});
   return {mounted, tree:mounted.tree, nodes:mounted.nodes, selections, queries};
 }
 function processFixture() {
@@ -145,7 +155,8 @@ function processFixture() {
 // Fetch-level answers (tests/workbench/route_fetch.cjs): requests still pass through the shipped API modules and transport.
 const serve = routes => (runtime.fetch = route.routeFetch(routes, {origin: runtime.location.origin}));
 // 本机存储替身（tests/_support/memory_storage.cjs）：契约按页面换一份，挂到 h.runtime.localStorage / sessionStorage。
-const h = {runtime,module:getModule,getModule,setStub,setStubs,load,loaded,render,mount:mountTree,serve,route,memoryStorage,walk,text,styles,fixture,processFixture,prepare,gantt,slice,reference,
+// 命令会话替身（tests/_support/command_stub.cjs）：挂载收 command 的组件时补齐会话协议（写入依据登记表等）。
+const h = {runtime,module:getModule,getModule,setStub,setStubs,load,loaded,render,mount:mountTree,serve,route,memoryStorage,commandStub,walk,text,styles,fixture,processFixture,prepare,gantt,slice,reference,
   clone:value => JSON.parse(JSON.stringify(value)), equal:(left,right) => assert.strictEqual(JSON.stringify(left),JSON.stringify(right))};
 // Programs may await mounted trees settling.
 const AsyncFunction = (async () => {}).constructor;

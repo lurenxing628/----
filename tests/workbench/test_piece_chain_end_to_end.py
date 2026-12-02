@@ -14,8 +14,7 @@ from tests.workbench.piece_chain_support import trial_case as trial_case  # noqa
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
 from tests.workbench.trial_adoption_support import service as trial_adoption
-from tests.workbench.trial_support import connect, snapshot
-from tests.workbench.trial_support import service as trial_service
+from tests.workbench.trial_support import connect, read_scenario, snapshot
 
 
 def workspace(conn, ref):
@@ -49,12 +48,12 @@ def test_common_piece_chain_preserves_raw_source_saved_scene_and_receipts(trial_
         assert len(join["predecessor_operation_refs"]) == 3
         assert {row["quantity"] for row in draft["tasks"] if row["piece_id"] is not None} == {1}
         assert {row["batch_quantity"] for row in draft["tasks"]} == {3}
-        frozen_scene = trial_service(reopened).scenario(saved["scenario_ref"])
+        frozen_scene = read_scenario(reopened, saved["scenario_ref"])
         adopted_trial = adopt_trial(case, saved)
         next_plan = adopted_trial["data"]["official_plan"]
         assert next_plan["version"] == 2
         assert next_plan["source_scenario_ref"] == saved["scenario_ref"]
-        assert trial_service(reopened).scenario(saved["scenario_ref"]) == frozen_scene
+        assert read_scenario(reopened, saved["scenario_ref"]) == frozen_scene
         assert workspace(reopened, plan["plan_ref"])["tasks"] == read["tasks"]
         for version, source_kind in ((1, "candidate_adoption"), (2, "trial_adoption")):
             row = reopened.execute(

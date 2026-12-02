@@ -1,23 +1,28 @@
-"""HTTP method/input boundaries, three-timepoint fidelity, original-key recovery and unknown ACK response."""
+"""HTTP method/input boundaries, three-timepoint fidelity, idempotent replay and adoption history."""
 
 from datetime import date, datetime
 
 import pytest
-from flask import Blueprint, g, request
+from flask import Blueprint, g
 
 from core.errors import AppError, ErrorCode
 from core.infrastructure.transaction import TransactionManager
-from core.models.workbench_run_job import valid_data_context_ref
 from core.services.scheduler.template_lineage import TemplateLineageWriter
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.scope import BatchFactScope
-from core.services.workbench.facts.run_data_context import RunDataContext, restored_context_ref
 from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService
 from core.services.workbench.trial.adoption_history import WorkbenchTrialAdoptionHistoryService
 from tests.workbench.trial_adoption_support import BASE, INTENT, KEY, api, preview, saved_scenario
 from tests.workbench.trial_adoption_support import service as adoption_service
 from tests.workbench.trial_adoption_support import trial_case as trial_case
-from tests.workbench.trial_support import CommitFailureConnection, candidate, change, create, snapshot
+from tests.workbench.trial_support import (
+    candidate,
+    change,
+    create,
+    read_draft,
+    read_scenario,
+    snapshot,
+)
 from tests.workbench.trial_support import service as trial_service
 from web.routes.workbench.read_context import bind_read_snapshot
 
@@ -39,17 +44,9 @@ def test_real_http_preview_confirm_and_receipt(trial_case):
     response = client.post(path + "/adopt", json=body)
     assert response.status_code == 200, response.get_json()
     result = response.get_json()
-    context = {"data_context_ref": preview_data["data_context_ref"]}
-    receipt_resp = client.get(path + "/adoption-commands/" + KEY, query_string=context)
-    assert receipt_resp.status_code == 200 and receipt_resp.headers["Cache-Control"] == "no-store"
-    receipt = receipt_resp.get_json()
-    assert receipt == {
-        "state": "recorded",
-        "receipt": {**result, "replayed": True},
-        "may_be_in_flight": False,
-        "resolution": "recorded",
-        "data_context_ref": preview_data["data_context_ref"],
-    }
+    assert "data_context_ref" not in preview_data
+    replay_resp = client.post(path + "/adopt", json={**body, "write_token": "expired"})
+    assert replay_resp.status_code == 200 and replay_resp.get_json() == {**result, "replayed": True}
     history_entry = case.conn.execute(
         "SELECT entry_ref, timeline, source_kind, scenario_ref, draft_ref, plan_ref, plan_version, receipt_ref "
         "FROM WorkbenchHistoryEntries WHERE request_key=?",
@@ -70,30 +67,37 @@ def test_real_http_preview_confirm_and_receipt(trial_case):
     case.conn.set_trace_callback(statements.append)
     try:
         history, history_state = WorkbenchTrialAdoptionHistoryService(case.conn).read(
-            saved["scenario_ref"], bind_snapshot=lambda _scope, content: content
+            saved["scenario_ref"], status="all", page=1, size=20, bind_snapshot=lambda _scope, content: content
         )
     finally:
         case.conn.set_trace_callback(None)
     queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
-    receipt_queries = [sql for sql in queries if "FROM WORKBENCHCOMMANDRECEIPTS" in sql]
-    adopted_receipts = [sql for sql in receipt_queries if "WHERE ACTION=" in sql and "CONTEXT_REF=" in sql]
-    assert len(adopted_receipts) == 1
-    assert "ORDER BY COMMITTED_AT_UTC DESC,REQUEST_KEY DESC LIMIT 1001" in adopted_receipts[0]
-    assert all("WHERE" in sql for sql in receipt_queries)
-    assert not any("LENGTH(" in sql or "COUNT(" in sql or "SUM(" in sql for sql in receipt_queries)
-    assert not any("LENGTH(" in sql and "PAYLOAD_JSON" in sql for sql in queries)
-    assert sum("FROM WORKBENCHTRIALSCENARIOS WHERE SCENARIO_REF=" in sql for sql in queries) == 1
-    assert sum("FROM WORKBENCHTRIALSCENARIOROWS WHERE SCENARIO_REF=" in sql for sql in queries) == 1
-    assert sum("FROM WORKBENCHTRIALDRAFTS WHERE DRAFT_REF=" in sql for sql in queries) == 1
-    selected_histories = [sql for sql in queries if "FROM SCHEDULEHISTORY WHERE VERSION" in sql and "PLAN_REF" in sql]
-    assert len(selected_histories) == 1
+    entry_queries = [sql for sql in queries if "FROM WORKBENCHHISTORYENTRIES" in sql]
+    assert len(entry_queries) == 1
+    assert "JOIN SCHEDULEHISTORY" in entry_queries[0] and "JOIN WORKBENCHCOMMANDRECEIPTS" in entry_queries[0]
+    assert entry_queries[0].endswith(" LIMIT 1") and "LIMIT 1001" not in entry_queries[0]
+    assert not any("FROM WORKBENCHCOMMANDRECEIPTS" in sql for sql in queries)
+    assert not any("WORKBENCHTRIALSCENARIOROWS" in sql for sql in queries)
+    join_header_queries = [
+        sql for sql in queries
+        if "FROM WORKBENCHTRIALSCENARIOS AS S" in sql and "JOIN WORKBENCHTRIALDRAFTS AS D" in sql
+    ]
+    assert len(join_header_queries) == 1
+    assert "SNAPSHOT_JSON" not in join_header_queries[0] and "RESOURCES_JSON" not in join_header_queries[0] and "SELECT *" not in join_header_queries[0]
+    assert "ADMISSION_JSON" not in join_header_queries[0] and "VALIDATION_JSON" not in join_header_queries[0]
+    assert not any("FROM WORKBENCHTRIALDRAFTS WHERE DRAFT_REF=" in sql for sql in queries)
+    snapshot_queries = [sql for sql in queries if "FROM WORKBENCHTRIALSCENARIOS WHERE SCENARIO_REF=" in sql]
+    assert len(snapshot_queries) == 1
+    assert "SELECT SNAPSHOT_JSON FROM WORKBENCHTRIALSCENARIOS WHERE SCENARIO_REF=" in snapshot_queries[0]
+    assert "RESOURCES_JSON" not in snapshot_queries[0]
+    assert not any("FROM SCHEDULEHISTORY WHERE VERSION" in sql and "PLAN_REF" in sql for sql in queries)
     assert snapshot(case.conn) == before and case.conn.total_changes == changes
     with case.app.app_context():
         assert bind_read_snapshot(history["scope"], history_state, as_of=datetime(2026, 10, 18, 4, 0))["snapshot_ref"]
     entry = history["items"][0]
     assert entry["adoption"]["reason"] == INTENT["reason"]
     assert entry["adoption"]["declared_operator"] == INTENT["declared_operator"]
-    assert not any(gap["code"].startswith("audit_") for gap in entry["evidence_gaps"])
+    assert "evidence_gaps" not in entry
     history_row = case.conn.execute(
         "SELECT source_kind, source_ref, draft_ref FROM ScheduleHistory WHERE version=?",
         (result["data"]["official_plan"]["version"],),
@@ -102,14 +106,6 @@ def test_real_http_preview_confirm_and_receipt(trial_case):
     assert history_row["source_ref"] == saved["scenario_ref"]
     assert history_row["draft_ref"] == saved["draft_ref"]
     assert client.get(path + "/adopt").status_code == 405
-    unknown = client.get(path + "/adoption-commands/not-yet-seen-request", query_string=context).get_json()
-    assert unknown == {
-        "state": "not_observed",
-        "receipt": None,
-        "may_be_in_flight": True,
-        "resolution": "unresolved",
-        "data_context_ref": preview_data["data_context_ref"],
-    }
 
 
 @pytest.mark.parametrize(("field", "value"), [("reason", ""), ("declared_operator", "a\x00b")])
@@ -126,75 +122,6 @@ def test_http_trial_adopt_rejection_points_at_the_reason_or_operator_field(trial
     message = "采用原因或声明操作人为空、过长或含无效字符。"
     assert (error["code"], error["message"], error["fields"]) == ("invalid_input", message, [{"path": field, "message": message}])
     assert snapshot(case.conn) == before
-
-
-def test_http_adoption_recovery_distinguishes_replaced_context_and_replays_receipt(trial_case, monkeypatch):
-    case = trial_case
-    saved = saved_scenario(case)
-    client = api(case)
-    path = BASE + saved["scenario_ref"]
-    response = client.post(path + "/adopt-preview", json={})
-    assert response.status_code == 200
-    preview_payload = response.get_json()
-    assert preview_payload["meta"]["snapshot_ref"] is None
-    checked = preview_payload["data"]
-    context = checked["data_context_ref"]
-    assert valid_data_context_ref(context)
-    other_context = restored_context_ref("another-database", [])
-    assert valid_data_context_ref(other_context) and other_context != context
-    command_path = path + "/adoption-commands/" + KEY
-    before = snapshot(case.conn)
-    for query in ({}, {"data_context_ref": "a" * 64}, {"data_context_ref": context, "extra": "1"}):
-        response = client.get(command_path, query_string=query)
-        assert response.status_code == 400 and response.get_json()["error"]["code"] == "invalid_input"
-    response = client.get(command_path, query_string={"data_context_ref": context})
-    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
-    assert response.get_json() == {
-        "state": "not_observed",
-        "receipt": None,
-        "may_be_in_flight": True,
-        "resolution": "unresolved",
-        "data_context_ref": context,
-    }
-    for target, query in (
-        (command_path, {"data_context_ref": other_context}),
-        (BASE + "f" * 48 + "/adoption-commands/" + KEY, {"data_context_ref": context}),
-    ):
-        response = client.get(target, query_string=query)
-        assert response.status_code == 200
-        assert response.get_json() == {
-            "state": "not_observed",
-            "receipt": None,
-            "may_be_in_flight": False,
-            "resolution": "context_replaced",
-            "data_context_ref": context,
-        }
-    assert snapshot(case.conn) == before
-
-    adopted = client.post(
-        path + "/adopt",
-        json={"write_token": checked["write_context"]["write_token"], "request_key": KEY, "input": INTENT},
-    )
-    assert adopted.status_code == 200
-    context_reads = []
-    original_ref = RunDataContext.ref
-
-    def tracked_context(data_context):
-        context_reads.append(data_context.database_path)
-        return original_ref(data_context)
-
-    monkeypatch.setattr(RunDataContext, "ref", tracked_context)
-    response = client.get(command_path, query_string={"data_context_ref": other_context})
-    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
-    result = response.get_json()
-    assert result == {
-        "state": "recorded",
-        "receipt": {**adopted.get_json(), "replayed": True},
-        "may_be_in_flight": False,
-        "resolution": "recorded",
-        "data_context_ref": other_context,
-    }
-    assert context_reads == []
 
 
 def test_trial_adoption_preserves_three_timepoint_resource_labels(trial_case):
@@ -214,10 +141,12 @@ def test_trial_adoption_preserves_three_timepoint_resource_labels(trial_case):
             "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,"
             "ext_days,setup_hours,unit_hours) VALUES ('P1',3,'T1','Turning','external','S1',1,0,0)"
         )
-        prepared_tpl = writer.prepare_templates(
-            [{"id": cursor.lastrowid}], facts=BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
-        )
-        ext_op_id = writer.copy_prepared_template("B1", prepared_tpl[0])
+        facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
+        rows = [row for row in facts["PartOperations"] if row["id"] == cursor.lastrowid]
+        groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P1"}
+        prepared_tpl = writer.prepare_templates(rows, facts=facts, groups=groups)
+        writer.copy_prepared_templates("B1", prepared_tpl)
+        ext_op_id = case.conn.execute("SELECT id FROM BatchOperations WHERE batch_id='B1' AND seq=3").fetchone()[0]
     case.conn.commit()
 
     # T1: Run and persist immutable candidate under T1 labels.
@@ -291,7 +220,7 @@ def test_trial_adoption_preserves_three_timepoint_resource_labels(trial_case):
     case.conn.execute("UPDATE Machines SET name='Lathe 2 T4' WHERE machine_id='M2'")
     case.conn.execute("UPDATE Operators SET name='Operator 2 T4' WHERE operator_id='O2'")
     case.conn.commit()
-    reopened = trial_service(case.conn).scenario(saved["scenario_ref"])
+    reopened = read_scenario(case.conn, saved["scenario_ref"])
     machines_by_code = {item["business_code"]: item["label"] for item in reopened["resources"]["machines"]}
     operators_by_code = {item["business_code"]: item["label"] for item in reopened["resources"]["operators"]}
     assert machines_by_code["M2"] == "Lathe 2 T2"
@@ -334,37 +263,6 @@ def test_trial_adoption_preserves_three_timepoint_resource_labels(trial_case):
     assert by_op_v2[ext_op_id]["supplier_ref"] == case.ref("supplier", "S1")
 
 
-def test_http_ack_unknown_points_to_original_scenario_and_key(trial_case):
-    case = trial_case
-    saved = saved_scenario(case)
-    client = api(case, factory=CommitFailureConnection)
-    path = BASE + saved["scenario_ref"]
-
-    @case.app.before_request
-    def lose_ack():
-        if request.path.endswith("/adopt"):
-            g.db.fail_commit = g.db.acknowledge_only = True
-
-    preview_data = client.post(path + "/adopt-preview", json={}).get_json()["data"]
-    response = client.post(
-        path + "/adopt",
-        json={"write_token": preview_data["write_context"]["write_token"], "request_key": KEY, "input": INTENT},
-    )
-    assert response.status_code == 500
-    value = response.get_json()
-    assert value["committed"] == "unknown" and value["error"]["request_key"] == KEY
-    assert value["error"]["result_target"] == path + "/adoption-commands/" + KEY
-    assert value["error"]["retryable"] is False
-    receipt = client.get(
-        value["error"]["result_target"],
-        query_string={"data_context_ref": preview_data["data_context_ref"]},
-    ).get_json()
-    assert receipt["state"] == "recorded" and receipt["may_be_in_flight"] is False and receipt["resolution"] == "recorded"
-    assert receipt["data_context_ref"] == preview_data["data_context_ref"]
-    assert receipt["receipt"]["data"]["scenario_ref"] == saved["scenario_ref"]
-    assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 2
-
-
 def test_trial_adoption_history_stale_snapshot_short_circuits_without_decoding_scenario_rows(trial_case):
     from web.routes.workbench.trial_adoption_history import register_trial_adoption_history_routes
 
@@ -390,11 +288,30 @@ def test_trial_adoption_history_stale_snapshot_short_circuits_without_decoding_s
     statements.clear()
     first = client.get(path + "/adoption-history")
     assert first.status_code == 200, first.get_json()
+    assert client.get(path + "/adoption-history", query_string={"status": "unavailable"}).status_code == 400
     first_queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
-    assert sum("FROM WORKBENCHTRIALSCENARIOS WHERE SCENARIO_REF=" in sql for sql in first_queries) == 1
-    assert sum("FROM WORKBENCHTRIALSCENARIOROWS WHERE SCENARIO_REF=" in sql for sql in first_queries) == 1
+    join_header_queries = [
+        sql for sql in first_queries
+        if "FROM WORKBENCHTRIALSCENARIOS AS S" in sql and "JOIN WORKBENCHTRIALDRAFTS AS D" in sql
+    ]
+    assert len(join_header_queries) == 1
+    assert "SNAPSHOT_JSON" not in join_header_queries[0] and "RESOURCES_JSON" not in join_header_queries[0]
+    assert "ADMISSION_JSON" not in join_header_queries[0] and "VALIDATION_JSON" not in join_header_queries[0]
+    assert not any("FROM WORKBENCHTRIALDRAFTS WHERE" in sql for sql in first_queries)
+    snapshot_json_queries = [
+        sql for sql in first_queries if "SELECT SNAPSHOT_JSON FROM WORKBENCHTRIALSCENARIOS WHERE SCENARIO_REF=" in sql
+    ]
+    assert len(snapshot_json_queries) == 1
+    assert sum("WORKBENCHTRIALSCENARIOROWS" in sql for sql in first_queries) == 0
     stale_snapshot_ref = first.get_json()["meta"]["snapshot_ref"]
     assert stale_snapshot_ref
+
+    statements.clear()
+    beyond_page = client.get(path + "/adoption-history", query_string={"snapshot_ref": stale_snapshot_ref, "page": "2"})
+    assert beyond_page.status_code == 400
+    assert beyond_page.get_json()["error"]["code"] == "invalid_input"
+    beyond_queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
+    assert not any("SNAPSHOT_JSON" in sql or "RESOURCES_JSON" in sql for sql in beyond_queries)
 
     case.plan(3, [case.op_id])
     case.conn.commit()
@@ -405,10 +322,12 @@ def test_trial_adoption_history_stale_snapshot_short_circuits_without_decoding_s
     assert stale.get_json()["error"]["code"] == "snapshot_stale"
     stale_queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
     assert sum("WORKBENCHTRIALSCENARIOROWS" in sql for sql in stale_queries) == 0
+    assert not any("SNAPSHOT_JSON" in sql or "RESOURCES_JSON" in sql for sql in stale_queries)
+    assert not any("ADMISSION_JSON" in sql or "VALIDATION_JSON" in sql for sql in stale_queries)
 
 
 @pytest.mark.parametrize("injected", [AppError(ErrorCode.DB_QUERY_ERROR, "注入的存储失败"), RuntimeError("注入的未预期失败")])
-def test_http_adopt_failure_after_binding_key_points_to_original_receipt(trial_case, monkeypatch, injected):
+def test_http_adopt_unexpected_failure_returns_500_storage_failure(trial_case, monkeypatch, injected):
     case = trial_case
     saved = saved_scenario(case)
     client = api(case)
@@ -426,8 +345,8 @@ def test_http_adopt_failure_after_binding_key_points_to_original_receipt(trial_c
     response = client.post(path + "/adopt", json={"write_token": token, "request_key": KEY, "input": INTENT})
     assert response.status_code == 500
     error = response.get_json()["error"]
-    assert response.get_json()["committed"] == "unknown" and error["code"] == "storage_failure" and error["retryable"] is False
-    assert error["request_key"] == KEY and error["result_target"] == path + "/adoption-commands/" + KEY
+    assert response.get_json()["committed"] is False and error["code"] == "storage_failure" and error["retryable"] is True
+    assert "result_target" not in error
 
 
 def test_unreadable_trial_row_json_surfaces_as_typed_storage_corruption(trial_case):
@@ -440,7 +359,7 @@ def test_unreadable_trial_row_json_surfaces_as_typed_storage_corruption(trial_ca
     case.conn.execute("UPDATE WorkbenchTrialRows SET current_json='{' WHERE draft_ref=?", (draft["draft_ref"],))
     case.conn.commit()
     with pytest.raises(StoredJsonCorrupt) as raised:
-        trial_service(case.conn).get(draft["draft_ref"])
+        read_draft(case.conn, draft["draft_ref"])
     assert (raised.value.code, raised.value.status) == ("storage_failure", 500)
 
 
@@ -455,3 +374,99 @@ def test_unreadable_live_calendar_in_adoption_preview_stays_storage_failure(tria
     with pytest.raises(StoredJsonCorrupt) as raised:
         adoption_service(case.conn).preview(saved["scenario_ref"])
     assert (raised.value.code, raised.value.status) == ("storage_failure", 500)
+
+
+def test_official_point_event_trial_adopts_after_batch_priority_updated(trial_case):
+    """正式计划含普通自制工序与零工时点事件工序，经批次接口改优先级为 urgent 后建试调草稿、保存并正式采用成功。"""
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from web.routes.workbench.batches import register_batch_routes
+
+    case = trial_case
+    point_op = case.operation(seq=2, setup_hours=0, unit_hours=0)
+    publish_official_plan(
+        case.conn,
+        1,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+            {
+                "op_id": point_op,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T11:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+        ],
+    )
+    case.conn.commit()
+
+    batch_bp = Blueprint("cq_trial_adoption_batches", __name__)
+    register_batch_routes(batch_bp)
+    case.app.register_blueprint(batch_bp)
+    client = api(case)
+
+    batch_ref = case.ref("batch", "B1")
+    batch_detail = client.get(f"/api/workbench/v1/entities/batch/{batch_ref}")
+    assert batch_detail.status_code == 200, batch_detail.get_json()
+    detail_data = batch_detail.get_json()["data"]
+    updated = client.post(
+        f"/api/workbench/v1/entities/batch/{batch_ref}/update",
+        json={
+            "request_key": "batch-priority-urgent-0001",
+            "write_token": detail_data["write_context"]["write_token"],
+            "input": {"fields": {"priority": "urgent"}},
+        },
+    )
+    assert updated.status_code == 200, updated.get_json()
+    assert updated.get_json()["result"] == "committed"
+
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="trial-point-urgent-create-01")
+    normal_idx = next(idx for idx, task in enumerate(draft["tasks"]) if task["start"] != task["end"])
+    point_idx = next(idx for idx, task in enumerate(draft["tasks"]) if task["start"] == task["end"])
+    assert all(task["priority"] == "urgent" for task in draft["tasks"])
+    moved = change(
+        case,
+        draft,
+        task=normal_idx,
+        start="2026-09-09T09:00:00",
+        machine="M2",
+        operator="O2",
+        key="trial-point-urgent-change-01",
+    )["data"]
+    moved = change(
+        case,
+        moved,
+        task=point_idx,
+        start="2026-09-09T12:00:00",
+        machine="M2",
+        operator="O2",
+        key="trial-point-urgent-change-02",
+    )["data"]
+    saved = trial_service(case.conn).save(
+        moved["draft_ref"],
+        {"name": "Point priority urgent"},
+        moved["write_context"]["write_token"],
+        "trial-point-urgent-save-01",
+    )["data"]
+
+    path = BASE + saved["scenario_ref"]
+    preview_resp = client.post(path + "/adopt-preview", json={})
+    assert preview_resp.status_code == 200, preview_resp.get_json()
+    preview_data = preview_resp.get_json()["data"]
+    assert preview_data["validation"]["can_adopt"] is True, preview_data["validation"]
+
+    adopt_resp = client.post(
+        path + "/adopt",
+        json={
+            "write_token": preview_data["write_context"]["write_token"],
+            "request_key": "trial-point-urgent-adopt-01",
+            "input": INTENT,
+        },
+    )
+    assert adopt_resp.status_code == 200, adopt_resp.get_json()
+    assert adopt_resp.get_json()["result"] == "committed"

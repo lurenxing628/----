@@ -8,29 +8,38 @@ from datetime import datetime
 from flask import Blueprint, Flask, g
 
 from core.models.workbench_command import WorkbenchCommandOutcome
-from core.models.workbench_preflight import run_dates
-from core.services.workbench.facts.candidate_projection import dispositions
+from core.models.workbench_run_history import local_datetime
+from core.services.workbench.facts.candidate_projection import completed_dispositions
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import validate_candidate_tasks
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
 from core.services.workbench.facts.decision_metrics import admission_operation_refs
-from core.services.workbench.facts.decision_read_model import build_decision_read_models, prepare_admission_read_models
+from core.services.workbench.facts.decision_read_model import build_decision_read_models, prepare_admission_read_model
 from core.services.workbench.facts.decision_read_models import decode_model
+from core.services.workbench.facts.plan_closeout import closed_out_disposition_ids, official_scope
+from core.services.workbench.facts.run_input_codec import restore_execution_projections
 from core.services.workbench.history_entries.conditions import (
     analyze_prepared_history_conditions,
+    compare_history_configurations,
     materialize_history_conditions,
     prepare_history_condition_side,
     prepare_history_condition_source,
 )
 from core.services.workbench.history_entries.writer import (
-    record_run_admitted,
+    insert_admitted_run_entry,
+    prepare_run_admitted_entry,
+    prepare_run_entry_digests,
+    record_candidate_adoption_entry,
     record_run_finished,
-    stage_official_adoption_entry,
 )
 from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
-from data.repositories.workbench_run_repo import WorkbenchRunRepository
+from data.repositories.workbench_run_repo import (
+    WorkbenchRunRepository,
+    encode_admission_read_model,
+    encode_decision_read_models,
+)
 from tests.workbench.plan_catalog_support import sync_history_from_schedule
 from tests.workbench.run_candidate_adoption_support import INTENT as CANDIDATE_INTENT
 from tests.workbench.run_candidate_adoption_support import preview as candidate_preview
@@ -53,10 +62,15 @@ def compare_conditions(before_packet, after_packet, window):
         prepare_history_condition_side(prepare_history_condition_source(packet), window)
         for packet in (before_packet, after_packet)
     )
-    before_side, after_side, cond_analysis, configurations, objective = analyze_prepared_history_conditions(
+    before_side, after_side, cond_analysis = analyze_prepared_history_conditions(
         before, after
     )
-    conditions = materialize_history_conditions(before_side, after_side, cond_analysis)
+    conditions = materialize_history_conditions(
+        before_side, after_side, cond_analysis, condition_page=1, condition_size=20, all_rows=True
+    )
+    configurations, objective = compare_history_configurations(
+        before_side["prepared"], after_side["prepared"]
+    )
     return {"conditions": conditions, "configurations": configurations, "objective": objective}
 
 
@@ -161,8 +175,8 @@ def append_candidate_adoption(case):
     conn.execute("INSERT INTO ScheduleVersionSeq(version) VALUES (?)", (version,))
     conn.execute(
         """INSERT INTO ScheduleHistory (
-            version, plan_ref, schedule_time, adopted_at, strategy, batch_count, op_count,
-            result_status, created_by, request_key, declared_operator, application_operator, reason,
+            version, plan_ref, schedule_time, adopted_at, batch_count, op_count,
+            request_key, declared_operator, application_operator, reason,
             source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at, finished_at,
             algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
             baseline_captured_task_count, material_policy_json, deferred_operation_ids_json,
@@ -170,8 +184,8 @@ def append_candidate_adoption(case):
             gantt_node_count, gantt_graph_json
         )
         SELECT
-            ?, ?, ?, ?, strategy, batch_count, op_count,
-            result_status, created_by, ?, declared_operator, application_operator, reason,
+            ?, ?, ?, ?, batch_count, op_count,
+            ?, declared_operator, application_operator, reason,
             source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at, finished_at,
             algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
             baseline_captured_task_count, material_policy_json, deferred_operation_ids_json,
@@ -199,7 +213,7 @@ def append_candidate_adoption(case):
                 machine_id, machine_ref, machine_label,
                 operator_id, operator_ref, operator_label,
                 supplier_id, supplier_ref, supplier_label,
-                lock_status
+                lock_status, basis_kind
             ) VALUES (
                 ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
@@ -210,7 +224,7 @@ def append_candidate_adoption(case):
                 ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
-                ?
+                ?, ?
             )""",
             (
                 version,
@@ -247,6 +261,7 @@ def append_candidate_adoption(case):
                 row["supplier_ref"],
                 row["supplier_label"],
                 row["lock_status"],
+                row["basis_kind"],
             ),
         )
     sync_history_from_schedule(conn, version)
@@ -259,24 +274,34 @@ def append_candidate_adoption(case):
         "baseline_ref": hist_row["baseline_ref"],
         "baseline_version": hist_row["baseline_version"],
     }
-    stage_official_adoption_entry(
-        conn,
-        request_key=request_key,
-        provenance=provenance,
-        plan_ref=plan_ref,
-        plan_version=version,
-        adopted_at=adopted_at,
-        schedule_time=hist_row["schedule_time"],
-    )
+    # 生产的采用由核对交出它读过的排产存档；这里不重放采用，按同一份存档从库里读出。
+    store = CandidateStore(conn)
+    capture = store.capture(provenance["run_ref"])
     outcome = json.loads(original["outcome_json"])
     outcome["data"]["official_plan"].update(version=version, plan_ref=plan_ref)
-    WorkbenchCommandRepository(conn).insert(
+    _, committed_at_utc = WorkbenchCommandRepository(conn).insert(
         request_key=request_key,
         receipt_ref=receipt_ref,
         action=original["action"],
         context_ref=original["context_ref"],
         input_json=original["input_json"],
         outcome=WorkbenchCommandOutcome(**outcome),
+    )
+    record_candidate_adoption_entry(
+        conn,
+        request_key=request_key,
+        receipt_ref=receipt_ref,
+        committed_at_utc=committed_at_utc,
+        provenance=provenance,
+        capture=capture,
+        facts=store.generation_facts(capture),
+        receipt=store.receipt(store.run(provenance["run_ref"])),
+        candidate=store.candidate(provenance["source_ref"]),
+        tasks=store.tasks(provenance["source_ref"]),
+        plan_ref=plan_ref,
+        plan_version=version,
+        adopted_at=datetime(2026, 9, 11, 10, 0, 0),
+        schedule_time=hist_row["schedule_time"],
     )
     conn.commit()
     refs.update(
@@ -307,13 +332,6 @@ def _insert_dict_row(conn, table, row_dict):
     )
 
 
-def _clone_run_table_rows(conn, table, original_ref, clone_ref):
-    rows = [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE run_ref=?", (original_ref,))]
-    for row in rows:
-        row["run_ref"] = clone_ref
-        _insert_dict_row(conn, table, row)
-
-
 def clone_run(case, accepted, *, change_input=None, change_artifact=None, change_facts=None, change_receipt=None):
     """Append a complete historical archive; copied production facts keep their original identity."""
     conn, original_ref = case.conn, case.history_refs["run_ref"]
@@ -337,8 +355,6 @@ def clone_run(case, accepted, *, change_input=None, change_artifact=None, change
         change_facts(value)
         source["conditions_archive_json"] = canonical_json(value)
     _insert_dict_row(conn, "WorkbenchRunJobs", source)
-    _clone_run_table_rows(conn, "WorkbenchRunBatches", original_ref, ref)
-    _clone_run_table_rows(conn, "WorkbenchRunOperations", original_ref, ref)
 
     candidates = [
         dict(row)
@@ -381,6 +397,8 @@ def clone_run(case, accepted, *, change_input=None, change_artifact=None, change
         "INSERT INTO WorkbenchRunReceipts VALUES (?,?,?,?,?)",
         (run_receipt_ref, ref, receipt["state"], canonical_json(result), accepted),
     )
+    saved_process = conn.execute("SELECT process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?",
+                                 (original_ref,)).fetchone()[0]
     original = conn.execute(
         "SELECT * FROM WorkbenchCommandReceipts WHERE request_key=(SELECT request_key FROM WorkbenchRunJobs WHERE run_ref=?)",
         (original_ref,),
@@ -393,9 +411,29 @@ def clone_run(case, accepted, *, change_input=None, change_artifact=None, change
         input_json=original["input_json"],
         outcome=WorkbenchCommandOutcome("committed", {"run_ref": ref}),
     )
-    _save_cloned_read_models(conn, ref, original_ref, run_receipt_ref, receipt["state"], accepted)
+    _save_cloned_read_models(conn, ref, original_ref, run_receipt_ref, receipt["state"], accepted,
+                             remap(json.loads(saved_process)))
     conn.commit()
     return ref, mapping[case.history_refs["candidate_ref"]]
+
+
+def _active_official(facts, official, dates):
+    """The copied admission's active official scope, judged as production admission judges it (``plan_closeout``)
+    from the archived execution of every operation of the official batches."""
+    projections = restore_execution_projections(facts.execution_archive).by_ref
+    plan_rows = {facts.operations[task["operation_ref"]]: {"batch_id": facts.operation(task["operation_ref"])["batch_id"]}
+                 for task in official["tasks"]}
+    return official_scope(
+        facts.tables["BatchOperations"].values(),
+        facts.operation_refs,
+        plan_rows,
+        projections,
+        dates.start,
+        prev_version=official["identity"]["version"] or 0,
+        context_verdicts=facts.context_verdicts,
+        batches_by_id=facts.tables["Batches"],
+        closeout_by_batch={row["batch_id"]: facts.operation_ids_by_batch[row["batch_id"]] for row in plan_rows.values()},
+    ).active_official_op_ids
 
 
 def _save_cloned_read_models(
@@ -405,25 +443,19 @@ def _save_cloned_read_models(
     run_receipt_ref,
     receipt_state,
     finished_at,
+    process,
 ):
-    """A copied archive gets read models and durable history entry from the same verified sources."""
+    """A copied archive gets read models and durable history entry from the same verified sources; ``process`` is
+    the source run's saved search process with the copy's identities."""
     store, repo = CandidateStore(conn), WorkbenchRunRepository(conn)
     run = repo.head(run_ref)
-    receipt, rows, capture = store.receipt(run), store.candidates(run_ref), store.capture(run_ref)
+    receipt = store.receipt(run)
+    rows = [store.candidate(row["candidate_ref"]) for row in store.candidate_manifest(run_ref)]
+    capture = store.capture(run_ref)
     facts = store.generation_facts(capture)
     admitted_head = {**run, "state": "queued", "started_at": None, "finished_at": None}
-    record_run_admitted(conn, head=admitted_head, capture=capture, facts=facts)
-    record_run_finished(
-        conn,
-        run_ref=run_ref,
-        state=receipt_state,
-        finished_at=finished_at,
-        receipt_ref=run_receipt_ref,
-        result=receipt,
-    )
-    source_scope = decode_model(repo.admission_read_model(source_run_ref, ("scope",)), ("scope",))["scope"]
-    capture["run_options"] = source_scope["run_options"]
-    disposition = dispositions(receipt, expected_refs=admission_operation_refs(facts, capture["input"]))
+    insert_admitted_run_entry(conn, prepare_run_admitted_entry(
+        head=admitted_head, accepted=local_datetime(run["accepted_at"]), baseline=facts.baseline))
     prepared = {}
     for candidate in rows:
         tasks = validate_candidate_tasks(store, candidate, facts)
@@ -432,10 +464,44 @@ def _save_cloned_read_models(
             "intervals": tasks.task_intervals,
             "scheduled_op_ids": tasks.scheduled_op_ids,
         }
+    selected = receipt.selection["selected_candidate_ref"]
+    selected_cand = next(row for row in rows if row["candidate_ref"] == selected)
+    entry_digests = prepare_run_entry_digests(
+        run_ref, capture, facts, receipt, selected_cand, prepared[selected]["raw_tasks"]
+    )
+    record_run_finished(
+        conn,
+        run_ref=run_ref,
+        state=receipt_state,
+        accepted_at=run["accepted_at"],
+        started_at=run["started_at"],
+        finished_at=finished_at,
+        receipt_ref=run_receipt_ref,
+        result=receipt,
+        entry_digests=entry_digests,
+    )
+    source_scope = decode_model(repo.decision_read_model(source_run_ref, ("scope",)), ("scope",))["scope"]
+    capture["run_options"] = source_scope["run_options"]
+    raw_dispositions = store.dispositions(run_ref)
+    disposition = completed_dispositions(raw_dispositions, expected_refs=admission_operation_refs(facts, capture["input"].settings))
     official = read_decision_baseline(capture, facts, disposition)
-    admission = prepare_admission_read_models(run, capture, official, facts=facts, dispositions=receipt.dispositions,
-                                              dates=run_dates(capture["input"]))
-    repo.insert_admission_read_model(run_ref, admission["scope"], admission["decision"])
+    dates = capture["input"].dates
+    admission = prepare_admission_read_model(
+        run,
+        capture,
+        official,
+        facts=facts,
+        disposition=disposition,
+        active_official_op_ids=_active_official(facts, official, dates),
+        closed_out_op_ids=closed_out_disposition_ids(
+            raw_dispositions,
+            dates.start,
+            operations=facts.tables["BatchOperations"].values(),
+            context_verdicts=facts.context_verdicts,
+            batches_by_id=facts.tables["Batches"],
+        )[1],
+    )
+    repo.insert_admission_read_model(run_ref, encode_admission_read_model(admission))
     models = build_decision_read_models(
         run,
         capture,
@@ -443,18 +509,11 @@ def _save_cloned_read_models(
         rows,
         prepared,
         facts=facts,
-        process=receipt.unified_process,
-        admission=admission["decision"],
+        process=process,
+        admission=admission,
+        disposition=disposition,
     )
-    repo.insert_decision_read_models(
-        run_ref,
-        models["run_model"],
-        models["candidate_models"],
-        side_batches=models["side_batches"],
-        operation_catalog=models["operation_catalog"],
-        side_operations=models["side_operations"],
-        side_resources=models["side_resources"],
-    )
+    repo.finish_prepared_decision_read_models(run_ref, encode_decision_read_models(models))
 
 
 def api(case):

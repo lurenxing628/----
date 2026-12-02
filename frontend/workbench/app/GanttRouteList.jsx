@@ -4,7 +4,7 @@ import G from './GanttGraph.js';
 import F from './WorkbenchFormat.js';
 
 const pieceLabel = node => node.piece_id === null ? '共同工序' : '分件 ' + node.piece_id;
-const operationLabel = node => (node.sequence === null ? '' : node.sequence + ' ') + (node.process_label || '工序名称未记录');
+const operationLabel = node => node.sequence + ' ' + node.process_label;
 function RouteGroup({ group, target, previous, loadedRefs, onSelect, disabled, collapsible }) {
   const [open, setOpen] = React.useState(() => group.pieceId === null || group.pieceId === target.piece_id);
   const label = group.pieceId === null ? '共同工序' : '分件 ' + group.pieceId;

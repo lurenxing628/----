@@ -39,11 +39,11 @@ function Filters({ value, busy, onApply }) {
   </div><ErrorBox error={error} /></form>;
 }
 function Status({ run }) {
-  const tone = run.recovery_required || ['partial', 'interrupted'].includes(run.state) ? 'rh-warning' : run.state === 'failed' ? 'rh-danger' : run.state === 'complete' ? 'rh-success' : '';
-  return <div><strong className={'rh-state ' + tone}>{run.recovery_required ? '等待核对' : WorkbenchTerms.run_status(run.state)}</strong>
-    <small>{run.recovery_required ? run.recovery_reason.message : { queued: '尚未开始计算', running: '排产尚未结束', complete: '计算结束，约束未核验',
+  const tone = ['partial', 'interrupted'].includes(run.state) ? 'rh-warning' : run.state === 'failed' ? 'rh-danger' : run.state === 'complete' ? 'rh-success' : '';
+  return <div><strong className={'rh-state ' + tone}>{WorkbenchTerms.run_status(run.state)}</strong>
+    <small>{{ queued: '尚未开始计算', running: '排产尚未结束', complete: '计算结束，约束未核验',
       partial: '保留部分结果，须查看候选', failed: '未保存可用候选', interrupted: '排产中断，未自动重跑' }[run.state]}</small>
-    {run.recovery_required && <small>原状态：{WorkbenchTerms.run_status(run.state)}</small>}{run.error && <small className="rh-danger">{run.error.message}</small>}</div>;
+    {run.error && <small className="rh-danger">{run.error.message}</small>}</div>;
 }
 function ScopeSummary({ value }) {
   const options = value.run_options;

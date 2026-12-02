@@ -4,16 +4,18 @@ import re
 from datetime import date
 
 from core.errors import ValidationError
-from core.models.enums import BATCH_PRIORITY_VALUES, READY_STATUS_VALUES
+from core.models.enums import BATCH_PRIORITY_VALUES, PYTHON38_ISSPACE_CODEPOINTS, READY_STATUS_VALUES
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
-from core.shared.strict_parse import EXTERNAL_DAYS_RANGE_TEXT, is_external_days, is_stored_number
+from core.shared.strict_parse import EXTERNAL_DAYS_RANGE_TEXT, JS_SAFE_INT_MAX, is_external_days, is_stored_number
 
 FIELDS = ("quantity", "due_date", "priority", "ready_status", "ready_date", "remark")
 SORTS = ("business_code", "part_no", "quantity", "due_date", "priority", "ready_status", "status")
+BATCH_QUANTITY_MAX = JS_SAFE_INT_MAX
 
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+PYTHON38_ISSPACE_CHARS = "".join(chr(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS)
 
 
 def object_fields(value, allowed, required=()):
@@ -54,12 +56,35 @@ def text(value, field, *, nullable=False, limit=2000):
     return value.strip() or None
 
 
+def admit_stripped_batch_code(value: str, stripped: str, whitespace_message: str) -> str:
+    if "\x00" in value or len(value) > 200:
+        raise ValidationError("请输入有效文字。", field="business_code")
+    if value != stripped:
+        raise ValidationError(whitespace_message, field="business_code")
+    return value
+
+
+def batch_code(value):
+    if not isinstance(value, str):
+        raise ValidationError("请输入有效文字。", field="business_code")
+    stripped = value.strip(PYTHON38_ISSPACE_CHARS)
+    if not stripped:
+        raise ValidationError("请输入有效文字。", field="business_code")
+    return admit_stripped_batch_code(value, stripped, "批次号不能有首尾空格，请重新输入。")
+
+
+def batch_quantity(value, field):
+    if type(value) is not int or not 0 < value <= BATCH_QUANTITY_MAX:
+        raise ValidationError("请输入有效的正整数。", field=field)
+    return value
+
+
 def normalize_batch_fields(fields):
     normalized = {}
     for key, value in fields.items():
         path = "fields." + key
         if key == "quantity":
-            value = number(value, path, integer=True, positive=True)
+            value = batch_quantity(value, path)
         elif key in ("due_date", "ready_date"):
             value = date_value(value, path)
         elif key == "remark":
@@ -84,7 +109,7 @@ def normalize_batch_input(action, payload):
     normalized_fields = normalize_batch_fields(fields)
     if action == "create":
         return {"fields": normalized_fields,
-                "business_code": text(payload["business_code"], "business_code", limit=200),
+                "business_code": batch_code(payload["business_code"]),
                 "part_ref": public_ref(payload["part_ref"])}
     return {"fields": normalized_fields}
 

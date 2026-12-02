@@ -1,14 +1,10 @@
 import APSWorkbenchTransport from './shared/network/transport.js';
 import ResourceTableFilterModel from './ResourceTableFilterModel.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
 import { object, ref48, failure } from './shared/contract/kit.js';
 
 const base = '/api/workbench/v1/calibration';
 const defaults = { query: '', source: null, part_ref: null, status: 'all', deviation: 'all', page: 1, size: 20, sort: 'part_no', direction: 'asc', column_filters: {} };
 const sorts = { part_no: '图号', operation_label: '工序名称', old_unit_hours: '原单件定额', suggested_unit_hours: '建议单件定额', sample_count: '可用记录数', absolute_deviation_percent: '绝对偏差', status: '状态' };
-const count = value => Number.isInteger(value) && value >= 0;
-// 定额与绝对偏差：空或有限非负数；负值是数据损坏，直接拒绝。
-const nonnegative = value => value === null || typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
 function input(value = {}) {
   if (!object(value) || Object.keys(value).some(key => !(key in defaults) && key !== 'snapshot_ref')) throw failure('筛选条件不受支持，未切换到其他范围。');
@@ -35,45 +31,20 @@ function initial(value) {
 
 async function readView(value, signal) {
   const wanted = input(value);
-  return _validate(await APSWorkbenchTransport.read(base, encode(wanted), { signal }), wanted);
+  return APSWorkbenchTransport.read(base, encode(wanted), { signal });
 }
 
 async function detail(value, query, signal) {
   const wanted = input(query);
   if (!ref48(value) || !wanted.snapshot_ref) throw failure('所选记录或数据版本缺失。');
-  return _validate(await APSWorkbenchTransport.read(base + '/' + value, encode(wanted), { signal }), wanted);
+  return APSWorkbenchTransport.read(base + '/' + value, encode(wanted), { signal });
 }
 
-// 建议行里被模板采用绑定的事实：采用预检与本机采用记录都按这一条规则校验，
-// 校验过的行由 CalibrationAdoptionAPI.binding 直接取字段。详情建议与采用预检都给全这些键（calibration/method.py build_suggestion）。
+// 建议行里被模板采用绑定的事实：CalibrationAdoptionAPI.binding 直接按这组键提取绑定字段。
 const bindingFields = ['template_operation_ref', 'template_revision', 'template_snapshot', 'part_ref', 'part_no', 'part_name', 'sequence', 'operation_label', 'source',
   'old_unit_hours', 'suggested_unit_hours', 'sample_count', 'eligible_sample_count', 'candidate_count', 'excluded_count', 'sample_refs', 'sample_revisions', 'exclusion_reasons', 'method_version'];
-const filled = value => typeof value === 'string' && value.length > 0;
-
-function validBinding(row) {
-  return object(row) && bindingFields.every(key => Object.prototype.hasOwnProperty.call(row, key)) && ref48(row.template_operation_ref) && ref48(row.part_ref)
-    && Number.isInteger(row.template_revision) && row.template_revision > 0 && filled(row.template_snapshot) && filled(row.method_version)
-    && ['part_no', 'part_name', 'operation_label'].every(key => typeof row[key] === 'string') && Number.isInteger(row.sequence)
-    && nonnegative(row.old_unit_hours) && nonnegative(row.suggested_unit_hours)
-    && ['sample_count', 'eligible_sample_count', 'candidate_count', 'excluded_count'].every(key => count(row[key]))
-    && row.sample_count <= 20 && row.sample_count <= row.eligible_sample_count && row.eligible_sample_count <= row.candidate_count
-    && row.excluded_count === row.candidate_count - row.sample_count && Array.isArray(row.sample_refs) && row.sample_refs.length === row.sample_count
-    && row.sample_refs.every(ref48) && new Set(row.sample_refs).size === row.sample_count && Array.isArray(row.sample_revisions)
-    && row.sample_revisions.length === row.sample_count && row.sample_revisions.every((revision, index) => object(revision) && revision.sample_ref === row.sample_refs[index]
-      && filled(revision.sample_revision) && revision.template_revision === row.template_revision && Array.isArray(revision.report_revision_refs) && revision.report_revision_refs.every(ref48))
-    && Array.isArray(row.exclusion_reasons);
-}
-
-function _validate(result, wanted) {
-  // 信封已由 transport 校验；本页要按快照绑定明细和导出，所以快照必须非空。
-  const meta = result.meta;
-  if (!meta.snapshot_ref) throw failure('校准数据不完整或数据源无效。');
-  if (wanted.snapshot_ref && wanted.snapshot_ref !== meta.snapshot_ref) throw failure(WorkbenchTerms.outcomes.stale, { code: 'snapshot_stale' });
-  return result;
-}
 
 function exportReason(data, format) {
-  if (!data || !data.capabilities || data.capabilities.export !== true) return '当前来源暂不能导出。';
   if (!data.summary.total) return '当前筛选没有可导出的记录。';
   if (!data.exports.formats.includes(format)) return '当前来源不支持此导出格式。';
   return '';
@@ -82,9 +53,8 @@ function exportReason(data, format) {
 async function download(result, value, format, signal) {
   const query = input(value), reason = exportReason(result.data, format);
   if (reason) throw failure(reason);
-  if (!query.snapshot_ref || query.snapshot_ref !== result.meta.snapshot_ref) throw failure('导出的数据版本缺失或不一致，请刷新后重试。', { code: 'snapshot_stale' });
   const file = await APSWorkbenchTransport.download(base + '/export', encode({ ...query, format }), { signal, types: [APSWorkbenchTransport.types[format]] });
-  if (file.header('X-Workbench-Snapshot-Ref') !== query.snapshot_ref || file.header('X-Workbench-As-Of') !== result.meta.as_of
+  if (file.header('X-Workbench-Snapshot-Ref') !== result.meta.snapshot_ref || file.header('X-Workbench-As-Of') !== result.meta.as_of
     || file.header('X-Workbench-Row-Count') !== String(result.data.summary.total)) throw failure('导出的数据版本或总行数不一致，文件没有保存，请刷新后重试。', { code: 'snapshot_stale' });
   if (signal.aborted) throw failure('导出已取消，文件未保存。');
   APSWorkbenchTransport.saveBlob(file.filename, file.blob);
@@ -116,12 +86,12 @@ const facets = (kind, request, signal) => facet(kind, request, signal, false);
 const facetSelection = (kind, request, signal) => facet(kind, request, signal, true);
 
 const CalibrationAPI = {
-  readView, detail, download, input, initial, sorts, exportReason, facetScope, bindingFields, validBinding,
+  readView, detail, download, input, initial, sorts, exportReason, facetScope, bindingFields,
   facets, facetSelection
 };
 
 export {
-  CalibrationAPI, readView, detail, download, input, initial, sorts, exportReason, facetScope, bindingFields, validBinding,
+  CalibrationAPI, readView, detail, download, input, initial, sorts, exportReason, facetScope, bindingFields,
   facets, facetSelection
 };
 export default CalibrationAPI;

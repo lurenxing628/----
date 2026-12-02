@@ -18,6 +18,7 @@ from core.algorithms import evaluation_completion as evaluation_inputs
 from core.algorithms.evaluation import compute_metrics, objective_score
 from core.algorithms.greedy import scheduler as native_scheduler_module
 from core.algorithms.greedy.dispatch.sgs_checkpoint import DecodeCheckpointRequest
+from core.algorithms.greedy.dispatch.sgs_graph import graph_priority_key_map
 from core.algorithms.greedy.scheduler import GreedyScheduler, prepare_native_schedule_inputs
 from core.models.enums import SortStrategy
 from core.models.objective import objective_metric_keys, target_objectives_for
@@ -28,6 +29,7 @@ from core.services.scheduler.config.config_field_spec import choices_for
 from core.services.scheduler.graph.analysis_service import ScheduleGraphAnalysisService
 from core.services.scheduler.graph.input_adapter import build_operation_nodes_from_rows
 from core.services.scheduler.run import schedule_shared_search
+from core.services.scheduler.run.freeze_window import FreezeWindowOutcome
 from core.services.scheduler.run.optimizer import shared_process
 from core.services.scheduler.run.optimizer.candidate_fingerprint import schedule_content_key
 from core.services.scheduler.run.optimizer.graph.candidates import (
@@ -54,8 +56,8 @@ from core.services.scheduler.run.optimizer.graph.repair_decisions import (
 )
 from core.services.scheduler.run.optimizer.graph.stages import GraphSearchState, IteratedGreedyStage
 from core.services.scheduler.run.optimizer.graph.v2_features import enrich_graph_ready_v2_metrics
-from core.services.scheduler.run.optimizer.graph.v2_ranks import build_v2_common_rank_cache
 from core.services.scheduler.run.optimizer.graph_ready_profiles import (
+    GRAPH_READY_DEFAULT_WEIGHT_PROFILES,
     GRAPH_READY_V2_ITERATED_GREEDY_ORIGIN,
     resolve_v2_profiles,
 )
@@ -126,9 +128,10 @@ class RecordingScheduler(GreedyScheduler):
             "decode_resume": changes["decode_resume"] is not None,
         }
         self.calls.append(record)
-        results, summary = super().schedule_prepared(prepared_inputs, **changes)
-        record.update(results=[replace(row) for row in results], summary=deepcopy(summary))
-        return results, summary
+        results, summary, fallback_counts = super().schedule_prepared(prepared_inputs, **changes)
+        record.update(results=[replace(row) for row in results], summary=deepcopy(summary),
+                      fallback_counts=dict(fallback_counts))
+        return results, summary, fallback_counts
 
 
 class PausedIteration(IGIteration):
@@ -197,15 +200,9 @@ def _comparison_input(*, cfg, operations, batches, seeds, pool, downtime):
     seed_preparation = SeedPreparation(
         frozen_op_ids=frozen_ids,
         seed_results=seeds,
-        freeze_meta={
-            "freeze_state": "disabled",
-            "freeze_applied": False,
-            "freeze_enabled": False,
-            "freeze_days": 0,
-            "freeze_disabled_reason": None,
-        },
+        freeze=FreezeWindowOutcome(),
         to_schedule=operations,
-        unscheduled_external_seed_by_op={},
+        outside_occupancies=(), unscheduled_external_seed_by_op={},
     )
     solver_input = SolverInput(
         batches=dict(batches),
@@ -245,14 +242,17 @@ def _piece_fixture(cfg):
     batches["B_LONG"].quantity = 2
     seed = replace(_fixed_seed(), seq=10)
     all_ops = [fixed] + operations
-    scope = build_piece_adoption_scope(all_ops, {"B_LONG": 2})
+    scope = build_piece_adoption_scope(
+        [{"id": op.id, "batch_id": op.batch_id, "piece_id": op.piece_id, "seq": op.seq} for op in all_ops],
+        {"B_LONG": 2},
+    )
     predecessors = {work.op_id: tuple(work.predecessor_op_ids) for work in scope.operations}
     seeds = SeedPreparation(
         frozen_op_ids={99},
         seed_results=[asdict(seed)],
-        freeze_meta={},
+        freeze=FreezeWindowOutcome(),
         to_schedule=operations,
-        unscheduled_external_seed_by_op={},
+        outside_occupancies=(), unscheduled_external_seed_by_op={},
     )
     prepared = SolverInput(
         batches=batches,
@@ -317,18 +317,21 @@ def _assert_controlled_worse_reference_keeps_source(*, clock, started_at, deadli
                         operators_by_machine={"M": ("O",)}, pair_rank={}, operator_skills=None)
     scheduler = RecordingScheduler(calendar_service=ContinuousCalendar(), config_service=_config(mode="greedy"))
     nodes = build_operation_nodes_from_rows(operations, batches=batches, resource_pool=pool, frozen_op_ids=frozenset())
-    node_metrics = ScheduleGraphAnalysisService().analyze_precedence(nodes, []).node_metrics
+    node_metrics = ScheduleGraphAnalysisService().analyze_precedence(
+        nodes, [], metrics_mode="full"
+    ).node_metrics
     context = {
-        "enabled": True, "schedulable_op_ids": {1, 2, 3}, "fixed_op_ids": set(),
+        "schedulable_op_ids": {1, 2, 3}, "fixed_op_ids": set(),
         "predecessor_op_ids_by_op_id": {op.id: set() for op in operations},
         "successor_op_ids_by_op_id": {op.id: set() for op in operations},
         "sort_key_by_op_id": {op.id: (0, op.seq, op.id) for op in operations},
         "graph_priority_key_by_op_id": {op.id: (0.0,) for op in operations},
-        "node_metrics_by_op_id": {node.raw["id"]: node_metrics[node.node_id] for node in nodes},
+        "node_metrics_by_op_id": {node.op_id: node_metrics[node.node_id] for node in nodes},
     }
     session = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], downtime_map={},
+        outside_occupancies=(),
         resource_pool=pool, graph_ready_context=context, start_dt=START_DT, end_date=NO_END_DATE,
         readiness_gate_enabled=False, clock=clock, started_at=started_at, deadline=deadline,
         configured_seconds=configured_seconds)
@@ -338,7 +341,7 @@ def _assert_controlled_worse_reference_keeps_source(*, clock, started_at, deadli
     session.phase = "multi_start"
     ordinary = _evaluate_multi_start_candidate(
         strategy=SortStrategy.FIFO, params=None, order=["B3", "B2", "B1"], dispatch_mode="batch_order",
-        dispatch_rule="slack", objective_name="min_overdue", graph_ready_context=None,
+        dispatch_rule="slack", objective_name="min_overdue", graph_enabled=False,
         decode_session=session.decode_session)
     strategy, metrics = ordinary["strategy"], ordinary["metrics"]
     assert ordinary["summary"].success and ordinary["summary"].failed_ops == 0
@@ -353,23 +356,21 @@ def _assert_controlled_worse_reference_keeps_source(*, clock, started_at, deadli
     source_results = deepcopy(source["results"])
     native_preparation = session.decode_session.native_preparation
     parent = parent_from_candidate(source, prepared=prepare_repair_parent(
-        source, scope=prepare_repair_scope(
-            operations, native_preparation.graph_topology(),
-            resource_pairs_for=native_preparation.qualified_resource_pairs)))
+        source, scope=prepare_repair_scope(session.decode_session.operations_by_id, native_preparation)))
     assert parent is not None and parent.order == (3, 2, 1)
     assert parent.inherited == ((1, "M", "O"), (2, "M", "O"), (3, "M", "O"))
     graph_metrics = enrich_graph_ready_v2_metrics(
-        context["node_metrics_by_op_id"], operations=operations, batches=batches, start_dt=START_DT,
+        context["node_metrics_by_op_id"], operations_by_id=session.decode_session.operations_by_id, batches=batches,
+        start_dt=START_DT,
         calendar_service=scheduler.calendar, downtime_map={}, graph_ready_context=context,
-        seed_results=[], budget=unbounded_search_budget(), native_preparation=native_preparation,
+        seed_results=[], readiness_gate_enabled=False, budget=unbounded_search_budget(), native_preparation=native_preparation,
     )
     assert graph_metrics is not None
     profile = ig_decode_profile(next(p for p in resolve_v2_profiles(seed=0, objective_name="min_overdue") if p.slug == "balanced"))
     limits = IteratedGreedyLimits(due_date_seed=False, checkpoint_count=2, max_decodes=2, max_iterations=1)
     ig_report = new_iterated_greedy_report(objective_name="min_overdue")
-    decision_features = PreparedDecisionFeatures(graph_metrics, build_v2_common_rank_cache(graph_metrics),
-                                                 schedulable_ids=native_preparation.graph_topology().schedulable_ids)
-    repair_pool = EliteRepairPool(limits=EliteRepairLimits(), objective_name="min_overdue", operations=operations,
+    decision_features = PreparedDecisionFeatures(graph_metrics)
+    repair_pool = EliteRepairPool(limits=EliteRepairLimits(), objective_name="min_overdue",
                                   seed=0, best=source, report_state=report, decode_session=session.decode_session,
                                   decision_features=decision_features)
     evaluate = partial(evaluate_graph_ready_candidate, prepared_decision_features=decision_features,
@@ -377,7 +378,7 @@ def _assert_controlled_worse_reference_keeps_source(*, clock, started_at, deadli
                        version=0, decode_session=session.decode_session)
     search = IteratedGreedySearch(
         limits=limits, parent=parent, profile=profile, pool=repair_pool, evaluate=evaluate,
-        metrics_by_op_id=graph_metrics, seed=0, report_state=report, report=ig_report,
+        metrics_by_op_id=graph_metrics.successor, seed=0, report_state=report, report=ig_report,
         decode_session=session.decode_session,
     )
     search.best = source
@@ -454,7 +455,7 @@ def test_unaffordable_required_ig_capture_stops_stage_and_preserves_other_work()
     ordinary = MultiStartStage(
         keys=[SortStrategy.FIFO.value], dispatch_modes=["sgs", "batch_order"], dispatch_rule_cfg="slack",
         valid_dispatch_rules=["slack"], cfg=scheduler.config, objective_name=view.objective,
-        build_order=lambda strategy, params: tuple(decoder.native_preparation.batches), graph_ready_context=None,
+        build_order=lambda strategy, params: tuple(decoder.native_preparation.batches), graph_enabled=False,
         search_report_state=view.report, state=view.state, decode_session=decoder,
     )
     view.stages = [ig, ordinary]
@@ -502,7 +503,7 @@ def test_unaffordable_required_ig_capture_stops_stage_and_preserves_other_work()
     assert not budget.can_afford_decode("sgs_resume", reserve_full=True)
     assert budget.can_afford_decode("sgs_full")
     scored = capped_search._score_trial(trial_order, reference)
-    assert scored is not None and not capped_search.pending_outputs
+    assert scored is not None and capped_search.pending_output is None
     assert capped_report["decodes"] == 1
     assert decoder.actual_decoder_calls == before_calls + 1 and decoder.skipped_requests == before_skips
     for _ in range(3):
@@ -510,7 +511,7 @@ def test_unaffordable_required_ig_capture_stops_stage_and_preserves_other_work()
     assert budget.can_afford_decode("sgs_resume", reserve_full=True)
     next_order = (reference.order[2], reference.order[0], reference.order[1])
     assert capped_search._score_trial(next_order, reference) is not None
-    assert not capped_search.pending_outputs and capped_report["decodes"] == capped_limits.max_decodes == 2
+    assert capped_search.pending_output is None and capped_report["decodes"] == capped_limits.max_decodes == 2
     with pytest.raises(BudgetExhausted) as cap_hit:
         capped_search._decode((reference.order[1], reference.order[0], reference.order[2]))
     assert cap_hit.value.reason == "decode_budget"
@@ -563,7 +564,7 @@ def test_unaffordable_required_ig_capture_stops_stage_and_preserves_other_work()
     graph_evaluate = search.evaluate
     profile_search = GraphReadyProfileSearch(evaluate=graph_evaluate, budget=graph_budget)
     repair_pool = EliteRepairPool(
-        limits=EliteRepairLimits(), objective_name=view.objective, operations=decoder.operations, seed=0,
+        limits=EliteRepairLimits(), objective_name=view.objective, seed=0,
         best=view.candidate, report_state=view.report, decode_session=decoder,
         decision_features=search.pool.decision_features,
     )
@@ -670,6 +671,7 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
             required_hours_by_op_id=required_hours_by_op_id(operations, batches),
             batches=batches, start_dt=START_DT, end_date=NO_END_DATE, downtime_map=downtime,
             seed_results=[asdict(seed)], resource_pool=pool, version=0, readiness_gate_enabled=False,
+            outside_occupancies=(),
             graph_prepare=prepare_graph, search_budget=_run_budget(cfg),
         )
     admitted = set()
@@ -795,7 +797,7 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
         scheduler=ordinary_scheduler,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches),
         algo_ops_to_schedule=operations, batches=batches, start_dt=START_DT, end_date=NO_END_DATE,
-        downtime_map=downtime, seed_results=[asdict(seed)], resource_pool=pool, version=0,
+        downtime_map=downtime, outside_occupancies=(), seed_results=[asdict(seed)], resource_pool=pool, version=0,
         readiness_gate_enabled=False, graph_prepare=lambda: ScheduleGraphDispatchPreparation(None, None, None),
         search_budget=_run_budget(ordinary_cfg),
     )
@@ -835,6 +837,7 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
         algo_ops_to_schedule=prepared.to_schedule, batches=prepared.batches,
         required_hours_by_op_id=required_hours_by_op_id(prepared.to_schedule, prepared.batches),
         start_dt=START_DT, end_date=NO_END_DATE, downtime_map={}, seed_results=prepared.seeds.seed_results,
+        outside_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, version=0, readiness_gate_enabled=False,
         graph_prepare=prepare_piece_once, search_budget=_run_budget(piece_cfg),
     )
@@ -871,7 +874,7 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
         decoder_count = len(actual_scheduler.calls)
         with patch(
             "core.services.scheduler.run.schedule_candidate_runner.optimize_shared_schedule",
-            side_effect=lambda **kwargs: (kwargs["graph_prepare"](), actual)[1],
+            return_value=actual,
         ) as solve:
             public = run_candidate_comparison(solver_input, resources)
         assert solve.call_count == 1 and len(actual_scheduler.calls) == decoder_count
@@ -916,23 +919,25 @@ def test_local_search_move_from_a_graph_candidate_publishes_no_graph_profile():
     scheduler = RecordingScheduler(calendar_service=ContinuousCalendar(), config_service=_config())
     order = list(batches)
     profile = next(p for p in resolve_v2_profiles(seed=0, objective_name="min_overdue") if p.slug == "graph_neutral")
-    metrics_by_op_id = enrich_graph_ready_v2_metrics(
-        context["node_metrics_by_op_id"], operations=operations, batches=batches, start_dt=START_DT,
+    features = enrich_graph_ready_v2_metrics(
+        context["node_metrics_by_op_id"], operations_by_id={op.id: op for op in operations}, batches=batches,
+        start_dt=START_DT,
         graph_ready_context=context, calendar_service=scheduler.calendar, downtime_map={}, seed_results=[],
-        budget=unbounded_search_budget(),
+        readiness_gate_enabled=False, budget=unbounded_search_budget(),
         native_preparation=prepare_native_schedule_inputs(
             {}, scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[],
+            outside_occupancies=(),
             resource_pool=DISABLED_RESOURCE_POOL,
             graph_ready_context=None))
-    assert metrics_by_op_id is not None
-    decision_features = PreparedDecisionFeatures(metrics_by_op_id, build_v2_common_rank_cache(metrics_by_op_id),
-                                                 schedulable_ids=frozenset(metrics_by_op_id))
+    assert features is not None
+    decision_features = PreparedDecisionFeatures(features)
     context = dict(context, score_enabled=True,
                    graph_priority_key_by_op_id=decision_features.priority_keys_for_profile(profile))
     session = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[seed],
+        outside_occupancies=(),
         downtime_map=downtime, resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
         end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0,
         deadline=float("inf"), configured_seconds=float("inf")).decode_session
@@ -960,6 +965,11 @@ def test_local_search_move_from_a_graph_candidate_publishes_no_graph_profile():
             preparation=ScheduleGraphDispatchPreparation(None, None, None), total_budget=1.0)
 
     graph_plan, moved_plan = published(graph, "profiles"), published(moved, "local_search")
+    # 公开方案只记图档的五个标量；解码与归档仍保留完整权重。
+    assert graph_plan.used_params["graph_ready_profile"] == {
+        "schema_version": 1, "candidate_origin": profile.candidate_origin, "weight_profile_slug": "graph_neutral",
+        "candidate_policy": profile.candidate_policy, "max_weight_profiles": len(GRAPH_READY_DEFAULT_WEIGHT_PROFILES)}
+    assert graph["graph_ready_profile"]["effective_weights"] == profile.effective_weights
     assert graph_plan.used_params["graph_ready_profile"] == graph_plan.origin["graph_ready_profile"]
     assert candidate_graph_enabled(graph_plan)
     assert moved["graph_ready_profile"] is None
@@ -972,18 +982,19 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
     scheduler = RecordingScheduler(calendar_service=ContinuousCalendar(), config_service=_config())
     seed_results, order = [seed], list(batches)
     profile = next(p for p in resolve_v2_profiles(seed=0, objective_name="min_overdue") if p.slug == "graph_neutral")
-    metrics_by_op_id = enrich_graph_ready_v2_metrics(
-        context["node_metrics_by_op_id"], operations=operations, batches=batches, start_dt=START_DT,
+    features = enrich_graph_ready_v2_metrics(
+        context["node_metrics_by_op_id"], operations_by_id={op.id: op for op in operations}, batches=batches,
+        start_dt=START_DT,
         graph_ready_context=context, calendar_service=scheduler.calendar, downtime_map={}, seed_results=[],
-        budget=unbounded_search_budget(),
+        readiness_gate_enabled=False, budget=unbounded_search_budget(),
         native_preparation=prepare_native_schedule_inputs(
             {}, scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[],
+            outside_occupancies=(),
             resource_pool=DISABLED_RESOURCE_POOL,
             graph_ready_context=None))
-    assert metrics_by_op_id is not None
-    decision_features = PreparedDecisionFeatures(metrics_by_op_id, build_v2_common_rank_cache(metrics_by_op_id),
-                                                 schedulable_ids=frozenset(metrics_by_op_id))
+    assert features is not None
+    decision_features = PreparedDecisionFeatures(features)
     context = dict(context, score_enabled=True,
                    graph_priority_key_by_op_id=decision_features.priority_keys_for_profile(profile))
     targets = target_objectives_for("min_overdue")
@@ -993,6 +1004,7 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
         shared = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=seed_results,
+            outside_occupancies=(),
             downtime_map=downtime, resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
             end_date=end_date, readiness_gate_enabled=False, clock=monotonic, started_at=started_at,
             deadline=started_at + 10, configured_seconds=10)
@@ -1015,13 +1027,14 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
             decode_session=decoder, objective_name=objective, strategy=SortStrategy.FIFO, strategy_params=None,
             batch_order_override=order, dispatch_mode="sgs", dispatch_rule=dispatch_rule,
             graph_enabled=True, graph_score_enabled=context["score_enabled"],
-            graph_priority_key_by_op_id=graph_priority_key_by_op_id, operation_resources=operation_resources,
+            graph_priority_key_by_op_id=graph_priority_key_map(graph_priority_key_by_op_id),
+            operation_resources=operation_resources,
             resource_pair_rank=pair_rank, decode_resume=decode_resume, decode_checkpoints=decode_checkpoints,
             redecode_reason=redecode_reason,
         )
         candidate = dict(results=decoded.results, summary=decoded.summary, metrics=decoded.metrics,
                          strategy=decoded.used_strategy, params=None, graph_ready_profile=None, repair_decision=None,
-                         algo_stats=decoded.algo_stats,
+                         fallback_counts=decoded.fallback_counts,
                          dispatch_mode="sgs", dispatch_rule=dispatch_rule, order=order,
                          resource_pair_rank=pair_rank, decode_receipt=decoded.receipt,
                          runtime_ms=decoded.receipt["source_runtime_ms"] or decoded.receipt["original_decode_ms"],
@@ -1031,15 +1044,11 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
 
     with patch("core.services.scheduler.run.optimizer.shared_decode.compute_metrics", wraps=compute_metrics) as metrics:
         shared.phase = "multi_start"
-        source = _evaluate_multi_start_candidate(
-            dispatch_mode="sgs", objective_name=targets[0], decode_session=decoder,
-            strategy=SortStrategy.FIFO, params=None, order=order, dispatch_rule="slack", graph_ready_context=context,
-        )
-        observe(source, origin="ordinary_multi_start")
+        source = decode_candidate(objective=targets[0], origin="ordinary_multi_start")
         source_id = source["archive_ref"].entry_id
         source_entry = archive.entry(source_id)
         shared.phase = "graph_ready_candidate_search"
-        # Two real caller families and two targets form exactly the same SGS request.
+        # A ledger decode and the graph candidate family under another target form exactly the same SGS request.
         reused = evaluate_graph_ready_candidate(
             profile=profile, prepared_decision_features=decision_features, objective_name=targets[1],
             version=7, decode_session=decoder, strategy=SortStrategy.DUE_DATE_FIRST, params=None, order=order,
@@ -1062,8 +1071,8 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
 
         equivalent = dict(context, graph_priority_key_by_op_id={op.id: (0.0 if op.id == 3 else 9.0,)
                                                                for op in operations})
-        assert decode_candidate(objective=targets[2], graph_priority_key_by_op_id=equivalent["graph_priority_key_by_op_id"])["decode_receipt"][
-            "execution_kind"] == "decision_reused"
+        reused_again = decode_candidate(objective=targets[2], graph_priority_key_by_op_id=equivalent["graph_priority_key_by_op_id"])
+        assert reused_again["decode_receipt"]["execution_kind"] == "decision_reused"
         # Flattening both weak orders yields 3,1,2,4; their tie classes still differ.
         changed_tie = dict(equivalent, graph_priority_key_by_op_id={**equivalent["graph_priority_key_by_op_id"],
                                                                   4: (10.0,)})
@@ -1202,6 +1211,7 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
     rejected = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=seed_results,
+        outside_occupancies=(),
         downtime_map=downtime, resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
         end_date=NO_END_DATE, readiness_gate_enabled=False, clock=controlled_clock, started_at=0.0, deadline=1.0,
         configured_seconds=1.0)
@@ -1246,7 +1256,8 @@ def test_shared_ig_sync_keeps_same_evidence_pointer_and_defers_new_parent():
             strategy_params=None, batch_order_override=batch_order or (), dispatch_mode=mode, dispatch_rule="slack",
             graph_enabled=graph_context is not None,
             graph_score_enabled=graph_context is not None and graph_context["score_enabled"],
-            graph_priority_key_by_op_id=None if graph_context is None else graph_context["graph_priority_key_by_op_id"],
+            graph_priority_key_by_op_id=None if graph_context is None else graph_priority_key_map(
+                graph_context["graph_priority_key_by_op_id"]),
             operation_resources=resources or None, resource_pair_rank={}, decode_checkpoints=checkpoints,
         )
         results, summary, metrics = result.results, result.summary, result.metrics
@@ -1263,6 +1274,7 @@ def test_shared_ig_sync_keeps_same_evidence_pointer_and_defers_new_parent():
         session = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[seed],
+            outside_occupancies=(),
             downtime_map=downtime, resource_pool=pool, graph_ready_context=_context, start_dt=START_DT,
             end_date=NO_END_DATE, readiness_gate_enabled=False, clock=monotonic, started_at=started_at,
             deadline=started_at + 1, configured_seconds=1)
@@ -1284,25 +1296,23 @@ def test_shared_ig_sync_keeps_same_evidence_pointer_and_defers_new_parent():
                                        prepared=prepare_repair_parent(
                                            parent_candidate,
                                            scope=prepare_repair_scope(
-                                               operations, decoder.native_preparation.graph_topology(),
-                                               resource_pairs_for=decoder.native_preparation.qualified_resource_pairs)))
+                                               decoder.operations_by_id, decoder.native_preparation)))
         assert parent is not None
         reference = PoolEntry(order=parent.order, score=tuple(candidate["score"]), candidate=candidate,
                               batch_order=parent.batch_order, resource_overrides=parent.inherited)
         metrics = _context["node_metrics_by_op_id"]
-        decision_metrics = enrich_graph_ready_v2_metrics(metrics, operations=operations, batches=batches,
+        decision_metrics = enrich_graph_ready_v2_metrics(metrics, operations_by_id=decoder.operations_by_id,
+                                                         batches=batches,
                                                          start_dt=START_DT, graph_ready_context=_context,
                                                          calendar_service=scheduler.calendar, downtime_map={},
-                                                         seed_results=[], budget=unbounded_search_budget(),
+                                                         seed_results=[], readiness_gate_enabled=False, budget=unbounded_search_budget(),
                                                          native_preparation=decoder.native_preparation)
         assert decision_metrics is not None
         profile = ig_decode_profile(next(p for p in resolve_v2_profiles(seed=0, objective_name="min_overdue") if p.slug == "balanced"))
         limits = IteratedGreedyLimits(due_date_seed=False)
-        decision_features = PreparedDecisionFeatures(
-            decision_metrics, build_v2_common_rank_cache(decision_metrics),
-            schedulable_ids=decoder.native_preparation.graph_topology().schedulable_ids)
+        decision_features = PreparedDecisionFeatures(decision_metrics)
         repair_pool = EliteRepairPool(
-            limits=EliteRepairLimits(), objective_name=view.objective, operations=operations, seed=0,
+            limits=EliteRepairLimits(), objective_name=view.objective, seed=0,
             best=candidate, report_state=report, decode_session=decoder, decision_features=decision_features,
         )
         evaluate = partial(
@@ -1313,12 +1323,12 @@ def test_shared_ig_sync_keeps_same_evidence_pointer_and_defers_new_parent():
         graph_state = GraphSearchState(view.candidate)
         run = IteratedGreedyRun(
             limits=limits, state=graph_state, parent_profile=lambda candidate: profile,
-            pool=repair_pool, evaluate=evaluate, metrics_by_op_id=decision_metrics, objective_name=view.objective,
+            pool=repair_pool, evaluate=evaluate, metrics_by_op_id=decision_metrics.successor, objective_name=view.objective,
             seed=0, report_state=report, decode_session=decoder,
         )
         search = IteratedGreedySearch(
             limits=limits, parent=parent, profile=profile, pool=repair_pool, evaluate=evaluate,
-            metrics_by_op_id=decision_metrics, seed=0, report_state=report, report=run.report,
+            metrics_by_op_id=decision_metrics.successor, seed=0, report_state=report, report=run.report,
             decode_session=decoder,
         )
         search.best, search.reference = candidate, reference
@@ -1401,8 +1411,7 @@ def test_shared_ig_sync_keeps_same_evidence_pointer_and_defers_new_parent():
                                        prepared=prepare_repair_parent(
                                            candidate,
                                            scope=prepare_repair_scope(
-                                               operations, life_decoder.native_preparation.graph_topology(),
-                                               resource_pairs_for=life_decoder.native_preparation.qualified_resource_pairs)))
+                                               life_decoder.operations_by_id, life_decoder.native_preparation)))
         assert parent is not None
         return PoolEntry(order=parent.order, score=tuple(candidate["score"]), candidate=candidate,
                          batch_order=parent.batch_order, resource_overrides=parent.inherited,
@@ -1463,7 +1472,7 @@ def test_shared_ig_sync_keeps_same_evidence_pointer_and_defers_new_parent():
     life_run.pending_adoption = old_decoded_candidate
     life.run_action(ordinary_view, ordinary_noop)
     assert old_decoded_candidate["archive_ref"].entry_id in life.archive
-    elite_candidate = life.archive.materialize(current_id, objective=life_view.objective)
+    elite_candidate = life.archive.materialize(current_id)
     elite_candidate["archive_ref"] = CandidateArchiveRef(current_id)
     life_run.pool.elites.append({"candidate": elite_candidate})
     # Current moves back onto best's archived arrangement.
@@ -1531,7 +1540,7 @@ def test_graph_features_skipped_when_sgs_decode_unaffordable_and_aborted_on_dead
             start_dt=START_DT,
             end_date=NO_END_DATE,
             downtime_map=downtime,
-            seed_results=[asdict(seed)],
+            outside_occupancies=(), seed_results=[asdict(seed)],
             resource_pool=pool,
             version=0,
             readiness_gate_enabled=False,
@@ -1558,6 +1567,7 @@ def test_graph_features_skipped_when_sgs_decode_unaffordable_and_aborted_on_dead
         return open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[seed],
+            outside_occupancies=(),
             downtime_map=downtime, resource_pool=pool, graph_ready_context=graph_context, start_dt=START_DT,
             end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: timer.value,
             started_at=timer.value, deadline=deadline, configured_seconds=deadline - timer.value).decode_session
@@ -1584,11 +1594,11 @@ def test_graph_features_skipped_when_sgs_decode_unaffordable_and_aborted_on_dead
     calendar_calls = 0
 
     class ExpiringCalendar(ContinuousCalendar):
-        def add_effective_hours(self, start_dt, hours, **kwargs):
+        def add_effective_hours(self, start, hours, **kwargs):
             nonlocal calendar_calls
             calendar_calls += 1
             release_timer.value = 310.0
-            return super().add_effective_hours(start_dt, hours, **kwargs)
+            return super().add_effective_hours(start, hours, **kwargs)
 
     expiring_scheduler = GreedyScheduler(calendar_service=ExpiringCalendar(), config_service=cfg)
     with patch.object(
@@ -1603,3 +1613,67 @@ def test_graph_features_skipped_when_sgs_decode_unaffordable_and_aborted_on_dead
     assert aborted_in_release is None
     assert calendar_calls == 1
     assert mocked_chain_residual.call_count == 0
+
+
+@pytest.mark.parametrize("graph_analysis_mode", ["off", "report"])
+def test_piece_scope_improve_enables_graph_neighborhoods_under_off_and_report_modes(graph_analysis_mode: str):
+    """MAJOR 4: 件级范围在 graph_analysis_mode=off/report 下有效图模式已升为 on，improve 必须启用图邻域而非零邻域空转。"""
+    from core.services.scheduler.graph.types import OperationGraphEdge
+
+    operations = [
+        make_algo_op(id=1, op_code="P1-10", batch_id="B1", piece_id="P1", seq=10,
+                     setup_hours=1.0, unit_hours=0.0, op_type_id="T", op_type_name="T"),
+        make_algo_op(id=2, op_code="P1-20", batch_id="B1", piece_id="P1", seq=20,
+                     setup_hours=2.0, unit_hours=0.0, op_type_id="T", op_type_name="T"),
+        make_algo_op(id=3, op_code="P2-10", batch_id="B1", piece_id="P2", seq=10,
+                     setup_hours=3.0, unit_hours=0.0, op_type_id="T", op_type_name="T"),
+        make_algo_op(id=4, op_code="P2-20", batch_id="B1", piece_id="P2", seq=20,
+                     setup_hours=1.0, unit_hours=0.0, op_type_id="T", op_type_name="T"),
+    ]
+    batches = {"B1": make_batch(batch_id="B1", quantity=2, due_date="2026-01-02")}
+    pool = ResourcePool(
+        enabled=True,
+        machines_by_op_type={"T": ("M1", "M2")},
+        machines_by_operator={},
+        operators_by_machine={"M1": ("O1",), "M2": ("O2",)},
+        pair_rank={},
+        operator_skills=None,
+    )
+    nodes = build_operation_nodes_from_rows(operations, batches=batches, resource_pool=pool, frozen_op_ids=frozenset())
+    edges = [OperationGraphEdge(nodes[0].node_id, nodes[1].node_id), OperationGraphEdge(nodes[2].node_id, nodes[3].node_id)]
+    node_metrics = ScheduleGraphAnalysisService().analyze_precedence(nodes, edges, metrics_mode="full").node_metrics
+    context = {
+        "piece_scope": True,
+        "schedulable_op_ids": {1, 2, 3, 4},
+        "fixed_op_ids": set(),
+        "predecessor_op_ids_by_op_id": {1: set(), 2: {1}, 3: set(), 4: {3}},
+        "successor_op_ids_by_op_id": {1: {2}, 2: set(), 3: {4}, 4: set()},
+        "sort_key_by_op_id": {op.id: (0, op.seq, op.id) for op in operations},
+        "node_metrics_by_op_id": {node.op_id: node_metrics[node.node_id] for node in nodes},
+    }
+    cfg = _config(mode="improve", graph=graph_analysis_mode)
+    clock_state = SimpleNamespace(now=0.0)
+
+    def tick():
+        clock_state.now += 0.001
+        return clock_state.now
+
+    scheduler = GreedyScheduler(calendar_service=ContinuousCalendar(), config_service=cfg)
+    shared = optimize_shared_schedule(
+        scheduler=scheduler,
+        algo_ops_to_schedule=operations,
+        batches=batches,
+        required_hours_by_op_id=required_hours_by_op_id(operations, batches),
+        start_dt=START_DT,
+        end_date=NO_END_DATE,
+        downtime_map={},
+        seed_results=[],
+        outside_occupancies=(),
+        resource_pool=pool,
+        version=0,
+        readiness_gate_enabled=False,
+        graph_prepare=lambda: ScheduleGraphDispatchPreparation(None, None, context),
+        search_budget=SearchBudget(clock=tick, deadline=2.0, assigned_seconds=2.0),
+    )
+    assert shared.process_facts["feature_preparation_calls"] == 1
+    assert any(action["phase"] != "multi_start" for action in shared.process_facts["actions"])

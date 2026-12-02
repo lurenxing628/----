@@ -7,7 +7,7 @@ import uuid
 from flask import Blueprint, current_app, g, get_flashed_messages, redirect, render_template, request, url_for
 
 from core.services.workbench import messages
-from web.api_responses import json_response, query_success
+from web.api_responses import encode_json_bytes, failure_payload, json_response, query_success
 
 from .assets import WorkbenchAssetsUnavailable, read_asset_manifest
 from .navigation_boot import WorkbenchNavigationInvalid, read_navigation
@@ -20,7 +20,8 @@ bp = Blueprint("workbench", __name__)
 def normalize_read_failure(response):
     if not request.path.startswith("/api/workbench/v1/"):
         return response
-    response.headers["Cache-Control"] = "no-store"
+    if response.headers.get("Cache-Control") != "no-store":
+        response.headers["Cache-Control"] = "no-store"
     if response.status_code < 400:
         return response
     payload = response.get_json(silent=True) if response.is_json else None
@@ -29,12 +30,13 @@ def normalize_read_failure(response):
     request_ref = uuid.uuid4().hex
     unavailable = response.status_code == 503
     current_app.logger.warning("工作台请求被中止 status=%s request_ref=%s", response.status_code, request_ref)
-    response.set_data(current_app.json.dumps({"ok": False, "committed": False, "error": {
-        "code": "service_unavailable" if unavailable else "request_failed",
-        "message": "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后刷新重试。" if unavailable else messages.FAILURE,
-        "fields": [], "retryable": response.status_code >= 500, "request_ref": request_ref,
-    }}))
-    response.content_type = "application/json"
+    response.set_data(encode_json_bytes(failure_payload(
+        "service_unavailable" if unavailable else "request_failed",
+        "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。" if unavailable else messages.FAILURE,
+        response.status_code,
+        request_ref=request_ref,
+    )))
+    response.content_type = "application/json; charset=utf-8"
     return response
 
 

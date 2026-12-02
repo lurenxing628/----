@@ -11,8 +11,7 @@ class ReportExport:
     filename: str
     content_type: str
     data: BinaryIO
-    mode: str = "direct"
-    estimated_rows: int = 0
+    estimated_rows: int
 
 
 @dataclass(frozen=True)

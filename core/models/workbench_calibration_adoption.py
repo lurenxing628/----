@@ -34,7 +34,7 @@ def adoption_input(value):
         raise WorkbenchCommandRejected("invalid_input", "采用要填写原因和经办人，并勾选确认；不要带其他内容。", 400)
     if value["confirm"] is not True:
         raise WorkbenchCommandRejected("confirmation_required", "请先核对预检结果，再勾选确认采用。", 422)
-    return {**_normalize_fields(value), "confirm": True}
+    return _normalize_fields(value)
 
 
 @dataclass(frozen=True)

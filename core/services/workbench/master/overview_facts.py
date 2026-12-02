@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import math
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Tuple, TypeVar
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -16,6 +15,8 @@ from core.services.workbench.facts.source_revisions import (
     read_source_revisions,
 )
 from data.repositories.workbench_master_query_repo import WorkbenchMasterQueryRepository
+
+Bound = TypeVar("Bound")
 
 
 def plain(value):
@@ -34,17 +35,32 @@ def plain(value):
 
 @dataclass
 class MasterOverviewFactScope:
-    conn: Any
-    repo: WorkbenchMasterQueryRepository
+    """One read's raw tables; the active identity index and the outsourcing source diagnostics come from those rows.
+
+    The scope is built after the read transaction ends, so deriving them holds no SQLite read lock."""
+
     as_of: str
     material_day: str
     snapshot_state: Dict[str, Any]
-    tables: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
-    gaps: List[Dict[str, str]] = field(default_factory=list)
-    identities: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)
+    tables: Dict[str, List[Dict[str, Any]]]
+    identities: Dict[Tuple[str, str], Dict[str, Any]] = field(init=False)
+    template_source_facts: TemplateSourceFacts = field(init=False)
     _indexes: Dict[Tuple[str, str], Dict[Any, Dict[str, Any]]] = field(default_factory=dict)
     _groups: Dict[Tuple[str, str], Dict[Any, List[Dict[str, Any]]]] = field(default_factory=dict)
-    template_source_facts: Optional[TemplateSourceFacts] = None
+
+    def __post_init__(self) -> None:
+        self.identities = {
+            (row["kind"], row["entity_key"]): row
+            for row in self.rows("WorkbenchEntityRefs")
+            if row["active"] == 1
+        }
+        self.template_source_facts = TemplateSourceFacts(
+            [op for op in self.rows("PartOperations") if op["status"] == "active"],
+            self.rows("ExternalGroups"),
+            self.rows("Suppliers"),
+            self.rows("WorkbenchSupplierOpTypes"),
+            self.rows("WorkbenchSupplierProfiles"),
+        )
 
     def rows(self, table: str) -> List[Dict[str, Any]]:
         return self.tables[table]
@@ -70,46 +86,29 @@ class MasterOverviewFactScope:
             raise WorkbenchCommandRejected("storage_failure", "基础资料缺少有效的系统编号，请联系维护人员核对资料。", 500)
         return row["ref"]
 
-    def _load(self) -> None:
-        self.tables = self.repo.overview_tables()
-        self.identities = {
-            (row["kind"], row["entity_key"]): row
-            for row in self.rows("WorkbenchEntityRefs")
-            if row["active"] == 1
-        }
-        self.template_source_facts = TemplateSourceFacts(
-            self.rows("PartOperations"),
-            self.rows("ExternalGroups"),
-            self.rows("Suppliers"),
-            self.rows("WorkbenchSupplierOpTypes"),
-            self.rows("WorkbenchSupplierProfiles"),
-        )
-
 
 class MasterOverviewFacts:
     def __init__(self, conn):
         self.conn = conn
         self.repo = WorkbenchMasterQueryRepository(conn)
 
-    @contextmanager
-    def read_snapshot(self, *, as_of: datetime, bind_snapshot=None) -> Iterator[MasterOverviewFactScope]:
-        """``as_of`` is the request's read time; the material day is its factory-local date."""
+    def read(
+        self, *, as_of: datetime, bind_snapshot: Callable[[Dict[str, Any], str], Bound]
+    ) -> Tuple[MasterOverviewFactScope, Bound]:
+        """``as_of`` is the request's read time; the material day is its factory-local date.
+
+        The read transaction covers only the source revisions, the snapshot binding and the raw table pull;
+        ``bind_snapshot(state, as_of)`` binds the read before the tables are pulled, and what it returns comes back
+        with the scope."""
+        as_of_text = as_of.isoformat(timespec="seconds")
+        material_day = as_of.date().isoformat()
         with TransactionManager(self.conn).transaction():
-            as_of_text = as_of.isoformat(timespec="seconds")
-            material_day = as_of.date().isoformat()
-            revisions = read_source_revisions(self.conn, MASTER_OVERVIEW_SOURCE_KEYS)
             snapshot_state = {
-                "revisions": revisions,
+                "revisions": read_source_revisions(self.conn, MASTER_OVERVIEW_SOURCE_KEYS),
                 "material_day": material_day,
             }
-            if bind_snapshot is not None:
-                bind_snapshot(snapshot_state, as_of_text)
-            scope = MasterOverviewFactScope(
-                conn=self.conn,
-                repo=self.repo,
-                as_of=as_of_text,
-                material_day=material_day,
-                snapshot_state=snapshot_state,
-            )
-            scope._load()
-            yield scope
+            bound = bind_snapshot(snapshot_state, as_of_text)
+            tables = self.repo.overview_tables()
+        scope = MasterOverviewFactScope(as_of=as_of_text, material_day=material_day, snapshot_state=snapshot_state,
+                                        tables=tables)
+        return scope, bound

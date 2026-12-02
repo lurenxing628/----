@@ -20,7 +20,7 @@ function useQuery(load, dependencies, { enabled = true, keep } = {}) {
       if (active) { completed.current = { identity, result }; setState({ identity, loading: false, result, error: null }); if (next) next.resolve(result); }
     }, error => {
       if (active) {
-        setState({ identity, loading: false, result: null, error: error && error.name === 'AbortError' ? null : error });
+        setState({ identity, loading: false, result: null, error: error.name === 'AbortError' ? null : error });
         if (next) next.reject(error);
       }
     });
@@ -33,11 +33,9 @@ function useQuery(load, dependencies, { enabled = true, keep } = {}) {
   const current = state.identity === identity ? state : { loading: enabled, result: null, error: null };
   if (current.result !== null) kept.current = keep === undefined ? null : { keep, result: current.result };
   else if (!current.loading || kept.current && kept.current.keep !== keep) kept.current = null;
-  const status = current.loading ? 'loading' : current.error ? 'error' : current.result !== null ? 'ready' : 'idle';
   return {
     ...current,
     shown: current.result !== null ? current.result : kept.current && kept.current.result,
-    status,
     reload: () => setRevision(value => value + 1),
     reloadAndWait: nextLoad => new Promise((resolve, reject) => {
       if (requested.current) requested.current.reject(new DOMException('读取已取消', 'AbortError'));
@@ -46,5 +44,52 @@ function useQuery(load, dependencies, { enabled = true, keep } = {}) {
   };
 }
 
-export { useQuery };
-export default { useQuery };
+// 独立持有的读快照票：父查询失败把 snapshot 置空时不覆写已知非空票，而是记待续票；
+// 续票失败仍保持待续票，下次操作可再次续票；遇 snapshot_stale 自动独立续票并限重试一次。
+function useSnapshotTicket(snapshot, refreshSnapshot) {
+  const ticket = React.useRef(snapshot || null);
+  const seen = React.useRef(snapshot);
+  const needsRefresh = React.useRef(!snapshot);
+  const refreshRef = React.useRef(refreshSnapshot);
+  refreshRef.current = refreshSnapshot;
+  if (seen.current !== snapshot) {
+    seen.current = snapshot;
+    if (snapshot) { ticket.current = snapshot; needsRefresh.current = false; }
+    else needsRefresh.current = true;
+  }
+  const markStale = React.useCallback(() => { needsRefresh.current = true; }, []);
+  const withFresh = React.useCallback(async (work, { isAlive, signal }) => {
+    const refreshedBeforeWork = needsRefresh.current;
+    let current = ticket.current;
+    if (refreshedBeforeWork) {
+      current = await refreshRef.current(signal);
+      if (!isAlive()) return undefined;
+      ticket.current = current;
+      needsRefresh.current = false;
+    }
+    try {
+      return await work(current);
+    } catch (error) {
+      if (error.code === 'snapshot_stale') {
+        needsRefresh.current = true;
+        if (!refreshedBeforeWork && isAlive()) {
+          current = await refreshRef.current(signal);
+          if (!isAlive()) return undefined;
+          ticket.current = current;
+          needsRefresh.current = false;
+          try {
+            return await work(current);
+          } catch (retryError) {
+            if (retryError.code === 'snapshot_stale' && isAlive()) needsRefresh.current = true;
+            throw retryError;
+          }
+        }
+      }
+      throw error;
+    }
+  }, []);
+  return React.useMemo(() => ({ markStale, withFresh }), [markStale, withFresh]);
+}
+
+export { useQuery, useSnapshotTicket };
+export default { useQuery, useSnapshotTicket };

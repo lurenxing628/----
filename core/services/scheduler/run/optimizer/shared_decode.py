@@ -8,18 +8,20 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from core.algorithm_contracts.ordering import normalize_batch_order_override
+from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.sort_strategies import WeightedParams
-from core.algorithm_runtime.algo_stats import merge_algo_stats
 from core.algorithms.evaluation import compute_metrics
 from core.algorithms.evaluation_completion import PreparedEvaluationContext
 from core.algorithms.greedy.schedule_params import resolve_schedule_params
+from core.algorithms.greedy.scheduler import build_batch_order, prepare_native_schedule_inputs
 from core.models.enums import SortStrategy
 
 from .shared_archive import ArchiveObservation, CandidateArchiveRef, decoded_batch_order
 from .shared_budget import SharedSearchBudget, SharedSearchSkip
 
 if TYPE_CHECKING:
+    from core.algorithms.greedy.dispatch.sgs_priority_keys import ValidatedGraphPriorityKeys
     from core.algorithms.greedy.scheduler import GreedyScheduler
 
 _REDECODE_KINDS = {
@@ -53,7 +55,7 @@ class DecodedEvaluation:
     metrics: Any
     used_strategy: Any
     used_params: Dict[str, Any]
-    algo_stats: Dict[str, Any]
+    fallback_counts: Dict[str, int]
     receipt: Dict[str, Any]
     decoded_batch_order: Tuple[str, ...]
     entry_id: int
@@ -64,12 +66,17 @@ class DecodedEvaluation:
         return CandidateArchiveRef(self.entry_id, self.archive_observation)
 
 
+@dataclass(frozen=True)
+class _VerifiedDecode:
+    entry_id: int
+    fallback_counts: Dict[str, int]
+
+
 @dataclass
 class _RequestRecord:
     request_id: int
     request: DecodeRequest
-    entry_id: Optional[int] = None
-    verified: bool = False
+    verified: Optional[_VerifiedDecode] = None
     original_decode_ms: Optional[float] = None
     source_runtime_ms: Optional[float] = None
     source_initial_decode_runtime_ms: Optional[float] = None
@@ -81,7 +88,8 @@ class SharedDecodeSession:
     """One optimizer run's scope: its decode inputs, request identity and costs.
 
     The run's start, scheduling window end and readiness gate are loaded once from the run input; every
-    decode request reads them here. The run's resource pool is the native preparation's
+    decode request reads them here. ``operations_by_id`` is the run's one index of its operations, shared by
+    decode resource variants, graph features and the elite repair scope. The run's resource pool is the native preparation's
     (``native_preparation.resource_pool``); a request's pair-rank overrides derive its decode pool from it.
     Time is the run budget's (``budget.clock``, ``started_at``, ``deadline``). Completed schedules belong to
     the archive.
@@ -89,15 +97,13 @@ class SharedDecodeSession:
 
     def __init__(
         self, *, archive: Any, budget: SharedSearchBudget, scheduler: GreedyScheduler, operations: Any, batches: Any,
-        required_hours_by_op_id: Mapping[int, float], seed_results: Any, downtime_map: Any,
-        resource_pool: ResourcePool,
+        required_hours_by_op_id: Mapping[int, float], seed_results: Any,
+        outside_occupancies: Tuple[ResourceOccupancy, ...], downtime_map: Any, resource_pool: ResourcePool,
         graph_ready_context: Optional[Dict[str, Any]], start_dt: datetime, end_date: date,
         readiness_gate_enabled: bool,
         event_sink: Callable[[Dict[str, Any]], int],
         evaluation_context: PreparedEvaluationContext,
     ) -> None:
-        from core.algorithms.greedy.scheduler import prepare_native_schedule_inputs
-
         self.archive, self.budget, self.scheduler = archive, budget, scheduler
         self.operations = operations
         self.start_dt, self.end_date = start_dt, end_date
@@ -106,14 +112,15 @@ class SharedDecodeSession:
         self.native_preparation = prepare_native_schedule_inputs(
             downtime_map, scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id, seed_results=seed_results,
-            resource_pool=resource_pool, graph_ready_context=graph_ready_context,
+            outside_occupancies=outside_occupancies, resource_pool=resource_pool,
+            graph_ready_context=graph_ready_context,
         )
         self.evaluation_context = evaluation_context
         self._graph_context = self.native_preparation.graph_ready_context
         # An unassigned machine or operator stays None, as in the input operation; changes name real pairs.
         self._base_operation_resources: Dict[int, Tuple[Optional[str], Optional[str]]] = {
             op.id: (op.machine_id, op.operator_id) for op in operations}
-        self._operations_by_id = {op.id: op for op in operations}
+        self.operations_by_id: Dict[int, Any] = {op.id: op for op in operations}
         self._op_variant_cache: Dict[Tuple[int, str, str], Any] = {}
         self._last_resources_ops: Optional[Tuple[Tuple[Tuple[int, str, str], ...], List[Any]]] = None
         self._records: Dict[DecodeRequest, _RequestRecord] = {}
@@ -126,9 +133,6 @@ class SharedDecodeSession:
         self._execution_counts: Dict[str, int] = {}
 
     def _request(self, kwargs: Dict[str, Any]) -> Tuple[DecodeRequest, Any, Dict[str, int], Any, Any, Any]:
-        from core.algorithms.greedy.dispatch.sgs_graph import graph_priority_key_map
-        from core.algorithms.greedy.scheduler import build_batch_order
-
         pair_rank = kwargs["resource_pair_rank"]
         pool = self.native_preparation.resource_pool.with_pair_rank(pair_rank)
         params = resolve_schedule_params(
@@ -139,22 +143,19 @@ class SharedDecodeSession:
         )
         override = normalize_batch_order_override(kwargs["batch_order_override"], self.native_preparation.batches)
         full_override = bool(override) and len(override) == len(self.native_preparation.batches)
-        batch_ranks = build_batch_order(
+        order, batch_ranks = build_batch_order(
             self.native_preparation.batches,
             params,
             batch_order_override=override,
             preparation=self.native_preparation,
         )
-        order = tuple(sorted(batch_ranks, key=batch_ranks.__getitem__))
         sort_inputs = () if full_override else (params.strategy.value, params.weights)
         graph_enabled = kwargs["graph_enabled"]
         score_enabled, preorder, context = False, (), None
         if graph_enabled:
-            topology = self.native_preparation.graph_topology()
             score_enabled = kwargs["graph_score_enabled"]
             keys = kwargs["graph_priority_key_by_op_id"]
             if score_enabled:
-                keys = graph_priority_key_map(keys, schedulable_ids=topology.schedulable_ids)
                 preorder = keys.preorder
             context = dict(self._graph_context, score_enabled=score_enabled, graph_priority_key_by_op_id=keys)
         resource_changes = kwargs["operation_resources"]
@@ -173,7 +174,7 @@ class SharedDecodeSession:
                     variant_key = (op_id, machine_id, operator_id)
                     variant_op = self._op_variant_cache.get(variant_key)
                     if variant_op is None:
-                        base_op = self._operations_by_id[op_id]
+                        base_op = self.operations_by_id[op_id]
                         variant_op = copy(base_op)
                         variant_op.machine_id, variant_op.operator_id = machine_id, operator_id
                         self.native_preparation.register_operation_variant(variant_op)
@@ -247,23 +248,26 @@ class SharedDecodeSession:
         resumed = schedule_kwargs["decode_resume"] is not None
         needs_capture = (redecode_reason == "capture_checkpoints"
                          or (not resumed and schedule_kwargs["decode_checkpoints"] is not None))
-        if record.verified and record.entry_id is not None and not needs_capture:
-            if record.entry_id in self.archive:
-                candidate = self.archive.view(record.entry_id, objective=objective_name)
+        verified_decode = record.verified
+        if verified_decode is not None and not needs_capture:
+            if verified_decode.entry_id in self.archive:
+                candidate = self.archive.view(verified_decode.entry_id, objective=objective_name)
                 self.reused_decisions += 1
                 receipt = self._receipt(record, "decision_reused", verified=True, calls=0,
                                         elapsed_ms=max((clock() - started) * 1000, 0))
                 self._event(record, receipt, objective_name=objective_name)
-                return DecodedEvaluation(candidate["results"], candidate["summary"], candidate["metrics"],
-                                         params.strategy, params.used_params, candidate["algo_stats"], receipt,
-                                         candidate["decoded_batch_order"],
-                                         record.entry_id, ArchiveObservation(entry_id=record.entry_id, reused=True))
+                return DecodedEvaluation(
+                    candidate["results"], candidate["summary"], candidate["metrics"],
+                    params.strategy, params.used_params, verified_decode.fallback_counts, receipt,
+                    candidate["decoded_batch_order"],
+                    verified_decode.entry_id, ArchiveObservation(entry_id=verified_decode.entry_id, reused=True),
+                )
             if redecode_reason != "restore_parent":
                 self._skip(record, reason="seen_without_payload", objective_name=objective_name, started=started)
         if redecode_reason is not None:
             kind = _REDECODE_KINDS[redecode_reason]
         else:
-            kind = "trial_decode" if resumed else ("capture_checkpoints" if record.verified else "new_decision")
+            kind = "trial_decode" if resumed else ("capture_checkpoints" if verified_decode is not None else "new_decision")
         cost_kind = "sgs_resume" if resumed else ("sgs_full" if request.dispatch_mode == "sgs" else "batch_order_full")
         unpruned_sgs = cost_kind == "sgs_full" and not request.score_enabled
         try:
@@ -283,11 +287,11 @@ class SharedDecodeSession:
         self.actual_decoder_calls += 1
         self._execution_counts[kind] = self._execution_counts.get(kind, 0) + 1
         try:
-            res, summ = self._decode(schedule_kwargs, params, batch_order, operations, pool, context)
+            res, summ, fallback_counts = self._decode(schedule_kwargs, params, batch_order, operations, pool, context)
             metrics = compute_metrics(res, prepared=self.evaluation_context,
                                       seed_occupancies_by_op_id=self.native_preparation.seed_occupancies_by_op_id,
+                                      outside_occupancies=self.native_preparation.outside_occupancies,
                                       failure_details=summ.failure_details)
-            algo_stats = merge_algo_stats(self.scheduler.last_algo_stats)
         except Exception as exc:
             elapsed = max(clock() - call_started, 0)
             self.budget.record_decode(cost_kind, elapsed, unpruned_sgs=unpruned_sgs)
@@ -306,26 +310,26 @@ class SharedDecodeSession:
         self._event(record, receipt, objective_name=objective_name)
         observation = self.archive.register_decode(
             {"results": res, "summary": summ, "metrics": metrics, "strategy": params.strategy,
-             "params": params.weights, "algo_stats": algo_stats, "decode_receipt": receipt},
+             "params": params.weights, "fallback_counts": fallback_counts, "decode_receipt": receipt},
             verified=not resumed, elapsed_ms=max(int((clock() - self.budget.started_at) * 1000), 0),
         )
         entry_id = observation.entry_id
         receipt["entry_id"] = entry_id
+        if not resumed:
+            record.verified = _VerifiedDecode(entry_id, fallback_counts)
         if entry_id not in self.archive:
             decoded_order = decoded_batch_order(res)
         else:
             # The archived entry has this decode's content identity, hence its start order.
             decoded_order = self.archive.decoded_order(entry_id)
-            if not resumed:
-                if observation.reused:
-                    # Share the archive's results object only when it equals this decode's native output
-                    # exactly, enumeration order included: IG checks a resumed trial against its full decode
-                    # by those rows in order (decode_output_contents), so content alone is not enough.
-                    archived_results = self.archive.results(entry_id)
-                    if archived_results == res:
-                        res = archived_results
-                record.entry_id, record.verified = entry_id, True
-        return DecodedEvaluation(res, summ, metrics, params.strategy, params.used_params, algo_stats, receipt,
+            if not resumed and observation.reused:
+                # Share the archive's results object only when it equals this decode's native output
+                # exactly, enumeration order included: IG checks a resumed trial against its full decode
+                # by those rows in order (decode_output_contents), so content alone is not enough.
+                archived_results = self.archive.results(entry_id)
+                if archived_results == res:
+                    res = archived_results
+        return DecodedEvaluation(res, summ, metrics, params.strategy, params.used_params, fallback_counts, receipt,
                                  decoded_order, entry_id, observation)
 
     def bind_observation(self, receipt: Dict[str, Any], entry_id: int, verified: bool,
@@ -333,7 +337,6 @@ class SharedDecodeSession:
         if not verified or not receipt["verified"]:
             return
         record = self._by_id[receipt["request_id"]]
-        record.entry_id, record.verified = entry_id, True
         new = record.exploration_requested and not record.new_decision_registered
         if new:
             record.new_decision_registered = True
@@ -379,12 +382,15 @@ def decode_and_metrics(
     before_decode: Optional[Callable[[], None]] = None, redecode_reason: Optional[str] = None,
     strategy: SortStrategy, strategy_params: Optional[WeightedParams],
     batch_order_override: Sequence[str], dispatch_mode: str, dispatch_rule: str,
-    graph_enabled: bool, graph_score_enabled: bool, graph_priority_key_by_op_id: Any,
+    graph_enabled: bool, graph_score_enabled: bool,
+    graph_priority_key_by_op_id: Optional[ValidatedGraphPriorityKeys],
     graph_ready_profile: Optional[Dict[str, Any]] = None, operation_resources: Any = None,
     resource_pair_rank: Mapping[Tuple[str, str], int], decode_resume: Any = None, decode_checkpoints: Any = None,
 ) -> DecodedEvaluation:
     """One decode request of the session's run (its start, window end and readiness gate are the session's).
 
+    A scored graph request brings keys its producer built with ``graph_priority_key_map``; an unscored
+    request brings none.
     ``graph_ready_profile`` is the graph-ready weight profile a graph stage decodes under; it only enters
     the decode's ``used_params`` record (and so its checkpoint signature). ``resource_pair_rank`` holds the
     request's pair-rank overrides of the run's pool, empty for the run's own ranks."""

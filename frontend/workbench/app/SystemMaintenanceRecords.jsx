@@ -9,9 +9,11 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import { EmptyState, Pager } from './ResourceControls.jsx';
 import { failure } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
+import { readPagedPage } from './shared/session/paged-read.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
 
 const emptyFilters = { query: '', type: '', status: '', level: '', file: '', start: '', end: '' };
-const types = { manual: '手动备份', auto: '自动备份', before_restore: '恢复前保护副本', unknown: '类型未知', restore: '恢复', cleanup: '清理', runtime: '运行日志', operation: '操作记录' };
+const types = { manual: '手动备份', auto: '自动备份', before_restore: '恢复前保护副本', unknown: '类型未知', backup_create: '新增备份', backup_delete: '删除备份', restore: '恢复', cleanup: '清理', runtime: '运行日志', operation: '操作记录' };
 // 恢复各阶段的叫法只在 SystemRestoreStatus.labels 维护一份；这里只补备份文件与清理记录自己的状态。
 const states = { unverified: '未校验', partial: '部分异常', skipped: '已跳过', unknown: '结果不确定', ...SystemRestoreStatus.labels };
 const levels = { INFO: '信息', WARNING: '警告', ERROR: '错误', DEBUG: '调试', CRITICAL: '严重', UNKNOWN: '未知' };
@@ -47,10 +49,13 @@ function Sources({ data, kind }) {
     </div>)}</div>
   </div>;
 }
-function Detail({ row, kind, data, reason, sharedReason, onAction, onDownload, downloadBusy, onClose }) {
+function Detail({ row, kind, data, reason, sharedReason, staleReason, onAction, onDownload, downloadBusy, downloadDisabled, onClose }) {
   const ref = React.useRef(null);
   const file = kind === 'backups' && row.record_kind === 'backup_file', event = kind === 'backups' && !file;
-  const restoreReason = file ? reason || A.blocked(data, 'restore') : '', deleteReason = file ? reason || A.blocked(data, 'delete') : '';
+  // 恢复、删除都用这一行的票：票被判过期时只在这里说一次，两个按钮只留悬停说明。
+  const rowStale = file && !reason ? staleReason(row) : '';
+  const restoreReason = file ? reason || rowStale || A.blocked(data, 'restore') : '', deleteReason = file ? reason || rowStale || A.blocked(data, 'delete') : '';
+  const display = value => value === sharedReason || value === rowStale ? 'tooltip' : 'inline';
   React.useEffect(() => { const previous = document.activeElement; ref.current.focus(); return () => { if (previous && previous.isConnected) previous.focus(); }; }, []);
   return <section className="sm-detail" role="region" aria-label={kind === 'logs' ? '日志详情' : file ? '备份详情' : '维护事件详情'} tabIndex={-1} ref={ref} onKeyDown={event => { if (event.key === 'Escape') onClose(); }}>
     <div className="sm-section-head"><h3 className="sm-detail-title">{kind === 'logs' ? '日志详情' : file ? row.filename : row.summary}</h3><C.Button icon="x" aria-label="关闭详情" onClick={onClose} /></div>
@@ -58,93 +63,158 @@ function Detail({ row, kind, data, reason, sharedReason, onAction, onDownload, d
     {event && <><p className="sm-note">{{ external_maintenance_journal: '维护记录', operation_audit: '操作记录', latest_job_state_only: '仅最近一次维护状态' }[row.event_source]}</p><WorkbenchReference label="维护事件编号" value={row.event_ref} /></>}
     <p className="sm-detail-summary">{row.summary}</p><pre className="sm-detail-body">{row.body}</pre>
     {row.content_truncated && <p className="sm-tone-warning">本条详情已截断，不是完整原始内容。</p>}
-    {file && <><p className="sm-note">校验状态：未校验。</p><div className="sm-actions">
-      <C.Button transfer="export" disabled={!!reason} busy={downloadBusy} onClick={() => onDownload(row)}>下载备份</C.Button>
-      <C.Button icon="rotate-ccw" reason={restoreReason} reasonDisplay={restoreReason === sharedReason ? 'tooltip' : 'inline'} onClick={() => onAction('restore', row)}>恢复备份</C.Button>
-      <C.Button icon="trash-2" reason={deleteReason} reasonDisplay={deleteReason === sharedReason ? 'tooltip' : 'inline'} onClick={() => onAction('delete', row)}>删除备份</C.Button>
+    {file && <>{rowStale && <p className="sm-note" role="status">{rowStale}</p>}<p className="sm-note">校验状态：未校验。</p><div className="sm-actions">
+      <C.Button transfer="export" disabled={!!reason || downloadDisabled} busy={downloadBusy} onClick={() => onDownload(row)}>下载备份</C.Button>
+      <C.Button icon="rotate-ccw" reason={restoreReason} reasonDisplay={display(restoreReason)} onClick={() => onAction('restore', row)}>恢复备份</C.Button>
+      <C.Button icon="trash-2" reason={deleteReason} reasonDisplay={display(deleteReason)} onClick={() => onAction('delete', row)}>删除备份</C.Button>
     </div></>}
   </section>;
 }
 function SystemMaintenanceRecords({ kind, pageSize, onPageSize, revision, command, active, initialContext, onReadContext }) {
-  const [start] = React.useState(() => A.recordContext(initialContext, kind));
-  const [draft, setDraft] = React.useState(start.filters), [filters, setFilters] = React.useState(start.filters);
-  const [page, setPage] = React.useState(start.page), [snapshot, setSnapshot] = React.useState(''), [refresh, reload] = React.useReducer(value => value + 1, 0);
-  const [selection, setSelection] = React.useState(start.selection), [confirm, setConfirm] = React.useState(null), [downloadBusy, setDownloadBusy] = React.useState(false);
-  const [error, setError] = React.useState(null), [notice, setNotice] = React.useState('');
-  const request = useQuery(signal => A.read(kind, { ...filters, page, page_size: pageSize, snapshot_ref: snapshot }, signal),
-    [kind, filters, page, pageSize, snapshot, revision, refresh], { enabled: active });
+  const [draft, setDraft] = React.useState(initialContext.filters), [filters, setFilters] = React.useState(initialContext.filters);
+  const [page, setPage] = React.useState(initialContext.page), [snapshot, setSnapshot] = React.useState(''), [refresh, reload] = React.useReducer(value => value + 1, 0);
+  const [selection, setSelection] = React.useState(initialContext.selection), [confirm, setConfirm] = React.useState(null);
+  const [filterError, setFilterError] = React.useState(null), [transfer, setTransfer] = React.useState(null);
+  const transferSeq = React.useRef(0), transferController = React.useRef(null), alive = React.useRef(true);
+  const settled = React.useRef(null);
+  const queryKey = JSON.stringify([kind, filters, page, pageSize, snapshot, revision, refresh]);
+  const request = useQuery(async signal => {
+    if (settled.current && settled.current.key === queryKey) {
+      const hit = settled.current.response;
+      settled.current = null;
+      return hit;
+    }
+    const { response, page: resolvedPage } = await readPagedPage({
+      page,
+      snapshotRef: snapshot,
+      load: (targetPage, snapshotRef) => A.read(kind, { ...filters, page: targetPage, page_size: pageSize, snapshot_ref: snapshotRef || '' }, signal)
+    });
+    if (!signal.aborted && resolvedPage !== page) {
+      settled.current = { key: JSON.stringify([kind, filters, resolvedPage, pageSize, snapshot, revision, refresh]), response };
+      setPage(resolvedPage);
+    }
+    return response;
+  }, [queryKey], { enabled: active });
   const payload = request.result, data = payload && payload.data;
+  // 这次清单读取持有写入依据：新增用清单的新增票，删除、恢复用该文件行的票。票被明确判过期后，只有重新读取清单才恢复资格。
+  const basis = useWriteBasis(command.ledger, payload);
+  const effectivePage = data ? data.page.number : page;
   const matches = selection && data ? data.rows.filter(row => row.key === selection.key && (kind !== 'backups'
     || row.record_kind === selection.record_kind && (row.record_kind !== 'backup_file' || !selection.backup_ref || row.backup_ref === selection.backup_ref))) : [];
   const selected = matches.length === 1 ? matches[0] : null;
-  function setSelected(row) { setSelection(row ? { key: row.key, ...(kind === 'backups' ? { record_kind: row.record_kind,
-    ...(row.record_kind === 'backup_file' ? { backup_ref: row.backup_ref } : {}) } : {}) } : null); }
+  const selectedBackupRef = selected && selected.record_kind === 'backup_file' ? selected.backup_ref : null;
+  function abortTransfer() {
+    if (transferController.current) { transferController.current.abort(); transferController.current = null; }
+    transferSeq.current++;
+    if (alive.current) setTransfer(current => current && current.busy ? null : current);
+  }
+  function setSelected(row) {
+    const nextBackupRef = row && kind === 'backups' && row.record_kind === 'backup_file' ? row.backup_ref : null;
+    if (transfer && transfer.busy && transfer.backupRef !== null && transfer.backupRef !== nextBackupRef) abortTransfer();
+    setSelection(row ? { key: row.key, ...(kind === 'backups' ? { record_kind: row.record_kind,
+      ...(row.record_kind === 'backup_file' ? { backup_ref: row.backup_ref } : {}) } : {}) } : null);
+  }
+  React.useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; abortTransfer(); };
+  }, []);
+  React.useEffect(() => { if (!active) abortTransfer(); }, [active]);
+  React.useEffect(() => () => abortTransfer(), [request.identity]);
+  React.useEffect(() => {
+    if (transfer && transfer.busy && transfer.backupRef !== null && transfer.backupRef !== selectedBackupRef) abortTransfer();
+  }, [selectedBackupRef, transfer]);
   React.useEffect(() => {
     if (selected && kind === 'backups' && selected.record_kind === 'backup_file' && !selection.backup_ref) setSelected(selected);
   }, [selected, selection, kind]);
   const previousVersion = React.useRef(revision + ':' + pageSize);
   React.useEffect(() => {
     const next = revision + ':' + pageSize; if (previousVersion.current === next) return;
-    previousVersion.current = next; setPage(1); setSnapshot(''); setSelected(null); setConfirm(null);
+    previousVersion.current = next; abortTransfer(); setPage(1); setSnapshot(''); setSelected(null); setConfirm(null);
   }, [revision, pageSize]);
   const savedSelection = selection ? { key: selection.key, ...(selection.record_kind ? { record_kind: selection.record_kind } : {}) } : null;
-  const savedScope = JSON.stringify({ filters, page, selection: savedSelection });
+  const savedScope = JSON.stringify({ filters, page: effectivePage, selection: savedSelection });
   React.useLayoutEffect(() => {
-    if (active && data) onReadContext(kind, { filters: { ...filters }, page, selection: savedSelection });
+    if (active && data) onReadContext(kind, { filters: { ...filters }, page: effectivePage, selection: savedSelection });
   }, [onReadContext, kind, active, !!data, savedScope]);
   React.useEffect(() => { if (!active || command.locked) setConfirm(null); }, [active, command.locked]);
+  const ownedTransfer = transfer && transfer.identity === request.identity
+    && (transfer.backupRef === null || Boolean(selected && selected.record_kind === 'backup_file' && selected.backup_ref === transfer.backupRef))
+    ? transfer : null;
+  const downloadBusy = Boolean(ownedTransfer && ownedTransfer.busy);
+  const notice = ownedTransfer ? ownedTransfer.notice : '';
+  const transferError = ownedTransfer ? ownedTransfer.error : null;
+  const transferStale = Boolean(transferError && transferError.code === 'snapshot_stale');
+  async function runTransfer(backupRef, action) {
+    if (transferStale) return;
+    abortTransfer();
+    const controller = new AbortController();
+    transferController.current = controller;
+    const id = ++transferSeq.current, identity = request.identity;
+    setTransfer({ id, identity, backupRef, busy: true, error: null, notice: '' });
+    try {
+      const file = await action(controller.signal);
+      if (!alive.current || controller.signal.aborted || transferController.current !== controller || !file) return;
+      setTransfer(current => current && current.id === id
+        ? { ...current, busy: false, notice: '已生成并交给浏览器下载：' + file.filename + '（' + file.bytes + ' 字节）。' }
+        : current);
+    } catch (problem) {
+      if (!alive.current || controller.signal.aborted || transferController.current !== controller || problem.name === 'AbortError') return;
+      setTransfer(current => current && current.id === id
+        ? { ...current, busy: false, error: problem }
+        : current);
+    } finally {
+      if (transferController.current === controller) transferController.current = null;
+    }
+  }
   // 读取筛选的本地拦截：后端 query_input 用同一规则拒绝（同文案、不带字段路径）；先在这里拦住，当前清单留在原位，也不发一次必然 422 的读取。
   function apply(value) {
-    if (value.start && value.end && value.start > value.end) { setError(failure('开始日期不能晚于结束日期。')); return; }
-    setError(null); setNotice(''); setFilters({ ...value }); setPage(1); setSnapshot(''); setSelected(null); reload();
+    if (value.start && value.end && value.start > value.end) { setFilterError(failure('开始日期不能晚于结束日期。')); return; }
+    abortTransfer();
+    setFilterError(null); setTransfer(null); setFilters({ ...value }); setPage(1); setSnapshot(''); setSelected(null); reload();
   }
-  function changePage(next) { setPage(next); setSnapshot(payload.meta.snapshot_ref); setSelected(null); setError(null); setNotice(''); }
-  async function download(format) {
-    setError(null); setNotice(''); setDownloadBusy(true);
-    try { const file = await A.download(format, { ...filters, page: 1, page_size: pageSize, snapshot_ref: payload.meta.snapshot_ref }); setNotice('已生成并交给浏览器下载：' + file.filename + '（' + file.bytes + ' 字节）。'); }
-    catch (problem) { setError(problem); } finally { setDownloadBusy(false); }
+  function changePage(next) { abortTransfer(); setPage(next); setSnapshot(payload.meta.snapshot_ref); setSelected(null); setFilterError(null); setTransfer(null); }
+  function download(format) {
+    return runTransfer(null, signal => A.download(format, { ...filters, page: 1, page_size: pageSize, snapshot_ref: payload.meta.snapshot_ref }, signal));
   }
-  async function downloadBackup(row) {
-    setError(null); setNotice(''); setDownloadBusy(true);
-    try {
-      const file = await A.downloadBackup(row, { ...filters, page: 1, page_size: pageSize, snapshot_ref: payload.meta.snapshot_ref });
-      setNotice('已生成并交给浏览器下载：' + file.filename + '（' + file.bytes + ' 字节）。');
-    } catch (problem) { setError(problem); } finally { setDownloadBusy(false); }
+  function downloadBackup(row) {
+    return runTransfer(row.backup_ref, signal => A.downloadBackup(row, { ...filters, page: 1, page_size: pageSize, snapshot_ref: payload.meta.snapshot_ref }, signal));
   }
   const writeReason = command.locked ? command.lockedReason : request.loading || !data ? '请先读取有效的备份清单。' : '';
   const sharedReason = kind === 'backups' ? writeReason || data && data.capabilities.blocked_reason || '' : '';
+  const tokenOf = row => row ? row.write_context.write_token : data.create_context.write_token;
+  const staleReason = row => basis.usable(tokenOf(row)) ? '' : '这份备份清单已过期，请先点「刷新清单」重新读取后再操作。';
   // 恢复、删除只由备份文件详情发起（Detail 只给 backup_file 渲染这两个按钮）。
   const ask = (action, row) => setConfirm({ action, row });
   const hasFilter = Object.values(filters).some(Boolean);
   return <section className="sm-section" aria-label={kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}>
-    <div className="sm-section-head"><h3>{kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}</h3><C.Button icon="refresh-cw" aria-label="刷新清单" busy={request.loading} onClick={() => { setPage(1); setSnapshot(''); setSelected(null); reload(); }} /></div>
+    <div className="sm-section-head"><h3>{kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}</h3><C.Button icon="refresh-cw" aria-label="刷新清单" busy={request.loading} onClick={() => { abortTransfer(); setFilterError(null); setTransfer(null); setPage(1); setSnapshot(''); setSelected(null); reload(); if (kind === 'backups' && command.unconfirmedFile) command.verifyUnconfirmedFile(); }} /></div>
     <div className="sm-toolbar"><Filters kind={kind} value={draft} onChange={setDraft} onSubmit={() => apply(draft)} loading={request.loading} onReset={() => { setDraft({ ...emptyFilters }); apply(emptyFilters); }} />
-      <div className="sm-actions sm-record-actions">{kind === 'backups' ? <C.Button icon="plus" reason={sharedReason || A.blocked(data, 'create')} reasonDisplay={sharedReason ? 'tooltip' : 'inline'} onClick={() => ask('create', null)}>新增备份</C.Button> : <>
-        <C.Button transfer="export" disabled={!data} busy={downloadBusy} onClick={() => download('csv')}>导出这段日志 CSV</C.Button>
-        <C.Button transfer="export" disabled={!data} busy={downloadBusy} onClick={() => download('zip')}>导出诊断包</C.Button></>}</div>
+      <div className="sm-actions sm-record-actions">{kind === 'backups' ? <C.Button icon="plus" reason={sharedReason || staleReason(null) || A.blocked(data, 'create')} reasonDisplay={sharedReason ? 'tooltip' : 'inline'} onClick={() => ask('create', null)}>新增备份</C.Button> : <>
+        <C.Button transfer="export" disabled={!data || transferStale} busy={downloadBusy} onClick={() => download('csv')}>导出这段日志 CSV</C.Button>
+        <C.Button transfer="export" disabled={!data || transferStale} busy={downloadBusy} onClick={() => download('zip')}>导出诊断包</C.Button></>}</div>
     </div>
-    <C.ErrorBox error={request.error || error} />{notice && <p className="sm-notice" role="status">{notice}</p>}
+    <C.ErrorBox error={request.error || filterError} /><C.ErrorBox error={transferError} />{notice && <p className="sm-notice" role="status">{notice}</p>}
     {selection && data && !selected && <p className="sm-notice" role="status">这一页里找不到原先选中的记录，没有自动换成别的记录。请重新选择。<C.Button icon="x" onClick={() => setSelected(null)}>清除原选择</C.Button></p>}
-    {kind === 'backups' && sharedReason && !command.storageError && <p className="sm-note" role="status">{sharedReason}</p>}
+    {kind === 'backups' && sharedReason && <p className="sm-note" role="status">{sharedReason}</p>}
     {request.loading && <p className="sm-note" role="status">正在读取{kind === 'logs' ? '日志' : '备份清单'}…</p>}
     {data && <><Sources data={data} kind={kind} /><div className="sm-meta">{WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(payload.meta.as_of))}</div>
       {data.rows.length ? <div className="wb-table-shell wb-table-frame" data-sticky-head="true" data-sticky-actions="true"><table className={'wb-table sm-table sm-record-table sm-' + kind + '-table'}>
         <caption className="wb-visually-hidden">{kind === 'logs' ? '已读取的运行日志与操作记录' : '备份文件及恢复、清理事件'}</caption>
         <thead><tr><th scope="col" className="wb-col-key">时间</th><th scope="col">类型</th><th scope="col">状态</th>{kind === 'logs' && <th scope="col">级别</th>}<th scope="col">{kind === 'logs' ? '摘要 / 来源' : '文件'}</th>{kind === 'backups' && <th scope="col">大小</th>}<th scope="col" className="wb-col-actions">详情</th></tr></thead>
         {/* 键盘停靠点只留行尾的「详情」按钮；整行仍可用鼠标点开。 */}
-        <tbody>{data.rows.map(row => <tr key={row.key} className="sm-record-row" data-record-kind={row.record_kind} onClick={() => setSelected(row)}>
+        <tbody>{data.rows.map(row => <tr key={row.key} className="sm-record-row" data-record-kind={row.record_kind} onClick={() => { command.clearOutcome(); setSelected(row); }}>
           <td className="wb-col-key"><time className="sm-time">{row.time ? WorkbenchFormat.dateTime(row.time) : '时间未识别'}</time></td><td>{types[row.type]}</td>
           <td><span className="sm-status sm-tone-neutral">{kind === 'logs' ? '已记录' : states[row.status]}</span></td>{kind === 'logs' && <td><span className={'sm-level sm-level-' + row.level}>{levelText(row.level)}</span></td>}
           <td><div className="sm-summary"><strong className="sm-summary-title">{row.summary}</strong>{kind === 'logs' && <small>{sourceText(row.file)}{row.content_truncated ? ' · 详情已截断' : ''}</small>}</div></td>
           {kind === 'backups' && <td className="sm-col-size">{row.record_kind === 'backup_file' ? WorkbenchFormat.number(row.size_bytes / 1024, { digits: 1 }) + ' KB' : '事件记录'}</td>}
-          <td className="wb-col-actions"><C.Button icon="chevron-right" className="mini" aria-label={'查看详情 ' + row.summary} aria-expanded={!!selected && selected.key === row.key} onClick={event => { event.stopPropagation(); setSelected(row); }} /></td>
+          <td className="wb-col-actions"><C.Button icon="chevron-right" className="mini" aria-label={'查看详情 ' + row.summary} aria-expanded={!!selected && selected.key === row.key} onClick={event => { event.stopPropagation(); command.clearOutcome(); setSelected(row); }} /></td>
         </tr>)}</tbody></table></div> : <EmptyState kind={hasFilter ? 'filtered' : 'empty'} title="当前筛选下暂无记录" hint={kind === 'logs' ? '只看已读取的那段日志；来源缺失和读取失败另行列出。' : '只看已读取的备份文件、恢复事件和清理记录。'} action={hasFilter ? <C.Button onClick={() => { setDraft({ ...emptyFilters }); apply(emptyFilters); }}>清除筛选</C.Button> : undefined} />}</>}
     <div className="sm-pager"><Pager page={data ? data.page : { number: page, size: pageSize }} sizes={[10, 25, 50]} unit="条" onSize={onPageSize} onPage={changePage} disabled={!data} busy={request.loading} label="" sizeLabel="每页数量" /></div>
-    {selected && <Detail key={selected.key} row={selected} kind={kind} data={data} reason={writeReason} sharedReason={sharedReason} onAction={ask} onDownload={downloadBackup} downloadBusy={downloadBusy} onClose={() => setSelected(null)} />}
+    {selected && <Detail key={selected.key} row={selected} kind={kind} data={data} reason={writeReason} sharedReason={sharedReason} staleReason={staleReason} onAction={ask} onDownload={downloadBackup} downloadBusy={downloadBusy} downloadDisabled={transferStale} onClose={() => setSelected(null)} />}
     {confirm && <C.Confirm {...confirm} reason={writeReason || A.blocked(data, confirm.action)} onClose={() => setConfirm(null)} onConfirm={() => {
       // 有原因时确认按钮已被同一个 reason 禁用，这里不会带着原因进来。
       const { action, row } = confirm;
-      setConfirm(null); command.execute(action, row ? row.write_context.write_token : data.create_context.write_token, row ? { backup_ref: row.backup_ref } : {}, row ? { filename: row.filename } : null);
+      setConfirm(null); command.execute(action, tokenOf(row), row ? { backup_ref: row.backup_ref } : {}, row ? { filename: row.filename } : null);
     }} />}
   </section>;
 }

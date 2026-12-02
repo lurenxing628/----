@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 from core.models.enums import DASHBOARD_ITEM_CATEGORY_VALUES
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 
 # 全库计数上限：齐套视图的批次、外协登记对应的值班台条目、已存的处置记录、外协评估缺口与观察。外协那几项来自
@@ -97,7 +98,7 @@ class DashboardAnalysisQuery:
 
 def page(items, number, size, sort):
     total = len(items)
-    pages = max(1, (total + size - 1) // size)
+    pages = page_count(total, size)
     if number > pages:
         raise WorkbenchCommandRejected("invalid_input", "页码超出原读取范围，未跳回第一页。", 400)
     return items[(number - 1) * size:number * size], {

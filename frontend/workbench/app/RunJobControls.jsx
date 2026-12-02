@@ -15,15 +15,15 @@ function Progress({ run }) {
     return () => clearInterval(timer);
   }, [run.run_ref, run.finished_at]);
   // 统一搜索不报告候选计数进度，计算中只显示不确定进度条。
-  const computing = !A.terminal(run) && !run.recovery_required;
+  const computing = !A.terminal(run);
   return <div className="rj-progress" data-run-progress><p><strong>{RunPresentation.stage(run)}</strong><span>{run.started_at ? '处理用时' : run.finished_at ? '提交后用时' : '已等待'} {RunPresentation.elapsed(run, now)}</span></p>
     {computing && <div className="rj-bar rj-bar-indeterminate" role="progressbar" aria-label="排产计算进度" aria-valuemin={0} aria-valuemax={100} aria-valuetext="正在计算，进度未知">
       <i className="rj-bar-fill" /></div>}
   </div>;
 }
 function Status({ run }) {
-  return <span className={'pill ' + (run.state === 'complete' ? 'ok' : ['failed', 'partial', 'interrupted'].includes(run.state) ? 'warn' : 'off')} data-run-state={run.state} data-run-stage={run.stage}>
-    <span className="dot" />{run.recovery_required ? '等待核对排产记录' : WorkbenchTerms.run_status(run.state)}</span>;
+  return <span className={'pill ' + (run.state === 'complete' ? 'ok' : ['failed', 'partial', 'interrupted'].includes(run.state) ? 'warn' : 'off')} data-run-state={run.state}>
+    <span className="dot" />{WorkbenchTerms.run_status(run.state)}</span>;
 }
 // 不重排时段：本次没填时按交付设置，有同一次排产检查的结果就把推算出的时段一并写出来。
 function holdText(value, effective) {
@@ -58,77 +58,99 @@ function Reasons({ rows }) {
 function BatchNames({ rows }) {
   const [page, setPage] = React.useState(1), pages = Math.max(1, Math.ceil(rows.length / 20));
   return <div className="rj-batch-names"><ol start={(page - 1) * 20 + 1}>{rows.slice((page - 1) * 20, page * 20).map(row => <li key={row.batch_ref}>
-    <strong>{row.batch_id || '批次名称未保存'}</strong>{(row.part_no || row.part_label) && <span>{[row.part_no, row.part_label].filter(Boolean).join(' · ')}</span>}
+    <strong>{row.batch_id}</strong><span>{row.part_no} · {row.part_label}</span>
   </li>)}</ol>{rows.length > 20 && <Pager page={page} pages={pages} total={rows.length} size={20} unit="批" label="批次" onPage={setPage} />}</div>;
 }
 function BusinessScope({ value }) {
-  return <dl className="rj-business-scope"><div><dt>本次范围</dt><dd>{value.batch_count === null ? '批次数未保存' : value.batch_count + ' 批'} · {value.operation_count === null ? '工序数未保存' : value.operation_count + ' 道工序'}</dd></div>
-    <div><dt>排产日期</dt><dd>{value.start_date && value.end_date ? WorkbenchFormat.date(value.start_date) + ' 至 ' + WorkbenchFormat.date(value.end_date) : '日期范围未保存'}</dd></div>
-    {value.run_options ? <RunOptions value={value.run_options} /> : <div><dt>排产目标</dt><dd>{value.objective_label || '目标说明未保存'}</dd></div>}</dl>;
+  return <dl className="rj-business-scope"><div><dt>本次范围</dt><dd>{value.batch_count} 批 · {value.operation_count} 道工序</dd></div>
+    <div><dt>排产日期</dt><dd>{WorkbenchFormat.date(value.start_date)} 至 {WorkbenchFormat.date(value.end_date)}</dd></div>
+    <RunOptions value={value.run_options} /></dl>;
 }
-function Budget({ value, disabled, onChange, onEditing }) {
+function Budget({ value, disabled, hasPreview, unconfirmed, onChange, onEditing }) {
   const modeFor = value => value === 10 ? '10' : value === 30 ? '30' : 'custom';
   const [mode, setMode] = React.useState(() => modeFor(value)), [draft, setDraft] = React.useState(String(value)), [error, setError] = React.useState('');
-  React.useEffect(() => { setMode(modeFor(value)); setDraft(String(value)); setError(''); onEditing(false); }, [value]);
-  function commit() {
-    const next = /^\d+$/.test(draft.trim()) ? Number(draft.trim()) : null;
+  const intentSeq = React.useRef(0), mounted = React.useRef(true), inFlightDraft = React.useRef(null), prevValue = React.useRef(value);
+  React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; intentSeq.current++; }; }, []);
+  React.useEffect(() => {
+    if (prevValue.current === value) return;
+    prevValue.current = value;
+    inFlightDraft.current = null; setMode(modeFor(value)); setDraft(String(value)); setError(''); onEditing(false);
+  }, [value]);
+  async function commit() {
+    const trimmed = draft.trim();
+    if (inFlightDraft.current !== null && inFlightDraft.current === trimmed) return;
+    const seq = ++intentSeq.current;
+    const next = /^\d+$/.test(trimmed) ? Number(trimmed) : null;
     if (!RunGenerationContract.budget(next)) { setError('请输入至少 1 秒的整数。'); onEditing(true); return; }
-    setError(''); onEditing(false);
-    if (next !== value) onChange(next);
+    setError('');
+    if ((hasPreview || unconfirmed) && next === value) { onEditing(false); return; }
+    inFlightDraft.current = trimmed;
+    try {
+      const accepted = await onChange(next);
+      if (!mounted.current || intentSeq.current !== seq) return;
+      if (accepted === false) { setMode(modeFor(value)); setDraft(String(value)); onEditing(false); }
+      else if (accepted !== null) onEditing(false);
+    } finally {
+      if (intentSeq.current === seq) inFlightDraft.current = null;
+    }
   }
-  return <div className="rj-tools"><label>计算时间<select aria-label="计算时间" value={mode} disabled={disabled} onChange={event => {
-    const next = event.target.value; setMode(next); setError('');
-    if (next === 'custom') { setDraft(''); onEditing(true); }
-    else { onEditing(false); onChange(Number(next)); }
+  return <div className="rj-tools"><label>计算时间<select aria-label="计算时间" value={mode} disabled={disabled} onChange={async event => {
+    const seq = ++intentSeq.current;
+    inFlightDraft.current = null;
+    const next = event.target.value; setError('');
+    if (next === 'custom') { setMode(next); setDraft(''); onEditing(true); return; }
+    setMode(next); setDraft(next);
+    if ((hasPreview || unconfirmed) && Number(next) === value) { onEditing(false); return; }
+    const accepted = await onChange(Number(next));
+    if (!mounted.current || intentSeq.current !== seq) return;
+    if (accepted === false) { setMode(modeFor(value)); setDraft(String(value)); onEditing(false); }
+    else if (accepted !== null) { setMode(next); onEditing(false); }
   }}><option value="10">常规 · 10 秒</option><option value="30">深入 · 30 秒</option><option value="custom">自定义秒数</option></select></label>
     {mode === 'custom' && <label>自定义秒数<input type="text" inputMode="numeric" aria-label="自定义计算秒数" value={draft} disabled={disabled}
-      onChange={event => { setDraft(event.target.value); setError(''); onEditing(true); }} onBlur={commit}
+      onChange={event => { intentSeq.current++; inFlightDraft.current = null; setDraft(event.target.value); setError(''); onEditing(true); }} onBlur={commit}
       onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commit(); } }} /></label>}
     {error && <span role="alert">{error}</span>}</div>;
 }
-function Confirmation({ preview, preflight, effective, batches = [], operationCount, timeBudget, onBudgetChange, busy, submitting = false, error, onConfirm, onClose, onRetry }) {
-  const checked = preflight || preview, [page, setPage] = React.useState(1), [editingBudget, setEditingBudget] = React.useState(false), values = checked.normalized_input.batch_refs, pages = Math.max(1, Math.ceil(values.length / 20));
-  const labels = new Map(batches.map(row => [row.batch_ref, row])), warnings = preview ? preview.warnings : checked.warnings;
-  return <Modal title="确认本次候选排产" icon="play" onClose={onClose} locked={submitting} footer={<>
-    <Button onClick={onClose} disabled={submitting}>取消</Button>
-    {!preview && !busy && onRetry && <Button icon="refresh-cw" disabled={editingBudget} onClick={onRetry}>重新核对</Button>}
-    <Button icon="play" className="btn primary" busy={busy} disabled={!preview || editingBudget} onClick={onConfirm}>确认开始排产</Button></>}>
-    <div className="modal-body run-job-panel rj-confirm"><Scope preview={checked} effective={effective} operationCount={operationCount} timeBudget={timeBudget} />
-      {checked.run_options && <Budget value={timeBudget} disabled={submitting} onChange={onBudgetChange} onEditing={setEditingBudget} />}
-      {checked.run_options && <p className="rj-muted">预算用于一次共同优化；结果有 1—3 份，实际相同方案会合并。{checked.run_options.algo_mode === 'greedy' && '快速计算可能得到一份方案。'}</p>}
+function Confirmation({ preview, preflight, effective, batches, operationCount, timeBudget, onBudgetChange, onEditingBudget, guardOwner, busy, submitting, unconfirmed, error, onConfirm, onReplay, onClose, onRetry }) {
+  const [page, setPage] = React.useState(1), [editingBudget, setEditingBudget] = React.useState(false), values = preflight.normalized_input.batch_refs, pages = Math.max(1, Math.ceil(values.length / 20));
+  const labels = new Map(batches.map(row => [row.batch_ref, row])), warnings = preview ? preview.warnings : preflight.warnings;
+  const updateEditing = next => { setEditingBudget(next); onEditingBudget(next); };
+  return <Modal title="确认本次候选排产" icon="play" onClose={onClose} guardOwner={guardOwner} locked={submitting} footer={<>
+    <Button onClick={() => onClose()} disabled={submitting}>取消</Button>
+    {(!preview || unconfirmed) && !busy && <Button icon="refresh-cw" disabled={editingBudget} onClick={onRetry}>重新核对</Button>}
+    <Button icon="play" className="btn primary" busy={busy} disabled={!unconfirmed && (!preview || editingBudget)} onClick={unconfirmed ? onReplay : onConfirm}>确认开始排产</Button></>}>
+    <div className="modal-body run-job-panel rj-confirm"><Scope preview={preflight} effective={effective} operationCount={operationCount} timeBudget={timeBudget} />
+      <Budget value={timeBudget} hasPreview={Boolean(preview) && !unconfirmed} unconfirmed={unconfirmed} disabled={submitting || (unconfirmed && busy)} onChange={onBudgetChange} onEditing={updateEditing} />
+      <p className="rj-muted">预算用于一次共同优化；结果有 1—3 份，实际相同方案会合并。{preflight.run_options.algo_mode === 'greedy' && '快速计算可能得到一份方案。'}</p>
       {busy && !submitting && <p role="status">正在按本次预算重新检查并核对排产条件。</p>}
       <WorkbenchError error={error} />
+      {unconfirmed && !busy && <Button icon="refresh-cw" className="btn primary" onClick={onReplay}>重试核对上次结果</Button>}
       <p className="rj-muted">计算完成后可比较候选方案，再选择是否采用为正式计划。</p>
       <h3>本次选中的批次</h3><ol className="rj-confirm-batches" start={(page - 1) * 20 + 1}>
-        {values.slice((page - 1) * 20, page * 20).map(value => { const row = labels.get(value); return <li key={value}>{row ? row.batch_id : '批次名称未记录，请返回排产检查核对。'}</li>; })}</ol>
+        {values.slice((page - 1) * 20, page * 20).map(value => <li key={value}>{labels.get(value).batch_id}</li>)}</ol>
       {values.length > 20 && <Pager page={page} pages={pages} total={values.length} size={20} unit="批" label="批次" onPage={setPage} />}
       {!!warnings.length && <Reasons rows={warnings} />}</div>
   </Modal>;
 }
-function Record({ run, paused, retryPaused, retryHint = '可点「查询结果」再次核对原记录。', lastChecked, resolution, checking, verified, actions, navigation, title = '本次排产', onNavigate }) {
-  const replaced = resolution === 'context_replaced';
-  const queryLabel = checking ? '正在查询结果' : replaced ? '数据库已恢复' : resolution === 'lookup_failed' ? '查询失败' : '暂未查到这次排产记录';
+function Record({ run, paused, retryPaused, checking, verified, actions, navigation, onNavigate }) {
+  const queryLabel = checking ? '正在读取排产记录' : '暂未读到这次排产记录';
   const saved = run && run.result_persisted;
-  return <section aria-label="本次排产记录" className="rj-record"><div className="rj-heading rj-business-heading"><h2>{title}</h2>{run ? <Status run={run} /> : <span role="status" data-query-state={checking ? 'querying' : resolution}>{queryLabel}</span>}
+  return <section aria-label="本次排产记录" className="rj-record"><div className="rj-heading rj-business-heading"><h2>本次排产</h2>{run ? <Status run={run} /> : <span role="status" data-query-state={checking ? 'querying' : 'idle'}>{queryLabel}</span>}
     <div className="rj-business-actions">{navigation}{actions}</div></div>
-    {replaced && <p className="rj-muted" role="status">数据库已恢复，上次排产结果不在当前数据中。请重新检查当前批次后开始排产。</p>}
-    {run && !verified && <p className="rj-muted">下面是上次查到的结果，这次查询还没确认。</p>}
+    {run && !verified && <p className="rj-muted">下面是上次读到的结果，这次刷新还没完成。</p>}
     {run && <><BusinessScope value={run.scope_summary} /><Progress run={run} />
       {saved && <p className="rj-muted">本次保存 {run.candidates.length} 份方案。</p>}
-      {run.recovery_required && <p className="rj-notice">正在核对上次的排产记录，结果还没确认，没有重新计算。</p>}
       {run.error && <div className="rj-notice" role="alert">{run.error.message}</div>}
       <div className="rj-tools">{saved && <Button icon="chart" disabled={!verified} onClick={() => onNavigate('run', { run_ref: run.run_ref })}>查看本次排产结果</Button>}
         {A.terminal(run) && !saved && <Button icon="arrow-left" onClick={() => onNavigate('run', {})}>返回排产检查</Button>}</div>
       <details className="rj-record-details"><summary>排产记录详情</summary><dl className="rj-scope">
         {[['提交时间', run.accepted_at], ['开始处理', run.started_at], ['结束时间', run.finished_at]].filter(([, value]) => value).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{WorkbenchFormat.dateTime(value, { seconds: true, fractions: true })}</dd></div>)}
-        <div><dt>保存的目标</dt><dd>{run.scope_summary.objective_label || run.scope_summary.objective || '未保存'}</dd></div>
-      </dl>{run.scope_summary.batches.length > 0 && <BatchNames rows={run.scope_summary.batches} />}
-        {run.scope_summary.data_gaps.map((row, index) => <p className="rj-muted" key={index}>{row.message}</p>)}
-        {lastChecked && <p className="rj-muted">最近查询：{WorkbenchFormat.instant(new Date(lastChecked).toISOString(), { seconds: true })}</p>}
+        <div><dt>保存的目标</dt><dd>{run.scope_summary.objective_label}</dd></div>
+      </dl><BatchNames rows={run.scope_summary.batches} />
       </details></>}
-    {!replaced && <p className="rj-muted rj-query-summary" role="status">
-      {retryPaused ? <span>已暂停自动查询。{retryHint}</span> : !A.terminal(run) && <span>{paused ? '页面已切走，返回后继续查询。' : checking ? '正在读取排产记录。' : '等待下次查询。'}</span>}
-    </p>}
+    <p className="rj-muted rj-query-summary" role="status">
+      {retryPaused ? <span>已暂停自动查询。请点「刷新本次排产」再次核对。</span> : !A.terminal(run) && <span>{paused ? '页面已切走，返回后继续查询。' : checking ? '正在读取排产记录。' : '等待下次查询。'}</span>}
+    </p>
   </section>;
 }
 const RunJobControls = { Button, Confirmation, Scope, Reasons, Record };

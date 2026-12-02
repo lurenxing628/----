@@ -1,5 +1,5 @@
 import APSWorkPeriods from './WorkPeriods.js';
-import { failure, isDate } from './shared/contract/kit.js';
+import { failure, isDate, sameNumText, sameTrimText, isBlankPySpace, hasSurroundingPySpace, samePeriods, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 
 const names = { machine_group: '设备组', shift_profile: '班次档' };
 function draft(entity) {
@@ -34,14 +34,6 @@ function patternErrors(pattern) {
   });
   return errors;
 }
-function samePeriods(a, b) {
-  if (a === b) return true;
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  return a.every((p, i) => {
-    const q = b[i];
-    return p === q || Boolean(p && q && p.start === q.start && p.end === q.end && p.day_offset === q.day_offset);
-  });
-}
 function samePattern(a, b) {
   if (a === b) return true;
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
@@ -57,23 +49,40 @@ function isDirty(kind, current, baseline) {
   if (current === baseline) return false;
   if (!current || !baseline) return true;
   if (current.business_code !== baseline.business_code
-      || current.label !== baseline.label
+      || !sameTrimText(current.label, baseline.label)
       || current.status !== baseline.status
-      || current.remark !== baseline.remark) return true;
+      || !sameTrimText(current.remark, baseline.remark)) return true;
   if (kind !== 'shift_profile') return false;
   if (current.anchor_date !== baseline.anchor_date
-      || current.cycle_days !== baseline.cycle_days) return true;
+      || !sameNumText(current.cycle_days, baseline.cycle_days)) return true;
   return !samePattern(current.pattern, baseline.pattern);
+}
+function reconcile(kind, current, original, after) {
+  const fresh = draft(after);
+  const specs = [
+    { key: 'business_code', label: '编号', kind: 'exact', writable: !after },
+    { key: 'label', label: '名称', kind: 'trim' },
+    { key: 'status', label: '状态', kind: 'exact' },
+    { key: 'remark', label: '备注', kind: 'trim' },
+    ...(kind === 'shift_profile' ? [{
+      keys: ['anchor_date', 'cycle_days', 'pattern'],
+      label: '轮换周期与逐日规则',
+      same: (a, b) => a.anchor_date === b.anchor_date && sameNumText(a.cycle_days, b.cycle_days) && samePattern(a.pattern, b.pattern)
+    }] : [])
+  ];
+  const merged = reconcileDraft(current, original, fresh, specs);
+  return { ...merged, baseline: fresh, notice: reconcileNotice(merged) };
 }
 function input(kind, value, original) {
   if (!names[kind]) throw failure('不支持这类基础资料。');
   const creating = !original, baseFields = original ? original.fields : {}, result = {}, fields = {}, errors = [];
   const bad = (path, message) => errors.push({ path, message });
   if (creating) {
-    result.business_code = value.business_code.trim();
-    if (!result.business_code) bad('business_code', '请填写编号。');
+    result.business_code = value.business_code;
+    if (isBlankPySpace(value.business_code)) bad('business_code', '请填写编号。');
+    else if (hasSurroundingPySpace(value.business_code)) bad('business_code', '编号不能有首尾空格，请重新输入。');
   }
-  if (creating || value.label !== original.label) {
+  if (creating || !sameTrimText(value.label, original.label)) {
     result.label = value.label.trim();
     if (!result.label) bad('label', '请填写名称。');
   }
@@ -82,10 +91,10 @@ function input(kind, value, original) {
     else fields.status = value.status;
   }
   const remark = value.remark.trim(), baseRemark = baseFields.remark == null ? '' : baseFields.remark;
-  if (creating ? remark : value.remark !== baseRemark) fields.remark = remark || null;
+  if (creating ? remark : !sameTrimText(value.remark, baseRemark)) fields.remark = remark || null;
   const baseAnchor = baseFields.anchor_date || '', baseCycle = baseFields.cycle_days == null ? '' : String(baseFields.cycle_days);
-  if (kind === 'shift_profile' && (creating || value.anchor_date !== baseAnchor || value.cycle_days !== baseCycle || !samePattern(value.pattern, baseFields.pattern))) {
-    const length = /^[0-9]+$/.test(value.cycle_days) ? Number(value.cycle_days) : null;
+  if (kind === 'shift_profile' && (creating || value.anchor_date !== baseAnchor || !sameNumText(value.cycle_days, baseCycle) || !samePattern(value.pattern, baseFields.pattern))) {
+    const length = /^[0-9]+$/.test(String(value.cycle_days).trim()) ? Number(String(value.cycle_days).trim()) : null;
     if (length === null) bad('fields.cycle_days', '请填写整数轮换天数。');
     if (!isDate(value.anchor_date)) bad('fields.anchor_date', '请填写有效的周期起始日期。');
     if (length !== value.pattern.length) bad('fields.pattern', '轮换天数与逐日规则不一致，请先确认调整。');
@@ -98,10 +107,9 @@ function input(kind, value, original) {
   return result;
 }
 function memberCount(kind, entity) {
-  const value = entity.relationships[kind === 'machine_group' ? 'machine_count' : 'operator_count'];
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  return entity.relationships[kind === 'machine_group' ? 'machine_count' : 'operator_count'];
 }
-const APSResourceCatalogModel = { names, draft, cycle, resized, samePattern, isDirty, input, memberCount };
+const APSResourceCatalogModel = { names, draft, cycle, resized, samePattern, isDirty, reconcile, input, memberCount };
 
-export { APSResourceCatalogModel, names, draft, cycle, resized, samePattern, isDirty, input, memberCount };
+export { APSResourceCatalogModel, names, draft, cycle, resized, samePattern, isDirty, reconcile, input, memberCount };
 export default APSResourceCatalogModel;

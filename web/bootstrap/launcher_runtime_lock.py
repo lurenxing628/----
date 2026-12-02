@@ -35,7 +35,6 @@ from .launcher_observability import launcher_log_warning
 from .launcher_paths import (
     db_scope_lock_path,
     resolve_runtime_state_dir,
-    resolve_runtime_state_dir_for_read,
     runtime_lock_path,
 )
 from .launcher_processes import pid_matches_contract, query_pid_state
@@ -55,8 +54,6 @@ def runtime_lock_mutation_guard(lock_path: str) -> Iterator[None]:
     try:
         guard = open_fixed_file_for_write_binary(lock_path + ".guard", append=True)
     except OSError as exc:
-        if isinstance(exc.__cause__, FileExistsError):
-            raise RuntimeLockError("另一启动或退出操作正在处理运行锁，请稍后重试。") from exc
         raise RuntimeLockError(f"打开运行锁保护文件失败：{exc}") from exc
     with guard:
         fd = guard.fileno()
@@ -360,10 +357,17 @@ def _release_lock_file(lock_path: str, *, state_dir: str, expected_payload: Dict
         return False
 
 
-def release_runtime_lock(runtime_dir_or_state_dir: str, *, expected_payload: Dict[str, Any]) -> bool:
+def release_runtime_lock(state_dir: str, *, expected_payload: Dict[str, Any]) -> bool:
     """释放原 claim 的壳锁；claim 带 db_lock 时再按其中记录的锁路径释放数据库锁，两把锁都会尝试。"""
-    state_dir = resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir)
-    shell_released = _release_lock_file(runtime_lock_path(state_dir), state_dir=state_dir, expected_payload=expected_payload)
+    resolved_state_dir = (
+        expected_payload["state_dir"] if "state_dir" in expected_payload else os.path.abspath(state_dir)
+    )
+    shell_lock_path = (
+        expected_payload["path"] if "path" in expected_payload else runtime_lock_path(resolved_state_dir)
+    )
+    shell_released = _release_lock_file(
+        shell_lock_path, state_dir=resolved_state_dir, expected_payload=expected_payload
+    )
     # acquire 的 claim 总带 db_lock；停止清理找不到可核对的数据库锁时，claim 只有壳锁。
     if "db_lock" not in expected_payload:
         return shell_released

@@ -10,7 +10,7 @@ tails and overlapping policies are resolved by CalendarEngine before accumulatio
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.errors import ValidationError
@@ -76,8 +76,13 @@ class WorkingHoursPrefix:
         return -self._backward[distance]
 
     def microseconds_until(self, instant: datetime) -> int:
-        """Signed working microseconds from the anchor up to ``instant``."""
+        """Signed working microseconds from the anchor up to ``instant``.
+
+        A day's windows start at or after its midnight, so a midnight instant needs none of that day's windows.
+        """
         day = instant.date()
+        if instant.time() == time.min:
+            return self.cumulative_microseconds(day)
         return self.cumulative_microseconds(day) + sum(
             _clip_window_microseconds(window, instant) for window in self.window(day)
         )

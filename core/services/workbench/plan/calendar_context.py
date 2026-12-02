@@ -1,48 +1,28 @@
-"""Shared selected-plan admission and public resource identities."""
+"""The selected plan range that calendar and occupancy projections share, and public resource identities.
+
+``PlanReadContext.calendar_selection`` builds the range once per read scope from admitted endpoints."""
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Any, Dict, List, Tuple
 
-from core.services.capacity.plan_calendar_intervals import instant
-from core.shared.local_datetime import us_to_datetime
+from core.shared.local_datetime import LocalWindow
 
 
 @dataclass(frozen=True)
 class SelectedPlanContext:
+    """``window`` 是请求时间窗，没给时是计划完整跨度。"""
+
     rows: List[Dict[str, Any]]
-    start: datetime
-    end: datetime
+    window: LocalWindow
     time_scope: Dict[str, Any]
 
     @property
     def calendar_days(self) -> Tuple[date, date, int]:
-        first = self.start.date()
-        if first > date.min:
-            first -= timedelta(days=1)
-        last = (
-            self.end.date()
-            if self.start == self.end
-            else (self.end - timedelta(microseconds=1)).date()
-        )
-        for row in self.rows:
-            if row["is_point_event"]:
-                last = max(last, us_to_datetime(row["start_us"]).date())
+        """起点前一天（夜班可能从前一天延续进来）到范围最后一刻所在日；计划跨度止于点事件时含终点那一天。"""
+        first = self.window.start.date() - timedelta(days=1)
+        last = self.window.last_date
         return first, last, (last - first).days + 1
-
-
-def selected_context(scope, rows, plan_span):
-    time_scope = scope.time_scope(plan_span)
-    start, end = instant(time_scope["range_start"]), instant(time_scope["range_end"])
-    return SelectedPlanContext(rows, start, end, time_scope)
-
-
-def resource_ids(rows, kind):
-    return sorted({
-        str(row[kind + "_id"])
-        for row in rows
-        if row["source"] == "internal" and row[kind + "_id"] not in (None, "")
-    })
 
 
 def public_resource(kind, key, identities, raw):

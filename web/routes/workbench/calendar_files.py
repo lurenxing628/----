@@ -11,7 +11,6 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.content import content_text
 from core.models.workbench_calendar_file import (
     INSTRUCTIONS,
-    TEMPLATE_VERSION,
     calendar_kind,
     public_columns,
 )
@@ -21,8 +20,8 @@ from core.models.workbench_table_descriptor import FILE_FORMATS
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.file_writer import check_capacity
 from core.services.workbench.facts.source_revisions import (
-    CALENDAR_SOURCE_KEYS,
-    OPERATOR_CALENDAR_SOURCE_KEYS,
+    CALENDAR_EXPORT_SOURCE_KEYS,
+    OPERATOR_CALENDAR_EXPORT_SOURCE_KEYS,
     read_source_revisions,
 )
 from core.services.workbench.resource.calendar_files.file_writer import write_calendar_file
@@ -37,13 +36,21 @@ from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
 
 from .api_responses import api_endpoint
-from .read_context import bind_read_snapshot, current_snapshot_time, read_snapshot_time, rebind_read_snapshot
+from .read_context import (
+    bind_read_snapshot,
+    current_snapshot_time,
+    fact_value,
+    read_snapshot_time,
+    rebind_bound_facts,
+    rebind_read_snapshot,
+    resolve_read_snapshot,
+    unbound_snapshot,
+)
 from .request_json import opaque_ref, preview_confirm_body
 from .resource_action_context import (
     BODY,
     CONFIRM_MISMATCH_MESSAGE,
     EXPIRED_MESSAGE,
-    EXPORT_SCOPE,
     IMPORT_MISMATCH_MESSAGE,
     PREVIEW_SCOPE,
     STALE_REF_MESSAGE,
@@ -52,11 +59,11 @@ from .resource_action_context import (
     issue_file_preview,
     json_body,
     read_endpoint,
-    resolve_context,
-    retain_context,
+    resolve_export,
+    retain_export,
     upload_body,
 )
-from .write_context import resolve_action_preview
+from .write_context import admit_action_preview
 
 BASE = "/api/workbench/v1/calendar-files"
 
@@ -92,11 +99,8 @@ def calendar_import_preview(kind):
     as_of = current_snapshot_time()
     service = _service(kind)
     preview = service.preview_import(content, file_format=fmt, mode=mode)
-    data = issue_file_preview(preview, columns=public_columns(kind),
-                              instructions=INSTRUCTIONS[kind], template_version=TEMPLATE_VERSION)
-    snapshot = bind_read_snapshot({"kind": kind, "operation": kind + ".import", "preview_ref": data["preview_ref"]},
-                                  _source_revisions(kind), as_of=as_of)
-    return query_success(data, snapshot, preview.as_dict()["notices"])
+    data = issue_file_preview(preview, columns=public_columns(kind), instructions=INSTRUCTIONS[kind])
+    return query_success(data, unbound_snapshot(as_of), preview.as_dict()["notices"])
 
 
 @api_endpoint
@@ -105,15 +109,24 @@ def calendar_import_confirm(kind):
     body = preview_confirm_body(BODY, stale_ref=STALE_REF_MESSAGE, mismatch=CONFIRM_MISMATCH_MESSAGE)
     ref, operation = body["input"]["preview_ref"], kind + ".import"
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action=operation, context_ref=ref, normalized_input={"preview_ref": ref},
-        guard=lambda: resolve_action_preview(PREVIEW_SCOPE, ref, operation, body["write_token"],
-                                             expired_message=EXPIRED_MESSAGE, mismatch_message=IMPORT_MISMATCH_MESSAGE),
-        mutate=lambda preview: _service(kind).confirm_import(preview))
+        request_key=body["request_key"],
+        action=operation,
+        context_ref=ref,
+        normalized_input={"preview_ref": ref},
+        admit_ticket=lambda: admit_action_preview(
+            PREVIEW_SCOPE, ref, operation, body["write_token"],
+            expired_message=EXPIRED_MESSAGE, mismatch_message=IMPORT_MISMATCH_MESSAGE,
+        ),
+        guard=lambda ticket: ticket.confirm_live(),
+        mutate=lambda preview: _service(kind).confirm_import(preview),
+    )
     return json_response(outcome)
 
 
 def _source_revisions(kind):
-    return read_source_revisions(g.db, OPERATOR_CALENDAR_SOURCE_KEYS if kind == OPERATOR_KIND else CALENDAR_SOURCE_KEYS)
+    return read_source_revisions(
+        g.db, OPERATOR_CALENDAR_EXPORT_SOURCE_KEYS if kind == OPERATOR_KIND else CALENDAR_EXPORT_SOURCE_KEYS
+    )
 
 
 @read_endpoint
@@ -127,16 +140,19 @@ def calendar_export_preview(kind):
     query_scope = {"kind": kind, **arguments}
     as_of, read_binding = read_snapshot_time(provided)
     with TransactionManager(g.db).transaction():
+        revisions = _source_revisions(kind)
+        if provided is not None:
+            snapshot = rebind_read_snapshot(query_scope, revisions, provided, binding=read_binding)
         if isinstance(service, WorkbenchOperatorCalendarFileService):
             codes = service.export_codes(arguments.get("selected_refs"))
-            snapshot = bind_read_snapshot(query_scope, _source_revisions(kind), provided, as_of=as_of, binding=read_binding)
             count = service.preview_export(start_date=start_date, end_date=end_date, codes=codes)
         else:
-            snapshot = bind_read_snapshot(query_scope, _source_revisions(kind), provided, as_of=as_of, binding=read_binding)
             count = service.preview_export(start_date=start_date, end_date=end_date)
-        document = {"query_scope": query_scope, "snapshot_ref": snapshot["snapshot_ref"], "row_count": count}
-        ref, expires_at = retain_context(EXPORT_SCOPE, document, read_binding,
-                                         key=(kind, document["snapshot_ref"], content_text(arguments)))
+        if provided is None:
+            snapshot = bind_read_snapshot(query_scope, revisions, as_of=as_of)
+        # 凭据只记读票编号：读票由这次预检签发，或已核过它的范围；下载凭原读票解析到期并核事实。
+        document = {"arguments": arguments, "snapshot_ref": snapshot["snapshot_ref"], "row_count": count}
+        ref, expires_at = retain_export(kind, document, None, key=(document["snapshot_ref"], content_text(arguments)))
     return query_success({"export_ref": ref, "expires_at": expires_at, "range": arguments,
                           "row_count": count, "formats": FILE_FORMATS}, snapshot)
 
@@ -145,22 +161,19 @@ def calendar_export_preview(kind):
 def calendar_export(kind):
     calendar_kind(kind)
     fmt = download_args({"export_ref", "format"})
-    ref = opaque_ref(request.args["export_ref"], STALE_REF_MESSAGE)
-    binding, read_binding = resolve_context(EXPORT_SCOPE, ref, "snapshot_stale")
-    scope = binding["query_scope"]
-    if scope["kind"] != kind:
-        raise WorkbenchCommandRejected("snapshot_stale", "这次导出的编号属于另一类记录，没有开始下载。请刷新页面后重新点「导出」。")
+    document, _ = resolve_export(opaque_ref(request.args["export_ref"], STALE_REF_MESSAGE), kind)
+    # 读票的范围在预检时已核对：凭原读票解析到期，读事务里只核事实。
+    read_binding = resolve_read_snapshot(document["snapshot_ref"])
+    arguments = document["arguments"]
     service = _service(kind)
     with TransactionManager(g.db).transaction():
+        snapshot = rebind_bound_facts(fact_value(_source_revisions(kind)), document["snapshot_ref"], read_binding)
+        check_capacity(document["row_count"], fmt)
         if isinstance(service, WorkbenchOperatorCalendarFileService):
-            codes = service.export_codes(scope.get("selected_refs"))
-            snapshot = rebind_read_snapshot(scope, _source_revisions(kind), binding["snapshot_ref"], binding=read_binding)
-            check_capacity(binding["row_count"], fmt)
-            rows = service.export_rows(scope["start_date"], scope["end_date"], codes=codes)
+            codes = service.export_codes(arguments.get("selected_refs"))
+            rows = service.export_rows(arguments["start_date"], arguments["end_date"], codes=codes)
         else:
-            snapshot = rebind_read_snapshot(scope, _source_revisions(kind), binding["snapshot_ref"], binding=read_binding)
-            check_capacity(binding["row_count"], fmt)
-            rows = service.export_rows(start_date=scope["start_date"], end_date=scope["end_date"])
+            rows = service.export_rows(start_date=arguments["start_date"], end_date=arguments["end_date"])
     download = write_calendar_file(kind, rows, fmt)
     response = file_response(download)
     response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]

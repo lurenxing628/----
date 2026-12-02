@@ -65,6 +65,12 @@ class _WeekdayCalendar:
     def add_effective_hours(self, start, hours, priority=None, operator_id=None):
         return self.add_working_hours(start, hours)
 
+    def certified_slot_window(self, dt, *, priority=None, operator_id=None):
+        return None  # certifies no constant work window, so no busy block is ever skipped
+
+    def get_efficiency(self, dt, *, operator_id=None):
+        return 1.0
+
     def add_calendar_days(self, dt, days, machine_id=None, operator_id=None):
         return dt + timedelta(days=float(days))
 

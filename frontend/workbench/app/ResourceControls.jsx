@@ -56,9 +56,9 @@ function ErrorBox({ error, excludePaths = [] }) {
   return <WorkbenchError error={error} fields={fields} hideMessage={hideMessage} />;
 }
 // 带标签的输入框按 path 认领字段错误（resource-contract.fieldMessages）；没有 path 的字段不认领。
-function Field({ label, path, error, errors, required, full, hint, children }) {
+function Field({ label, path, error, required, full, hint, children }) {
   const generated = React.useId(), child = React.Children.only(children), id = child.props.id || generated;
-  const messages = path === undefined ? [] : C.fieldMessages(errors || C.fieldErrors(error), path);
+  const messages = path === undefined ? [] : C.fieldMessages(C.fieldErrors(error), path);
   const describedBy = [child.props['aria-describedby'], hint && id + '-hint', messages.length && id + '-error'].filter(Boolean).join(' ');
   return <div className={'field wb-field' + (full ? ' full' : '') + (messages.length ? ' err' : '')} data-field-path={path}>
     <label htmlFor={id}>{label}{required && <span className="req" aria-hidden="true">*</span>}</label>
@@ -208,7 +208,7 @@ function mountModal(entry) {
     syncModalFocus();
   };
 }
-function Modal({ title, icon, children, footer, onClose, locked, labelId, suspended, guardOwner, guardBypass = false }) {
+function Modal({ title, icon, children, footer, onClose, locked, labelId, suspended, guardOwner }) {
   // Capture during the first render, before this commit disables the launcher and moves focus back to the body.
   const ref = React.useRef(null), entry = React.useRef(null), parent = React.useContext(ModalFocusParent);
   if (!entry.current) entry.current = { origin: focusOrigin() };
@@ -218,7 +218,7 @@ function Modal({ title, icon, children, footer, onClose, locked, labelId, suspen
     if (closing.current || entry.current.locked || topModal() !== entry.current) return;
     closing.current = true;
     try {
-      if (guardOwner && !guardBypass) {
+      if (guardOwner) {
         if (!await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
       }
       if (!entry.current.locked) onClose({ guardConfirmed: true, guardOwner });
@@ -243,7 +243,7 @@ function Modal({ title, icon, children, footer, onClose, locked, labelId, suspen
       if (dismiss && canClose()) entry.current.close();
     }}><div className="modal lg" role="dialog" aria-modal={suspended ? undefined : true} aria-labelledby={labelId || id} ref={ref} tabIndex={-1}>
     <div className="modal-head"><span className="modal-ico"><Icon name={icon} /></span><div className="wb-modal-title"><div className="modal-h2" id={labelId || id}>{title}</div></div>
-      <span className="wb-modal-close"><Button className="modal-x" icon="x" aria-label="关闭" onClick={() => { if (canClose()) entry.current.close(); }} reason={locked ? '操作结果还没确认，请保留当前页面。' : ''} /></span></div>
+      <span className="wb-modal-close"><Button className="modal-x" icon="x" aria-label="关闭" onClick={() => { if (canClose()) entry.current.close(); }} reason={locked ? '正在处理中，请稍候。' : ''} /></span></div>
     {children}<div className="modal-f wb-actions wb-modal-footer">{footer}</div></div></div></ModalFocusParent.Provider>;
 }
 function relationLabels(entity, key) {
@@ -265,6 +265,7 @@ function Choice({ field, value, original, onChange, disabled, onCatalog, catalog
   const [search, setSearch] = React.useState(''), [query, setQuery] = React.useState('');
   const [page, setPage] = React.useState(1), [snapshot, setSnapshot] = React.useState(undefined);
   const [known, setKnown] = React.useState({});
+  const [catalogOverlay, setCatalogOverlay] = React.useState({});
   const id = React.useId();
   // 资源表单报 relationships.<键>，报工表单的实际设备 / 人员直接报 <键>。
   const rows = C.fieldErrors(error), messages = Array.from(new Set(C.fieldMessages(rows, 'relationships.' + field.key).concat(C.fieldMessages(rows, field.key))));
@@ -273,11 +274,12 @@ function Choice({ field, value, original, onChange, disabled, onCatalog, catalog
     const scope = { query, page, size: 50 };
     if (field.category) scope.category = field.category;
     if (snapshot) scope.snapshot_ref = snapshot;
-    return APSResourceAPI.forNamespace('resources').choices(field.kind, scope, signal);
+    return APSResourceAPI.forNamespace('resources').list(field.kind, scope, signal);
   }, [field.kind, field.category, query, page, snapshot]);
   const response = request.result;
   React.useEffect(() => {
     if (!response) return;
+    setCatalogOverlay({});
     setKnown(current => {
       const result = { ...current };
       response.data.entities.forEach(item => { result[item.ref] = item; }); return result;
@@ -288,16 +290,46 @@ function Choice({ field, value, original, onChange, disabled, onCatalog, catalog
   const originalByRef = React.useMemo(() => new Map(relationLabels(original, field.key).map(item => [item.ref, item])), [original, field.key]);
   const options = React.useMemo(() => {
     const rows = response ? response.data.entities : [];
-    const available = new Map(rows.map(item => [item.ref, item]));
+    const available = new Map();
+    rows.forEach(item => {
+      const patch = catalogOverlay[item.ref];
+      if (patch && patch.deleted) return;
+      available.set(item.ref, patch ? { ...item, ...patch } : item);
+    });
+    Object.values(catalogOverlay).forEach(patch => {
+      if (!patch.deleted && !available.has(patch.ref)) available.set(patch.ref, patch);
+    });
     selected.forEach(ref => {
+      if (catalogOverlay[ref] && catalogOverlay[ref].deleted) return;
       if (!available.has(ref)) {
         const old = originalByRef.get(ref);
         available.set(ref, known[ref] || { ref, label: old && old.label || '原关联（未在当前选项中）', status: 'missing', fields: {} });
       }
     });
     return Array.from(available.values());
-  }, [response, selected, originalByRef, known]);
+  }, [response, selected, originalByRef, known, catalogOverlay]);
   function selectable(item) { return (item.status === 'active' || field.kind === 'op_type' && item.status === null) && (!field.category || [field.category, 'both'].includes(item.fields.category)); }
+  // 目录维护只从单选的设备组、班次字段打开；changes 是这次维护里每条有回执的记录（至少一条）。
+  // known 记跨页已选项的名称；catalogOverlay 让未选的新建项在候选重读期间也能出现，并带上删除标记。
+  function applyCatalogChanges(changes) {
+    setKnown(current => {
+      const next = { ...current };
+      changes.forEach(item => {
+        if (item.deleted) delete next[item.ref];
+        else next[item.ref] = { ...(next[item.ref] || {}), ...item };
+      });
+      return next;
+    });
+    setCatalogOverlay(current => {
+      const next = { ...current };
+      changes.forEach(item => { next[item.ref] = item; });
+      return next;
+    });
+    const chosen = changes.find(item => item.ref === value);
+    if (chosen && (chosen.deleted || !selectable(chosen) && !originalByRef.has(value))) onChange('');
+    if (page === 1 && snapshot === undefined) request.reload();
+    else { setPage(1); setSnapshot(undefined); }
+  }
   function choose(ref, checked) {
     if (field.multiple) onChange(checked ? (selectedSet.has(ref) ? selected : selected.concat(ref)) : selected.filter(item => item !== ref));
     else onChange(ref);
@@ -329,7 +361,7 @@ function Choice({ field, value, original, onChange, disabled, onCatalog, catalog
     <ErrorBox error={request.error} />
     {request.error && <Button disabled={disabled} onClick={() => { if (page === 1 && snapshot === undefined) request.reload(); else { setPage(1); setSnapshot(undefined); } }}>刷新选项</Button>}
     {response && <Pager page={response.data.page} unit="项" label={field.label} disabled={disabled} onPage={changePage} />}
-    {field.catalog && <Button icon="plus" busy={catalogBusy} disabled={disabled} onClick={() => onCatalog(field, request.reload)}>维护{field.label}</Button>}
+    {field.catalog && <Button icon="plus" busy={catalogBusy} disabled={disabled} onClick={() => onCatalog(field, applyCatalogChanges)}>维护{field.label}</Button>}
   </div>;
 }
 // 列表基础件（EmptyState / Pager）和按钮、错误框放在同一层：Choice 用 Pager 翻页，Pager 又用 Button 画按钮，
@@ -355,14 +387,14 @@ function Pager({ page = 1, pages, total, size, sizes, unit = '项', onPage, onSi
   mode = 'pages', hasPrevious, hasNext, onPrevious, onNext, showPageSelect = false, showPageJump = false, jumpLabel = '跳转页码', jumpActionLabel = '跳转' }) {
   const data = page && typeof page === 'object' ? page : { number: page, pages, total, size };
   const number = data.number || 1, count = data.total == null ? total : data.total, perPage = data.size || size;
-  const pageCount = data.pages || pages || (Number.isFinite(count) && perPage ? Math.max(1, Math.ceil(count / perPage)) : undefined);
+  const pageCount = data.pages ?? pages;
   const [jump, setJump] = React.useState(String(number)), [jumpError, setJumpError] = React.useState(false);
   const jumpErrorId = React.useId();
   React.useEffect(() => { setJump(String(number)); setJumpError(false); }, [number]);
   if (!['pages', 'cursor'].includes(mode)) throw new TypeError('pager_mode_unknown: ' + mode);
   const locked = disabled || busy;
   const previous = mode === 'cursor' ? !!hasPrevious : number > 1;
-  const next = mode === 'cursor' ? !!hasNext : pageCount != null ? number < pageCount : !!hasNext;
+  const next = mode === 'cursor' ? !!hasNext : pageCount != null && number < pageCount;
   const previousAction = onPrevious || (onPage && (() => onPage(number - 1)));
   const nextAction = onNext || (onPage && (() => onPage(number + 1)));
   function goToPage() {

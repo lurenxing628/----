@@ -1,6 +1,6 @@
 """In-memory candidate computation. No worker admission, version allocation or publish."""
 
-from core.infrastructure.connection_guards import is_query_only
+from core.models.workbench_preflight import AdmittedRunInput
 from core.models.workbench_run_compute import CandidateRunComputation
 from core.services.scheduler.contracts.schedule_summary_types import SummaryBuildContext
 from core.services.scheduler.run.schedule_candidate_runner import run_candidate_comparison
@@ -13,32 +13,26 @@ from .candidate_adoption_constraints import (
     prepare_schedule_validation_context,
 )
 from .compute_validation import prepare_candidate_validation_context
-from .input import prepare_business_input, prepare_solver_input
+from .input import prepare_business_input, prepare_solver_input, select_scope
 from .input_runtime import prepare_solver_resources
 from .piece_adoption import prepare_piece_validation_context, validate_piece_candidate
 from .preflight_facts import PreflightFacts
 
 
-def compute_candidate_run(conn, normalized_input, execution_projections, *, capture, dispositions) -> CandidateRunComputation:
+def compute_candidate_run(
+    conn, run_input: AdmittedRunInput, execution_projections, *, capture, dispositions
+) -> CandidateRunComputation:
     """Compute actual candidate rows under one read snapshot; worker owns run lock.
 
-    capture is the worker's production facts capture; execution_projections and
-    dispositions are the already validated projections and the classification
-    archived by that run's admission.
+    capture is the worker's production facts capture; run_input is the run's admitted stored input; execution_projections
+    and dispositions are the already validated projections and the classification archived by that run's admission.
     """
     with PreflightFacts.open(conn, capture=capture) as facts:
         # The private continuation consumes this preparation in the same read snapshot.
-        business = prepare_business_input(conn, normalized_input, execution_projections, facts=facts,
+        business = prepare_business_input(conn, run_input, execution_projections, facts=facts,
+                                          selection=select_scope(facts, run_input.settings["batch_refs"]),
                                           admitted_dispositions=dispositions)
-        return _compute_in_read_snapshot(conn, business, _prepared_version(business))
-
-
-def _prepared_version(business):
-    # baseline_version is read straight from the captured ScheduleHistory rows; this is its only check.
-    version = business.baseline_version
-    if type(version) is not int or version < 0:
-        fail("invalid_version_context", "Version context must be an explicit non-negative integer.")
-    return version
+        return _compute_in_read_snapshot(conn, business)
 
 
 def _candidate_outcomes(conn, business, comparison, *, calendar, validation_context):
@@ -100,7 +94,6 @@ def _computation_state(business, comparison, outcomes):
 
 def _build_result_summary(
     business,
-    resources,
     comparison,
     *,
     version: int,
@@ -122,18 +115,15 @@ def _build_result_summary(
         algo_mode=adopted_plan.algo_mode,
         objective_name=adopted_plan.objective_name,
         time_budget_seconds=int(adopted_plan.time_budget_seconds),
-        best_score=adopted_plan.score,
         best_metrics=adopted_plan.metrics,
-        frozen_op_ids=business.seeds.frozen_op_ids,
         missing_internal_resource_op_ids=business.missing_internal_resource_op_ids,
         scheduled_op_ids=selected_payload.scheduled_op_ids,
-        freeze_meta=business.seeds.freeze_meta,
+        freeze=business.seeds.freeze,
         readiness_gate_enabled=business.readiness_gate_enabled,
-        algo_stats=adopted_plan.algo_stats,
+        fallback_counts=adopted_plan.fallback_counts,
         graph_analysis_public=adopted_plan.graph_analysis_public,
         graph_analysis_diagnostics=adopted_plan.graph_analysis_diagnostics,
         candidate_comparison_public=candidate_comparison_public_summary(comparison),
-        execution_snapshot_revision=business.execution_guard.execution_snapshot_revision,
         execution_snapshot_op_ids=list(business.execution_guard.execution_snapshot_op_ids),
         execution_snapshot_op_count=business.execution_guard.execution_snapshot_op_count,
         t0=business.t0,
@@ -141,10 +131,9 @@ def _build_result_summary(
     return build_result_summary(ctx=summary_ctx)
 
 
-def _compute_in_read_snapshot(conn, business, version):
-    """Private continuation after preparation in the current snapshot."""
-    if not conn.in_transaction or not is_query_only(conn):
-        fail("candidate_read_snapshot_lost", "Candidate computation requires its active read-only snapshot.")
+def _compute_in_read_snapshot(conn, business):
+    """Private continuation after preparation in the current snapshot. ``business.baseline_version`` is the
+    captured newest ``ScheduleHistory`` version (an integer primary key) or 0 before any official plan."""
     solver_input = prepare_solver_input(business)
     resources = prepare_solver_resources(business, solver_input)
     validation_context = prepare_candidate_validation_context(business)
@@ -159,9 +148,8 @@ def _compute_in_read_snapshot(conn, business, version):
     selected_payload = outcomes[comparison.selection.selected_candidate_key].validated_payload
     result_summary_obj = _build_result_summary(
         business,
-        resources,
         comparison,
-        version=version,
+        version=business.baseline_version,
         selected_payload=selected_payload,
     )
     state = _computation_state(business, comparison, outcomes)
@@ -170,6 +158,5 @@ def _compute_in_read_snapshot(conn, business, version):
         candidate_comparison=comparison,
         result_summary_obj=result_summary_obj,
         candidate_outcomes=outcomes,
-        dispositions=business.dispositions,
         state=state,
     )

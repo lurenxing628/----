@@ -3,7 +3,7 @@ import A from './DecisionHistoryAPI.js';
 import C from './RunHistoryControls.jsx';
 import F from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import RunDecisionComparison from './RunDecisionComparison.jsx';
+import { deltaText } from './RunDecisionMetrics.jsx';
 import { Pager } from './ResourceControls.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 
@@ -14,9 +14,6 @@ const gateLabels = { comparable: '可按相同口径对照', different_condition
 const directionLabels = { better: '改善', worse: '变差', equal: '持平', neutral: '观测差值' };
 const timeBasisLabels = { accepted_at_factory_local: '排产受理时间（工厂本地）', adopted_at_factory_local: '采用时间（工厂本地）',
   committed_at_utc_to_factory_local: '回执提交时间（UTC 转工厂本地）' };
-const scopeLabels = { full_admission: '整次排产范围', full_candidate: '整份保存候选', saved_algorithm_batches: '保存算法批次',
-  saved_schedule_resources: '保存安排的资源', candidate_search: '本候选搜索', fixed_resource_window: '固定资源窗口', fixed_changeover_window: '固定换型窗口',
-  selected_batches: '选中批次范围', complete_trial: '整份保存试调' };
 const fieldLabels = { batch_refs: '选中批次',
   start_date: '排产起日', end_date: '排产止日', ready_check: '齐套检查', material_strategy: '物料齐套规则', hold_window: '不重排时段',
   missing_resource_policy: '缺设备人员规则', completed_policy: '执行记录规则', quantity: '数量', due_date: '交期', priority: '优先级',
@@ -28,10 +25,9 @@ const fieldLabels = { batch_refs: '选中批次',
   batch_member: '所选批次成员', operation_member: '应排工序成员', part_no: '所属零件', sort_strategy: '排产规则',
   priority_weight: '优先级权重', due_weight: '交期权重', ready_weight: '齐套权重',
   dispatch_mode: '工序派工方式', dispatch_rule: '工序派工规则', auto_assign_enabled: '未指定设备或人员时，系统自动分配', algo_mode: '算法模式',
-  graph_analysis_mode: '图分析方式',
-  graph_block_on_cycle: '工艺循环拦截', graph_critical_weight: '关键路径权重', graph_impact_weight: '影响范围权重',
-  graph_downstream_weight: '后续工序权重', objective_name: '目标名称',
-  primary_objective: '主目标', target_objectives: '同时探索方向' };
+  graph_analysis_mode: '图分析方式', objective_name: '目标名称',
+  primary_objective: '主目标', target_objectives: '同时探索方向',
+  reviewed_quantity: '已核对批次数量', quantity_review_required: '待重新核对用料' };
 const fieldKey = field => field.split('.').pop().replace(/\[\d+\]$/, '');
 const fieldLabel = row => row.entity.key === 'run_options' && row.field === 'time_budget_seconds' ? '总计算预算（秒）'
   : fieldLabels[row.field] || fieldLabels[fieldKey(row.field)] || '保存的字段';
@@ -42,13 +38,15 @@ function Raw({ value }) {
   const text = React.useMemo(() => JSON.stringify(value, null, 2), [value]);
   return <pre className="dh-saved-value">{text}</pre>;
 }
-// 文本取值按字段和条件分类查词表（WorkbenchTerms.condition_value）：受控枚举显示中文，图号、分件编号等自由文本照原值。
+// 文本取值按字段查词表（WorkbenchTerms.condition_value）：受控枚举显示中文，图号、分件编号等自由文本照原值。
 function SavedSide({ value, row }) {
   const saved = value.value, field = fieldKey(row.field);
-  const preview = saved === null ? '空值' : saved === false ? '否' : saved === true ? '是'
+  const preview = saved === null ? '空值'
+    : saved === false ? '否'
+    : saved === true ? '是'
     : field === 'target_objectives' && Array.isArray(saved) && saved.length && saved.every(value => typeof value === 'string') ? saved.map(item => WorkbenchTerms.condition_value(field, item)).join(' · ')
     : Array.isArray(saved) ? saved.length + ' 项' : typeof saved === 'object' ? '字段记录' : saved === '' ? '空文本'
-    : typeof saved === 'string' ? WorkbenchTerms.condition_value(field, saved, row.category) : String(saved);
+    : typeof saved === 'string' ? WorkbenchTerms.condition_value(field, saved) : String(saved);
   return <div data-history-saved-state={value.state} data-history-value-present={value.present}><span>{value.present ? preview : '未保存'}</span>{value.state !== 'known' && <Reason value={value.reason} />}</div>;
 }
 function Navigation({ entry, onOpen, busy }) {
@@ -67,10 +65,13 @@ function EntryIdentity({ entry, reference, onEndComparison, busy }) {
     {entry.source.reason && <Reason value={entry.source.reason} />}
   </div>;
 }
-function MetricValue({ value, definition }) {
+function MetricValue({ value, definition, sourceKind }) {
+  const baseline = A.comparisonBaselineLabel(value, sourceKind);
   return <><strong className="dh-metric-value">{A.metricText(value, definition)}</strong>
     {value.value === null && value.known_count > 0 && value.known_subtotal !== null && <p className="dh-note">已知小计 {A.numberText(value.known_subtotal, value.unit, definition.precision)}</p>}
-    {(!['full_admission', 'full_candidate', 'complete_trial'].includes(value.scope) || value.unknown_count > 0) && <p className="dh-metric-scope">{scopeLabels[value.scope] || '保存范围'}{value.unknown_count > 0 && ' · 另有 ' + value.unknown_count + ' 项待确认'}</p>}{value.value === null && <Reason value={value.reason} />}
+    {(!['full_admission', 'full_candidate'].includes(value.scope) || value.unknown_count > 0) && <p className="dh-metric-scope">{WorkbenchTerms.metric_scopes[value.scope]}{value.unknown_count > 0 && ' · 另有 ' + value.unknown_count + ' 项待确认'}</p>}
+    {baseline && <p className="dh-note" data-comparison-baseline={value.comparison_baseline || 'missing'}>{'对照基准：' + baseline}</p>}
+    {value.value === null && <Reason value={value.reason} />}
   </>;
 }
 function MetricTable({ entry, reference, definitions, comparison, compare }) {
@@ -79,8 +80,8 @@ function MetricTable({ entry, reference, definitions, comparison, compare }) {
     <tbody>{definitions.map(definition => {
       const selected = entry.metrics[definition.key], before = reference && reference.metrics[definition.key], delta = comparison.metric_deltas[definition.key];
       const comparable = Boolean(delta && delta.state === 'comparable');
-      return <tr key={definition.key} data-history-metric={definition.key}><th scope="row">{definition.label}</th><td><MetricValue value={selected} definition={definition} /></td>{compare && <><td><MetricValue value={before} definition={definition} /></td>
-        <td data-direction={comparable ? delta.direction : undefined}>{delta ? <><strong>{comparable ? RunDecisionComparison.deltaText(delta, { ...definition, unit: selected.unit }) : gateLabels[delta.state]}</strong>{comparable && delta.direction !== 'equal' && <p className="dh-note">{directionLabels[delta.direction]}</p>}</> : '待确认'}</td></>}</tr>;
+      return <tr key={definition.key} data-history-metric={definition.key}><th scope="row">{definition.label}</th><td><MetricValue value={selected} definition={definition} sourceKind={entry.source_kind} /></td>{compare && <><td><MetricValue value={before} definition={definition} sourceKind={reference.source_kind} /></td>
+        <td data-direction={comparable ? delta.direction : undefined}>{delta ? <><strong>{comparable ? deltaText(delta, { ...definition, unit: selected.unit }) : gateLabels[delta.state]}</strong>{comparable && delta.direction !== 'equal' && <p className="dh-note">{directionLabels[delta.direction]}</p>}</> : '待确认'}</td></>}</tr>;
     })}</tbody></table></div>;
 }
 function ResourceWindow({ entry, label, definitions }) {

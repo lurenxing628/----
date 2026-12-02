@@ -1,7 +1,9 @@
 """Factory-local schedule instants with lossless microsecond storage."""
 
 import re
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from functools import cached_property
 from typing import Any, Mapping, Optional, Tuple
 
 _EPOCH = datetime(1970, 1, 1)
@@ -53,6 +55,34 @@ def datetime_to_us(dt: datetime) -> int:
 
 def us_to_datetime(us: int) -> datetime:
     return _EPOCH + timedelta(microseconds=us)
+
+
+@dataclass(frozen=True)
+class LocalWindow:
+    """工厂当地时间的一段时间窗：两个已解析好的端点。请求给出的时间窗是半开窗 [start, end)；计划跨度止于一个点事件时
+    终点本身也在跨度内，``end_inclusive`` 为真。"""
+
+    start: datetime
+    end: datetime
+    end_inclusive: bool
+
+    @cached_property
+    def bounds_us(self) -> Tuple[int, int]:
+        """两个端点的微秒值：仓储按它下推读取条件，已读行按它就地比较；同一个时间窗只算一次。"""
+        return datetime_to_us(self.start), datetime_to_us(self.end)
+
+    @property
+    def last_date(self) -> date:
+        """范围最后一刻所在的日期；计划跨度止于点事件时含终点那一天。"""
+        return self.end.date() if self.end_inclusive else (self.end - timedelta(microseconds=1)).date()
+
+
+def plan_finish_bounds_us(start: date, end: date) -> Tuple[int, int]:
+    """工厂当地计划完工日范围（含起止两天）的闭区间微秒上下界；起止日是准入时已解析好的日期。"""
+    return (
+        datetime_to_us(datetime(start.year, start.month, start.day)),
+        datetime_to_us(datetime(end.year, end.month, end.day, 23, 59, 59, 999999)),
+    )
 
 
 def row_interval(row: Mapping[str, Any]) -> Tuple[datetime, datetime]:

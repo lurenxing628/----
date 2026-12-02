@@ -123,7 +123,12 @@ class LocalSearchStage(SearchStage):
         if self._skip_reason:
             return
         best = cast(Dict[str, Any], best)
-        local_state = LocalSearchState.from_best(best, due_batches=decode_session.evaluation_context.due_batches)
+        native_preparation = decode_session.native_preparation
+        local_state = LocalSearchState.from_best(
+            best, due_batches=decode_session.evaluation_context.due_batches,
+            seed_occupancies_by_op_id=native_preparation.seed_occupancies_by_op_id,
+            outside_occupancies=native_preparation.outside_occupancies,
+        )
         strategy_state = resolve_current_strategy_state(best)
         active_neighborhoods = _active_neighborhoods(
             neighborhoods=neighborhoods, cur_dispatch_mode=strategy_state.dispatch_mode,

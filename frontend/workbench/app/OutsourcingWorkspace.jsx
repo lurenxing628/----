@@ -36,36 +36,74 @@ function Content({ outsourcingRef, onUpdated }) {
   const command = S.useCommand();
   const [q, setQuery] = React.useState(() => ({ page: 1, size: 10, status: 'all' }));
   const [selected, setSelected] = React.useState(outsourcingRef || null), [dialog, setDialog] = React.useState(null), [revision, refresh] = React.useReducer(n => n + 1, 0);
+  const notified = React.useRef(null), reqSeq = React.useRef(0);
+  const [savedRefresh, setSavedRefresh] = React.useState({ receiptRef: null, reqId: 0, state: 'idle' });
   // 刷新、换筛选、翻页期间继续显示上一次读到的列表，只标 aria-busy，不把整块清空：保留键固定不变。
-  const read = useQuery(signal => C.read('receipts', q, undefined, signal), [q, revision], { keep: 'receipts' });
-  const result = read.result, blocked = command.busy || !!command.saved || !!command.storageError;
+  const read = useQuery(async signal => {
+    const id = ++reqSeq.current;
+    try {
+      const res = await C.read('receipts', q, undefined, signal);
+      if (!signal.aborted) setSavedRefresh(prev => prev.receiptRef && id >= prev.reqId ? { ...prev, state: 'done' } : prev);
+      return res;
+    } catch (err) {
+      if (!signal.aborted) setSavedRefresh(prev => prev.receiptRef && id >= prev.reqId ? { ...prev, state: 'error' } : prev);
+      throw err;
+    }
+  }, [q, revision], { keep: 'receipts' });
+  const result = read.result, blocked = command.busy || !!command.saved;
   const shown = read.shown, data = shown && shown.data;
   const filterNames = { awaiting: '待回厂', overdue: '超期未回', returned: '已回厂' };
   function change(patch, paging = false) {
     const next = { ...q, ...patch, page: paging ? patch.page : 1 }; delete next.snapshot_ref;
     if (paging) next.snapshot_ref = result.meta.snapshot_ref; setQuery(next);
   }
-  function reload() { change({}); refresh(); }
-  function open(ref) { setSelected(ref); setDialog(null); }
-  async function finish() {
-    const ref = command.saved && command.saved.phase === 'confirmed' && command.saved.receipt.data.outsourcing_ref;
-    if (await command.finish()) { setDialog(null); if (ref) setSelected(ref); reload(); onUpdated(); }
+  function reload() {
+    const receipt = command.saved && command.saved.receipt;
+    if (receipt) setSavedRefresh({ receiptRef: receipt.receipt_ref, reqId: reqSeq.current + 1, state: 'loading' });
+    change({}); refresh();
+  }
+  // RC-6：确收时即去重通知父页与刷新列表一次，点 X 关窗也不会漏通知。
+  React.useEffect(() => {
+    const receipt = command.saved && command.saved.receipt;
+    if (!receipt) { setSavedRefresh({ receiptRef: null, reqId: 0, state: 'idle' }); return; }
+    if (notified.current === receipt.receipt_ref) return;
+    notified.current = receipt.receipt_ref;
+    if (receipt.data.outsourcing_ref) setSelected(receipt.data.outsourcing_ref);
+    reload();
+    if (onUpdated) onUpdated();
+  }, [command.saved]);
+  const savedRefreshText = !command.saved ? ''
+    : savedRefresh.receiptRef === command.saved.receipt.receipt_ref && savedRefresh.state === 'done' ? '外协登记已保存，列表已刷新。'
+    : savedRefresh.receiptRef === command.saved.receipt.receipt_ref && savedRefresh.state === 'error' ? '外协登记已保存，列表刷新失败，请点刷新核对。'
+    : '外协登记已保存，正在刷新列表…';
+  function open(ref) { command.clearRejection(); setSelected(ref); setDialog(null); }
+  function finish() {
+    const ref = command.saved && command.saved.receipt.data.outsourcing_ref;
+    const receiptRef = command.saved && command.saved.receipt.receipt_ref;
+    if (command.finish()) {
+      setDialog(null);
+      if (ref) setSelected(ref);
+      if (receiptRef && notified.current !== receiptRef) {
+        notified.current = receiptRef;
+        reload();
+        if (onUpdated) onUpdated();
+      }
+    }
   }
   return <section className="outsourcing-live" aria-label="外协登记" data-outsourcing-workspace data-ready={!!data}>
     <div className="os-heading"><h3>外协发出与回厂登记</h3><div className="os-tools"><label>登记筛选<select aria-label="外协登记筛选" value={q.status} disabled={read.loading} onChange={e => change({ status: e.target.value })}>
       {[['all', '全部登记'], ['awaiting', '待回厂'], ['overdue', '超期未回'], ['returned', '已回厂']].map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select></label>
       <Button icon="refresh-cw" aria-label="刷新外协登记" busy={read.loading} disabled={command.busy} onClick={reload} />
-      <Button className="btn primary" icon="plus" disabled={blocked} onClick={() => setDialog({ item: null })}>新增外协登记</Button></div></div>
-    {!dialog && <><ErrorBox error={command.storageError} />{command.storageError && <Button icon="refresh-cw" onClick={command.sync}>刷新上次操作记录</Button>}</>}
-    {command.saved && <div className="os-note warning"><div className="os-heading"><span>{command.saved.phase === 'pending' ? '上次外协登记还没确认结果，不能重新提交。' : '上次外协登记的结果已经出来了，请点「完成」。'}</span>
-      <Button icon="history" onClick={() => setDialog({ item: null })}>{command.saved.phase === 'confirmed' ? '查看已确认的结果' : '查询上次登记结果'}</Button></div></div>}
+      <Button className="btn primary" icon="plus" disabled={blocked} onClick={() => { command.clearRejection(); setDialog({ item: null }); }}>新增外协登记</Button></div></div>
+    {command.saved && <div className="os-note success"><div className="os-heading"><span>{savedRefreshText}</span>
+      <Button icon="history" onClick={() => setDialog({ item: null })}>查看已确认的结果</Button></div></div>}
     <ErrorBox error={read.error} />{read.loading && !shown && <EmptyState kind="loading" title="正在读取外协登记" />}
     {data && <><div className="os-muted" role="status">{read.loading ? '正在刷新外协登记…' : WorkbenchTerms.data_as_of(P.when(shown.meta.as_of))}</div><div className="os-scroll os-register-scroll wb-table-shell wb-table-frame" data-sticky-head data-sticky-actions aria-busy={read.loading}><table className="os-table wb-table"><caption className="wb-visually-hidden">外协发出与回厂登记</caption><thead><tr>
       <th scope="col" className="wb-col-key">批次 / 成员</th><th scope="col">供应商 / 状态</th><th scope="col">实际发出</th><th scope="col">计划 / 实际回厂</th><th scope="col" className="wb-col-actions">操作</th></tr></thead><tbody>{data.items.map(r => {
-        const codes = r.target.operations.map(o => P.value(o.business_code)).join('、');
+        const codes = r.target.operations.map(o => o.business_code).join('、');
         return <tr key={r.outsourcing_ref} data-outsourcing-ref={r.outsourcing_ref} data-selected={selected === r.outsourcing_ref} aria-selected={selected === r.outsourcing_ref}>
-          <td className="wb-col-key"><b>{P.value(r.target.batch.business_code)} · {P.value(r.target.batch.label)}</b><div className="os-muted">{r.target.kind === 'merged' ? '合并发出' : '单工序'} · {codes}</div></td>
-          <td>{P.value(r.target.supplier.label)}<div><span className={'os-state ' + (r.overdue ? 'danger' : !r.awaiting_return ? 'success' : r.confirmedState === 'awaiting_confirmation' ? 'warning' : '')}>{r.overdue ? '超期未回 · ' : ''}{C.states[r.confirmedState]}</span></div></td>
+          <td className="wb-col-key"><b>{r.target.batch.business_code} · {P.value(r.target.batch.label)}</b><div className="os-muted">{r.target.kind === 'merged' ? '合并发出' : '单工序'} · {codes}</div></td>
+          <td>{r.target.supplier.label}<div><span className={'os-state ' + (r.overdue ? 'danger' : !r.awaiting_return ? 'success' : r.confirmedState === 'awaiting_confirmation' ? 'warning' : '')}>{r.overdue ? '超期未回 · ' : ''}{C.states[r.confirmedState]}</span></div></td>
           <td>{P.when(r.sent)}</td><td>{P.when(r.planned)}<div className="os-muted">{r.returned === null ? '未回厂' : P.when(r.returned)}</div></td>
           <td className="wb-col-actions"><Button className="mini" icon="search" aria-label={'查看外协登记 ' + codes} onClick={() => open(r.outsourcing_ref)}>详情</Button></td></tr>;
       })}</tbody></table></div>
@@ -74,9 +112,9 @@ function Content({ outsourcingRef, onUpdated }) {
         hint={q.status === 'all' ? '有可登记的外协工序时，点「新增外协登记」开始登记。' : '可以切换筛选查看其他登记。'}
         action={q.status !== 'all' ? <Button disabled={read.loading} onClick={() => change({ status: 'all' })}>查看全部登记</Button> : undefined} />}
       <P.Pager page={data.page} label="外协登记" busy={read.loading} onPage={page => change({ page }, true)} onSize={size => change({ size })} /></>}
-    {selected && <Records key={selected + ':' + revision} selected={selected} revision={revision} onEdit={item => setDialog({ item })} onClose={() => setSelected(null)} blocked={blocked} />}
+    {selected && <Records key={selected + ':' + revision} selected={selected} revision={revision} onEdit={item => { command.clearRejection(); setDialog({ item }); }} onClose={() => setSelected(null)} blocked={blocked} />}
     {dialog && <P.Editor key={dialog.item ? dialog.item.latest_fact_ref : 'create'} item={dialog.item}
-      command={command} onClose={() => setDialog(null)} onFinish={finish} onOpen={open} />}
+      command={command} onClose={() => { if (command.saved) finish(); else { command.clearRejection(); setDialog(null); } }} onFinish={finish} onOpen={open} />}
   </section>;
 }
 

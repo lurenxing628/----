@@ -2,48 +2,52 @@ import React from './shared/runtime/react.js';
 import M from './PlanGanttModel.js';
 import V from './GanttPresentation.js';
 import PointGanttModel from './PointGanttModel.js';
+import SegmentLaneModel from './SegmentLaneModel.js';
 
-function DenseRow({ row, items, model, width, viewport, left, printing, printNumbers, selectedRef, selectedBefore, active, risks, onSelect, onHover }) {
+function DenseRow({ row, items, model, width, viewport, left, selectedRef, selectedBefore, selectedSegment, active, deliveryRisks, onSelect, onHover }) {
   const ref = React.useRef(null), scale = width / (model.end - model.start);
   const G = PointGanttModel;
-  V.useCanvasPaint(ref, (ctx, w, h, colors) => {
-    const paintScale = (printing ? w : width) / (model.end - model.start);
+  const picked = item => item.task.task_ref === selectedRef && !!row.before === !!selectedBefore && SegmentLaneModel.segmentPicked(selectedSegment, item.segIndex);
+  V.useCanvasPaint(ref, (ctx, w, _h, colors) => {
     for (const item of items) {
-      const x = (item.start - model.start) * paintScale - left, barWidth = (item.end - item.start) * paintScale;
-      const inset = Math.min(2, barWidth * 0.1), painted = Math.max(0, barWidth - inset * 2);
-      const tone = row.before ? 'plan' : M.tone(item.task, risks), y = row.before ? 9 : 7, height = row.before ? 8 : 40;
-      const chosen = item.task.task_ref === selectedRef && !!row.before === !!selectedBefore;
+      const deliveryRow = row.before ? null : deliveryRisks.get(item.task.batch_id);
+      const tone = row.before ? 'plan' : M.tone(deliveryRow), y = row.before ? 9 : 7, height = row.before ? 8 : 40;
+      const chosen = picked(item);
       const related = !row.before && active.related.has(item.task.task_ref), critical = !row.before && active.critical.has(item.task.task_ref);
       const edge = chosen || related || critical ? colors.gold : colors[tone].edge, lineWidth = chosen || critical ? 2 : related ? 1.5 : 1;
       if (row.point) {
+        const x = (item.start - model.start) * scale - left, cy = row.before ? 13 : 27;
         ctx.save(); if (active.target && !row.before && !related && !critical) ctx.globalAlpha = .66;
-        G.paint(ctx, x, row.before ? 13 : 27, colors[tone].fill, edge, chosen, lineWidth); ctx.restore();
+        G.paint(ctx, x, cy, colors[tone].fill, edge, chosen, lineWidth);
+        ctx.restore();
         continue;
       }
-      const task = item.task, lines = row.before ? null : printing ? { primary: String(printNumbers.get(task.task_ref)), secondary: '' }
+      const geom = V.barGeometry(item.start, item.end, model.start, scale, true);
+      const paintX = geom.x - left, painted = geom.width;
+      const task = item.task, lines = row.before ? null
         : V.taskLines({ sequence: task.sequence, process: task.process_label, batch: task.batch_id, piece: M.pieceLabel(task),
-          resource: M.resourceLabel(task, 'machine', model.labels) + ' / ' + M.resourceLabel(task, 'operator', model.labels) }, model.mode, painted);
-      V.paintBar(ctx, { x: x + inset, y, width: painted, height, fill: colors[tone].fill, edge, lineWidth, dashed: row.before,
-        texture: !row.before && model.conflicts.has(task.task_ref) ? 'conflict' : null, textureColor: colors.overlap.edge,
+          resource: V.laneResource(model.mode, kind => M.barLabel(item, kind, model.labels)) }, model.mode, painted);
+      V.paintBar(ctx, { x: paintX, y, width: painted, height, fill: colors[tone].fill, edge, lineWidth, dashed: row.before,
+        texture: !row.before && M.hasConflict(model, task.task_ref, item.segIndex) ? 'conflict' : null, textureColor: colors.overlap.edge,
         textColor: colors[tone].ink, font: colors.font, lines, viewport: w,
         critical, criticalColor: colors.gold, muted: !row.before && !!active.target && !related && !critical,
-        onTime: !row.before && risks.get(task.batch_id) === 'on_time', statusColor: colors.success.edge });
+        onTime: !row.before && deliveryRow && deliveryRow.risk === 'on_time', statusColor: colors.success.edge });
     }
-  }, V.palette, [items, selectedRef, selectedBefore, active, width, left, viewport, printing, risks], printing);
+  }, V.palette, [items, selectedRef, selectedBefore, selectedSegment, active, width, left, viewport, deliveryRisks]);
   function hit(event) {
-    const box = ref.current.getBoundingClientRect(), at = model.start + (event.clientX - box.left + left) / scale;
+    const box = ref.current.getBoundingClientRect();
     if (row.point) return G.hit(items, event.clientX - box.left, event.clientY - box.top, model, width, left, row.before ? 13 : 27);
-    return M.visibleItems(items, at, at + 0.001)[0];
+    return V.hitPaintedBar(items, event.clientX - box.left + left, model.start, scale, true);
   }
   return <canvas ref={ref} className="plan-row-canvas" data-plan-dense-row data-point-row={row.point || undefined} role="button" tabIndex={0}
-    style={{ left, width: viewport }} aria-label={row.label + '，' + row.items.length + ' 道' + (row.before ? '原安排' : '安排')}
-    onMouseMove={event => { const item = hit(event); onHover(item ? { task: item.task, before: row.before, x: event.clientX, y: event.clientY } : null); }}
-    onMouseLeave={() => onHover(null)} onClick={event => { const item = hit(event); if (item) onSelect(item.task, row.before); }}
+    style={{ left, width: viewport }} aria-label={row.label + '，' + row.taskCount + ' 道' + (row.before ? '原安排' : '安排')}
+    onMouseMove={event => { const item = hit(event); onHover(item ? { task: item.task, before: row.before, segIndex: item.segIndex, x: event.clientX, y: event.clientY } : null); }}
+    onMouseLeave={() => onHover(null)} onClick={event => { const item = hit(event); if (item) onSelect(item.task, row.before, item.segIndex); }}
     onKeyDown={event => {
       if (!['Enter', ' ', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault(); const index = row.items.findIndex(item => item.task.task_ref === selectedRef);
+      event.preventDefault(); const index = row.items.findIndex(picked);
       const next = event.key === 'Home' ? 0 : event.key === 'End' ? row.items.length - 1 : Math.max(0, Math.min(row.items.length - 1, index + (event.key === 'ArrowLeft' ? -1 : 1)));
-      onSelect(row.items[next].task, row.before);
+      onSelect(row.items[next].task, row.before, row.items[next].segIndex);
     }} />;
 }
 function Overview({ model, tasks, prepared: facts, cache, width, viewport, left, onPan }) {

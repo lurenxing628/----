@@ -2,22 +2,22 @@
 
 from core.models.workbench_trial import reference, reject
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+from core.shared.pagination import page_dict
+from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from data.repositories.workbench_trial_adoption_history import TrialAdoptionHistoryRepository
 
 from .adoption_history_evidence import (
     audit_fields,
-    gap,
-    read_bounded_scenario,
-    receipt_plan,
-    scenario_headers,
+    read_scenario_metadata,
+    scenario_history_header,
 )
-from .adoption_history_policy import adoption_receipts
+
+MAX_DIRECTORY_BYTES = 8 * 1024 * 1024
 
 
 def history_scope(scenario_ref, status, size):
     reference(scenario_ref)
-    if status not in ("all", "current", "historical", "unavailable") or type(size) is not int or not 1 <= size <= 50:
+    if status not in ("all", "current", "historical") or type(size) is not int or not 1 <= size <= 50:
         reject("invalid_input", "采用记录的状态筛选或每页条数不对，请重新选择。", 400)
     return {"source": "production", "kind": "trial_adoption_history", "scenario_ref": scenario_ref, "status": status, "size": size}
 
@@ -26,81 +26,63 @@ class WorkbenchTrialAdoptionHistoryService:
     def __init__(self, conn):
         self.conn = conn
 
-    def read(self, scenario_ref, *, status="all", page=1, size=20, bind_snapshot):
+    def read(self, scenario_ref, *, status, page, size, bind_snapshot):
         scope = history_scope(scenario_ref, status, size)
         if type(page) is not int or not 1 <= page <= 100000:
             reject("invalid_input", "页码必须是 1 至 100000 的整数。", 400)
-        reader = WorkbenchPlanQueryService(self.conn)
         with candidate_read_snapshot(self.conn):
-            with reader.read_snapshot() as context:
-                return self._read(scope, page, context, reader, bind_snapshot=bind_snapshot)
+            return self._read(scope, page, bind_snapshot=bind_snapshot)
 
-    def _read(self, scope, page, context, reader, *, bind_snapshot):
+    def _read(self, scope, page, *, bind_snapshot):
         repo = TrialAdoptionHistoryRepository(self.conn)
-        trial_repo, header, draft = scenario_headers(self.conn, scope["scenario_ref"])
-        revision = context.plan_revision
-        catalog = context.repo
-        current_version = catalog.latest_version()
-        rows = adoption_receipts(repo, scope["scenario_ref"])
-        plans = [receipt_plan(row) for row in rows]
-        all_items = []
-        versions = [plan["version"] for plan in plans]
-        catalog.prefetch_history_rows(versions)
-        histories = [catalog.get_history_row(version) for version in versions]
-        for row, plan, history in zip(rows, plans, histories):
-            audit, audit_gaps = audit_fields(history=history)
-            identity, issues = self._identity(context, reader, history)
-            state = (
-                "unavailable"
-                if identity is None or not identity["capabilities"]["view"]
-                else ("current" if identity["is_current_official"] else "historical")
-            )
-            all_items.append(
+        header = scenario_history_header(self.conn, scope["scenario_ref"])
+        entry = repo.adoption_entry(scope["scenario_ref"])
+        item = None
+        adoptions = []
+        if entry is not None:
+            latest_version = SchedulePlanQueryRepository(self.conn).latest_version()
+            version = entry["version"]
+            state = "current" if version == latest_version else "historical"
+            item = {
+                "receipt_ref": entry["receipt_ref"],
+                "request_key": entry["request_key"],
+                "scenario_ref": header["scenario_ref"],
+                "draft_ref": header["draft_ref"],
+                "committed_at_utc": entry["committed_at_utc"],
+                "committed_plan": {
+                    "plan_ref": entry["plan_ref"],
+                    "version": version,
+                    "row_count": entry["op_count"],
+                },
+                "current_state": state,
+                "adoption": audit_fields(history=entry),
+            }
+            adoptions.append(
                 {
-                    "receipt_ref": row["receipt_ref"],
-                    "request_key": row["request_key"],
-                    "scenario_ref": header["scenario_ref"],
-                    "draft_ref": header["draft_ref"],
-                    "committed_at_utc": row["committed_at_utc"],
-                    "committed_plan": plan,
-                    "official_plan": identity,
+                    "receipt_ref": item["receipt_ref"],
+                    "request_key": item["request_key"],
+                    "plan_ref": entry["plan_ref"],
+                    "version": version,
                     "current_state": state,
-                    "adoption": audit,
-                    "evidence_gaps": issues + audit_gaps,
-                    "field_sources": {
-                        "commit": "WorkbenchCommandReceipts",
-                        "intent": "ScheduleHistory",
-                        "actor_and_local_time": "ScheduleHistory",
-                        "current_state": "live_plan_identity",
-                    },
                 }
             )
         content = {
             "scenario_ref": header["scenario_ref"],
             "draft_ref": header["draft_ref"],
             "scenario_revision": header["revision"],
-            "draft_revision": draft["revision"],
+            "draft_revision": header["draft_revision"],
             "save_request_key": header["request_key"],
-            "adoptions": [
-                {
-                    "receipt_ref": item["receipt_ref"],
-                    "request_key": item["request_key"],
-                    "plan_ref": item["committed_plan"]["plan_ref"],
-                    "version": item["committed_plan"]["version"],
-                    "current_state": item["current_state"],
-                    "source_issue": item["evidence_gaps"],
-                }
-                for item in all_items
-            ],
-            "identity_revision": revision,
-            "current_version": current_version,
+            "adoptions": adoptions,
         }
         snapshot = bind_snapshot(scope, content)
-        saved = read_bounded_scenario(trial_repo, scope["scenario_ref"], header=header)
-        items = [item for item in all_items if scope["status"] == "all" or item["current_state"] == scope["status"]]
-        pages = (len(items) + scope["size"] - 1) // scope["size"]
-        if page > max(1, pages):
+        if page > 1:
             reject("invalid_input", "翻页位置已失效，请回到第 1 页重新查询。", 400)
+        saved = read_scenario_metadata(repo, scope["scenario_ref"], header=header)
+        items = (
+            [item]
+            if item is not None and (scope["status"] == "all" or item["current_state"] == scope["status"])
+            else []
+        )
         source = {
             "base": saved["base"],
             "base_identity": saved["base_identity"],
@@ -112,22 +94,15 @@ class WorkbenchTrialAdoptionHistoryService:
             "draft_ref": saved["draft_ref"],
             "scenario_ref": saved["scenario_ref"],
         }
-        offset = (page - 1) * scope["size"]
+        total = len(items)
         return (
             {
                 "scope": scope,
                 "source": source,
-                "items": items[offset : offset + scope["size"]],
-                "page": {"number": page, "size": scope["size"], "total": len(items), "pages": pages},
-                "total_adoptions": len(all_items),
+                "items": items,
+                "page": page_dict(page, scope["size"], total),
+                "total_adoptions": 0 if item is None else 1,
                 "state": "available" if items else "empty",
             },
             snapshot,
         )
-
-    @staticmethod
-    def _identity(context, reader, history):
-        if history is None:
-            return None, [gap("official_identity_unavailable", "此次采用生成的正式计划编号已失效，暂无法打开。")]
-        identity = reader.catalog_role(context, history)
-        return identity, identity["blocked_reasons"]

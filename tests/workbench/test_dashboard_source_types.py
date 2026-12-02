@@ -24,7 +24,7 @@ for (const out of compile({ sources: files.map(name => ({ path: name, code: fs.r
   vm.runInContext(out.code, context, { filename: out.path });
 }
 const DashboardContract = context.__wbRuntime.getModule('DashboardContract.js');
-DashboardContract.list({}).then(value => process.stdout.write(JSON.stringify(value.data)))
+DashboardContract.list(DashboardContract.scope({})).then(value => process.stdout.write(JSON.stringify(value.data)))
   .catch(error => { console.error(error); process.exitCode = 1; });
 """
 PLAN_ACCEPT = r"""

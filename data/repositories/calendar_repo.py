@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import Iterable
 
 from core.models.calendar import WorkCalendar
 
@@ -9,13 +9,6 @@ from .base_repo import BaseRepository
 
 class CalendarRepository(BaseRepository):
     """工作日历仓库（WorkCalendar）。"""
-
-    def get(self, date: str) -> Optional[WorkCalendar]:
-        row = self.fetchone(
-            "SELECT date, day_type, efficiency, allow_normal, allow_urgent, remark, periods_json FROM WorkCalendar WHERE date = ?",
-            (date,),
-        )
-        return WorkCalendar.from_row(row) if row else None
 
     def upsert_many(self, calendars: Iterable[WorkCalendar]) -> None:
         self.executemany(

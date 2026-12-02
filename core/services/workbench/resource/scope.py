@@ -11,16 +11,16 @@ from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.models.workbench_resource_status import PUBLIC_STATUS_VALUES
 from core.models.workbench_resource_table_query import toolbar_scope
-from core.services.workbench.facts.source_revisions import RESOURCE_SOURCE_KEYS, read_source_revisions
+from core.services.workbench.facts.source_revisions import read_resource_source_revisions
 from core.services.workbench.facts.table_columns import sql_order
+from core.shared.pagination import page_count
 from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
 
 from .calendar_summary import resource_calendar_summary
 from .metrics import WorkbenchResourceMetricsService
 from .projection import project_resource
 from .readiness import process_readiness, resource_readiness
-from .states import ResourceChangePreparation
-from .table_facts import ResourceTableFacts, capture_change_facts
+from .table_facts import ResourceTableFacts, capture_index_facts, capture_page_facts
 from .table_states import resource_table_states
 
 if TYPE_CHECKING:
@@ -39,9 +39,8 @@ class ResourceFactScope:
     reader: WorkbenchResourceQueryService
     metrics: WorkbenchResourceMetricsService
     capture_fingerprint: bool = True
-    table_facts_instance: Optional[ResourceTableFacts] = None
+    table_facts_by_scope: Dict[Any, ResourceTableFacts] = field(default_factory=dict)
     table_indexes: Dict[Any, Any] = field(default_factory=dict)
-    table_identities: Optional[List[Dict[str, Any]]] = None
     revisions: Optional[Dict[str, int]] = None
 
     @property
@@ -62,19 +61,22 @@ class ResourceFactScope:
 
     def state_fingerprint(self) -> Dict[str, int]:
         if self.revisions is None:
-            self.revisions = read_source_revisions(self.conn, RESOURCE_SOURCE_KEYS)
+            self.revisions = read_resource_source_revisions(self.conn, self.kind)
         return self.revisions
 
-    def _read_identities(self) -> List[Dict[str, Any]]:
-        return WorkbenchResourceTableRepository(self.conn, self.logger).identities(
-            self.metrics.identity_kinds(self.kind)
-        )
-
     def summary_projection(self, as_of: datetime) -> Dict[str, Any]:
-        counts = self.repo.summary()
-        metrics = self.metrics.summary_metrics(
-            {kind: self.repo.status_counts(ResourcePageRequest(kind)) for kind in PUBLIC_STATUS_VALUES}
-        )
+        status_counts = {
+            kind: self.repo.status_counts(ResourcePageRequest(kind))
+            for kind in PUBLIC_STATUS_VALUES
+        }
+        metrics = self.metrics.summary_metrics(status_counts)
+        counts = {
+            **self.repo.summary(),
+            **{kind: item["total"] for kind, item in status_counts.items()},
+            "op_type": len(self.metrics.records["op_type"]),
+            "internal_op_types": metrics["groups"]["internal_op_type"]["counts"]["total"],
+            "external_op_types": metrics["groups"]["external_op_type"]["counts"]["total"],
+        }
         calendar = resource_calendar_summary(self.conn, self.logger, as_of=as_of)
         process = process_readiness(self.conn, counts["part"], self.logger)
         return {
@@ -85,15 +87,9 @@ class ResourceFactScope:
         }
 
     def detail(self, ref) -> ResourceReadRecord:
-        identity = self.reader.resolve(ref)
-        state = self.reader.current_with_identity(identity)
-        projection = {}
-        if self.kind == "op_type":
-            projection = {
-                "availability": self.metrics.availability(identity.entity_key),
-                "availability_issues": self.metrics.availability_issues(identity.entity_key),
-            }
-        entity = project_resource(self.kind, identity, state, **projection)
+        identity, state = self.reader.record_state(ref)
+        availability = self.metrics.availability(identity.entity_key) if self.kind == "op_type" else None
+        entity = project_resource(self.kind, identity, state, availability=availability)
         return ResourceReadRecord(identity, entity, state)
 
     def page(self, query):
@@ -109,13 +105,11 @@ class ResourceFactScope:
             rows = [index.rows[code] for code in keys[offset : offset + query.size]]
         else:
             rows = self.repo.page_rows(query, order)
-        if any(row["ref"] is None for row in rows):
-            raise WorkbenchCommandRejected(
-                "storage_failure",
-                "这条资源在资料里查不到编号，页面没有打开，数据也没有被改动。请到资料总览核对后重试。",
-                500,
-            )
-        records = self._op_type_page(rows) if self.kind == "op_type" else self._table_page_records(rows)
+        records = (
+            self._op_type_page(rows)
+            if self.kind == "op_type"
+            else self._table_page_records(rows, existing_facts=self.table_facts_for(query))
+        )
         if self.kind == "op_type":
             codes = keys if keys is not None else self.repo.toolbar_keys(query)
             metrics, total = self.metrics.op_type_metrics(codes), len(codes)
@@ -126,7 +120,7 @@ class ResourceFactScope:
             "number": query.number,
             "size": query.size,
             "total": total,
-            "pages": max(1, (total + query.size - 1) // query.size),
+            "pages": page_count(total, query.size),
             "sort": [{"field": query.sort, "direction": query.direction}],
             "metrics": metrics,
         }
@@ -154,34 +148,34 @@ class ResourceFactScope:
                 identity,
                 state,
                 availability=self.metrics.availability(code),
-                availability_issues=self.metrics.availability_issues(code),
             )
             result.append(ResourceReadRecord(identity, entity, state))
         return result
 
-    def table_facts(self) -> ResourceTableFacts:
-        if self.table_facts_instance is not None:
-            return self.table_facts_instance
-        if self.table_identities is None:
-            self.table_identities = self._read_identities()
-        facts = ResourceTableFacts(
-            self.metrics,
-            self.table_identities,
-            identity_kinds=self.metrics.identity_kinds(self.kind),
-        )
-        self.table_facts_instance = facts
-        return facts
-
-    def table_preparation(self) -> ResourceChangePreparation:
-        return ResourceChangePreparation(self.table_facts())
+    def table_facts_for(self, query) -> Optional[ResourceTableFacts]:
+        return self.table_facts_by_scope.get(tuple(toolbar_scope(query).items()))
 
     def table_index(self, query):
         if query.kind != self.kind:
             raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
         key = tuple(toolbar_scope(query).items())
         if key not in self.table_indexes:
-            self.table_indexes[key] = self.table_facts().index(query, self.repo.toolbar_keys(query))
+            if self.kind == "op_type":
+                identity_rows = self.repo.toolbar_identities(query)
+                facts = ResourceTableFacts(self.metrics, ())
+            else:
+                records, identity_rows = self.repo.toolbar_records(query)
+                facts = capture_index_facts(self.conn, self.logger, self.kind, records, identity_rows)
+                self.table_facts_by_scope[key] = facts
+            self.table_indexes[key] = facts.index(query, identity_rows)
         return self.table_indexes[key]
+
+    def filter_keys(self, query) -> List[str]:
+        if query.kind != self.kind:
+            raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
+        if query.column_filters:
+            return self.table_index(query).filter_keys(query)
+        return self.repo.toolbar_keys(query)
 
     def matching_keys(self, query):
         order = sql_order(query)
@@ -191,37 +185,44 @@ class ResourceFactScope:
             raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
         return self.repo.toolbar_keys(query, order)
 
-    def facets(self, query, column, search="", number=1, size=100):
+    def matching_identities(self, query) -> List[WorkbenchEntityIdentity]:
+        order = sql_order(query)
+        if order is None:
+            index = self.table_index(query)
+            return [
+                WorkbenchEntityIdentity(
+                    index.rows[code]["ref"], self.kind, code, index.rows[code]["revision"], True
+                )
+                for code in index.matching_keys(query)
+            ]
+        if query.kind != self.kind:
+            raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
+        return [
+            WorkbenchEntityIdentity(row["ref"], self.kind, row["business_code"], row["revision"], True)
+            for row in self.repo.toolbar_identities(query, order)
+        ]
+
+    def count_matching(self, query) -> int:
+        if query.kind != self.kind:
+            raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
+        if query.column_filters:
+            return len(self.table_index(query).filter_keys(query))
+        return self.repo.toolbar_count(query)
+
+    def facets(self, query, column, search, number, size):
         return self.table_index(query).facets(column, search, number, size)
 
-    def facet_selection(self, query, column, search=""):
+    def facet_selection(self, query, column, search):
         return self.table_index(query).facet_selection(column, search)
 
-    def _table_page_records(self, rows) -> List[ResourceReadRecord]:
+    def _table_page_records(
+        self, rows, *, existing_facts: Optional[ResourceTableFacts] = None
+    ) -> List[ResourceReadRecord]:
         if not rows:
             return []
         codes = [row["business_code"] for row in rows]
-        if self.table_facts_instance is not None:
-            facts = self.table_facts_instance
-        else:
-            known = [
-                {
-                    "ref": row["ref"],
-                    "kind": self.kind,
-                    "entity_key": row["business_code"],
-                    "revision": row["revision"],
-                    "active": 1,
-                }
-                for row in rows
-            ]
-            facts = capture_change_facts(
-                self.conn,
-                self.logger,
-                refs=(),
-                codes={self.kind: codes},
-                known_identities=known,
-            )
-        states = resource_table_states(facts, self.kind, codes)
+        facts = capture_page_facts(self.conn, self.logger, self.kind, rows, existing_facts)
+        states = resource_table_states(facts, self.kind, codes, revisions=self.state_fingerprint())
         result = []
         for code in codes:
             identity = facts.identity(self.kind, code)

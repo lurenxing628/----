@@ -10,6 +10,8 @@ from dataclasses import InitVar, dataclass, field, replace
 from functools import cached_property
 from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
 
+from core.models.resource_capabilities import has_work_type_qualification
+
 # A pair without a rank sorts after every ranked pair (automatic assignment and the resource neighborhood).
 _MISSING_PAIR_RANK = 9999
 
@@ -30,7 +32,8 @@ class ResourcePool:
     """``machines_by_op_type`` lists the active machines of every work type the run's internal operations need
     (every machine work type when the run schedules no internal operation); ``operators_by_machine`` lists each
     machine's qualified operators in rank order and ``machines_by_operator`` each operator's machines;
-    ``pair_rank`` ranks each (operator, machine) link, lower first.
+    ``pair_rank`` ranks each (operator, machine) link, lower first. Each list names a resource once: they come from
+    the keyed rows of Machines, MachineOpTypes and OperatorMachine.
 
     ``operator_skills`` is None when no machine supports several work types: operators are then not filtered by
     work type. Otherwise it holds each operator's declared work types, None meaning the operator declared none
@@ -102,8 +105,7 @@ class ResourcePool:
             return tuple(candidates)
         qualified = []
         for oid in candidates:
-            declared = skills[oid]
-            if declared is None or op_type_id in declared:
+            if has_work_type_qualification(skills[oid], op_type_id):
                 qualified.append(oid)
         return tuple(qualified)
 

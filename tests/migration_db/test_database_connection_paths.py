@@ -16,27 +16,20 @@ from core.infrastructure.safe_files import UnsafeFixedFileError, read_fixed_json
 
 @contextmanager
 def _count_path_preparation(monkeypatch, target: Path):
-    counts = {"parent_lstat": 0, "target_lstat": 0, "other_lstat": 0, "makedirs": 0}
-    original_lstat = os.lstat
+    counts = {"target_stat": 0, "other_stat": 0, "makedirs": 0}
+    original_stat = os.stat
     original_makedirs = os.makedirs
 
-    def counted_lstat(path, *args, **kwargs):
-        actual = os.path.abspath(os.fspath(path))
-        if actual == str(target.parent):
-            key = "parent_lstat"
-        elif actual == str(target):
-            key = "target_lstat"
-        else:
-            key = "other_lstat"
-        counts[key] += 1
-        return original_lstat(path, *args, **kwargs)
+    def counted_stat(path, *args, **kwargs):
+        counts["target_stat" if os.path.abspath(os.fspath(path)) == str(target) else "other_stat"] += 1
+        return original_stat(path, *args, **kwargs)
 
     def counted_makedirs(path, *args, **kwargs):
         counts["makedirs"] += 1
         return original_makedirs(path, *args, **kwargs)
 
     with monkeypatch.context() as scope:
-        scope.setattr(os, "lstat", counted_lstat)
+        scope.setattr(os, "stat", counted_stat)
         scope.setattr(os, "makedirs", counted_makedirs)
         yield counts
 
@@ -62,7 +55,7 @@ def test_existing_database_prepared_once_preserves_connection_behavior(tmp_path:
             assert rows[1]["day"] == "2026-02-30"
         finally:
             conn.close()
-    assert counts == {"parent_lstat": 1, "target_lstat": 1, "other_lstat": 0, "makedirs": 0}
+    assert counts == {"target_stat": 1, "other_stat": 0, "makedirs": 0}
 
 
 def test_fresh_relative_and_memory_database_connections(tmp_path: Path, monkeypatch) -> None:
@@ -101,17 +94,22 @@ def test_sqlite_connect_error_is_preserved_without_rechecking_path(tmp_path: Pat
         with pytest.raises(sqlite3.OperationalError) as caught:
             database.get_connection(str(target))
     assert caught.value is failure
-    assert counts == {"parent_lstat": 1, "target_lstat": 1, "other_lstat": 0, "makedirs": 0}
+    assert counts == {"target_stat": 1, "other_stat": 0, "makedirs": 0}
 
 
-def test_database_first_entry_rejects_symlink_and_nonregular_targets(tmp_path: Path) -> None:
-    regular = tmp_path / "regular.db"
-    regular.touch()
-    alias = tmp_path / "alias.db"
+def test_database_first_entry_opens_symlinked_file_and_rejects_nonregular_target(tmp_path: Path) -> None:
     if os.name != "nt":
+        regular = tmp_path / "regular.db"
+        regular.touch()
+        alias = tmp_path / "alias.db"
         alias.symlink_to(regular)
-        with pytest.raises(UnsafeFixedFileError, match="软链接固定文件"):
-            database.get_connection(str(alias))
+        conn = database.get_connection(str(alias))
+        try:
+            conn.execute("CREATE TABLE ThroughAlias (value TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+        assert alias.is_symlink() and regular.stat().st_size > 0
     occupied = tmp_path / "directory.db"
     occupied.mkdir()
     with pytest.raises(UnsafeFixedFileError, match="非普通固定文件"):

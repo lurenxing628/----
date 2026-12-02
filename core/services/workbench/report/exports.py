@@ -1,104 +1,232 @@
-"""Download the entire snapshot cohort, using the existing safe XLSX renderer."""
+"""Download the entire snapshot cohort: CSV is encoded row by row while it is sent, XLSX uses the existing safe renderer."""
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 
-from core.models.report_export import ReportExport
+from core.models.report_export import ReportExport, ReportExportDecision
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.common.excel_templates import sanitize_export_cell
-from core.services.report.exporters.xlsx import (
-    SUMMARY_IDENTITY_LABELS,
-    append_summary_row,
-    append_write_only_row,
-    close_workbook,
+from core.models.workbench_resource_file import DISPLAY_NAMES
+from core.models.workbench_terms import (
+    REPORT_ACTION_LABELS,
+    REPORT_CATALOG_SELECTION_LABELS,
+    REPORT_FOCUS_LABELS,
+    REPORT_REVISION_FIELD_LABELS,
+    REPORT_SCOPE_LABELS,
+    REPORT_SOURCE_LABELS,
+    UTILIZATION_METRIC_SOURCE_LABELS,
 )
+from core.services.report.exporters.xlsx import append_write_only_row, close_workbook
+from core.services.report.report_engine import ReportEngine
 from core.services.workbench.facts.execution_projection import COMPLETION_BASIS_TEXT, DATA_QUALITY_TEXT
+from core.services.workbench.facts.export_cells import boolean_text, csv_cell, detail_text, local_time_text
 from core.services.workbench.facts.export_names import export_stamp
-from core.services.workbench.facts.table_cells import number_text
-from core.shared.strict_json import canonical_json
+from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
+from core.services.workbench.facts.table_cells import number_text, percent_number
 
-# 导出标题与列名都是用户直接看到的文字，统一走词表，不再暴露专题代号。
+from .columns import SUMMARY_FIELDS, export_title
 
-
-TOPIC_TITLES = {"delivery": "工序完成情况", "records": "报工记录", "machines": "设备工时",
-                "people": "人员工时", "quality": "数据完整性",
-                "overdue": "超期批次", "utilization": "资源负荷", "downtime": "停机影响"}
-# 这两行写的是记录编号，必须原样往返，不能被 Excel 当成公式。
-IDENTITY_LABELS = SUMMARY_IDENTITY_LABELS
-# 存的是英文代号，写进导出格子时换成用户看得懂的说法；代号本身留在接口里不动。
-CELL_TEXTS = {
-    "data_quality": DATA_QUALITY_TEXT,
-    "completion_basis": COMPLETION_BASIS_TEXT,
-    "recorded_at_time_basis": {"factory_local": "现场记录时间"},
-    "source": {"manual": "手工填写", "excel": "Excel 导入"},
-}
+IDENTITY_LABELS = ("计划编号", "数据版本编号")
+# 更正前后各项里的时刻与数；其余一项（备注）是文本。
+_REVISION_TIMES = ("actual_start", "actual_end")
+_REVISION_NUMBERS = ("completed_quantity", "effective_processing_hours")
+# 更正前后的设备、人员编号：页面放在引用区，有值才列。
+_REVISION_RESOURCES = (("actual_machine_ref", "原设备编号", "新设备编号"), ("actual_operator_ref", "原人员编号", "新人员编号"))
 
 
-def _value(value):
+def _revision_value(key, value):
+    """更正前后的一项：时刻写空格写法，数写最短十进制，没有值写“未知”，与报工详情页同一格一致。"""
     if value is None:
         return "未知"
-    if isinstance(value, dict) or isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value):
-        return canonical_json(value)
-    if isinstance(value, list):
-        return "；".join(str(item) for item in value)
-    if isinstance(value, bool):
-        return "是" if value else "否"
+    if key in _REVISION_TIMES:
+        return local_time_text(value)
+    if key in _REVISION_NUMBERS:
+        return number_text(value)
     return value
 
 
-def _csv_cell(value):
-    """CSV 里的数字按页面上的最短十进制写（7 不写成 7.0，也不用 1e-07）；文字照旧防公式。"""
-    return number_text(value) if type(value) in (int, float) else sanitize_export_cell(value)
+def correction_history_text(history):
+    """完整更正记录：每次修订一条，写法同报工详情页——动作、登记时间、原因、记录人、经办人、更正前后各项（新增没有原值，
+    写一次“更正前：新增，无原值”，各项只写新值），再列有值的版本编号、结果编号与前后设备、人员编号。"""
+    entries = []
+    for revision in history:
+        before, after = revision["before"], revision["after"]
+        items = [("动作", REPORT_ACTION_LABELS[revision["action"]]), ("登记时间", local_time_text(revision["recorded_at"])),
+                 ("原因", revision["reason"] or "无"), ("记录人", revision["local_operator"]),
+                 ("经办人", revision["declared_operator"])]
+        if before is None:
+            items.append(("更正前", "新增，无原值"))
+            items += [(label, _revision_value(key, after[key])) for key, label in REPORT_REVISION_FIELD_LABELS.items()]
+        else:
+            items += [(label, f"{_revision_value(key, before[key])} → {_revision_value(key, after[key])}")
+                      for key, label in REPORT_REVISION_FIELD_LABELS.items()]
+        refs = [("版本编号", revision["revision_ref"]), ("结果编号", revision["receipt_ref"])]
+        for key, old_label, new_label in _REVISION_RESOURCES:
+            refs += [(old_label, None if before is None else before[key]), (new_label, after[key])]
+        entries.append(items + [(label, value) for label, value in refs if value])
+    return detail_text(entries)
+
+
+# 每列按它是什么写：代号换成中文、工厂本地时刻写空格写法、是否写“是 / 否”、更正记录写成逐次明细；其余列是文本或数，
+# 照原值（数据缺口取行里已写好的 ``data_gaps_text``；还没有报工时它是空串，文件里留空格子，不写“未知”）。代号本身留在接口里不动。
+_CELL_WRITERS = {
+    "data_quality": DATA_QUALITY_TEXT.__getitem__,
+    "completion_basis": COMPLETION_BASIS_TEXT.__getitem__,
+    "recorded_at_time_basis": {"factory_local": "现场记录时间"}.__getitem__,
+    "source": REPORT_SOURCE_LABELS.__getitem__,
+    **dict.fromkeys(("planned_start", "planned_end", "actual_start", "confirmed_finish", "event_time", "actual_end",
+                     "recorded_at"), local_time_text),
+    "records_complete": boolean_text,
+    "correction_history": correction_history_text,
+}
 
 
 def _cell(column_key, value):
-    texts = CELL_TEXTS.get(column_key)
-    if texts is None or value is None:
-        return _value(value)
-    return texts[value]
+    if value is None:
+        return "未知"
+    writer = _CELL_WRITERS.get(column_key)
+    return value if writer is None else writer(value)
+
+
+def _summary_value(value, unit):
+    """摘要按规格的单位写：完成率写成百分数（0.5 写 50，0.57 写 57），换算同分析类导出的 ``percent_number``；
+    分母为空的完成率与其余空值一样写未知。"""
+    if value is None:
+        return "未知"
+    if unit == "%":
+        return percent_number(value)
+    return value
+
+
+def _analysis_scope_items(scope, selected):
+    """现场分析：页面已选条件摘要里出现的项，按筛选栏的顺序；选中的批次、资源写 ``selected`` 里的名称。"""
+    items = []
+    if scope["plan_finish_date_from"] is not None:
+        items += [(REPORT_SCOPE_LABELS["plan_finish_date_from"], scope["plan_finish_date_from"]),
+                  (REPORT_SCOPE_LABELS["plan_finish_date_to"], scope["plan_finish_date_to"])]
+    if scope["batch_ref"] is not None:
+        items.append((REPORT_SCOPE_LABELS["batch_ref"], selected["batch_ref"]))
+    if scope["query"]:
+        items.append((REPORT_SCOPE_LABELS["query"], scope["query"]))
+    if scope["resource_type"] is not None:
+        items.append((REPORT_SCOPE_LABELS["resource_type"], DISPLAY_NAMES[scope["resource_type"]]))
+    if scope["resource_ref"] is not None:
+        items.append((REPORT_SCOPE_LABELS["resource_ref"], selected["resource_ref"]))
+    if scope["focus"] != "all":
+        items.append((REPORT_SCOPE_LABELS["focus"], REPORT_FOCUS_LABELS[scope["focus"]]))
+    return items
+
+
+def _catalog_scope_items(scope):
+    """目录报表：统计起止日、搜索词；资源负荷另写占用来源与计算方式版本。"""
+    items = []
+    if scope["window_date_from"] is not None:
+        items += [("统计起日", scope["window_date_from"]), ("统计止日", scope["window_date_to"])]
+    if scope["query"]:
+        items.append(("搜索", scope["query"]))
+    if scope["kind"] == "utilization":
+        items += [("占用来源", UTILIZATION_METRIC_SOURCE_LABELS[scope["metric_source"]]),
+                  ("计算方式版本", scope["metric_version"])]
+    return items
+
+
+def scope_text(data):
+    """筛选范围写成“项目：值”：项目名与取值用页面上的叫法，编号、版本、日期和搜索词照原值；没选的条件（空、“全部”）
+    不写，与页面已选条件摘要一致。计划编号总在，CSV 没有别处写它。"""
+    scope = data["scope"]
+    if scope["kind"] == "execution_analysis":
+        items = [(IDENTITY_LABELS[0], scope["plan_ref"])] + _analysis_scope_items(scope, data["scope_labels"])
+    else:
+        items = [("统计对象", REPORT_CATALOG_SELECTION_LABELS[scope["selection"]]), (IDENTITY_LABELS[0], scope["plan_ref"])]
+        items += _catalog_scope_items(scope)
+    return detail_text([items])
 
 
 def metadata(data, snapshot):
     return [["数据来源", data["provenance"]], ["计划", data["plan"]["display_name"]],
-            [IDENTITY_LABELS[0], data["plan"]["plan_ref"]], ["数据截至", snapshot["as_of"]],
-            [IDENTITY_LABELS[1], snapshot["snapshot_ref"]], ["筛选范围", canonical_json(data["scope"])],
+            [IDENTITY_LABELS[0], data["plan"]["plan_ref"]], ["数据截至", local_time_text(snapshot["as_of"])],
+            [IDENTITY_LABELS[1], snapshot["snapshot_ref"]], ["筛选范围", scope_text(data)],
             ["统计说明与待补资料", "；".join(data["data_gaps"])]]
 
 
-def ensure_export_size(engine, count):
-    decision = engine._build_export_decision(count)
+def ensure_export_size(count: int) -> ReportExportDecision:
+    decision = ReportEngine.build_export_decision(count)
     if decision.mode == "reject_need_async":
         raise WorkbenchCommandRejected("export_too_large", "这次筛出来的条数超过一次能导出的上限，没有开始下载。请缩小筛选范围后再点「导出」。", 413)
     return decision
 
 
-def _export_values(columns, rows):
-    return [[_cell(column["key"], row[column["key"]]) for column in columns] for row in rows]
+def _iter_export_values(columns, rows):
+    """逐行生成导出格子，不先把整份结果展开成一张二维表。"""
+    keys = [column["key"] for column in columns]
+    return ([_cell(key, row[key]) for key in keys] for row in rows)
 
 
-def _append_xlsx_metadata(sheet, data, snapshot):
-    for row in metadata(data, snapshot):
-        append_summary_row(sheet, row, write_only=True)
+def _csv_chunks(header, body):
+    """首块是单个 UTF-8 BOM 加表头行，之后每块是一行数据，行尾都是 ``\\r\\n``。
+
+    只编码调用方已取齐的内存行，生成时不连数据库：下载响应在读事务和读额度都释放后才逐块取它。"""
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\r\n")
+
+    def take():
+        value = text.getvalue()
+        text.seek(0)
+        text.truncate()
+        return value.encode("utf-8")
+
+    writer.writerow(header)
+    yield codecs.BOM_UTF8 + take()
+    for row in body:
+        writer.writerow(row)
+        yield take()
 
 
-def export_table(engine, data, rows, snapshot, format_name):
+class _ChunkReader(io.RawIOBase):
+    """把逐块生成的字节当成只读文件交给下载响应：响应按块读出、边生成边发送，整份文件不在内存里拼成一块。"""
+
+    def __init__(self, chunks):
+        super().__init__()
+        self._chunks = chunks
+        self._pending = memoryview(b"")
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        # 每块至少一个行尾，不会是空块：剩余的读完才取下一块。
+        if not self._pending:
+            chunk = next(self._chunks, None)
+            if chunk is None:
+                return 0
+            self._pending = memoryview(chunk)
+        target = memoryview(buffer)
+        size = min(len(target), len(self._pending))
+        target[:size] = self._pending[:size]
+        self._pending = self._pending[size:]
+        return size
+
+    def close(self):
+        """发完或对方断开时由下载响应关闭：立即结束逐行生成，放掉还没发出的块。"""
+        self._pending = memoryview(b"")
+        self._chunks.close()
+        super().close()
+
+
+def export_table(engine, data, rows, snapshot, format_name, decision):
     if not rows:
         raise WorkbenchCommandRejected("empty_export", "当前筛选范围里没有可导出的结果，没有开始下载。请放宽筛选条件后重试。", 422)
-    decision = ensure_export_size(engine, len(rows))
     columns = data["columns"]
-    values = _export_values(columns, rows)
-    filename = TOPIC_TITLES[data["topic"]] + "-" + export_stamp(snapshot["as_of"])
+    filename = export_title(data["topic"]) + "-" + export_stamp(snapshot["as_of"])
     if format_name == "csv":
-        output = io.StringIO(newline="")
-        writer = csv.writer(output)
-        writer.writerow([column["label"] for column in columns] + ["数据截至", IDENTITY_LABELS[1], "筛选范围", "数据来源", "统计说明与待补资料"])
-        static_values = [_csv_cell(value) for value in [snapshot["as_of"], snapshot["snapshot_ref"],
-            canonical_json(data["scope"]), data["provenance"], "；".join(data["data_gaps"])]]
-        for row in values:
-            writer.writerow([_csv_cell(value) for value in row] + static_values)
-        return ReportExport(filename + ".csv", "text/csv;charset=utf-8", io.BytesIO(output.getvalue().encode("utf-8-sig")), estimated_rows=len(rows))
+        header = [column["label"] for column in columns] + ["数据截至", IDENTITY_LABELS[1], "筛选范围", "数据来源", "统计说明与待补资料"]
+        static_values = [csv_cell(value) for value in [local_time_text(snapshot["as_of"]), snapshot["snapshot_ref"],
+            scope_text(data), data["provenance"], "；".join(data["data_gaps"])]]
+        body = ([csv_cell(value) for value in row] + static_values for row in _iter_export_values(columns, rows))
+        stream = io.BufferedReader(_ChunkReader(_csv_chunks(header, body)))
+        return ReportExport(filename + ".csv", "text/csv;charset=utf-8", stream, estimated_rows=decision.estimated_rows)
     import openpyxl
 
     workbook = openpyxl.Workbook(write_only=True)
@@ -106,16 +234,20 @@ def export_table(engine, data, rows, snapshot, format_name):
     saved = False
     try:
         sheet = workbook.create_sheet("范围与计算方式")
-        _append_xlsx_metadata(sheet, data, snapshot)
-        for key, value in data["summary"].items():
-            append_write_only_row(sheet, [key, _value(value)])
+        for row in metadata(data, snapshot):
+            append_write_only_row(sheet, row)
+        summary = data["summary"]
+        for key, label, unit in SUMMARY_FIELDS:
+            append_write_only_row(sheet, [label + "（" + unit + "）", _summary_value(summary[key], unit)])
         sheet = workbook.create_sheet("范围全部结果")
         append_write_only_row(sheet, [column["label"] for column in columns], is_header=True)
-        for row in values:
+        for row in _iter_export_values(columns, rows):
             append_write_only_row(sheet, row)
+        for ws in workbook.worksheets:
+            preserve_carriage_returns(ws)
         workbook.save(output)
         saved = True
         output.seek(0)
     finally:
         close_workbook(workbook, saved=saved)
-    return ReportExport(filename + ".xlsx", engine.XLSX_CONTENT_TYPE, output, mode=decision.mode, estimated_rows=len(rows))
+    return ReportExport(filename + ".xlsx", engine.XLSX_CONTENT_TYPE, output, estimated_rows=decision.estimated_rows)

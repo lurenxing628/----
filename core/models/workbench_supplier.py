@@ -1,12 +1,12 @@
-"""Supplier input normalization and public state projection."""
+"""Supplier input normalization."""
 
 from __future__ import annotations
 
 from typing import Any, Dict
 
 from core.errors import ValidationError
-from core.models.workbench_resource_input import resource_object, resource_text
-from core.models.workbench_resource_status import PUBLIC_STATUS_VALUES, reasoned_resource_state
+from core.models.workbench_resource_input import business_code_text, resource_object, resource_text
+from core.models.workbench_resource_status import PUBLIC_STATUS_VALUES
 from core.shared.refs import is_ref
 from core.shared.strict_parse import EXTERNAL_DAYS_RANGE_TEXT, is_external_days
 
@@ -34,15 +34,8 @@ def _relationships(value):
     return {"op_type_refs": sorted(refs)}
 
 
-def normalize_supplier_input(action: str, payload: Any) -> Dict[str, Any]:
-    if type(action) is not str or action not in _TOP_LEVEL:
-        raise ValidationError("不支持的供应商操作。", field="action")
-    payload = resource_object(payload, _TOP_LEVEL[action], "input")
-    if action == "delete":
-        return {}
+def normalize_supplier_body(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
-    if action == "create":
-        result["business_code"] = resource_text(payload.get("business_code"), "business_code")
     if action == "create" or "label" in payload:
         result["label"] = resource_text(payload.get("label"), "label")
     fields = resource_object(payload.get("fields", {}), _FIELDS, "fields")
@@ -64,6 +57,16 @@ def normalize_supplier_input(action: str, payload: Any) -> Dict[str, Any]:
     return result
 
 
-def supplier_state(status, profile) -> Dict[str, Any]:
-    """Project stored supplier status and optional profile reason into public status and inactive_reason."""
-    return reasoned_resource_state("supplier", status, profile)
+def normalize_supplier_input(action: str, payload: Any) -> Dict[str, Any]:
+    if type(action) is not str or action not in _TOP_LEVEL:
+        raise ValidationError("不支持的供应商操作。", field="action")
+    payload = resource_object(payload, _TOP_LEVEL[action], "input")
+    if action == "delete":
+        return {}
+    result: Dict[str, Any] = {}
+    if action == "create":
+        result["business_code"] = business_code_text(
+            payload.get("business_code"), label="供应商编号"
+        )
+    result.update(normalize_supplier_body(action, payload))
+    return result

@@ -1,13 +1,6 @@
 """Describe the recorded business-objective selection without rerunning it."""
 
-from core.models.objective import metric_label_for, objective_choice_labels
-
-from .decision_metrics import metric_definitions
-
-
-def _metric_name(metric):
-    return {"failed_ops": "未安排工序", "overdue_count": "超期批次", "total_tardiness_hours": "总拖期",
-            "weighted_tardiness_hours": "加权拖期", "makespan_hours": "安排总时长", "changeover_count": "换型次数"}.get(metric, metric_label_for(metric))
+from core.models.objective import metric_label_for, metric_unit_for, objective_choice_labels
 
 
 def _entry(key, label, text, *, state="complete", unit=None, selected=None,
@@ -26,11 +19,9 @@ def selection_explanation(basis):
     entries = [_entry("shared_objectives", "共同优化", "多个业务方向共用一次求解和一份安排档案。",
                       state="complete", source="saved_selection", scope="shared_search")]
     fields = basis["objective_field_order"][primary]
-    units = {row["key"]: row["unit"] for row in metric_definitions()}
-    units["failed_ops"] = "道"
     for field, value in zip(fields, basis["selected_score"]):
-        entries.append(_entry("score_" + field, _metric_name(field), "按计算时保存的完整指标顺序选择。",
-            state="complete" if value is not None else "unavailable", unit=units.get(field), selected=value,
+        entries.append(_entry("score_" + field, metric_label_for(field), "按计算时保存的完整指标顺序选择。",
+            state="complete" if value is not None else "unavailable", unit=metric_unit_for(field), selected=value,
             scope="saved_scoring_scope"))
     issues = ([] if known else [{"code": "score_components_unavailable", "message": "所选范围缺少完整评分分量。"}])
     return {"headline": headline, "entries": entries, "issues": issues}
@@ -39,8 +30,7 @@ def selection_explanation(basis):
 def unselected_explanation():
     """A run that saved no selection yet names what is not recorded."""
     return {"headline": "本次排产尚未保存推荐方案。",
-            "entries": [_entry("selection_policy", "选择方式", "这条记录未保存选择方式。", state="unavailable"),
-                        _entry("objective", "实际目标", "本次目标为“缺项”。", state="unavailable"),
-                        _entry("selected_identity", "计算时推荐", "保存推荐为 未记录；按目标比较选出的方案为 未记录；"
-                               "关键工序时间比较基准为 未记录。", state="unavailable")],
+            "entries": [_entry("selection_policy", "选择方式", "这条记录尚未保存选择依据。", state="unavailable"),
+                        _entry("objective", "实际目标", "这条记录尚未保存主目标。", state="unavailable"),
+                        _entry("selected_identity", "计算时推荐", "这条记录尚未保存推荐候选。", state="unavailable")],
             "issues": []}

@@ -154,7 +154,6 @@ body.aps-workbench .tt-directory>.wb-pager,body.aps-workbench .tt-gantt>.wb-page
 .trial-adoption-action .ta-notice{padding:10px var(--space-3);margin:var(--space-2) 0;border-left:3px solid var(--ui-warning);background:var(--ui-surface-muted);overflow-wrap:anywhere}
 .trial-adoption-action .ta-records{padding-top:10px;color:var(--ui-info-muted);font-size:var(--font-size-1);overflow-wrap:anywhere}.trial-adoption-action .ta-result{color:var(--ui-success-text);padding:10px 0}
 .trial-adoption-action .ta-result p{color:var(--ui-info-muted);font-size:var(--font-size-1);margin:var(--space-1) 0}.trial-adoption-action button{white-space:normal;max-width:100%}
-.trial-adoption-action .ta-inline{font-size:var(--font-size-1);color:var(--ui-info-muted);max-width:460px;overflow-wrap:anywhere}
 @media(max-width:1280px){.trial-adoption-action .ta-body{padding:var(--space-3)}.trial-adoption-action .ta-scope{grid-template-columns:1fr}.trial-adoption-action .modal-f{padding:var(--space-3)}}
 
 /* TrialAdoptionHistoryStyles.jsx */
@@ -169,10 +168,8 @@ body.aps-workbench .tt-directory>.wb-pager,body.aps-workbench .tt-gantt>.wb-page
 .tah-head .btn{margin-left:auto}
 .tah-state{padding:1px 5px;border-radius:3px;color:var(--ui-info-muted);background:var(--ui-surface-muted)}
 .tah-current{color:var(--ui-success-text);background:var(--ui-success-bg)}
-.tah-unavailable{color:var(--ui-warning-text);background:var(--ui-warning-bg)}
 .tah-list p{margin:var(--space-1) 0;overflow-wrap:anywhere;white-space:pre-wrap}
 .tah-list details{margin-top:var(--space-1);overflow-wrap:anywhere}
 .tah-refs{display:grid;grid-template-columns:92px minmax(0,1fr);gap:var(--space-1) var(--space-2);margin:6px 0}
 .tah-refs dt{color:var(--ui-info-muted)}.tah-refs dd{margin:0;overflow-wrap:anywhere}
-.tah-gap{color:var(--ui-warning-text)}
 .trial-workspace .tt-tabs{flex-wrap:wrap;row-gap:0}

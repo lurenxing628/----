@@ -1,14 +1,13 @@
 """Persist full candidate sets independently from formal Schedule."""
 
+from core.shared.local_datetime import datetime_to_us
 from core.shared.strict_json import canonical_json
-
-from .schedule_repo import STORED_INSTANT_COLUMNS, stored_instants
 
 _TASK_INSERT_SQL = (
     "INSERT INTO WorkbenchRunCandidateTasks("
     "row_ref,candidate_ref,operation_ref,ordinal,op_id,source,machine_id,operator_id,"
-    "start_time,end_time,start_us,end_us,is_point_event,locked"
-    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    "start_us,end_us,locked"
+    ") VALUES (?,?,?,?,?,?,?,?,?,?,?)"
 )
 
 
@@ -21,7 +20,8 @@ def _encode_task_row(task, ordinal: int):
         "source": task["source"],
         "machine_id": task["machine_id"],
         "operator_id": task["operator_id"],
-        **dict(zip(STORED_INSTANT_COLUMNS, stored_instants(task["start_time"], task["end_time"]))),
+        "start_us": datetime_to_us(task["start_time"]),
+        "end_us": datetime_to_us(task["end_time"]),
         "locked": int(task["locked"]),
     }
 
@@ -72,11 +72,8 @@ class WorkbenchRunResultRepository:
                         task["source"],
                         task["machine_id"],
                         task["operator_id"],
-                        task["start_time"],
-                        task["end_time"],
                         task["start_us"],
                         task["end_us"],
-                        task["is_point_event"],
                         task["locked"],
                     )
                     for task in row["tasks"]

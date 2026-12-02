@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -24,7 +25,7 @@ class MachineTypeState(Dict[str, str]):
     def __init__(self) -> None:
         super().__init__()
         # Rows live in run-owned ``OwnedTypeEntries`` (deliberately not a list subclass).
-        self._entries: Dict[str, OwnedTypeEntries] = {}
+        self._entries: Dict[str, OwnedTypeEntries] = defaultdict(OwnedTypeEntries)
         self.demand: Optional[ResourceDemand] = None
         # Lifecycle events already applied to ``demand``: ("complete", op_id) / ("block_batch", batch_id).
         # A decode resumed from a checkpoint rebuilds the demand for its own operation objects and
@@ -52,12 +53,11 @@ class MachineTypeState(Dict[str, str]):
             else:
                 raise ValueError("unknown demand event: " + str(kind))
 
-    def record(self, machine_id: str, start: Optional[datetime], end: datetime, op_id: Optional[int], op_type: str) -> None:
+    def record(self, machine_id: str, start: datetime, end: datetime, op_id: int, op_type: str) -> None:
         """Record a positive resource interval with its actual type identity."""
-        if type(start) is datetime and type(end) is datetime and type(op_id) is int and op_id > 0 and end > start:
-            entries = self._entries.setdefault(machine_id, OwnedTypeEntries())
-            row = (start, end, op_id, op_type)
-            entries.insert(bisect_right(entries, row), row)
+        entries = self._entries[machine_id]
+        row = (start, end, op_id, op_type)
+        entries.insert(bisect_right(entries, row), row)
 
     def neighbor_witness(self, machine_id: str) -> Tuple[int, Optional[str]]:
         """O(1) change witness for one machine: recorded neighbor count plus the tail type."""
@@ -65,9 +65,11 @@ class MachineTypeState(Dict[str, str]):
         return (len(entries) if entries is not None else 0), self.get(machine_id)
 
     def insertion_penalty(self, machine_id: str, start: datetime, end: datetime, op_id: int, op_type: str) -> int:
-        if not op_type or start == end:
+        if not op_type:
             return 0
-        entries = self._entries.get(machine_id, [])
+        entries = self._entries.get(machine_id)
+        if not entries:
+            return 0
         index = bisect_left(entries, (start, end, op_id, op_type))
         before = entries[index - 1] if index else None
         after = entries[index] if index < len(entries) else None
@@ -91,7 +93,7 @@ def slot_changeover_penalty(
     state: Optional[MachineTypeState], *, op: OpForScheduleAlgo, machine_id: str,
     start: datetime, end: datetime,
 ) -> int:
-    if state is None or start == end or not state._entries.get(machine_id):
+    if state is None or start == end:
         return 0
     return state.insertion_penalty(machine_id, start, end, op.id, op.op_type_id)
 
@@ -101,13 +103,12 @@ def prefer_resource_pair(
 ) -> bool:
     if candidate[:2] != best[:2] or state.demand is None:
         return candidate < best
-    pairs = ((candidate[-2], candidate[-1]), (best[-2], best[-1]))
-    if state.demand.comparison_is_neutral(op, *pairs):
+    penalties = state.demand.pair_penalties(op, (candidate[-2], candidate[-1]), (best[-2], best[-1]))
+    if penalties is None:
         return candidate < best
     # Certify only hints that could change this choice. Equal unverified hints
     # and a failed certificate both preserve the original tie breaker.
-    penalties = state.demand.penalties(op, pairs)
-    return (penalties[0],) + candidate[2:] < (penalties[1],) + best[2:]
+    return penalties[0] < penalties[1]
 
 
 def initialize_resource_quality(

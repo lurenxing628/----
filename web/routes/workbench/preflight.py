@@ -14,33 +14,69 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import (
     SCHEDULING_PREFERENCES_ACTION,
     SCHEDULING_PREFERENCES_SUBJECT,
+    AdmittedRunInput,
 )
+from core.models.workbench_run_job import AdmittedPreflightInput
 from core.services.workbench.run.preferences import SchedulingPreferencesService
+from core.services.workbench.run.preflight import PreflightService
 from core.shared.refs import new_ref
-from core.shared.strict_json import canonical_json
 from web.api_responses import failure, json_response, query_success
-from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token
+from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token_with_expiry
 
 from .api_responses import api_endpoint, domain_failure, rejection_failure
-from .read_context import bind_read_snapshot, current_snapshot_time
-from .request_json import BodyTexts, command_body
-from .write_context import issue_write_context, validate_write_context
+from .read_context import current_snapshot_time, unbound_snapshot
+from .request_json import BodyTexts, command_body, read_json_body
+from .write_context import admit_write_context, issue_write_context
 
 if TYPE_CHECKING:
     from core.services.workbench.run.preflight import PreparedPreflight
     from core.services.workbench.run.preflight_facts import PreflightFacts
 
 INPUT_SCOPE = "workbench-preflight-input-v1"
+_PREFLIGHT_BODY = BodyTexts(
+    transport="提交的内容格式不正确，排产检查没有执行。请刷新页面后重新点「开始排产检查」。",
+    malformed="提交的内容读不出来，排产检查没有执行。请刷新页面后重新点「开始排产检查」。",
+    incomplete="提交的内容格式不正确，排产检查没有执行。请刷新页面后重新点「开始排产检查」。",
+)
 
 
-def _preflight_binding(conn, input_ref):
-    if not conn.in_transaction:
-        raise RuntimeError("Preflight input revalidation requires the caller's transaction")
+def issue_preflight_input_token(run_input: AdmittedRunInput, fingerprint, *, ttl_seconds=900):
+    """签发私有排产检查续读令牌：把这次检查定型的排产输入（规范输入、``RunDates`` 与三态 ``HoldWindowSpec``）与指纹一并绑定。"""
+    binding = {
+        "input": run_input,
+        "fingerprint": fingerprint,
+        "check_ref": new_ref(),
+    }
+    return issue_public_token_with_expiry(
+        INPUT_SCOPE,
+        MappingProxyType(binding),
+        key=binding["check_ref"],
+        group=fingerprint,
+        ttl_seconds=ttl_seconds,
+    )
+
+
+def _resolve_preflight_input_token(input_ref):
     try:
-        bound = resolve_public_token(INPUT_SCOPE, input_ref, message="排产检查结果已过期，这次排产没有开始。请重新点「开始排产检查」。", field="input_ref")
+        return resolve_public_token_with_expiry(
+            INPUT_SCOPE,
+            input_ref,
+            message="排产检查结果已过期，这次排产没有开始。请重新点「开始排产检查」。",
+            field="input_ref",
+        )
     except ValidationError as exc:
         raise WorkbenchCommandRejected("snapshot_stale", "排产检查结果已过期或读不出来，这次排产没有开始。请重新点「开始排产检查」。") from exc
-    return bound["input"], bound["fingerprint"]
+
+
+def admit_preflight_input_token(input_ref: str) -> AdmittedPreflightInput:
+    """纯内存核验并定型排产检查续读令牌，一次取出绑定内容与到期时间戳；过期即抛 409 snapshot_stale。"""
+    bound, expires_at = _resolve_preflight_input_token(input_ref)
+    return AdmittedPreflightInput(
+        input_ref=input_ref,
+        run_input=bound["input"],
+        fingerprint=bound["fingerprint"],
+        expires_at=expires_at,
+    )
 
 
 def _require_current(original, current):
@@ -48,29 +84,25 @@ def _require_current(original, current):
         raise WorkbenchCommandRejected("snapshot_stale", "排产检查之后批次范围或现场记录有变化，这次排产没有开始。请重新点「开始排产检查」。")
 
 
-def evaluate_preflight_input_prepared(conn, input_ref: str, *, facts: "PreflightFacts",
+def evaluate_preflight_input_prepared(conn, admitted: AdmittedPreflightInput, *, facts: "PreflightFacts",
                                       material_day: str) -> "PreparedPreflight":
-    """Private same-transaction continuation; caller owns transaction, PreflightFacts and the material day."""
-    from core.services.workbench.run.preflight import PreflightService
-
-    normalized, original = _preflight_binding(conn, input_ref)
-    _require_current(original, facts.fingerprint())
-    return PreflightService(conn).evaluate_prepared(normalized, facts=facts, material_day=material_day,
-                                                    fingerprint=original)
+    """Private same-transaction continuation; caller owns transaction, admitted token, PreflightFacts and the material day."""
+    _require_current(admitted.fingerprint, facts.fingerprint())
+    return PreflightService(conn).evaluate_prepared(
+        admitted.run_input,
+        facts=facts,
+        material_day=material_day,
+        fingerprint=admitted.fingerprint,
+    )
 
 
 def scheduling_preflight():
-    from core.services.workbench.run.preflight import PreflightService
-
     try:
-        if request.args or not request.is_json:
-            raise WorkbenchCommandRejected("invalid_input", "提交的内容格式不正确，排产检查没有执行。请刷新页面后重新点「开始排产检查」。", 400)
+        body = read_json_body(_PREFLIGHT_BODY)
         as_of = current_snapshot_time()
-        data, fingerprint = PreflightService(g.db).evaluate(request.get_json(), material_day=as_of.date().isoformat())
-        binding = {"input": data["normalized_input"], "fingerprint": fingerprint,
-                   "check_ref": new_ref()}
-        token, expires = issue_public_token_with_expiry(INPUT_SCOPE, MappingProxyType(binding), key=binding["check_ref"],
-                                                       group=fingerprint, ttl_seconds=900)
+        prepared = PreflightService(g.db).evaluate_input(body, material_day=as_of.date().isoformat())
+        data = prepared.data
+        token, expires = issue_preflight_input_token(prepared.run_input, prepared.fingerprint)
         data.update(input_ref=token, input_expires_at=datetime.fromtimestamp(expires).strftime("%Y-%m-%dT%H:%M:%S"),
                     write_context={"write_token": None, "expires_at": None,
                                    "capabilities": {"scheduling.preflight": True, "scheduling.run": False},
@@ -86,7 +118,7 @@ def scheduling_preflight():
         request_ref = uuid4().hex
         current_app.logger.exception("只读排产前检查失败 request_ref=%s", request_ref)
         response = failure("storage_failure", "排产检查没有完成，没有生成这次排产，也没有改动任何业务数据。请刷新重试；仍不行请联系维护人员，并告知下方编号。", 500,
-                           committed=False, request_ref=request_ref)
+                           request_ref=request_ref)
     return response
 
 
@@ -98,8 +130,8 @@ def scheduling_preferences_read():
     with TransactionManager(g.db).transaction():
         data, state = SchedulingPreferencesService(g.db).snapshot()
         data["write_context"] = issue_write_context(SCHEDULING_PREFERENCES_SUBJECT, [SCHEDULING_PREFERENCES_ACTION], state)
-        snapshot = bind_read_snapshot({"kind": "scheduling_preferences"}, canonical_json(state), as_of=as_of)
-    return query_success(data, snapshot)
+    # 排产偏好只读这一次、不续读；保存时由写令牌核对它没变。
+    return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
@@ -109,7 +141,7 @@ def scheduling_preferences_write():
                         stale="本页数据已过期，排产范围还没有保存。请刷新页面后重新选择。")
     result = SchedulingPreferencesService(g.db, current_app.logger).save(
         body["input"], request_key=body["request_key"],
-        validate_context=lambda subject, action, state: validate_write_context(body["write_token"], subject, action, state))
+        admit_context=lambda subject, action: admit_write_context(body["write_token"], subject, action))
     return json_response(result)
 
 

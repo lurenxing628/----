@@ -1,58 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional
-
-_COUNTER_BUCKETS = ("fallback_counts",)
-_SAMPLE_BUCKETS = ("fallback_samples",)
+from typing import Dict
 
 
-def make_algo_stats() -> Dict[str, Any]:
-    return {"fallback_counts": {}, "fallback_samples": {}}
-
-
-def increment_counter(
-    target: Dict[str, Any], key: str, amount: int = 1,
-) -> None:
-    # Counts are the decoder's own integers (len()/counters/event.count); they are summed as given.
-    if amount == 0:
-        return
-    current_bucket = target["fallback_counts"]
-    current_bucket[key] = current_bucket.get(key, 0) + amount
-
-
-def merge_algo_stats(*sources: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    merged = make_algo_stats()
-    for src in sources:
-        if not isinstance(src, Mapping):
-            continue
-        _merge_counter_buckets(merged, src)
-        _merge_sample_buckets(merged, src)
-    return merged
-
-
-def _merge_counter_buckets(merged: Dict[str, Any], src: Mapping[str, Any]) -> None:
-    for bucket in _COUNTER_BUCKETS:
-        part = src.get(bucket)
-        if not isinstance(part, Mapping):
-            continue
-        bucket_out = merged[bucket]
-        for key, value in part.items():
-            if value == 0:
-                continue
-            bucket_out[key] = bucket_out.get(key, 0) + value
-
-
-def _merge_sample_buckets(merged: Dict[str, Any], src: Mapping[str, Any]) -> None:
-    for bucket in _SAMPLE_BUCKETS:
-        part = src.get(bucket)
-        if not isinstance(part, Mapping):
-            continue
-        bucket_out = merged[bucket]
-        for key, value in part.items():
-            if not isinstance(value, list) or not value:
-                continue
-            existing = bucket_out.get(key)
-            existing_list = existing if isinstance(existing, list) else []
-            # 合并结果自带新列表；样本条目只读，下游不改条目本身。
-            existing_list.extend(value)
-            bucket_out[str(key)] = existing_list
+def increment_counter(counts: Dict[str, int], key: str) -> None:
+    counts[key] = counts.get(key, 0) + 1

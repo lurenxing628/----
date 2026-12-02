@@ -4,17 +4,18 @@ import heapq
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple
 
 from core.algorithm_contracts.changeover_events import type_transition
+from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
 from core.algorithm_contracts.value_domains import INTERNAL
 from core.algorithms.greedy.dispatch.sgs_graph import graph_priority_key_map
-from core.errors import ValidationError
+from core.services.scheduler.run.optimizer.neighborhood_move_support import resource_occupancy_rows
 
 if TYPE_CHECKING:
-    from core.algorithms.greedy.dispatch.sgs_graph import PreparedGraphReadyTopology
     from core.algorithms.greedy.dispatch.sgs_priority_keys import ValidatedGraphPriorityKeys
+    from core.algorithms.greedy.schedule_preparation import NativeSchedulePreparation
 
 
 @dataclass(frozen=True)
@@ -26,8 +27,8 @@ class RepairDecision:
     """
 
     batch_order: Tuple[str, ...]
-    operation_order: Tuple[int, ...] = ()
-    resource_overrides: Tuple[Tuple[int, str, str], ...] = ()
+    operation_order: Tuple[int, ...]
+    resource_overrides: Tuple[Tuple[int, str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -39,22 +40,15 @@ class PreparedRepairScope:
     successors: Dict[int, set]
     changeable_op_ids: FrozenSet[int]
     changeable_operations: Tuple[Any, ...]
-    qualified_pairs_by_op_id: Dict[int, Tuple[Tuple[str, str], ...]]
-    resource_pairs_for: Callable[[Any], Tuple[Tuple[str, str], ...]]
-
-    def sorted_pairs_for(self, op: Any) -> Tuple[Tuple[str, str], ...]:
-        op_id = op.id
-        cached = self.qualified_pairs_by_op_id.get(op_id)
-        if cached is None:
-            cached = tuple(sorted(self.resource_pairs_for(op)))
-            self.qualified_pairs_by_op_id[op_id] = cached
-        return cached
+    sorted_resource_pairs_for: Callable[[Any], Tuple[Tuple[str, str], ...]]
+    # The run's seed occupancies and outside occupancies: a decoded parent's resource timelines hold them.
+    seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]]
+    outside_occupancies: Tuple[ResourceOccupancy, ...]
 
 
 @dataclass(frozen=True)
 class RepairParentPreparation:
     operations_by_id: Dict[int, Any]
-    mutable_operation_ids: FrozenSet[int]
     mutable_batch_ids: FrozenSet[str]
     decoded_rows: Dict[int, Any]
     current_resources: Dict[int, Tuple[Optional[str], Optional[str]]]
@@ -62,7 +56,7 @@ class RepairParentPreparation:
     successors: Dict[int, set]
     operation_order: Tuple[int, ...]
     operation_ranks: Dict[int, int]
-    resource_timelines: List[List[Any]]
+    resource_timeline_groups: Dict[Tuple[str, str], List[ScheduleResult]]
     batch_end_times: Dict[str, datetime]
     changeovers_by_batch: Dict[str, float]
     latest_end_time: Optional[datetime]
@@ -72,13 +66,13 @@ class RepairParentPreparation:
 
 
 def prepare_repair_scope(
-    operations: List[Any],
-    topology: PreparedGraphReadyTopology,
-    *,
-    resource_pairs_for: Callable[[Any], Tuple[Tuple[str, str], ...]],
+    operations_by_id: Dict[int, Any], preparation: NativeSchedulePreparation,
 ) -> PreparedRepairScope:
-    """``operations`` are exactly the topology's schedulable operations; its id set is shared, not rebuilt."""
-    by_id = _operations_by_id(operations)
+    """``operations_by_id`` indexes exactly the preparation topology's schedulable operations (the decode
+    session's ``operations_by_id``); the index and the topology's id set are shared, not rebuilt. Qualified
+    pairs, seed occupancies and outside occupancies are the preparation's."""
+    operations = operations_by_id.values()
+    topology = preparation.graph_topology()
     mutable = topology.schedulable_ids
     mutable_batches = frozenset(op.batch_id for op in operations)
     predecessors = {op_id: set(topology.predecessors[op_id]) & mutable for op_id in mutable}
@@ -86,15 +80,16 @@ def prepare_repair_scope(
     changeable_operations = tuple(op for op in operations if _can_change_resources(op))
     changeable_op_ids = frozenset(op.id for op in changeable_operations)
     return PreparedRepairScope(
-        operations_by_id=by_id,
+        operations_by_id=operations_by_id,
         mutable_operation_ids=mutable,
         mutable_batch_ids=mutable_batches,
         predecessors=predecessors,
         successors=successors,
         changeable_op_ids=changeable_op_ids,
         changeable_operations=changeable_operations,
-        qualified_pairs_by_op_id={},
-        resource_pairs_for=resource_pairs_for,
+        sorted_resource_pairs_for=preparation.sorted_qualified_resource_pairs,
+        seed_occupancies_by_op_id=preparation.seed_occupancies_by_op_id,
+        outside_occupancies=preparation.outside_occupancies,
     )
 
 
@@ -110,8 +105,10 @@ def prepare_repair_parent(
     rows = _decoded_rows(candidate, by_id)
     current = {op_id: (row.machine_id, row.operator_id) for op_id, row in rows.items()}
     inherited = _inherited_resource_rows(current, changeable_op_ids=scope.changeable_op_ids)
-    timelines_by_resource = resource_timeline_groups(candidate["results"])
-    timelines = list(timelines_by_resource.values())
+    timelines_by_resource = resource_timeline_groups(
+        candidate["results"], seed_occupancies_by_op_id=scope.seed_occupancies_by_op_id,
+        outside_occupancies=scope.outside_occupancies,
+    )
     batch_ends = {}
     for row in candidate["results"]:
         batch_ends[row.batch_id] = max(batch_ends.get(row.batch_id, row.end_time), row.end_time)
@@ -123,10 +120,11 @@ def prepare_repair_parent(
         predecessors = scope.predecessors
         order = decoded_topological_order(rows, predecessors, successors)
     return RepairParentPreparation(
-        operations_by_id=by_id, mutable_operation_ids=mutable, mutable_batch_ids=mutable_batches,
+        operations_by_id=by_id, mutable_batch_ids=mutable_batches,
         decoded_rows=rows, current_resources=current, predecessors=predecessors,
         successors=successors, operation_order=order,
-        operation_ranks={op_id: index for index, op_id in enumerate(order)}, resource_timelines=timelines,
+        operation_ranks={op_id: index for index, op_id in enumerate(order)},
+        resource_timeline_groups=timelines_by_resource,
         batch_end_times=batch_ends, changeovers_by_batch=changeovers,
         latest_end_time=max((row.end_time for row in rows.values()), default=None),
         inherited_resources=inherited, decoded_batch_order=candidate["decoded_batch_order"],
@@ -148,14 +146,18 @@ def decoded_topological_order(
             pending[child] -= 1
             if not pending[child]:
                 heapq.heappush(ready, (rows[child].start_time, rows[child].end_time, child))
-    if len(order) != len(rows):
-        raise ValueError("GraphReady repair cannot reorder a cyclic mutable graph")
     return tuple(order)
 
 
-def resource_timeline_groups(results: List[ScheduleResult]) -> Dict[Tuple[str, str], List[ScheduleResult]]:
+def resource_timeline_groups(
+    results: List[ScheduleResult], *, seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
+    outside_occupancies: Tuple[ResourceOccupancy, ...],
+) -> Dict[Tuple[str, str], List[ScheduleResult]]:
+    """Each machine's and operator's timeline of the results' resource time (``resource_occupancy_rows``): rows
+    that each last a positive time, so a point event is on no timeline and adjacent rows are real neighbours."""
     timelines: Dict[Tuple[str, str], List[ScheduleResult]] = defaultdict(list)
-    for row in results:
+    for row in resource_occupancy_rows(
+            results, seed_occupancies_by_op_id=seed_occupancies_by_op_id, outside_occupancies=outside_occupancies):
         for field, resource in (("machine_id", row.machine_id), ("operator_id", row.operator_id)):
             if resource is not None:
                 timelines[(field, resource)].append(row)
@@ -168,17 +170,11 @@ def _batch_changeovers(timelines: Dict[Tuple[str, str], List[Any]], batches: Fro
     for (kind, _resource), rows in timelines.items():
         if kind != "machine_id":
             continue
-        previous = None
-        for row in rows:
-            if row.start_time == row.end_time:
-                continue
-            if previous is not None and type_transition(
-                previous.op_type_id, row.op_type_id, previous.op_id, row.op_id,
-            ) == 1:
+        for previous, row in zip(rows, rows[1:]):
+            if type_transition(previous.op_type_id, row.op_type_id, previous.op_id, row.op_id) == 1:
                 for changed in (previous, row):
                     if changed.batch_id in batches:
                         counts[changed.batch_id] = counts.get(changed.batch_id, 0.0) + 1.0
-            previous = row
     return counts
 
 
@@ -193,7 +189,7 @@ def repair_decision_inputs(
         keys = {op_id: (float(rank), ranks[by_id[op_id].batch_id]) for rank, op_id in enumerate(decision.operation_order)}
     else:
         keys = {op_id: (ranks[op.batch_id],) for op_id, op in by_id.items()}
-    return graph_priority_key_map(keys, schedulable_ids=prepared_parent.mutable_operation_ids), overrides
+    return graph_priority_key_map(keys), overrides
 
 
 # Resource moves offered per decoded parent.
@@ -210,11 +206,9 @@ def iter_resource_decisions(
     scope = prepared_parent.scope
     generated = 0
     for op in scope.changeable_operations:
-        if op.id not in current:
-            _invalid("results", reason="graph_ready_repair_scope_mismatch")
         if not all(current[op.id]):
             continue  # A point event without a selected pair does not introduce resources.
-        for pair in scope.sorted_pairs_for(op):
+        for pair in scope.sorted_resource_pairs_for(op):
             if pair == current[op.id]:
                 continue
             overrides = dict(inherited)
@@ -224,10 +218,6 @@ def iter_resource_decisions(
             generated += 1
             if generated >= _MAX_RESOURCE_DECISIONS:
                 return
-
-
-def _operations_by_id(operations: List[OpForScheduleAlgo]) -> Dict[int, OpForScheduleAlgo]:
-    return {op.id: op for op in operations}
 
 
 def _inherited_resource_rows(current, *, changeable_op_ids: FrozenSet[int]):
@@ -243,18 +233,8 @@ def _can_change_resources(op: OpForScheduleAlgo) -> bool:
 
 
 def _decoded_rows(candidate: Dict[str, Any], by_id: Dict[int, OpForScheduleAlgo]) -> Dict[int, Any]:
-    out = {}
-    for result in candidate["results"]:
-        op_id = result.op_id
-        if op_id not in by_id:
-            continue  # Fixed seed results are outside the mutable decision scope.
-        if op_id in out:
-            _invalid("results", reason="graph_ready_repair_scope_mismatch")
-        out[op_id] = result
-    return out
-
-
-def _invalid(field: str, *, reason: str) -> None:
-    raise ValidationError(
-        "GraphReady repair 决策无效：" + field, field="graph_ready_elite_repair", details={"reason": reason},
-    )
+    return {
+        result.op_id: result
+        for result in candidate["results"]
+        if result.op_id in by_id
+    }

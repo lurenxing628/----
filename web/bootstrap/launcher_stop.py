@@ -9,6 +9,7 @@ from typing import (
     Any,
     Dict,
     Optional,
+    Tuple,
 )
 
 from .launcher_chrome import (
@@ -20,29 +21,28 @@ from .launcher_cleanup_result import delete_runtime_contract_files_result
 from .launcher_contract_result import (
     CONTRACT_STATUS_INVALID,
     CONTRACT_STATUS_UNREADABLE,
-    read_runtime_contract_result,
+    read_runtime_contract_result_from_state_dir,
 )
 from .launcher_endpoint_result import (
-    RuntimeEndpointReadResult,
     read_runtime_endpoint_files_result,
 )
 from .launcher_health import (
-    HealthProbeResult,
     probe_runtime_health_result,
 )
 from .launcher_lock_result import (
     LOCK_STATUS_MISSING,
     LOCK_STATUS_VALID,
-    read_runtime_lock_result,
+    read_runtime_lock_result_from_state_dir,
 )
+from .launcher_network import urlopen_local
 from .launcher_observability import (
     launcher_log_warning,
 )
 from .launcher_paths import (
     RUNTIME_SHUTDOWN_PATH,
     default_chrome_profile_dir,
-    resolve_runtime_state_paths,
     resolve_runtime_stop_context,
+    state_dir_paths,
 )
 from .launcher_processes import (
     pid_matches_contract,
@@ -55,6 +55,7 @@ from .launcher_stop_cleanup import (
     release_initial_runtime_locks,
 )
 from .launcher_stop_state import (
+    RuntimeStopStatus,
     runtime_state_name,
     runtime_stop_is_complete,
 )
@@ -64,7 +65,7 @@ _SHUTDOWN_REQUEST_TIMEOUT_SECONDS = 3.0
 
 
 def _contract_log_kwargs(contract: Dict[str, Any]) -> Dict[str, str]:
-    data_dirs = contract.get("data_dirs") or {}
+    data_dirs = contract.get("data_dirs")
     state_dir = ""
     if isinstance(data_dirs, dict):
         state_dir = str(data_dirs.get("log_dir") or "").strip()
@@ -97,7 +98,7 @@ def _request_runtime_shutdown(contract: Dict[str, Any]) -> bool:
     req.add_header("X-APS-Shutdown-Token", contract["shutdown_token"])
     req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=_SHUTDOWN_REQUEST_TIMEOUT_SECONDS) as resp:
+        with urlopen_local(req, timeout=_SHUTDOWN_REQUEST_TIMEOUT_SECONDS) as resp:
             return int(resp.status) < 400
     except urllib.error.HTTPError as e:
         if e.code == 503 and contract.get("shutdown_path") != HOST_STOP_PATH:
@@ -125,19 +126,20 @@ def _stop_aps_chrome_if_requested(stop_aps_chrome: bool, profile_dir: str, *, st
 def _runtime_identity(
     contract: Optional[Dict[str, Any]], lock_payload: Optional[Dict[str, Any]], *, state_dir: str
 ) -> Dict[str, Any]:
-    contract_pid = contract["pid"] if contract else 0
-    lock_pid = lock_payload["pid"] if lock_payload else 0
-    expected_exe_path = str((contract or {}).get("exe_path") or (lock_payload or {}).get("exe_path") or "").strip()
-    pid = contract_pid if contract_pid > 0 else lock_pid
-    pid_state = query_pid_state(pid, state_dir=state_dir) if pid > 0 else False
+    # 契约与锁的读取都只放行 1..DWORD 的整数 pid，读到契约或锁就有一个要核对的进程。
+    if contract is not None:
+        pid, expected_exe_path = contract["pid"], contract["exe_path"]
+    elif lock_payload is not None:
+        pid, expected_exe_path = lock_payload["pid"], lock_payload.get("exe_path", "")
+    else:
+        return {"pid": 0, "pid_exists": False, "pid_match": None, "expected_exe_path": ""}
+    pid_state = query_pid_state(pid, state_dir=state_dir)
     pid_match = (
         pid_matches_contract(pid, expected_exe_path, state_dir=state_dir)
         if pid_state is True and expected_exe_path
         else None
     )
     return {
-        "contract_pid": contract_pid,
-        "lock_pid": lock_pid,
         "pid": pid,
         "pid_exists": pid_state,
         "pid_match": pid_match,
@@ -146,10 +148,10 @@ def _runtime_identity(
 
 
 def _lock_active_for_identity(lock_payload: Optional[Dict[str, Any]], identity: Dict[str, Any]) -> bool:
-    if not lock_payload:
+    if lock_payload is None:
         return False
     lock_pid = lock_payload["pid"]
-    lock_exe_path = str(lock_payload.get("exe_path") or identity["expected_exe_path"] or "").strip()
+    lock_exe_path = lock_payload.get("exe_path") or identity["expected_exe_path"]
     if lock_pid == identity["pid"] and lock_exe_path == identity["expected_exe_path"]:
         pid_state = identity["pid_exists"]
         if pid_state is False:
@@ -159,29 +161,23 @@ def _lock_active_for_identity(lock_payload: Optional[Dict[str, Any]], identity: 
                 None,
                 "运行时锁 pid 状态无法确认，按仍可能活跃处理：pid=%s",
                 lock_pid,
-                state_dir=str(lock_payload.get("state_dir") or ""),
+                state_dir=lock_payload["state_dir"],
             )
             return True
         return identity["pid_match"] is not False
     return is_runtime_lock_active(lock_payload, expected_exe_path=identity["expected_exe_path"])
 
 
-def _endpoint_status(contract: Optional[Dict[str, Any]], endpoint_files: RuntimeEndpointReadResult) -> Dict[str, Any]:
-    contract_host = str((contract or {}).get("host") or "").strip()
-    contract_port = contract["port"] if contract else 0
-    host = contract_host or endpoint_files.host or "127.0.0.1"
-    port = contract_port if contract_port > 0 else endpoint_files.port
-    if port <= 0:
-        health_result = HealthProbeResult(False, "", "missing_endpoint")
+def _endpoint_status(contract: Optional[Dict[str, Any]], state_dir: str) -> Tuple[str, int, bool, bool]:
+    """返回 (host, port, endpoint_up, endpoint_uncertain)：有契约按契约端点探活，不读端点文件；没有可用契约才回退端点文件。"""
+    if contract is not None:
+        host, port, uncertain = contract["host"], contract["port"], False
     else:
-        health_result = probe_runtime_health_result(f"http://{host}:{port}", timeout_s=0.75)
-    return {
-        "host": host,
-        "port": port,
-        "endpoint_up": bool(health_result.ok),
-        "health_reason": health_result.reason,
-        "health_error": health_result.error,
-    }
+        endpoint_files = read_runtime_endpoint_files_result(state_dir)
+        host, port, uncertain = endpoint_files.host or "127.0.0.1", endpoint_files.port, endpoint_files.uncertain
+    if port <= 0:
+        return host, port, False, uncertain
+    return host, port, probe_runtime_health_result(f"http://{host}:{port}", timeout_s=0.75).ok, uncertain
 
 
 def _has_runtime_artifacts(paths: Dict[str, str]) -> bool:
@@ -196,22 +192,18 @@ def _has_runtime_artifacts(paths: Dict[str, str]) -> bool:
     return any(os.path.lexists(path) for path in artifact_paths)
 
 
-def _classify_runtime_state(runtime_dir_or_state_dir: str) -> Dict[str, Any]:
-    runtime_dir_abs, state_dir = resolve_runtime_stop_context(runtime_dir_or_state_dir)
-    paths = resolve_runtime_state_paths(state_dir)
-    endpoint_files = read_runtime_endpoint_files_result(state_dir)
-    contract_result = read_runtime_contract_result(state_dir)
-    has_artifacts = _has_runtime_artifacts(paths)
+def _classify_resolved_runtime_state(runtime_dir_abs: str, state_dir: str) -> RuntimeStopStatus:
+    contract_result = read_runtime_contract_result_from_state_dir(state_dir)
+    has_artifacts = _has_runtime_artifacts(state_dir_paths(state_dir))
     contract = contract_result.payload if contract_result.ok else None
-    lock_result = read_runtime_lock_result(state_dir)
+    lock_result = read_runtime_lock_result_from_state_dir(state_dir)
     lock_payload = lock_result.payload if lock_result.ok else None
     identity = _runtime_identity(contract, lock_payload, state_dir=state_dir)
-    endpoint = _endpoint_status(contract, endpoint_files)
-    endpoint_uncertain = bool(endpoint_files.uncertain and not contract_result.ok)
+    host, port, endpoint_up, endpoint_uncertain = _endpoint_status(contract, state_dir)
     lock_unknown = lock_result.status not in {LOCK_STATUS_MISSING, LOCK_STATUS_VALID}
-    lock_active = bool(lock_unknown or _lock_active_for_identity(lock_payload, identity))
+    lock_active = lock_unknown or _lock_active_for_identity(lock_payload, identity)
     state = runtime_state_name(
-        endpoint_up=bool(endpoint["endpoint_up"]),
+        endpoint_up=endpoint_up,
         contract=contract,
         contract_status=contract_result.status,
         identity=identity,
@@ -219,65 +211,54 @@ def _classify_runtime_state(runtime_dir_or_state_dir: str) -> Dict[str, Any]:
         has_artifacts=has_artifacts,
         endpoint_uncertain=endpoint_uncertain,
     )
-    return {
-        "runtime_dir": runtime_dir_abs,
-        "state_dir": state_dir,
-        "paths": paths,
-        "contract": contract,
-        "contract_result": contract_result,
-        "contract_status": contract_result.status,
-        "contract_reason": contract_result.reason,
-        "contract_error": contract_result.error,
-        "lock": lock_payload,
-        "lock_status": lock_result.status,
-        "lock_reason": lock_result.reason,
-        "lock_error": lock_result.error,
-        "host": endpoint["host"],
-        "port": endpoint["port"],
-        "endpoint_up": endpoint["endpoint_up"],
-        "health_reason": endpoint.get("health_reason"),
-        "health_error": endpoint.get("health_error"),
-        "endpoint_host_status": endpoint_files.host_status,
-        "endpoint_port_status": endpoint_files.port_status,
-        "endpoint_host_error": endpoint_files.host_error,
-        "endpoint_port_error": endpoint_files.port_error,
-        "endpoint_uncertain": endpoint_uncertain,
-        "pid": identity["pid"],
-        "pid_exists": identity["pid_exists"],
-        "pid_match": identity["pid_match"],
-        "lock_active": lock_active,
-        "expected_exe_path": identity["expected_exe_path"],
-        "chrome_profile_dir": str((contract or {}).get("chrome_profile_dir") or "").strip(),
-        "has_artifacts": has_artifacts,
-        "state": state,
-    }
+    return RuntimeStopStatus(
+        runtime_dir=runtime_dir_abs,
+        state_dir=state_dir,
+        contract=contract,
+        contract_status=contract_result.status,
+        lock=lock_payload,
+        host=host,
+        port=port,
+        endpoint_up=endpoint_up,
+        pid=identity["pid"],
+        pid_exists=identity["pid_exists"],
+        pid_match=identity["pid_match"],
+        lock_active=lock_active,
+        state=state,
+    )
 
 
-def _runtime_stop_failure_reason(status: Dict[str, Any], *, shutdown_requested: bool) -> str:
-    contract_status = status["contract_status"]
-    if contract_status in {CONTRACT_STATUS_INVALID, CONTRACT_STATUS_UNREADABLE}:
-        return f"contract_{contract_status}"
-    if status.get("pid_match") is False:
+def _classify_runtime_state(runtime_dir_or_state_dir: str) -> RuntimeStopStatus:
+    runtime_dir_abs, state_dir = resolve_runtime_stop_context(runtime_dir_or_state_dir)
+    return _classify_resolved_runtime_state(runtime_dir_abs, state_dir)
+
+
+def _runtime_stop_failure_reason(status: RuntimeStopStatus, *, shutdown_requested: bool) -> str:
+    if status.contract_status in {CONTRACT_STATUS_INVALID, CONTRACT_STATUS_UNREADABLE}:
+        return f"contract_{status.contract_status}"
+    if status.pid_match is False:
         return "pid_mismatch"
-    if status["state"] == "mixed":
+    if status.state == "mixed":
         return "mixed_state"
-    if status["state"] == "blocked_endpoint":
+    if status.state == "blocked_endpoint":
         return "endpoint_files_uncertain"
-    if bool(status.get("endpoint_up")):
-        if not shutdown_requested and isinstance(status.get("contract"), dict):
-            return "shutdown_request_failed"
-        return "health_still_up"
-    return "mixed_state"
+    if not shutdown_requested and status.contract is not None:
+        return "shutdown_request_failed"
+    return "health_still_up"
 
 
 def _finalize_stopped_runtime(
-    status: Dict[str, Any], runtime_dir_abs: str, *, stop_aps_chrome: bool,
-    expected_lock: Optional[Dict[str, Any]], expected_contract: Optional[Dict[str, Any]],
+    state_dir: str,
+    runtime_dir_abs: str,
+    *,
+    stop_aps_chrome: bool,
+    expected_lock: Optional[Dict[str, Any]],
+    expected_contract: Optional[Dict[str, Any]],
     expected_database_lock: Optional[Dict[str, Any]],
+    db_lock_error: Optional[str],
 ) -> int:
-    state_dir = status["state_dir"]
-    if status.get("db_lock_error"):
-        launcher_log_warning(None, "原数据库运行锁归属无法确认，已保留当前锁：%s", status["db_lock_error"], state_dir=state_dir)
+    if db_lock_error is not None:
+        launcher_log_warning(None, "原数据库运行锁归属无法确认，已保留当前锁：%s", db_lock_error, state_dir=state_dir)
         return 1
     if expected_contract is None:
         profile_dir = default_chrome_profile_dir(runtime_dir_abs)
@@ -306,18 +287,18 @@ def stop_runtime_from_dir(
     stop_aps_chrome: bool = False,
 ) -> int:
     status = _classify_runtime_state(runtime_dir)
-    runtime_dir_abs = status["runtime_dir"]
-    state_dir = status["state_dir"]
-    original_status = status
+    runtime_dir_abs = status.runtime_dir
+    state_dir = status.state_dir
     expected = read_initial_runtime_claims(status)
     if runtime_stop_is_complete(status):
-        return _finalize_stopped_runtime(original_status, runtime_dir_abs, stop_aps_chrome=stop_aps_chrome, **expected)
+        return _finalize_stopped_runtime(state_dir, runtime_dir_abs, stop_aps_chrome=stop_aps_chrome, **expected)
 
     grace_deadline = time.time() + _STOP_GRACE_SECONDS
-    shutdown_requested = _request_runtime_shutdown(status["contract"]) if isinstance(status.get("contract"), dict) else False
-    status = _wait_for_runtime_stop(state_dir, grace_deadline)
+    contract = status.contract
+    shutdown_requested = _request_runtime_shutdown(contract) if contract is not None else False
+    status = _wait_for_runtime_stop(runtime_dir_abs, state_dir, grace_deadline)
     if runtime_stop_is_complete(status):
-        return _finalize_stopped_runtime(original_status, runtime_dir_abs, stop_aps_chrome=stop_aps_chrome, **expected)
+        return _finalize_stopped_runtime(state_dir, runtime_dir_abs, stop_aps_chrome=stop_aps_chrome, **expected)
 
     # 关闭请求受理或 HTTP 不再响应，都不能证明后台计算、写入和退出备份已结束。
     # 普通 stop 到期只报告未退出，不能自动强杀或清理仍被占用的运行时。
@@ -325,30 +306,30 @@ def stop_runtime_from_dir(
     return 1
 
 
-def _wait_for_runtime_stop(state_dir: str, deadline: float) -> Dict[str, Any]:
+def _wait_for_runtime_stop(runtime_dir_abs: str, state_dir: str, deadline: float) -> RuntimeStopStatus:
     while time.time() < deadline:
-        status = _classify_runtime_state(state_dir)
+        status = _classify_resolved_runtime_state(runtime_dir_abs, state_dir)
         if runtime_stop_is_complete(status):
             return status
         time.sleep(0.25)
-    return _classify_runtime_state(state_dir)
+    return _classify_resolved_runtime_state(runtime_dir_abs, state_dir)
 
 
-def _log_runtime_stop_failure(status: Dict[str, Any], *, shutdown_requested: bool) -> None:
+def _log_runtime_stop_failure(status: RuntimeStopStatus, *, shutdown_requested: bool) -> None:
     reason = _runtime_stop_failure_reason(status, shutdown_requested=shutdown_requested)
     launcher_log_warning(
         None,
         "停止等待已结束，运行时尚未确认退出；未自动强制终止或清理。请稍后重试停止命令并查看运行时日志。"
         "runtime_stop_failed reason=%s state=%s shutdown_requested=%s pid=%s pid_exists=%s pid_match=%s host=%s port=%s endpoint_up=%s lock_active=%s",
         reason,
-        status.get("state"),
+        status.state,
         shutdown_requested,
-        status.get("pid"),
-        status.get("pid_exists"),
-        status.get("pid_match"),
-        status.get("host"),
-        status.get("port"),
-        status.get("endpoint_up"),
-        status.get("lock_active"),
-        state_dir=status["state_dir"],
+        status.pid,
+        status.pid_exists,
+        status.pid_match,
+        status.host,
+        status.port,
+        status.endpoint_up,
+        status.lock_active,
+        state_dir=status.state_dir,
     )

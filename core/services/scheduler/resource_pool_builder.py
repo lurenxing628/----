@@ -9,8 +9,8 @@ from core.algorithm_contracts.value_domains import INTERNAL
 from core.models.enums import SKILL_LEVEL_RANKS, MachineStatus, OperatorStatus, YesNo
 from core.models.machine import Machine
 from core.services.personnel.operator_qualification import (
+    OperatorQualificationError,
     OperatorQualificationService,
-    require_explicit_auto_work_types,
     require_machine_authorization,
     require_work_type_qualification,
 )
@@ -21,7 +21,6 @@ RESOURCE_FACT_TABLES = (
     "Operators",
     "OperatorMachine",
     "WorkbenchOperatorProfiles",
-    "OpTypes",
     "OperatorSkill",
 )
 
@@ -35,22 +34,17 @@ class CapturedResourceFacts:
         for row in tables["MachineOpTypes"]:
             capabilities[row["machine_id"]].append(row["op_type_id"])
         self.machines = [
-            Machine.from_row(dict(row, op_type_ids=tuple(capabilities[row["machine_id"]])))
+            Machine(row["machine_id"], tuple(capabilities[row["machine_id"]]))
             for row in sorted(tables["Machines"], key=lambda row: row["machine_id"])
             if row["status"] == MachineStatus.ACTIVE.value
         ]
         self.operators = {row["operator_id"]: row for row in tables["Operators"]}
-        self.links = list(tables["OperatorMachine"])
+        self.links = tables["OperatorMachine"]
         self._authorized_pairs = {(row["operator_id"], row["machine_id"]) for row in self.links}
-        self._profiles = defaultdict(list)
+        self._profiles = {row["operator_id"]: row["skills_declared"] for row in tables["WorkbenchOperatorProfiles"]}
         self._skills = defaultdict(list)
-        for row in tables["WorkbenchOperatorProfiles"]:
-            self._profiles[row["operator_id"]].append(row)
-        op_types = {row["op_type_id"]: row for row in tables["OpTypes"]}
         for row in tables["OperatorSkill"]:
-            self._skills[row["operator_id"]].append(
-                dict(row, category=op_types.get(row["op_type_id"], {}).get("category"))
-            )
+            self._skills[row["operator_id"]].append(row)
         self._qualifications = {}
 
     def qualifications_for(self, operator_ids):
@@ -60,15 +54,15 @@ class CapturedResourceFacts:
             ordered_missing = sorted(missing)
             profiles, skills = [], []
             for oid in ordered_missing:
-                if oid in self.operators:
-                    stored = self._profiles.get(oid, ())
-                    if stored:
-                        profiles.extend({"operator_id": oid, "profile_operator_id": row["operator_id"],
-                                         "skills_declared": row["skills_declared"]} for row in stored)
-                    else:
-                        profiles.append({"operator_id": oid, "profile_operator_id": None, "skills_declared": None})
+                if oid not in self.operators:
+                    raise OperatorQualificationError(
+                        "人员资格对应的人员记录不存在，不能按旧授权名单继续排产。",
+                        field="operator_qualification",
+                        details={"reason": "operator_qualification_data_invalid"},
+                    )
+                profiles.append({"operator_id": oid, "skills_declared": self._profiles.get(oid)})
                 skills.extend(self._skills.get(oid, ()))
-            self._qualifications.update(OperatorQualificationService.project_facts(ordered_missing, profiles, skills))
+            self._qualifications.update(OperatorQualificationService.project_facts(profiles, skills))
         return {oid: self._qualifications[oid] for oid in sorted(ids)}
 
     def validate_fixed(self, operations):
@@ -176,7 +170,6 @@ def build_resource_pool(*, cfg, algo_ops: List[OpForScheduleAlgo], resource_fact
     rows = _consumed_resource_links(resource_facts, algo_ops, machines_by_op_type, active_machines)
     consumed_ops = {row["operator_id"] for row in rows}
     qualifications = resource_facts.qualifications_for(consumed_ops)
-    require_explicit_auto_work_types(algo_ops, rows, qualifications)
     rows = OperatorQualificationService.eligible_links(
         rows, {machine.machine_id: set(machine.op_type_ids) for machine in machines}, qualifications=qualifications)
     operators_by_machine, machines_by_operator, pair_rank = _build_operator_machine_maps(rows)

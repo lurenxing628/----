@@ -5,6 +5,7 @@
 """
 
 import os
+from contextlib import suppress
 from typing import Any, Dict, List
 
 from core.models.workbench_table_descriptor import (
@@ -48,7 +49,9 @@ def add_enum_dropdowns(ws, descriptor: Dict[str, Any], row_count: int, *, write_
 def close_write_only_sheets(sheets: List[Any]) -> None:
     """只写工作簿的收尾：每张表各有自己的临时写出器，都要关掉并删掉临时文件。"""
     for ws in sheets:
-        if not ws.closed:
-            ws.close()
-        if ws._writer is not None and os.path.exists(ws._writer.out):
-            ws._writer.cleanup()
+        with suppress(Exception):
+            if not ws.closed:
+                ws.close()
+        with suppress(OSError):
+            if ws._writer is not None and os.path.exists(ws._writer.out):
+                ws._writer.cleanup()

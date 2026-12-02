@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import heapq
-import math
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional, Set, Tuple
 
@@ -18,21 +17,22 @@ def operation_workload_signals(
     operations: Dict[int, Any], *, batches: Dict[str, Any],
     start_dt: datetime, graph_ready_context: Any,
     seed_results: List[Any], calendar_service: Any, work_buckets: Any,
-    ready_starts: Dict[str, Optional[datetime]],
+    release_by_op_id: Dict[int, datetime],
     budget: SharedSearchBudget,
-) -> Optional[Tuple[Dict[int, float], Dict[int, float]]]:
+) -> Optional[Tuple[Dict[int, float], Dict[int, datetime]]]:
     """Count each reachable work bucket once; release follows longest predecessor path.
 
     These are gross precedence estimates, not a resource-feasible schedule. Fixed
     predecessors with seed evidence use their completion; other fixed work is
-    already completed under the graph dispatch contract.
+    already completed under the graph dispatch contract. ``release_by_op_id`` is each
+    operation's own earliest start; the second result is each operation's estimated release.
     """
     if budget.clock() >= budget.deadline:
         return None
     buckets, members, work = work_buckets
     links, release = _bucket_releases(
-        operations, buckets, graph_ready_context["predecessor_op_ids_by_op_id"],
-        start_dt, seed_results, ready_starts,
+        buckets, graph_ready_context["predecessor_op_ids_by_op_id"],
+        start_dt, seed_results, release_by_op_id,
     )
     if budget.clock() >= budget.deadline:
         return None
@@ -44,20 +44,21 @@ def operation_workload_signals(
         return None
     burden = _remaining_burdens(work, links, ordered)
     return ({op_id: burden[bucket] for op_id, bucket in buckets.items()},
-            {op_id: (release[bucket] - start_dt).total_seconds() / 3600.0 for op_id, bucket in buckets.items()})
+            {op_id: release[bucket] for op_id, bucket in buckets.items()})
 
 
-def batch_ordering_workload_signals(operations, durations, *, work_buckets):
+def batch_ordering_workload_signals(operations, durations, *, start_dt: datetime, work_buckets):
     """Retain the established whole-batch ordering heuristic, using real work units.
 
     This is a candidate ordering signal, not a precedence release estimate. Piece
-    quantities and external-group identities retain the current input contract.
+    quantities and external-group identities retain the current input contract. The
+    second result places each operation after the batch work ordered before it.
     """
     buckets, _members, work = work_buckets
     by_batch: Dict[str, List[int]] = {}
     for op_id in durations:
         by_batch.setdefault(str(operations[op_id].batch_id), []).append(op_id)
-    remaining, offsets = {}, {}
+    remaining, window_starts = {}, {}
     for ids in by_batch.values():
         ordered_buckets = dict.fromkeys(buckets[op_id] for op_id in sorted(ids))
         total = sum(work[bucket] for bucket in ordered_buckets)
@@ -66,12 +67,12 @@ def batch_ordering_workload_signals(operations, durations, *, work_buckets):
         for op_id in sorted(ids, key=lambda key: (operations[key].seq, key)):
             bucket = buckets[op_id]
             if bucket not in starts:
-                starts[bucket] = elapsed
+                starts[bucket] = start_dt + timedelta(hours=elapsed)
                 elapsed += work[bucket]
-            offsets[op_id] = starts[bucket]
+            window_starts[op_id] = starts[bucket]
         for op_id in ids:
             remaining[op_id] = total
-    return remaining, offsets
+    return remaining, window_starts
 
 
 def build_work_buckets(operations, durations):
@@ -89,17 +90,15 @@ def build_work_buckets(operations, durations):
 
 
 def _bucket_releases(
-    operations: Dict[int, Any], buckets: Dict[int, Tuple[str, ...]],
+    buckets: Dict[int, Tuple[str, ...]],
     predecessors: Dict[int, Set[int]], start_dt: datetime, seed_results: List[Any],
-    ready_starts: Dict[str, Optional[datetime]],
+    release_by_op_id: Dict[int, datetime],
 ) -> Tuple[Dict[Tuple[str, ...], Set[Tuple[str, ...]]], Dict[Tuple[str, ...], datetime]]:
     links: Dict[Tuple[str, ...], Set[Tuple[str, ...]]] = {bucket: set() for bucket in buckets.values()}
     release = {bucket: start_dt for bucket in links}
     seed_ends = {item.op_id: item.end_time for item in seed_results}
     for op_id, bucket in buckets.items():
-        ready_dt = ready_starts[operations[op_id].batch_id]
-        if ready_dt is not None:
-            release[bucket] = max(release[bucket], ready_dt)
+        release[bucket] = max(release[bucket], release_by_op_id[op_id])
         for parent in predecessors[op_id]:
             if parent in buckets and buckets[parent] != bucket:
                 links[buckets[parent]].add(bucket)
@@ -142,8 +141,6 @@ def _remaining_burdens(work, links, ordered):
                 low = bits & -bits
                 total += work[ordered[low.bit_length() - 1]]
                 bits ^= low
-        if not math.isfinite(total):
-            _invalid("工序及后继的剩余工时必须为有限数字。")
         burden[bucket] = total
     return burden
 

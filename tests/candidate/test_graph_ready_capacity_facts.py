@@ -6,10 +6,10 @@ from fractions import Fraction
 import pytest
 
 from core.algorithm_contracts.resource_pool import ResourcePool
+from core.algorithms.greedy.auto_assign import fixed_resource_inputs, prepare_resource_candidates
 from core.algorithms.greedy.scheduler import GreedyScheduler, prepare_native_schedule_inputs
 from core.services.scheduler.run.optimizer.graph import v2_capacity
 from core.services.scheduler.run.optimizer.graph.v2_features import enrich_graph_ready_v2_metrics
-from core.services.scheduler.run.optimizer.graph_ready_feature_basis import BASELINE_ORDERING_FIELD
 from tests._support.algo_operations import make_algo_op, make_batch, make_schedule_result
 from tests._support.busy_block_case import BASE, day_row, native_calendar
 from tests._support.optimizer_graph_ready_benchmark import ContinuousCalendar
@@ -24,7 +24,7 @@ def test_pair_blocking_is_prepared_once_across_feature_bases_and_operation_windo
 
     calls, merges = [], []
 
-    class Calendar:
+    class Calendar(ContinuousCalendar):
         def capacity_fraction_between(self, low, high, *, priority, operator_id):
             calls.append((low, high, priority, operator_id))
             scale = Fraction(1, 2) if priority == "urgent" else Fraction(1)
@@ -54,64 +54,71 @@ def test_pair_blocking_is_prepared_once_across_feature_bases_and_operation_windo
     preparation = prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=seeds,
+        outside_occupancies=(),
         resource_pool=pool, graph_ready_context=None)
     with monkeypatch.context() as scoped:
         scoped.setattr(v2_capacity, "_merge_segments", merge)
         result = enrich_graph_ready_v2_metrics(
             {1: {"bottleneck_machine_score": 1}, 2: {"bottleneck_machine_score": 1}},
-            operations=operations, batches=batches, start_dt=start, calendar_service=calendar, seed_results=seeds,
+            operations_by_id={op.id: op for op in operations}, batches=batches, start_dt=start,
+            calendar_service=calendar, seed_results=seeds,
             downtime_map=downtime,
             graph_ready_context={"predecessor_op_ids_by_op_id": {1: set(), 2: set()}},
-            budget=unbounded_search_budget(), native_preparation=preparation)
+            readiness_gate_enabled=True, budget=unbounded_search_budget(), native_preparation=preparation)
     assert result is not None
 
     assert len(merges) == 1
     assert len(calls) == 5 and calls.count((start, at(16), "normal", "O1")) == 1
     assert (at(16), at(40), "urgent", "O1") in calls and (start, at(40), "urgent", "O1") in calls
-    fields = ("residual_capacity_window_hours", "residual_capacity_blocked_hours", "residual_capacity_hours")
-    views = (result[1], result[2], result[2][BASELINE_ORDERING_FIELD])
+    fields = ("residual_capacity_window_hours", "residual_capacity_pressure")
+    views = (result.successor[1], result.successor[2], result.baseline[2])
     assert [row["due_budget_hours"] for row in views] == [16.0, 12.0, 20.0]
     assert all(key not in row for row in views for key in fields + ("residual_capacity_start_offset_hours",))
 
-    resource_seeds = v2_capacity.seed_results_by_resource_id(preparation.seed_applications)
+    seed_occupancies = [occ for app in preparation.seed_applications for occ in app.occupancies]
     prepared_blocking = v2_capacity.FixedResourceBlockingFacts(
-        downtime_map=downtime, seed_results_by_resource_id=resource_seeds, resource_pool=pool,
+        downtime_map=downtime, occupancies=seed_occupancies,
+        resource_candidates_for=preparation.resource_candidates_for,
     )
+    # (window, residual) hours: the pressure is the exact window share the fixed blocking takes (2/20 is 0.1, not
+    # the 1.0 - 0.9 float drift).
     windows = (
-        (operations[0], start, at(16), (16, 4, 12)),
-        (operations[1], at(16), at(40), (12, 0, 12)),
-        (operations[1], start, at(40), (20, 2, 18)),
+        (operations[0], start, at(16), (16, 12)),
+        (operations[1], at(16), at(40), (12, 12)),
+        (operations[1], start, at(40), (20, 18)),
     )
-    for op, window_start, window_end, expected in windows:
+    for op, window_start, window_end, (window_hours, residual_hours) in windows:
         standalone = v2_capacity.residual_capacity_for_operation(
             op, batch=batches[op.batch_id], start_dt=window_start,
             window_end=window_end, calendar_service=calendar,
             prepared=prepared_blocking)
-        assert tuple(standalone[key] for key in fields) == expected
+        assert tuple(standalone[key] for key in fields) == (window_hours, (window_hours - residual_hours) / window_hours)
     changed = v2_capacity.residual_capacity_for_operation(
         operations[0], batch=batches["B1"], start_dt=start, window_end=at(16), calendar_service=calendar,
         prepared=v2_capacity.FixedResourceBlockingFacts(
-            downtime_map={}, seed_results_by_resource_id=resource_seeds, resource_pool=pool))
-    assert changed["residual_capacity_blocked_hours"] == 3 and changed["residual_capacity_hours"] == 13
+            downtime_map={}, occupancies=seed_occupancies,
+            resource_candidates_for=preparation.resource_candidates_for))
+    # Without the downtime only the 3 seed hours block the 16-hour window.
+    assert tuple(changed[key] for key in fields) == (16.0, 3 / 16)
 
     no_due_batches = {"B1": make_batch(batch_id="B1", quantity=1, priority="normal", due_date=None, ready_date=None)}
     no_due_preparation = prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=[operations[0]], batches=no_due_batches,
         required_hours_by_op_id=required_hours_by_op_id([operations[0]], no_due_batches), seed_results=seeds,
+        outside_occupancies=(),
         resource_pool=pool, graph_ready_context=None)
     calls.clear()
     no_due_result = enrich_graph_ready_v2_metrics(
         {1: {"bottleneck_machine_score": 1}},
-        operations=[operations[0]],
+        operations_by_id={operations[0].id: operations[0]},
         batches=no_due_batches,
         start_dt=start, calendar_service=calendar, seed_results=seeds,
         downtime_map=downtime,
         graph_ready_context={"predecessor_op_ids_by_op_id": {1: set()}},
-        budget=unbounded_search_budget(), native_preparation=no_due_preparation)
+        readiness_gate_enabled=True, budget=unbounded_search_budget(), native_preparation=no_due_preparation)
     assert no_due_result is not None
     assert calls == []
-    assert no_due_result[1]["bottleneck_due_gate"] == 0.0
-    assert no_due_result[1][BASELINE_ORDERING_FIELD]["bottleneck_due_gate"] == 0.0
+    assert no_due_result.successor[1]["bottleneck_due_gate"] == no_due_result.baseline[1]["bottleneck_due_gate"] == 0.0
 
 
 def test_graph_nodes_take_static_machine_candidates_from_the_pool():
@@ -168,8 +175,8 @@ def test_multi_segment_seed_result_blocks_each_resource_only_during_its_segment(
     )
     prepared = v2_capacity.FixedResourceBlockingFacts(
         downtime_map={},
-        seed_results_by_resource_id=v2_capacity.seed_results_by_resource_id([seed_app]),
-        resource_pool=pool,
+        occupancies=seed_app.occupancies,
+        resource_candidates_for=lambda op: prepare_resource_candidates(fixed_resource_inputs(op), pool),
     )
     batch = make_batch(batch_id="B1", quantity=1, priority="normal", due_date="2026-10-14", ready_date=None)
     for machine_id, operator_id in (("M1", "O1"), ("M2", "O2")):
@@ -181,9 +188,9 @@ def test_multi_segment_seed_result_blocks_each_resource_only_during_its_segment(
             op, batch=batch, start_dt=start, window_end=at(8),
             calendar_service=ContinuousCalendar(), prepared=prepared,
         )
+        # Each pair is blocked only during its own 2-hour segment of the 8-hour window.
         assert cap["residual_capacity_window_hours"] == 8.0
-        assert cap["residual_capacity_blocked_hours"] == 2.0
-        assert cap["residual_capacity_hours"] == 6.0
+        assert cap["residual_capacity_pressure"] == 0.25
 
 
 def test_full_downtime_over_fractional_efficiency_days_yields_exact_zero_residual_capacity():
@@ -208,8 +215,8 @@ def test_full_downtime_over_fractional_efficiency_days_yields_exact_zero_residua
     batch = make_batch(batch_id="B1", quantity=1, priority="normal", due_date="2026-09-10", ready_date=None)
     prepared = v2_capacity.FixedResourceBlockingFacts(
         downtime_map=downtime,
-        seed_results_by_resource_id={"machine": {}, "operator": {}},
-        resource_pool=pool,
+        occupancies=(),
+        resource_candidates_for=lambda op: prepare_resource_candidates(fixed_resource_inputs(op), pool),
     )
     window_end = datetime(2026, 9, 11, 0, 0)
     with native_calendar(rows=rows) as calendar:
@@ -217,8 +224,8 @@ def test_full_downtime_over_fractional_efficiency_days_yields_exact_zero_residua
             op, batch=batch, start_dt=BASE, window_end=window_end,
             calendar_service=calendar, prepared=prepared,
         )
-    expected_hours = float(3 * Fraction(*(0.3).as_integer_ratio()))
-    assert cap["residual_capacity_window_hours"] == expected_hours == pytest.approx(0.9)
-    assert cap["residual_capacity_blocked_hours"] == expected_hours == pytest.approx(0.9)
-    assert cap["residual_capacity_hours"] == 0.0
+    exact_hours = 3 * Fraction(*(0.3).as_integer_ratio())
+    assert cap["residual_capacity_window_hours"] == float(exact_hours) == pytest.approx(0.9)
+    # The downtime blocks the whole window: the pair's exact (window, residual) leaves a zero.
+    assert prepared.window_capacity(("M1", "O1", "normal", BASE, window_end)) == (exact_hours, 0)
     assert cap["residual_capacity_pressure"] == 1.0

@@ -5,9 +5,9 @@ from typing import NoReturn, Sequence
 
 from core.models.enums import OutsourcingConfirmedState
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 from core.shared.strict_json import canonical_json
-from core.shared.strict_parse import is_exact_finite_number
 
 FACT_FIELDS = ("sent", "planned", "returned", "confirmedState")
 STATES = {OutsourcingConfirmedState.IN_TRANSIT.value: "在途", OutsourcingConfirmedState.RETURNED.value: "已回厂",
@@ -18,7 +18,7 @@ MAX_ROWS = 20000
 MAX_BYTES = 8 * 1024 * 1024
 # Stored BatchOperations columns of receipt evidence: member identity, then the revision fingerprint.
 MEMBER_KEYS = ("op_code", "batch_id", "piece_id", "seq", "op_type_id", "op_type_name", "source", "supplier_id")
-OPERATION_REVISION_KEYS = ("id", "machine_id", "operator_id", "setup_hours", "unit_hours", "ext_days", "status", "created_at")
+OPERATION_REVISION_KEYS = ("id", "machine_id", "operator_id", "setup_hours", "unit_hours", "ext_days", "created_at")
 
 
 def reject(message, code="invalid_input", status=422, *, fields: Sequence[str] = ()) -> NoReturn:
@@ -58,14 +58,6 @@ def document_text(value):
     return encoded
 
 
-def label(value):
-    if value is None or type(value) in (str, bool):
-        return value
-    if is_exact_finite_number(value):
-        return value
-    return raw_facts(value)
-
-
 def pagination(number, size):
     if type(number) is not int or not 1 <= number <= 1000000 or type(size) is not int or not 1 <= size <= 100:
         reject("页码必须是正整数，每页数量须为1至100。", status=400)
@@ -76,5 +68,5 @@ def page_meta(number: int, size: int, total: int):
         "number": number,
         "size": size,
         "total": total,
-        "pages": (total + size - 1) // size,
+        "pages": page_count(total, size),
     }

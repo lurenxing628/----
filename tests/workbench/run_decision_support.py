@@ -9,7 +9,7 @@ from tests.workbench.run_candidate_support import compute, install_representativ
 
 def operation_ref(case, op_id):
     return case.conn.execute(
-        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key=? AND active=1",
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1",
         (str(op_id),),
     ).fetchone()[0]
 

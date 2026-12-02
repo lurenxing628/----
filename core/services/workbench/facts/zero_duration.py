@@ -5,9 +5,8 @@ from datetime import datetime
 from core.algorithm_contracts.schedule_point_evidence import SchedulePointEvidence, is_point_work
 from core.algorithm_runtime.internal_slot import estimate_point_slot
 from core.models.enums import SourceType
+from core.models.target_quantity import target_quantity
 from core.shared.local_datetime import us_to_datetime
-from core.shared.refs import is_ref
-from core.shared.strict_parse import is_exact_positive_int, is_stored_number
 
 
 class PointEventError(ValueError):
@@ -16,45 +15,39 @@ class PointEventError(ValueError):
         self.code = code
 
 
-def point_work_quantity(operation, batch, execution, operation_ref):
-    """Use the original single-piece target, never the enclosing batch quantity."""
-    _point_work_identity(operation, batch, execution, operation_ref)
-    piece, quantity = operation.get("piece_id"), batch.get("quantity")
-    if not is_stored_number(quantity, integer=True):
-        raise PointEventError("quantity_unknown", "零工时工序没有读到原批次数量，不能核对。请先补好批次数量。")
-    if piece is not None:
-        if not _canonical_identity(piece) or quantity == 0:
-            raise PointEventError("point_identity_unproven", "分件的零工时工序必须有明确的分件号，而且批次数量要大于 0。")
-        quantity = 1
-    target = execution.get("target_quantity")
-    if (type(target) is not int or target != quantity
-            or execution.get("target_basis") != ("piece" if piece is not None else "batch")):
+def point_work_quantity(piece_id, batch_quantity, execution):
+    """The point work's target from its execution record, proven against the original single-piece target (never
+    the enclosing batch quantity).
+
+    Every caller hands over admitted identities: ``piece_id`` is an archived or admitted operation's, of a batch of
+    ``batch_quantity``, and ``execution`` the record of that operation's permanent ref, written with it from one
+    source (a disposition's own ``execution``, or a draft row's saved point work). What this proves across sources is
+    that the record's target and counting basis are the operation's; whether the work is internal is the caller's
+    own point judgment. ``batch_quantity`` is a positive count wherever the batch comes from: ``Batches.quantity`` by
+    CHECK, an admitted draft or run archive by the same domain, the official plan's ``Schedule.batch_quantity`` as
+    written from it."""
+    basis, quantity = target_quantity(piece_id, batch_quantity)
+    target = execution["target_quantity"]
+    if type(target) is not int or target != quantity or execution["target_basis"] != basis:
         raise PointEventError("quantity_unknown", "零工时工序的数量或计数方式与原报工记录不一致，不能核对。")
     return target
 
 
-def _point_work_identity(operation, batch, execution, operation_ref):
-    if (not is_exact_positive_int(operation.get("id"))
-            or operation.get("source") != "internal"
-            or not _canonical_identity(operation.get("batch_id"))
-            or operation["batch_id"] != batch.get("batch_id")
-            or not is_ref(operation_ref)
-            or not execution or execution.get("operation_ref") != operation_ref):
-        raise PointEventError("point_identity_unproven", "零工时工序缺少原工序或报工记录的对应关系，不能核对。")
+def _require_naive_datetime(at):
+    if not isinstance(at, datetime) or at.tzinfo is not None:
+        raise PointEventError("point_time_invalid", "零工时工序的时间必须是完整时刻。")
 
 
-def _canonical_identity(value):
-    return type(value) is str and bool(value) and value.strip() == value
-
-
-def point_event_dto(start, end):
-    """Temporal DTO only; callers retain their original operation/task/plan refs."""
+def _require_point_time(start, end):
     if not isinstance(start, datetime) or not isinstance(end, datetime):
         raise PointEventError("point_time_invalid", "零工时工序的开始和结束时间必须是完整时刻。")
     if start.tzinfo is not None or end.tzinfo is not None or start != end:
         raise PointEventError("point_time_invalid", "零工时工序的开始和结束时间必须相同。")
-    return {"event_kind": "point", "start": start.isoformat(), "end": end.isoformat(),
-            "duration_seconds": 0, "occupies_resources": False}
+
+
+def point_event_dto():
+    """Point-event marker fields only; callers retain their own temporal and identity keys."""
+    return {"event_kind": "point", "duration_seconds": 0, "occupies_resources": False}
 
 
 def overlaps(start, end, low, high):
@@ -84,15 +77,11 @@ def estimate_point_event(calendar, *, setup_hours, unit_hours, quantity, machine
     """
     if not is_point_work(SourceType.INTERNAL.value, setup_hours, unit_hours, quantity):
         raise PointEventError("point_duration_nonzero", "这道工序有实际工时，不是零工时工序。")
-    point_event_dto(start, start)
+    _require_naive_datetime(start)
     if any(type(value) is not str or not value.strip() for value in (machine_id, operator_id)):
         raise PointEventError("resource_required", "零工时工序也要选好设备和人员，虽然它不占设备人员时间。")
-    if priority not in ("normal", "urgent", "critical"):
-        raise PointEventError("priority_unknown", "零工时工序所在批次的优先级读不到，不能核对。")
-    slot_start, slot_end = estimate_point_slot(calendar=calendar, priority=priority, machine_id=machine_id,
-                                               operator_id=operator_id, start=start)
-    point_event_dto(slot_start, slot_end)
-    return slot_start, slot_end
+    return estimate_point_slot(calendar=calendar, priority=priority, machine_id=machine_id,
+                               operator_id=operator_id, start=start)
 
 
 def candidate_point_validator(schedule_input, *, proven_points=None):
@@ -116,25 +105,18 @@ def candidate_point_validator(schedule_input, *, proven_points=None):
     return validate
 
 
-def _candidate_point_evidence(
-    schedule_input, row, operations, dispositions, base_operators, *, proven_points=None
-):
+def _candidate_point_evidence(schedule_input, row, operations, dispositions, base_operators, *, proven_points):
     op = operations[row.op_id]
     # 排产输入为每道工序恰好分类一行处置（classify_rows），找得到工序就找得到处置。
     disposition = dispositions[row.op_id]
     batch = schedule_input.batches[op.batch_id]
-    if op.source != "internal" or row.source != "internal":
+    if op.source != "internal":
         raise PointEventError("point_source_unproven", "只有自制工序才能是零工时工序。")
-    if any(disposition[key] != value for key, value in (
-            ("piece_id", op.piece_id), ("batch_id", op.batch_id), ("sequence", op.seq))):
-        raise PointEventError("point_identity_unproven", "零工时工序的归属与原分件工序不一致。")
-    work = {"id": op.id, "batch_id": op.batch_id, "piece_id": op.piece_id, "source": op.source}
-    quantity = point_work_quantity(work, {"batch_id": batch.batch_id, "quantity": batch.quantity},
-                                   disposition["execution"], disposition["operation_ref"])
+    quantity = point_work_quantity(op.piece_id, batch.quantity, disposition["execution"])
     if row.op_id in schedule_input.execution_guard.execution_completed_op_ids:
         if not is_point_work(op.source, op.setup_hours, op.unit_hours, quantity):
             raise PointEventError("point_duration_nonzero", "这道工序有实际工时，不是零工时工序。")
-        point_event_dto(row.start_time, row.end_time)
+        _require_point_time(row.start_time, row.end_time)
         fact = schedule_input.execution_guard.execution_facts[row.op_id]
         if (
             (row.start_time, row.end_time) == (fact.actual_start_time, fact.actual_end_time)

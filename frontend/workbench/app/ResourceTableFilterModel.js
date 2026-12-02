@@ -1,7 +1,9 @@
 import { failure, object } from './shared/contract/kit.js';
 
 const key = value => typeof value === 'string' && value.length > 0;
+const isPreparedSet = value => object(value) && ['include', 'exclude'].includes(value.mode) && value.keys instanceof Set;
 function ruleSet(value) {
+  if (isPreparedSet(value)) return value;
   if (value === null || value === undefined) return { mode: 'exclude', keys: new Set() };
   if (!object(value) || !['include', 'exclude'].includes(value.mode) || !Array.isArray(value.values)
       || Object.keys(value).some(key => !['mode', 'values'].includes(key)) || !value.values.every(key))
@@ -21,9 +23,10 @@ function rules(value) {
 function toggle(value, key, enabled) {
   return toggleKeys(value, [key], enabled);
 }
-// changed 只来自 facets() 已校验的选项编号或 selection() 已校验的全部匹配编号。
+// changed 只来自 facets 选项编号或 facetSelection 全部匹配编号。
 function toggleKeys(value, changed, enabled) {
-  const { mode, keys } = ruleSet(value);
+  const base = ruleSet(value);
+  const mode = base.mode, keys = base === value ? new Set(base.keys) : base.keys;
   changed.forEach(key => { if ((mode === 'include') === enabled) keys.add(key); else keys.delete(key); });
   if (keys.size > 50000) throw failure('本次选择会使本列筛选超过 50000 个值，原条件没有改动。请先清除或减少已选范围。');
   return { mode, values: Array.from(keys).sort() };
@@ -47,25 +50,6 @@ function signature(value) {
   if (object(value)) return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + signature(value[key])).join(',') + '}';
   return JSON.stringify(value);
 }
-function envelope(raw, request) {
-  const data = raw.data;
-  if (data.column !== request.column || data.basis !== 'toolbar_scope') throw failure('读到的列值不完整，没有当成空列表。请回到第 1 页重新查询。');
-  if (request.snapshot_ref && raw.meta.snapshot_ref !== request.snapshot_ref)
-    throw failure('数据已更新，请回到第 1 页重新查询。');
-  return data;
-}
-function facets(raw, request) {
-  const data = envelope(raw, request), page = data.page;
-  if (page.number !== request.page || page.size !== request.size)
-    throw failure('读到的列值不完整，没有当成空列表。请回到第 1 页重新查询。');
-  return raw;
-}
-function selection(raw, request) {
-  const data = envelope(raw, request);
-  if (data.total > 50000 || request.expected_total !== undefined && data.total !== request.expected_total)
-    throw failure('全部匹配值不完整或超过 50000 个，筛选没有改动。请回到第 1 页重新查询。');
-  return raw;
-}
-const ResourceTableFilterModel = { rule, rules, toggle, toggleKeys, groupState, toolbarScope, active, signature, facets, selection };
-export { ResourceTableFilterModel, rule, rules, toggle, toggleKeys, groupState, toolbarScope, active, signature, facets, selection };
+const ResourceTableFilterModel = { ruleSet, rule, rules, toggle, toggleKeys, groupState, toolbarScope, active, signature };
+export { ResourceTableFilterModel, ruleSet, rule, rules, toggle, toggleKeys, groupState, toolbarScope, active, signature };
 export default ResourceTableFilterModel;

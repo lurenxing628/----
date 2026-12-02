@@ -23,7 +23,6 @@ body.aps-workbench :is(.sm-wrap-anywhere,.sm-detail-summary) { overflow-wrap: an
 body.aps-workbench .sm-detail-title { min-width: 0; overflow-wrap: anywhere; }
 body.aps-workbench .sm-detail-body { font-size: var(--font-size-2); }
 body.aps-workbench .sm-field-gap { margin-top: var(--space-4); }
-body.aps-workbench .sm-choice-gap { margin-top: var(--space-3); }
 body.aps-workbench .sm-maintenance-outcome { padding: var(--space-3) 20px; background: var(--ui-card-bg); border-bottom: 1px solid var(--ui-border); overflow-wrap: anywhere; }
 body.aps-workbench .sm-filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
 body.aps-workbench .sm-log-sources { margin-bottom: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--ui-border); }

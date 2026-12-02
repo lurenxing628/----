@@ -7,8 +7,6 @@ from pathlib import Path
 import pytest
 from flask import Blueprint, Flask, g
 
-from core.models.workbench_plan_reference import WorkbenchPlanLocator
-from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.plan_catalog_support import (
     ensure_history_head,
@@ -51,8 +49,11 @@ def seed_plans(conn):
 def add_tasks(conn, count, *, start="2026-09-11T22:00:00", end="2026-09-12T02:00:00"):
     first = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM BatchOperations").fetchone()[0]
     ids = list(range(first, first + count))
-    conn.executemany("INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name) VALUES (?,?,'CAT-B',?,'Extra op')",
-                     ((op, "EXTRA-" + str(op), op) for op in ids))
+    conn.executemany(
+        "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours) "
+        "VALUES (?,?,'CAT-B',?,'Extra op',0,0)",
+        ((op, "EXTRA-" + str(op), op) for op in ids),
+    )
     insert_schedule_rows(
         conn,
         3,
@@ -75,9 +76,9 @@ class PlanReadApi:
         finally:
             conn.close()
 
-    def ref(self, version=3, role="adopted"):
+    def ref(self, version=3):
         with self.db() as conn:
-            return WorkbenchPlanIdentityRepository(conn).get_plan_ref(WorkbenchPlanLocator(version, role))
+            return conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version = ?", (version,)).fetchone()[0]
 
     def get(self, suffix="", **query):
         return self.client.get(BASE + suffix, query_string=query)

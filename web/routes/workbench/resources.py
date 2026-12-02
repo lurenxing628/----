@@ -13,9 +13,21 @@ from web.api_responses import json_response, query_success
 
 from .api_responses import api_endpoint
 from .downtimes import register_downtime_routes
-from .read_context import bind_read_snapshot, current_snapshot_time, read_snapshot_time
+from .read_context import (
+    bind_read_snapshot,
+    current_snapshot_time,
+    read_snapshot_time,
+    rebind_read_snapshot,
+    unbound_snapshot,
+)
 from .request_json import single_value_arguments
-from .write_context import entity_with_context, issue_write_context, subject_command_body, validate_write_context
+from .write_context import (
+    admit_write_context,
+    entity_with_context,
+    issue_write_context,
+    policy_write_context,
+    subject_command_body,
+)
 
 
 def _query(kind):
@@ -32,6 +44,11 @@ def _query(kind):
                                sort=request.args.get("sort", "business_code"), direction=request.args.get("direction", "asc"))
 
 
+def resource_row(kind, record):
+    """A list row: action availability only; editing reads the detail for its write token."""
+    return {**record.entity, "write_context": policy_write_context(resource_action_policy(kind, record.state))}
+
+
 def resource_entity(kind, record):
     return entity_with_context(record, resource_action_policy(kind, record.state), record.state)
 
@@ -46,7 +63,7 @@ def resource_list(kind):
         snapshot = bind_read_snapshot(query.scope(), scope.state_fingerprint(), token, as_of=as_of, binding=binding)
         records, page = scope.page(query)
         metrics = page.pop("metrics")
-        data = {"entities": [resource_entity(kind, record) for record in records], "page": page, "metrics": metrics,
+        data = {"entities": [resource_row(kind, record) for record in records], "page": page, "metrics": metrics,
                 "create_context": issue_write_context(kind + ":create", [kind + ".create"], reader.create_relations_snapshot())}
     return query_success(data, snapshot)
 
@@ -57,10 +74,16 @@ def resource_detail(kind, ref):
     reader = WorkbenchResourceQueryService(g.db, resource_kind(kind), current_app.logger)
     token = request.args.get("snapshot_ref")
     as_of, binding = read_snapshot_time(token)
-    with reader.read_snapshot() as scope:
-        snapshot = bind_read_snapshot({"kind": kind, "entity_ref": ref}, scope.state_fingerprint(), token, as_of=as_of,
-                                      binding=binding)
+    snap_scope = {"kind": kind, "entity_ref": ref}
+    with reader.read_snapshot(capture_fingerprint=(token is not None)) as scope:
+        snapshot = (
+            rebind_read_snapshot(snap_scope, scope.state_fingerprint(), token, binding=binding)
+            if token is not None
+            else None
+        )
         entity = resource_entity(kind, scope.detail(ref))
+        if snapshot is None:
+            snapshot = bind_read_snapshot(snap_scope, scope.state_fingerprint(), as_of=as_of)
     return query_success(entity, snapshot)
 
 
@@ -72,7 +95,7 @@ def resource_command(kind, action, ref=None):
     subject = kind + ":create" if ref is None else ref
     command = kind + "." + action
 
-    def guard():
+    def guard(ticket):
         preparation = reader.preparation_for(action, normalized, ref=ref)
         if action == "create":
             state = reader.create_relations_snapshot()
@@ -80,12 +103,18 @@ def resource_command(kind, action, ref=None):
         else:
             identity = preparation.identity(kind, ref)
             state = checked = preparation.state(kind, identity.entity_key)
-        validate_write_context(body["write_token"], subject, command, state)
+        ticket.confirm(state)
         return reader.domain.prepare(action, normalized, checked, preparation)
 
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action=command, context_ref=subject, normalized_input=normalized,
-        guard=guard, mutate=reader.domain.apply_prepared)
+        request_key=body["request_key"],
+        action=command,
+        context_ref=subject,
+        normalized_input=normalized,
+        admit_ticket=lambda: admit_write_context(body["write_token"], subject, command),
+        guard=guard,
+        mutate=reader.domain.apply_prepared,
+    )
     return json_response(outcome)
 
 
@@ -97,8 +126,8 @@ def resource_summary():
     as_of = current_snapshot_time()
     with reader.read_snapshot(capture_fingerprint=False) as scope:
         data = scope.summary_projection(as_of)
-        snapshot = bind_read_snapshot({"kind": "resource_summary"}, scope.state_fingerprint(), as_of=as_of)
-    return query_success(data, snapshot)
+    # 汇总只做展示、不续读也不据此保存。
+    return query_success(data, unbound_snapshot(as_of))
 
 
 def register_resource_routes(bp):

@@ -8,7 +8,9 @@ import pytest
 from flask import Flask
 
 from core.infrastructure.database import ensure_schema
-from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION, current_schema_contract_issues
+from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
+from core.infrastructure.schema_registry import schema_contract_issues
+from core.infrastructure.schema_structure import SchemaStructure
 from core.models.schedule_config_runtime_fields import default_snapshot_values
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.run_jobs_support import JobCase
@@ -16,7 +18,7 @@ from web.runtime_host import install_wall_clock
 
 BASE = "/api/workbench/v1/scheduling/runs"
 PRIVATE = {"request_key", "input_ref", "facts_json", "revisions_json", "conditions_archive_json",
-           "execution_json", "baseline_json", "normalized_input_json", "artifact_json", "payload_json",
+           "execution_json", "normalized_input_json", "artifact_json", "payload_json",
            "candidate_key", "source_key", "entity_key", "op_id", "version", "executor_ref"}
 
 
@@ -26,7 +28,7 @@ def history_case(tmp_path):
     ensure_schema(str(path), logging.getLogger(__name__), schema_path=str(Path(__file__).resolve().parents[2] / "schema.sql"))
     conn = open_test_connection(path, timeout=10)
     assert conn.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    assert current_schema_contract_issues(conn, schema_version=CURRENT_SCHEMA_VERSION) == []
+    assert schema_contract_issues(SchemaStructure(conn)) == []
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")
     conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M1','Original lathe')")

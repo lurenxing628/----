@@ -5,7 +5,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Any, Collection, Dict, List, Protocol
+from typing import Any, Collection, Dict, List, Optional, Protocol, Tuple
 
 from core.models.workbench_run_receipt import PersistedReceipt
 
@@ -31,13 +31,12 @@ class CandidateRunComputation:
     candidate_comparison: Any
     result_summary_obj: Dict[str, Any]
     candidate_outcomes: Dict[str, Any]
-    dispositions: List[Dict[str, Any]]
     state: str
 
 
 @dataclass(frozen=True)
 class PreparedRunResult:
-    """The computation's identities, serializable result and immutable read models.
+    """The computation's identities, serializable result, immutable read models and history digests.
 
     ``result`` is the receipt as stored; ``result_body`` is that same receipt before encoding, for readers in
     the completion transaction.
@@ -47,7 +46,7 @@ class PreparedRunResult:
     result: Dict[str, Any]
     result_body: PersistedReceipt
     read_models: Dict[str, Any]
-    status_header: Dict[str, Any]
+    entry_digests: Tuple[Dict[str, Any], Optional[str], Optional[str]]
 
 
 class CandidateRunInputError(ValueError):

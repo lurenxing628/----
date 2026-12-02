@@ -35,8 +35,8 @@ def _external_plan(case, with_execution):
         writer = TemplateLineageWriter(conn)
         facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT" and row["status"] == "active"]
-        for template in writer.prepare_templates(rows, facts=facts):
-            writer.copy_prepared_template("EXT", template)
+        groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT"}
+        writer.copy_prepared_templates("EXT", writer.prepare_templates(rows, facts=facts, groups=groups))
     ids = [row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id='EXT' ORDER BY seq")]
     case.plan(1, ids + ([case.op_id] if with_execution else []))
     for index, op_id in enumerate(ids):
@@ -59,7 +59,7 @@ def test_template_change_keeps_frozen_batch_cycles_and_execution_facts(run_case,
     ids = _external_plan(case, with_execution)
     original = [tuple(row) for row in case.conn.execute("SELECT * FROM Schedule ORDER BY id")]
     settings = case.settings(*(["EXT", "B1"] if with_execution else ["EXT"]),
-        hold_window={"start": "2026-09-09T00:00", "end": "2026-09-09T01:00"})
+        hold_window={"start": "2026-09-09T00:00:00", "end": "2026-09-09T01:00:00"})
     result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections("EXT", "B1") if with_execution else case.projections("EXT")))
     prepared = result.schedule_input
     assert isinstance(prepared, PreparedBusinessInput)

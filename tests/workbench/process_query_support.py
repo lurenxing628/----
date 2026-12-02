@@ -6,10 +6,16 @@ def seed_process(conn):
         ("PROC-IN", "车削", "internal"), ("PROC-Q", "检验", "internal"), ("PROC-EX", "热处理", "external")])
     conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('PROC-S','热处理厂',3.25,'active')")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('PROC-S','PROC-EX')")
-    conn.executemany("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed,remark) VALUES (?,?,?,?,?)", [
-        ("PROC-001", "轴套", "10车削20热处理30检验", "yes", "旧备注必须保留"),
-        ("PROC-002", "空路线", None, "no", None), ("PROC-003", "未归类", "10待归类", "yes", None),
-        ("PROC-004", "只有历史工序", "10车削", "yes", None), ("PROC-%_", "字面查询", None, "no", None)])
+    conn.executemany(
+        "INSERT INTO Parts(part_no,part_name,route_raw,route_parsed,route_confirmed_at,remark) VALUES (?,?,?,?,?,?)",
+        [
+            ("PROC-001", "轴套", "10车削20热处理30检验", "yes", "2026-10-18T00:00:00.000000Z", "旧备注必须保留"),
+            ("PROC-002", "空路线", None, "no", None, None),
+            ("PROC-003", "未归类", "10待归类", "yes", "2026-10-18T00:00:00.000000Z", None),
+            ("PROC-004", "只有历史工序", "10车削", "yes", "2026-10-18T00:00:00.000000Z", None),
+            ("PROC-%_", "字面查询", None, "no", None, None),
+        ],
+    )
     conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id,remark) VALUES ('PROC-G','PROC-001',20,20,'merged',6.75,'PROC-S','保留合并规则')")
     conn.executemany("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,
         ext_group_id,setup_hours,unit_hours,status) VALUES (?,?,?,?,?,?,?,?,?,?,?)""", [

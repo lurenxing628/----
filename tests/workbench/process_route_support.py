@@ -5,15 +5,17 @@ from __future__ import annotations
 import sqlite3
 from contextlib import contextmanager
 
-from core.services.workbench.process.route_facts import ProcessRouteFacts
-from core.services.workbench.process.template_facts import ProcessRawFacts
-from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
+from core.models.workbench_process_commands import normalize_process_input
+from core.services.workbench.process.mutations import WorkbenchProcessMutationService
+from core.services.workbench.process.route_plan import route_review
 
 
-def load_route_reference_facts(conn):
-    repo = WorkbenchProcessQueryRepository(conn)
-    return ProcessRouteFacts(ProcessRawFacts(repo.parts(), repo.operations(), repo.groups(), repo.identities()),
-                             references=repo.catalog_references())
+def review_route(conn, scope, identity, body):
+    """The form's route preview of ``body`` in ``scope``, planned through the review the preview endpoint uses."""
+    service = WorkbenchProcessMutationService(conn)
+    prepared = service.prepare_review("route_confirm", normalize_process_input("route_confirm", {"route": body}),
+                                      identity, scope)
+    return route_review(identity.ref, prepared.changes)
 
 
 def all_table_snapshot(conn):

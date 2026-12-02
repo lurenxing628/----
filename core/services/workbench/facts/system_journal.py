@@ -1,41 +1,118 @@
 """External file-operation records survive database replacement; reads never replay work."""
 
+import logging
 import os
+import threading
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, NoReturn
+from typing import Any, Dict, Iterable, NoReturn, Optional, Sequence
 
 from core.infrastructure.safe_files import (
     create_fixed_file_exclusive,
-    guard_fixed_file_open_target,
     open_fixed_file_for_read_binary,
+    remove_fixed_file,
 )
-from core.models.content import same
-from core.models.workbench_command import (
-    WorkbenchCommandRejected,
-    validate_request_key,
-)
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import JOB_STATES, TERMINAL_STATES, is_maintenance_job_ref
 from core.shared.strict_json import canonical_json, load_strict_json
 
+# Readable restore results: verified, restore_failed_rolled_back, before_restore_backup_failed
+# or busy (the host could not drain).
 _RESTORE_TERMINALS = {
     "succeeded": ("verified",),
-    "rolled_back": ("restore_failed_rolled_back", "verify_failed_rolled_back"),
-    "failed": ("busy", "before_restore_backup_failed", "backup_integrity_failed", "backup_missing",
-               "backup_unreadable", "db_target_unreadable"),
+    "rolled_back": ("restore_failed_rolled_back",),
+    "failed": ("busy", "before_restore_backup_failed"),
 }
-_NOT_CAPTURED = object()
 _JOURNAL_LIMIT = 2000
+_RECORD_MAX_BYTES = 256 * 1024
+_LOGGER = logging.getLogger(__name__)
+# Win7/Windows refuses os.replace while another thread holds the target .json open for reading; keep only the
+# target read handle and the post-fsync replace under this short lock.
+# When combined with WorkbenchSystemRestoreHost._lock, ALWAYS acquire host._lock BEFORE _JOURNAL_IO_LOCK.
+_JOURNAL_IO_LOCK = threading.Lock()
+
+
+class JournalPrePublishError(OSError):
+    """维护记录在发布替换前因 I/O 失败中止，磁盘目标文件未改动。"""
+
+
+def _wrap_pre_publish_error(exc: OSError) -> JournalPrePublishError:
+    if exc.errno is not None:
+        return JournalPrePublishError(exc.errno, exc.strerror or str(exc), exc.filename, None, exc.filename2)
+    return JournalPrePublishError(str(exc))
+
+
+def _record_content(row):
+    """A record read from disk is stored evidence, not user input: any malformed field is damage to inspect.
+
+    The one admission of every field ``public`` and the result view read, so they index an admitted record.
+    """
+    if (not isinstance(row, dict) or row.get("version") != 2
+            or not isinstance(row.get("database_scope"), str) or not row["database_scope"]
+            or not _recorded_state(row.get("state"))
+            or not isinstance(row.get("history"), list) or not all(map(_recorded_step, row["history"]))
+            or row.get("action") not in ("create", "delete", "restore")
+            or not is_maintenance_job_ref(row.get("job_ref"))
+            or not isinstance(row.get("database_path"), str) or not os.path.isabs(row["database_path"])
+            or not isinstance(row.get("code"), str) or not row["code"] or not isinstance(row.get("message"), str)
+            or not isinstance(row.get("updated_at"), str) or not row["updated_at"]
+            or not isinstance(row.get("audit_persisted"), bool)
+            or any(name not in row or not _recorded_file(row[name]) for name in ("target", "protection"))
+            or not isinstance(row.get("source_verification"), dict)
+            or not all(isinstance(row["source_verification"].get(name), str)
+                       for name in ("target", "protection", "sqlite_integrity"))):
+        raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
+    return row
+
+
+# 维护记录读不出来（文件读不了或内容损坏）时的三种回答：列表、下载与令牌作用域等普通读取停在这里；
+# 结果查询不能确认结果；新维护不接收。
+JOURNAL_UNREADABLE_READ = "维护记录读不出来，系统已停下，请联系维护人员。"
+JOURNAL_UNREADABLE_RESULT = "维护记录读不出来，不能确认结果。系统已停下，请不要再操作，联系维护人员。"
+JOURNAL_UNREADABLE_ADMISSION = "维护记录读不出来，不能提交新的维护。请先核对维护记录并联系维护人员。"
+# 有维护还没有确认结果时拦下新维护的那句话；没有恢复宿主的维护列表也拿它说明文件维护为什么不可用。
+MAINTENANCE_UNFINISHED = "上一次维护还没有确认结果，这次没有执行。请先查看维护记录确认上次维护的结果。"
 
 
 def _unreadable_record() -> NoReturn:
     raise RuntimeError("维护记录不是严格的 UTF-8 JSON，须人工核查。")
 
 
-def file_content(path):
-    """The original bytes stay in the owning operation, never in the journal or public DTO."""
-    with open_fixed_file_for_read_binary(path) as stream:
-        return stream.read()
+def _recorded_file(value):
+    """A record's target or protection copy: none yet, or the file named by a non-empty ``filename``."""
+    return value is None or (isinstance(value, dict) and isinstance(value.get("filename"), str) and bool(value["filename"]))
+
+
+def _recorded_state(value):
+    """A maintenance state the journal writes; a non-text value is damage, never a set lookup."""
+    return isinstance(value, str) and value in JOB_STATES
+
+
+def _recorded_step(step):
+    """One history step: the state reached and the non-empty time it was reached."""
+    return (isinstance(step, dict) and _recorded_state(step.get("state"))
+            and isinstance(step.get("time"), str) and bool(step["time"]))
+
+
+def _discard_unpublished(temporary):
+    """Remove a record that was never published; a failed removal is logged and never replaces the write's error."""
+    try:
+        remove_fixed_file(temporary)
+    except OSError:
+        _LOGGER.warning("维护记录临时文件没有删掉：%s", temporary, exc_info=True)
+
+
+def _sync_directory(directory):
+    """Make a published replace durable; the record is already in effect, so a failure here is only logged."""
+    try:
+        directory_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        _LOGGER.warning("维护记录已写入，但维护目录没有同步到磁盘：%s", directory, exc_info=True)
 
 
 def system_journal_directory(database_path):
@@ -45,210 +122,208 @@ def system_journal_directory(database_path):
     return os.path.realpath(database_path) + ".system-journal"
 
 
+@dataclass(frozen=True)
+class MaintenanceReadiness:
+    """What one complete pass over the admitted maintenance records says about new maintenance.
+
+    ``database_scope`` is the journal's original database scope, the same one ``database_scope_of`` names;
+    ``unfinished`` is the first record without a final result.
+    """
+
+    database_scope: str
+    unfinished: Optional[Dict[str, Any]]
+
+    def assert_ready(self) -> None:
+        """An unfinished record blocks new maintenance."""
+        if self.unfinished is not None:
+            raise WorkbenchCommandRejected("maintenance_active", MAINTENANCE_UNFINISHED, 503)
+
+
 class SystemMaintenanceJournal:
     def __init__(self, directory, database_path):
         self.directory = directory
         self._path_scope = os.path.normcase(os.path.realpath(database_path))
-        self._database_scope = None
-        self._records = None
-        self._entry_names = None
-        self._requests = {}
-        self._jobs = {}
-
-    @property
-    def database_scope(self):
-        if self._database_scope is None:
-            self.records()
-            if self._database_scope is None:
-                self._database_scope = self._path_scope
-        return self._database_scope
-
-    def scope_from_records(self, records):
-        """Project the identity from this operation's already validated capture."""
-        return records[0]["database_scope"] if records else self._path_scope
 
     def _path(self, job_ref):
-        if not is_maintenance_job_ref(job_ref):
-            raise RuntimeError("维护操作编号不完整，须人工核查。")
+        """``job_ref`` is admitted: a query boundary, a validated record or ``begin``'s new reference."""
         return os.path.join(self.directory, job_ref + ".json")
 
-    def _read(self, path):
-        limit = 256 * 1024
-        with open_fixed_file_for_read_binary(path) as stream:
-            content = stream.read(limit + 1)
-        if len(content) > limit:
+    def _parse_bytes(self, path, content: bytes):
+        if len(content) > _RECORD_MAX_BYTES:
             raise RuntimeError("维护记录超过允许大小，须人工核查。")
-        row = self._record_content(load_strict_json(content, on_malformed=_unreadable_record))
+        row = _record_content(load_strict_json(content, on_malformed=_unreadable_record))
         if os.path.abspath(path) != os.path.abspath(self._path(row["job_ref"])):
             raise RuntimeError("维护请求记录与文件身份不符，须人工核查。")
         if (row["action"] == "restore" and row["state"] in TERMINAL_STATES
-                and row.get("code") not in _RESTORE_TERMINALS[row["state"]]):
+                and row["code"] not in _RESTORE_TERMINALS[row["state"]]):
             raise RuntimeError("恢复记录没有可确认的终态，须人工核查。")
-        if row["action"] == "restore" and row["state"] == "succeeded" and not isinstance(row.get("data_context_before"), str):
-            # Every successful restore records the data generation it replaced.
-            raise RuntimeError("恢复成功的记录缺少恢复前的数据来源，须人工核查。")
-        if self._database_scope is None:
-            self._database_scope = row["database_scope"]
         return row
 
-    def _record_content(self, row):
-        if (not isinstance(row, dict) or row.get("version") != 2
-                or not isinstance(row.get("database_scope"), str) or not row["database_scope"]
-                or (self._database_scope is not None and not same(row["database_scope"], self._database_scope))
-                or row.get("state") not in JOB_STATES or not isinstance(row.get("history"), list)
-                or row.get("action") not in ("create", "delete", "restore")
-                or not is_maintenance_job_ref(row.get("job_ref"))):
-            raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
-        validate_request_key(row.get("request_key"))
-        if (not isinstance(row.get("database_path"), str) or not os.path.isabs(row["database_path"])
-                or not isinstance(row.get("intent"), dict) or set(row["intent"]) != {"action", "input"}
-                or row["intent"]["action"] != row["action"]):
-            raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
-        return row
+    def _read_bytes(self, path) -> bytes:
+        with _JOURNAL_IO_LOCK:
+            with open_fixed_file_for_read_binary(path) as stream:
+                return stream.read(_RECORD_MAX_BYTES + 1)
 
-    def lookup(self, request_key):
-        key = validate_request_key(request_key)
-        if self._records is None:
-            self.records()
-        return self._requests.get(key)
+    def _read(self, path):
+        return self._parse_bytes(path, self._read_bytes(path))
+
+    def read_job_bytes(self, job_ref) -> Optional[bytes]:
+        """Short I/O-lock read of one job file's raw bytes; returns None when the file does not exist."""
+        try:
+            return self._read_bytes(self._path(job_ref))
+        except FileNotFoundError:
+            return None
+
+    def parse_job_bytes(self, job_ref, content: Optional[bytes]):
+        """Validate and admit raw bytes read by ``read_job_bytes`` outside any lock."""
+        if content is None:
+            return None
+        return self._parse_bytes(self._path(job_ref), content)
 
     def lookup_job(self, job_ref):
-        path = self._path(job_ref)
-        if job_ref in self._jobs:
-            return self._jobs[job_ref]
-        if self._records is not None:
-            return None
-        try:
-            row = self._read(path)
-        except FileNotFoundError:
-            self.collection()
-            return self._jobs.get(job_ref)
-        self._jobs[job_ref] = row
-        return row
+        return self.parse_job_bytes(job_ref, self.read_job_bytes(job_ref))
 
-    def pending(self, records=None):
-        captured = self.records() if records is None else records
-        return [row for row in captured if row["state"] not in TERMINAL_STATES]
-
-    def _directory_entries(self):
-        if self._entry_names is None:
+    def _json_paths(self):
+        with _JOURNAL_IO_LOCK:
             try:
-                self._entry_names = os.listdir(self.directory)
+                with os.scandir(self.directory) as entries:
+                    json_entries = [entry for entry in entries if entry.name.endswith(".json")]
             except FileNotFoundError:
-                self._entry_names = []
-        return self._entry_names
+                return []
+            return [entry.path for entry in sorted(json_entries, key=lambda entry: entry.name)]
 
     def collection(self):
-        count = (len(self._records) if self._records is not None else
-                 sum(name.endswith(".json") for name in self._directory_entries()))
-        if count > _JOURNAL_LIMIT:
-            raise WorkbenchCommandRejected("maintenance_record_capacity", "维护记录条数超过一次能读的上限，这次没有列出。请让维护人员清理维护目录后再看。", 413)
-        return self.records()
+        """The listed records; a journal over the list's capacity is not listed."""
+        records, _overflow_paths = self.capture_bounded()
+        if records is None:
+            raise WorkbenchCommandRejected(
+                "maintenance_record_capacity",
+                "维护记录条数超过一次能读的上限，这次没有列出。请让维护人员清理维护目录后再看。",
+                413,
+            )
+        return records
 
-    def records(self):
-        if self._records is not None:
-            return self._records
-        rows, requests, jobs = [], {}, {}
-        for name in sorted(self._directory_entries()):
-            if not name.endswith(".json"):
-                continue
-            if os.path.basename(name) != name:
-                raise RuntimeError("维护记录文件名不完整，须人工核查。")
-            cached = self._jobs.get(name[:-5])
-            row = cached if cached is not None else self._read(os.path.join(self.directory, name))
-            if row["request_key"] in requests or row["job_ref"] in jobs:
-                raise RuntimeError("维护请求或操作编号重复，须人工核查。")
-            requests[row["request_key"]] = row
-            jobs[row["job_ref"]] = row
-            rows.append(row)
-        self._records, self._requests, self._jobs = rows, requests, jobs
-        return rows
+    def capture_bounded(self):
+        """Enumerate the journal directory once.
 
-    def refresh(self):
-        """Begin a new observation after a lock/transaction or request boundary."""
-        self._records, self._requests, self._jobs = None, {}, {}
-        self._entry_names = None
-        self._database_scope = None
-        return self.records()
+        Returns ``(records, None)`` when within ``_JOURNAL_LIMIT``, or ``(None, paths)`` when over capacity so callers
+        can reuse the single directory enumeration without a second ``os.scandir``.
+        """
+        paths = self._json_paths()
+        if len(paths) > _JOURNAL_LIMIT:
+            return None, paths
+        return [self._read(path) for path in paths], None
 
-    def assert_ready(self, records=None):
-        captured = self.records() if records is None else records
-        if self.pending(captured):
-            raise WorkbenchCommandRejected("maintenance_active", "上一次维护还没有确认结果，这次没有执行。请先用操作编号查询上次维护的结果。", 503)
+    def readiness(self) -> MaintenanceReadiness:
+        """Every record in one directory pass, keeping only the readiness; the list's capacity does not apply."""
+        return self.readiness_in_paths(self._json_paths())
 
-    def admission(self, request_key):
+    def readiness_in_paths(self, paths) -> MaintenanceReadiness:
+        """Read every path of one directory enumeration, holding no record list."""
+        return self.readiness_of(map(self._read, paths))
+
+    def readiness_of(self, records: Iterable[Dict[str, Any]]) -> MaintenanceReadiness:
+        """Consume every admitted record, also after the first unfinished one: a later unreadable record is damage
+        (``maintenance_unconfirmed``), never readiness."""
+        first = unfinished = None
+        for row in records:
+            if first is None:
+                first = row
+            if unfinished is None and row["state"] not in TERMINAL_STATES:
+                unfinished = row
+        return MaintenanceReadiness(self._saved_scope(first), unfinished)
+
+    def database_scope_of(self, records: Sequence[Dict[str, Any]]) -> str:
+        """The original database scope of ``records``, one complete name-ordered list already read."""
+        return self._saved_scope(records[0] if records else None)
+
+    def _saved_scope(self, first: Optional[Dict[str, Any]]) -> str:
+        """The scope saved by the first record in name order survives a moved database; only an empty history
+        (no first record) derives it from the current path."""
+        return self._path_scope if first is None else first["database_scope"]
+
+    def admission(self) -> str:
         """Capture readiness before guards; the caller owns the maintenance window."""
         try:
-            records = self.records()
-            key = validate_request_key(request_key)
-            self._database_scope = self.scope_from_records(records)
-            previous = next((row for row in records if row["request_key"] == key), None)
-            if previous is None:
-                self.assert_ready(records)
-        except WorkbenchCommandRejected:
-            raise
-        except Exception as exc:
-            raise WorkbenchCommandRejected("maintenance_unconfirmed", "维护记录读不出来，不能提交新的维护。请先查询原操作结果并联系维护人员。", 503) from exc
-        return previous
+            readiness = self.readiness()
+        except (OSError, RuntimeError) as exc:
+            raise WorkbenchCommandRejected("maintenance_unconfirmed", JOURNAL_UNREADABLE_ADMISSION, 503) from exc
+        readiness.assert_ready()
+        return readiness.database_scope
 
-    def begin(self, request_key, action, intent, *, now: datetime, previous: Any = _NOT_CAPTURED):
-        if previous is _NOT_CAPTURED:
-            previous = self.admission(request_key)
-        original = {"action": action, "input": intent}
-        if previous:
-            if previous["action"] != action:
-                raise WorkbenchCommandRejected("request_key_conflict", "这个操作编号对应的是另一次维护，这次没有执行。请重新提交。")
-            if not same(previous["intent"], original):
-                raise WorkbenchCommandRejected("request_key_conflict", "这个操作编号对应的是另一次维护，这次没有执行。请重新提交。")
-            return previous, True
-        row = {"version": 2, "database_scope": self.database_scope, "database_path": self._path_scope,
-               "job_ref": uuid.uuid4().hex, "request_key": request_key, "intent": original, "action": action, "state": "accepted",
+    def begin(self, action, *, database_scope: str, now: datetime, publish_with=None):
+        """Write the accepted external crash-protection record under the caller's maintenance window."""
+        row = {"version": 2, "database_scope": database_scope, "database_path": self._path_scope,
+               "job_ref": uuid.uuid4().hex, "action": action, "state": "accepted",
                "code": "accepted", "message": "维护已接收，还没有完成。", "history": [],
                "target": None, "protection": None, "audit_persisted": False,
-               "source_verification": {"basis": "original_file_content_and_sqlite", "target": "not_checked",
+               "source_verification": {"basis": "file_signature_and_sqlite", "target": "not_checked",
                                        "protection": "not_checked", "sqlite_integrity": "not_checked"}}
-        self.record(row, "accepted", now=now)
-        return row, False
+        return self.record(row, "accepted", now=now, publish_with=publish_with)
 
-    def record(self, row, state, *, now: datetime, **values):
-        """``now`` comes from the writer's clock; readers construct journals without one."""
-        if state not in JOB_STATES:
-            raise ValueError("未知维护状态。")
+    def record(self, row, state, *, now: datetime, publish_with=None, **values):
+        """``now`` comes from the writer's clock; readers construct journals without one.
+
+        JSON encoding and temporary file fsync stay outside locks. Replacing the record file publishes it; when
+        ``publish_with`` is given, it wraps the short replace section (enforcing ``host._lock -> _JOURNAL_IO_LOCK``)
+        so host state switches atomically with the published record.
+        """
         updated = {**row, **values, "state": state, "updated_at": now.strftime("%Y-%m-%dT%H:%M:%S")}
         updated["history"] = row["history"] + [{"state": state, "time": updated["updated_at"]}]
+        content = canonical_json(updated)
         path = self._path(row["job_ref"])
         temporary = path + "." + uuid.uuid4().hex + ".tmp"
-        fd = create_fixed_file_exclusive(temporary)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(canonical_json(updated))
-            stream.flush()
-            os.fsync(stream.fileno())
-        guard_fixed_file_open_target(path)
-        os.replace(temporary, path)
-        if os.name != "nt":
-            directory_fd = os.open(self.directory, os.O_RDONLY)
+        try:
+            fd = create_fixed_file_exclusive(temporary)
+        except OSError as exc:
+            raise _wrap_pre_publish_error(exc) from exc
+        published = False
+        is_initial = not row["history"]
+
+        def replace_published():
+            nonlocal published
+            with _JOURNAL_IO_LOCK:
+                try:
+                    os.replace(temporary, path)
+                except OSError as exc:
+                    if is_initial:
+                        try:
+                            os.lstat(path)
+                        except FileNotFoundError:
+                            raise _wrap_pre_publish_error(exc) from exc
+                        except OSError:
+                            pass
+                    raise
+                published = True
+                row.clear()
+                row.update(updated)
+
+        try:
             try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        row.clear()
-        row.update(updated)
-        cached = self._jobs.get(row["job_ref"])
-        if cached is not None and cached is not row:
-            cached.clear()
-            cached.update(updated)
-        else:
-            if self._records is not None and cached is None:
-                self._records.append(row)
-            self._jobs[row["job_ref"]] = row
-            self._requests[row["request_key"]] = row
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except OSError as exc:
+                raise _wrap_pre_publish_error(exc) from exc
+            if publish_with is None:
+                replace_published()
+            else:
+                publish_with(replace_published, updated)
+        except BaseException:
+            if not published:
+                _discard_unpublished(temporary)
+            raise
+        # Windows cannot open a directory for fsync; elsewhere the published rename is made durable here.
+        if os.name != "nt":
+            _sync_directory(self.directory)
         return row
 
     @staticmethod
-    def public(row, replayed=False):
-        return {"job_ref": row["job_ref"], "request_key": row["request_key"], "action": row["action"],
+    def public(row):
+        return {"job_ref": row["job_ref"], "action": row["action"],
                 "state": row["state"], "terminal": row["state"] in TERMINAL_STATES, "code": row["code"],
-                "message": row["message"], "updated_at": row["updated_at"], "replayed": replayed,
+                "message": row["message"], "updated_at": row["updated_at"],
                 "protection_filename": row["protection"]["filename"] if row["protection"] else None,
                 "filename": row["target"]["filename"] if row["target"] else None,
                 "audit_persisted": row["audit_persisted"], "history": row["history"],
@@ -260,9 +335,6 @@ class SystemMaintenanceJournal:
                 "references_require_reload": row["action"] == "restore"}
 
 
-def assert_system_maintenance_ready(database_path, journal_dir):
+def assert_system_maintenance_ready(database_path, journal_dir) -> None:
     """Host hook: call BEFORE opening/migrating/writing the DB; never auto-resume."""
-    journal = SystemMaintenanceJournal(journal_dir, database_path)
-    records = journal.records()
-    journal.assert_ready(records)
-    return records
+    SystemMaintenanceJournal(journal_dir, database_path).readiness().assert_ready()

@@ -14,7 +14,8 @@ this cache; operation-specific changeover penalties are always recomputed.
 
 from core.algorithm_contracts.material_release import released_start
 
-from . import busy_block_skip, internal_slot
+from . import internal_slot
+from .calendar_timing_memo import TimingCalendar
 from .owned_timeline import owned_segment_round_reader
 
 _UNSUPPORTED = object()
@@ -23,7 +24,7 @@ _LIMIT = 1024
 _MAX_SPAN_WINDOWS = 64
 
 
-def constant_efficiency_span(calendar, start, end, priority, operator_id):
+def constant_efficiency_span(calendar: TimingCalendar, start, end, priority, operator_id):
     """True when certified work windows chain from ``start`` past ``end`` with one efficiency throughout.
 
     Each window certifies a constant policy; the next one starts at the first working instant
@@ -33,7 +34,7 @@ def constant_efficiency_span(calendar, start, end, priority, operator_id):
     efficiency = None
     cursor = start
     for _ in range(_MAX_SPAN_WINDOWS):
-        window = busy_block_skip._certified_window(calendar, cursor, priority, operator_id)
+        window = calendar.certified_slot_window(cursor, priority=priority, operator_id=operator_id)
         if window is None:
             return False
         current = calendar.get_efficiency(cursor, operator_id=operator_id)
@@ -92,7 +93,7 @@ class SharedSlotEstimateCache:
         return estimate
 
     def _key(self, state, calendar, priority, machine_id, operator_id, total_hours, end_dt_exclusive):
-        # The score cache passes its memoized native calendar and the decode's own values: naive datetimes,
+        # The score cache passes its memoized timing calendar and the decode's own values: naive datetimes,
         # finite float hours, text priority and resource ids. A zero-hour estimate never enters the cache
         # (resolve keeps only start < end), and the key carries the hours.
         machine = self._token(state.machine_timeline.get(machine_id, ()))

@@ -1,6 +1,5 @@
 """Workbench dashboard schema and contract validation."""
 
-from core.infrastructure.workbench_metadata_schema import canonical_sql
 from core.models.enums import (
     DASHBOARD_HANDLING_ACTION_VALUES,
     DASHBOARD_ITEM_CATEGORY_VALUES,
@@ -9,8 +8,6 @@ from core.models.enums import (
     enum_predicate,
     flag_check,
 )
-
-from .schema_structure import SchemaStructure
 
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 
@@ -63,7 +60,6 @@ def workbench_dashboard_objects():
         "wb_dashboard_external_receipt_insert": f"""CREATE TRIGGER wb_dashboard_external_receipt_insert AFTER INSERT ON WorkbenchOutsourcingReceipts BEGIN
             INSERT INTO WorkbenchDashboardItems(item_ref,category,outsourcing_ref) VALUES(lower(hex(randomblob(24))),'{DashboardItemCategory.EXTERNAL.value}',NEW.outsourcing_ref); END""",
         "wb_dashboard_downtime_insert": """CREATE TRIGGER wb_dashboard_downtime_insert AFTER INSERT ON MachineDowntimes BEGIN
-            UPDATE WorkbenchDashboardDowntimeRefs SET active=0,revision=revision+1 WHERE source_id=NEW.id AND active=1;
             INSERT INTO WorkbenchDashboardDowntimeRefs(ref,source_id,active,revision)
             VALUES(lower(hex(randomblob(24))),NEW.id,1,1); END""",
         "wb_dashboard_downtime_update": """CREATE TRIGGER wb_dashboard_downtime_update AFTER UPDATE ON MachineDowntimes BEGIN
@@ -81,22 +77,4 @@ def workbench_dashboard_objects():
         for event in events:
             name = "wb_dashboard_" + table[18:].lower() + "_no_" + event.lower()
             result[name] = f"CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'dashboard evidence is permanent'); END"
-    conflicts = {
-        "Items": "item_ref=NEW.item_ref OR (category=NEW.category AND batch_ref=NEW.batch_ref) OR (category=NEW.category AND task_ref=NEW.task_ref) OR outsourcing_ref=NEW.outsourcing_ref",
-        "States": "item_ref=NEW.item_ref",
-        "History": "history_ref=NEW.history_ref OR request_key=NEW.request_key OR (item_ref=NEW.item_ref AND sequence=NEW.sequence)",
-        "DowntimeRefs": "ref=NEW.ref OR (active=1 AND NEW.active=1 AND source_id=NEW.source_id)",
-    }
-    # SQLite REPLACE can bypass DELETE triggers when recursive_triggers is off.
-    for suffix, condition in conflicts.items():
-        table, name = "WorkbenchDashboard" + suffix, "wb_dashboard_" + suffix.lower() + "_no_replace"
-        result[name] = (f"CREATE TRIGGER {name} BEFORE INSERT ON {table} WHEN EXISTS "
-                        f"(SELECT 1 FROM {table} WHERE {condition}) BEGIN SELECT RAISE(ABORT,'dashboard evidence cannot be replaced'); END")
     return result
-
-
-def workbench_dashboard_contract_issues(structure: SchemaStructure):
-    actual = structure.sql
-    return [("missing_dashboard_schema:" if name not in actual else "invalid_dashboard_schema:") + name
-            for name, sql in workbench_dashboard_objects().items()
-            if name not in actual or canonical_sql(actual[name]) != canonical_sql(sql)]

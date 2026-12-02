@@ -6,9 +6,8 @@ import ActualGanttWindow from './ActualGanttWindow.js';
 
 function palette(node) {
   const style = getComputedStyle(node), colors = {};
-  for (const [kind, tone] of [['plan', 'plan'], ['plan-point', 'plan'], ['actual', 'primary'], ['point', 'primary'], ['remaining', 'primary']])
+  for (const [kind, tone] of [['plan', 'plan'], ['plan-point', 'plan'], ['actual', 'primary'], ['point', 'primary']])
     colors[kind] = { fill: style.getPropertyValue('--wb-gantt-' + tone + '-fill').trim(), edge: style.getPropertyValue('--wb-gantt-' + tone + '-edge').trim() };
-  colors.remaining.fill = style.getPropertyValue('--wb-gantt-reference-fill').trim();
   colors.selected = style.getPropertyValue('--wb-gantt-gold').trim(); return colors;
 }
 function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, selected, graphActive, onSelect, onHover, renderMark }) {
@@ -26,7 +25,7 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, sele
       ctx.fillStyle = colors[mark.kind].fill; ctx.strokeStyle = chosen || critical || related ? colors.selected : colors[mark.kind].edge;
       ctx.setLineDash([]);
       if (mark.kind === 'point' || mark.kind === 'plan-point') PointGanttModel.paint(ctx, x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen || critical, related ? 1.5 : 1);
-      else { ctx.fillRect(x, mark.y, size, mark.height); ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, size); ctx.setLineDash(['plan', 'remaining'].includes(mark.kind) ? [3, 2] : []);
+      else { ctx.fillRect(x, mark.y, size, mark.height); ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, size); ctx.setLineDash(mark.kind === 'plan' ? [3, 2] : []);
         if (size > 0) ctx.strokeRect(x + ctx.lineWidth / 2, mark.y + ctx.lineWidth / 2, size - ctx.lineWidth, mark.height - ctx.lineWidth);
         if (critical && mark.kind === 'actual') { ctx.fillStyle = colors.selected; ctx.fillRect(x, mark.y, size, 3); }
       }

@@ -15,7 +15,7 @@ from web.runtime_host import normalize_runtime_db_path
 from .launcher_cleanup_result import contracts_match
 from .launcher_contract_result import (
     CONTRACT_STATUS_MISSING,
-    read_runtime_contract_result,
+    read_runtime_contract_result_from_state_dir,
     runtime_contract_path,
 )
 from .launcher_lock_result import (
@@ -182,7 +182,7 @@ def _check_mirror_publication_ownership(
         if lock_identity_fields(current) != lock_identity_fields(expected_lock):
             if is_runtime_lock_active(current, local_probe_only=True):
                 raise RuntimeLockError("镜像目录正由另一实例使用，已保留现有文件。")
-    contract_result = read_runtime_contract_result(state_dir)
+    contract_result = read_runtime_contract_result_from_state_dir(state_dir)
     if contract_result.status != CONTRACT_STATUS_MISSING:
         if not contract_result.ok:
             raise RuntimeLockError("镜像目录运行时契约归属未知，已保留现有文件。")

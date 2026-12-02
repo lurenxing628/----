@@ -1,44 +1,25 @@
-"""Durable acceptance facts; self-owned run bookkeeping is not a production change."""
+"""The execution projections a run admits: its closeout closure and the operations reported outside it."""
 
-from core.models.workbench_run_job import durable_value
+from core.services.execution.ledger_reader import AdmittedExecutionProjections
+from core.services.workbench.facts.plan_closeout import closeout_operation_refs
 
-
-def run_execution_projections(settings, *, capture, ledger, existing=(), facts=None, latest_plan_rows=None):
-    identities = (
-        facts.operation_refs
-        if facts is not None
-        else {
-            int(row["source_key"]): row["ref"]
-            for row in capture.table("WorkbenchPlanSourceRefs")
-            if row["kind"] == "operation" and row["active"] == 1
-        }
-    )
-    if latest_plan_rows is None:
-        versions = [row["version"] for row in capture.table("ScheduleHistory")]
-        version = max(versions, default=0)
-        latest_plan_rows = capture.latest_plan_rows(version)
-    batch_refs = set(settings["batch_refs"])
-    selected = {
-        row["entity_key"]
-        for row in capture.table("WorkbenchEntityRefs")
-        if row["kind"] == "batch" and row["active"] == 1 and row["ref"] in batch_refs
-    }
-    op_ids = {row["id"] for row in capture.table("BatchOperations") if row["batch_id"] in selected}
-    op_ids.update(latest_plan_rows)
-    if not op_ids <= set(identities):
-        raise ValueError("Selected or last-official operation has no permanent identity")
-    refs = {identities[key] for key in op_ids}
-    result = {projection.operation_ref: projection for projection in existing if projection.operation_ref in refs}
-    for item in ledger.reader.project_operations(ledger, sorted(refs - set(result))):
-        result[item.operation_ref] = item
-    return [result[ref] for ref in sorted(refs)]
+from .reported_execution import reported_since
 
 
-def run_baseline(*, capture):
-    histories = capture.table("ScheduleHistory")
-    if not histories:
-        return {"plan_ref": None, "version": None, "rows": []}
-    latest = max(histories, key=lambda row: row["version"])
-    version = latest["version"]
-    rows = sorted((row for row in capture.table("Schedule") if row["version"] == version), key=lambda row: row["id"])
-    return {"plan_ref": latest["plan_ref"], "version": version, "rows": [durable_value(row) for row in rows]}
+def closure_projections(facts, closeout_by_batch) -> AdmittedExecutionProjections:
+    """The closeout closure's execution projections in ref order, projected by their owner (``PreflightFacts.project_execution``).
+
+    ``closeout_by_batch`` 是调用方按 ``closeout_scope`` 读出的整批结案闭包（所选批次与上一版正式计划所涉批次的全部工序）。"""
+    return facts.project_execution(closeout_operation_refs(closeout_by_batch, facts.operation_refs))
+
+
+def run_execution_projections(
+    start, closure: AdmittedExecutionProjections, *, facts
+) -> AdmittedExecutionProjections:
+    """The execution scope a run admits, in ref order: ``closure`` (``closure_projections``) and the non-external
+    operations reported outside it whose actual occupancy may still reach past ``start``."""
+    scope_refs = closure.by_ref.keys()
+    outside = reported_since(facts.ledger, start.isoformat(), exclude_refs=scope_refs, scene="排产")
+    if not outside:
+        return closure
+    return facts.project_execution(set(scope_refs).union(outside))

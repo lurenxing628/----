@@ -2,11 +2,14 @@
 
 from typing import Any, Dict, cast
 
+from core.models.content import read_stored_json
 from core.services.workbench.facts.decision_metrics import delivery_metric_values, metric_delta
-from core.services.workbench.facts.delivery_projection import delivery_batch_delta, known_delivery_batch_refs
+from core.services.workbench.facts.decision_read_models import us_bounds
+from core.services.workbench.facts.delivery_projection import delivery_batch_delta
 
+from .decision_changeovers import changeover_event_drill, changeover_event_ref
 from .decision_completion import compact_common, compact_completion
-from .decision_impact import drill_target, operation_delta
+from .decision_impact import drill_target
 from .decision_tradeoffs import aggregate_tradeoffs, tradeoff_entry
 
 RECOMMENDATION_VERSION = "decision-recommendation-v1"
@@ -21,51 +24,72 @@ def detail_drill(source, candidate_ref, tab, query):
             "comparison_tab": tab, "detail_query": query}
 
 
-def _support(source, candidate_ref, kind, ref, tab, query, *, task=None, operation_ref=None, batch_ref=None, before=False):
-    if task is None:
-        drill = detail_drill(source, candidate_ref, tab, query)
-    else:
-        # operations excludes unavailable baselines before calling with before=True;
-        # all other callers use before=False.
-        drill = cast(
-            Dict[str, Any],
-            drill_target(
-                source,
-                tasks=[task],
-                batch_ref=batch_ref,
-                operation_ref=operation_ref,
-                before=before,
-                task_intervals=source.task_intervals("reference" if before else candidate_ref),
-            ),
-        )
-        if not before or source.comparison_mode == "admission_official":
-            drill["candidate_ref"] = candidate_ref
-        drill.update(selected_candidate_ref=candidate_ref, resource_view=source.resource_view, selected_row_ref=task["row_ref"])
-        drill.update(query)
-    return {"kind": kind, "ref": ref, "candidate_ref": candidate_ref, "side": "reference" if before else "selected", "drill": drill}
+def _support(source, candidate_ref, kind, ref, tab, query):
+    return {"kind": kind, "ref": ref, "candidate_ref": candidate_ref, "side": "selected",
+            "drill": detail_drill(source, candidate_ref, tab, query)}
+
+
+def _operation_support(source, candidate_ref, ref, *, row_ref, task_bounds, batch_ref, before):
+    # operations excludes unavailable baselines before calling with before=True.
+    drill = cast(
+        Dict[str, Any],
+        drill_target(
+            source,
+            batch_ref=batch_ref,
+            operation_ref=ref,
+            before=before,
+            window_bounds=source.window_bounds,
+            task_bounds=task_bounds,
+        ),
+    )
+    if not before or source.comparison_mode == "admission_official":
+        drill["candidate_ref"] = candidate_ref
+    drill.update(resource_view=source.resource_view, selected_row_ref=row_ref)
+    return {"kind": "operation", "ref": ref, "candidate_ref": candidate_ref,
+            "side": "reference" if before else "selected", "drill": drill}
+
+
+def supporting_delivery_batch_refs(batch_deltas, direction, metric):
+    """Select up to 3 comparable common-delivery batches moving in ``direction`` for ``metric``."""
+    if direction not in ("better", "worse"):
+        return []
+    result = []
+    for ref, before, after, delta in batch_deltas:
+        if before["delivery_source"] == "closed_out_actual" or after["delivery_source"] == "closed_out_actual":
+            continue
+        if delta["change_kinds"] == ["unknown"]:
+            continue
+        if metric == "total_tardiness_hours":
+            number = delta["delay_delta_hours"]
+        elif "new_overdue" in delta["change_kinds"]:
+            number = 1
+        elif "relieved_overdue" in delta["change_kinds"]:
+            number = -1
+        else:
+            number = 0
+        if number is not None and number != 0 and (number < 0) == (direction == "better"):
+            result.append(ref)
+            if len(result) == 3:
+                break
+    return result
 
 
 class RecommendationSupport:
     def __init__(self, source, candidate_ref):
         self.source, self.key = source, candidate_ref
-        self._batches, self._operations = None, None
+        self._batches = None
         self._effort_support = None
         self._changeover_support = None
 
     def batches(self, direction, metric):
         source, key = self.source, self.key
         if self._batches is None:
-            old, new = ({row["batch_ref"]: row for row in source.completion.delivery(name)} for name in ("reference", key))
+            old, new = source.completion.delivery_by_batch("reference"), source.completion.delivery_by_batch(key)
             self._batches = [(ref, old[ref], new[ref], delivery_batch_delta(old[ref], new[ref])) for ref in sorted(new)]
-        result = []
-        for ref, before, after, delta in self._batches:
-            number = delta["delay_delta_hours"] if metric == "total_tardiness_hours" else (
-                int(after["risk"] == "overdue") - int(before["risk"] == "overdue") if before["schedule_complete"] and after["schedule_complete"] else None)
-            if number is not None and number != 0 and (number < 0) == (direction == "better"):
-                result.append(_support(source, key, "batch", ref, "batches", {"batch_ref": ref}))
-                if len(result) == 3:
-                    break
-        return result
+        return [
+            _support(source, key, "batch", ref, "batches", {"batch_ref": ref})
+            for ref in supporting_delivery_batch_refs(self._batches, direction, metric)
+        ]
 
     def operations(self, metric):
         source, key = self.source, self.key
@@ -73,19 +97,23 @@ class RecommendationSupport:
             return []
         if source.computation_key(key) == source.computation_key("reference"):
             return []
-        if self._operations is None:
-            old, new = source.operation_arrangements("reference"), source.operation_arrangements(key)
-            self._operations = []
-            for ref in source.admitted_operation_refs:
-                previous, current = old.get(ref), new.get(ref)
-                delta = operation_delta(previous, current,
-                    task_intervals=source.task_intervals(key), reference_task_intervals=source.task_intervals("reference"))
-                if any(kind not in ("unknown", "unchanged") for kind in delta["change_kinds"]):
-                    self._operations.append((ref, delta, current or previous, current is None))
-        rows = [(ref, task, before) for ref, delta, task, before in self._operations
-                if metric != "machine_change_count" or delta["machine_changed"] is True]
-        return [_support(source, key, "operation", ref, "operations", {}, task=task,
-                batch_ref=source.operation_batch_ref(ref), operation_ref=ref, before=before) for ref, task, before in rows[:3]]
+        # The same saved comparison ``operation_change_counts`` counts the metric from.
+        rows = source.repo.supporting_operation_refs(source.run["run_ref"], source.side_key("reference"), key, metric=metric)
+        result = []
+        for ref, selected, arr_json in rows:
+            arr = read_stored_json(arr_json, dict)
+            result.append(
+                _operation_support(
+                    source,
+                    key,
+                    ref,
+                    row_ref=arr["segment"]["row_ref"],
+                    task_bounds=us_bounds(arr["bounds_us"]),
+                    batch_ref=source.operation_batch_ref(ref),
+                    before=not selected,
+                )
+            )
+        return result
 
     def resources(self, definition, direction):
         source, key = self.source, self.key
@@ -120,7 +148,7 @@ class RecommendationSupport:
         elif group == "delivery":
             values = self.batches(delta["direction"], name)
         elif group == "stability":
-            values = self.operations(name)
+            values = [] if delta["selected_value"] == 0 else self.operations(name)
         elif definition["source"] == "runtime_operation_effort":
             if self._effort_support is None:
                 remaining = source.completion.scope(key)
@@ -130,15 +158,43 @@ class RecommendationSupport:
             values = self._effort_support
         elif definition["source"] == "archived_changeover_events":
             if self._changeover_support is None:
-                events = source.changeovers.projection(key)["events"][:3]
+                events = source.changeovers.events(key)[:3]
                 if not events:
                     self._changeover_support = []
                 else:
-                    lookup = {task["row_ref"]: task for task in source.analysis_tasks(key)}
-                    self._changeover_support = [_support(source, key, "changeover", row["next_row_ref"], "changeovers",
-                        {"resource_ref": row["machine_ref"], "resource_kind": "machine"},
-                        task=lookup[row["next_row_ref"]], batch_ref=lookup[row["next_row_ref"]]["batch_ref"],
-                        operation_ref=row["next_operation_ref"]) for row in events]
+                    bounds_by_op = {
+                        op_ref: us_bounds(pair)
+                        for op_ref, pair in source.repo.side_operation_bounds_us(
+                            source.run["run_ref"],
+                            key,
+                            list(dict.fromkeys(row["next_operation_ref"] for row in events)),
+                        ).items()
+                    }
+                    window_bounds = source.window_bounds
+                    self._changeover_support = [
+                        {
+                            "kind": "changeover",
+                            "ref": changeover_event_ref("selected", row),
+                            "candidate_ref": key,
+                            "side": "selected",
+                            "drill": cast(
+                                Dict[str, Any],
+                                changeover_event_drill(
+                                    source,
+                                    row,
+                                    prefix="next",
+                                    side="selected",
+                                    candidate_ref=key,
+                                    batch_ref=source.operation_batch_ref(row["next_operation_ref"]),
+                                    operation_ref=row["next_operation_ref"],
+                                    row_ref=row["next_row_ref"],
+                                    window_bounds=window_bounds,
+                                    task_bounds=bounds_by_op[row["next_operation_ref"]],
+                                ),
+                            ),
+                        }
+                        for row in events
+                    ]
             values = self._changeover_support
         elif definition["source"] == "archived_resource_calendar":
             values = self.resources(definition, delta["direction"])
@@ -173,10 +229,12 @@ def recommendation(source, candidates, definitions):
     deferred = schedulable["state"] == "complete" and bool(scope["deferred_batch_refs"]) and not (
         scope["ordinary_incomplete_batch_refs"] or scope["unknown_batch_refs"] or scope["unplanned_operation_refs"])
     kind = "complete" if complete else "schedulable_scope" if deferred else "partial"
-    label = selected["label"] or key
+    label = selected["label"]
     facts = []
     if scope["complete_batch_refs"]:
         facts.append(str(len(scope["complete_batch_refs"])) + " 批工序已排齐")
+    if scope["closed_out_batch_refs"]:
+        facts.append(str(len(scope["closed_out_batch_refs"])) + " 批已结案退出")
     if scope["unplanned_operation_refs"]:
         facts.append(str(len(scope["unplanned_operation_refs"])) + " 道工序未安排")
     if scope["deferred_operation_refs"]:
@@ -186,37 +244,31 @@ def recommendation(source, candidates, definitions):
     headline = "推荐方案：" + label + ("；" + "；".join(facts) if facts else "；工序安排资料未保存") + "。"
     common = source.completion.common(key)
     pair, batch_refs = common["common_delivery"], common["common_completed_batch_refs"]
-    common_set = set(batch_refs)
+    common_comparable = common["comparable"]
+    covered_refs = common["covered_batch_refs"]
     common_values = {
-        side: delivery_metric_values(
-            pair[side],
-            covered_refs=known_delivery_batch_refs(
-                [row for row in source.completion.delivery(side_key) if row["batch_ref"] in common_set]
-            ),
-        )
-        for side, side_key in (("before", "reference"), ("after", key))
+        side: delivery_metric_values(pair[side], covered_refs=covered_refs[side])
+        for side in ("before", "after")
     }
     support, entries = RecommendationSupport(source, key), []
     for definition in definitions:
         name, delta = definition["key"], selected["deltas"][definition["key"]]
         entry_scope = definition["scope"]
-        refs = ()
+        refs = []
         if definition["group"] == "delivery":
             entry_scope, refs = "common_completed_batches", batch_refs
-            delta = metric_delta(definition, common_values["after"][name], common_values["before"][name])
-            if not refs:
-                delta.update(value=None, state="unavailable", direction="neutral",
-                             reason={"code": "common_completed_set_empty", "message": "推荐与当前基准没有双方工序都已排齐的批次。"})
-            elif pair["before"]["state"] == pair["after"]["state"] == "not_applicable":
-                delta.update(state="not_applicable", direction="neutral",
-                             reason={"code": "common_due_unspecified", "message": "双方工序都已排齐的批次均未填写交期。"})
-            elif pair["before"]["invalid_due_count"] or pair["after"]["invalid_due_count"]:
-                delta["reason"] = {"code": "common_due_invalid", "message": "部分双方工序都已排齐的批次交期格式有误，无法比较交期。"}
+            delta = metric_delta(
+                definition,
+                common_values["after"][name],
+                common_values["before"][name],
+                delivery_comparable=common_comparable,
+            )
+            delta.update(common["delta_overrides"])
         elif delta["state"] == "unavailable":
             delta = {**delta, "reason": selected["metrics"][name].get("reason") or (
                 {"code": "reference_unavailable", "message": "当前查看基准缺少可用的归档值。"} if source.baseline["state"] != "available" else None)}
-        entries.append(tradeoff_entry(definition, delta, scope=entry_scope, source=definition["source"],
-            metric_version=definition["metric_version"], supporting_refs=support.entries(definition, delta), compared_batch_refs=refs))
+        entries.append(tradeoff_entry(definition, delta, scope=entry_scope,
+            supporting_refs=support.entries(definition, delta), compared_batch_refs=refs))
     comparison = {"state": source.baseline["state"],
                   "candidate_ref": key, "viewed_candidate_ref": source.selected_ref, "reference": source.baseline,
                   **aggregate_tradeoffs(entries, definitions), "common_completed_delivery": compact_common(common)}

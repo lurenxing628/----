@@ -20,6 +20,7 @@ from core.models.enums import SortStrategy
 from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.models.schedule_config_runtime_snapshot import snapshot_from_values
 from core.services.scheduler.contracts.schedule_summary_types import SummaryBuildContext
+from core.services.scheduler.run.freeze_window import FreezeWindowOutcome
 from core.services.scheduler.run.schedule_candidate_plan import CandidateComparisonOutcome, CandidatePlan
 from core.services.scheduler.run.schedule_candidate_selection import BusinessObjectiveSelectionResult
 from core.services.scheduler.run.schedule_candidate_summary import (
@@ -101,6 +102,7 @@ def test_native_preparation_caches_due_dates_for_piece_batches_and_preserves_val
     prep = prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=[piece_op], batches=batches,
         required_hours_by_op_id=required_hours_by_op_id([piece_op], batches), seed_results=[], resource_pool=DISABLED_RESOURCE_POOL,
+        outside_occupancies=(),
         graph_ready_context=None)
 
     piece_batch = prep.operation_batch(piece_op, batches["B1"])
@@ -117,6 +119,7 @@ def test_native_preparation_caches_due_dates_for_piece_batches_and_preserves_val
     bad_prep = prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=bad_ops, batches=invalid_batches,
         required_hours_by_op_id=required_hours_by_op_id(bad_ops, invalid_batches), seed_results=[],
+        outside_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None)
     assert bad_prep.all_batch_due_dates_valid() is False
     with pytest.raises(ValidationError) as due_exc:
@@ -213,18 +216,19 @@ def test_summary_warnings_are_pure_and_due_display_distinguishes_none_empty_and_
         algo_mode="greedy",
         objective_name="min_overdue",
         time_budget_seconds=5,
-        best_score=(3.0,),
         best_metrics=metrics,
-        frozen_op_ids=set(),
         scheduled_op_ids={1, 2},
-        freeze_meta={"freeze_enabled": False, "freeze_days": 0, "freeze_state": "disabled", "freeze_applied": False},
+        freeze=FreezeWindowOutcome(),
         missing_internal_resource_op_ids=set(),
         readiness_gate_enabled=False,
-        algo_stats={},
+        fallback_counts={},
         graph_analysis_public=None,
         graph_analysis_diagnostics=None,
-        candidate_comparison_public=None,
-        execution_snapshot_revision=None,
+        candidate_comparison_public={
+            "primary_objective": "min_overdue",
+            "target_objectives": ["min_overdue"],
+            "selection": {"selected_score": [3.0]},
+        },
         execution_snapshot_op_ids=[],
         execution_snapshot_op_count=0,
     )
@@ -283,7 +287,7 @@ def test_candidate_metrics_summary_preserves_four_decimal_rounding_without_unifi
         used_params={"dispatch_rule": "slack"},
         score=(0.0, 1.0, 1.2345678, 8.9876543, 2.0),
         metrics=metrics,
-        algo_stats={},
+        fallback_counts={},
         graph_analysis_public=None,
         graph_analysis_diagnostics=None,
         representative_objectives=["min_overdue"],

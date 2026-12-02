@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, cast
 
 from core.models.content import content_text
-from core.models.workbench_batch import public_ref
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 
 if TYPE_CHECKING:
     from .facts import BatchFacts
+
+
+def facts_fingerprint(revisions: Mapping[str, Any], material_day: str) -> str:
+    """批次事实的快照指纹：只由来源修订与物料日决定，与这次读了哪些表无关。读快照、列表查询、写入守卫，
+    以及导出预检签票与下载验票都由这里算。"""
+    return content_text(["batch-facts-v3", revisions, material_day])
 
 
 class BatchFactScope:
@@ -19,27 +24,37 @@ class BatchFactScope:
         reader: BatchFacts,
         *,
         command: bool = False,
-        revisions: Optional[Dict[str, Any]] = None,
+        fingerprint: Optional[str] = None,
         mode: str = "collection",
         target_ref: Optional[str] = None,
         target_refs: Optional[Tuple[str, ...]] = None,
         query_filter: Optional[Mapping[str, Any]] = None,
+        extra_refs: Sequence[str] = (),
     ):
+        """``fingerprint`` is the one a detached read snapshot bound before reading its tables; other scopes
+        fingerprint the source revisions they read themselves."""
         if mode == "batch_closure" and target_refs is None:
             raise ValueError("Mode 'batch_closure' requires target_refs")
         self.reader = reader
         self.command = command
         self.facts: Optional[Dict[str, Any]] = None
-        self.revisions = revisions
+        self.snapshot_fingerprint = fingerprint
+        self.revisions: Optional[Dict[str, Any]] = None
         self.material_day = reader.material_day
         self.mode = mode
         self.target_ref = target_ref
         self.target_refs = target_refs
         self.query_filter = query_filter
+        self.extra_refs: Tuple[str, ...] = tuple(dict.fromkeys(extra_refs))
         self.stamp: Optional[int] = None
         self.lookups: Dict[str, Dict[Any, Dict[str, Any]]] = {}
         self.resolved_identity: Optional[Tuple[str, str, WorkbenchEntityIdentity]] = None
         self.resolved_batch: Optional[Tuple[str, WorkbenchEntityIdentity, Dict[str, Any]]] = None
+
+    def include_extra_refs(self, refs: Iterable[str]) -> None:
+        merged = tuple(dict.fromkeys((*self.extra_refs, *refs)))
+        if merged != self.extra_refs:
+            self.extra_refs = merged
 
     def current_facts(self) -> Optional[Dict[str, Any]]:
         if self.command and self.stamp is not None and (
@@ -69,9 +84,9 @@ class BatchFactScope:
         return index.get(value)
 
     def entity_tables(self) -> Dict[str, Any]:
-        if self.target_refs is not None:
-            return self.reader.repo.scoped_entity_tables(self.target_refs)
-        return self.reader.repo.entity_tables()
+        if self.target_refs is None:
+            raise ValueError("Scoped entity tables require target_refs")
+        return self.reader.repo.scoped_entity_tables(self.target_refs)
 
     def load(self) -> Dict[str, Any]:
         facts = self.current_facts()
@@ -80,16 +95,16 @@ class BatchFactScope:
         return facts
 
     def fingerprint(self) -> str:
+        if self.snapshot_fingerprint is not None:
+            return self.snapshot_fingerprint
         facts = self.current_facts()
         if facts is not None:
             revisions = facts["revisions"]
-        elif self.revisions is not None and (
-            not self.command
-            or (
-                self.stamp is not None
-                and self.reader.conn.in_transaction
-                and self.reader.conn.total_changes == self.stamp
-            )
+        elif (
+            self.revisions is not None
+            and self.stamp is not None
+            and self.reader.conn.in_transaction
+            and self.reader.conn.total_changes == self.stamp
         ):
             revisions = self.revisions
         else:
@@ -97,7 +112,7 @@ class BatchFactScope:
             if self.command and self.reader.conn.in_transaction:
                 self.revisions = revisions
                 self.stamp = self.reader.conn.total_changes
-        return content_text(["batch-facts-v3", revisions, self.material_day])
+        return facts_fingerprint(revisions, self.material_day)
 
     def _can_cache_unloaded(self) -> bool:
         if not self.command:
@@ -109,7 +124,6 @@ class BatchFactScope:
         return True
 
     def resolve(self, ref: str, kind: str = "batch") -> WorkbenchEntityIdentity:
-        public_ref(ref)
         facts = self.current_facts()
         if facts is None:
             if kind == "batch" and self.resolved_batch is not None and self.resolved_batch[0] == ref:
@@ -130,19 +144,20 @@ class BatchFactScope:
             self.resolved_identity = (ref, kind, identity)
         return identity
 
-    def batch(self, ref: str) -> Dict[str, Any]:
+    def batch_with_identity(self, ref: str) -> Tuple[WorkbenchEntityIdentity, Dict[str, Any]]:
         facts = self.current_facts()
-        if facts is None and self.resolved_batch is not None and self.resolved_batch[0] == ref:
-            return self.resolved_batch[2]
-        identity = self.resolve(ref)
         if facts is None:
-            row = self.reader.repo.batch_row(identity.entity_key)
-        else:
-            row = self.row(facts, "Batches", "batch_id", identity.entity_key)
-        if row is None:
-            raise WorkbenchCommandRejected("storage_failure", "批次和系统编号对不上，请联系维护人员核对资料。", 500)
-        if not identity.entity_key.strip():
-            raise WorkbenchCommandRejected("constraint_conflict", "批次号不能为空，请先核对原记录。")
-        if facts is None and self._can_cache_unloaded():
-            self.resolved_batch = (ref, identity, row)
-        return row
+            if self.resolved_batch is not None and self.resolved_batch[0] == ref:
+                return self.resolved_batch[1], self.resolved_batch[2]
+            resolved = self.reader.repo.active_batch_with_identity_by_ref(ref)
+            if resolved is None:
+                raise WorkbenchCommandRejected("entity_not_found", "这条记录已经不在了，请重新选择。请刷新后重新选择。", 404)
+            identity, row = resolved
+            if self._can_cache_unloaded():
+                self.resolved_batch = (ref, identity, row)
+            return identity, row
+        identity = self.resolve(ref)
+        return identity, cast(Dict[str, Any], self.row(facts, "Batches", "batch_id", identity.entity_key))
+
+    def batch(self, ref: str) -> Dict[str, Any]:
+        return self.batch_with_identity(ref)[1]

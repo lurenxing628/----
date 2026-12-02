@@ -1,4 +1,4 @@
-"""数据库维护窗互斥锁（自 core/infrastructure/backup.py 拆出，公共 API 经 backup.py 原样再导出）。
+"""数据库维护窗互斥锁：备份、文件维护与恢复、设置保存、放弃等待和自动维护共用的唯一维护窗原语。
 
 职责：维护窗锁文件的创建/读取/自愈判定、进程内互斥、线程维护上下文。
 安全方向保持 fail-closed：锁状态读取异常一律按『窗口活跃』处理并抛 MaintenanceWindowError。
@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, Iterator, Optional
+from typing import Iterator, Optional
 
 from core.infrastructure.safe_files import (
     create_fixed_file_exclusive,
@@ -30,10 +30,13 @@ from core.shared.stored_dates import stored_local_iso_datetime
 
 class _MaintLocal(threading.local):
     def __init__(self) -> None:
-        self.state: Optional[Dict[str, Any]] = None
+        self.db_path: Optional[str] = None
 
 
 _MAINT_MUTEX = threading.RLock()
+# 进程内 .maintenance.lock 短临界区互斥：串行化锁文件的读/stat 与创建/写入/删除，
+# 防止 Win7 下读句柄存活期间 DeleteFileW 触发共享冲突；同时持锁时固定先 _MAINT_MUTEX 后 _LOCK_FILE_IO_MUTEX。
+_LOCK_FILE_IO_MUTEX = threading.Lock()
 _MAINT_CONTEXT = _MaintLocal()
 _MAINT_LOCK_STALE_SECONDS = 300
 
@@ -49,13 +52,8 @@ def _maintenance_lock_path(db_path: str) -> str:
     return os.path.abspath(db_path) + ".maintenance.lock"
 
 
-def _current_maintenance_state() -> Optional[dict]:
-    return _MAINT_CONTEXT.state
-
-
 def current_thread_holds_maintenance_window(db_path: str) -> bool:
-    state = _current_maintenance_state()
-    return bool(state and state["db_path"] == os.path.abspath(db_path) and state["depth"] > 0)
+    return _MAINT_CONTEXT.db_path == os.path.abspath(db_path)
 
 
 def _pid_exists(pid: int) -> bool:
@@ -80,7 +78,7 @@ def _pid_exists(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except Exception:
+    except OSError:
         return True
     return True
 
@@ -89,7 +87,6 @@ def _empty_maintenance_lock_state(lock_path: str) -> dict:
     state = {
         "path": lock_path,
         "pid": None,
-        "action": None,
         "ts": None,
         "age_seconds": None,
         "age_source": None,
@@ -99,8 +96,6 @@ def _empty_maintenance_lock_state(lock_path: str) -> dict:
 
 
 def _read_lock_file_text(lock_path: str) -> Optional[str]:
-    if not os.path.lexists(lock_path):
-        raise FileNotFoundError(lock_path)
     data = read_fixed_bytes(lock_path)
     try:
         return data.decode("utf-8").strip()
@@ -117,10 +112,8 @@ def _apply_maintenance_lock_token(state: dict, token: str) -> None:
     if key == "pid":
         try:
             state["pid"] = int(value)
-        except Exception:
+        except ValueError:
             state["pid"] = None
-    elif key == "action":
-        state["action"] = value or None
     elif key == "ts":
         state["ts"] = stored_local_iso_datetime(value, allow_space=True, allow_minutes_only=True)
 
@@ -142,12 +135,13 @@ def read_maintenance_lock_state(db_path: str) -> Optional[dict]:
     lock_path = _maintenance_lock_path(db_path)
     state = _empty_maintenance_lock_state(lock_path)
     try:
-        raw = _read_lock_file_text(lock_path)
-        if raw is not None:
-            state["raw"] = raw
-            for token in raw.split():
-                _apply_maintenance_lock_token(state, token)
-        _apply_maintenance_lock_age(state)
+        with _LOCK_FILE_IO_MUTEX:
+            raw = _read_lock_file_text(lock_path)
+            if raw is not None:
+                state["raw"] = raw
+                for token in raw.split():
+                    _apply_maintenance_lock_token(state, token)
+            _apply_maintenance_lock_age(state)
     except FileNotFoundError:
         return None
     return state
@@ -178,6 +172,17 @@ def _log_stale_lock_kept_alive(state: dict, logger: logging.Logger) -> None:
     )
 
 
+def has_active_maintenance_lock(db_path: str) -> bool:
+    """零写副作用的纯读维护锁观察：不创建也不清理锁文件；锁读取异常按 Fail-Closed 返回 True。"""
+    try:
+        state = read_maintenance_lock_state(db_path)
+    except OSError:
+        return True
+    if state is None:
+        return False
+    return not _should_auto_heal_lock(state)
+
+
 def is_maintenance_window_active(db_path: str, *, logger: logging.Logger) -> bool:
     if current_thread_holds_maintenance_window(db_path):
         return True
@@ -196,7 +201,8 @@ def is_maintenance_window_active(db_path: str, *, logger: logging.Logger) -> boo
                     return True
                 lock_path = current["path"]
                 try:
-                    remove_fixed_file(lock_path)
+                    with _LOCK_FILE_IO_MUTEX:
+                        remove_fixed_file(lock_path)
                     logger.warning(
                         f"检测到陈旧维护锁，已自动清理：{lock_path}（pid={current['pid']} "
                         f"age_s={int(current['age_seconds'])} age_source={current['age_source']} "
@@ -215,19 +221,19 @@ def is_maintenance_window_active(db_path: str, *, logger: logging.Logger) -> boo
         raise MaintenanceWindowError("lock_state_unavailable", "系统维护锁状态检测失败，请稍后重试。") from exc
 
 
-def _enter_nested_maintenance_window(state: dict, db_abs: str) -> None:
-    if state["db_path"] != db_abs:
-        raise MaintenanceWindowError("busy", "当前线程已有其他维护任务在执行，暂不支持跨数据库嵌套维护。")
-    state["depth"] = state["depth"] + 1
-
-
-def _exit_nested_maintenance_window(state: dict) -> None:
-    state["depth"] = max(0, state["depth"] - 1)
-
-
 def _acquire_maintenance_mutex() -> None:
     if not _MAINT_MUTEX.acquire(blocking=False):
         raise MaintenanceWindowError("busy", "数据库正在维护/恢复中，请稍后重试。")
+
+
+@contextmanager
+def reserve_maintenance_mutex() -> Iterator[bool]:
+    acquired = _MAINT_MUTEX.acquire(blocking=False)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _MAINT_MUTEX.release()
 
 
 def _write_maintenance_lock_metadata(lock_fd: int, payload: str) -> None:
@@ -240,12 +246,11 @@ def _write_maintenance_lock_metadata(lock_fd: int, payload: str) -> None:
         written_total += written
 
 
-def _cleanup_failed_maintenance_lock(lock_fd: Optional[int], lock_path: str, *, logger: logging.Logger) -> None:
-    if lock_fd is not None:
-        try:
-            os.close(lock_fd)
-        except Exception as e:
-            logger.warning(f"维护锁创建失败后的句柄关闭失败：{e}")
+def _cleanup_failed_maintenance_lock(lock_fd: int, lock_path: str, *, logger: logging.Logger) -> None:
+    try:
+        os.close(lock_fd)
+    except Exception as e:
+        logger.warning(f"维护锁创建失败后的句柄关闭失败：{e}")
     try:
         remove_fixed_file(lock_path)
     except Exception as e:
@@ -253,33 +258,29 @@ def _cleanup_failed_maintenance_lock(lock_fd: Optional[int], lock_path: str, *, 
 
 
 @contextmanager
-def maintenance_window(db_path: str, *, logger: logging.Logger, action: str = "maintenance") -> Iterator[None]:
+def maintenance_window(db_path: str, *, logger: logging.Logger, action: str) -> Iterator[None]:
     db_abs = os.path.abspath(db_path)
-    state = _current_maintenance_state()
-    if state is not None:
-        _enter_nested_maintenance_window(state, db_abs)
-        try:
-            yield
-        finally:
-            _exit_nested_maintenance_window(state)
+    held_db = _MAINT_CONTEXT.db_path
+    if held_db is not None:
+        if held_db != db_abs:
+            raise MaintenanceWindowError("busy", "当前线程已有其他维护任务在执行，暂不支持跨数据库嵌套维护。")
+        yield
         return
 
     _acquire_maintenance_mutex()
 
     lock_path = _maintenance_lock_path(db_abs)
-    lock_fd = None
-    entered_root = False
     try:
         if is_maintenance_window_active(db_abs, logger=logger):
             raise MaintenanceWindowError("busy", "数据库正在维护/恢复中，请稍后重试。")
         try:
-            lock_fd = create_fixed_file_exclusive(lock_path)
-            try:
-                _write_maintenance_lock_metadata(lock_fd, f"pid={os.getpid()} action={action} ts={datetime.now().isoformat()}")
-            except Exception as e:
-                _cleanup_failed_maintenance_lock(lock_fd, lock_path, logger=logger)
-                lock_fd = None
-                raise MaintenanceWindowError("lock_metadata_write_failed", f"维护锁文件写入失败：{e}") from e
+            with _LOCK_FILE_IO_MUTEX:
+                lock_fd = create_fixed_file_exclusive(lock_path)
+                try:
+                    _write_maintenance_lock_metadata(lock_fd, f"pid={os.getpid()} action={action} ts={datetime.now().isoformat()}")
+                except Exception as e:
+                    _cleanup_failed_maintenance_lock(lock_fd, lock_path, logger=logger)
+                    raise MaintenanceWindowError("lock_metadata_write_failed", f"维护锁文件写入失败：{e}") from e
         except FileExistsError as e:
             raise MaintenanceWindowError("busy", "数据库正在维护/恢复中，请稍后重试。") from e
         except MaintenanceWindowError:
@@ -287,19 +288,19 @@ def maintenance_window(db_path: str, *, logger: logging.Logger, action: str = "m
         except Exception as e:
             raise MaintenanceWindowError("lock_failed", f"维护锁文件创建失败：{e}") from e
 
-        _MAINT_CONTEXT.state = {"db_path": db_abs, "depth": 1}
-        entered_root = True
-        yield
-    finally:
-        if entered_root:
-            _MAINT_CONTEXT.state = None
-            if lock_fd is not None:
+        _MAINT_CONTEXT.db_path = db_abs
+        try:
+            yield
+        finally:
+            _MAINT_CONTEXT.db_path = None
+            with _LOCK_FILE_IO_MUTEX:
                 try:
                     os.close(lock_fd)
                 except Exception as e:
                     logger.warning(f"维护锁文件句柄关闭失败：{e}")
-            try:
-                remove_fixed_file(lock_path)
-            except Exception as e:
-                logger.warning(f"维护锁文件删除失败：{e}")
+                try:
+                    remove_fixed_file(lock_path)
+                except Exception as e:
+                    logger.warning(f"维护锁文件删除失败：{e}")
+    finally:
         _MAINT_MUTEX.release()

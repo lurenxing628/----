@@ -13,6 +13,7 @@ from core.models.workbench_material_query import MaterialPageRequest
 from core.models.workbench_resource_table_query import toolbar_scope
 from core.services.workbench.facts.source_revisions import MATERIAL_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.facts.table_columns import sql_order
+from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_material_query_repo import WorkbenchMaterialQueryRepository
@@ -59,6 +60,7 @@ class MaterialFactScope:
     records: Dict[str, MaterialReadRecord] = field(default_factory=dict)
     indexes: Dict[Any, Any] = field(default_factory=dict)
     counts_by_scope: Dict[Any, Dict[str, int]] = field(default_factory=dict)
+    filtered: Dict[Any, List[str]] = field(default_factory=dict)
     matches: Dict[Any, List[str]] = field(default_factory=dict)
 
     def state_fingerprint(self) -> Dict[str, Any]:
@@ -97,15 +99,14 @@ class MaterialFactScope:
 
     def metrics(self, query: MaterialPageRequest):
         return {"scope": "filtered", "counts": self._counts(query),
-                "basis": {"low_stock": "尚未设置低库存阈值。"},
-                "issues": []}
+                "basis": {"low_stock": "尚未设置低库存阈值。"}}
 
     def _counts(self, query: MaterialPageRequest):
         """One SQL count per toolbar scope and column filters; filters narrow it to the matched codes.
         Unshown rows are counted, never materialized or validated."""
         key = (tuple(toolbar_scope(query).items()), _filters(query))
         if key not in self.counts_by_scope:
-            keys = self._matching_keys(query) if query.column_filters else None
+            keys = self._filtered_keys(query) if query.column_filters else None
             self.counts_by_scope[key] = self.reader.repo.status_counts(query, keys)
         return self.counts_by_scope[key]
 
@@ -122,8 +123,7 @@ class MaterialFactScope:
         _validate_ref(ref)
         row = self.reader.repo.get_by_ref(ref)
         if row is None:
-            self.reader._resolve_identity(ref)
-            raise WorkbenchCommandRejected("storage_failure", "物料的系统编号和实际记录对不上。请刷新重试；仍不行请联系维护人员。", 500)
+            raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404)
         return self._record(self._checked(row))
 
     def selected_rows(self, refs):
@@ -138,17 +138,24 @@ class MaterialFactScope:
             raise WorkbenchCommandRejected("entity_not_found", "勾选的物料已经删除了。请刷新后重新勾选。", 404)
         return self._checked(raw)
 
+    def _filtered_keys(self, query: MaterialPageRequest):
+        """One unordered filter pass per toolbar scope and column filters; count and status metrics stop here."""
+        key = (tuple(toolbar_scope(query).items()), _filters(query))
+        if key not in self.filtered:
+            self.filtered[key] = self.table_index(query).filter_keys(query)
+        return self.filtered[key]
+
     def _matching_keys(self, query: MaterialPageRequest):
-        """One filter-and-order pass per table query; page, count and metrics share it."""
+        """Order the already-filtered keys for paginated or full-scope ordered consumption."""
         key = (tuple(toolbar_scope(query).items()), query.sort, query.direction, _filters(query))
         if key not in self.matches:
-            self.matches[key] = self.table_index(query).matching_keys(query)
+            self.matches[key] = self.table_index(query).order_keys(self._filtered_keys(query), query)
         return self.matches[key]
 
     def count(self, query: MaterialPageRequest) -> int:
         if query.column_filters:
-            return len(self._matching_keys(query))
-        return self._counts(query)["total"]
+            return len(self._filtered_keys(query))
+        return self.reader.repo.count_rows(query)
 
     def page(self, query: MaterialPageRequest):
         order = sql_order(query)
@@ -164,7 +171,7 @@ class MaterialFactScope:
             raw_rows = self.reader.repo.page_rows(query, order) if offset < total else []
             records = self._records_for([self._checked(row) for row in raw_rows])
         page = {"number": query.number, "size": query.size, "total": total,
-                "pages": max(1, (total + query.size - 1) // query.size),
+                "pages": page_count(total, query.size),
                 "sort": [{"field": query.sort, "direction": query.direction}]}
         return records, page
 
@@ -183,10 +190,10 @@ class MaterialFactScope:
             return [index.rows[code] for code in self._matching_keys(query)]
         return [self._checked(row) for row in self.reader.repo.toolbar_rows(query, order)]
 
-    def facets(self, query, column, search="", number=1, size=100):
+    def facets(self, query, column, search, number, size):
         return self.table_index(query).facets(column, search, number, size)
 
-    def facet_selection(self, query, column, search=""):
+    def facet_selection(self, query, column, search):
         return self.table_index(query).facet_selection(column, search)
 
 
@@ -199,20 +206,11 @@ class WorkbenchMaterialQueryService:
     @contextmanager
     def read_snapshot(self) -> Iterator[MaterialFactScope]:
         with TransactionManager(self.conn).transaction():
-            scope = MaterialFactScope(reader=self)
-            scope.state_fingerprint()
-            yield scope
-
-    def _resolve_identity(self, ref):
-        identity = self.identities.get(ref)
-        if identity is None or not identity.active or identity.kind != "material":
-            raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404)
-        return identity
+            yield MaterialFactScope(reader=self)
 
     def detail(self, ref) -> MaterialReadRecord:
         _validate_ref(ref)
         row = self.repo.get_by_ref(ref)
         if row is None:
-            self._resolve_identity(ref)
-            raise WorkbenchCommandRejected("storage_failure", "物料的系统编号和实际记录对不上。请刷新重试；仍不行请联系维护人员。", 500)
+            raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404)
         return _project(material_row(row))

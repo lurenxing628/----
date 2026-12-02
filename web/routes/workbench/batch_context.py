@@ -12,6 +12,7 @@ from web.public_token_registry import issue_public_token_with_expiry, resolve_pu
 
 from .read_context import fact_value
 from .request_json import BodyTexts, single_value_arguments
+from .write_context import AdmittedPreviewToken, validate_preview_confirmation
 
 PREVIEW_SCOPE = "workbench-batch-preview-v1"
 BODY = BodyTexts(transport="提交的内容不完整或有多余项，还没有保存。请刷新页面后重新填写。",
@@ -43,8 +44,8 @@ _RETRY = {
     "sync_confirm": ("预检结果", "还没有保存", "重新点「预检工序更新」"),
     # 批量修改、复制所选、删除所选和单个批次的删除（列表「删除」/详情「删除批次」）共用这一个确认动作；编号失效后分不出是哪一种。
     "bulk_confirm": ("预检结果", "还没有保存", "按原来的操作重新点「预览变更」「复制所选」「删除所选」，或列表里该批次的「删除」、批次详情的「删除批次」"),
-    # 导入预检结果出来后「开始预检」会收起，要先点「更换文件」才会再出现。
-    "import_confirm": ("预检结果", "文件还没有导入", "点「更换文件」后重新点「开始预检」"),
+    # 原文件可直接点「重新预检」；若磁盘文件内容已修改，需先点「更换文件」重新选择文件后再预检。
+    "import_confirm": ("预检结果", "文件还没有导入", "点「重新预检」（若已修改文件内容，请先点「更换文件」重新选择文件）"),
     "export": ("导出范围", "没有开始下载", "重新点「下载批次清单」"),
 }
 _BULK_RETRY = {"update": "重新点「预览变更」", "copy": "重新点「复制所选」", "delete": "重新点「删除所选」，或列表里该批次的「删除」、批次详情的「删除批次」"}
@@ -62,11 +63,20 @@ def retry_message(action, reason, payload=None):
 
 def load_preview(token, action, ref):
     noun = _RETRY[action][0]
+    code = "snapshot_stale" if action == "export" else "stale_write"
     expired = retry_message(action, noun + "已过期，系统没有自动重做")
     try:
         binding = resolve_public_token(PREVIEW_SCOPE, token, message=expired, field="preview_ref")
     except ValidationError as exc:
-        raise WorkbenchCommandRejected("stale_write", expired) from exc
+        raise WorkbenchCommandRejected(code, expired) from exc
     if binding["action"] != action or binding["ref"] != ref:
-        raise WorkbenchCommandRejected("stale_write", retry_message(action, noun + "和当前批次操作对不上"))
+        raise WorkbenchCommandRejected(code, retry_message(action, noun + "和当前批次操作对不上"))
     return binding
+
+
+def admit_preview(token, action, ref, write_token) -> AdmittedPreviewToken:
+    """Step 0 batch preview admission before taking the write lock."""
+    binding = load_preview(token, action, ref)
+    validate_preview_confirmation(write_token, token)
+    expired = retry_message(action, _RETRY[action][0] + "已过期，系统没有自动重做")
+    return AdmittedPreviewToken(PREVIEW_SCOPE, token, binding, expired)

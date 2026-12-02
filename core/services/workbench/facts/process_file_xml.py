@@ -44,13 +44,13 @@ def check_sheet_order(stream, *, error=file_error):
 def preserve_carriage_returns(ws):
     """XML character references preserve CR; literal CR is normalized on read."""
     ws.close()
-    changed = False
+    with open(ws._writer.out, "rb") as source:
+        if not any(b"\r" in block for block in iter(lambda: source.read(64 * 1024), b"")):
+            return
     with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as escaped:
         with open(ws._writer.out, "rb") as source:
             for block in iter(lambda: source.read(64 * 1024), b""):
-                changed = changed or b"\r" in block
                 escaped.write(block.replace(b"\r", b"&#13;"))
-        if changed:
-            escaped.seek(0)
-            with open(ws._writer.out, "wb") as target:
-                copyfileobj(escaped, target)
+        escaped.seek(0)
+        with open(ws._writer.out, "wb") as target:
+            copyfileobj(escaped, target)

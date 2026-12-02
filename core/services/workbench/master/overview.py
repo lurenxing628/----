@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import csv
 import io
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_master_overview import DOMAINS, STATUS, MasterOverviewScope
+from core.services.workbench.facts.export_cells import csv_cell
+from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 
 from .overview_calendar import add_calendar
-from .overview_facts import MasterOverviewFacts
+from .overview_facts import Bound, MasterOverviewFacts
 from .overview_graph import MasterOverviewGraph, text
 from .overview_process import add_process
 from .overview_relations import batch_relations, resource_profile_fields
@@ -22,15 +23,17 @@ from .overview_resources import add_resources, resource_links
 
 LABELS = dict(DOMAINS)
 BASIS = "基础资料与关联检查"
+# 清单里的计数列：导出写数，其余列写页面同一格的文字。
+_COUNT_COLUMNS = ("filled_fields", "checked_fields", "relation_count", "issue_count")
 
 
 def cell(row, column):
-    value = row.get(column)
+    value = row[column]
     if column == "domain":
-        return LABELS.get(value, "暂无数据")
+        return LABELS[value]
     if column == "status":
-        return STATUS.get(value, "暂无数据")
-    return "暂无数据" if value is None else text(value)
+        return STATUS[value]
+    return text(value)
 
 
 def brief(entity):
@@ -58,7 +61,6 @@ class MasterOverviewReadScope:
     entities: List[Dict[str, Any]]
     entity_by_key: Dict[Tuple[str, str], Dict[str, Any]]
     issues: List[Dict[str, Any]]
-    _overview: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_graph(cls, facts: Any, graph: MasterOverviewGraph) -> MasterOverviewReadScope:
@@ -72,8 +74,6 @@ class MasterOverviewReadScope:
         return cls(facts=facts, graph=graph, entities=entities, entity_by_key=entity_by_key, issues=issues)
 
     def overview(self):
-        if self._overview is not None:
-            return self._overview
         by_domain = {domain: [] for domain, _ in DOMAINS}
         for entity in self.entities:
             by_domain[entity["domain"]].append(entity)
@@ -81,34 +81,34 @@ class MasterOverviewReadScope:
             {
                 "id": domain,
                 "label": label,
-                "loaded": True,
                 "count": len(by_domain[domain]),
                 "attention": sum(bool(row["issue_count"]) for row in by_domain[domain]),
                 "unknown": sum(not row["checks_complete"] for row in by_domain[domain]),
             }
             for domain, label in DOMAINS
         ]
-        relation_complete = all(row["relations_complete"] for row in self.entities)
-        self._overview = {"domains": domains, "complete": True, "basis": BASIS, "gaps": self.facts.gaps,
-                          "stats": {"entities": len(self.entities), "issues": len(self.issues),
-                                    "affected": sum(bool(row["issue_count"]) for row in self.entities),
-                                    "relations": len(self.graph.edges) if relation_complete else None,
-                                    "known_relation_pairs": len(self.graph.edges)}}
-        return self._overview
+        return {
+            "domains": domains,
+            "basis": BASIS,
+            "stats": {
+                "entities": len(self.entities),
+                "issues": len(self.issues),
+                "affected": sum(bool(row["issue_count"]) for row in self.entities),
+                "relations": len(self.graph.edges),
+            },
+        }
 
     def matched(self, scope):
         rows = self.issues if scope.view == "issues" else self.entities
         needle = scope.query.casefold()
         matched = [row for row in rows if _matches_row(scope, row, needle)]
         matched.sort(key=lambda row: (row["business_code"], row["key"]))
-        known = [row for row in matched if row.get(scope.sort) is not None]
-        unknown = [row for row in matched if row.get(scope.sort) is None]
-        known.sort(key=lambda row: row[scope.sort], reverse=scope.direction == "desc")
-        return known + unknown
+        matched.sort(key=lambda row: row[scope.sort], reverse=scope.direction == "desc")
+        return matched
 
-    def page(self, scope, number=1, *, matched_rows=None, selected_entity=None):
+    def page(self, scope, number, *, matched_rows=None, selected_entity=None):
         rows = self.matched(scope) if matched_rows is None else matched_rows
-        pages = max(1, (len(rows) + scope.size - 1) // scope.size)
+        pages = page_count(len(rows), scope.size)
         if number > pages:
             raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
         start = (number - 1) * scope.size
@@ -142,12 +142,11 @@ class MasterOverviewReadScope:
 
     def _detail(self, scope, entity, section, page):
         rows = entity[section]
-        pages = max(1, (len(rows) + 9) // 10)
-        if page > pages:
-            raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
-        return {"entity": brief(entity), "scope": scope.values(), "section": section, "rows": rows[(page - 1) * 10:page * 10],
+        pages = page_count(len(rows), 10)
+        number = min(page, pages)
+        return {"entity": brief(entity), "scope": scope.values(), "section": section, "rows": rows[(number - 1) * 10:number * 10],
                 "counts": {name: len(entity[name]) for name in ("issues", "relations", "fields")},
-                "page": {"number": page, "size": 10, "total": len(rows), "pages": pages}}
+                "page": {"number": number, "size": 10, "total": len(rows), "pages": pages}}
 
     def locate(self, old_scope, domain, ref):
         entity = self.resolve(domain, ref)
@@ -168,7 +167,7 @@ class MasterOverviewReadScope:
         writer = csv.writer(output, lineterminator="\r\n", quoting=csv.QUOTE_ALL)
         writer.writerow([label for _, label in columns])
         for row in rows:
-            writer.writerow([_csv_cell(cell(row, key)) for key, _ in columns])
+            writer.writerow([csv_cell(row[key] if key in _COUNT_COLUMNS else cell(row, key)) for key, _ in columns])
         return ("\ufeff" + output.getvalue()).encode("utf-8"), len(rows)
 
 
@@ -176,18 +175,18 @@ class MasterOverviewService:
     def __init__(self, conn):
         self.facts = MasterOverviewFacts(conn)
 
-    @contextmanager
-    def read_snapshot(self, *, as_of: datetime, bind_snapshot=None) -> Iterator[MasterOverviewReadScope]:
-        with self.facts.read_snapshot(as_of=as_of, bind_snapshot=bind_snapshot) as fact_scope:
-            graph = MasterOverviewGraph(fact_scope)
-            add_resources(graph)
-            add_process(graph)
-            add_calendar(graph)
-            resource_links(graph)
-            resource_profile_fields(graph)
-            batch_relations(graph)
-            yield MasterOverviewReadScope.from_graph(fact_scope, graph)
+    def read(
+        self, *, as_of: datetime, bind_snapshot: Callable[[Dict[str, Any], str], Bound]
+    ) -> Tuple[MasterOverviewReadScope, Bound]:
+        """读事务只读来源修订、绑定读取范围并整批拉取资料表；身份索引、外协诊断、关联图和各视图都在事务外构建，不占着读锁。
 
-
-def _csv_cell(value):
-    return "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")) else value
+        ``bind_snapshot(state, as_of)`` 由路由给出，在读事务里拉表之前绑定这次读取；它的返回值（路由的读快照）随视图一起交回。"""
+        fact_scope, bound = self.facts.read(as_of=as_of, bind_snapshot=bind_snapshot)
+        graph = MasterOverviewGraph(fact_scope)
+        add_resources(graph)
+        add_process(graph)
+        add_calendar(graph)
+        resource_links(graph)
+        resource_profile_fields(graph)
+        batch_relations(graph)
+        return MasterOverviewReadScope.from_graph(fact_scope, graph), bound

@@ -8,12 +8,11 @@ from core.infrastructure.safe_files import remove_fixed_file
 
 from .launcher_contract_result import (
     CONTRACT_STATUS_MISSING,
-    read_runtime_contract_result,
+    read_runtime_contract_result_from_state_dir,
 )
 from .launcher_lock_result import LOCK_STATUS_MISSING, read_runtime_lock_result_from_path
-from .launcher_observability import RUNTIME_ERROR_FILE, launcher_log_warning
+from .launcher_observability import launcher_log_warning
 from .launcher_paths import (
-    resolve_runtime_state_dir_for_read,
     runtime_lock_path,
     runtime_log_dir,
 )
@@ -51,13 +50,13 @@ class RuntimeCleanupResult:
 
 
 def delete_runtime_contract_files_result(
-    runtime_dir: str,
+    state_dir: str,
     *,
     expected_lock: Optional[Dict[str, Any]],
     expected_contract: Optional[Dict[str, Any]],
 ) -> RuntimeCleanupResult:
-    state_dir = resolve_runtime_state_dir_for_read(runtime_dir)
-    target_dirs, discovery_failures = _runtime_contract_log_dirs_result(state_dir, expected_contract)
+    resolved_state_dir = os.path.abspath(state_dir)
+    target_dirs, discovery_failures = _runtime_contract_log_dirs_result(resolved_state_dir, expected_contract)
     failures: List[RuntimeCleanupFailure] = list(discovery_failures)
 
     for log_dir in target_dirs:
@@ -89,7 +88,7 @@ def _cleanup_ownership_failure(
             return RuntimeCleanupFailure(lock_result.path, "ownership_unavailable", lock_result.reason or lock_result.error)
         if expected_lock is None or lock_identity_fields(cast(Dict[str, Any], lock_result.payload)) != lock_identity_fields(expected_lock):
             return RuntimeCleanupFailure(lock_result.path, "ownership_changed", "运行时锁归属已变化，已保留当前实例文件。")
-    contract_result = read_runtime_contract_result(log_dir)
+    contract_result = read_runtime_contract_result_from_state_dir(log_dir)
     if contract_result.status != CONTRACT_STATUS_MISSING:
         if not contract_result.ok:
             return RuntimeCleanupFailure(contract_result.path, "ownership_unavailable", contract_result.reason or contract_result.error)
@@ -106,7 +105,7 @@ def _remove_contract_artifacts(
 ) -> None:
     for path in _cleanup_paths(log_dir):
         try:
-            remove_fixed_file(path, allow_symlink=False)
+            remove_fixed_file(path)
         except OSError as exc:
             launcher_log_warning(None, "删除运行时契约相关文件失败：path=%s error=%s", path, exc, state_dir=log_dir)
             failures.append(RuntimeCleanupFailure(path=path, reason="remove_failed", error=str(exc)))
@@ -118,8 +117,6 @@ def _cleanup_paths(log_dir: str) -> Tuple[str, ...]:
         os.path.join(log_dir, "aps_port.txt"),
         os.path.join(log_dir, "aps_host.txt"),
         os.path.join(log_dir, "aps_db_path.txt"),
-        os.path.join(log_dir, RUNTIME_ERROR_FILE),
-        os.path.join(log_dir, "launcher.log"),
     )
 
 
@@ -179,7 +176,7 @@ def contracts_match(left: dict, right: dict) -> bool:
 
 
 def _matching_contract_error(mirror_log_dir_abs: str, payload: dict) -> str:
-    result = read_runtime_contract_result(mirror_log_dir_abs)
+    result = read_runtime_contract_result_from_state_dir(mirror_log_dir_abs)
     # 服务退出和停止端会先后清理同一镜像；缺失表示已清理，删除前仍会复核当前归属。
     if result.status == CONTRACT_STATUS_MISSING:
         return ""

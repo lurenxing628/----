@@ -7,22 +7,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .iterated_greedy_neighborhoods import GeneratorRotation
 from .iterated_greedy_reference import restart_from_pool
 
 if TYPE_CHECKING:
     from .iterated_greedy_large import LargeIteratedGreedySearch
-
-
-class LargeGeneratorRotation(GeneratorRotation):
-    """Expose the active operator to its bounded multi-resource repair."""
-    def __init__(self, generators):
-        super().__init__(generators)
-        self.selected = None
-
-    def pick(self):
-        self.selected = super().pick()
-        return self.selected
 
 
 class BudgetStagnation:
@@ -57,4 +45,4 @@ class BudgetStagnation:
         return explore
 
 
-__all__ = ["BudgetStagnation", "LargeGeneratorRotation"]
+__all__ = ["BudgetStagnation"]

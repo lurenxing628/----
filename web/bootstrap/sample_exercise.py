@@ -12,12 +12,12 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlencode
 
+from core.models.enums import RUN_RESULT_STATE_VALUES, RUN_TERMINAL_STATES
+
 from .sample_constraint_checks import check_candidate, require
 from .sample_exports import verify_exports
 from .sample_formal_read import read_formal
 from .sample_http import BASE, SampleAPIError, SampleClient, SampleProgress
-
-_TERMINAL = ("complete", "partial", "failed", "cancelled", "interrupted")
 
 
 def _key():
@@ -51,13 +51,13 @@ def _run(client, seed, progress, label):
                                               "progress": run.get("progress"), "elapsed_seconds": round(time.monotonic() - started, 3)}
             progress.save()
             previous = marker
-        if run["state"] in _TERMINAL:
+        if run["state"] in RUN_TERMINAL_STATES:
             break
         require(time.monotonic() < deadline, "真实排产30分钟后仍未结束，保留该run及进度，不重复受理。")
         time.sleep(0.5)
-    require(run["state"] in ("complete", "partial"), f"真实排产没有可读取的完成候选：{json.dumps(run, ensure_ascii=False)}")
+    require(run["state"] in RUN_RESULT_STATE_VALUES, f"真实排产没有可读取的完成候选：{json.dumps(run, ensure_ascii=False)}")
     catalog = client.get(BASE + "/scheduling/runs/" + run_ref + "/candidates?size=50")
-    complete = [row for row in catalog["candidates"] if row["status"] == "completed" and row["completeness"] == "complete"]
+    complete = [row for row in catalog["candidates"] if row["status"] == "completed"]
     require(complete, f"真实排产没有完整可行候选：{json.dumps(catalog, ensure_ascii=False)}")
     candidate_ref = complete[0]["candidate_ref"]
     workspace = client.document(BASE + "/scheduling/candidates/" + candidate_ref + "/workspace")
@@ -151,7 +151,7 @@ def _directory(client):
         candidates.append({"run_ref": run["run_ref"], "count": catalog["candidate_count"],
                            "candidate_refs": [row["candidate_ref"] for row in catalog["candidates"]]})
     plans = client.get(BASE + "/plans?size=50")
-    return {"run_count": runs["run_count"], "runs": [(row["run_ref"], row["state"], row["stage"], row["candidate_count"]) for row in runs["runs"]],
+    return {"run_count": runs["run_count"], "runs": [(row["run_ref"], row["state"], row["candidate_count"]) for row in runs["runs"]],
             "candidates": candidates, "plans": [(row["plan_ref"], row["version"], row["kind"], row["is_current_official"]) for row in plans["plans"]]}
 
 
@@ -167,13 +167,11 @@ def _blocked_replan_request(client, seed, batch_codes, expected_code):
     try:
         client.post(BASE + "/scheduling/runs", {"input_ref": preflight["input_ref"], "write_token": "blocked-sample-probe", "request_key": key}, status=202)
     except SampleAPIError as rejected:
-        require(rejected.status == 409 and rejected.body["error"]["code"] == "constraint_conflict",
+        require(rejected.status == 409 and rejected.body["error"]["code"] == "stale_write",
                 "已知不可排的范围没有在受理入口准确拒绝。")
         rejection = rejected.body
     else:
         raise RuntimeError("已知不可排的范围仍创建了新排产任务。")
-    lookup = client.get(_query(BASE + "/scheduling/requests/" + key, {"data_context_ref": preview["data_context_ref"]}))
-    require(lookup["found"] is False and lookup["run"] is None, "被拒绝的排产创建了新job或受理receipt。")
     return {"blockers": context["blocked_reasons"], "admission_error": rejection["error"]}
 
 
@@ -207,7 +205,7 @@ def _verify_candidate(client, seed, artifacts):
     baseline = artifacts["baseline"]
     checks = check_candidate(baseline["workspace"]["data"], seed, baseline["preflight"])
     preview = client.post(BASE + "/scheduling/candidates/" + baseline["candidate_ref"] + "/adopt-preview", {})["data"]
-    require(preview["validation"]["can_adopt"] is True and preview["scope_complete"] is True,
+    require(preview["validation"]["can_adopt"] is True,
             "完整候选没有通过真实采用前的日历/停机/依赖/报工约束复核：{}".format(preview["validation"]))
     require(preview["task_count"] == seed["counts"]["operations"], "采用复核没有覆盖全部样例工序。")
     artifacts["adoption_preview"] = preview
@@ -236,11 +234,11 @@ def _adopted_projections(client, seed, artifacts):
             "复杂样例的值班台分析没有正常读取：{}".format(dashboard["analysis_error"]))
     require(analysis["plan"]["plan_ref"] == plan_ref
             and analysis["pagination"]["totals"]["tasks"] == seed["counts"]["operations"], "全局交付与产能分析没有覆盖当前真实完整正式计划。")
-    require(actual["plan"]["plan_ref"] == plan_ref and actual["items_complete"] is True
+    require(actual["plan"]["plan_ref"] == plan_ref
             and actual["task_count"] == seed["counts"]["operations"], "实际甘特没有读取当前正式计划的完整工序范围。")
     return {"plan_ref": plan_ref, "dashboard_items": len(dashboard["items"]), "dashboard_categories": dashboard["categories"],
             "analysis_task_count": analysis["pagination"]["totals"]["tasks"], "actual_gantt_summary": {key: actual[key]
-                for key in ("task_count", "items_complete", "report_count", "availability", "scope")},
+                for key in ("task_count", "report_count", "scope")},
             "delivery": analysis["deliveries"], "pressure": analysis["pressure"], "resource_pressure": analysis["resources"],
             "global_metrics_source": "/api/workbench/v1/dashboard/analysis", "global_analysis_snapshot": analysis_document["meta"]["snapshot_ref"],
             "resource_count": len(artifacts["formal"]["data"]["resources"])}
@@ -256,7 +254,7 @@ def _second_run(client, seed, progress, artifacts):
     again = _run(client, seed, progress, "existing-formal-plan-before-partial-reports")
     checks = check_candidate(again["workspace"]["data"], seed, again["preflight"])
     preview = client.post(BASE + "/scheduling/candidates/" + again["candidate_ref"] + "/adopt-preview", {})["data"]
-    require(preview["validation"]["can_adopt"] is True and preview["scope_complete"] is True
+    require(preview["validation"]["can_adopt"] is True
             and preview["task_count"] == seed["counts"]["operations"], "已有正式计划下的完整再次排产，没有通过真实采用复核。")
     reopened = client.get(BASE + "/scheduling/candidates/" + again["candidate_ref"] + "/workspace")
     require(reopened["tasks"] == again["workspace"]["data"]["tasks"], "保存的第二轮真实候选回读不一致。")

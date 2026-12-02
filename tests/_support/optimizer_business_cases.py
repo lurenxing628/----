@@ -16,6 +16,7 @@ from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.models.schedule_config_runtime_snapshot import snapshot_from_values
 from core.services.scheduler.calendar.admin import CalendarAdmin
 from core.services.scheduler.calendar.engine import CalendarEngine
+from core.services.scheduler.run.freeze_window import FreezeWindowOutcome
 from core.services.scheduler.run.schedule_candidate_runner import run_candidate_comparison
 from core.services.scheduler.run.schedule_input_contracts import (
     SeedPreparation,
@@ -25,6 +26,7 @@ from core.services.scheduler.run.schedule_input_contracts import (
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_capture
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
 from tests._support.algo_operations import make_algo_op
+from tests._support.calendar_normalization import work_calendar_normalization_context
 from tests._support.optimizer_exact_oracle import (
     OBJECTIVES,
     ScheduledOperation,
@@ -150,12 +152,12 @@ def case_environment(data, objective, config=None):
         conn.row_factory = sqlite3.Row
         conn.executescript((REPO_ROOT / "schema.sql").read_text(encoding="utf-8"))
         calendar_admin = CalendarAdmin(conn)
-        context = calendar_admin.normalization_context()
+        context = work_calendar_normalization_context(conn)
         calendar_admin.repo.upsert_many(
             [calendar_admin.build_work_calendar_from_payload(row, context=context) for row in data["calendar"]]
         )
         conn.commit()
-        calendar_engine = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+        calendar_engine = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=()))
         values = default_snapshot_values()
         values.update(sort_strategy="fifo", dispatch_mode="sgs", dispatch_rule="slack", algo_mode="improve",
                       time_budget_seconds=config["time_budget_seconds"], objective=objective,
@@ -169,15 +171,9 @@ def case_environment(data, objective, config=None):
         seed_preparation = SeedPreparation(
             frozen_op_ids=frozen_ids,
             seed_results=seeds,
-            freeze_meta={
-                "freeze_enabled": values["freeze_window_enabled"] == "yes",
-                "freeze_days": int(values["freeze_window_days"]),
-                "freeze_state": "active" if frozen_ids else "disabled",
-                "freeze_applied": bool(frozen_ids),
-                "freeze_disabled_reason": None if frozen_ids else "config_disabled",
-            },
+            freeze=FreezeWindowOutcome(disabled_reason="config_disabled"),
             to_schedule=to_schedule,
-            unscheduled_external_seed_by_op={},
+            outside_occupancies=(), unscheduled_external_seed_by_op={},
         )
         batches = {row["batch_id"]: Batch(part_no=row["batch_id"], **row) for row in data["batches"]}
         solver_input = SolverInput(

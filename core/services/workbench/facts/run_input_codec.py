@@ -1,17 +1,18 @@
 """Restore AJ's persisted DTOs exactly; no aggregation, coercion or defaults."""
 
-from typing import Any, Dict, List
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 
-from core.models.content import same
 from core.models.workbench_execution import SNAPSHOT_KEYS, ExecutionProjection, ProductionReport
+from core.services.execution.ledger_reader import AdmittedExecutionProjections
 
 from .run_input_rows import fail
 
 
-def execution_snapshots_match(left, right):
-    """Compare every saved field (``ExecutionProjection.to_dict``) by permanent operation identity, retaining all rows."""
-    return same(sorted(left, key=lambda row: row["operation_ref"]),
-                sorted(right, key=lambda row: row["operation_ref"]))
+@dataclass(frozen=True)
+class PreparedExecutionArchive:
+    by_ref: Dict[str, Dict[str, Any]]
+    plan_identity: Optional[Dict[str, Any]]
 
 
 def _exact_fields(value, cls) -> None:
@@ -19,16 +20,15 @@ def _exact_fields(value, cls) -> None:
         fail("execution_snapshot_invalid", "存下来的报工记录内容不完整，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
 
 
-def prepare_execution_projections(payload):
-    """Validate complete saved fields once without building public ledger DTOs.
+def prepare_execution_projections(payload) -> PreparedExecutionArchive:
+    """Validate complete saved fields once without building public ledger DTOs, returning ``PreparedExecutionArchive``.
 
     The prepared rows retain all report/audit values for display and quantity
     readers, while workers materialize their DTOs through the adapter below.
     """
     if not isinstance(payload, list):
         fail("execution_snapshot_invalid", "存下来的工序执行快照格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
-    projections: List[Dict[str, Any]] = []
-    refs = set()
+    by_ref: Dict[str, Dict[str, Any]] = {}
     for value in payload:
         _exact_fields(value, ExecutionProjection)
         reports = value["reports"]
@@ -37,16 +37,19 @@ def prepare_execution_projections(payload):
         for report in reports:
             _exact_fields(report, ProductionReport)
         ref = value["operation_ref"]
-        if ref in refs:
+        if not isinstance(ref, str) or ref in by_ref:
             fail("execution_snapshot_invalid", "存下来的工序编号不对或者有重复，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
-        refs.add(ref)
-        projections.append(value)
-    return projections
+        by_ref[ref] = value
+    plan_identity = payload[0]["plan_identity"] if payload else None
+    return PreparedExecutionArchive(by_ref=by_ref, plan_identity=plan_identity)
 
 
-def restore_execution_projections(payload):
-    """Materialize the worker DTOs from the same strict, prepared saved fields."""
-    return [
-        ExecutionProjection(**{**row, "reports": [ProductionReport(**report) for report in row["reports"]]})
-        for row in prepare_execution_projections(payload)
-    ]
+def restore_execution_projections(prepared: PreparedExecutionArchive) -> AdmittedExecutionProjections:
+    """Materialize the worker DTOs indexed by ``operation_ref`` from an already-admitted execution archive."""
+    return AdmittedExecutionProjections(
+        by_ref={
+            ref: ExecutionProjection(**{**row, "reports": [ProductionReport(**report) for report in row["reports"]]})
+            for ref, row in prepared.by_ref.items()
+        },
+        plan_identity=prepared.plan_identity,
+    )

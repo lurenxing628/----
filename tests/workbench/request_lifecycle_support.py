@@ -75,7 +75,7 @@ class LifecycleCase:
             return WorkbenchCommandOutcome("committed", {"code": "CF"})
         return WorkbenchCommandService(g.db).execute(
             request_key=KEY, action="op_type.create", context_ref="op_type.collection",
-            normalized_input={"code": "CF"}, guard=lambda: None, mutate=mutate)
+            normalized_input={"code": "CF"}, admit_ticket=lambda: None, guard=lambda _ticket: None, mutate=mutate)
 
     def counts(self):
         with sqlite3.connect(self.path) as conn:

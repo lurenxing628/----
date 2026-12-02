@@ -1,12 +1,12 @@
 """One dashboard capture supplies its projections and calendar source reads."""
 
 import json
+import re
 from collections import Counter
 from datetime import date, datetime, timedelta
 
 import pytest
 
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
 from core.services.capacity.plan_calendar_io import MAX_FACT_ROWS, CalendarFacts, ProjectionLimit
 from core.services.capacity.plan_calendar_windows import project_resource_calendars
@@ -19,6 +19,7 @@ from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_facts
 from core.shared.local_datetime import datetime_to_us
 from data.repositories.calendar_facts_repo import _DOWNTIMES_SQL, CalendarFactsRepository
+from data.repositories.workbench_dashboard_source_repo import DashboardSourceRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 
 
@@ -50,26 +51,25 @@ def test_one_capture_reuses_projections_and_only_reads_new_identity_keys(dashboa
     reader = WorkbenchDashboardService(case.conn)
     with reader.read_snapshot():
         sources = reader.load(NOW)
-        facts, material = sources.facts, sources.material
+        facts = sources.facts
         assert facts.plan_state == "loaded" and len(facts.tasks) == 1
-        assert facts.entity_refs("batch", ["DB1"]) == facts.entity_refs("batch", ["DB1"])
-        with pytest.raises(WorkbenchCommandRejected, match="来源关联资料缺失"):
-            facts.entity_refs("batch", ["DB1", "missing-batch"])
-        with pytest.raises(WorkbenchCommandRejected, match="来源关联资料缺失"):
-            facts.entity_refs("batch", ["missing-batch"])
     monkeypatch.setattr(facts_module, "candidate_catalog", lambda _: pytest.fail("Analysis read candidate catalog"))
     data = reader.project(sources)
     assert sorted(item["category"] for item in data["items"]) == ["actual", "delivery", "downtime", "material"]
     assert data["categories"]["external"]["state"] == "no_data"
-    assert [requested for kind, requested in keys if kind == "batch"] == [["DB1"], ["missing-batch"]]
+    assert [requested for kind, requested in keys if kind in ("batch", "material")] == []
     rows, _ = facts.observations("actual")
     assert facts.observations("actual")[0] is rows
     facts.observations("downtime")
-    projected = project_dashboard_analysis(facts, material, query=DashboardAnalysisQuery("actual"))
+    projected = project_dashboard_analysis(facts, query=DashboardAnalysisQuery("actual"))
     assert len(projected["tasks"]) == 1 and calls == {"actual": 1, "downtime": 1}
     normalized = [" ".join(statement.upper().replace('"', '').split()) for statement in sql]
     assert sum(" FROM SQLITE_MASTER" in statement for statement in normalized) == 0
-    assert sum("FROM MACHINEDOWNTIMES " in statement for statement in normalized) == 1
+    assert sum(
+        "SELECT D.*, R.REF, R.REVISION FROM JSON_EACH(" in statement
+        for statement in normalized
+    ) == 1
+    assert not any("FROM WORKBENCHDASHBOARDDOWNTIMEREFS WHERE" in statement for statement in normalized)
     assert sum("FROM SCHEMAVERSION " in statement for statement in normalized) == 1
 
 
@@ -112,8 +112,14 @@ def test_dashboard_calendar_takes_the_calendar_downtime_set_from_its_one_capture
     sql = []
     case.conn.set_trace_callback(sql.append)
     reader = WorkbenchDashboardService(case.conn)
-    with reader.read_snapshot():
-        sources = reader.load(NOW)
+    with monkeypatch.context() as cal_patch:
+        cal_patch.setattr(
+            CalendarFactsRepository,
+            "downtimes",
+            lambda *_a, **_kw: pytest.fail("看板仅走自身窄查询，不触发 CalendarFactsRepository.downtimes 二次查停机"),
+        )
+        with reader.read_snapshot():
+            sources = reader.load(NOW)
     case.conn.set_trace_callback(None)
     captured, = seen
     scope = sources.facts.pressure["time_scope"]
@@ -125,7 +131,11 @@ def test_dashboard_calendar_takes_the_calendar_downtime_set_from_its_one_capture
             == sorted((row["machine_id"], row["start_us"], row["end_us"]) for row in expected))
     assert [row["machine_id"] for row in captured["machines"]] == ["DM1"]
     normalized = [" ".join(statement.upper().replace('"', '').split()) for statement in sql]
-    assert sum("FROM MACHINEDOWNTIMES " in statement for statement in normalized) == 1
+    assert sum(
+        "SELECT D.*, R.REF, R.REVISION FROM JSON_EACH(" in statement
+        for statement in normalized
+    ) == 1
+    assert not any("SELECT MACHINE_ID,START_US,END_US,STATUS FROM MACHINEDOWNTIMES" in s for s in normalized)
 
 
 def test_downtime_reads_avoid_temp_btree_and_both_read_modes_project_the_same_windows(dashboard_case):
@@ -183,30 +193,38 @@ def test_downtime_reads_avoid_temp_btree_and_both_read_modes_project_the_same_wi
     assert projections[0] == projections[1]
 
 
-def test_nonrisk_tasks_share_complete_machine_downtime_identity_evidence():
+def test_nonrisk_tasks_share_complete_machine_downtime_identity_evidence(schema_conn):
     from tests.workbench.dashboard_support import NOW
-    records = [
-        {"id": 1, "machine_id": "M1", "status": "cancelled", "start_us": _us(2020, 1, 1, 8),
-         "end_us": _us(2020, 1, 1, 9), "reason_detail": "Cancelled history"},
-        {"id": 2, "machine_id": "M1", "status": "active", "start_us": _us(2020, 1, 2, 8),
-         "end_us": _us(2020, 1, 2, 9), "reason_detail": "Earlier maintenance"},
-    ]
-    identities = [{"source_id": source_id, "ref": format(index, "048x"), "active": active, "revision": 1}
-                  for index, (source_id, active) in enumerate(((1, 1), (1, 0), (2, 1)), start=1)]
+
+    schema_conn.executemany("INSERT INTO Machines(machine_id,name) VALUES (?,?)", [("M1", "Lathe"), ("M2", "Mill")])
+    schema_conn.executemany(
+        "INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail,status,created_at) "
+        "VALUES (?,?,?,?,?,'maintenance',?,?,?)",
+        [
+            ("M1", "2020-01-01 08:00:00", "2020-01-01 09:00:00", _us(2020, 1, 1, 8), _us(2020, 1, 1, 9), "Cancelled history", "cancelled", "2020-01-01 00:00:00"),
+            ("M1", "2020-01-02 08:00:00", "2020-01-02 09:00:00", _us(2020, 1, 2, 8), _us(2020, 1, 2, 9), "Earlier maintenance", "active", "2020-01-02 00:00:00"),
+        ],
+    )
+    schema_conn.commit()
+    machine_revisions = DashboardSourceRepository(schema_conn).machine_downtime_revisions(["M1", "M2"])
     task = {"plan_ref": "a" * 48, "operation_ref": "b" * 48, "machine_ref": "c" * 48,
             "start": "2026-10-17T08:00:00", "end": "2026-10-17T09:00:00", "batch_id": "B1", "process_label": "Turning"}
     facts = facts_module.DashboardFacts(None, NOW)
     facts.plan_state = "loaded"
     facts.tasks = [dict(task, task_ref=format(index, "048x")) for index in range(10, 13)]
-    facts.task_rows = [{"schedule_id": index, "source": "internal", "machine_id": key,
+    facts.task_rows = [{"schedule_id": index, "source": "internal", "basis_kind": "planned", "machine_id": key,
                         "start_us": _us(2026, 10, 17, 8), "end_us": _us(2026, 10, 17, 9)}
                        for index, key in enumerate(("M1", "M1", "M2"), start=1)]
-    facts.raw = {"MachineDowntimes": records, "WorkbenchDashboardDowntimeRefs": identities,
-                 "Machines": [{"machine_id": key} for key in ("M1", "M2")]}
+    facts.raw = {
+        "MachineDowntimes": [],
+        "Machines": [{"machine_id": key} for key in ("M1", "M2")],
+        "machine_downtime_revisions": machine_revisions,
+    }
     rows, state = downtime.downtime(facts)
     assert state["assessed_count"] == 3 and all(row["risk"]["active"] is False for row in rows)
     assert all("_facts" not in row and "source_revision" in row["_guard"] for row in rows)
-    assert rows[0]["_guard"]["source_revision"] != rows[2]["_guard"]["source_revision"]
+    assert rows[0]["_guard"]["source_revision"]["downtime_revisions"] == rows[1]["_guard"]["source_revision"]["downtime_revisions"]
+    assert rows[0]["_guard"]["source_revision"]["downtime_revisions"] != rows[2]["_guard"]["source_revision"]["downtime_revisions"]
 
 
 @pytest.mark.parametrize("section", ["delivery", "downtime"])
@@ -215,28 +233,122 @@ def test_analysis_records_counts_and_overlaps_share_one_downtime_parse(dashboard
 
     built, original = [], downtime.downtime_index
 
-    def tracked(raw, refs):
+    def tracked(raw, machine_revisions):
         built.append(len(raw))
-        return original(raw, refs)
+        return original(raw, machine_revisions)
 
     monkeypatch.setattr(facts_module, "downtime_index", tracked)
-    data, _ = read_dashboard_analysis(dashboard_case.conn, query=DashboardAnalysisQuery(section), as_of=NOW)
+    data, *_ = read_dashboard_analysis(
+        dashboard_case.conn, query=DashboardAnalysisQuery(section), as_of=NOW
+    )
     assert built == [1]
     assert (data["pagination"]["totals"]["downtimes"], data["pagination"]["totals"]["overlaps"]) == (1, 1)
+
+
+def test_downtime_created_at_is_converted_once_per_active_record_in_index(dashboard_case, monkeypatch):
+    from tests.workbench.dashboard_support import NOW
+    from tests.workbench.execution_ledger_support import publish_official_plan
+
+    case = dashboard_case
+    case.conn.execute(
+        "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
+        "VALUES ('DB2','DP1','Part',2,'2026-09-12','yes')"
+    )
+    second_op = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
+        "VALUES ('DOP2','DB2',1,'DT1','Turning','internal',0.5,0)"
+    ).lastrowid
+    assert second_op is not None
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": case.op, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+            {"op_id": second_op, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T12:00:00"},
+        ],
+        adopted_at="2026-09-08T12:00:00",
+    )
+    case.conn.execute("UPDATE MachineDowntimes SET created_at='2026-09-09 00:30:00'")
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('DM2','Mill')")
+    case.conn.execute(
+        "INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,status,created_at) "
+        "VALUES ('DM1','2026-09-09 13:00:00','2026-09-09 14:00:00',?,?,'maintenance','cancelled','2026-09-09 01:00:00')",
+        (_us(2026, 9, 9, 13), _us(2026, 9, 9, 14)),
+    )
+    case.conn.execute(
+        "INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,status,created_at) "
+        "VALUES ('DM2','2026-09-09 08:00:00','2026-09-09 10:00:00',?,?,'breakdown','active','2026-09-08 02:00:00')",
+        (_us(2026, 9, 9, 8), _us(2026, 9, 9, 10)),
+    )
+    case.conn.commit()
+
+    calls = []
+    original = downtime.stored_time
+
+    def tracked(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(downtime, "stored_time", tracked)
+    delivery, *_ = read_dashboard_analysis(
+        case.conn, query=DashboardAnalysisQuery("delivery"), as_of=NOW
+    )
+    assert calls == []
+    assert (delivery["pagination"]["totals"]["downtimes"], delivery["pagination"]["totals"]["overlaps"]) == (1, 2)
+
+    data, *_ = read_dashboard_analysis(
+        case.conn, query=DashboardAnalysisQuery("downtime"), as_of=NOW
+    )
+    assert calls == ["2026-09-09 00:30:00"]
+    assert len(data["downtimes"]) == 1 and len(data["overlaps"]) == 2
+    assert data["downtimes"][0]["recorded_at"] == "2026-09-09T08:30:00"
+    assert [row["source"]["downtimes"][0]["recorded_at"] for row in data["overlaps"]] == [
+        "2026-09-09T08:30:00",
+        "2026-09-09T08:30:00",
+    ]
 
 
 def test_dashboard_and_its_delivery_read_decode_the_plan_deferred_operations_once(dashboard_case, monkeypatch):
     """看板和它调用的交付读取共读同一版正式计划的延后清单：一次看板读取只解码一次，单条交付项读取也只解码一次。"""
     from tests.workbench.dashboard_support import NOW
+    from tests.workbench.test_dashboard_pending_pool import _publish_stage_v2
 
     case = dashboard_case
+    # 新建独立双工序批次 DB_DEF（一道排入 v2，一道待料），不在 v1 发布后给已在 v1 的 DB1 裸插工序。
     case.conn.execute(
-        "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES (9001,'DOP2','DB1',2,'DT1','Turning','internal',0.5,0)"
+        "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
+        "VALUES ('DB_DEF','DP1','Part',2,'2026-09-12','no')"
     )
-    deferred_text = "[9001]"
-    case.conn.execute("UPDATE ScheduleHistory SET deferred_operation_ids_json=? WHERE version=1", (deferred_text,))
+    def_scheduled_op = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
+        "VALUES ('DOP_DEF1','DB_DEF',1,'DT1','Turning','internal',0.5,0)"
+    ).lastrowid
+    deferred_op = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
+        "VALUES ('DOP_DEF2','DB_DEF',2,'DT1','Turning','internal',0.5,0)"
+    ).lastrowid
+    req_id = case.conn.execute(
+        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
+        "VALUES ('DB_DEF','DMAT',4,0,'no')"
+    ).lastrowid
+    case.conn.execute(
+        "INSERT INTO BatchMaterialStages(requirement_id,operation_id) VALUES (?,?)",
+        (req_id, deferred_op),
+    )
+    _publish_stage_v2(
+        case.conn,
+        [
+            {"op_id": case.op, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-10T08:00:00", "end_time": "2026-09-10T10:00:00"},
+            {"op_id": def_scheduled_op, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-10T10:00:00", "end_time": "2026-09-10T11:00:00"},
+        ],
+        deferred_operation_ids=[deferred_op],
+    )
     case.conn.commit()
+    deferred_text = f"[{deferred_op}]"
     decoded = []
     original_decode = json.JSONDecoder.decode
 
@@ -247,9 +359,11 @@ def test_dashboard_and_its_delivery_read_decode_the_plan_deferred_operations_onc
 
     # 按文本计数：json.loads 与存储严格解码都经 JSONDecoder.decode，哪条路解都会被数到。
     monkeypatch.setattr(json.JSONDecoder, "decode", counted)
-    data, _ = read_dashboard_analysis(case.conn, query=DashboardAnalysisQuery("delivery"), as_of=NOW)
+    data, *_ = read_dashboard_analysis(
+        case.conn, query=DashboardAnalysisQuery("delivery"), as_of=NOW
+    )
     assert len(decoded) == 1
-    delivery, = data["deliveries"]
+    delivery = next(item for item in data["deliveries"] if item["batch_id"] == "DB_DEF")
     assert delivery["deferred_operation_count"] == 1
 
     decoded.clear()
@@ -261,35 +375,138 @@ def test_dashboard_and_its_delivery_read_decode_the_plan_deferred_operations_onc
 
 
 def test_single_material_item_reads_its_batch_identity_once_by_ref(dashboard_case):
-    """单条齐套项按条目里的永久编号读一次批次身份；随后按批次号找身份直接用这一次读到的，不按业务键再查。"""
+    """R3-OD-11：单条齐套项与单条交期项均通过单条强关联 SQL 一次取回活跃批次行与 (ref, revision)，零二次分查与手工回填。"""
+    from data.repositories.workbench_dashboard_source_repo import _ACTIVE_BATCH_BY_REF_SQL
     from tests.workbench.dashboard_support import NOW
 
     case = dashboard_case
     reader = WorkbenchDashboardService(case.conn)
     with reader.read_snapshot():
-        item = next(row for row in reader.read(NOW)["items"] if row["category"] == "material")
+        sources = reader.load(NOW)
+    projected_items = reader.project(sources)["items"]
+    item = next(row for row in projected_items if row["category"] == "material")
     sql = []
     case.conn.set_trace_callback(sql.append)
     with reader.read_snapshot():
         single = reader.read_command_item(item["item_ref"], NOW)
     case.conn.set_trace_callback(None)
-    identity_reads = [stmt for stmt in sql if "FROM WorkbenchEntityRefs" in stmt]
-    assert not any("kind = 'batch'" in stmt for stmt in identity_reads), identity_reads
-    assert sum(" WHERE ref = " in stmt for stmt in identity_reads) == 1
+    batch_identity_reads = [stmt for stmt in sql if "WorkbenchEntityRefs" in stmt and "kind = 'batch'" in stmt]
+    assert len(batch_identity_reads) == 1, sql
+    assert 'CROSS JOIN "Batches" b ON b.batch_id = r.entity_key' in batch_identity_reads[0], batch_identity_reads
+    assert not any('FROM "Batches" WHERE' in stmt for stmt in sql), sql
+    assert not any("FROM WorkbenchEntityRefs WHERE ref =" in stmt for stmt in sql), sql
+    eqp = [
+        row[3]
+        for row in case.conn.execute(
+            "EXPLAIN QUERY PLAN " + _ACTIVE_BATCH_BY_REF_SQL,
+            (item["source"]["batch_ref"],),
+        ).fetchall()
+    ]
+    assert any("sqlite_autoindex_WorkbenchEntityRefs_1 (ref=?)" in step for step in eqp), eqp
+    assert any("sqlite_autoindex_Batches_1 (batch_id=?)" in step for step in eqp), eqp
+    assert not any("SCAN " in step for step in eqp), eqp
     assert single["item_ref"] == item["item_ref"] and single["source_state"] == "current"
+
+    delivery_sql = []
+    single_delivery = facts_module.DashboardFacts(case.conn, NOW)
+    case.conn.set_trace_callback(delivery_sql.append)
+    try:
+        with reader.read_snapshot():
+            single_delivery.load_plan_item({"category": "delivery", "batch_ref": item["source"]["batch_ref"]})
+    finally:
+        case.conn.set_trace_callback(None)
+    delivery_batch_reads = [stmt for stmt in delivery_sql if "WorkbenchEntityRefs" in stmt and "kind = 'batch'" in stmt]
+    assert len(delivery_batch_reads) == 1, delivery_sql
+    assert 'CROSS JOIN "Batches" b ON b.batch_id = r.entity_key' in delivery_batch_reads[0], delivery_batch_reads
+    assert not any('FROM "Batches" WHERE' in stmt for stmt in delivery_sql), delivery_sql
+
+
+def test_single_execution_item_of_a_seed_operation_skips_its_occupied_segments(tmp_path, monkeypatch):
+    """单条报工处置只评估这道工序的报工：保留实绩的执行种子按自己的安排行投影，不展开报工分段，也不读分段的实际设备人员
+    身份；处置条目与整页读到的同一条完全相同。"""
+    from tests.workbench.execution_ledger_support import NOW, LedgerCase, current_database, publish_official_plan
+
+    conn = current_database(tmp_path / "single-seed-item.sqlite")
+    try:
+        conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")
+        conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M1','Lathe')")
+        conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T1')")
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O1','Operator')")
+        conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
+        conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','Part')")
+        conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B1','P1',10)")
+        case = LedgerCase(conn)
+        case.op_id = case.op()
+        case.plan(1, [case.op_id])
+        # 计划 08:00–10:00，现场 08:00–11:30 报完整批：晚完工 90 分钟，重排时这道工序保留为执行种子。
+        outcome = case.command("create", case.task(1, case.op_id), case.values(10, actual_end="2026-09-09T11:30:00"))
+        assert outcome["result"] == "committed", outcome
+        publish_official_plan(conn, 2, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+                                         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:30:00",
+                                         "lock_status": "locked", "basis_kind": "execution_seed"}])
+        conn.commit()
+        reader = WorkbenchDashboardService(conn)
+        with reader.read_snapshot():
+            sources = reader.load(NOW)
+        item = next(row for row in reader.project(sources)["items"] if row["category"] == "actual")
+        assert item["risk"]["code"] == "finish_late"
+        monkeypatch.setattr(facts_module, "read_execution_seed_segments",
+                            lambda *args, **kwargs: pytest.fail("单条处置不该展开执行种子分段"))
+        with reader.read_snapshot():
+            single = reader.read_command_item(item["item_ref"], NOW)
+        # 整页条目公开时才落写票快照；落完后处置条目连同写票快照与整页那条一字不差。
+        assert reader.public_item(single) == reader.public_item(item) and single == item
+    finally:
+        conn.close()
+
+
+def test_reported_batches_look_up_each_reported_operation_identity_by_primary_key(dashboard_case):
+    """已离开待排池的批次里“已有报工”这一支：逐条台账行按 ref 主键点查工序身份，不扫身份表；值班台整页加载不重复扫 Schedule。"""
+    case = dashboard_case
+    case.report()
+    repo = DashboardSourceRepository(case.conn)
+    sql = []
+    case.conn.set_trace_callback(sql.append)
+    batch_ids = repo.reported_active_batch_ids()
+    case.conn.set_trace_callback(None)
+    assert batch_ids == frozenset({"DB1"})
+    (statement,) = sql
+    assert 'FROM "Schedule"' not in statement and "ScheduleHistory" not in statement
+    steps = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + statement)]
+    identity_steps = [step for step in steps if re.search(r"WorkbenchPlanSourceRefs AS psr\b|^(SEARCH|SCAN) psr\b", step)]
+    assert identity_steps, steps
+    assert all("sqlite_autoindex_WorkbenchPlanSourceRefs_1 (ref=?)" in step for step in identity_steps), steps
+    sql = []
+    case.conn.set_trace_callback(sql.append)
+    try:
+        case.read()
+    finally:
+        case.conn.set_trace_callback(None)
+    assert not any('SELECT batch_id FROM "Schedule"' in stmt for stmt in sql), [
+        stmt for stmt in sql if "Schedule" in stmt
+    ]
+    assert sum("FROM Schedule s LEFT JOIN Machines" in stmt for stmt in sql) == 1
 
 
 def test_stale_snapshot_rejects_before_loading_sources_and_projects_outside_transaction(dashboard_case, monkeypatch):
+    from core.services.workbench.dashboard import analysis as analysis_module
+    from core.services.workbench.dashboard.service import WorkbenchDashboardService
     from tests.workbench.dashboard_support import api, connect
 
     case, sql, in_tx = dashboard_case, [], []
-    original_project = facts_module.DashboardFacts.project
+    original_service_project = WorkbenchDashboardService.project
+    original_analysis_project = analysis_module.project_dashboard_analysis
 
-    def tracked_project(facts):
-        in_tx.append(facts.conn.in_transaction)
-        return original_project(facts)
+    def tracked_service_project(service, sources):
+        in_tx.append(("list", sources.facts.conn.in_transaction))
+        return original_service_project(service, sources)
 
-    monkeypatch.setattr(facts_module.DashboardFacts, "project", tracked_project)
+    def tracked_analysis_project(facts, *, query):
+        in_tx.append(("analysis", facts.conn.in_transaction))
+        return original_analysis_project(facts, query=query)
+
+    monkeypatch.setattr(WorkbenchDashboardService, "project", tracked_service_project)
+    monkeypatch.setattr(analysis_module, "project_dashboard_analysis", tracked_analysis_project)
 
     def traced_connect(path):
         conn = connect(path)
@@ -300,17 +517,20 @@ def test_stale_snapshot_rejects_before_loading_sources_and_projects_outside_tran
     listed = client.get("/api/workbench/v1/dashboard")
     assert listed.status_code == 200, listed.get_json()
     list_token = listed.get_json()["meta"]["snapshot_ref"]
-    analyzed = client.get("/api/workbench/v1/dashboard/analysis", query_string={"section": "delivery"})
-    assert analyzed.status_code == 200, analyzed.get_json()
-    analysis_token = analyzed.get_json()["meta"]["snapshot_ref"]
-    assert in_tx and all(flag is False for flag in in_tx)
+    analyzed_delivery = client.get("/api/workbench/v1/dashboard/analysis", query_string={"section": "delivery"})
+    assert analyzed_delivery.status_code == 200, analyzed_delivery.get_json()
+    delivery_token = analyzed_delivery.get_json()["meta"]["snapshot_ref"]
+    analyzed_material = client.get("/api/workbench/v1/dashboard/analysis", query_string={"section": "material"})
+    assert analyzed_material.status_code == 200, analyzed_material.get_json()
+    material_token = analyzed_material.get_json()["meta"]["snapshot_ref"]
+    assert in_tx == [("list", False), ("analysis", False), ("analysis", False)]
 
     case.conn.execute("UPDATE Materials SET remark='updated remark' WHERE material_id='DMAT'")
     case.conn.commit()
 
     for path, params in (
         ("/api/workbench/v1/dashboard", {"snapshot_ref": list_token}),
-        ("/api/workbench/v1/dashboard/analysis", {"section": "delivery", "snapshot_ref": analysis_token}),
+        ("/api/workbench/v1/dashboard/analysis", {"section": "material", "snapshot_ref": material_token}),
     ):
         sql.clear()
         in_tx.clear()
@@ -321,29 +541,38 @@ def test_stale_snapshot_rejects_before_loading_sources_and_projects_outside_tran
         assert all("WORKBENCHSOURCEREVISIONS" in stmt.upper() for stmt in selects), selects
         assert in_tx == []
 
+    fresh_delivery = client.get(
+        "/api/workbench/v1/dashboard/analysis",
+        query_string={"section": "delivery", "snapshot_ref": delivery_token},
+    )
+    assert fresh_delivery.status_code == 200, fresh_delivery.get_json()
+
 
 def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_order():
     from tests.workbench.dashboard_support import NOW
 
     records = [
         {"id": 10, "machine_id": "M1", "status": "active", "start_us": _iso_us("2026-10-17T09:30:00"),
-         "end_us": _iso_us("2026-10-17T10:30:00"), "reason_detail": "Captured first"},
+         "end_us": _iso_us("2026-10-17T10:30:00"), "reason_code": "maintenance", "reason_detail": "Captured first",
+         "created_at": "2026-10-17 07:00:00", "ref": format(10, "048x"), "revision": 1},
         {"id": 11, "machine_id": "M1", "status": "active", "start_us": _iso_us("2026-10-17T08:00:00"),
-         "end_us": _iso_us("2026-10-17T18:00:00"), "reason_detail": "Long enclosing downtime"},
+         "end_us": _iso_us("2026-10-17T18:00:00"), "reason_code": "maintenance", "reason_detail": "Long enclosing downtime",
+         "created_at": "2026-10-17 07:00:00", "ref": format(11, "048x"), "revision": 1},
         {"id": 12, "machine_id": "M1", "status": "active", "start_us": _iso_us("2026-10-17T08:10:00"),
-         "end_us": _iso_us("2026-10-17T08:20:00"), "reason_detail": "Nested early 1"},
+         "end_us": _iso_us("2026-10-17T08:20:00"), "reason_code": "maintenance", "reason_detail": "Nested early 1",
+         "created_at": "2026-10-17 07:00:00", "ref": format(12, "048x"), "revision": 1},
         {"id": 13, "machine_id": "M1", "status": "active", "start_us": _iso_us("2026-10-17T08:30:00"),
-         "end_us": _iso_us("2026-10-17T08:40:00"), "reason_detail": "Nested early 2"},
+         "end_us": _iso_us("2026-10-17T08:40:00"), "reason_code": "maintenance", "reason_detail": "Nested early 2",
+         "created_at": "2026-10-17 07:00:00", "ref": format(13, "048x"), "revision": 1},
         {"id": 14, "machine_id": "M1", "status": "active", "start_us": _iso_us("2026-10-17T09:15:00"),
-         "end_us": _iso_us("2026-10-17T09:45:00"), "reason_detail": "Left touching"},
+         "end_us": _iso_us("2026-10-17T09:45:00"), "reason_code": "maintenance", "reason_detail": "Left touching",
+         "created_at": "2026-10-17 07:00:00", "ref": format(14, "048x"), "revision": 1},
         {"id": 15, "machine_id": "M1", "status": "active", "start_us": _iso_us("2026-10-17T10:15:00"),
-         "end_us": _iso_us("2026-10-17T10:45:00"), "reason_detail": "Right touching"},
+         "end_us": _iso_us("2026-10-17T10:45:00"), "reason_code": "maintenance", "reason_detail": "Right touching",
+         "created_at": "2026-10-17 07:00:00", "ref": format(15, "048x"), "revision": 1},
         {"id": 16, "machine_id": "M1", "status": "active", "start_us": _iso_us("2026-10-17T10:00:00"),
-         "end_us": _iso_us("2026-10-17T10:20:00"), "reason_detail": "Partial overlap"},
-    ]
-    identities = [
-        {"source_id": row["id"], "ref": format(row["id"], "048x"), "active": 1, "revision": 1}
-        for row in records
+         "end_us": _iso_us("2026-10-17T10:20:00"), "reason_code": "maintenance", "reason_detail": "Partial overlap",
+         "created_at": "2026-10-17 07:00:00", "ref": format(16, "048x"), "revision": 1},
     ]
     base_task = {"plan_ref": "a" * 48, "operation_ref": "b" * 48, "machine_ref": "c" * 48, "batch_id": "B1", "process_label": "Turning"}
     facts = facts_module.DashboardFacts(None, NOW)
@@ -353,15 +582,15 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
         {**base_task, "task_ref": format(2, "048x"), "start": "2026-10-17T09:45:00", "end": "2026-10-17T10:15:00"},
     ]
     facts.task_rows = [
-        {"schedule_id": 1, "source": "internal", "machine_id": "M1",
+        {"schedule_id": 1, "source": "internal", "basis_kind": "planned", "machine_id": "M1",
          "start_us": _us(2026, 10, 17, 15, 0), "end_us": _us(2026, 10, 17, 16, 0)},
-        {"schedule_id": 2, "source": "internal", "machine_id": "M1",
+        {"schedule_id": 2, "source": "internal", "basis_kind": "planned", "machine_id": "M1",
          "start_us": _us(2026, 10, 17, 9, 45), "end_us": _us(2026, 10, 17, 10, 15)},
     ]
     facts.raw = {
         "MachineDowntimes": records,
-        "WorkbenchDashboardDowntimeRefs": identities,
         "Machines": [{"machine_id": "M1"}],
+        "machine_downtime_revisions": {},
     }
     assert downtime.downtime_overlap_count(facts) == 2
     rows, state = downtime.downtime(facts)
@@ -412,16 +641,17 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
     first = datetime(2026, 1, 1)
     bulk_records = [
         {"id": 1, "machine_id": "M1", "status": "active", "start_us": datetime_to_us(first),
-         "end_us": datetime_to_us(first + timedelta(minutes=10000)), "reason_detail": "Full-span enclosing"}
+         "end_us": datetime_to_us(first + timedelta(minutes=10000)), "reason_code": "maintenance", "reason_detail": "Full-span enclosing",
+         "created_at": "2026-10-17 07:00:00", "ref": format(1, "048x"), "revision": 1}
     ]
     for n in range(1, 5000):
         start = first + timedelta(minutes=2 * n)
         bulk_records.append({
             "id": n + 1, "machine_id": "M1", "status": "active",
             "start_us": datetime_to_us(start), "end_us": datetime_to_us(start + timedelta(minutes=1)),
-            "reason_detail": "Short window",
+            "reason_code": "maintenance", "reason_detail": "Short window", "created_at": "2026-10-17 07:00:00",
+            "ref": format(n + 1, "048x"), "revision": 1,
         })
-    bulk_identities = [{"source_id": n, "ref": format(n, "048x"), "active": 1, "revision": 1} for n in range(1, 5001)]
     bulk_facts = facts_module.DashboardFacts(None, NOW)
     bulk_facts.plan_state = "loaded"
     bulk_facts.tasks = []
@@ -432,12 +662,12 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
         bulk_facts.tasks.append({
             **base_task, "task_ref": format(n, "048x"), "start": start.isoformat(), "end": end.isoformat(),
         })
-        bulk_facts.task_rows.append({"schedule_id": n, "source": "internal", "machine_id": "M1",
+        bulk_facts.task_rows.append({"schedule_id": n, "source": "internal", "basis_kind": "planned", "machine_id": "M1",
                                      "start_us": datetime_to_us(start), "end_us": datetime_to_us(end)})
     bulk_facts.raw = {
         "MachineDowntimes": bulk_records,
-        "WorkbenchDashboardDowntimeRefs": bulk_identities,
         "Machines": [{"machine_id": "M1"}],
+        "machine_downtime_revisions": {},
     }
     assert downtime.downtime_overlap_count(bulk_facts) == 1000
     index = bulk_facts.downtime_index()
@@ -458,12 +688,12 @@ def test_report_catalog_and_calibration_exports_reject_invalid_format_before_sna
     from flask import Blueprint, Flask
 
     from web.routes.workbench import calibration as calibration_routes
-    from web.routes.workbench import reports_catalog
+    from web.routes.workbench import read_context
     from web.routes.workbench.calibration import register_calibration_routes
     from web.routes.workbench.read_budget import PLAN_READ_SLOTS
     from web.routes.workbench.reports import register_report_routes
 
-    monkeypatch.setattr(reports_catalog, "read_snapshot_time", lambda *_: pytest.fail("Resolved report snapshot before format check"))
+    monkeypatch.setattr(read_context, "read_snapshot_time", lambda *_: pytest.fail("Resolved report snapshot before format check"))
     monkeypatch.setattr(calibration_routes, "resolve_read_snapshot", lambda *_: pytest.fail("Resolved calibration snapshot before format check"))
     monkeypatch.setattr(PLAN_READ_SLOTS, "slot", lambda *_: pytest.fail("Acquired PLAN_READ_SLOTS before format check"))
 
@@ -484,3 +714,99 @@ def test_report_catalog_and_calibration_exports_reject_invalid_format_before_sna
     cal_body = cal_resp.get_json()
     assert cal_resp.status_code == 400 and cal_body["error"]["code"] == "invalid_input"
     assert cal_body["error"]["message"] == "只支持 CSV 或 XLSX 格式。"
+
+
+def test_delivery_combined_lookup_streams_without_temp_btree_and_preserves_revision_order(dashboard_case, monkeypatch):
+    """R2-MIN-2 + R2-OD-19：交付联合查询零 TEMP B-TREE / 零 SorterSort，超预算立即中断游标，未超限按 (start_us, id) 与整页守卫 100% 一致，且看板单次检查与单条齐套零冗余物化。"""
+    from core.models.workbench_command import WorkbenchCommandRejected
+    from data.repositories.workbench_plan_delivery_repo import (
+        _DELIVERY_OPERATIONS_AND_TASKS_SQL,
+        WorkbenchPlanDeliveryRepository,
+    )
+    from tests.workbench.dashboard_support import NOW
+    from tests.workbench.execution_ledger_support import publish_official_plan
+
+    case = dashboard_case
+    conn = case.conn
+    eqp = [
+        row[3]
+        for row in conn.execute(
+            "EXPLAIN QUERY PLAN " + _DELIVERY_OPERATIONS_AND_TASKS_SQL,
+            (json.dumps(["DB1"]), 1),
+        ).fetchall()
+    ]
+    assert any("idx_batch_operations_batch (batch_id=?)" in step for step in eqp), eqp
+    assert any("idx_schedule_version_op_unique (version=? AND op_id=?)" in step for step in eqp), eqp
+    assert not any("TEMP B-TREE" in step.upper() for step in eqp), eqp
+    opcodes = {
+        row[1]
+        for row in conn.execute(
+            "EXPLAIN " + _DELIVERY_OPERATIONS_AND_TASKS_SQL,
+            (json.dumps(["DB1"]), 1),
+        ).fetchall()
+    }
+    assert not (opcodes & {"SorterSort", "SorterInsert", "OpenEphemeral"}), opcodes
+
+    extra_ops = []
+    for seq in (2, 3, 4):
+        op_id = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
+            "VALUES (?,'DB1',?,'DT1','Turning','internal',0.5,0)",
+            (f"DOP_ORD_{seq}", seq),
+        ).lastrowid
+        assert op_id is not None
+        extra_ops.append(op_id)
+    # 故意按逆时间与同 start_us 不同插入顺序发布，检验 Python (start_us, id) 与整版 idx_schedule_version_page 完全同序。
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {"op_id": case.op, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-09T12:00:00", "end_time": "2026-09-09T13:00:00"},
+            {"op_id": extra_ops[0], "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-09T09:00:00", "end_time": "2026-09-09T09:00:00"},
+            {"op_id": extra_ops[1], "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:00:00"},
+            {"op_id": extra_ops[2], "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-09T09:00:00", "end_time": "2026-09-09T10:00:00"},
+        ],
+        adopted_at="2026-09-08T12:00:00",
+    )
+    conn.commit()
+
+    # 超预算快速中断：4 道已排工序在 schedule_limit=2 时只收集前 2 道即停，不扫描剩余工序。
+    delivery_repo = WorkbenchPlanDeliveryRepository(conn)
+    with WorkbenchDashboardService(conn).read_snapshot():
+        partial_ops, partial_sched = delivery_repo.list_delivery_operations_and_tasks(2, ["DB1"], schedule_limit=2)
+    assert len(partial_sched) == 2
+    assert len(partial_ops["DB1"]) == 2
+
+    reader = WorkbenchDashboardService(conn)
+    with reader.read_snapshot():
+        sources = reader.load(NOW)
+    projected = reader.project(sources)
+    delivery_item = next(row for row in projected["items"] if row["category"] == "delivery")
+    material_item = next(row for row in projected["items"] if row["category"] == "material")
+    batch_ref = delivery_item["anchor_ref"]
+    assert sources.facts.has_plan_batch_ref(batch_ref) is True
+    assert sources.facts.has_plan_batch_ref("f" * 48) is False
+
+    # 单条交付超预算在排序前直接被 bounded 熔断。
+    with monkeypatch.context() as limit_mp:
+        limit_mp.setattr(facts_module, "MAX_FACT_ROWS", 2)
+        with pytest.raises(WorkbenchCommandRejected) as over_budget:
+            with reader.read_snapshot():
+                reader.read_command_item(delivery_item["item_ref"], NOW)
+        assert over_budget.value.status == 413
+
+    # 未超预算时单条交付与整页列表的 _delivery_revisions 任务序列 100% 一致。
+    with reader.read_snapshot():
+        single_delivery = reader.read_command_item(delivery_item["item_ref"], NOW)
+    assert reader.public_item(single_delivery) == reader.public_item(delivery_item)
+    assert single_delivery["_guard"]["source_revision"] == delivery_item["_guard"]["source_revision"]
+
+    # 单条齐套与整页列表的齐套来源版本一致。
+    material_facts = facts_module.DashboardFacts(conn, NOW)
+    with reader.read_snapshot():
+        single_mat = material_facts.load_material_item(material_item["anchor_ref"])
+    assert len(single_mat) == 1 and single_mat[0]["_guard"]["source_revision"] == material_item["_guard"]["source_revision"]

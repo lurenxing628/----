@@ -10,15 +10,20 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
+from core.infrastructure.backup import admit_backup
 from core.infrastructure.database import ensure_schema, get_connection
-from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION, MigrationContractError
+from core.infrastructure.migration_state import (
+    CURRENT_SCHEMA_VERSION,
+    MigrationContractError,
+    SchemaVersionMismatchError,
+)
+from core.infrastructure.sqlite_integrity import BackupIntegrityError, BackupVersionIncompatibleError
 from tests._support.paths import REPO_ROOT
 from tools.generate_schema_sql import build_baseline_database, generate_schema_text
 
 SCHEMA_PATH = REPO_ROOT / "schema.sql"
 
 _WS_RE = re.compile(r"\s+")
-_IF_NOT_EXISTS_RE = re.compile(r"\bIF\s+NOT\s+EXISTS\b", re.IGNORECASE)
 _CHECK_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
 
 
@@ -26,7 +31,7 @@ def test_identical_schema_text_is_normalized_once_but_changed_ddl_is_not_reused(
     from core.infrastructure import workbench_metadata_schema as schema
 
     original, calls = schema._strip_line_comments, []
-    schema._normalized_sql.cache_clear()
+    schema.canonical_sql.cache_clear()
 
     def strip(sql):
         calls.append(sql)
@@ -42,7 +47,6 @@ def test_identical_schema_text_is_normalized_once_but_changed_ddl_is_not_reused(
 
 def _normalize_sql(sql: Any) -> str:
     text = str(sql or "")
-    text = _IF_NOT_EXISTS_RE.sub("", text)
     text = text.replace('"', "").replace("`", "").replace("[", "").replace("]", "")
     text = _WS_RE.sub(" ", text).strip().rstrip(";").strip()
     return text
@@ -179,6 +183,21 @@ def _version(conn: sqlite3.Connection) -> int:
     return int(conn.execute("SELECT version FROM SchemaVersion WHERE id = 1").fetchone()[0])
 
 
+def _startup(db_path: Path) -> None:
+    ensure_schema(str(db_path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
+
+
+def _restore_admission(db_path: Path) -> None:
+    admit_backup(str(db_path)).connection.close()
+
+
+# 非空库启动与恢复源准入共用当前库准入 require_current_database：两处对同一个库给出同一个拒绝原因。
+_CURRENT_DATABASE_ADMISSIONS = [
+    pytest.param(_startup, MigrationContractError, id="startup"),
+    pytest.param(_restore_admission, BackupIntegrityError, id="restore"),
+]
+
+
 def test_fresh_schema_matches_ddl_baseline_and_generated_schema_text(tmp_path: Path) -> None:
     assert generate_schema_text() == SCHEMA_PATH.read_text(encoding="utf-8")
     fresh_path = build_fresh_database(tmp_path)
@@ -198,35 +217,58 @@ def test_fresh_schema_matches_ddl_baseline_and_generated_schema_text(tmp_path: P
     )
 
 
-@pytest.mark.parametrize("outdated_version", [4, 43, 45, 46, 47, 48, 49])
+@pytest.mark.parametrize("outdated_version", [4, 43, 45, 46, 47, 48, 49, 50, 51])
 def test_outdated_schema_version_is_rejected_without_silent_migration(tmp_path: Path, outdated_version: int) -> None:
     db_path = build_fresh_database(tmp_path / f"v{outdated_version}")
     conn = get_connection(str(db_path))
     try:
         conn.execute("UPDATE SchemaVersion SET version = ? WHERE id = 1", (outdated_version,))
+        conn.execute("DROP TABLE WorkCalendar")
         conn.commit()
     finally:
         conn.close()
 
-    with pytest.raises(MigrationContractError, match=f"SchemaVersion={outdated_version}"):
+    with pytest.raises(SchemaVersionMismatchError, match=f"SchemaVersion={outdated_version}") as startup_exc:
         ensure_schema(str(db_path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
+    assert (startup_exc.value.mismatch_kind, startup_exc.value.actual_version, startup_exc.value.expected_version) == (
+        "older_version",
+        outdated_version,
+        CURRENT_SCHEMA_VERSION,
+    )
+    with pytest.raises(BackupVersionIncompatibleError, match=f"SchemaVersion={outdated_version}") as restore_exc:
+        _restore_admission(db_path)
+    assert (restore_exc.value.mismatch_kind, restore_exc.value.actual_version, restore_exc.value.expected_version) == (
+        "older_version",
+        outdated_version,
+        CURRENT_SCHEMA_VERSION,
+    )
 
 
-@pytest.mark.parametrize("full_data", [False, True], ids=["startup", "restore"])
-def test_newer_schema_version_is_rejected_before_any_write(tmp_path: Path, full_data: bool) -> None:
-    """新版本程序写过的库（或新版本的备份）：普通启动与恢复校验都拒绝，库内容一字不动。"""
+@pytest.mark.parametrize(("admit", "error"), _CURRENT_DATABASE_ADMISSIONS)
+def test_newer_schema_version_is_rejected_before_any_write(tmp_path: Path, admit, error) -> None:
+    """新版本程序写过的库（或新版本的备份）：普通启动与恢复源准入都拒绝，库内容一字不动。"""
     db_path = build_fresh_database(tmp_path)
     newer = CURRENT_SCHEMA_VERSION + 1
     conn = get_connection(str(db_path))
     try:
         conn.execute("UPDATE SchemaVersion SET version = ? WHERE id = 1", (newer,))
+        conn.execute("DROP TABLE WorkCalendar")
         conn.commit()
         before = list(conn.iterdump())
     finally:
         conn.close()
 
-    with pytest.raises(MigrationContractError, match=f"SchemaVersion={newer} 高于当前程序支持版本"):
-        ensure_schema(str(db_path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH), full_data=full_data)
+    with pytest.raises(error, match=f"SchemaVersion={newer} 高于当前程序支持版本") as exc_info:
+        admit(db_path)
+    if error is BackupIntegrityError:
+        assert isinstance(exc_info.value, BackupVersionIncompatibleError)
+    else:
+        assert isinstance(exc_info.value, SchemaVersionMismatchError)
+    assert (exc_info.value.mismatch_kind, exc_info.value.actual_version, exc_info.value.expected_version) == (
+        "newer_version",
+        newer,
+        CURRENT_SCHEMA_VERSION,
+    )
     conn = get_connection(str(db_path))
     try:
         assert list(conn.iterdump()) == before
@@ -245,14 +287,22 @@ def test_non_integer_schema_version_is_rejected_instead_of_truncated(tmp_path: P
     finally:
         conn.close()
 
-    with pytest.raises(MigrationContractError, match="数据库版本号不是整数"):
+    with pytest.raises(MigrationContractError, match="数据库版本号不是整数") as startup_exc:
         ensure_schema(str(db_path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
+    assert (startup_exc.value.mismatch_kind, startup_exc.value.actual_version, startup_exc.value.expected_version) == (
+        "invalid_version",
+        None,
+        CURRENT_SCHEMA_VERSION,
+    )
+    with pytest.raises(BackupIntegrityError, match="数据库版本号不是整数") as restore_exc:
+        _restore_admission(db_path)
+    assert not isinstance(restore_exc.value, BackupVersionIncompatibleError)
 
 
-@pytest.mark.parametrize("full_data", [False, True], ids=["startup", "restore"])
-def test_current_version_db_missing_declared_core_check_is_rejected_at_boundary(tmp_path: Path, full_data: bool) -> None:
+@pytest.mark.parametrize(("admit", "error"), _CURRENT_DATABASE_ADMISSIONS)
+def test_current_version_db_missing_declared_core_check_is_rejected_at_boundary(tmp_path: Path, admit, error) -> None:
     db_path = build_fresh_database(tmp_path)
-    ensure_schema(str(db_path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH), full_data=full_data)
+    admit(db_path)
     conn = get_connection(str(db_path))
     try:
         # 列一个不少，只是丢了声明里的 CHECK / NOT NULL / 主键；只比列集合时这种库能冒充当前版本。
@@ -266,8 +316,16 @@ def test_current_version_db_missing_declared_core_check_is_rejected_at_boundary(
     finally:
         conn.close()
 
-    with pytest.raises(MigrationContractError, match="bad_core_schema: WorkCalendar"):
-        ensure_schema(str(db_path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH), full_data=full_data)
+    with pytest.raises(error, match="bad_core_schema: WorkCalendar") as exc_info:
+        admit(db_path)
+    if error is MigrationContractError:
+        assert (exc_info.value.mismatch_kind, exc_info.value.actual_version, exc_info.value.expected_version) == (
+            "schema_mismatch",
+            CURRENT_SCHEMA_VERSION,
+            CURRENT_SCHEMA_VERSION,
+        )
+    else:
+        assert not isinstance(exc_info.value, BackupVersionIncompatibleError)
 
 
 def test_sqlite_below_release_runtime_is_rejected_once_at_import() -> None:
@@ -298,8 +356,16 @@ def test_unversioned_non_empty_legacy_db_is_rejected_with_zero_writes(tmp_path: 
     finally:
         conn.close()
 
-    with pytest.raises(MigrationContractError, match="SchemaVersion=0"):
+    with pytest.raises(MigrationContractError, match="SchemaVersion=0") as startup_exc:
         ensure_schema(str(db_path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
+    assert (startup_exc.value.mismatch_kind, startup_exc.value.actual_version, startup_exc.value.expected_version) == (
+        "unversioned",
+        0,
+        CURRENT_SCHEMA_VERSION,
+    )
+    with pytest.raises(BackupIntegrityError, match="SchemaVersion=0") as restore_exc:
+        _restore_admission(db_path)
+    assert not isinstance(restore_exc.value, BackupVersionIncompatibleError)
 
     conn = get_connection(str(db_path))
     try:
@@ -310,43 +376,67 @@ def test_unversioned_non_empty_legacy_db_is_rejected_with_zero_writes(tmp_path: 
         conn.close()
 
 
-@pytest.mark.parametrize("action,source_kind", [
-    ("scheduling.candidate.adopt", "candidate_adoption"),
-    ("trial.scenario.adopt", "trial_adoption"),
-])
-def test_history_entry_bind_adoption_receipt_trigger_binds_committed_receipt(
-    tmp_path: Path, action: str, source_kind: str
+@pytest.mark.parametrize("source_kind", ["candidate_adoption", "trial_adoption"])
+def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt(
+    tmp_path: Path, source_kind: str
 ) -> None:
     import json
+
+    from tests.workbench.plan_catalog_support import ensure_history_head
 
     db_path = build_fresh_database(tmp_path)
     conn = get_connection(str(db_path))
     request_key = "adopt-req-" + source_kind
     receipt_ref = "a" * 32
+    adopted_at = "2026-10-18T17:30:00"
     committed_at = "2026-10-18T09:30:00Z"
+    times_json = json.dumps({"adopted_at": adopted_at, "committed_at_utc": committed_at})
     try:
-        conn.execute("BEGIN")
+        ensure_history_head(conn, 1, schedule_time="2026-10-18T08:00:00")
+        plan_ref = conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version=1").fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO WorkbenchHistoryEntries(
+                    entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
+                    plan_ref, plan_version, request_key, selection_json, times_json, objective_json
+                ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, 1, ?, '{}', ?, '{}')
+                """,
+                ("pending:" + request_key, source_kind, adopted_at, plan_ref, request_key, times_json),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO WorkbenchHistoryEntries(
+                    entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
+                    receipt_ref, request_key, selection_json, times_json, objective_json
+                ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, ?, '{}', ?, '{}')
+                """,
+                ("adoption:" + receipt_ref, source_kind, adopted_at, receipt_ref, request_key, times_json),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO WorkbenchHistoryEntries(
+                    entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
+                    plan_ref, plan_version, receipt_ref, request_key, selection_json, times_json, objective_json
+                ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, 999, ?, ?, '{}', ?, '{}')
+                """,
+                ("adoption:" + receipt_ref, source_kind, adopted_at, plan_ref, receipt_ref, request_key, times_json),
+            )
         conn.execute(
             """
             INSERT INTO WorkbenchHistoryEntries(
                 entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
-                request_key, selection_json, times_json, evidence_gaps_json, objective_json
-            ) VALUES (?, 'official', ?, 'committed', NULL, NULL, 100, ?, '{}', '{"adopted_at":"2026-10-18T17:30:00"}', '[]', '{}')
+                plan_ref, plan_version, receipt_ref, request_key, selection_json, times_json, objective_json
+            ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, 1, ?, ?, '{}', ?, '{}')
             """,
-            ("pending:" + request_key, source_kind, request_key),
-        )
-        conn.execute(
-            """
-            INSERT INTO WorkbenchCommandReceipts(
-                request_key, receipt_ref, action, context_ref, outcome_json, input_json, committed_at_utc
-            ) VALUES (?, ?, ?, 'ctx', '{"result":"committed"}', '{}', ?)
-            """,
-            (request_key, receipt_ref, action, committed_at),
+            ("adoption:" + receipt_ref, source_kind, adopted_at, plan_ref, receipt_ref, request_key, times_json),
         )
         conn.commit()
         row = dict(
             conn.execute(
-                "SELECT entry_ref, receipt_ref, occurred_at, occurred_day, times_json "
+                "SELECT entry_ref, plan_ref, plan_version, receipt_ref, occurred_at, occurred_day, times_json "
                 "FROM WorkbenchHistoryEntries WHERE request_key=?",
                 (request_key,),
             ).fetchone()
@@ -355,11 +445,13 @@ def test_history_entry_bind_adoption_receipt_trigger_binds_committed_receipt(
         conn.close()
 
     assert row["entry_ref"] == "adoption:" + receipt_ref
+    assert row["plan_ref"] == plan_ref
+    assert row["plan_version"] == 1
     assert row["receipt_ref"] == receipt_ref
-    assert row["occurred_at"] == committed_at
+    assert row["occurred_at"] == adopted_at
     assert row["occurred_day"] == "2026-10-18"
     assert json.loads(row["times_json"]) == {
-        "adopted_at": "2026-10-18T17:30:00",
+        "adopted_at": adopted_at,
         "committed_at_utc": committed_at,
     }
 
@@ -379,25 +471,54 @@ def test_run_side_resources_enforces_view_check_and_immutability_triggers(tmp_pa
         conn.execute(
             """INSERT INTO WorkbenchRunJobs(
                 run_ref, request_key, input_ref, normalized_input_json,
-                revisions_json, conditions_archive_json, execution_json, baseline_json,
-                accepted_at, state, stage
-            ) VALUES (?, ?, 'in-side-res', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00', 'queued', 'queued')""",
+                revisions_json, conditions_archive_json, execution_json, dispositions_json,
+                accepted_at, state
+            ) VALUES (?, ?, 'in-side-res', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00', 'queued')""",
             (run_ref, request_key),
         )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
-                "INSERT INTO WorkbenchRunSideResources(run_ref, side_key, resource_view, payload_json) VALUES (?, 'official', 'invalid_view', '{}')",
+                "INSERT INTO WorkbenchRunSideResources("
+                "run_ref, side_key, resource_view, window_rows_json, day_filter_summaries_json, drill_bounds_json"
+                ") VALUES (?, 'official', 'invalid_view', '{}', '{}', '{}')",
                 (run_ref,),
             )
         conn.execute(
-            "INSERT INTO WorkbenchRunSideResources(run_ref, side_key, resource_view, payload_json) VALUES (?, 'official', 'selected_batches', '{}')",
+            "INSERT INTO WorkbenchRunSideResources("
+            "run_ref, side_key, resource_view, window_rows_json, day_filter_summaries_json, drill_bounds_json"
+            ") VALUES (?, 'official', 'selected_batches', '{}', '{}', '{}')",
             (run_ref,),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO WorkbenchRunSideResourceDays("
+                "run_ref, side_key, resource_view, resource_ref, group_key, period_json"
+                ") VALUES (?, 'official', 'invalid_view', ?, 'day:2026-10-18T00:00:00/2026-10-19T00:00:00', '{}')",
+                (run_ref, "d" * 48),
+            )
+        conn.execute(
+            "INSERT INTO WorkbenchRunSideResourceDays("
+            "run_ref, side_key, resource_view, resource_ref, group_key, period_json"
+            ") VALUES (?, 'official', 'selected_batches', ?, 'day:2026-10-18T00:00:00/2026-10-19T00:00:00', '{}')",
+            (run_ref, "d" * 48),
+        )
+        conn.execute(
+            "INSERT INTO WorkbenchRunCatalogMachines(run_ref, machine_ref, label) VALUES (?, ?, 'M1')",
+            (run_ref, "e" * 48),
         )
         conn.commit()
         with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
-            conn.execute("UPDATE WorkbenchRunSideResources SET payload_json='{\"x\":1}' WHERE run_ref=?", (run_ref,))
+            conn.execute("UPDATE WorkbenchRunSideResources SET window_rows_json='{\"x\":1}' WHERE run_ref=?", (run_ref,))
         with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
             conn.execute("DELETE FROM WorkbenchRunSideResources WHERE run_ref=?", (run_ref,))
+        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
+            conn.execute("UPDATE WorkbenchRunSideResourceDays SET period_json='{\"x\":1}' WHERE run_ref=?", (run_ref,))
+        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
+            conn.execute("DELETE FROM WorkbenchRunSideResourceDays WHERE run_ref=?", (run_ref,))
+        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
+            conn.execute("UPDATE WorkbenchRunCatalogMachines SET label='M2' WHERE run_ref=?", (run_ref,))
+        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
+            conn.execute("DELETE FROM WorkbenchRunCatalogMachines WHERE run_ref=?", (run_ref,))
     finally:
         conn.close()
 
@@ -421,7 +542,7 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
             """
         )
         op_ref = conn.execute(
-            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key='1' AND active=1"
+            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key='1' AND active=1"
         ).fetchone()[0]
         batch_ref = conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key='B1' AND active=1"
@@ -429,31 +550,55 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
         supplier_ref = conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='supplier' AND entity_key='S1' AND active=1"
         ).fetchone()[0]
-        ensure_history_head(conn, 1, strategy="EDD", schedule_time="2026-10-18T08:00:00")
+        ensure_history_head(conn, 1, schedule_time="2026-10-18T08:00:00")
         plan_ref = conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version=1").fetchone()[0]
-        clock_before = conn.execute("SELECT revision FROM WorkbenchExecutionLedgerClock WHERE singleton=1").fetchone()[0]
+        clock_cols = [row[1] for row in conn.execute("PRAGMA table_info(WorkbenchExecutionLedgerClock)").fetchall()]
+        assert clock_cols == ["singleton", "next_report_no"]
+        clock_triggers = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert not (
+            clock_triggers
+            & {"wb_execution_reports_clock", "wb_execution_revisions_clock", "wb_execution_voids_clock"}
+        )
+        next_no_before = conn.execute(
+            "SELECT next_report_no FROM WorkbenchExecutionLedgerClock WHERE singleton=1"
+        ).fetchone()[0]
         conn.execute(
             """INSERT INTO WorkbenchProductionReports(
-                report_ref, report_no, operation_ref, recorded_against_task_ref,
+                report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref,
                 recorded_against_plan_ref, source, recorded_at,
                 current_revision_ref, revision_count, voided, completed_quantity, remark,
                 current_local_operator, current_declared_operator
-            ) VALUES (?, 'RPT-0001', ?, ?, ?, 'manual', '2026-10-18T09:00:00', ?, 1, 0, 5, 'initial', 'op1', 'op1')""",
+            ) VALUES (?, 'RPT-0001', 0, ?, ?, ?, 'manual', '2026-10-18T09:00:00', ?, 1, 0, 5, 'initial', 'op1', 'op1')""",
             (report_ref, op_ref, task_ref, plan_ref, "5" * 48),
         )
-        clock_after_insert = conn.execute("SELECT revision FROM WorkbenchExecutionLedgerClock WHERE singleton=1").fetchone()[0]
-        assert clock_after_insert == clock_before + 1
+        assert (
+            conn.execute("SELECT next_report_no FROM WorkbenchExecutionLedgerClock WHERE singleton=1").fetchone()[0]
+            == next_no_before
+        )
 
-        # 允许更新当前有效修订镜像列，且自身 UPDATE 不额外推进时钟（由 Revisions/Voids 插入触发器推进）
+        # 允许更新当前有效修订镜像列
         conn.execute(
             "UPDATE WorkbenchProductionReports SET revision_count=2, completed_quantity=8, remark='corrected' WHERE report_ref=?",
             (report_ref,),
         )
-        assert conn.execute("SELECT revision FROM WorkbenchExecutionLedgerClock WHERE singleton=1").fetchone()[0] == clock_after_insert
+        assert (
+            conn.execute("SELECT next_report_no FROM WorkbenchExecutionLedgerClock WHERE singleton=1").fetchone()[0]
+            == next_no_before
+        )
 
         # 永久身份列不可变，且禁止删除
+        assert conn.execute(
+            "SELECT report_no_generated FROM WorkbenchProductionReports WHERE report_ref=?", (report_ref,)
+        ).fetchone()[0] == 0
         with pytest.raises(sqlite3.IntegrityError, match="execution report identity is immutable"):
             conn.execute("UPDATE WorkbenchProductionReports SET report_no='RPT-0002' WHERE report_ref=?", (report_ref,))
+        with pytest.raises(sqlite3.IntegrityError, match="execution report identity is immutable"):
+            conn.execute(
+                "UPDATE WorkbenchProductionReports SET report_no_generated=1 WHERE report_ref=?", (report_ref,)
+            )
         with pytest.raises(sqlite3.IntegrityError, match="execution ledger is append-only"):
             conn.execute("DELETE FROM WorkbenchProductionReports WHERE report_ref=?", (report_ref,))
 
@@ -520,21 +665,23 @@ def test_v49_inline_confirmations_lineage_flip_and_outsourcing_receipt_guards(tm
             "SELECT ref, revision FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key='10' AND active=1"
         ).fetchone()
         op_ref = conn.execute(
-            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key='20' AND active=1"
+            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key='20' AND active=1"
         ).fetchone()[0]
 
         # 单调前置 CHECK 约束
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("UPDATE Parts SET route_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'")
+            conn.execute("UPDATE Parts SET source_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'")
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("UPDATE Parts SET workflow_origin='managed', source_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'")
+            conn.execute(
+                "UPDATE Parts SET route_confirmed_at='2026-10-18T10:00:00Z', hours_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'"
+            )
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE PartOperations SET hours_confirmed_at='2026-10-18T10:00:00Z' WHERE id=10")
 
         # 纯确认列更新不升 WorkbenchEntityRefs.revision，但推进 WorkbenchSourceRevisions
         src_rev_before = conn.execute("SELECT revision FROM WorkbenchSourceRevisions WHERE source_key='parts'").fetchone()[0]
         conn.execute(
-            "UPDATE Parts SET workflow_origin='managed', route_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'"
+            "UPDATE Parts SET route_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'"
         )
         conn.execute(
             "UPDATE PartOperations SET source_confirmed_at='2026-10-18T10:01:00Z', hours_confirmed_at='2026-10-18T10:02:00Z' WHERE id=10"
@@ -559,5 +706,39 @@ def test_v49_inline_confirmations_lineage_flip_and_outsourcing_receipt_guards(tm
         assert conn.execute("SELECT instance_modified FROM WorkbenchTemplateLineageOrigins WHERE lineage_ref=?", (lineage_ref,)).fetchone()[0] == 1
         with pytest.raises(sqlite3.IntegrityError, match="template lineage is append-only"):
             conn.execute("UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=0 WHERE lineage_ref=?", (lineage_ref,))
+    finally:
+        conn.close()
+
+
+def test_schema_contract_checks_schema_version_ddl_and_rejects_unexpected_objects(tmp_path: Path) -> None:
+    """SchemaVersion 纳入唯一登记核对，且按 (type, name) 反向拒绝任何未声明的多余表、触发器、索引或视图。"""
+    from core.infrastructure.schema_registry import schema_contract_issues
+    from core.infrastructure.schema_structure import SchemaStructure
+
+    db_path = build_baseline_database(tmp_path)
+    conn = get_connection(str(db_path))
+    try:
+        assert schema_contract_issues(SchemaStructure(conn)) == []
+
+        # 1. 未声明的残留触发器被反向核查拒绝
+        conn.execute("CREATE TRIGGER stale_legacy_trigger AFTER INSERT ON Parts BEGIN SELECT 1; END")
+        assert "unexpected_schema_object: trigger:stale_legacy_trigger" in schema_contract_issues(SchemaStructure(conn))
+        conn.execute("DROP TRIGGER stale_legacy_trigger")
+
+        # 2. 未声明的多余表被拒绝
+        conn.execute("CREATE TABLE LegacyGhostTable (id INTEGER PRIMARY KEY)")
+        assert "unexpected_schema_object: table:LegacyGhostTable" in schema_contract_issues(SchemaStructure(conn))
+        conn.execute("DROP TABLE LegacyGhostTable")
+
+        # 3. SchemaVersion 表缺少 CHECK (id = 1) 约束时被 schema_registry 检出
+        conn.executescript(
+            """
+            CREATE TABLE SchemaVersion_bad (id INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+            INSERT INTO SchemaVersion_bad(id, version) SELECT id, version FROM SchemaVersion;
+            DROP TABLE SchemaVersion;
+            ALTER TABLE SchemaVersion_bad RENAME TO SchemaVersion;
+            """
+        )
+        assert "bad_schema_version: SchemaVersion" in schema_contract_issues(SchemaStructure(conn))
     finally:
         conn.close()

@@ -14,6 +14,10 @@ from data.repositories.material_repo import MaterialRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_material_query_repo import WorkbenchMaterialQueryRepository
 
+REFERENCED_UNIT_CHANGE_MESSAGE = (
+    "这条物料已经被批次的物料需求用到，不能直接修改计量单位。请先处理相关批次的物料需求，再修改单位。"
+)
+
 
 @dataclass
 class PreparedMaterialChange:
@@ -41,6 +45,38 @@ def material_action_policy(requirement_count: int) -> Tuple[List[str], Dict[str,
     return actions, capabilities, blocked_reasons
 
 
+def build_create_material_values(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """单一事实源：将已规范化的新建物料载荷装配为写入列字典（表单与文件导入共用）。"""
+    return {
+        "material_id": payload["business_code"],
+        "name": payload["label"],
+        "spec": None,
+        "unit": None,
+        "stock_qty": 0.0,
+        "status": "active",
+        "remark": None,
+        **payload["fields"],
+    }
+
+
+def resolve_material_update_changes(
+    payload: Dict[str, Any],
+    current_material: Dict[str, Any],
+) -> Dict[str, Any]:
+    """单一事实源：计算物料更新字段差异并执行被引用物料单位锁定校验（表单与文件导入共用）。"""
+    changes = dict(payload["fields"])
+    if "label" in payload:
+        changes["name"] = payload["label"]
+    changes = {key: value for key, value in changes.items() if current_material[key] != value}
+    if "unit" in changes and current_material["requirement_count"] > 0:
+        raise WorkbenchCommandRejected(
+            "constraint_conflict",
+            REFERENCED_UNIT_CHANGE_MESSAGE,
+            fields=("fields.unit",),
+        )
+    return changes
+
+
 class WorkbenchMaterialService:
     def __init__(self, conn, logger=None):
         self.conn = conn
@@ -59,19 +95,14 @@ class WorkbenchMaterialService:
             material = self._query.get_raw(code) if checked is None else checked["material"]
             if material is not None:
                 raise BusinessError(ErrorCode.DUPLICATE_ENTRY, f"物料“{code}”已存在")
-            values = {"material_id": code, "name": payload["label"], "spec": None, "unit": None,
-                      "stock_qty": 0.0, "status": "active", "remark": None, **payload["fields"]}
-            return PreparedMaterialChange(action, None, code, values)
+            return PreparedMaterialChange(action, None, code, build_create_material_values(payload))
         current = checked["identity"]
         if action == "delete":
             _, capabilities, blocked = material_action_policy(checked["material"]["requirement_count"])
             if not capabilities["material.delete"]:
                 raise WorkbenchCommandRejected(blocked[0]["code"], blocked[0]["message"])
             return PreparedMaterialChange(action, current, current.entity_key, {})
-        changes = dict(payload["fields"])
-        if "label" in payload:
-            changes["name"] = payload["label"]
-        changes = {key: value for key, value in changes.items() if checked["material"][key] != value}
+        changes = resolve_material_update_changes(payload, checked["material"])
         return PreparedMaterialChange(action, current, current.entity_key, changes)
 
     def apply_prepared_many(self, changes):
@@ -90,10 +121,7 @@ class WorkbenchMaterialService:
         outcomes = []
         for prepared in changes:
             if prepared.action == "create":
-                current = created_identities.get(prepared.business_code)
-                if current is None:
-                    raise RuntimeError("新增物料缺少永久引用，不能确认保存。")
-                outcomes.append(self._outcome("committed", current))
+                outcomes.append(self._outcome("committed", created_identities[prepared.business_code]))
             else:
                 result = "committed" if prepared.action == "delete" or prepared.values else "unchanged"
                 outcomes.append(self._outcome(result, prepared.identity))

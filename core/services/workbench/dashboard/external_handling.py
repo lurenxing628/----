@@ -3,7 +3,6 @@
 from core.models.workbench_dashboard import bounded
 from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 
-from .external_sources import subject
 from .policy import read_receipt_mappings
 
 
@@ -29,7 +28,7 @@ def _navigation(ref, current):
     ]
 
 
-def _observation(ref, captured, gap):
+def _observation(ref, captured, gap, scoped_source):
     header = captured["header"]
     source = _source(header)
     if gap:
@@ -62,15 +61,13 @@ def _observation(ref, captured, gap):
             ),
         }
         source["receipt"] = receipt
-        # Source identities and revisions already express this receipt's dependencies;
-        # the global plan clock must not expire it when another source changes.
-        scoped = captured["admitted_source"].to_scoped_source()
+        # Source identities and revisions already express this receipt's dependencies.
         source_revision = {
             "latest_fact_ref": captured["latest"]["fact_ref"],
-            **scoped,
+            **scoped_source,
         }
-    label = subject(header["origin"]["batch"]["business_code"], "外协原登记")
-    operations = " / ".join(subject(row["business_code"], "外协工序") for row in header["origin"]["operations"])
+    label = header["origin"]["batch"]["business_code"]
+    operations = " / ".join(row["business_code"] for row in header["origin"]["operations"])
     return {
         "category": "external",
         "anchor_ref": ref,
@@ -89,10 +86,12 @@ def handling_counts(rows):
 
 
 def project_external_item(item_ref, outsourcing_ref, entry, gap_row, saved):
-    awaiting = not gap_row and entry["receipt"]["source_state"] == "current" and entry["receipt"]["awaiting_return"]
+    # 没有缺口的登记就是这次核对过来源的当前登记。
+    awaiting = not gap_row and entry["receipt"]["awaiting_return"]
     if not (awaiting or saved):
         return None
-    return dict(_observation(outsourcing_ref, entry, gap_row), item_ref=item_ref)
+    scoped = None if gap_row else entry["registered"].scoped_source()
+    return dict(_observation(outsourcing_ref, entry, gap_row, scoped), item_ref=item_ref)
 
 
 class DashboardExternalHandling:

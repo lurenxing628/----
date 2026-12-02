@@ -1,21 +1,17 @@
 """Immutable template lineage origins and O(1) one-way instance modification flags."""
 
-from core.infrastructure.workbench_metadata_schema import canonical_sql
 from core.models.enums import flag_check
-
-from .schema_structure import SchemaStructure
 
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 _MODIFIED_OPERATION_COLUMNS = (
-    "piece_id", "seq", "op_type_id", "op_type_name", "source",
-    "supplier_id", "setup_hours", "unit_hours", "ext_days", "batch_id",
+    "supplier_id", "setup_hours", "unit_hours", "ext_days",
 )
 
 
 def _source_triggers():
     current_ref = (
         "(SELECT ref FROM WorkbenchPlanSourceRefs"
-        " WHERE kind='operation' AND active=1 AND source_key=CAST(OLD.id AS TEXT))"
+        " WHERE active=1 AND source_key=CAST(OLD.id AS TEXT))"
     )
     changed = " OR ".join(f"OLD.{key} IS NOT NEW.{key}" for key in _MODIFIED_OPERATION_COLUMNS)
     return {
@@ -27,11 +23,11 @@ def _source_triggers():
         ),
         "wb_lineage_batch_change": (
             "CREATE TRIGGER wb_lineage_batch_change AFTER UPDATE ON Batches "
-            "WHEN OLD.part_no IS NOT NEW.part_no OR OLD.quantity IS NOT NEW.quantity BEGIN "
+            "WHEN OLD.quantity IS NOT NEW.quantity BEGIN "
             "UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=1 "
             "WHERE instance_modified=0 AND operation_ref IN ("
             "SELECT r.ref FROM BatchOperations o JOIN WorkbenchPlanSourceRefs r "
-            "ON r.kind='operation' AND r.active=1 AND r.source_key=CAST(o.id AS TEXT) "
+            "ON r.active=1 AND r.source_key=CAST(o.id AS TEXT) "
             "WHERE o.batch_id=NEW.batch_id); END"
         ),
     }
@@ -69,21 +65,4 @@ def template_lineage_objects():
         "CREATE TRIGGER wb_lineage_origin_no_delete BEFORE DELETE ON WorkbenchTemplateLineageOrigins "
         "BEGIN SELECT RAISE(ABORT,'template lineage is append-only'); END"
     )
-    objects["wb_lineage_origin_birth"] = """CREATE TRIGGER wb_lineage_origin_birth BEFORE INSERT ON WorkbenchTemplateLineageOrigins BEGIN
-        SELECT CASE WHEN NEW.instance_modified != 0 OR NOT EXISTS (
-            SELECT 1 FROM WorkbenchPlanSourceRefs r
-            WHERE r.ref=NEW.operation_ref AND r.kind='operation' AND r.active=1
-        ) THEN RAISE(ABORT,'template lineage requires a new instance birth') END;
-        SELECT CASE WHEN EXISTS (
-            SELECT 1 FROM WorkbenchTemplateLineageOrigins
-            WHERE operation_ref=NEW.operation_ref OR lineage_ref=NEW.lineage_ref
-        ) THEN RAISE(ABORT,'template lineage cannot be rebound') END;
-    END"""
     return objects
-
-
-def template_lineage_contract_issues(structure: SchemaStructure):
-    actual = structure.sql
-    return [("missing_template_lineage:" if name not in actual else "invalid_template_lineage:") + name
-            for name, sql in template_lineage_objects().items()
-            if name not in actual or canonical_sql(actual[name]) != canonical_sql(sql)]

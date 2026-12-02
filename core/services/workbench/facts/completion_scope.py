@@ -3,7 +3,7 @@
 from collections import defaultdict
 from typing import Any, Dict, Mapping, Optional, Sequence
 
-from core.models.enums import DeliveryCompletionState
+from core.models.enums import DeliveryCompletionState, OperationRequirementRole
 
 from .candidate_tasks import operation_sequence_order
 from .preparation_projection import preparation_summary
@@ -27,7 +27,13 @@ def _scope_state(items, *, available):
 
 
 def _pending_operations(work_items, batch_refs, *, available):
-    pending = [row for row in work_items if available and not row["arranged"] and row["batch_ref"] in batch_refs]
+    pending = [
+        row for row in work_items
+        if available
+        and not row["arranged"]
+        and row["allocation_state"] != OperationRequirementRole.COMPLETED.value
+        and row["batch_ref"] in batch_refs
+    ]
     pending.sort(key=lambda row: (row["batch_ref"], *operation_sequence_order(row)))
     return pending
 
@@ -55,11 +61,18 @@ def project_completion_summary(
     unresolved without a known missing operation stays in ``unknown_batch_refs``.
     """
     by_batch = {row["batch_ref"]: row for row in delivery_items}
-    complete = sorted(ref for ref, row in by_batch.items() if available and row["schedule_complete"])
+    complete = sorted(
+        ref
+        for ref, row in by_batch.items()
+        if available and row["schedule_complete"] and row["delivery_source"] != "closed_out_actual"
+    )
+    closed_out = sorted(
+        ref for ref, row in by_batch.items() if available and row["delivery_source"] == "closed_out_actual"
+    )
     deferred = sorted(ref for ref, row in by_batch.items() if available and row["completion_state"] == DeliveryCompletionState.DEFERRED.value)
     ordinary = sorted(ref for ref, row in by_batch.items() if available and row["completion_state"] == DeliveryCompletionState.INCOMPLETE.value)
     unknown = sorted(ref for ref, row in by_batch.items() if not available or row["completion_state"] == DeliveryCompletionState.UNKNOWN.value)
-    incomplete = sorted(set(by_batch) - set(complete))
+    incomplete = sorted(set(by_batch) - set(complete) - set(closed_out))
     pending = _pending_operations(work_items, by_batch, available=available)
     unplanned_refs = [row["operation_ref"] for row in pending if row["allocation_state"] != "deferred"]
     deferred_refs = [row["operation_ref"] for row in pending if row["allocation_state"] == "deferred"]
@@ -78,7 +91,8 @@ def project_completion_summary(
                         "metrics": preparation_summary(rows, available=available)["metrics"],
                         "reasons": _remaining_reasons(rows)})
     result = {"state": _scope_state(delivery_items, available=available), "source_available": available,
-              "complete_batch_refs": complete, "incomplete_batch_refs": incomplete, "ordinary_incomplete_batch_refs": ordinary,
+              "complete_batch_refs": complete, "closed_out_batch_refs": closed_out,
+              "incomplete_batch_refs": incomplete, "ordinary_incomplete_batch_refs": ordinary,
               "deferred_batch_refs": deferred, "unknown_batch_refs": unknown,
               "unplanned_operation_refs": sorted(unplanned_refs), "deferred_operation_refs": sorted(deferred_refs),
               "remaining_batches": batches, "remaining_work": preparation_summary(pending, available=available)}

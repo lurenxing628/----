@@ -18,14 +18,14 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, NoReturn, Opt
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.schedule_point_evidence import point_seed_valid
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult, ScheduleSummary
-from core.algorithm_runtime.checkpoint_inputs import input_record, input_value
+from core.algorithm_runtime.checkpoint_inputs import input_value
 from core.algorithm_runtime.run_state import ScheduleRunState
 from core.algorithm_runtime.seed_results import seed_external_group_key, seed_resource_segments
 from core.errors import ValidationError
 
 CHECKPOINT_FIELD = "decode_checkpoint"
 _PROGRESS_SETS = ("completed_or_fixed_op_ids", "blocked_op_ids", "ready_op_ids")
-_STATIC_CONTEXT_KEYS = ("enabled", "schedulable_op_ids", "fixed_op_ids",
+_STATIC_CONTEXT_KEYS = ("schedulable_op_ids", "fixed_op_ids",
                         "predecessor_op_ids_by_op_id", "successor_op_ids_by_op_id", "sort_key_by_op_id",
                         "piece_scope", "score_enabled")
 
@@ -200,15 +200,16 @@ def decode_input_signature(*, operations: Sequence[OpForScheduleAlgo], batch_ord
                            warnings: Sequence[str], prepared_inputs: Any) -> Tuple[Any, ...]:
     """Frozen decode inputs, except the graph priority keys a checkpoint reuse may change.
 
-    Batches, downtimes, seeds and the calendar are fixed by ``prepared_inputs`` and encoded once there. The resource
-    pool is encoded by content once per pool object (``ResourcePool.fingerprint``): the run's pool is encoded once,
-    a new pool with the same content resumes, a pool with any different pair rank does not.
+    Batches, downtimes, seeds, outside occupancy and the calendar are fixed by ``prepared_inputs`` and encoded once
+    there. The resource pool is encoded by content once per pool object (``ResourcePool.fingerprint``): the run's
+    pool is encoded once, a new pool with the same content resumes, a pool with any different pair rank does not.
     """
     fixed = prepared_inputs.checkpoint_fixed_parts()
     operation_parts = fixed["operations"]
-    encoded_operations = tuple(operation_parts[id(op)] if id(op) in operation_parts
-                               else input_record(op, field="operations") for op in operations)
-    context_key = (graph_ready_context is not None, bool(graph_ready_context and graph_ready_context.get("score_enabled")))
+    encoded_operations = tuple(operation_parts[id(op)] for op in operations)
+    # A decode's graph context always carries its request's score switch (shared_decode builds it).
+    context_key = (graph_ready_context is not None,
+                   graph_ready_context is not None and graph_ready_context["score_enabled"])
     if context_key not in fixed["contexts"]:
         fixed["contexts"][context_key] = _context_signature(graph_ready_context)
     parts: List[Any] = [
@@ -224,6 +225,7 @@ def decode_input_signature(*, operations: Sequence[OpForScheduleAlgo], batch_ord
         fixed["contexts"][context_key],
         readiness_gate_enabled,
         prepared_inputs.checkpoint_calendar_component(), tuple(warnings),
+        fixed["outside"],
     ]
     return tuple(parts)
 

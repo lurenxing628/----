@@ -7,6 +7,7 @@ from flask import g, request
 from core.models.workbench_calibration import DUPLICATE_FILTER_MESSAGE, CalibrationQuery
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench import messages
+from core.services.workbench.calibration.facts import evaluate_calibration
 from core.services.workbench.calibration.service import WorkbenchCalibrationService, filtered_suggestions
 from core.services.workbench.calibration.table import facet_data, validate_facet
 from core.shared.key_sets import keys_conform
@@ -14,7 +15,15 @@ from core.shared.strict_json import load_strict_json
 from web.api_responses import query_success
 
 from .api_responses import api_endpoint
-from .read_context import bind_read_snapshot, current_snapshot_time, page_integer, resolve_read_snapshot
+from .read_budget import PLAN_READ_SLOTS
+from .read_context import (
+    current_snapshot_time,
+    fact_value,
+    issue_read_facts,
+    page_integer,
+    rebind_read_snapshot,
+    resolve_read_snapshot,
+)
 from .request_json import rejecter, single_value_arguments
 
 
@@ -52,20 +61,25 @@ def calibration_facets(column, selection=False):
     binding = resolve_read_snapshot(token) if token is not None else None
     service = WorkbenchCalibrationService(g.db)
     bound = {"kind": "calibration_table_facets", "scope": query.scope(), "column": column, "query": search, "size": size}
-    with service.read_snapshot() as ledger_scope:
-        effective_as_of = binding.as_of_time if binding is not None else current_snapshot_time()
-        facts = service.read(
-            ledger_scope,
-            query,
-            as_of=effective_as_of,
-            bind_snapshot=lambda content: bind_read_snapshot(
-                bound, content, token, as_of=effective_as_of, binding=binding
-            ),
-        )
-    cell_cache = {}
-    rows = filtered_suggestions(facts["rows"], query, cell_cache=cell_cache, sort=False)
-    data = facet_data(rows, column, search, number, size, selection=selection, cell_cache=cell_cache)
-    return query_success(data, facts["snapshot"])
+    with PLAN_READ_SLOTS.slot():
+        with service.read_snapshot():
+            if binding is not None:
+                effective_as_of = binding.as_of_time
+                snapshot, read = service.read_bound(
+                    query, bind_snapshot=lambda content: rebind_read_snapshot(bound, content, token, binding=binding)
+                )
+            else:
+                effective_as_of = current_snapshot_time()
+                content = service.source_content()
+                read = service.read(query)
+        # 读事务已释放：样本评估和列筛选计数只在内存里用已读出的事实做，仍占着读额度。
+        cell_cache = {}
+        facts = evaluate_calibration(read, as_of=effective_as_of)
+        rows = filtered_suggestions(facts["rows"], query, cell_cache=cell_cache, sort=False)
+        data = facet_data(rows, column, search, number, size, selection=selection, cell_cache=cell_cache)
+        if binding is None:
+            snapshot = issue_read_facts(bound, fact_value(content), as_of=effective_as_of)
+    return query_success(data, snapshot)
 
 
 def register_calibration_table_routes(bp):

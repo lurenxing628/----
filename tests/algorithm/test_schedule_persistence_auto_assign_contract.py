@@ -10,6 +10,7 @@ import pytest
 
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.types import ScheduleResult
+from core.algorithms.greedy.auto_assign import fixed_resource_inputs, prepare_resource_candidates
 from core.errors import ValidationError
 from core.models.batch_operation import BatchOperation
 from core.services.scheduler.run.schedule_payload_contract import (
@@ -179,10 +180,10 @@ def _seed_common(conn: sqlite3.Connection, rows: Iterable[tuple]) -> None:
     conn.execute("INSERT INTO Parts (part_no, part_name, route_parsed) VALUES (?, ?, ?)", ("P001", "part", "yes"))
     conn.execute(
         """
-        INSERT INTO Batches (batch_id, part_no, part_name, quantity, due_date, priority, ready_status, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO Batches (batch_id, part_no, part_name, quantity, due_date, priority, ready_status)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        ("B001", "P001", "part", 1, "2026-01-10", "normal", "yes", "pending"),
+        ("B001", "P001", "part", 1, "2026-01-10", "normal", "yes"),
     )
     for machine_id in ("MC_A", "MC_B", "MC_C", "MC_D", "MC_KEEP"):
         conn.execute(
@@ -197,8 +198,8 @@ def _seed_common(conn: sqlite3.Connection, rows: Iterable[tuple]) -> None:
     conn.executemany(
         """
         INSERT INTO BatchOperations
-        (id, op_code, batch_id, piece_id, seq, op_type_id, op_type_name, source, machine_id, operator_id, supplier_id, setup_hours, unit_hours, ext_days, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, op_code, batch_id, piece_id, seq, op_type_id, op_type_name, source, machine_id, operator_id, supplier_id, setup_hours, unit_hours, ext_days)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
             (
@@ -216,7 +217,6 @@ def _seed_common(conn: sqlite3.Connection, rows: Iterable[tuple]) -> None:
                 1.0,
                 0.0,
                 None,
-                "pending",
             )
             for op_id, source, _label, machine_id, operator_id in rows
         ],
@@ -257,10 +257,10 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
 
     from core.algorithm_contracts.ordering import clean_resource_id
     from core.algorithm_contracts.schedule_point_evidence import SchedulePointEvidence
-    from core.algorithms.greedy.auto_assign import prepare_resource_candidates
     from core.errors import AppError
     from core.models.operation_execution_scope import EXECUTION_STATUS_COMPLETED
     from core.models.workbench_run_compute import CandidateRunInputError
+    from core.services.execution.ledger_reader import AdmittedExecutionProjections
     from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
     from core.services.scheduler.graph.analysis_service import ScheduleGraphAnalysisService
     from core.services.scheduler.graph.id_policy import display_id, make_machine_node_id
@@ -281,39 +281,37 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
     from tests._support.algo_operations import make_algo_op, make_batch
     from tests._support.schedule_decode import prepared_metrics
 
-    # 1. clean_resource_id / id_policy / OperationGraphNode / 点事件见证均保留 " M1 " 且将纯空白视作未分配
-    assert clean_resource_id(" M1 ") == " M1 "
+    # 1. clean_resource_id 自身契约，以及 id_policy / 点事件见证对内部空格编号 "M 1" 与未分配 None 的处理
+    assert clean_resource_id("M 1") == "M 1"
     assert clean_resource_id("M1") == "M1"
-    assert clean_resource_id("   ") == ""
     assert clean_resource_id(None) == ""
-    assert clean_resource_id(" M1 ") != clean_resource_id("M1")
-    assert clean_resource_id(None) == clean_resource_id("   ")
+    assert clean_resource_id("M 1") != clean_resource_id("M1")
 
-    node_id = make_machine_node_id(" M1 ")
-    assert node_id == "machine: M1 "
-    assert display_id(node_id) == " M1 "
+    node_id = make_machine_node_id("M 1")
+    assert node_id == "machine:M 1"
+    assert display_id(node_id) == "M 1"
 
     at = _make_dt(0)
     point_evidence = SchedulePointEvidence(
         op_id=1,
-        machine_id=" M1 ",
-        operator_id=" O1 ",
+        machine_id="M 1",
+        operator_id="O 1",
         at=at,
         setup_hours=0.0,
         unit_hours=0.0,
         quantity=1,
     )
-    padded_row = arrangement_row(
+    spaced_row = arrangement_row(
         {
             "op_id": 1,
-            "machine_id": " M1 ",
-            "operator_id": " O1 ",
+            "machine_id": "M 1",
+            "operator_id": "O 1",
             "start_time": at,
             "end_time": at,
             "source": "internal",
         }
     )
-    trimmed_row = arrangement_row(
+    compact_row = arrangement_row(
         {
             "op_id": 1,
             "machine_id": "M1",
@@ -323,8 +321,8 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
             "source": "internal",
         }
     )
-    assert point_evidence.matches(padded_row)
-    assert not point_evidence.matches(trimmed_row)
+    assert point_evidence.matches(spaced_row)
+    assert not point_evidence.matches(compact_row)
 
     class _PointCalendar:
         def adjust_to_working_time(self, dt: datetime, priority=None, operator_id=None) -> datetime:
@@ -341,8 +339,8 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         setup_hours=0.0,
         unit_hours=0.0,
         quantity=1,
-        machine_id=" M1 ",
-        operator_id=" O1 ",
+        machine_id="M 1",
+        operator_id="O 1",
         priority="normal",
         start=at,
     ) == (at, at)
@@ -352,13 +350,13 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
             setup_hours=0.0,
             unit_hours=0.0,
             quantity=1,
-            machine_id="   ",
-            operator_id=" O1 ",
+            machine_id=None,
+            operator_id="O 1",
             priority="normal",
             start=at,
         )
 
-    # 2. 完工种子、冻结种子合并与持久化守卫不允许 " M1 " 漂移到 "M1"
+    # 2. 完工种子、冻结种子合并与持久化守卫不允许 "M 1" / "O 1" 漂移到 "M1" / "O1"
     op = make_batch_operation(id=1, op_code="B001_01", batch_id="B001", seq=1, source="internal")
     fact = ExecutionFact(
         op_id=1,
@@ -366,27 +364,26 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         actual_status=EXECUTION_STATUS_COMPLETED,
         actual_start_time=_make_dt(0),
         actual_end_time=_make_dt(1),
-        actual_machine_id=" M1 ",
-        actual_operator_id=" O1 ",
+        actual_machine_id="M 1",
+        actual_operator_id="O 1",
         ledger_operation_ref="op-ref-1",
         ledger_execution_state="complete",
-        execution_effective_intervals=((_make_dt(0), _make_dt(1)),),
         target_quantity=1,
     )
-    guardrail_facts = SimpleNamespace(resource_execution={1: ({1: fact}, {1: {"op_id": 1}}, "snap-1")})
+    guardrail_facts = SimpleNamespace(resource_execution={1: ({1: fact}, "snap-1")})
     _, completed_ids, seeds, _ = build_execution_guardrails_from_projections(
         [op],
         prev_version=1,
-        execution_projections=[],
+        execution_projections=AdmittedExecutionProjections(by_ref={}, plan_identity=None),
         facts=guardrail_facts,
+        guarded_op_ids={1},
     )
     assert completed_ids == {1} and len(seeds) == 1
     seed = seeds[0]
-    assert (seed["machine_id"], seed["operator_id"]) == (" M1 ", " O1 ")
+    assert (seed["machine_id"], seed["operator_id"]) == ("M 1", "O 1")
 
     with pytest.raises(AppError) as conflict_exc:
         prepare_runtime_seeds(
-            run_label="排产",
             operations=[op],
             algo_ops=[make_algo_op(id=1, op_code="B001_01", batch_id="B001", seq=1)],
             frozen_op_ids={1},
@@ -426,40 +423,42 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         )
     assert guard_exc.value.code == "protected_seed_changed"
 
-    # 3. 图指标、二分图设备匹配与评估指标中 " M1 " 与 "M1" 计为 2 台不同设备
+    # 3. 图指标、二分图设备匹配与评估指标中 "M 1" 与 "M1" 计为 2 台不同设备
     graph_nodes = [
         OperationGraphNode(
             node_id="op:1",
+            op_id=1,
             batch_id="B001",
             op_code="B001_01",
             seq=1,
             duration_minutes=60,
-            machine_id=" M1 ",
-            candidate_machine_ids=(" M1 ", "M1"),
+            machine_id="M 1",
+            candidate_machine_ids=("M 1", "M1"),
         ),
         OperationGraphNode(
             node_id="op:2",
+            op_id=2,
             batch_id="B002",
             op_code="B002_01",
             seq=1,
             duration_minutes=60,
             machine_id="M1",
-            candidate_machine_ids=(" M1 ", "M1"),
+            candidate_machine_ids=("M 1", "M1"),
         ),
     ]
-    assert graph_nodes[0].candidate_machine_ids == (" M1 ", "M1")
+    assert graph_nodes[0].candidate_machine_ids == ("M 1", "M1")
     matching = summarize_operation_machine_matching(graph_nodes)
     assert matching.machine_count == 2
     assert matching.matched_operation_count == 2
-    assert {item.machine_id for item in matching.matches} == {" M1 ", "M1"}
+    assert {item.machine_id for item in matching.matches} == {"M 1", "M1"}
 
-    graph_summary = ScheduleGraphAnalysisService().analyze_precedence(graph_nodes, [])
-    # 两道 60 分钟工序共享 2 台候选设备 (" M1 ", "M1")，每台分摊 60 分钟 = 1.0h，折扣 sqrt(2)
+    graph_summary = ScheduleGraphAnalysisService().analyze_precedence(graph_nodes, [], metrics_mode="full")
+    # 两道 60 分钟工序共享 2 台候选设备 ("M 1", "M1")，每台分摊 60 分钟 = 1.0h，折扣 sqrt(2)
     assert graph_summary.node_metrics["op:1"]["bottleneck_machine_score"] == round(1.0 / (2.0 ** 0.5), 6)
 
     eval_metrics = prepared_metrics(
         [
-            _result(1, machine_id=" M1 ", operator_id=" O1 ", start_offset=0, end_offset=1),
+            _result(1, machine_id="M 1", operator_id="O 1", start_offset=0, end_offset=1),
             _result(2, machine_id="M1", operator_id="O1", start_offset=0, end_offset=1),
         ],
         {"B001": make_batch(batch_id="B001", due_date="2026-01-02")},
@@ -473,7 +472,7 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
     assert eval_metrics.machine_used_count == 2
     assert eval_metrics.operator_used_count == 2
 
-    # 4. 资源池构建、资格过滤与邻域备选动作均忽略纯空白 '   ' 并原样保留 ' M1 '
+    # 4. 资源池构建、资格过滤与邻域备选动作原样保留含内部空格的 'M 1'
     open_op = make_algo_op(
         id=10,
         op_code="B001_10",
@@ -485,20 +484,20 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         machine_id=None,
         operator_id=None,
     )
-    # 库里的资源编号是主键或 NOT NULL 外键，写入口已拒绝空编号；这里只锁带空格的 " M1 " 与裁剪后的同名编号不混。
+    # 库里的资源编号是主键或 NOT NULL 外键，写入口与 DDL 已拒绝空编号及首尾空格；这里锁含内部空格的 "M 1" 全链路原样保留。
     resource_facts = CapturedResourceFacts(
         {
             "Machines": [
-                {"machine_id": " M1 ", "name": "PaddedM", "category": None, "status": "active", "remark": None, "team_id": None, "created_at": None, "updated_at": None},
+                {"machine_id": "M 1", "name": "SpacedM", "category": None, "status": "active", "remark": None, "team_id": None, "created_at": None, "updated_at": None},
             ],
-            "MachineOpTypes": [{"machine_id": " M1 ", "op_type_id": "OT_A"}],
+            "MachineOpTypes": [{"machine_id": "M 1", "op_type_id": "OT_A"}],
             "Operators": [
                 {"operator_id": "O1", "name": "Op1", "status": "active", "remark": None, "team_id": None},
                 {"operator_id": "O2", "name": "Op2", "status": "active", "remark": None, "team_id": None},
             ],
             "OperatorMachine": [
-                {"operator_id": "O1", "machine_id": " M1 ", "skill_level": "expert", "is_primary": "yes"},
-                {"operator_id": "O2", "machine_id": " M1 ", "skill_level": "normal", "is_primary": "no"},
+                {"operator_id": "O1", "machine_id": "M 1", "skill_level": "expert", "is_primary": "yes"},
+                {"operator_id": "O2", "machine_id": "M 1", "skill_level": "normal", "is_primary": "no"},
             ],
             "WorkbenchOperatorProfiles": [
                 {"operator_id": "O1", "skills_declared": 1},
@@ -517,14 +516,14 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         resource_facts=resource_facts,
     )
     assert pool.enabled
-    assert pool.machines_by_op_type["OT_A"] == (" M1 ",)
-    assert pool.operators_by_machine == {" M1 ": ("O1", "O2")}
-    assert prepare_resource_candidates(open_op, pool).pairs == ((" M1 ", "O1"), (" M1 ", "O2"))
+    assert pool.machines_by_op_type["OT_A"] == ("M 1",)
+    assert pool.operators_by_machine == {"M 1": ("O1", "O2")}
+    assert prepare_resource_candidates(fixed_resource_inputs(open_op), pool).pairs == (("M 1", "O1"), ("M 1", "O2"))
 
     picked = pick_resource_pair(pool)
-    assert picked is not None and picked[:2] == ("O2", " M1 ")
+    assert picked is not None and picked[:2] == ("O2", "M 1")
     move = resource_alternative_move(["B001"], pool)
-    assert move.resource_pair_rank == {("O2", " M1 "): -1}
+    assert move.resource_pair_rank == {("O2", "M 1"): -1}
 
 
 def test_canonical_batch_identities_flow_through_prepare_decode_evaluate_and_due_risk() -> None:
@@ -644,11 +643,16 @@ def test_sgs_window_blocked_auto_assign_reuses_scoring_verdict_without_second_pr
     from datetime import date
 
     from core.algorithm_runtime.auto_assign_contract import AUTO_ASSIGN_REASON_WINDOW_BLOCKED
+    from core.algorithm_runtime.seed_results import with_seed_external_group_metadata
     from core.algorithms.greedy import run_context as run_context_module
     from core.algorithms.greedy.scheduler import GreedyScheduler
     from tests._support.algo_operations import make_algo_op, make_batch
     from tests._support.optimizer_graph_ready_benchmark import ContinuousCalendar
-    from tests._support.schedule_decode import config_snapshot, production_decode
+    from tests._support.schedule_decode import (
+        config_snapshot,
+        decode_in_session,
+        production_decode_in_session,
+    )
 
     calls: List[tuple] = []
     original_attempt = run_context_module.auto_assign_internal_resources_attempt
@@ -673,9 +677,9 @@ def test_sgs_window_blocked_auto_assign_reuses_scoring_verdict_without_second_pr
     operations = [
         make_algo_op(
             id=1,
-            op_code="B_OK_01",
+            op_code="B_OK_02",
             batch_id="B_OK",
-            seq=1,
+            seq=2,
             source="internal",
             machine_id=None,
             operator_id=None,
@@ -702,7 +706,7 @@ def test_sgs_window_blocked_auto_assign_reuses_scoring_verdict_without_second_pr
         ContinuousCalendar(),
         config_snapshot(auto_assign_enabled="yes", dispatch_mode="sgs"),
     )
-    decoded = production_decode(
+    session, decoded = production_decode_in_session(
         scheduler,
         operations=operations,
         batches=batches,
@@ -728,9 +732,44 @@ def test_sgs_window_blocked_auto_assign_reuses_scoring_verdict_without_second_pr
     ]
     # 每道候选仅在 SGS 评分期探测 1 次；正式放置直接消费评分结论，不再跑 probe_only=False 的二次探测。
     assert sorted(calls) == [(1, True), (2, True)]
-    assert scheduler.last_algo_stats["fallback_counts"] == {
+    expected_counts = {
         "internal_auto_assign_attempt_count": 2,
         "internal_auto_assign_success_count": 1,
         "auto_assign_window_blocked_count": 1,
         "internal_auto_assign_failed_count": 1,
     }
+    assert decoded.fallback_counts == expected_counts
+    assert session.native_preparation.fallback_counts == {}
+    second = decode_in_session(session, dispatch_mode="sgs", dispatch_rule="cr")
+    assert second.fallback_counts == expected_counts
+
+    ext_seed = with_seed_external_group_metadata(
+        make_schedule_result(
+            op_id=99,
+            op_code="B_OK_01",
+            batch_id="B_OK",
+            seq=1,
+            machine_id=None,
+            operator_id=None,
+            start_time=datetime(2026, 1, 1, 8, 0, 0),
+            end_time=datetime(2026, 1, 2, 8, 0, 0),
+            source="external",
+            op_type_name="EXT",
+        ),
+        {"batch_id": "B_OK", "ext_group_id": "EXT_G1"},
+    )
+    seeded_session, seeded_first = production_decode_in_session(
+        scheduler,
+        operations=operations,
+        batches=batches,
+        seed_results=[ext_seed],
+        start_dt=datetime(2026, 1, 2, 8, 0, 0),
+        end_date=date(2026, 1, 2),
+        dispatch_mode="sgs",
+        dispatch_rule="slack",
+        resource_pool=pool,
+    )
+    seeded_second = decode_in_session(seeded_session, dispatch_mode="sgs", dispatch_rule="cr")
+    assert seeded_session.native_preparation.fallback_counts == {"seed_external_group_cache_rebuilt_count": 1}
+    assert seeded_first.fallback_counts == {"seed_external_group_cache_rebuilt_count": 1, **expected_counts}
+    assert seeded_second.fallback_counts == seeded_first.fallback_counts

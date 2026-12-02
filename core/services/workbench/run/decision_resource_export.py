@@ -2,23 +2,32 @@
 
 from typing import Any, List
 
+from core.models.workbench_resource_file import DISPLAY_NAMES
+from core.models.workbench_terms import (
+    ACTUAL_WORK_STATE_LABELS,
+    DECISION_GRAIN_LABELS,
+    RESOURCE_STATE_LABELS,
+    RESOURCE_VIEW_LABELS,
+)
 from core.services.workbench.facts.candidate_tasks import operation_labels
+from core.services.workbench.facts.export_cells import boolean_text, local_time_text
+from core.services.workbench.facts.table_cells import percent_number
 
-from .decision_export_cells import baseline_ref, boolean_text
+from .decision_export_cells import STATE_LABELS, baseline_ref, issue_text
 
 RESOURCE_MEASURES = (
     ("available_hours", "可排总时长（小时）", False),
     ("occupied_hours", "班内已占（小时）", False),
     ("summed_load_hours", "班内工序区间累加（小时）", False),
     ("outside_calendar_hours", "安排跨度跨非工作时段（小时）", False),
-    ("overlap_hours", "班内重复计时（小时）", False),
+    ("overlap_hours", "班内排程冲突（小时）", False),
     ("utilization_ratio", "占用比例（%）", True),
     ("demand_ratio", "工序累加时长与可排时长之比（%）", True),
     ("peak_utilization", "时段占用比例（%）", True),
     ("span_occupied_hours", "保留安排跨度合计（小时）", False),
     ("span_summed_hours", "保留工序跨度累加（小时）", False),
-    ("span_overlap_hours", "保留安排重复计时（小时）", False),
-    ("overlap_span_hours", "保留安排重叠时段（小时）", False),
+    ("span_overlap_hours", "保留安排排程冲突额外负荷（小时）", False),
+    ("overlap_span_hours", "排程冲突覆盖时长（小时）", False),
 )
 _COMMON = ("排产编号", "查看基准永久编号", "所选方案编号", "资源永久编号", "资源类型", "资源名称", "资源视角", "范围起点（含）", "范围终点（不含）",
            "资源粒度", "高负荷阈值（%）", "筛选时段起点（含）", "筛选时段终点（不含）", "资源指标版本")
@@ -43,81 +52,80 @@ _COVERAGE_KINDS = (("missing_formal_operation_refs", "缺失正式"), ("unplanne
                    ("deferred_operation_refs", "缺料未安排"))
 
 
-def _issues(items):
-    return "；".join(item["message"] for item in items) or None
-
-
 def _scope(data, resource):
+    """``data`` is one ``resource_export_document``."""
     scope = data["scope"]
     filters = data["filters"]
-    pressure = data.get("pressure_scope") or data.get("display_scope") or {"start": scope["range_start"], "end": scope["range_end"]}
+    period = data["filter_scope"]
     return [data["run_ref"], baseline_ref(data["baseline"]), data["candidate"]["candidate_ref"], resource["ref"],
-            "设备" if resource["kind"] == "machine" else "人员", resource["label"],
-            "本次所选批次" if scope["resource_view"] == "selected_batches" else "方案全部安排", scope["range_start"], scope["range_end"],
-            {"hour": "小时", "day": "天", "shift": "真实可排班段", "week": "周"}[filters["grain"]], filters["pressure_threshold"] * 100,
-            pressure["start"], pressure["end"], data["metric_version"]]
+            DISPLAY_NAMES[resource["kind"]], resource["label"],
+            RESOURCE_VIEW_LABELS[scope["resource_view"]], local_time_text(scope["range_start"]), local_time_text(scope["range_end"]),
+            DECISION_GRAIN_LABELS[filters["grain"]], percent_number(filters["pressure_threshold"]),
+            local_time_text(period["start"]), local_time_text(period["end"]), data["metric_version"]]
 
 
 def _measure_values(before, after, deltas):
     values = []
     for field, _label, ratio in RESOURCE_MEASURES:
-        for value in (before.get(field), after.get(field), deltas.get(field)):
-            values.append(value * 100 if ratio and value is not None else value)
+        for value in (before[field], after[field], deltas[field]):
+            values.append(percent_number(value) if ratio and value is not None else value)
     return values
 
 
 def _state_values(before, after):
-    names = {"complete": "完整", "partial": "部分", "unavailable": "缺少资料", "not_applicable": "范围无适用对象"}
-    values: List[Any] = [names[before["state"]], names[after["state"]]]
+    values: List[Any] = [RESOURCE_STATE_LABELS[side["state"]] for side in (before, after)]
     for field in ("high_pressure", "zero_capacity_task", "conflict"):
         values.extend(boolean_text(side[field]) for side in (before, after))
     for field in ("unknown_days", "zero_capacity_days", "task_count", "operation_count", "known_available_hours", "known_occupied_hours", "known_summed_load_hours"):
         values.extend(side[field] for side in (before, after))
-    values += [_issues(before["issues"]), _issues(after["issues"])]
-    for field in ("high_pressure_period_count", "demand_overload_period_count", "calendar_state", "actual_work_state"):
-        values.extend(side.get(field) for side in (before, after))
-    values += [side["zero_capacity_reason"]["message"] if side.get("zero_capacity_reason") else None for side in (before, after)]
-    return values + ["保留安排跨度与非工作窗口的交集", "归档可排窗口内不同永久工序的安排重叠"]
+    values += [issue_text(side["issues"]) for side in (before, after)]
+    for field in ("high_pressure_period_count", "demand_overload_period_count"):
+        values.extend(side[field] for side in (before, after))
+    values += [STATE_LABELS[side["calendar_state"]] for side in (before, after)]
+    values += [ACTUAL_WORK_STATE_LABELS[side["actual_work_state"]] for side in (before, after)]
+    values += [issue_text(side["zero_capacity_reason"]) for side in (before, after)]
+    return values + ["保留安排跨度与非工作窗口的交集", "归档可排窗口内存在排程冲突的不同永久工序重叠（不含现场合法历史并行）"]
 
 
 def resource_rows(documents):
     for data in documents:
-        coverage = data["coverage"]["after"]
-        suffix = [coverage["formal_operation_count"], coverage["covered_formal_operation_count"], boolean_text(coverage["formal_coverage_complete"]),
-                  coverage["missing_formal_operation_count"], coverage["unplanned_operation_count"],
-                  coverage["deferred_operation_count"]]
+        coverage = data["coverage"]
+        # 受理时没有正式版本：正式范围的三个数留空，完整覆盖写“不适用”（页面写“排产时尚无正式计划。”）。
+        formal = [None, None, "不适用", None] if coverage["formal_state"] == "absent" else [
+            coverage["formal_operation_count"], coverage["covered_formal_operation_count"],
+            boolean_text(coverage["formal_coverage_complete"]), coverage["missing_formal_operation_count"]]
+        suffix = formal + [coverage["unplanned_operation_count"], coverage["deferred_operation_count"]]
         for row in data["items"]:
             resource = {"ref": row["resource_ref"], "kind": row["resource_kind"], "label": row["label"]}
             before, after = row["before"], row["after"]
             filtered = row["filter_summary"]
-            peaks = [filtered[field] * 100 if filtered[field] is not None else None for field in (
+            peaks = [percent_number(filtered[field]) if filtered[field] is not None else None for field in (
                 "period_peak_utilization", "daily_peak_utilization")]
             counts = [filtered[field] for field in ("high_pressure_period_count", "demand_overload_period_count", "conflict_period_count")]
-            high_periods = "；".join(period["start"] + " / " + period["end"] for period in filtered["high_pressure_periods"]) or None
+            high_periods = "；".join(f"{local_time_text(period['start'])} / {local_time_text(period['end'])}"
+                                    for period in filtered["high_pressure_periods"]) or None
             yield _scope(data, resource) + _measure_values(before, after, row["deltas"]) + _state_values(before, after) + suffix + peaks + counts + [high_periods]
 
 
 def coverage_operation_rows(source, coverage):
-    """Keep every saved coverage identity in its own Excel row."""
+    """Keep every saved coverage identity in its own Excel row.
+
+    Unplanned and deferred operations are this run's admitted ones, named by its operation catalog. A missing formal
+    one may lie outside this run's selection (its plan held other batches); the admission indexed every formal member
+    in the run's archive (``decision_read_model._admission_decision``), so the archive names it."""
     baseline = source.baseline
     common = [source.run["run_ref"], baseline_ref(baseline), source.selected_ref]
     sides = (("before", "基准"), ("after", "所选")) if baseline["state"] == "available" else (("after", "所选"),)
     wanted_refs = {ref for side, _ in sides for field, _ in _COVERAGE_KINDS for ref in coverage[side][field]}
     labels_by_ref = source.repo.operation_catalog_labels(source.run["run_ref"], wanted_refs) if wanted_refs else {}
-    official_labels = None
     for side, side_label in sides:
         for field, category in _COVERAGE_KINDS:
             for ref in coverage[side][field]:
-                if ref not in labels_by_ref and ref in source.facts.operations:
+                if ref not in labels_by_ref:
                     labels_by_ref[ref] = operation_labels(source.facts, ref)[0]
-                elif ref not in labels_by_ref:
-                    # Only an official operation outside this run's facts expands the official tasks.
-                    if official_labels is None:
-                        official_labels = {row["operation_ref"]: row for row in source.official_tasks}
-                    labels_by_ref[ref] = official_labels.get(ref, {})
                 labels = labels_by_ref[ref]
-                yield common + [side_label, category, ref, labels.get("batch_ref"), labels.get("batch_label"),
-                                labels.get("sequence"), labels.get("process_label")]
+                yield common + [side_label, category, ref, labels["batch_ref"], labels["batch_label"],
+                                labels["sequence"], labels["process_label"]]
 
 
 def resource_day_rows(data):
@@ -127,8 +135,8 @@ def resource_day_rows(data):
         operations = [len({ref for conflict in side["conflicts"] for ref in conflict["operation_refs"]}) if side["conflict"] is not None else None
                       for side in (before, after)]
         counts = [len(side["conflicts"]) if side["conflict"] is not None else None for side in (before, after)]
-        daily_peaks = [side.get("daily_peak_utilization") * 100 if side.get("daily_peak_utilization") is not None else None for side in (before, after)]
-        yield common + [row["date"], row["start"], row["end"]] + _measure_values(before, after, row["deltas"]) + _state_values(before, after) + daily_peaks + counts + operations
+        daily_peaks = [percent_number(side["daily_peak_utilization"]) if side["daily_peak_utilization"] is not None else None for side in (before, after)]
+        yield common + [row["date"], local_time_text(row["start"]), local_time_text(row["end"])] + _measure_values(before, after, row["deltas"]) + _state_values(before, after) + daily_peaks + counts + operations
 
 
 def resource_conflict_rows(data):
@@ -140,5 +148,6 @@ def resource_conflict_rows(data):
             for conflict in row[side]["conflicts"]:
                 for row_ref in conflict["row_refs"]:
                     task = tasks[row_ref]
-                    yield common + [row["date"], side_label, conflict["start"], conflict["end"], task["operation_ref"], row_ref,
-                                    task.get("batch_ref"), task.get("batch_label"), task.get("process_label")]
+                    yield common + [row["date"], side_label, local_time_text(conflict["start"]), local_time_text(conflict["end"]),
+                                    task["operation_ref"], row_ref,
+                                    task["batch_ref"], task["batch_label"], task["process_label"]]

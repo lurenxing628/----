@@ -6,10 +6,10 @@ import PointGantt from './PointGantt.jsx';
 import PointContract from './PointContract.js';
 import ActualGanttCanvas from './ActualGanttCanvas.jsx';
 import Hours from './shared/hours.js';
+import { currentReportValue } from './WorkbenchFormat.js';
 
 function emptyReports(row, mode) {
   const execution = row.item.execution;
-  if (!execution) return '报工记录不可用';
   if (mode !== 'batch') {
     const resource = M.views[mode];
     if (execution.reports.length) {
@@ -23,7 +23,7 @@ function emptyReports(row, mode) {
 }
 function Bar({ mark, row, visibleMarks, model, width, selected, active, onSelect, onHover, canvasPainted }) {
   const box = ActualGanttWindow.markBox(mark, model, width), { x, size } = box;
-  const kind = { actual: 'act', plan: 'plan', remaining: 'remaining' }[mark.kind];
+  const kind = { actual: 'act', plan: 'plan' }[mark.kind];
   const title = M.markTitle(mark, row.item, model.labels);
   const critical = active.critical.has(row.item.task.task_ref), related = active.related.has(row.item.task.task_ref);
   const emphasis = { 'data-gantt-critical': critical || undefined, 'data-gantt-related': related || undefined,
@@ -50,8 +50,8 @@ function Bar({ mark, row, visibleMarks, model, width, selected, active, onSelect
     title={title} aria-label={title} aria-pressed={selected === row.item.task.task_ref} onClick={event => {
       const target = event.detail === 0 ? mark : atPointer(event); if (target) onSelect(row.item, target.report);
     }} onMouseEnter={hover} onMouseMove={hover} onMouseLeave={() => onHover(null)} onFocus={hover} onBlur={() => onHover(null)}>
-    <span className="fg-mark-face" style={{ left: box.faceLeft, width: size }}>{size >= 55 && mark.kind !== 'plan' && <><span>{mark.report ? mark.report.report_no : '剩余 ' + M.number(row.item.execution.remaining_quantity) + ' 件'}</span>
-      {size >= 150 && <span>{mark.report ? M.number(mark.report.completed_quantity) + ' 件 · ' + M.hours(mark.report.effective_processing_hours) : M.time(row.item.execution.remaining_plan.start)}</span>}</>}</span>
+    <span className="fg-mark-face" style={{ left: box.faceLeft, width: size }}>{size >= 55 && mark.kind !== 'plan' && <><span>{mark.report.report_no}</span>
+      {size >= 150 && <span>{currentReportValue(mark.report.completed_quantity, value => M.number(value) + ' 件') + ' · ' + currentReportValue(mark.report.effective_processing_hours, M.hours)}</span>}</>}</span>
   </button>;
 }
 function Rows({ model, view, width, viewport, left, top, height, labelWidth, dense, active, onSelect, onHover, onChainTarget, patch }) {
@@ -65,7 +65,7 @@ function Rows({ model, view, width, viewport, left, top, height, labelWidth, den
     if (row.kind === 'group') return <div key={row.key} className="fg-virtual-row fg-group-row" style={style} data-resource={row.group.id}>
       <div className="fg-frozen"><Button className="fg-icon-button" icon={view.collapsed[row.group.id] ? 'chevron-right' : 'chevron-down'} aria-label={(view.collapsed[row.group.id] ? '展开 ' : '折叠 ') + row.group.label}
         aria-expanded={!view.collapsed[row.group.id]} onClick={() => patch({ collapsed: { ...view.collapsed, [row.group.id]: !view.collapsed[row.group.id] } })} />
-        <strong className="fg-resource-label" title={row.group.label}>{row.group.label}</strong></div><div className="fg-group-summary">{row.group.members.size} 道工序 · {model.executionAvailable ? row.group.reportCount + ' 次报工 · ' + (row.group.hours.known === null ? row.group.reportCount ? '本组报工未填写有效工时' : '本组暂无逐次报工工时' : '已知实报工时 ' + M.hours(Hours.hoursNumber(row.group.hours.known))) + (row.group.hours.unknown ? ' · ' + row.group.hours.unknown + ' 条工时待补' : '') : '报工记录不可用'}</div></div>;
+        <strong className="fg-resource-label" title={row.group.label}>{row.group.label}</strong></div><div className="fg-group-summary">{row.group.members.size} 道工序 · {row.group.reportCount} 次报工 · {row.group.hours.known === null ? (row.group.reportCount ? '本组报工未填写有效工时' : '本组暂无逐次报工工时') : '已知实报工时 ' + M.hours(Hours.hoursNumber(row.group.hours.known))}{row.group.hours.unknown ? ' · ' + row.group.hours.unknown + ' 条工时待补' : ''}</div></div>;
     const { item } = row, e = item.execution, t = item.task, marks = row.marks;
     const emptyText = row.kind === 'actual' && !row.reports.length ? emptyReports(row, view.mode) : '';
     const renderMark = (mark, canvasPainted = false) => <Bar key={mark.key} {...{ mark, row, visibleMarks, model, width, active, onSelect, onHover, canvasPainted }} selected={view.selected} />;
@@ -76,22 +76,21 @@ function Rows({ model, view, width, viewport, left, top, height, labelWidth, den
       data-gantt-critical={active.critical.has(t.task_ref) || undefined} style={style}>
       <div className="fg-frozen"><button type="button" className="fg-task-select" title={M.taskLabel(t)} onClick={() => onSelect(item, row.reports[0])}
         onMouseEnter={() => onChainTarget([t.task_ref])} onMouseLeave={() => onChainTarget(null)} onFocus={() => onChainTarget([t.task_ref])} onBlur={() => onChainTarget(null)}>{M.taskLabel(t)}</button>
-        <span className="fg-row-caption" title={'计划应做 ' + M.number(t.quantity) + ' 件 · 批次 ' + M.number(t.batch_quantity) + ' 件'}>{row.kind === 'remaining' ? '执行剩余 ' + M.number(e.remaining_quantity) + ' 件' : e ? M.states[e.execution_state] + ' · 已知 ' + M.number(e.known_completed_quantity) + ' / 计划 ' + M.number(t.quantity) : '计划应做 ' + M.number(t.quantity) + ' 件 · 报工记录不可用'}</span>
-        <span className="fg-row-caption" title={emptyText || undefined}>{row.kind === 'remaining' ? e.remaining_plan ? '已有剩余安排' : pending : row.reports.length ? row.reports.length + ' 次报工' + (row.trackCount > 1 ? ' · 分行 ' + row.track + '/' + row.trackCount : '') : emptyText}</span>
-        {row.kind !== 'remaining' && (deviation || timing.unclosed || timing.forecastLate) && <span className="fg-row-caption" title={deviation || undefined} data-finish-deviation={deviation || undefined}>{timing.unclosed ? '未完工 · 到期未确认完成' : timing.forecastLate ? '未完工 · 剩余安排预计晚完成' : deviation}</span>}</div>
+        <span className="fg-row-caption" title={'计划应做 ' + M.number(t.quantity) + ' 件 · 批次 ' + M.number(t.batch_quantity) + ' 件'}>{row.kind === 'remaining' ? '执行剩余 ' + M.number(e.remaining_quantity) + ' 件' : M.states[e.execution_state] + ' · 已知 ' + M.number(e.known_completed_quantity) + ' / 计划 ' + M.number(t.quantity)}</span>
+        <span className="fg-row-caption" title={emptyText || undefined}>{row.kind === 'remaining' ? pending : row.reports.length ? row.reports.length + ' 次报工' + (row.trackCount > 1 ? ' · 分行 ' + row.track + '/' + row.trackCount : '') : emptyText}</span>
+        {row.kind !== 'remaining' && (deviation || timing.unclosed) && <span className="fg-row-caption" title={deviation || undefined} data-finish-deviation={deviation || undefined}>{timing.unclosed ? '未完工 · 到期未确认完成' : deviation}</span>}</div>
       <div className="fg-track" style={{ width }}>
         {ticks.map(tick => <i className="fg-gridline" key={tick.at} style={{ left: tick.x }} />)}
         {nowX >= 0 && nowX <= width && <i className="fg-now" style={{ left: nowX }} aria-hidden="true" />}
         {row.kind === 'actual' && !point && (row.baseline || row.reports.length > 0) && <i className="fg-baseline-end" data-plan-end={t.end} style={{ left: (row.planEnd - model.start) * scale }} title={'计划完工 ' + M.time(t.end)} aria-hidden="true" />}
         {(dense || marks.length > 50) ? <ActualGanttCanvas.DenseRow {...{ row, marks, visibleMarks, model, width, viewport, left, onSelect, onHover, renderMark }} graphActive={active} selected={view.selected} /> :
           visibleMarks.map(mark => renderMark(mark))}
-        {row.kind === 'remaining' && !e.remaining_plan && <span className="fg-wait">{pending} · {M.number(e.remaining_quantity)} 件</span>}
+        {row.kind === 'remaining' && <span className="fg-wait">{pending} · {M.number(e.remaining_quantity)} 件</span>}
         {emptyText && <span className="fg-wait">{emptyText}</span>}
         {row.reports.some(r => !r.actual_start) && <span className="fg-wait">本次开工待补，未绘制时段</span>}
       </div></div>;
   })}</>;
 }
 const ActualGanttRows = Rows;
-const ActualGanttBar = Bar;
-export { ActualGanttRows, ActualGanttBar };
+export { ActualGanttRows };
 export default ActualGanttRows;

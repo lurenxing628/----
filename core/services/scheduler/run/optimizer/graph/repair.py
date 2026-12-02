@@ -43,23 +43,22 @@ _ParentKey = Tuple[int, Tuple[str, ...]]
 
 
 class EliteRepairPool:
-    """Bounded, decoded v2 elites; all graph outputs remain in the duplicate set."""
+    """Bounded, decoded v2 elites; all graph outputs remain in the duplicate set.
 
-    def __init__(self, *, limits: EliteRepairLimits, objective_name: str, operations: List[Any], seed: int,
+    The run's operations and their index are the decode session's.
+    """
+
+    def __init__(self, *, limits: EliteRepairLimits, objective_name: str, seed: int,
                  best: Optional[Dict[str, Any]], report_state: OptimizationSearchReportState,
                  decode_session: SharedDecodeSession,
                  decision_features: Any) -> None:
         self.limits = limits
         self.objective_name = objective_name
-        self.operations = operations
         self.decision_features = decision_features
         self.seed = seed
         self.decode_session = decode_session
-        preparation = decode_session.native_preparation
         self.scope: PreparedRepairScope = prepare_repair_scope(
-            operations,
-            preparation.graph_topology(),
-            resource_pairs_for=preparation.qualified_resource_pairs,
+            decode_session.operations_by_id, decode_session.native_preparation,
         )
         self.elites: List[Dict[str, Any]] = []
         self.active_parents: List[Dict[str, Any]] = []
@@ -137,6 +136,10 @@ class EliteRepairPool:
             if key not in active_ids:
                 del self._prepared_parents[key]
 
+    def prepared_parent_or_none(self, candidate: Dict[str, Any]) -> Optional[RepairParentPreparation]:
+        """Return this pool's cached preparation for ``candidate`` when already built, else None."""
+        return self._prepared_parents.get(self._parent_key(candidate))
+
     def prepare_parent(self, candidate: Dict[str, Any]) -> RepairParentPreparation:
         """A decoded parent's static facts, prepared once per candidate; an elite keeps them as ``prepared_parent``."""
         key = self._parent_key(candidate)
@@ -155,7 +158,8 @@ class EliteRepairPool:
 
     def _build_variant(self, profile: GraphReadyWeightProfile, prepared_parent: RepairParentPreparation) -> RepairPortfolio:
         return build_repair_portfolio(
-            operations=self.operations, metrics_by_op_id=self.decision_features.selected_metrics(profile),
+            operations=self.decode_session.operations,
+            metrics_by_op_id=self.decision_features.selected_metrics(profile),
             start_dt=self.decode_session.start_dt, seed=self.seed, objective_name=self.objective_name,
             prepared_parent=prepared_parent)
 

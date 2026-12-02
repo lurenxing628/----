@@ -53,8 +53,11 @@ def process_facets(column, selection=False):
             as_of=as_of,
             binding=binding,
         )
-        table = fact_scope.table()
-        data = table.facet_selection(query, column, search) if selection else table.facets(query, column, search, number, size)
+        data = (
+            fact_scope.facet_selection(query, column, search)
+            if selection
+            else fact_scope.facets(query, column, search, number, size)
+        )
     return query_success(data, snapshot)
 
 

@@ -29,24 +29,24 @@ from core.models.workbench_material_file import (
     STATUS_VALUES,
     table_descriptor,
 )
-from core.models.workbench_table_descriptor import cell_notes, extra_sheet_notice
+from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE, cell_notes, extra_sheet_notice
 from core.services.common.excel_instruction_sheet import (
     add_enum_dropdowns,
     append_instruction_sheet,
     close_write_only_sheets,
 )
+from core.services.common.excel_templates import (
+    XLSX_MAX_ROWS,
+    has_invalid_xlsx_text,
+    mark_xlsx_text_cell,
+)
+from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
 from core.services.workbench.facts.file_codec import NUMBER
-from core.services.workbench.facts.file_source import FileReadMessages, source_rows
+from core.services.workbench.facts.file_source import FileReadMessages, has_extra_columns, source_rows
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.services.workbench.facts.table_cells import number_text
-from core.shared.strict_parse import (
-    ILLEGAL_XML_CHARS_RE as ILLEGAL,
-)
 
 _CLEARABLE = ("spec", "unit", "remark")
-# Excel worksheet capacity includes the header. Neither limit belongs to CSV.
-XLSX_MAX_ROWS = 1_048_576
-XLSX_MAX_CELL_CHARACTERS = 32767
 _SPOOL_BYTES = 4 * 1024 * 1024
 _READ_MESSAGES = FileReadMessages(
     csv_encoding="请将 CSV 保存为 UTF-8 编码。",
@@ -87,7 +87,7 @@ def _decode_value(value, field, file_format):
         if value.startswith("\\\\"):
             value = value[1:]
         if not value.strip():
-            raise ValidationError("这一格只填了空格。留空表示保持原样，要清除请填 \\N。", field=field)
+            raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=field)
         # 导出的 XLSX 把库存写成文本格（保住全部有效数字），所以 XLSX 里的文本数字和 CSV 一样按数字读。
         if field == "stock_qty":
             if NUMBER.fullmatch(value) is None:
@@ -102,7 +102,7 @@ def _decode_value(value, field, file_format):
 
 def _parse_row(number, values, cell_errors, fields, file_format):
     parsed, errors = {}, []
-    if len(values) > len(fields) and any(v is not None and v != "" for v in values[len(fields):]):
+    if has_extra_columns(values, cell_errors, len(fields)):
         errors.append({"row": number, "field": "columns", "code": "invalid_input", "message": "数据行里有表头之外的多余列。"})
     for index, field in enumerate(fields):
         value = values[index] if index < len(values) else None
@@ -166,7 +166,7 @@ def _check_export_text(value, field, number, file_format):
     if file_format == "csv":
         if "\x00" in value:
             raise _file_error("这段文字里有 CSV 打不开的隐藏字符，系统没有删除或替换原文。", number, field)
-    elif ILLEGAL.search(value) or len(value) > XLSX_MAX_CELL_CHARACTERS:
+    elif has_invalid_xlsx_text(value):
         raise _file_error("这段文字里有 XLSX 放不了的隐藏字符，或者超过单元格 32767 字的上限；系统没有截断内容。", number, field)
 
 
@@ -217,16 +217,11 @@ def _xlsx_headers(ws, template, descriptor):
 
 def _xlsx_row(ws, row, number):
     from openpyxl.cell import WriteOnlyCell
-    from openpyxl.cell.cell import TYPE_STRING
 
     cells = []
     for field in COLUMNS:
         value = _number_text(_export_value(row[field], field, number, "xlsx"))
-        cell = WriteOnlyCell(ws, value=value)
-        if type(value) is str:
-            cell.data_type = TYPE_STRING
-            cell.number_format = "@"
-        cells.append(cell)
+        cells.append(mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value))
     return cells
 
 
@@ -236,7 +231,7 @@ def _write_xlsx(rows, filename, template, descriptor):
 
     wb = openpyxl.Workbook(write_only=True)
     ws = wb.create_sheet(descriptor["sheet_name"])
-    sheets, count = [ws], 0
+    count = 0
     try:
         ws.freeze_panes = "A2"
         for index, width in enumerate((22, 28, 28, 14, 18, 18, 40, 24), 1):
@@ -247,14 +242,11 @@ def _write_xlsx(rows, filename, template, descriptor):
         ws.auto_filter.ref = "A1:H" + str(count + 1)
         add_enum_dropdowns(ws, descriptor, count, write_only=True)
         preserve_carriage_returns(ws)
-        sheets.append(append_instruction_sheet(wb, descriptor))
-        with SpooledTemporaryFile(max_size=_SPOOL_BYTES, mode="w+b") as buffer:
-            wb.save(buffer)
-            buffer.seek(0)
-            content = buffer.read()
+        append_instruction_sheet(wb, descriptor)
+        content = save_workbook_bytes(wb, spool_max_size=_SPOOL_BYTES)
         return FileDownload(filename + ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                     content, count)
     finally:
         # Pinned openpyxl 3.0.10 Workbook.close() alone leaves an aborted sheet's temp XML behind.
-        close_write_only_sheets(sheets)
+        close_write_only_sheets(wb.worksheets)
         wb.close()

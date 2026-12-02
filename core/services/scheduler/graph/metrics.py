@@ -118,8 +118,7 @@ def get_critical_path(
         predecessors = graph.pred[node_id]
         node_states: Dict[int, Tuple[int, str, int]] = {}
         if predecessors:
-            for parent_id, data in predecessors.items():
-                lag = int(data["lag_minutes"])
+            for parent_id in predecessors:
                 for parent_mask, (parent_minutes, _grandparent_id, _grandparent_mask) in states[parent_id].items():
                     if group_bit and (parent_mask & group_bit):
                         added = 0
@@ -128,7 +127,7 @@ def get_critical_path(
                         added = duration
                         raw_next_mask = parent_mask | group_bit
                     next_mask = raw_next_mask & future_mask
-                    candidate = (parent_minutes + added + lag, parent_id, parent_mask)
+                    candidate = (parent_minutes + added, parent_id, parent_mask)
                     existing = node_states.get(next_mask)
                     if existing is None or (candidate[0], -node_index[candidate[1]]) > (
                         existing[0],
@@ -177,8 +176,8 @@ def _build_downstream_critical_minutes_by_node(
         duration = _duration_of(graph, node_id)
         group_bit = _external_group_bit_of(graph, node_id, group_bit_by_key)
         past_mask = past_mask_by_node[node_id]
-        out_edges = list(graph.out_edges(node_id, data=True))
-        if not out_edges:
+        successors = graph.succ[node_id]
+        if not successors:
             groups = (
                 empty_groups
                 if not (group_bit & past_mask)
@@ -188,8 +187,7 @@ def _build_downstream_critical_minutes_by_node(
             result[node_id] = duration
             continue
         node_states: Dict[FrozenSet[Tuple[int, int]], int] = {}
-        for _from_node_id, to_node_id, data in out_edges:
-            lag = int(data["lag_minutes"])
+        for to_node_id in successors:
             for to_groups, to_minutes in states[to_node_id].items():
                 if not group_bit:
                     added = duration
@@ -214,7 +212,7 @@ def _build_downstream_critical_minutes_by_node(
                     if raw_next_groups and past_mask
                     else empty_groups
                 )
-                total = to_minutes + lag + added
+                total = to_minutes + added
                 existing = node_states.get(next_groups)
                 if existing is None or total > existing:
                     node_states[next_groups] = total

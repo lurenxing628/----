@@ -10,18 +10,19 @@ from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
 from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE, is_stored_number
 
-REPORT_FIELDS = ("actual_start", "actual_end", "completed_quantity", "effective_processing_hours",
-                 "actual_machine_ref", "actual_operator_ref", "remark")
-EXTERNAL_REQUIRED_FIELDS = REPORT_FIELDS[:4]
-REQUIRED_FIELDS = REPORT_FIELDS[:-1]
+# 报工的实际数据：起止、数量、有效工时。外协不占本厂设备人员，只看这四项；Excel 的设备人员是模板预填，也只认这四项。
+ACTUAL_DATA_FIELDS = ("actual_start", "actual_end", "completed_quantity", "effective_processing_hours")
+REQUIRED_FIELDS = ACTUAL_DATA_FIELDS + ("actual_machine_ref", "actual_operator_ref")
+REPORT_FIELDS = REQUIRED_FIELDS + ("remark",)
 MAX_OPERATIONS = 10000
 MAX_FACT_ROWS = 50000
 MAX_REPORT_BYTES = 16 * 1024 * 1024
-_FACTORY_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+# 只认 ASCII 数字：Python 的 \d 和 strptime 都会放过全角数字，放进库里再按 ISO 读就会炸成 500。
+_FACTORY_TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
 
 
 def required_report_fields(source: str):
-    return EXTERNAL_REQUIRED_FIELDS if source == "external" else REQUIRED_FIELDS
+    return ACTUAL_DATA_FIELDS if source == "external" else REQUIRED_FIELDS
 
 
 def reject(message: str, code: str = "invalid_input", status: int = 422, *, fields: Sequence[str] = ()) -> NoReturn:
@@ -81,7 +82,16 @@ def _validate_create(result):
         reject("报工来源只能是手工或 Excel。", fields=("source",))
     if "report_no" in result and (not result["report_no"].strip() or result["report_no"] != result["report_no"].strip()):
         reject("报工单号不能为空或包含首尾空格。", fields=("report_no",))
-    if not any(key in result and result[key] is not None for key in REQUIRED_FIELDS):
+
+
+def require_actual_data(payload):
+    """真新增的报工至少要有一项实际数据。Excel 按已有单号导入的行是补齐，只带备注也行，所以这条只在
+    定下真实动作之后核对（``prepare_report_batch``）。
+
+    Excel 行的实际设备、人员是模板按计划预填的，原样留着不说明现场报了工，所以 Excel 新增只认数量、
+    起止和工时；表单里的设备人员是现场明确选的，单填它们也算。"""
+    fields = ACTUAL_DATA_FIELDS if payload["source"] == ReportSource.EXCEL.value else REQUIRED_FIELDS
+    if not any(key in payload and payload[key] is not None for key in fields):
         reject("报工至少要填一项实际数据。")
 
 
@@ -151,3 +161,17 @@ def validate_actual_values(values, now, *, parsed_times: Optional[Dict[str, date
 def closed_write_context():
     return {"write_token": None, "expires_at": None, "capabilities": [],
             "blocked_reasons": [{"code": "context_not_bound", "message": "本页数据已过期，请刷新后核对正式计划再录入。"}]}
+
+
+# 已结案退出当前正式计划的工序：原报工只能补齐或更正有效工时和备注，不能新增、不能撤销。
+# 写上下文的阻断原因与写入闸门的拒绝用同一句话。
+CLOSED_OUT_MESSAGES = {
+    "create": "这批已完工结案，不能新增报工；如需维护工时或备注，请在原报工记录上点「补齐」或「更正」。",
+    "report_void": "这批已完工结案，不能撤销报工；仅可补齐或更正有效工时与备注。",
+}
+# 补齐、更正时必须保持原值的报工字段：只剩有效工时和备注可改。
+CLOSED_OUT_LOCKED_FIELDS = ("completed_quantity", "actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref")
+
+
+def closed_out_reason(action):
+    return {"code": "batch_closed_out", "message": CLOSED_OUT_MESSAGES[action]}

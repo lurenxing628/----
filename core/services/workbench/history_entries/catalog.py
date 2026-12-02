@@ -1,6 +1,6 @@
 """Decode durable WorkbenchHistoryEntries rows into typed history descriptors."""
 
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from core.models.content import read_stored_json
 from core.services.workbench.facts.run_history_projection import admitted_run_input
@@ -9,31 +9,13 @@ from data.repositories.workbench_history_catalog_repo import WorkbenchHistoryCat
 _TIME_FIELDS = ("accepted_at", "started_at", "finished_at", "adopted_at", "committed_at_utc", "schedule_time")
 
 
-def history_gap(field: str, code: str = "not_recorded") -> Dict[str, str]:
-    return {
-        "field": field,
-        "code": code,
-        "message": "原记录未保存此项。" if code == "not_recorded" else "原记录的此项无法确认。",
-    }
-
-
 def _decode_row(row: Dict[str, Any]) -> Dict[str, Any]:
     raw_times = read_stored_json(row["times_json"], dict)
-    times = {key: raw_times.get(key) for key in _TIME_FIELDS}
+    times = {key: raw_times[key] for key in _TIME_FIELDS}
     if row["live_job_started_at"] is not None and times["started_at"] is None:
         times["started_at"] = row["live_job_started_at"]
 
-    gaps = read_stored_json(row["evidence_gaps_json"], list)
     source_kind = row["source_kind"]
-    history_id = None
-    if source_kind != "run":
-        if row["existing_history_version"] is not None:
-            history_id = row["existing_history_version"]
-        else:
-            if not any(item.get("code") == "audit_missing" for item in gaps):
-                gaps.append(history_gap("adoption", "audit_missing"))
-            if not any(item.get("field") == "official_plan" for item in gaps):
-                gaps.append(history_gap("official_plan", "official_identity_unavailable"))
 
     selection = read_stored_json(row["selection_json"], dict)
     objective = read_stored_json(row["objective_json"], dict)
@@ -50,7 +32,6 @@ def _decode_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "draft_ref": row["draft_ref"],
         "plan_ref": row["plan_ref"],
         "version": row["plan_version"],
-        "history_id": history_id,
         "receipt_ref": row["receipt_ref"],
         "request_key": row["request_key"],
     }
@@ -71,7 +52,6 @@ def _decode_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "occurred_at": row["occurred_at"],
         "occurred_us": row["occurred_us"],
         "time_basis": row["time_basis"],
-        "evidence_gaps": gaps,
         "objective": objective,
         "static_condition_digest": row["static_condition_digest"],
         "default_7d_calendar_digest": row["default_7d_calendar_digest"],
@@ -111,7 +91,6 @@ def read_history_snapshot_context(
     state = {
         "directory_summary": summary_rows,
         "active_runs": repo.active_runs_state(),
-        "identity_clock": repo.identity_clock(),
     }
     return totals, state, anchors
 
@@ -121,9 +100,11 @@ def read_history_entries_page(
     query: Dict[str, Any],
     *,
     all_rows: bool,
+    decoded_by_ref: Mapping[str, Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Read only the requested SQL page (or all filtered rows for export)."""
+    """Read only the requested SQL page (or all filtered rows for export), reusing already-decoded anchor descriptors."""
     repo = _require_read_tx(conn)
+    skip_refs = tuple(decoded_by_ref)
     if all_rows:
         rows = repo.query_entries(
             timeline=query["timeline"],
@@ -131,6 +112,7 @@ def read_history_entries_page(
             date_from=query["date_from"],
             date_to=query["date_to"],
             order=query["order"],
+            skip_refs=skip_refs,
         )
     else:
         offset = (query["page"] - 1) * query["size"]
@@ -142,5 +124,9 @@ def read_history_entries_page(
             order=query["order"],
             limit=query["size"],
             offset=offset,
+            skip_refs=skip_refs,
         )
-    return [_decode_row(row) for row in rows]
+    return [
+        decoded_by_ref[row["entry_ref"]] if row["entry_ref"] in decoded_by_ref else _decode_row(row)
+        for row in rows
+    ]

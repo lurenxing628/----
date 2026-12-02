@@ -9,13 +9,18 @@ import pytest
 
 from core.errors import AppError, ErrorCode
 from core.infrastructure import database
-from core.infrastructure.efficiency_indexes_schema import ADDED, contract_issues
-from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION, current_schema_contract_issues
+from core.infrastructure.efficiency_indexes_schema import ADDED
+from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
+from core.infrastructure.schema_registry import schema_contract_issues
 from core.infrastructure.schema_structure import SchemaStructure
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandOutcome
 from core.models.workbench_run_history import RunHistoryScope
-from core.services.workbench.facts.production_capture import ProductionFactsCapture, validate_production_archive
+from core.services.workbench.facts.production_capture import (
+    ProductionFactsCapture,
+    resolve_active_scope,
+    validate_production_archive,
+)
 from data.repositories.batch_operation_repo import BatchOperationRepository
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
@@ -52,9 +57,9 @@ def _run(
     conn.execute(
         """INSERT INTO WorkbenchRunJobs(
             run_ref, request_key, input_ref, normalized_input_json,
-            revisions_json, conditions_archive_json, execution_json, baseline_json,
-            accepted_at, state, stage
-        ) VALUES (?, ?, ?, ?, ?, ?, '[]', '{}', ?, 'queued', 'queued')""",
+            revisions_json, conditions_archive_json, execution_json, dispositions_json,
+            accepted_at, state
+        ) VALUES (?, ?, ?, ?, ?, ?, '[]', '{}', ?, 'queued')""",
         (
             ref,
             request_key,
@@ -69,7 +74,7 @@ def _run(
         executor_ref = f"{number + 100:048x}"
         receipt_ref = f"{number + 200:048x}"
         conn.execute(
-            "UPDATE WorkbenchRunJobs SET state='running', stage='computing', executor_ref=?, started_at=? "
+            "UPDATE WorkbenchRunJobs SET state='running', executor_ref=?, started_at=? "
             "WHERE run_ref=?",
             (executor_ref, time, ref),
         )
@@ -79,7 +84,7 @@ def _run(
             (receipt_ref, ref, time),
         )
         conn.execute(
-            "UPDATE WorkbenchRunJobs SET state='complete', stage='finished', finished_at=?, error_json='null' "
+            "UPDATE WorkbenchRunJobs SET state='complete', finished_at=?, error_json='null' "
             "WHERE run_ref=?",
             (time, ref),
         )
@@ -160,6 +165,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     _operations(conn)
     before = production_facts(conn)
     capture = ProductionFactsCapture(conn)
+    capture.bind_scope(resolve_active_scope(conn))
     revisions_record = capture.revisions_record()
     revisions_text = content_text(revisions_record)
     scoped_archive = capture.scoped_archive(())
@@ -174,16 +180,16 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     )
     conn.execute(
         """INSERT INTO WorkbenchHistoryEntries(
-            entry_ref, timeline, source_kind, state, run_ref, request_key,
-            selection_json, times_json, evidence_gaps_json, objective_json
-        ) VALUES (?, 'run', 'run', 'complete', ?, 'efficiency-history-0001', '{}', '{}', '[]', '{}')""",
-        ("run:" + ref, ref),
+            entry_ref, timeline, source_kind, state, run_ref, receipt_ref, request_key,
+            selection_json, times_json, objective_json
+        ) VALUES (?, 'run', 'run', 'complete', ?, ?, 'efficiency-history-0001', '{}', '{}', '{}')""",
+        ("run:" + ref, ref, f"{201:048x}"),
     )
     conn.commit()
 
     assert conn.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    assert contract_issues(SchemaStructure(conn)) == current_schema_contract_issues(
-        conn, schema_version=CURRENT_SCHEMA_VERSION) == []
+    structure = SchemaStructure(conn)
+    assert schema_contract_issues(structure) == []
     indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert set(ADDED) <= indexes
     assert "idx_wb_lineage_operation_id_text" not in indexes
@@ -200,11 +206,39 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
         "idx_wb_run_op_cat_batch",
         "idx_wb_run_side_ops_alloc",
         "idx_wb_history_timeline_order",
-        "idx_wb_history_run_ref",
+        "idx_wb_history_candidate_adoption",
+        "idx_wb_history_scenario_adoption",
         "idx_wb_exec_reports_active_op",
         "idx_wb_exec_reports_active_machine",
         "idx_wb_exec_reports_active_operator",
     } <= indexes
+    assert {
+        "idx_wb_command_action_context_time",
+        "idx_wb_history_run_ref",
+        "idx_wb_run_started",
+        "idx_wb_run_finished",
+    }.isdisjoint(indexes)
+
+    # MIN7：正式采用外键反查（候选/试调）分别命中新部分索引，不扫描整条 official 时间线。
+    from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
+    from data.repositories.workbench_trial_adoption_history import TrialAdoptionHistoryRepository
+
+    cand_sqls, trial_sqls = [], []
+    conn.set_trace_callback(cand_sqls.append)
+    try:
+        WorkbenchRunCandidateRepository(conn).adoption_entry("1" * 48)
+    finally:
+        conn.set_trace_callback(None)
+    cand_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + cand_sqls[0])]
+    assert any("idx_wb_history_candidate_adoption" in line for line in cand_plan), cand_plan
+
+    conn.set_trace_callback(trial_sqls.append)
+    try:
+        TrialAdoptionHistoryRepository(conn).adoption_entry("2" * 48)
+    finally:
+        conn.set_trace_callback(None)
+    trial_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + trial_sqls[0])]
+    assert any("idx_wb_history_scenario_adoption" in line for line in trial_plan), trial_plan
     assert tuple(
         conn.execute(
             "SELECT revisions_json, conditions_archive_json FROM WorkbenchRunJobs WHERE run_ref=?",
@@ -220,65 +254,61 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     assert production_facts(conn) == before
 
 
-def test_scoped_process_operations_use_ext_group_index_and_split_identity_triggers(indexed_db):
+def test_scoped_process_operations_use_ext_group_index(indexed_db):
+    from data.repositories.part_operation_repo import PartOperationRepository
+
     _path, conn = indexed_db
     conn.executescript(
         """
-        INSERT INTO Parts(part_no, part_name) VALUES ('P1', 'Part 1'), ('P2', 'Part 2'), ('OTHER', 'Other');
-        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode)
-            VALUES ('G1', 'P1', 2, 2, 'merged');
-        INSERT INTO PartOperations(part_no, seq, op_type_name, source, ext_group_id, status) VALUES
-            ('P1', 1, 'Turning', 'internal', NULL, 'active'),
-            ('P1', 2, 'HeatTreat', 'external', 'G1', 'deleted'),
-            ('P2', 1, 'HeatTreat', 'external', 'G1', 'deleted'),
-            ('OTHER', 1, 'Milling', 'internal', NULL, 'active');
+        INSERT INTO Parts(part_no, part_name, hours_confirmed_at, source_confirmed_at, route_confirmed_at) VALUES
+            ('P1', 'Part 1', '2026-10-01T00:00:00.000000Z', '2026-10-01T00:00:00.000000Z', '2026-10-01T00:00:00.000000Z'),
+            ('OTHER', 'Other', NULL, NULL, NULL);
+        INSERT INTO Suppliers(supplier_id, name, default_days) VALUES ('S1', 'Supplier 1', 2);
+        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id) VALUES
+            ('G1', 'P1', 2, 3, 'merged', 2, 'S1'),
+            ('G2', 'OTHER', 2, 2, 'merged', 3, 'S1');
+        INSERT INTO PartOperations(part_no, seq, op_type_name, source, ext_group_id, status, source_confirmed_at, hours_confirmed_at) VALUES
+            ('P1', 1, 'Turning', 'internal', NULL, 'active', '2026-10-01T00:00:00.000000Z', '2026-10-01T00:00:00.000000Z'),
+            ('P1', 2, 'HeatTreat', 'external', 'G1', 'deleted', NULL, NULL),
+            ('P1', 3, 'HeatTreat', 'external', 'G1', 'active', '2026-10-01T00:00:00.000000Z', '2026-10-01T00:00:00.000000Z'),
+            ('OTHER', 1, 'Milling', 'internal', NULL, 'active', NULL, NULL),
+            ('OTHER', 2, 'HeatTreat', 'external', 'G2', 'active', NULL, NULL);
         """
     )
     conn.commit()
-    part_ref = conn.execute(
-        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='part' AND entity_key='P1' AND active=1"
-    ).fetchone()[0]
 
     statements = []
     conn.set_trace_callback(statements.append)
     try:
-        rows = WorkbenchProcessQueryRepository(conn, part_ref=part_ref).operations()
+        parts, rows, groups = WorkbenchProcessQueryRepository(conn).part_closure(["P1"])
     finally:
         conn.set_trace_callback(None)
+    assert [row["part_no"] for row in parts] == ["P1"]
     assert [(row["part_no"], row["seq"], row["status"]) for row in rows] == [
         ("P1", 1, "active"),
         ("P1", 2, "deleted"),
-        ("P2", 1, "deleted"),
+        ("P1", 3, "active"),
     ]
-    ops_sql = next(sql for sql in statements if "scoped_ops ON scoped_ops.id=o.id" in sql)
-    plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + ops_sql)]
-    assert any("idx_part_operations_part" in detail for detail in plan)
-    assert any("idx_part_operations_ext_group" in detail for detail in plan)
-    assert not any(detail.startswith("SCAN PartOperations") or detail.startswith("SCAN o ") for detail in plan)
+    assert [row["group_id"] for row in groups] == ["G1"]
+    ops_sql = next(sql for sql in statements if "FROM PartOperations o" in sql)
+    ops_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + ops_sql)]
+    assert any("SEARCH" in detail and "(part_no=?)" in detail for detail in ops_plan), ops_plan
+    assert not any(detail.startswith("SCAN PartOperations") or detail.startswith("SCAN o ") for detail in ops_plan)
 
-    # 新实体的编号或别名撞上遗留的有效编号：遗留编号只停用一次（版本只加 1），新实体拿到唯一有效编号。
-    def stale(number, kind, key, alternate):
-        ref = f"{number:048x}"
-        conn.execute("INSERT INTO WorkbenchEntityRefs(ref, kind, entity_key, alternate_key) VALUES (?, ?, ?, ?)",
-                     (ref, kind, key, alternate))
-        return ref
+    groups_sql = next(sql for sql in statements if "FROM ExternalGroups eg" in sql)
+    groups_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + groups_sql)]
+    assert any("idx_external_groups_part" in detail for detail in groups_plan), groups_plan
 
-    def deactivated_once(ref, kind, alternate):
-        assert tuple(conn.execute("SELECT active, revision FROM WorkbenchEntityRefs WHERE ref=?", (ref,)).fetchone()) == (0, 2)
-        assert conn.execute("SELECT COUNT(*) FROM WorkbenchEntityRefs WHERE kind=? AND alternate_key=? AND active=1",
-                            (kind, alternate)).fetchone()[0] == 1
-
-    named = (("op_type", "OpTypes", "op_type_id", ""), ("resource_team", "ResourceTeams", "team_id", ""),
-             ("machine_group", "WorkbenchMachineGroups", "group_id", ""),
-             ("shift_profile", "WorkbenchShiftProfiles", "profile_id", ", anchor_date, cycle_days"))
-    for number, (kind, table, key, extra) in enumerate(named, 1):
-        values = ", '2026-01-01', 7" if extra else ""
-        ref = stale(number, kind, "STALE", "dup")
-        conn.execute(f"INSERT INTO {table}({key}, name{extra}) VALUES ('NEW', 'dup'{values})")
-        deactivated_once(ref, kind, "dup")
-        ref = stale(number + 10, kind, "RENAMED", "renamed")  # 编号和别名都撞上同一条遗留编号
-        conn.execute(f"UPDATE {table} SET {key}='RENAMED', name='renamed' WHERE {key}='NEW'")
-        deactivated_once(ref, kind, "renamed")
-    ref = stale(20, "template_operation", "STALE", "P2:9")
-    conn.execute("INSERT INTO PartOperations(part_no, seq, op_type_name, source, status) VALUES ('P2', 9, 'Milling', 'internal', 'active')")
-    deactivated_once(ref, "template_operation", "P2:9")
+    reset_statements = []
+    conn.set_trace_callback(reset_statements.append)
+    try:
+        PartOperationRepository(conn).reset_group_hours_confirmations(
+            json.dumps(["G1"]), part_nos_json=json.dumps(["P1"])
+        )
+        conn.commit()
+    finally:
+        conn.set_trace_callback(None)
+    ext_group_sql = next(sql for sql in reset_statements if "UPDATE PartOperations" in sql and "ext_group_id IN" in sql)
+    ext_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + ext_group_sql)]
+    assert any("idx_part_operations_ext_group" in detail for detail in ext_plan), ext_plan
+    assert not any(detail.startswith("SCAN PartOperations") for detail in ext_plan), ext_plan

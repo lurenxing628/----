@@ -1,6 +1,6 @@
 """Comparison gate between two saved history metrics of the same definition."""
 
-COVERAGE_FIELDS = ("covered_batch_refs", "covered_operation_refs", "covered_resource_refs")
+from core.services.workbench.facts.decision_metrics import COVERAGE_MEMBER_FIELDS as COVERAGE_FIELDS
 
 
 def metric_reason(code, message):
@@ -32,11 +32,18 @@ def gate_history_metric(definition, before_metric, after_metric, *, production_s
     elif definition["source"] == "archived_resource_calendar" and definition["key"].endswith(("utilization_ratio", "balance_cv")) and (
             before_metric["denominator_hours"] != after_metric["denominator_hours"]):
         state, reason = "different_coverage", metric_reason("history_resource_capacity_changed", "两侧资源比例指标的容量分母不同。")
+    elif definition["key"] in ("changed_operation_count", "machine_change_count") and (
+            before_metric.get("comparison_baseline") is None
+            or before_metric.get("comparison_baseline") != after_metric.get("comparison_baseline")):
+        state, reason = "different_coverage", metric_reason("history_stability_baseline_changed", "两侧安排变化指标的对照基准不同。")
     else:
         origin = definition["source"]
-        required = ("covered_batch_refs",) if origin == "archived_delivery" or definition["scope"] == "saved_algorithm_batches" else (
+        required = (
+            ("covered_batch_refs", "closed_out_batch_refs") if origin == "archived_delivery" else
+            ("covered_batch_refs",) if definition["scope"] == "saved_algorithm_batches" else
             ("covered_resource_refs",) if origin == "archived_resource_calendar" or definition["scope"] == "saved_schedule_resources" else
-            ("covered_operation_refs",) if definition["scope"] in ("full_admission", "full_candidate", "fixed_changeover_window") else ())
+            ("covered_operation_refs",) if definition["scope"] in ("full_admission", "full_candidate", "fixed_changeover_window") else ()
+        )
         members_known = all(before_metric.get(key) is not None and after_metric.get(key) is not None for key in required)
         same = members_known and before_metric.get("total_count") == after_metric.get("total_count") and all(
             (set(before_metric[key]) == set(after_metric[key]) if before_metric.get(key) is not None and after_metric.get(key) is not None

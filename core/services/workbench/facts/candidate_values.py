@@ -10,7 +10,7 @@ def corrupt() -> NoReturn:
     reject("candidate_artifact_invalid", "这次排产保存的结果缺失或不一致，请到「排产记录」核对；仍有问题请联系维护人员。", 500)
 
 
-def gap(field, code="not_recorded"):
+def gap(field, code):
     texts = {"not_recorded": "排产时没有记下这一项。", "invalid_stored_value": "排产时记下的这一项格式不对。",
              "blob_metadata": "排产时这一项的记录格式无法显示，请联系维护人员核对。",
              "source_missing": "排产时的原始记录已不存在。",
@@ -22,24 +22,6 @@ def is_blob_metadata(value) -> bool:
     if type(value) is bytes:
         return True
     return type(value) is dict and set(value) == {"$sqlite_blob"} and type(value["$sqlite_blob"]) is str
-
-
-def is_stored_text(value) -> bool:
-    """A stored text value readers show as it is: a non-empty string without NUL."""
-    return type(value) is str and value != "" and "\x00" not in value
-
-
-def text(value, field, gaps):
-    if is_stored_text(value):
-        return value
-    if value is None or value == "":
-        code = "not_recorded"
-    elif is_blob_metadata(value):
-        code = "blob_metadata"
-    else:
-        code = "invalid_stored_value"
-    gaps.append(gap(field, code))
-    return None
 
 
 def number(value, field, gaps, *, integer=False):

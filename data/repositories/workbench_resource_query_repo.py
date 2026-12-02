@@ -1,8 +1,9 @@
 """SQL filtering before pagination; no implicit entity or relationship creation."""
 
 import json
-from typing import Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_resource_status import PUBLIC_STATUS_VALUES, public_status_sql
 from core.models.workbench_resource_table_query import SqlOrder
 
@@ -26,11 +27,37 @@ class WorkbenchResourceQueryRepository(BaseRepository):
         return order_by(order, query.direction, alias="source", status=_public_status(query.kind), code="source." + key)
 
     def toolbar_keys(self, query, order: Optional[SqlOrder] = None):
-        """工具栏范围内的编号；给了 ``order`` 按它排（导出等要顺序的读取），否则按编号（建格子索引、计数用）。"""
+        """工具栏范围内的编号；给了 ``order`` 按它排（导出等要顺序的读取），否则无序返回。"""
         key, source, where, params = self._scope(query)
-        by = "source." + key if order is None else self._order(query, order, key)
+        order_sql = "" if order is None else " ORDER BY " + self._order(query, order, key)
         return [row["business_code"] for row in self.fetchall(
-            "SELECT source." + key + " AS business_code" + source + where + " ORDER BY " + by, params)]
+            "SELECT source." + key + " AS business_code" + source + where + order_sql, params)]
+
+    def toolbar_count(self, query) -> int:
+        _key, source, where, params = self._scope(query)
+        return int(self.fetchvalue("SELECT COUNT(*)" + source + where, params))
+
+    def operator_authorization_count(
+        self, query=None, *, codes: Optional[Sequence[str]] = None
+    ) -> int:
+        if codes is not None:
+            if not codes:
+                return 0
+            return int(
+                self.fetchvalue(
+                    "SELECT COUNT(*) FROM OperatorMachine WHERE operator_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(list(codes)),),
+                )
+            )
+        if query is None:
+            return int(self.fetchvalue("SELECT COUNT(*) FROM OperatorMachine"))
+        key, source, where, params = self._scope(query)
+        return int(
+            self.fetchvalue(
+                f"SELECT COUNT(*) FROM OperatorMachine WHERE operator_id IN (SELECT source.{key}{source}{where})",
+                params,
+            )
+        )
 
     def _scope(self, query, keys: Optional[Sequence[str]] = None):
         table, key = _TABLES[query.kind]
@@ -80,13 +107,61 @@ class WorkbenchResourceQueryRepository(BaseRepository):
             )
         return counts
 
-    def page_rows(self, query, order: SqlOrder):
+    def _identity_query(self, query, order: Optional[SqlOrder] = None):
         key, source, where, params = self._scope(query)
-        join = " LEFT JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
+        join = " CROSS JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
+        order_sql = "" if order is None else " ORDER BY " + self._order(query, order, key)
+        sql = (
+            "SELECT source." + key + " AS business_code, refs.ref, refs.revision"
+            + source + join + where + order_sql
+        )
+        return sql, [query.kind] + params
+
+    def toolbar_identities(self, query, order: Optional[SqlOrder] = None):
+        sql, params = self._identity_query(query, order)
+        return self.fetchall(sql, params)
+
+    def toolbar_records(self, query) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        key, source, where, params = self._scope(query)
+        join = " CROSS JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
+        joined = self.fetchall(
+            "SELECT source.*, refs.ref AS _ref, refs.revision AS _revision"
+            + source + join + where,
+            [query.kind] + params,
+        )
+        records: List[Dict[str, Any]] = []
+        identities: List[Dict[str, Any]] = []
+        for row in joined:
+            identities.append(
+                {
+                    "business_code": row[key],
+                    "ref": row.pop("_ref"),
+                    "revision": row.pop("_revision"),
+                }
+            )
+            records.append(row)
+        return records, identities
+
+    def active_record_by_ref(self, kind: str, ref: str) -> Optional[Tuple[WorkbenchEntityIdentity, Dict[str, Any]]]:
+        table, key = _TABLES[kind]
+        row = self.fetchone(
+            f"SELECT source.*, refs.ref AS _ref, refs.revision AS _revision "
+            f"FROM WorkbenchEntityRefs AS refs "
+            f"CROSS JOIN {table} AS source ON source.{key} = refs.entity_key "
+            f"WHERE refs.ref = ? AND refs.kind = ? AND refs.active = 1",
+            (ref, kind),
+        )
+        if row is None:
+            return None
+        ref_val = row.pop("_ref")
+        revision = row.pop("_revision")
+        return WorkbenchEntityIdentity(ref_val, kind, row[key], revision, True), row
+
+    def page_rows(self, query, order: SqlOrder):
+        sql, params = self._identity_query(query, order)
         return self.fetchall(
-            "SELECT source." + key + " AS business_code, refs.ref, refs.revision" + source + join + where
-            + " ORDER BY " + self._order(query, order, key) + " LIMIT ? OFFSET ?",
-            [query.kind] + params + [query.size, (query.number - 1) * query.size],
+            sql + " LIMIT ? OFFSET ?",
+            params + [query.size, (query.number - 1) * query.size],
         )
 
     def create_relations(self, kind):
@@ -107,7 +182,7 @@ class WorkbenchResourceQueryRepository(BaseRepository):
                 category = "external" if kind == "supplier" else "internal"
                 condition = " WHERE source.category IN ('" + category + "','both')"
             result[relation] = self.fetchall(
-                f"SELECT source.*,refs.ref,refs.revision FROM {table} source LEFT JOIN WorkbenchEntityRefs refs "
+                f"SELECT source.*,refs.ref FROM {table} source CROSS JOIN WorkbenchEntityRefs refs "
                 f"ON refs.kind=? AND refs.active=1 AND refs.entity_key=source.{key}"
                 + condition + f" ORDER BY source.{key}", (relation,))
         if kind == "operator":
@@ -117,9 +192,7 @@ class WorkbenchResourceQueryRepository(BaseRepository):
         return result
 
     def summary(self):
-        result = {kind: self.fetchvalue(f"SELECT COUNT(*) FROM {table}") for kind, (table, _) in _TABLES.items()}
-        result["part"] = self.fetchvalue("SELECT COUNT(*) FROM Parts")
-        result["material"] = self.fetchvalue("SELECT COUNT(*) FROM Materials")
-        result["internal_op_types"] = self.fetchvalue("SELECT COUNT(*) FROM OpTypes WHERE category IN ('internal','both')")
-        result["external_op_types"] = self.fetchvalue("SELECT COUNT(*) FROM OpTypes WHERE category IN ('external','both')")
-        return result
+        return {
+            "part": self.fetchvalue("SELECT COUNT(*) FROM Parts"),
+            "material": self.fetchvalue("SELECT COUNT(*) FROM Materials"),
+        }

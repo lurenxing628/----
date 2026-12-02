@@ -13,7 +13,8 @@ from tests.workbench.template_lineage_support import completed
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
 from web.routes.workbench.calibration_adoption import register_calibration_adoption_routes
-from web.routes.workbench.write_context import issue_write_context, validate_write_context
+from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import install_wall_clock
 
 PREVIEW_INTENT = {"reason": "Adopt verified completed production samples", "declared_operator": "Declared reviewer"}
@@ -24,7 +25,8 @@ KEY = "calibration-adoption-request-0001"
 def service(conn, **kwargs):
     return WorkbenchCalibrationAdoptionService(conn, **{
         "integration_enabled": True, "clock": lambda: NOW, "actor_provider": lambda: "local-test-operator",
-        "context_factory": issue_write_context, "context_validator": validate_write_context, **kwargs})
+        "context_factory": issue_write_context, "context_admitter": admit_write_context,
+        "admission": PLAN_READ_SLOTS.slot, **kwargs})
 
 
 @pytest.fixture(name="adoption_case")

@@ -1,20 +1,28 @@
-"""Initial-plan comparison directly over self-contained ScheduleHistory and Schedule."""
+"""Initial-plan comparison directly over self-contained ScheduleHistory and Schedule.
+
+The workspace summary counts the compared operations in SQL over the requested window (or whole versions) and
+registers only out-of-scope current live entries plus baseline-only frozen entries; the on-demand detail paginates
+``operation_ref ASC`` in SQL and rejoins both versions by ``(operation_ref, version)`` without window clipping,
+projecting only the requested page. Both sides of positive-duration internal ``execution_seed`` rows read their
+own version's frozen ``gantt_graph_json`` segments while merging adjacent identical resources.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 
+from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_plan_scope import PlanReadScope
-from core.services.scheduler.workbench_plan_catalog import PlanCatalogEntry, plan_catalog_entry
-from core.services.workbench.facts.adoption_baseline_values import REASONS as ADOPTION_REASONS
-from core.shared.local_datetime import us_to_iso
+from core.shared.local_datetime import LocalWindow
+from core.shared.pagination import page_count
 
 from .projection import (
     build_plan_provenance,
     project_frozen_tasks,
     project_plan,
+    project_tasks,
     resource_ref,
     row_frozen_resource_entries,
     row_resource_entries,
@@ -22,234 +30,365 @@ from .projection import (
 from .read_context import PlanReadContext, overlaps_us
 
 _CHANGE_FIELDS = ("start", "end", "machine_ref", "operator_ref")
-_REASONS = {
-    **ADOPTION_REASONS,
-    "baseline_unavailable": "试调依据的那份计划摘要或明细无效，对不全，这里不显示对比。",
-    "baseline_task_invalid": "对比工序的时间、批次信息或编号不完整，给不出完整对比。请刷新后重试。",
-}
 
 
 @dataclass(frozen=True)
 class PlanBaselineFacts:
-    """Off-wire evidence of one baseline read: the plan's provenance and the directory entries of the compared
-    rows (none when the comparison is unavailable)."""
+    """Off-wire evidence of one baseline read: the plan's provenance and the incremental directory entries
+    not already registered by the workspace (out-of-scope current live entries plus baseline-only frozen
+    entries; empty when the comparison is unavailable)."""
 
     provenance: Dict[str, Any]
     resource_entries: List[Dict[str, Any]]
 
 
-def _unavailable(code: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    data = {
+def _unavailable() -> Dict[str, Any]:
+    return {
         "state": "unavailable",
-        "reason_code": code,
-        "reason": _REASONS[code],
+        "reason_code": "no_adoption_baseline",
+        "reason": "这是首版正式计划，没有上一版可供对比。",
         "baseline_plan": None,
         "items": [],
         "item_count": 0,
         "items_complete": False,
     }
-    return data, []
 
 
-def _light_before_tasks(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [
-        {
-            "task_ref": row["task_ref"],
-            "operation_ref": row["operation_ref"],
-            "machine_ref": row["machine_ref"],
-            "operator_ref": row["operator_ref"],
-            "supplier_ref": row["supplier_ref"],
-            "start": us_to_iso(row["start_us"]),
-            "end": us_to_iso(row["end_us"]),
-            "_row": row,
-        }
-        for row in rows
-    ]
-
-
-def _light_after_tasks(rows: List[Dict[str, Any]], resources: Dict[str, Any]) -> List[Dict[str, Any]]:
-    return [
-        {
-            "task_ref": row["task_ref"],
-            "operation_ref": row["operation_ref"],
-            "machine_ref": resource_ref(row, "machine", resources),
-            "operator_ref": resource_ref(row, "operator", resources),
-            "supplier_ref": row["supplier_ref"],
-            "start": us_to_iso(row["start_us"]),
-            "end": us_to_iso(row["end_us"]),
-            "_row": row,
-        }
-        for row in rows
-    ]
-
-
-def _by_operation(tasks: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    return {task["operation_ref"]: task for task in tasks}
-
-
-def _in_scope(task: Optional[Dict[str, Any]], start_us: Optional[int], end_us: Optional[int]) -> bool:
-    if task is None:
+def _in_scope(row: Optional[Dict[str, Any]], window: Optional[LocalWindow]) -> bool:
+    if row is None:
         return False
-    if start_us is None or end_us is None:
-        return True
-    return overlaps_us(task["_row"], start_us, end_us)
+    return window is None or overlaps_us(row, window.bounds_us)
 
 
-def _comparison_items(
-    before_tasks: List[Dict[str, Any]],
-    after_tasks: List[Dict[str, Any]],
-    start_us: Optional[int],
-    end_us: Optional[int],
+@dataclass(frozen=True)
+class _Pair:
+    """One compared operation: its baseline and current rows (None on the side without it) and whether each
+    side overlaps the selected range."""
+
+    operation_ref: str
+    before: Optional[Dict[str, Any]]
+    after: Optional[Dict[str, Any]]
+    before_in_scope: bool
+    after_in_scope: bool
+
+
+@dataclass(frozen=True)
+class _FrozenOccupiedSegments:
+    by_operation: Dict[str, List[Dict[str, Any]]]
+
+    def task_segments(self, operation_ref: str) -> List[Dict[str, Any]]:
+        return self.by_operation.get(operation_ref, [])
+
+
+def _is_frozen_seed_row(row: Mapping[str, Any]) -> bool:
+    return row["source"] == "internal" and row["basis_kind"] == "execution_seed" and not row["is_point_event"]
+
+
+def _has_frozen_seed_rows(rows: Sequence[Mapping[str, Any]]) -> bool:
+    return any(_is_frozen_seed_row(row) for row in rows)
+
+
+def _frozen_segments_by_operation(graph: Mapping[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+    return {
+        node["operation_ref"]: node["segments"]
+        for node in graph["nodes"]
+        if "segments" in node and node["segments"]
+    }
+
+
+def _ordered_resources(
+    row: Optional[Mapping[str, Any]],
+    *,
+    segments_by_op: Mapping[str, Sequence[Mapping[str, Any]]],
+    live_resources: Any,
+) -> Dict[str, List[Dict[str, Optional[str]]]]:
+    """Ordered resource sequence of one arrangement side: adjacent identical segment resources merged.
+
+    Positive-duration internal ``execution_seed`` rows on both ``before`` and ``after`` consume their own
+    version's frozen ``segments`` (``machine_label`` / ``operator_label``) from ``gantt_graph_json`` while
+    merging adjacent identical resources. External rows, point events and planned/derived rows use the row's
+    own resource.
+    """
+    if row is None:
+        return {"machine": [], "operator": []}
+    if _is_frozen_seed_row(row):
+        segments = segments_by_op[row["operation_ref"]]
+        ordered: Dict[str, List[Dict[str, Optional[str]]]] = {}
+        for kind in ("machine", "operator"):
+            key = kind + "_ref"
+            label_key = kind + "_label"
+            seq: List[Dict[str, Optional[str]]] = []
+            for segment in segments:
+                ref = segment[key]
+                if not seq or seq[-1]["ref"] != ref:
+                    seq.append({"ref": ref, "label": segment[label_key]})
+            ordered[kind] = seq
+        return ordered
+    ordered = {}
+    for kind in ("machine", "operator"):
+        if live_resources is None:
+            ref = row[kind + "_ref"]
+            label = row[kind + "_label"]
+        else:
+            ref = resource_ref(row, kind, live_resources)
+            label = row[kind + "_name"]
+        ordered[kind] = [] if ref is None else [{"ref": ref, "label": label}]
+    return ordered
+
+
+def _changed_fields(
+    old: Dict[str, Any],
+    new: Dict[str, Any],
+    *,
+    before_resources: Mapping[str, Sequence[Mapping[str, Optional[str]]]],
+    after_resources: Mapping[str, Sequence[Mapping[str, Optional[str]]]],
+) -> List[str]:
+    """The compared fields that differ: times as stored microseconds, resources as each version's ordered
+    occupied-segment resource sequence (or the row's own resource when unsegmented)."""
+    before = {
+        "start": old["start_us"],
+        "end": old["end_us"],
+        "machine_ref": tuple(item["ref"] for item in before_resources["machine"]),
+        "operator_ref": tuple(item["ref"] for item in before_resources["operator"]),
+    }
+    after = {
+        "start": new["start_us"],
+        "end": new["end_us"],
+        "machine_ref": tuple(item["ref"] for item in after_resources["machine"]),
+        "operator_ref": tuple(item["ref"] for item in after_resources["operator"]),
+    }
+    return [key for key in _CHANGE_FIELDS if before[key] != after[key]]
+
+
+@dataclass(frozen=True)
+class PlanBaselineResolution:
+    """One resolution of a plan's adoption baseline inside a read scope."""
+
+    history: Dict[str, Any]
+    resolved: Optional[Tuple[int, str, SchedulePlanResolution]]
+
+
+def _resolve_baseline(
+    history: Dict[str, Any], context: PlanReadContext
+) -> Optional[Tuple[int, str, SchedulePlanResolution]]:
+    base_version = history["baseline_version"]
+    if base_version is None:
+        return None
+    base_history = cast(Dict[str, Any], context.history(base_version))
+    base_entry = context.plan_query.resolve_existing_plan(base_history)
+    return base_version, history["baseline_ref"], base_entry
+
+
+def resolve_plan_baseline(entry: SchedulePlanResolution, context: PlanReadContext) -> PlanBaselineResolution:
+    """一次核定所选计划头行与原安排基准准入，返回可供下游复用的解析结果，不读明细。"""
+    history = cast(Dict[str, Any], context.history(entry.version))
+    return PlanBaselineResolution(history, _resolve_baseline(history, context))
+
+
+def _available_envelope(
+    scope: PlanReadScope,
+    history: Dict[str, Any],
+    base_entry: SchedulePlanResolution,
+    base_ref: str,
+    total: int,
+) -> Dict[str, Any]:
+    return {
+        "state": "available",
+        "reason_code": None,
+        "reason": None,
+        "basis": history["source_kind"],
+        "baseline_plan": project_plan(base_entry, base_ref),
+        "comparison_scope": {
+            "scope": scope.scope(),
+            "selection": "either_side_overlap",
+            "boundary": "half_open",
+            "alignment": "operation_ref",
+            "time_basis": "factory_local",
+            "task_times": "unclipped",
+        },
+        "compared_fields": list(_CHANGE_FIELDS),
+        "items": [],
+        "item_count": total,
+        "items_complete": total == 0,
+    }
+
+
+def _frozen_occupied(
+    rows: Sequence[Mapping[str, Any]],
+    segments_by_op: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> _FrozenOccupiedSegments:
+    by_op: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        if not _is_frozen_seed_row(row):
+            continue
+        raw = segments_by_op[row["operation_ref"]]
+        by_op[row["operation_ref"]] = [
+            {
+                "start": seg["start"],
+                "end": seg["end"],
+                "machine": {
+                    "ref": seg["machine_ref"],
+                    "label": seg["machine_label"],
+                },
+                "operator": {
+                    "ref": seg["operator_ref"],
+                    "label": seg["operator_label"],
+                },
+            }
+            for seg in raw
+        ]
+    return _FrozenOccupiedSegments(by_op)
+
+
+def _items(
+    context: PlanReadContext,
+    scope,
+    page: List[_Pair],
+    *,
+    base_version: int,
+    selected_version: int,
+    base_ref: str,
+    after_resources,
 ) -> List[Dict[str, Any]]:
-    before, after = _by_operation(before_tasks), _by_operation(after_tasks)
-    items: List[Dict[str, Any]] = []
-    for operation_ref in sorted(set(before) | set(after)):
-        old, new = before.get(operation_ref), after.get(operation_ref)
-        changed = [key for key in _CHANGE_FIELDS if old[key] != new[key]] if old and new else []
+    """The page's compared operations with their display tasks: only this page's rows are projected, and each
+    version's execution-seed segments come from its own frozen gantt_graph."""
+    before_rows = [pair.before for pair in page if pair.before is not None]
+    after_rows = [pair.after for pair in page if pair.after is not None]
+    out_of_scope_rows = [pair.after for pair in page if pair.after is not None and not pair.after_in_scope]
+    before_segments = (
+        _frozen_segments_by_operation(context.gantt_graph(base_version))
+        if _has_frozen_seed_rows(before_rows)
+        else {}
+    )
+    after_segments = (
+        _frozen_segments_by_operation(context.gantt_graph(selected_version))
+        if _has_frozen_seed_rows(after_rows)
+        else {}
+    )
+    before_occupied = _frozen_occupied(before_rows, before_segments)
+    after_occupied = _frozen_occupied(out_of_scope_rows, after_segments)
+    before_tasks = {task["task_ref"]: task for task in project_frozen_tasks(base_ref, before_rows, before_occupied)}
+    out_of_scope_tasks = {
+        task["task_ref"]: task
+        for task in project_tasks(scope.plan_ref, out_of_scope_rows, after_resources, after_occupied)
+    }
+    items = []
+    for pair in page:
+        old, new = pair.before, pair.after
+        before_res = _ordered_resources(old, segments_by_op=before_segments, live_resources=None)
+        after_res = _ordered_resources(
+            new, segments_by_op=after_segments, live_resources=after_resources
+        )
+        changed = (
+            _changed_fields(old, new, before_resources=before_res, after_resources=after_res)
+            if old is not None and new is not None
+            else []
+        )
         change = "added" if old is None else "removed" if new is None else "changed" if changed else "unchanged"
         items.append(
             {
-                "operation_ref": operation_ref,
+                "operation_ref": pair.operation_ref,
                 "change": change,
                 "changed_fields": changed,
-                "before": old,
-                "after": new,
-                "before_in_scope": _in_scope(old, start_us, end_us),
-                "after_in_scope": _in_scope(new, start_us, end_us),
+                "before": None if old is None else before_tasks[old["task_ref"]],
+                "after": (
+                    None
+                    if new is None
+                    else {"task_ref": new["task_ref"]}
+                    if pair.after_in_scope
+                    else out_of_scope_tasks[new["task_ref"]]
+                ),
+                "before_resources": before_res,
+                "after_resources": after_res,
+                "before_in_scope": pair.before_in_scope,
+                "after_in_scope": pair.after_in_scope,
             }
         )
     return items
 
 
-class _BaselineReader:
-    def __init__(self, entry, scope, context: PlanReadContext, *, include_items=False, page=None, size=None):
-        self.entry, self.scope = entry, scope
-        self.context = context
-        self.include_items = include_items
-        self.page, self.size = page, size
-
-    def read(self, history: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-        base_version = history["baseline_version"]
-        if base_version is None:
-            return _unavailable("no_adoption_baseline")
-        base_ref = history["baseline_ref"]
-        base_history = self.context.history(base_version)
-        if base_history is None:
-            return _unavailable("adoption_baseline_archived")
-        base_entry = plan_catalog_entry(self.context.plan_query, base_history)
-        if not base_entry.can_view:
-            return _unavailable("baseline_unavailable")
-        before_rows = self.context.schedule_rows(base_version)
-        if not before_rows:
-            return _unavailable("adoption_baseline_archived")
-        after_rows = self.context.detail_rows(self.entry)
-        after_resources = self.context.resource_identities(after_rows)
-        before_light = _light_before_tasks(before_rows)
-        after_light = _light_after_tasks(after_rows, after_resources)
-        return self._comparison(base_entry, base_ref, before_light, after_light, history["source_kind"], after_resources)
-
-    def _comparison(self, base_entry, base_ref: str, before, after, basis: str, after_resources):
-        start_us, end_us = self.context.scope_range_us(self.scope)
-        items = _comparison_items(before, after, start_us, end_us)
-        visible = [item for item in items if item["before_in_scope"] or item["after_in_scope"]]
-        visible_after_rows = [item["after"]["_row"] for item in visible if item["after"] is not None]
-        visible_before_rows = [item["before"]["_row"] for item in visible if item["before"] is not None]
-        # Current-plan rows register live machine/operator labels first; baseline-only rows fall back to frozen labels.
-        entries = row_resource_entries(visible_after_rows, after_resources) + row_frozen_resource_entries(
-            visible_before_rows
-        )
-        data: Dict[str, Any] = {
-            "state": "available",
-            "reason_code": None,
-            "reason": None,
-            "basis": basis,
-            "baseline_plan": project_plan(base_entry, base_ref),
-            "comparison_scope": {
-                "scope": self.scope.scope(),
-                "selection": "either_side_overlap",
-                "boundary": "half_open",
-                "alignment": "operation_ref",
-                "time_basis": "factory_local",
-                "task_times": "unclipped",
-            },
-            "compared_fields": list(_CHANGE_FIELDS),
-            "items": [],
-            "item_count": len(visible),
-            "items_complete": len(visible) == 0,
-        }
-        if not self.include_items:
-            return data, entries
-        target_visible = (
-            visible[(self.page - 1) * self.size : self.page * self.size]
-            if self.page is not None and self.size is not None
-            else visible
-        )
-        before_page_rows = [item["before"]["_row"] for item in target_visible if item["before"] is not None]
-        before_tasks = (
-            {task["task_ref"]: task for task in project_frozen_tasks(base_ref, before_page_rows)}
-            if before_page_rows
-            else {}
-        )
-        out_of_scope_rows = [
-            item["after"]["_row"]
-            for item in target_visible
-            if item["after"] is not None and not item["after_in_scope"]
-        ]
-        out_of_scope_tasks = {}
-        if out_of_scope_rows:
-            projected_out = self.context.projected_tasks(self.scope.plan_ref, out_of_scope_rows, resources=after_resources)
-            out_of_scope_tasks = {task["task_ref"]: task for task in projected_out}
-        compact_visible = [
-            dict(
-                item,
-                before=(
-                    None
-                    if item["before"] is None
-                    else before_tasks[item["before"]["task_ref"]]
-                ),
-                after=(
-                    None
-                    if item["after"] is None
-                    else {"task_ref": item["after"]["task_ref"]}
-                    if item["after_in_scope"]
-                    else out_of_scope_tasks[item["after"]["task_ref"]]
-                ),
-            )
-            for item in target_visible
-        ]
-        return (
-            dict(
-                data,
-                items=compact_visible,
-                item_count=len(visible),
-                items_complete=(len(compact_visible) == len(visible)),
-            ),
-            entries,
-        )
-
-
-def build_plan_baseline(
-    conn,
+def build_plan_baseline_summary(
     *,
-    entry: PlanCatalogEntry,
+    entry: SchedulePlanResolution,
     scope: PlanReadScope,
     context: PlanReadContext,
-    include_items: bool = False,
-    page: Optional[int] = None,
-    size: Optional[int] = None,
+    resolution: PlanBaselineResolution,
+    registered_resource_keys: Set[Tuple[str, str]],
 ) -> Tuple[Dict[str, Any], PlanBaselineFacts]:
-    if not conn.in_transaction:
-        raise RuntimeError("Baseline reads require a caller-owned read transaction.")
-    reader = _BaselineReader(
-        entry, scope, context, include_items=include_items, page=page, size=size
+    """The workspace's comparison summary: the compared count from SQL over the requested window, with the plan's
+    provenance and the incremental directory entries not yet registered by the workspace.
+
+    ``registered_resource_keys`` is the workspace's newly built exclusive set; out-of-scope live keys are added
+    in place before filtering baseline frozen entries.
+    """
+    algorithm = context.history_documents(entry.version).algorithm
+    provenance = build_plan_provenance(resolution.history, algorithm=algorithm)
+    if resolution.resolved is None:
+        return _unavailable(), PlanBaselineFacts(provenance, [])
+    base_version, base_ref, base_entry = resolution.resolved
+    total, out_of_scope_after_rows, before_rows = context.repo.read_baseline_summary(
+        base_version=base_version,
+        selected_version=entry.version,
+        window=scope.window,
     )
-    with context.read_scope():
-        history = cast(Dict[str, Any], context.history(entry.locator.version))
-        provenance = build_plan_provenance(history)
-        try:
-            data, entries = reader.read(history)
-        except WorkbenchCommandRejected as exc:
-            if exc.code not in ("plan_unavailable", "identity_missing"):
-                raise
-            data, entries = _unavailable("baseline_task_invalid")
-    return data, PlanBaselineFacts(provenance, entries)
+    data = _available_envelope(scope, resolution.history, base_entry, base_ref, total)
+    out_of_scope_entries = (
+        row_resource_entries(out_of_scope_after_rows, context.resource_identities(out_of_scope_after_rows))
+        if out_of_scope_after_rows
+        else []
+    )
+    registered_resource_keys.update((item["kind"], item["ref"]) for item in out_of_scope_entries)
+    frozen_entries = row_frozen_resource_entries(before_rows, registered_resource_keys)
+    return data, PlanBaselineFacts(provenance, out_of_scope_entries + frozen_entries)
+
+
+def _page(total: int, page: int, size: int) -> Dict[str, Any]:
+    """The detail page of ``total`` compared operations; a page beyond them is rejected."""
+    pages = page_count(total, size)
+    if page > pages:
+        raise WorkbenchCommandRejected("invalid_input", "原安排对比页码超出范围，请刷新后重试。", 400)
+    return {"number": page, "size": size, "total": total, "pages": pages, "has_more": page < pages}
+
+
+def build_plan_baseline_page(
+    *, entry: SchedulePlanResolution, scope: PlanReadScope, context: PlanReadContext, page: int, size: int,
+) -> Dict[str, Any]:
+    """One detail page of the comparison: ``operation_ref ASC`` pagination is pushed into SQLite and only the
+    requested page's rows are rejoined and projected."""
+    resolution = resolve_plan_baseline(entry, context)
+    if resolution.resolved is None:
+        return dict(_unavailable(), page=_page(0, page, size))
+    base_version, base_ref, base_entry = resolution.resolved
+    total, paged_refs, before_by_op, after_by_op = context.repo.page_baseline_pairs(
+        base_version=base_version,
+        selected_version=entry.version,
+        window=scope.window,
+        offset=(page - 1) * size,
+        limit=size,
+    )
+    page_dto = _page(total, page, size)
+    data = _available_envelope(scope, resolution.history, base_entry, base_ref, total)
+    if not paged_refs:
+        return dict(data, page=page_dto)
+    pairs = [
+        _Pair(
+            op_ref,
+            old,
+            new,
+            _in_scope(old, scope.window),
+            _in_scope(new, scope.window),
+        )
+        for op_ref in paged_refs
+        for old, new in ((before_by_op.get(op_ref), after_by_op.get(op_ref)),)
+    ]
+    after_resources = context.resource_identities(list(after_by_op.values()))
+    items = _items(
+        context,
+        scope,
+        pairs,
+        base_version=base_version,
+        selected_version=entry.version,
+        base_ref=base_ref,
+        after_resources=after_resources,
+    )
+    return dict(data, items=items, items_complete=len(items) == total, page=page_dto)

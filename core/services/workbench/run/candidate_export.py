@@ -1,16 +1,23 @@
 """Export the exact admitted candidate workspace; no query or second interpretation."""
 
-import codecs
-import csv
-from tempfile import SpooledTemporaryFile
+from itertools import chain
 
 from core.models.enums import SOURCE_TYPE_LABELS
 from core.models.workbench_action_values import FileDownload
+from core.models.workbench_run_baseline import occupied_resource_text
+from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES
+from core.models.workbench_terms import CANDIDATE_STATUS_LABELS
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
-from core.services.workbench.facts.file_writer import check_capacity, export_cell_value
+from core.services.common.excel_templates import mark_xlsx_text_cell
+from core.services.workbench.facts.bounded_export_stream import (
+    bounded_export_stream,
+    save_bounded_workbook,
+    write_utf8_csv_rows,
+)
+from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
+from core.services.workbench.facts.export_cells import boolean_text, local_time_text, messages_text
+from core.services.workbench.facts.file_writer import export_row_values
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
-from core.services.workbench.facts.table_cells import number_text
-from core.shared.strict_json import canonical_json
 
 HEADERS = ("记录类型", "排产编号", "候选方案编号", "候选方案名称", "候选方案状态", "候选方案完整性", "排产时间",
            "数据版本编号", "读取时间", "范围起点（含）", "范围终点（不含）", "行编号", "工序编号", "批次编号",
@@ -18,9 +25,7 @@ HEADERS = ("记录类型", "排产编号", "候选方案编号", "候选方案�
            "任务来源", "排产时保持原安排", "设备名称", "人员名称", "供应商名称", "排产时报工状态", "未安排原因", "数据缺项")
 # 存的是英文代号，写进导出格子时换成用户看得懂的说法；代号本身留在接口里不动。
 RECORD_KINDS = {"task": "工序安排", "unplanned_operation": "未安排工序", "candidate": "空范围"}
-CANDIDATE_STATUS = {"completed": "已排完", "partial": "部分排完"}
 COMPLETENESS = {"complete": "完整", "partial": "不完整"}
-REPORT_STATES = {"unreported": "待报工", "started": "已开工", "partial": "部分完成", "complete": "已完工"}
 
 
 def _text(texts, value):
@@ -29,54 +34,51 @@ def _text(texts, value):
 
 def export_rows(data, snapshot):
     candidate, generation = data["candidate"], data["generation"]
-    common = [data["candidate"]["run_ref"], candidate["candidate_ref"], candidate["label"],
-              _text(CANDIDATE_STATUS, candidate["status"]), _text(COMPLETENESS, candidate["completeness"]),
-              generation["accepted_at"], snapshot["snapshot_ref"], snapshot["as_of"],
-              data["time_scope"]["range_start"], data["time_scope"]["range_end"]]
-    records = [("task", row) for row in data["tasks"]] + [("unplanned_operation", row) for row in data["unplanned_operations"]]
-    if not records:
-        records = [("candidate", {})]
+    common = [candidate["run_ref"], candidate["candidate_ref"], candidate["label"],
+              CANDIDATE_STATUS_LABELS[candidate["status"]], COMPLETENESS[candidate["completeness"]],
+              local_time_text(generation["accepted_at"]), snapshot["snapshot_ref"], local_time_text(snapshot["as_of"]),
+              local_time_text(data["time_scope"]["range_start"]), local_time_text(data["time_scope"]["range_end"])]
+    tasks, unplanned = data["tasks"], data["unplanned_operations"]
+    records = (
+        chain((("task", row) for row in tasks), (("unplanned_operation", row) for row in unplanned))
+        if tasks or unplanned
+        else (("candidate", {}),)
+    )
     for kind, row in records:
         values = [RECORD_KINDS[kind]] + common + [row.get(key) for key in ("row_ref", "operation_ref", "batch_ref", "batch_label",
-            "part_label", "sequence", "process_label", "quantity", "due_date", "start", "end")]
+            "part_label", "sequence", "process_label", "quantity", "due_date")]
+        values.extend(local_time_text(row.get(key)) for key in ("start", "end"))
         values.append(_text(SOURCE_TYPE_LABELS, row.get("source")))
-        locked = row.get("locked")
-        values.append(None if locked is None else "是" if locked else "否")
-        values.extend((row.get(key) or {}).get("label") for key in ("machine", "operator", "supplier"))
-        values.extend([_text(REPORT_STATES, (row.get("execution_at_generation") or {}).get("execution_state")),
+        values.append(boolean_text(row.get("locked")))
+        # An arranged task names every resource it occupied in order, its actual report segments' included.
+        values.extend(occupied_resource_text(row, key, "label") if kind == "task" else None
+                      for key in ("machine", "operator", "supplier"))
+        # 数据缺项写页面上显示的中文原因（每条缺项的 message），没有缺项写“无”。
+        values.extend([_text(EXECUTION_STATE_TEXT, (row.get("execution_at_generation") or {}).get("execution_state")),
                        (row.get("reason") or {}).get("message"),
-                       canonical_json(row.get("data_gaps", []))])
+                       messages_text([gap["message"] for gap in row.get("data_gaps", ())])])
         yield values
-
-
-def _values(values, number, fmt):
-    return [export_cell_value(value, "default_days" if type(value) in (int, float) else "text", number, fmt) for value in values]
-
-
-def _cell(value):
-    """CSV 里的数字写成页面上的最短十进制（不写 7.0、1e-07）；XLSX 仍是数字格，方便求和，与其它只读导出一致。"""
-    return number_text(value) if type(value) in (int, float) else value
 
 
 def write_run_candidate_export(data, snapshot, fmt):
     count = max(1, len(data["tasks"]) + len(data["unplanned_operations"]))
-    check_capacity(count, fmt)
     content = _csv(data, snapshot) if fmt == "csv" else _xlsx(data, snapshot)
     mime = "text/csv; charset=utf-8" if fmt == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     return FileDownload("候选范围导出." + fmt, mime, content, count)
 
 
+def _export_stream():
+    return bounded_export_stream(
+        max_bytes=MAX_RESPONSE_BYTES,
+        error_code="candidate_capacity_exceeded",
+        error_message="候选方案导出文件超过 32 MB，请缩小范围后重新导出。",
+    )
+
+
 def _csv(data, snapshot):
-    with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-        text = codecs.getwriter("utf-8-sig")(buffer)
-        writer = csv.writer(text, lineterminator="\r\n")
-        writer.writerow(HEADERS)
-        for number, row in enumerate(export_rows(data, snapshot), 2):
-            # 文字前加撇号防公式和自动转换；数字不加，打开时照样认作数字。
-            writer.writerow(["'" + value if type(value) is str else _cell(value) for value in _values(row, number, "csv")])
-        text.flush()
-        buffer.seek(0)
-        return buffer.read()
+    rows = (export_row_values(row, number, "csv") for number, row in enumerate(export_rows(data, snapshot), 2))
+    with _export_stream() as buffer:
+        return write_utf8_csv_rows(buffer, HEADERS, rows)
 
 
 def _xlsx(data, snapshot):
@@ -85,29 +87,26 @@ def _xlsx(data, snapshot):
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
 
-    wb = openpyxl.Workbook(write_only=True)
-    ws = wb.create_sheet("候选任务")
-    try:
-        ws.freeze_panes = "A2"
-        for index in range(1, len(HEADERS) + 1):
-            ws.column_dimensions[get_column_letter(index)].width = 24 if index not in (2, 3, 8, 12, 13, 14) else 52
-        headers = [WriteOnlyCell(ws, value=value) for value in HEADERS]
-        for cell in headers:
-            cell.font = Font(bold=True)
-        ws.append(headers)
-        for number, row in enumerate(export_rows(data, snapshot), 2):
-            cells = []
-            for value in _values(row, number, "xlsx"):
-                cell = WriteOnlyCell(ws, value=value)
-                if type(value) is str:
-                    cell.data_type, cell.number_format = "s", "@"
-                cells.append(cell)
-            ws.append(cells)
-        preserve_carriage_returns(ws)
-        with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-            wb.save(buffer)
-            buffer.seek(0)
-            return buffer.read()
-    finally:
-        close_write_only_sheets([ws])
-        wb.close()
+    with _export_stream() as buffer:
+        wb = openpyxl.Workbook(write_only=True)
+        ws = wb.create_sheet("候选任务")
+        try:
+            ws.freeze_panes = "A2"
+            for index in range(1, len(HEADERS) + 1):
+                ws.column_dimensions[get_column_letter(index)].width = 24 if index not in (2, 3, 8, 12, 13, 14) else 52
+            headers = [mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value) for value in HEADERS]
+            for cell in headers:
+                cell.font = Font(bold=True)
+            ws.append(headers)
+            for number, row in enumerate(export_rows(data, snapshot), 2):
+                ws.append(
+                    [
+                        mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value)
+                        for value in export_row_values(row, number, "xlsx")
+                    ]
+                )
+            preserve_carriage_returns(ws)
+            return save_bounded_workbook(wb, buffer)
+        finally:
+            close_write_only_sheets([ws])
+            wb.close()

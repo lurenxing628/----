@@ -15,7 +15,7 @@ MASTER_OVERVIEW_TABLES = (
     "OperatorSkill", "OperatorMachine", "WorkbenchOperatorProfiles", "WorkbenchSupplierOpTypes",
     "WorkbenchSupplierProfiles", "WorkbenchMachineGroupMembers", "WorkbenchMachineGroups",
     "WorkbenchShiftProfiles", "WorkbenchOpTypePolicies",
-    "Batches", "BatchMaterials", "BatchMaterialArrivals", "BatchMaterialReviews", "MachineOpTypes",
+    "Batches", "BatchMaterials", "BatchMaterialArrivals", "MachineOpTypes",
     "WorkbenchEntityRefs",
 )
 

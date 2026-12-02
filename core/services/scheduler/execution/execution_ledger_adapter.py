@@ -1,16 +1,21 @@
 """Read-only bridge from permanent ledger identities to execution scopes."""
 
-from contextlib import ExitStack, contextmanager
+import hashlib
 from dataclasses import replace
 
 from core.errors import AppError, ErrorCode
 from core.models.content import same
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection
-from core.services.execution.ledger_reader import ExecutionLedgerReader, ExecutionLedgerReadScope
+from core.services.execution.ledger_reader import (
+    AdmittedExecutionProjections,
+    ExecutionLedgerReader,
+    ExecutionLedgerReadScope,
+)
 from core.services.execution.projection import projection_resource_refs
+from core.shared.strict_json import canonical_json
 
-from .execution_ledger_guard import ledger_fact_changes
+from .execution_ledger_guard import cached_ledger_fact_changes
 from .execution_plan_identity import current_execution_plan
 
 
@@ -23,15 +28,10 @@ def _unavailable(reason, *, op_id=None):
                     details=details)
 
 
-@contextmanager
 def ledger_read_snapshot(conn):
-    reader = ExecutionLedgerReader(conn, current_plan_provider=current_execution_plan)
-    with ExitStack() as stack:
-        try:
-            scope = stack.enter_context(reader.read_snapshot())
-        except WorkbenchCommandRejected as exc:
-            raise _unavailable(exc.code) from exc
-        yield scope
+    """The scheduler's ledger snapshot. Opening it reads nothing; a ledger read refused while adapting facts
+    becomes a schedule conflict in ``adapt_ledger_facts``."""
+    return ExecutionLedgerReader(conn, current_plan_provider=current_execution_plan).read_snapshot()
 
 
 def _scope_tasks(scope: ExecutionLedgerReadScope, scopes):
@@ -56,32 +56,44 @@ def _scope_tasks(scope: ExecutionLedgerReadScope, scopes):
     return result
 
 
-def _require_reported_operation_scopes(scope: ExecutionLedgerReadScope):
-    row = scope.reader.reported_operation_without_schedule_row(scope)
-    if row is not None:
-        raise _unavailable("execution_ledger_report_scope_missing", op_id=row[0])
-
-
-def _supplied_projection_map(execution_projections, refs, plan):
-    result = {}
-    for row in execution_projections:
-        if not isinstance(row, ExecutionProjection) or row.operation_ref in result:
-            raise _unavailable("execution_ledger_projection_invalid_or_duplicate")
-        if not same(row.plan_identity, plan):
-            raise _unavailable("execution_ledger_projection_plan_changed")
-        result[row.operation_ref] = row
-    if set(result) != set(refs):
-        raise _unavailable("execution_ledger_projection_scope_mismatch")
-    return result
-
-
-def _load_projections(scope: ExecutionLedgerReadScope, refs, execution_projections):
+def _load_projections(
+    scope: ExecutionLedgerReadScope,
+    refs: list,
+    execution_projections: AdmittedExecutionProjections,
+):
     plan = scope.reader.current_plan(scope)
-    projections = _supplied_projection_map(execution_projections, refs, plan)
-    return projections, plan, scope.reader.revision_clock(scope)["ledger_revision"]
+    by_ref = execution_projections.by_ref
+    if not all(ref in by_ref for ref in refs):
+        raise _unavailable("execution_ledger_projection_scope_mismatch")
+    if execution_projections.plan_identity is not plan and not same(execution_projections.plan_identity, plan):
+        raise _unavailable("execution_ledger_projection_plan_changed")
+    return {ref: by_ref[ref] for ref in refs}, plan
 
 
-def _adapt_scope_facts(facts, tasks, projections, plan, ledger_revision, resources):
+def operation_ledger_revision(projection: ExecutionProjection, fact) -> str:
+    """本工序最终实绩种子的稳定修订指纹：仅由本工序自身有效报工修订引用与归约事实决定。"""
+    payload = {
+        "report_revisions": [report.revision_ref for report in projection.reports],
+        "execution_state": projection.execution_state,
+        "target_quantity": projection.target_quantity,
+        "target_basis": projection.target_basis,
+        "actual_status": fact.actual_status,
+        "actual_start_time": fact.actual_start_time.isoformat(),
+        "actual_end_time": fact.actual_end_time.isoformat(),
+        "actual_machine_id": fact.actual_machine_id,
+        "actual_operator_id": fact.actual_operator_id,
+        "remaining_quantity": fact.remaining_quantity,
+        "protection_reasons": fact.execution_protection_reasons,
+        "resource_segments": [
+            [start.isoformat(), end.isoformat(), machine_id, operator_id]
+            for start, end, machine_id, operator_id in fact.execution_resource_segments
+        ],
+    }
+    digest = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()[:16]
+    return f"{fact.state_revision}:ledger:{digest}"
+
+
+def _adapt_scope_facts(ledger_scope: ExecutionLedgerReadScope, facts, tasks, projections, plan, resources):
     result = {}
     for scope, task in tasks.items():
         projection = projections[task["operation_ref"]]
@@ -90,7 +102,8 @@ def _adapt_scope_facts(facts, tasks, projections, plan, ledger_revision, resourc
         ):
             raise _unavailable("execution_ledger_current_task_mismatch", op_id=scope.op_id)
         fact = facts[scope]
-        changes = ledger_fact_changes(
+        changes = cached_ledger_fact_changes(
+            ledger_scope,
             projection,
             resources,
             source=task["source"],
@@ -100,24 +113,29 @@ def _adapt_scope_facts(facts, tasks, projections, plan, ledger_revision, resourc
         if changes is None:
             result[scope] = replace(fact, target_quantity=projection.target_quantity, quantity_basis=projection.target_basis)
             continue
-        revision = fact.state_revision + ":ledger-v2:" + str(ledger_revision)
-        result[scope] = replace(fact, target_quantity=projection.target_quantity, quantity_basis=projection.target_basis,
-                                state_revision=revision, **changes)
+        result[scope] = replace(
+            fact,
+            target_quantity=projection.target_quantity,
+            quantity_basis=projection.target_basis,
+            **changes,
+        )
     return result
 
 
-def adapt_ledger_facts(scope: ExecutionLedgerReadScope, facts, *, execution_projections):
+def adapt_ledger_facts(
+    scope: ExecutionLedgerReadScope,
+    facts,
+    *,
+    execution_projections: AdmittedExecutionProjections,
+):
     try:
-        _require_reported_operation_scopes(scope)
         if not facts:
-            if execution_projections:
-                raise _unavailable("execution_ledger_projection_scope_mismatch")
             return facts
         tasks = _scope_tasks(scope, facts)
         refs = list(dict.fromkeys(task["operation_ref"] for task in tasks.values()))
-        projections, plan, ledger_revision = _load_projections(scope, refs, execution_projections)
+        projections, plan = _load_projections(scope, refs, execution_projections)
         resource_refs = {ref for row in projections.values() for ref in projection_resource_refs(row)}
         resources = {row["ref"]: row for row in scope.reader.resources(scope, resource_refs)}
-        return _adapt_scope_facts(facts, tasks, projections, plan, ledger_revision, resources)
+        return _adapt_scope_facts(scope, facts, tasks, projections, plan, resources)
     except WorkbenchCommandRejected as exc:
         raise _unavailable(exc.code) from exc

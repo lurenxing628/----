@@ -19,17 +19,15 @@ from __future__ import annotations
 
 import random
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, NamedTuple, Optional, Tuple
 from typing import OrderedDict as OrderedDictType
 
-from core.algorithm_runtime.checkpoint_inputs import input_value
-from core.algorithms.greedy.dispatch.sgs_checkpoint import DecodeCheckpoint, decode_output_contents
+from core.algorithms.greedy.dispatch.sgs_checkpoint import CHECKPOINT_FIELD, DecodeCheckpoint, decode_output_contents
 from core.errors import ValidationError
 from core.services.scheduler.run.optimizer.graph_ready_profiles import GraphReadyWeightProfile
 from core.services.scheduler.run.optimizer.shared_budget import SharedSearchSkip
 from core.services.scheduler.run.optimizer.shared_decode import SharedDecodeSession
 
-from .decode_capture import capture_failure_reason, is_capture_failure
 from .iterated_greedy_acceptance import (
     ExponentialCooling,
     PoolEntry,
@@ -44,7 +42,6 @@ from .iterated_greedy_contract import (
     IteratedGreedyLimits,
     ig_decode_profile,
 )
-from .iterated_greedy_features import entry_features
 from .iterated_greedy_incumbent import IGIncumbentTracker
 from .iterated_greedy_incumbent import feasible_candidate as _feasible
 from .iterated_greedy_moves import IGParent
@@ -56,10 +53,16 @@ from .repair_decisions import RepairDecision
 if TYPE_CHECKING:
     from core.services.scheduler.run.optimizer.search_report import OptimizationSearchReportState
 
-# Pending output contents share one complete decode's row budget and a bounded LRU.
-_PENDING_OUTPUT_CACHE_SIZE = 32
 _STOP_BY_BUDGET = ("time_budget", "decode_budget", "decode_would_overrun", "estimated_decode_cost")
 __all__ = ["IteratedGreedySearch"]
+
+
+class _PendingOutput(NamedTuple):
+    """A resumed trial's native output, held until the full decode of the same order must reproduce it."""
+
+    order: Tuple[int, ...]
+    contents: Any
+    score: Tuple[float, ...]
 
 
 class IteratedGreedySearch:
@@ -93,9 +96,10 @@ class IteratedGreedySearch:
         self.solution_pool = SolutionPool(limits.pool_size)
         self.scores: Dict[Tuple[int, ...], Tuple[Tuple[float, ...], bool]] = {}
         self.scored_decodes = 0
+        # Only the latest resumed trial awaits its full decode, so at most one complete decode's rows are held; a
+        # trial of another order expires the held one together with its phase-local score.
+        self.pending_output: Optional[_PendingOutput] = None
         # Annotate with typing.OrderedDict: subscripting collections.OrderedDict needs Python 3.9 (PEP 585).
-        self.pending_outputs: OrderedDictType[Tuple[int, ...], Tuple[Any, Any, int]] = OrderedDict()
-        self.pending_output_rows = 0
         self.decoded_entries: OrderedDictType[Tuple[int, ...], PoolEntry] = OrderedDict()
         self.incumbent = IGIncumbentTracker(pool=pool, report_state=report_state, report=report)
         self.reference: Optional[PoolEntry] = None
@@ -136,8 +140,7 @@ class IteratedGreedySearch:
         self.parent, self.profile = parent, effective
         if before != after:
             self.scores.clear()
-            self.pending_outputs.clear()
-            self.pending_output_rows = 0
+            self.pending_output = None
             self.decoded_entries.clear()
 
     def _reference_for_iteration(self) -> PoolEntry:
@@ -174,9 +177,6 @@ class IteratedGreedySearch:
         self.decode_session.record_local_reuse(
             execution_kind=execution_kind, objective_name=self.report["objective_name"],
             request_id=request_id, entry_id=entry_id)
-
-    def _features(self, entry: PoolEntry) -> Dict[str, Any]:
-        return entry_features(self, entry)
 
     # ---- decoding and incumbent acceptance ----------------------------------------------------------------------------
     def _score_trial(self, order: Tuple[int, ...], reference: PoolEntry) -> Optional[Tuple[Tuple[float, ...], bool]]:
@@ -232,10 +232,11 @@ class IteratedGreedySearch:
             self.decoded_entries.move_to_end(order)
             self._record_local_reuse("reference_reused", known.candidate)
             return known
-        recapture = order in self.scores and order not in self.pending_outputs
+        pending = self.pending_output is not None and self.pending_output.order == order
+        recapture = order in self.scores and not pending
         request, captured = self.checkpoints.request_for(len(order))
         if redecode_reason is None:
-            if order in self.pending_outputs:
+            if pending:
                 redecode_reason = "validate_trial"
             elif recapture:
                 redecode_reason = "capture_checkpoints"
@@ -269,25 +270,23 @@ class IteratedGreedySearch:
                               details={"reason": "decode_checkpoint_equivalence_violation"})
 
     def _remember_output(self, order: Tuple[int, ...], candidate: Dict[str, Any]) -> None:
-        previous = self.pending_outputs.pop(order, None)
-        if previous is not None:
-            self.pending_output_rows -= previous[2]
-        row_count = len(candidate["results"])
-        # Release old contents before freezing a new complete output.
-        while len(self.pending_outputs) >= _PENDING_OUTPUT_CACHE_SIZE or self.pending_output_rows:
-            self._take_output(next(iter(self.pending_outputs)))
-        self.pending_outputs[order] = (
-            decode_output_contents(candidate["results"], candidate["summary"]),
-            input_value(tuple(candidate["score"]), field="decode_output.score"), row_count,
-        )
-        self.pending_output_rows += row_count
+        held = self.pending_output
+        # ``_score_trial`` decodes only an unscored order and a held trial keeps its score until released, so the
+        # held trial is of another order: release it before freezing the new complete output.
+        if held is not None:
+            self._take_output(held.order)
+        self.pending_output = _PendingOutput(
+            order, decode_output_contents(candidate["results"], candidate["summary"]), candidate["score"])
 
-    def _take_output(self, order: Tuple[int, ...]) -> Optional[Tuple[Any, Any, int]]:
-        expected = self.pending_outputs.pop(order, None)
-        if expected is not None:
-            self.pending_output_rows -= expected[2]
-            self.scores.pop(order, None)
-        return expected
+    def _take_output(self, order: Tuple[int, ...]) -> Optional[_PendingOutput]:
+        """The held trial of ``order``, released with its phase-local score: a trial is held only after
+        ``_score_trial`` scored it, and ``_set_parent`` drops the held trial together with the scores."""
+        held = self.pending_output
+        if held is None or held.order != order:
+            return None
+        self.pending_output = None
+        del self.scores[order]
+        return held
 
     def _decode(self, order: Tuple[int, ...], *, resume: Optional[DecodeCheckpoint] = None,
                 checkpoints: Optional[Any] = None, redecode_reason: Optional[str] = None,
@@ -303,10 +302,12 @@ class IteratedGreedySearch:
                                       repair=(decision, self.parent.prepared),
                                       before_decode=self._before_decode, **decode_kwargs)
         except ValidationError as exc:
-            if checkpoints is None or not is_capture_failure(exc, resumed=resume is not None):
+            # Only a checkpoint error of a decode that resumed nothing degrades; a resumed mismatch can only be a
+            # real bug and stays loud.
+            if checkpoints is None or resume is not None or exc.field != CHECKPOINT_FIELD:
                 raise
             # Capture refused or lost before the decode finished: degrade to plain full decodes.
-            self.checkpoints.disable(capture_failure_reason(exc))
+            self.checkpoints.disable()
             return self._decode(order, redecode_reason=redecode_reason, capture_of=capture_of)
         receipt = candidate["decode_receipt"]
         verified = receipt["verified"]
@@ -315,9 +316,8 @@ class IteratedGreedySearch:
         else:
             expected = self._take_output(order)
             if expected is not None:
-                actual = (decode_output_contents(candidate["results"], candidate["summary"]),
-                          input_value(tuple(candidate["score"]), field="decode_output.score"))
-                if actual != expected[:2]:
+                actual = (decode_output_contents(candidate["results"], candidate["summary"]), candidate["score"])
+                if actual != (expected.contents, expected.score):
                     self._equivalence_violation()
             self._consider_for_incumbent(candidate, capture_of=capture_of)
         return candidate

@@ -62,7 +62,7 @@ def run_resource(conn, kind, action, payload, *, code=None):
         identity = identity_for(conn, kind, code)
         assert identity is not None
 
-    def guard():
+    def guard(_ticket):
         assert conn.in_transaction
         preparation = reader.preparation_for(action, normalized, ref=identity.ref if identity is not None else None)
         checked = (None if identity is None else
@@ -76,14 +76,14 @@ def run_resource(conn, kind, action, payload, *, code=None):
         if action != "delete":
             current = identity_for(conn, kind, outcome.data["business_code"])
             assert current is not None
-            snapshot = WorkbenchResourceQueryService(conn, kind).current_with_identity(current)
+            _, snapshot = WorkbenchResourceQueryService(conn, kind).record_state(current.ref)
             assert snapshot["record"] == resource_row(conn, kind, outcome.data["business_code"])
         return outcome
 
     return WorkbenchCommandService(conn).execute(
         request_key="resource-test-" + uuid4().hex, action=kind + "." + action,
         context_ref=identity.ref if identity is not None else kind + ".collection",
-        normalized_input=normalized, guard=guard, mutate=mutate,
+        normalized_input=normalized, admit_ticket=lambda: None, guard=guard, mutate=mutate,
     )
 
 

@@ -5,7 +5,7 @@ import secrets
 
 from flask import Flask
 
-from core.infrastructure.safe_files import is_regular_file, read_fixed_text, write_fixed_text
+from core.infrastructure.safe_files import read_fixed_text, write_fixed_text
 
 
 def ensure_secret_key(app: Flask) -> None:
@@ -24,13 +24,12 @@ def ensure_secret_key(app: Flask) -> None:
     min_len = 32
 
     try:
-        # 拒绝软链接：与日志读取/诊断包同一道锁，挡「固定文件名指向任意文件」借壳；
-        # 是软链接则跳过读取、走下方重新生成（诚实降级，不跟随链接读到非预期内容）。
-        if is_regular_file(secret_file):
-            key0 = read_fixed_text(secret_file).strip()
-            if len(key0) >= min_len:
-                app.config["SECRET_KEY"] = key0
-                return
+        key0 = read_fixed_text(secret_file).strip()
+        if len(key0) >= min_len:
+            app.config["SECRET_KEY"] = key0
+            return
+    except FileNotFoundError:
+        pass
     except (OSError, UnicodeDecodeError) as e:
         app.logger.warning("读取 SECRET_KEY 文件失败（将尝试重新生成）：%s", e)
 
@@ -38,7 +37,7 @@ def ensure_secret_key(app: Flask) -> None:
     app.config["SECRET_KEY"] = key
 
     try:
-        write_fixed_text(secret_file, key + "\n", replace_symlink=True)
+        write_fixed_text(secret_file, key + "\n")
     except OSError as e:
         app.logger.warning("写入 SECRET_KEY 文件失败（将使用进程内随机 SECRET_KEY）：%s", e)
     else:

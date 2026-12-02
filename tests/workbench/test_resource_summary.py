@@ -36,10 +36,14 @@ def test_capacity_weighted_balance_includes_positive_idle_resources_and_filters_
     assert result["balance_cv"] == pytest.approx(sqrt(3))
     assert result["known_balance_cv"] == result["balance_cv"]
     assert result["balance_state"] == "complete" and result["balance_reason"] is None
+    # 两台 8 小时班设备各做一批单件 0.1、0.3 小时的工序，件数从各 10 件改为各 11 件：两台的占用比例同比放大，均衡度都是 0.5。
+    before = resource_summary([window(8, 1), window(8, 3, ref="M2")], kind="machine")
+    after = resource_summary([window(8, 1.1), window(8, 3.3, ref="M2")], kind="machine")
+    assert before["balance_cv"] == after["balance_cv"] == 0.5
 
 
 def test_all_idle_is_complete_and_balance_is_not_applicable():
-    result = resource_summary([window(8, 0), window(24, 0, ref="M2")])
+    result = resource_summary([window(8, 0), window(24, 0, ref="M2")], kind="machine")
     assert result["state"] == "complete" and result["utilization_ratio"] == 0
     assert result["used_resource_count"] == 0
     assert result["balance_cv"] is result["known_balance_cv"] is None
@@ -48,7 +52,7 @@ def test_all_idle_is_complete_and_balance_is_not_applicable():
 
 
 def test_known_zero_capacity_peak_is_excluded_without_masking_positive_peak():
-    result = resource_summary([window(8, 4), window(0, 0, ref="M2")])
+    result = resource_summary([window(8, 4), window(0, 0, ref="M2")], kind="machine")
     assert result["peak_utilization"] == result["known_peak_utilization"] == 0.5
     assert result["balance_cv"] == 0 and result["balance_state"] == "complete"
 
@@ -61,7 +65,7 @@ def test_unknown_calendar_preserves_workload_spans_and_actual_known_capacity():
                    task_count=1, operation_count=1, known_task_count=1, known_operation_count=1,
                    outside_calendar_hours=None, known_outside_calendar_hours=None, unknown_days=1, high_pressure=None,
                    zero_capacity_task=None)
-    result = resource_summary([missing, window(8, 4, ref="M2")])
+    result = resource_summary([missing, window(8, 4, ref="M2")], kind="machine")
     assert result["available_hours"] is result["occupied_hours"] is result["outside_calendar_hours"] is None
     assert result["known_available_hours"] == 12 and result["known_occupied_hours"] == 5
     assert result["known_numerator_hours"] == 5 and result["known_denominator_hours"] == 12
@@ -79,7 +83,7 @@ def test_nullable_flags_keep_confirmed_risks_without_claiming_complete_counts():
     # 旁边一台的班表缺项：它的风险标记读不出，汇总不冒充完整计数，只保留已确认的那台。
     uncertain = window(None, None, ref="M2")
     uncertain.update(state="partial", unknown_days=1, high_pressure=None, zero_capacity_task=None, conflict=None)
-    result = resource_summary([known, uncertain])
+    result = resource_summary([known, uncertain], kind="machine")
     assert result["high_pressure_count"] is result["conflict_resource_count"] is result["zero_capacity_task_count"] is None
     assert result["known_high_pressure_count"] == result["known_conflict_resource_count"] == 1
     assert result["known_zero_capacity_task_count"] == 0
@@ -104,7 +108,7 @@ def test_unavailable_source_has_no_invented_known_workload():
                    task_count=None, operation_count=None, known_task_count=None, known_operation_count=None,
                    span_occupied_hours=None, span_summed_hours=None, span_overlap_hours=None, overlap_span_hours=None,
                    high_pressure=None, conflict=None, unknown_days=1)
-    result = resource_summary([missing])
+    result = resource_summary([missing], kind="machine")
     assert result["resource_count"] == 1 and result["state"] == "unavailable"
     assert result["known_available_hours"] is result["known_occupied_hours"] is result["known_span_occupied_hours"] is None
     assert result["task_count"] is result["known_task_count"] is None
@@ -126,7 +130,7 @@ def test_empty_filtered_cohort_has_zero_totals_and_no_ratio():
     assert missing["used_resource_count"] is missing["high_pressure_count"] is missing["conflict_resource_count"] is None
     assert missing["task_count"] is missing["known_task_count"] is None
     assert missing["balance_state"] == "unavailable" and missing["issues"]
-    absent = resource_summary([], work_available=False)
+    absent = resource_summary([], kind="machine", work_available=False)
     assert absent["resource_count"] == 0 and absent["state"] == "unavailable"
     assert absent["available_hours"] == absent["known_available_hours"] == 0
     assert absent["occupied_hours"] is absent["known_occupied_hours"] is absent["known_used_resource_count"] is None

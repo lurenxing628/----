@@ -2231,7 +2231,7 @@ html[data-theme="dark"] .gb { --gb-subline: rgb(51 65 85 / .42); --gb-today-wash
 
 
 /* workbench/app/styles/field-gantt.css */
-/* APS Workbench · 工序基线、实际已报、剩余安排使用同一时轴。 */
+/* APS Workbench · 工序基线与实际已报使用同一时轴。 */
 .fg-scope { --gb-rescol: 348px; --fg-statecol: 100px; --gb-rowh: 80px; --fg-hourw: 78px; --fg-hours: 1; --gb-trackw: calc(var(--fg-hours) * var(--fg-hourw)); }
 .fg-context { margin: 0; color: var(--wb-gantt-muted); font-size: var(--font-size-1); line-height: 1.6; overflow-wrap: anywhere; }
 .fg-source-switch { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 6px; font-size: var(--font-size-1); color: var(--wb-gantt-muted); }
@@ -2386,7 +2386,7 @@ html[data-theme="dark"] .gb { --gb-subline: rgb(51 65 85 / .42); --gb-today-wash
 .fg-now { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px solid var(--wb-gantt-plan-edge); z-index: 3; pointer-events: none; }
 .fg-now-label { position: absolute; top: 4px; left: 5px; font-size: var(--font-size-1); line-height: 16px; font-weight: 500; color: var(--wb-gantt-plan-ink); white-space: nowrap; }
 .fg-now-label.align-end { left: auto; right: 5px; }
-.fg-plan, .fg-act, .fg-remaining { position: absolute; top: 50%; transform: translateY(-50%); min-width: 0; border-radius: var(--wb-gantt-radius-bar); box-sizing: border-box; overflow: hidden; z-index: 2; }
+.fg-plan, .fg-act { position: absolute; top: 50%; transform: translateY(-50%); min-width: 0; border-radius: var(--wb-gantt-radius-bar); box-sizing: border-box; overflow: hidden; z-index: 2; }
 .fg-plan, .fg-sw-plan { color: var(--wb-gantt-plan-ink); border: 1px dashed var(--wb-gantt-plan-edge); background: var(--wb-gantt-plan-fill); }
 .fg-plan { top: auto; bottom: 8px; height: 8px; transform: none; padding: 0; border-left-width: 0; border-right-width: 0; box-shadow: inset 1px 0 0 var(--wb-gantt-plan-edge), inset -1px 0 0 var(--wb-gantt-plan-edge); scroll-margin-top: 100px; scroll-margin-bottom: 30px; }
 .fg-sw-plan { height: 8px; }
@@ -2401,13 +2401,11 @@ html[data-theme="dark"] .gb { --gb-subline: rgb(51 65 85 / .42); --gb-today-wash
 .fg-ref::before { content: ""; position: absolute; right: 0; top: 7px; width: 8px; border-top: 2px solid var(--wb-gantt-plan-edge); }
 .fg-ref::after { content: ""; position: absolute; left: -9px; right: -9px; top: -2px; bottom: -2px; }
 .fg-act, .fg-sw-act { color: var(--wb-gantt-primary-ink); background: var(--wb-gantt-primary-fill); border: 1px solid var(--wb-gantt-primary-edge); }
-.fg-remaining, .fg-sw-remaining { color: var(--wb-gantt-primary-ink); background: var(--wb-gantt-reference-fill); border: 1px dashed var(--wb-gantt-primary-edge); border-radius: var(--wb-gantt-radius-bar); box-sizing: border-box; }
-.fg-sw-remaining { width: 26px; height: 14px; }
-.fg-act, .fg-remaining { height: 44px; display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 3px 0; border-left-width: 0; border-right-width: 0; box-shadow: inset 1px 0 0 var(--wb-gantt-primary-edge), inset -1px 0 0 var(--wb-gantt-primary-edge); cursor: pointer; }
-.fg-act, .fg-remaining, .fg-unscheduled, .fg-no-reports { top: calc(50% - 12px); }
-.fg-act:hover, .fg-plan:hover, .fg-remaining:hover { z-index: 4; }
+.fg-act { height: 44px; display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 3px 0; border-left-width: 0; border-right-width: 0; box-shadow: inset 1px 0 0 var(--wb-gantt-primary-edge), inset -1px 0 0 var(--wb-gantt-primary-edge); cursor: pointer; }
+.fg-act, .fg-unscheduled, .fg-no-reports { top: calc(50% - 12px); }
+.fg-act:hover, .fg-plan:hover { z-index: 4; }
 .fg-start { position: absolute; top: calc(50% - 34px); height: 44px; width: 8px; border-left: 3px solid var(--wb-gantt-primary-edge); box-sizing: border-box; z-index: 4; }
-.fg-act.is-narrow > *, .fg-remaining.is-narrow > *, .fg-act.is-compact .fg-act-lab em { display: none; }
+.fg-act.is-narrow > *, .fg-act.is-compact .fg-act-lab em { display: none; }
 .fg-tip { width: 340px; max-width: calc(100vw - 40px); max-height: calc(100vh - 40px); overflow: auto; color: var(--ui-text); background: var(--ui-card-bg); border: 1px solid var(--ui-border); border-radius: var(--wb-radius-overlay); box-shadow: var(--ui-shadow-sm); line-height: 1.7; overflow-wrap: anywhere; }
 
 .fg-workspace { border: 0; }
@@ -3261,7 +3259,7 @@ table.wb-table .d-sub,.plana table.wb-table .pp.todo,.plana table.wb-table .pp.l
 .rw-workbench .rw-row-actions .rw-icon-button {width:32px;min-width:32px;height:32px;min-height:32px;padding:6px!important;}
 .rw-row-actions .rw-text-action {display:inline-flex;align-items:center;min-height:32px;}
 .rw-workbench .rw-text-action[aria-expanded="true"] {font-weight:600;background:var(--ui-info-bg);outline:2px solid var(--ui-info-border);outline-offset:3px;}
-.rw-workbench .wb-table td {white-space:normal!important;overflow-wrap:anywhere;vertical-align:top!important;padding:10px 8px!important;}
+.rw-workbench .wb-table td {white-space:pre-wrap!important;overflow-wrap:anywhere;vertical-align:top!important;padding:10px 8px!important;}
 .rw-workbench .wb-table th {padding:10px 8px!important;}
 .rw-stack {display:flex;flex-direction:column;gap:3px;min-width:0;overflow-wrap:anywhere;}
 .rw-header > div,.rw-section-heading > div {min-width:0;}
@@ -3286,6 +3284,7 @@ table.wb-table .d-sub,.plana table.wb-table .pp.todo,.plana table.wb-table .pp.l
 .rw-table-title h3 {font-size:var(--font-size-3);line-height:20px;}
 .rw-table-title > span {color:var(--ui-info-muted);font-size:var(--font-size-1);}
 .rw-detail {padding-top:0;margin-top:24px;min-width:0;}
+.rw-detail .wb-detail-heading h2 {white-space:pre-wrap;}
 .rw-detail-facts {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;padding:12px 0;margin:10px 0;border-block:1px solid var(--ui-border);}
 .rw-detail-facts dt {font-size:var(--font-size-1);color:var(--ui-info-muted);}
 .rw-detail-facts dd {font-size:var(--font-size-3);margin:4px 0 0;}
@@ -4666,14 +4665,14 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
   width: auto; height: auto; margin: 0; padding: var(--space-2) var(--space-3); overflow: visible; clip: auto;
   border: 1px solid var(--ui-border); border-radius: var(--wb-radius-control); box-shadow: var(--ui-shadow-md);
 }
-@media (max-width: 1366px) {
+@media screen and (max-width: 1366px) {
   body.aps-workbench .top-header { gap: var(--space-2); }
   body.aps-workbench .top-header .header-controls { gap: var(--space-2); }
 }
-@media (max-width: 1280px) {
+@media screen and (max-width: 1280px) {
   body.aps-workbench .cap-rich { white-space: normal; font-size: var(--font-size-1); line-height: 18px; }
 }
-@media (max-width: 900px) {
+@media screen and (max-width: 900px) {
   body.aps-workbench .operations-shell { --sidebar-width: 56px; }
   body.aps-workbench .operations-shell .nav-group-title { display: none; }
   body.aps-workbench .operations-shell .sidebar-nav { padding: 10px 5px; }
@@ -4683,7 +4682,7 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
   body.aps-workbench .operations-shell .top-title { flex: 1 1 auto; line-height: 1.4; }
   body.aps-workbench .operations-shell .header-controls { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; max-width: 100%; justify-content: flex-end; }
 }
-@media (max-width: 600px) {
+@media screen and (max-width: 600px) {
   body.aps-workbench .operations-shell .page-content { padding: 14px 10px; }
   body.aps-workbench .operations-shell .top-header { padding: 10px; }
   body.aps-workbench .operations-shell .top-title { font-size: var(--font-size-3); }
@@ -4693,7 +4692,7 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
    页面不再随窗口滚动，只有表格滚；表格之外的内容超过视口时 .page-content 仍可滚动兜底。阈值与 --wb-short-screen-max 同步。
    填满链：.page-content 到 .wb-fill-viewport 之间的每一层祖先（包括未命名的包装 div）都变成弹性列，链外兄弟不伸缩，
    链尾 .wb-fill-viewport > .wb-table-frame 吃掉剩余高度（见 21-table-frame.css）。 */
-@media (max-height: 820px) {
+@media screen and (max-height: 820px) {
   body.aps-workbench .main-content:has(.wb-fill-viewport) { height: 100vh; max-height: 100vh; overflow: hidden; }
   body.aps-workbench .main-content:has(.wb-fill-viewport) > .page-content { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: auto; padding-top: 12px; padding-bottom: 12px; }
   body.aps-workbench .page-content :has(.wb-fill-viewport),
@@ -5299,6 +5298,9 @@ body.aps-workbench .wb-select-tools .wb-select-typed { flex: none; margin: 0; fo
 /* 共用时间轴缩放控件：倍数文字与“显示完整范围”图标方向，三处时间轴一致。 */
 .wb-zoom-level{display:inline-block;min-width:34px;text-align:center;color:var(--ui-info-muted);font-variant-numeric:tabular-nums}
 .wb-zoom-fit svg{transform:rotate(90deg)}
+/* 计划甘特页底按期图例圆点使用内联 SVG，确保关闭背景图形打印时仍清晰可见。 */
+.plan-legend > svg.wb-gantt-status-dot { background: transparent; border-radius: 0; width: 6px; height: 6px; flex: none; }
+.plan-legend > svg.wb-gantt-status-dot circle { fill: var(--wb-gantt-success-edge); }
 
 /* 矮屏应用式布局：填满视口的工作区把指标条压成一行紧凑数字，把高度留给表格。 */
 @media (max-height: 820px) {
@@ -5357,7 +5359,7 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
     --wb-gantt-success-fill: Canvas; --wb-gantt-success-edge: CanvasText; --wb-gantt-success-ink: CanvasText;
     --wb-gantt-gold: CanvasText; --wb-secondary-copy: CanvasText;
   }
-  body.aps-workbench { --sidebar-width: 0px; --wb-modal-backdrop-dim: none; background: transparent; }
+  body.aps-workbench, body.aps-workbench .operations-shell { --sidebar-width: 0px; --wb-modal-backdrop-dim: none; background: transparent; }
   /* 壳层、弹窗遮罩、浮层、提示、分页器、列头工具、数值步进与各类操作按钮不打印；承载列名的表头排序按钮与页签 / 分段 / 状态筛选保留。 */
   body.aps-workbench :is(.sidebar, .top-header, .modal-bg, .wb-guard-host, .wb-control-popup, .toast, .bd-toast, [role="tooltip"], .wb-pager, .pager, .wb-detail-actions, .wb-number-stepper, .wb-th-filter, .wb-th-resize, .wb-th-action, .aps-filter-btn, .aps-sort-facetbtn, .wb-column-filter, .batch-column-resizer, input[type="range"]),
   body.aps-workbench :is(button.btn, button.wb-action, button.mini, button.pg, button.modal-x, button.sm-button, button.hdr-pill, a.hdr-pill, button.fg-icon-button, button.rw-icon-button):not([data-wb-print-value]) {
@@ -5367,7 +5369,8 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
   /* 主内容占满页宽；壳层与矮屏“只滚表格”链（10-shell.css）不再按视口定高、内滚或走弹性列；工作区标题从视觉隐藏恢复成打印页的标题。 */
   body.aps-workbench .app-container { display: block; min-height: 0; }
   body.aps-workbench .main-content, body.aps-workbench .main-content:has(.wb-fill-viewport) { display: block; max-width: 100%; height: auto; max-height: none; overflow: visible; }
-  body.aps-workbench .page-content, body.aps-workbench .main-content:has(.wb-fill-viewport) > .page-content { display: block; padding: 0; overflow: visible; }
+  body.aps-workbench .page-content, body.aps-workbench .operations-shell .page-content, body.aps-workbench .main-content:has(.wb-fill-viewport) > .page-content { display: block; padding: 0; overflow: visible; }
+  body.aps-workbench #wb-view-panel { padding: 0; border: 0; box-shadow: none; background: transparent; }
   body.aps-workbench .page-content :has(.wb-fill-viewport), body.aps-workbench .page-content .wb-fill-viewport { display: block; }
   body.aps-workbench .main-content .page-content .wb-page-title { position: static; width: auto; height: auto; margin: 0 0 var(--space-3); padding: 0; overflow: visible; clip: auto; white-space: normal; }
   /* Chrome 109 会把跨页 grid item 的后续 fragment 错移到纸边；候选主区打印时降为普通块流。 */
@@ -5390,17 +5393,85 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
     /* override: JSX 的时间轴坐标宽；条形与刻度已按百分比投影到纸面剩余宽度。 */
     width: calc(100% - var(--plan-label)) !important;
   }
-  body.aps-workbench .plan-workspace .plan-row-canvas {
-    /* override: JSX 的画布视窗宽；位图按整个时间范围绘制，再匹配纸面轨道。 */
-    width: 100% !important;
-  }
   body.aps-workbench .wb-gantt-axis-tick { max-width: 20%; overflow:hidden; }
   body.aps-workbench .plan-workspace [data-plan-inspector-empty] { display: none; }
+  body.aps-workbench .plan-workspace .plan-lane.plan-print-lane {
+    /* override: 虚拟甘特行 .plan-lane 的 flex、绝对定位、底边线与 break-inside:avoid; 长泳道允许在各个短分页带之间跨页，泳道底边改画在最末条带 SVG 内避免跨泳道 1px 累积漂移。 */
+    display: block !important;
+    height: auto !important;
+    border-bottom: 0 !important;
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+  body.aps-workbench .plan-workspace .plan-print-band { position: relative; display: block; width: 100%; break-inside: avoid; page-break-inside: avoid; }
+  body.aps-workbench .plan-workspace .plan-print-band > .plan-resource {
+    /* override: 33-gantt-foundation.css 的 position:sticky 与下方通用冻结列重置; 绝对定位锚定左栏、高度随右轨 SVG 拉伸，不撑高短分页带。 */
+    position: absolute !important;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: var(--plan-label);
+    height: auto;
+    overflow: hidden;
+  }
+  body.aps-workbench .plan-workspace .plan-print-band.plan-print-overflow-band > .plan-resource { display: flex; align-items: center; padding-block: 0; }
+  body.aps-workbench .plan-workspace .plan-print-band > .plan-resource.plan-print-continuation > .plan-resource-meta { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; font-size: 9px; line-height: 1.1; }
+  body.aps-workbench .plan-workspace .plan-print-band:last-child > .plan-resource { border-bottom: 1px solid var(--ui-border); }
+  body.aps-workbench .plan-workspace .plan-print-lane[data-gantt-row-kind="overlap"] > .plan-print-band:last-child > .plan-resource { border-bottom-style: dashed; }
+  body.aps-workbench .plan-workspace .plan-print-band > .plan-track {
+    margin-left: var(--plan-label);
+    /* override: JSX 内联时间轴像素宽; 显式排在绝对定位的左栏之后，占满纸面剩余宽度。 */
+    width: calc(100% - var(--plan-label)) !important;
+    height: auto;
+    overflow: visible;
+  }
+  body.aps-workbench .plan-workspace .plan-print-canvas { position: relative; width: 100%; }
+  body.aps-workbench .plan-workspace .plan-print-svg { display: block; width: 100%; height: auto; overflow: visible; }
+  body.aps-workbench .plan-workspace .plan-print-canvas > .wb-gantt-graph-lines {
+    /* override: 33-gantt-foundation.css 打印连线宽度与 JSX 内联像素尺寸; 切片精准贴合本段 SVG 等比缩放后的实际画布框。 */
+    left: 0 !important;
+    /* override: JSX 内联 top; 切片锚定在本段画布顶端。 */
+    top: 0 !important;
+    /* override: 33-gantt-foundation.css 的 calc 宽度; 在 .plan-print-canvas 内部直接占满 100%。 */
+    width: 100% !important;
+    /* override: JSX 内联逻辑高度; 随本段 SVG 等比缩放高度同步伸缩。 */
+    height: 100% !important;
+  }
+  body.aps-workbench .plan-workspace .plan-print-band-divider { stroke: var(--ui-border); stroke-width: 1; stroke-dasharray: 3 3; }
+  body.aps-workbench .plan-workspace .plan-print-lane-divider { stroke: var(--ui-border); stroke-width: 1; }
+  body.aps-workbench .plan-workspace .plan-print-lane-divider.overlap { stroke-dasharray: 4 3; }
+  body.aps-workbench .plan-workspace .plan-print-gridline { stroke: var(--ui-border); stroke-width: 1; }
+  body.aps-workbench .plan-workspace .plan-print-bar { fill: var(--wb-gantt-primary-fill); stroke: var(--wb-gantt-primary-edge); stroke-width: 1; }
+  body.aps-workbench .plan-workspace .plan-print-bar.critical { fill: var(--wb-gantt-critical-fill); stroke: var(--wb-gantt-critical-edge); }
+  body.aps-workbench .plan-workspace .plan-print-bar.before { fill: var(--wb-gantt-plan-fill); stroke: var(--wb-gantt-plan-edge); stroke-dasharray: 4 3; }
+  body.aps-workbench .plan-workspace .plan-print-bar.conflict { stroke-dasharray: 4 3; }
+  body.aps-workbench .plan-workspace .plan-print-critical-bar { fill: var(--wb-gantt-gold); }
+  body.aps-workbench .plan-workspace .plan-print-on-time { fill: var(--wb-gantt-success-edge); }
+  body.aps-workbench .plan-workspace .plan-print-point { fill: var(--wb-gantt-primary-fill); stroke: var(--wb-gantt-primary-edge); stroke-width: 1; }
+  body.aps-workbench .plan-workspace .plan-print-point.critical { fill: var(--wb-gantt-critical-fill); stroke: var(--wb-gantt-critical-edge); }
+  body.aps-workbench .plan-workspace .plan-print-point.before { fill: var(--wb-gantt-plan-fill); stroke: var(--wb-gantt-plan-edge); stroke-dasharray: 2 2; }
+  body.aps-workbench .plan-workspace [data-gantt-critical] :is(.plan-print-bar, .plan-print-point) { stroke: var(--wb-gantt-gold); stroke-width: 1.5; }
+  body.aps-workbench .plan-workspace [data-gantt-related]:not([data-gantt-critical]) :is(.plan-print-bar, .plan-print-point) { stroke: var(--wb-gantt-gold); }
+  body.aps-workbench .plan-workspace .plan-print-inline-label { fill: var(--wb-gantt-primary-ink); font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  body.aps-workbench .plan-workspace .plan-print-inline-label.critical { fill: var(--wb-gantt-critical-ink); }
+  body.aps-workbench .plan-workspace .plan-print-inline-label.before { fill: var(--wb-gantt-plan-ink); }
+  body.aps-workbench .plan-workspace .plan-print-label-bg { fill: var(--ui-card-bg); }
+  body.aps-workbench .plan-workspace .plan-print-label-text { fill: var(--ui-text); font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  body.aps-workbench .plan-workspace .plan-time-line.as-of {
+    /* override: JSX 内联模型逻辑高度; 打印态 SVG 等比缩放后按容器实际高度通贯全部泳道。 */
+    height: auto !important;
+    bottom: 0;
+  }
   body.aps-workbench .plan-print-table { width: 100%; min-width: 0; table-layout: fixed; border-collapse: collapse; }
   body.aps-workbench .plan-print-chunk { break-inside: avoid; page-break-inside: avoid; }
   body.aps-workbench .plan-print-chunk + .plan-print-chunk { break-before: page; page-break-before: always; }
   body.aps-workbench .plan-print-table tr { break-inside: avoid; page-break-inside: avoid; }
   body.aps-workbench .plan-print-table :is(th, td) { padding: 4px; border: 1px solid var(--ui-border); white-space: normal; overflow-wrap: anywhere; vertical-align: top; text-align: left; font-size: var(--font-size-1); }
+  body.aps-workbench .plan-print-table td.plan-print-segments { padding: 0; }
+  body.aps-workbench .plan-print-segment { display: grid; grid-template-columns: 25fr 18fr; }
+  body.aps-workbench .plan-print-segment + .plan-print-segment { border-top: 1px dashed var(--ui-border); }
+  body.aps-workbench .plan-print-segment > div { padding: 4px; min-width: 0; }
+  body.aps-workbench .plan-print-segment > div + div { border-left: 1px solid var(--ui-border); }
   body.aps-workbench .plan-print-table small { display: block; }
   body.aps-workbench .plan-workspace .plan-lane {
     /* override: 虚拟甘特行的绝对定位和内联 top；打印按自然行流分页，不能留下屏幕窗口外的空白。 */
@@ -5417,7 +5488,7 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
   body.aps-workbench .run-candidate-workspace .rc-print-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
   body.aps-workbench .run-candidate-workspace .rc-print-table small { display: block; }
   /* 表格框与各类滚动区：放开限高、取消内滚，内容全部铺开分页。 */
-  body.aps-workbench :is(.wb-table-frame, .wb-table-shell, .field-scroll, .rw-primary-table, .rw-table-scroll, .ca-table-scroll, .dy-scroll, .dy-gap-table-scroll, .os-scroll, .tt-table-scroll, .tt-directory-scroll, .tt-board, .plan-board, .plan-catalog-scroll, .plan-projection-table, .fg-board, .fg-details, .rc-scroll, .rc-virtual-table, .rc-list-head, .rc-list, .rb-list, .rb-segments, .rh-table, .rj-table, .rc-table, .pf-results, .pf-picker-list, .pf-reason-list, .batch-preview, .batch-value-list, .rm-table-wrap, .field-timeline, .mo-gaps ul, .dy-evidence pre, .plan-inspector, .tt-detail, .sm-detail pre) {
+  body.aps-workbench :is(.wb-table-frame, .wb-table-shell, .field-scroll, .rw-primary-table, .rw-table-scroll, .ca-table-scroll, .dy-scroll, .dy-gap-table-scroll, .os-scroll, .tt-table-scroll, .tt-directory-scroll, .tt-board, .plan-board, .plan-catalog-scroll, .plan-projection-table, .fg-board, .fg-details, .rc-scroll, .rc-virtual-table, .rc-list-head, .rc-list, .rb-list, .rb-segments, .rh-table, .rj-table, .rc-table, .pf-results, .pf-picker-list, .pf-reason-list, .batch-preview, .batch-value-list, .rm-table-wrap, .field-timeline, .dy-evidence pre, .plan-inspector, .tt-detail, .sm-detail pre) {
     /* override: 21-table-frame.css 与各工作区文件里的 max-height（最高 (0,4,0)）; 打印时不限高。 */
     max-height: none !important;
     /* override: .rc-list 320px / .rc-scroll 310px / .plan-catalog-scroll 180px 等固定高度; 打印时随内容撑开。 */
@@ -5485,7 +5556,7 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
     break-inside: avoid;
   }
   /* 吸附表头、固定列、甘特冻结列与吸底工具条：分页打印时吸附元素会在每页重复并压住内容，一律回到常规定位。 */
-  body.aps-workbench :is(table th, table td, thead, .rw-fixed-key, .rw-fixed-action, .plan-axis, .plan-corner, .plan-resource, .plan-inspector, .fg-axis, .fg-corner, .fg-frozen, .fg-wait, .tt-axis, .tt-corner, .tt-task-label, .tt-detail, .dy-timeline-axis, .dy-timeline-corner, .dy-timeline-label, .rc-lane-label, .pd-foot.sticky, .tr-decision-bar) {
+  body.aps-workbench :is(table th, table td, thead, .rw-fixed-key, .rw-fixed-action, .plan-axis, .plan-corner, .plan-lane:not(.plan-print-lane) > .plan-resource, .plan-inspector, .fg-axis, .fg-corner, .fg-frozen, .fg-wait, .tt-axis, .tt-corner, .tt-task-label, .tt-detail, .dy-timeline-axis, .dy-timeline-corner, .dy-timeline-label, .rc-lane-label, .pd-foot.sticky, .tr-decision-bar) {
     /* override: 21-table-frame / 37-reports / 33-gantt-foundation / 32-process-trial / 36-analysis 里的 position:sticky（最高 (0,6,2)）; 打印回到常规定位。 */
     position: static !important;
     /* override: 固定列的边线阴影与滚动阴影; 打印不需要。 */
@@ -5998,8 +6069,6 @@ body.aps-workbench .wb-filter-pop-foot { margin: 0; padding: 6px 0 0; justify-co
 .rm-actions .tmpl-row > div { min-width: 0; flex: 1; }
 @media(max-width:1280px) { .plana.rm-actions .modal-bg { padding: var(--space-2); } .rm-actions .tmpl-row { flex-wrap: wrap; } }
 
-/* 资料工作区“上次操作未处理完”的提示：原型 .match-note 外边距 0 0 14px，这里四边 12px。 */
-body.aps-workbench .wb-resource-live-note { margin: var(--space-3); }
 .wb-resource-association { margin-top: 20px; border-top: 1px solid var(--ui-border); padding-top: var(--space-4); }
 .wb-resource-association-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .wb-resource-association-head h4 { flex: 1 1 auto; margin: 0; font-size: var(--font-size-3); }
@@ -6281,7 +6350,6 @@ body.aps-workbench .tt-directory>.wb-pager,body.aps-workbench .tt-gantt>.wb-page
 .trial-adoption-action .ta-notice{padding:10px var(--space-3);margin:var(--space-2) 0;border-left:3px solid var(--ui-warning);background:var(--ui-surface-muted);overflow-wrap:anywhere}
 .trial-adoption-action .ta-records{padding-top:10px;color:var(--ui-info-muted);font-size:var(--font-size-1);overflow-wrap:anywhere}.trial-adoption-action .ta-result{color:var(--ui-success-text);padding:10px 0}
 .trial-adoption-action .ta-result p{color:var(--ui-info-muted);font-size:var(--font-size-1);margin:var(--space-1) 0}.trial-adoption-action button{white-space:normal;max-width:100%}
-.trial-adoption-action .ta-inline{font-size:var(--font-size-1);color:var(--ui-info-muted);max-width:460px;overflow-wrap:anywhere}
 @media(max-width:1280px){.trial-adoption-action .ta-body{padding:var(--space-3)}.trial-adoption-action .ta-scope{grid-template-columns:1fr}.trial-adoption-action .modal-f{padding:var(--space-3)}}
 
 /* TrialAdoptionHistoryStyles.jsx */
@@ -6296,12 +6364,10 @@ body.aps-workbench .tt-directory>.wb-pager,body.aps-workbench .tt-gantt>.wb-page
 .tah-head .btn{margin-left:auto}
 .tah-state{padding:1px 5px;border-radius:3px;color:var(--ui-info-muted);background:var(--ui-surface-muted)}
 .tah-current{color:var(--ui-success-text);background:var(--ui-success-bg)}
-.tah-unavailable{color:var(--ui-warning-text);background:var(--ui-warning-bg)}
 .tah-list p{margin:var(--space-1) 0;overflow-wrap:anywhere;white-space:pre-wrap}
 .tah-list details{margin-top:var(--space-1);overflow-wrap:anywhere}
 .tah-refs{display:grid;grid-template-columns:92px minmax(0,1fr);gap:var(--space-1) var(--space-2);margin:6px 0}
 .tah-refs dt{color:var(--ui-info-muted)}.tah-refs dd{margin:0;overflow-wrap:anywhere}
-.tah-gap{color:var(--ui-warning-text)}
 .trial-workspace .tt-tabs{flex-wrap:wrap;row-gap:0}
 
 
@@ -6321,7 +6387,7 @@ body.aps-workbench .tt-directory>.wb-pager,body.aps-workbench .tt-gantt>.wb-page
 
 /* Extracted from PointGantt.jsx; loaded before the refinement overrides. */
 .wb-point{position:absolute;width:24px;height:24px;min-width:24px;min-height:24px;padding:0;border:0;background:transparent;transform:translateX(-50%);cursor:pointer;border-radius:0;color:var(--ui-text)}
-.wb-point::after{content:'';position:absolute;width:12px;height:12px;left:6px;top:6px;transform:rotate(45deg);background:var(--wb-gantt-primary-fill);border:1px solid var(--wb-gantt-primary-edge);box-sizing:border-box}
+.wb-point::after{content:'';position:absolute;width:9.9px;height:9.9px;left:7.05px;top:7.05px;transform:rotate(45deg);background:var(--wb-gantt-primary-fill);border:1px solid var(--wb-gantt-primary-edge);box-sizing:border-box}
 .wb-point.plan::after,.wb-point.before::after{background:var(--wb-gantt-plan-fill);border-color:var(--wb-gantt-plan-edge)}
 .wb-point.before::after{border-style:dashed}.wb-point.critical::after{background:var(--wb-gantt-critical-fill);border-color:var(--wb-gantt-critical-edge)}
 .wb-point.success::after{background:var(--wb-gantt-success-fill);border-color:var(--wb-gantt-success-edge)}
@@ -6390,7 +6456,6 @@ body.aps-workbench .gantt-route-predecessor{height:auto;min-height:0;padding:1px
 :is(.plan-workspace,.rc-gantt) .plan-segment > span { display:contents; }
 .plan-state { display:inline-flex; align-items:center; white-space:normal; padding:2px 6px; font-size:var(--font-size-1); border-radius:var(--wb-radius-control); background:var(--ui-info-bg); color:var(--ui-info-text); }
 .plan-state.official { color:var(--ui-success-text); background:var(--ui-success-bg); }
-.plan-state.unavailable { color:var(--ui-warning-text); background:var(--ui-warning-bg); }
 .plan-catalog { margin-bottom:var(--space-4); border-block:1px solid var(--ui-border); }
 .plan-catalog-scroll { max-height:180px; overflow:auto; }
 .plan-workspace table { width:100%; border-collapse:collapse; font:inherit; text-align:left; }
@@ -6425,7 +6490,7 @@ body.aps-workbench .gantt-route-predecessor{height:auto;min-height:0;padding:1px
 .plan-track { position:relative; height:100%; overflow:hidden; flex:none; }
 .plan-gridline { position:absolute; top:0; bottom:0; border-left:1px solid var(--ui-border); pointer-events:none; }
 .plan-workspace .plan-bar { position:absolute; top:7px; height:40px; min-width:0; border:0; background:transparent; padding:0; color:var(--wb-gantt-primary-ink); cursor:pointer; overflow:hidden; }
-.plan-bar-face { position:absolute; inset:0 min(2px,10%); border:1px solid var(--wb-gantt-primary-edge); background:var(--wb-gantt-primary-fill); border-radius:var(--wb-gantt-radius-bar); padding:2px; overflow:hidden; display:flex; flex-direction:column; justify-content:center; text-align:left; pointer-events:none; }
+.plan-bar-face { position:absolute; inset:0; border:1px solid var(--wb-gantt-primary-edge); background:var(--wb-gantt-primary-fill); border-radius:var(--wb-gantt-radius-bar); padding:2px; overflow:hidden; display:flex; flex-direction:column; justify-content:center; text-align:left; pointer-events:none; }
 .plan-bar strong { flex:none; font-size:var(--font-size-1); line-height:18px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .plan-bar small { flex:none; font-size:var(--font-size-1); line-height:15px; white-space:nowrap; overflow:hidden; }
 .plan-workspace .plan-bar.critical { color:var(--wb-gantt-critical-ink); }
@@ -6521,7 +6586,6 @@ body.aps-workbench .fg-live .fg-search input { padding-left:32px; }
 .fg-live .fg-mark { position:absolute; min-width:0; margin:0; padding:0; transform:none; border:0; overflow:hidden; box-shadow:none; border-radius:var(--wb-gantt-radius-bar); cursor:pointer; }
 .fg-live .fg-mark.fg-act { background:var(--wb-gantt-primary-fill); color:var(--wb-gantt-primary-ink); box-shadow:inset 0 0 0 1px var(--wb-gantt-primary-edge); }
 .fg-live .fg-mark.fg-plan { background:var(--wb-gantt-plan-fill); color:var(--wb-gantt-plan-ink); border-block:1px dashed var(--wb-gantt-plan-edge); }
-.fg-live .fg-mark.fg-remaining { background:var(--wb-gantt-reference-fill); color:var(--wb-gantt-primary-ink); border-block:1px dashed var(--wb-gantt-primary-edge); box-shadow:inset 1px 0 var(--wb-gantt-primary-edge),inset -1px 0 var(--wb-gantt-primary-edge); }
 .fg-live .fg-mark span { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:0 6px; font-size:var(--font-size-1); line-height:16px; }
 .fg-live .fg-mark[aria-pressed=true] { outline:1px solid var(--wb-gantt-gold); outline-offset:-1px; }.fg-live .fg-mark:focus-visible { outline-offset:-1px; }
 .fg-live .fg-row-canvas { position:absolute; top:0; height:100%; }.fg-live .fg-now { border-left-color:var(--wb-gantt-plan-edge); }
@@ -6615,11 +6679,10 @@ body.aps-workbench .plan-workspace .plan-global input[type="range"] { display: b
 .plan-workspace .plan-swatch.as-of { width: 0; height: 12px; background: transparent; border-left: 1px solid var(--wb-sev-warning); }
 .plan-workspace .plan-footer { padding: 6px var(--space-2); gap: var(--space-2) var(--space-2); }
 .plan-workspace .plan-projection-table.wb-table-frame { height: auto; max-height: 360px; min-height: 0; }
-.aps-workbench .fg-live .fg-mark.fg-act,.aps-workbench .fg-live .fg-mark.fg-plan,.aps-workbench .fg-live .fg-mark.fg-remaining { background: transparent; border: 0; box-shadow: none; overflow: visible; }
+.aps-workbench .fg-live .fg-mark.fg-act,.aps-workbench .fg-live .fg-mark.fg-plan { background: transparent; border: 0; box-shadow: none; overflow: visible; }
 .aps-workbench .fg-live .fg-mark > .fg-mark-face { position: absolute; top: 0; bottom: 0; padding: 0; overflow: hidden; pointer-events: none; border-radius: var(--wb-gantt-radius-bar); }
 .aps-workbench .fg-live .fg-mark.fg-act > .fg-mark-face { background: var(--wb-gantt-primary-fill); box-shadow: inset 0 0 0 1px var(--wb-gantt-primary-edge); }
 .aps-workbench .fg-live .fg-mark.fg-plan > .fg-mark-face { background: transparent; border: 1px dashed var(--wb-gantt-plan-edge); }
-.aps-workbench .fg-live .fg-mark.fg-remaining > .fg-mark-face { background: transparent; border-block: 1px dashed var(--wb-gantt-primary-edge); }
 .aps-workbench .fg-live .fg-mark[aria-pressed=true] { outline: 0; }
 .aps-workbench .fg-live .fg-mark[aria-pressed=true] > .fg-mark-face { outline: 1px solid var(--wb-gantt-gold); outline-offset: -1px; }
 .aps-workbench .fg-live .fg-mark:focus-visible { outline: 2px solid var(--wb-gantt-gold); outline-offset: 1px; }
@@ -6792,7 +6855,7 @@ body.aps-workbench .plan-workspace .plan-global input[type="range"] { display: b
 .rc-gantt .plan-search{position:relative;display:block;flex:1;min-width:140px;max-width:280px}
 .rc-gantt .plan-search .ic{position:absolute;left:10px;top:50%;transform:translateY(-50%);pointer-events:none;display:flex}
 .run-candidate-workspace .rc-gantt .plan-search input{width:100%;padding-left:32px}
-.rc-gantt>.rc-heading,.rc-gantt>[data-candidate-change-unknown]{padding:5px 10px;font-size:var(--font-size-1)}
+.rc-gantt>.rc-heading{padding:5px 10px;font-size:var(--font-size-1)}
 .rc-gantt .rb-panel{padding:0 10px}
 .run-candidate-workspace .rc-expanded{position:fixed;inset:16px;z-index:var(--wb-z-modal);display:flex;flex-direction:column;padding:12px}
 .rc-expanded .rc-scroll{flex:1;min-height:0;max-height:none}
@@ -6826,7 +6889,7 @@ body.aps-workbench .plan-workspace .plan-global input[type="range"] { display: b
       .run-adoption-action .ra-notice{padding:10px var(--space-3);margin:var(--space-2) 0;border-left:3px solid var(--ui-warning);background:var(--ui-surface-muted);overflow-wrap:anywhere}
       .run-adoption-action .ra-records{padding-top:10px;color:var(--ui-info-muted);font-size:var(--font-size-1);overflow-wrap:anywhere}
       .run-adoption-action .ra-result{color:var(--ui-success-text);padding:10px 0}.run-adoption-action .ra-result p{color:var(--ui-info-muted);font-size:var(--font-size-1);margin:var(--space-1) 0}
-      .run-adoption-action button{white-space:normal;max-width:100%}.run-adoption-action .ra-inline{font-size:var(--font-size-1);color:var(--ui-info-muted);max-width:480px;overflow-wrap:anywhere}
+      .run-adoption-action button{white-space:normal;max-width:100%}
       @media(max-width:600px){.run-adoption-action .ra-body{padding:var(--space-3)}.run-adoption-action .ra-scope{grid-template-columns:1fr}.run-adoption-action .modal-f{padding:var(--space-3)}}
 
 /* SchedulingWorkspace.jsx */
@@ -7814,8 +7877,6 @@ body.aps-workbench .field-workspace .field-selected > .wb-col-actions { backgrou
       /* compact padding / min-height / value line-height for .mo-domains .wb-metric live in 20-controls.css: workbench-ui.css pins them with !important, so the plain rules here never took effect. */
       .master-overview .mo-domain {cursor:pointer;text-align:left;}
       .master-overview .mo-domain[aria-pressed=true] {outline:2px solid var(--ui-info-text);outline-offset:-2px;}
-      .master-overview .mo-gaps {border-bottom:1px solid var(--ui-border);padding:var(--space-2) 0;color:var(--ui-warning-text);}
-      .master-overview .mo-gaps ul {padding-left:20px;max-height:140px;overflow:auto;}
       .master-overview .mo-tools {display:grid;grid-template-columns:minmax(100px,1fr) minmax(120px,1fr) minmax(160px,2fr) auto minmax(110px,1fr) auto auto;padding:10px 0;align-items:flex-end;}
       .master-overview .mo-tools label {display:flex;flex-wrap:wrap;min-width:0;}
       .master-overview .mo-tools select {width:100%;}
@@ -8021,7 +8082,7 @@ body.aps-workbench .wb-sr-only {position:absolute;width:1px;height:1px;overflow:
 
 
         .er-resource-hours .er-resource-row { display:grid; grid-template-columns:minmax(120px,1fr) minmax(100px,2fr) minmax(160px,1fr); align-items:center; gap:var(--space-3); padding:var(--space-2) 0; border-bottom:1px solid var(--ui-border); }
-        .er-resource-hours .er-resource-name { white-space:normal; overflow-wrap:anywhere; text-align:left; }
+        .er-resource-hours .er-resource-name { white-space:pre-wrap; overflow-wrap:anywhere; text-align:left; }
         .er-resource-hours .er-resource-bar { width:100%; height:26px; position:relative; background:var(--ui-surface-muted); border:0; padding:0; border-radius:0; }
         .er-resource-hours .er-resource-bar i { position:absolute; top:0; bottom:0; left:0; background:var(--ui-info-text); }
         .er-resource-hours .er-resource-value { font-size:var(--font-size-1); overflow-wrap:anywhere; }
@@ -8039,6 +8100,7 @@ body.aps-workbench .wb-sr-only {position:absolute;width:1px;height:1px;overflow:
 .rw-workbench .rw-no-feedback-value {color:var(--ui-info-muted);}
 /* 工序详情抽屉：单条记录的折叠证据要能在 320px 抽屉里折行；记录分页行紧凑（按钮 mini 档在 20-controls 覆盖合同里）。 */
 .rw-workbench .rw-record-evidence {overflow-wrap:anywhere;}
+.rw-workbench .rw-record-evidence :is(summary, p) {white-space:pre-wrap;}
 .rw-workbench .rw-detail-pager {margin-top:var(--space-2);}
 .rw-workbench .rw-detail-pager .wb-pager {padding:0;flex-wrap:wrap;gap:var(--space-2);}
 .rw-workbench .rw-detail-pager .wb-pager select {--wb-field-height:var(--wb-control-mini-height);}
@@ -8092,7 +8154,6 @@ body.aps-workbench .wb-sr-only {position:absolute;width:1px;height:1px;overflow:
       .calibration-adoption .cad-success{color:var(--ui-success-text)}.calibration-adoption .cad-records{font-size:var(--font-size-1);color:var(--ui-info-muted);overflow-wrap:anywhere;padding-top:10px}
       .calibration-adoption h4{font-size:var(--font-size-2);margin:var(--space-3) 0 var(--space-2)}.calibration-adoption .cad-samples{min-width:0}.calibration-adoption .ca-table{min-width:0;font-size:var(--font-size-1)}
       .calibration-adoption .ca-table th,.calibration-adoption .ca-table td{padding:7px var(--space-2)}.calibration-adoption button{white-space:normal;max-width:100%}
-      .calibration-adoption .cad-inline{font-size:var(--font-size-1);color:var(--ui-info-muted);max-width:380px;overflow-wrap:anywhere}
       @media(max-width:700px){.calibration-adoption .cad-fields,.calibration-adoption .cad-facts{grid-template-columns:1fr}.calibration-adoption .cad-body{padding:var(--space-3)}}
 
 /* Distribution bars carry a 0 / half / max axis so a bar length can be read without hovering it. */
@@ -8130,7 +8191,6 @@ body.aps-workbench :is(.sm-wrap-anywhere,.sm-detail-summary) { overflow-wrap: an
 body.aps-workbench .sm-detail-title { min-width: 0; overflow-wrap: anywhere; }
 body.aps-workbench .sm-detail-body { font-size: var(--font-size-2); }
 body.aps-workbench .sm-field-gap { margin-top: var(--space-4); }
-body.aps-workbench .sm-choice-gap { margin-top: var(--space-3); }
 body.aps-workbench .sm-maintenance-outcome { padding: var(--space-3) 20px; background: var(--ui-card-bg); border-bottom: 1px solid var(--ui-border); overflow-wrap: anywhere; }
 body.aps-workbench .sm-filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
 body.aps-workbench .sm-log-sources { margin-bottom: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--ui-border); }
@@ -8309,7 +8369,7 @@ body.aps-workbench .wb-gantt-detail-panel.rc-detail dl {
 
 
 /* workbench/app/styles/40-actual-gantt-alignment.css */
-/* Actual marks keep their report / baseline / remaining meaning; gold carries process emphasis. */
+/* Actual marks keep their report / baseline meaning; gold carries process emphasis. */
 .fg-live .fg-track>.fg-mark,.fg-live .fg-track>.wb-point,.fg-live .fg-row-canvas { z-index:var(--wb-z-gantt-mark); }
 .fg-live .fg-mark[data-gantt-muted],.fg-live .wb-point[data-gantt-muted] { opacity:.66; }
 .aps-workbench .fg-live .fg-mark[data-gantt-critical]>.fg-mark-face { outline:1px solid var(--wb-gantt-gold);outline-offset:-1px; }

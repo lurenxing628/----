@@ -1,8 +1,8 @@
 'use strict';
 // Node 契约共用的浏览器本机存储（localStorage / sessionStorage）内存替身，契约都从这里取，不再各写一份。
 // 照浏览器的规则：值存成字符串，没有的键读出 null。
-// records 是初始记录 [[键, 值], ...]；传另一个替身的 data 就是同一来源的另一个页面：存储对象是新的
-// （pending-store 按存储对象区分页面），记录共用那一份。
+// records 是初始记录 [[键, 值], ...]；传另一个替身的 data 就是同一来源的另一个页面：存储对象各自独立，
+// 记录共用那一份。
 // - data：背后的 Map，契约直接预置或查看记录；
 // - writes：按顺序记下每次 setItem / removeItem 尝试的 ['set' | 'remove', 键]，写失败的那次也记；
 // - failGet / failSet / failRemove：设成错误对象后，对应方法每次都抛出它（浏览器拒绝访问、配额写满），设回 null 恢复；

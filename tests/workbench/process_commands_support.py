@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.workbench_process_commands import normalize_process_input
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.process.mutations import WorkbenchProcessMutationService
 from core.services.workbench.process.queries import WorkbenchProcessQueryService
@@ -101,18 +102,16 @@ def _fixture_refs(conn, kind, keys):
 def run_stage(conn, action, payload, *, key=KEY):
     service = WorkbenchProcessMutationService(conn)
     identity = identity_for(conn)
-    normalized = service.normalize(action, payload)
+    normalized = normalize_process_input(action, payload)
     reader = WorkbenchProcessQueryService(conn, part_ref=identity.ref)
 
-    def guard():
+    def guard(_ticket):
         with reader.read_snapshot() as scope:
-            facts = scope.facts()
-            checked = service.checked_facts(scope.resolve(identity.ref), facts)
-            return service.prepare_checked(action, normalized, checked, facts=facts)
+            return service.prepare_checked(action, normalized, scope.resolve(identity.ref), scope)
 
     return WorkbenchCommandService(conn).execute(
         request_key=key, action="process." + action, context_ref=identity.ref,
-        normalized_input=normalized, guard=guard,
+        normalized_input=normalized, admit_ticket=lambda: None, guard=guard,
         mutate=lambda prepared: service.apply_prepared(prepared, confirmed_at=CONFIRMED_AT))
 
 

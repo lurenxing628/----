@@ -1,70 +1,88 @@
 import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
 import K from './CalendarContract.js';
 import APSResourceAPI from './resource-api.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
 import { Button, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
 import { Fields, Policy, RefreshResult, fieldPaths } from './CalendarFields.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
+import { failure } from './shared/contract/kit.js';
 
-function CalendarDayDialog({ day, source, command, onClose, refreshState, onRefresh }) {
+// 单日日历：整月读取的写入依据归宿主 ResourceCalendar（basis）。本窗重读整月成功即发布给宿主，草稿仍建在开窗时那一行（base）上；
+// 宿主现值里这一天换成了新的一行就显示核对，等用户采用。重读失败记在宿主，关窗重开仍锁住新提交，重放未决命令不受这些限制。
+function CalendarDayDialog({ day, basis, command, onClose, refreshState, onRefresh }) {
   const [base, setBase] = React.useState(day), [value, setValue] = React.useState(() => K.draft(day));
-  const [error, setError] = React.useState(null), [review, setReview] = React.useState(null), [reading, setReading] = React.useState(false);
-  const [clearing, setClearing] = React.useState(false), [readError, setReadError] = React.useState(null);
-  const original = React.useRef(day), mounted = React.useRef(true), controller = React.useRef(null), formRef = React.useRef(null), formId = React.useId();
-  React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; if (controller.current) controller.current.abort(); }; }, []);
-  const done = command.phase === 'done', disabled = command.locked || done || reading;
+  const [error, setError] = React.useState(null), [clearing, setClearing] = React.useState(false), [readError, setReadError] = React.useState(null);
+  const formRef = React.useRef(null), formId = React.useId();
+  const done = command.phase === 'done';
   const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: 'calendar-day-' + formId,
-    dirty: !done && JSON.stringify(value) !== JSON.stringify(K.draft(original.current)), locked: command.locked, message: '工作日历有尚未保存的修改。' });
-  async function close() { if (!command.locked && !reading && await WorkbenchGuards.confirmLeave({ owner: guardOwner })) onClose(); }
+    dirty: !done && (clearing || !K.sameDraft(value, K.draft(base)) || command.busy || command.unconfirmed),
+    message: command.unconfirmed ? '上次工作日历提交结果尚未确认，离开前请先核对。' : '工作日历有尚未保存的修改。' });
+  const reread = useGuardedRun({ intent: command, guardOwner, getSubject: () => base.date });
+  const reading = reread.loading;
+  const disabled = command.busy || command.refreshing || done || reading, editLocked = disabled || command.unconfirmed;
+  async function close(detail) {
+    if (command.busy || command.refreshing || reading) return;
+    if (!(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
+    if (command.unconfirmed) command.abandon();
+    onClose();
+  }
   React.useEffect(() => { if (error || command.error) focusFirstInvalid(formRef.current); }, [error, command.error]);
-  const reason = command.stale ? WorkbenchTerms.outcomes.stale : review ? '请先核对最新资料。' :
-    C.blocked(base.write_context, 'calendar', clearing ? 'delete' : 'upsert', source);
-  async function reloadContext() {
+  // 宿主现值（换身份重读期间为空）里的这一天；不是 base 那一行就要先核对。
+  const month = basis.current;
+  const latest = month && month.data.days.find(row => row.date === base.date);
+  const rejected = !basis.loadFailed && latest === base && !basis.usable(base.write_context.write_token);
+  const reason = !month ? '正在读取最新工作日历，请稍候。'
+    : basis.loadFailed ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
+      : latest !== base ? '请先核对最新资料。'
+        : rejected ? WorkbenchTerms.outcomes.stale : '';
+  const review = !done && !reading && !basis.loadFailed && month && latest !== base ? latest : null;
+  function reloadContext() {
     if (disabled) return;
-    setReading(true); setReadError(null); setReview(null);
-    controller.current = new AbortController();
-    try {
-      const year = Number(base.date.slice(0, 4)), month = Number(base.date.slice(5, 7));
-      const result = K.month(await APSResourceAPI.forNamespace('calendar').query(K.path + '/month', { year, month }, controller.current.signal), year, month);
-      if (mounted.current) setReview({ day: result.data.days.find(row => row.date === base.date), source: result.meta.source });
-    } catch (failure) { if (mounted.current) setReadError(failure); }
-    finally { if (mounted.current) setReading(false); }
+    const year = Number(base.date.slice(0, 4)), monthNumber = Number(base.date.slice(5, 7));
+    return reread.run(signal => {
+      setReadError(null);
+      return APSResourceAPI.forNamespace('calendar').query(K.path + '/month', { year, month: monthNumber }, signal);
+    }, {
+      onCommit: read => basis.publish(read),
+      onError: problem => { setReadError(problem); basis.fail(); }
+    });
   }
   async function save(event) {
-    event.preventDefault(); if (disabled || reason) return;
+    event.preventDefault();
+    if (command.unconfirmed && !disabled) { setError(null); await command.replay(); return; }
+    if (disabled || reason) return;
     try {
-      const input = clearing ? { date: base.date } : { date: base.date, fields: K.input(value, original.current) };
+      const input = clearing ? { date: base.date } : { date: base.date, fields: K.input(value, base) };
       setError(null); await command.submit('calendar', clearing ? 'delete' : 'upsert', base.date, base.write_context, input);
     } catch (failure) { setError(failure); }
   }
   function accept() {
-    if (!review || review.source !== 'production' || !command.reset()) return;
-    const previous = K.draft(original.current), merged = K.draft(review.day);
-    Object.keys(previous).forEach(key => { if (JSON.stringify(value[key]) !== JSON.stringify(previous[key])) merged[key] = value[key]; });
-    original.current = review.day; setValue(merged);
-    setBase(review.day); setReview(null); setReadError(null); setError(null);
+    if (!review || !command.reset()) return;
+    const merged = K.reconcile(value, base, review);
+    setValue(merged.draft); setBase(review); setClearing(false); setReadError(null);
+    setError(merged.notice ? failure(merged.notice) : null);
   }
   function toggleClearing(next) {
     setClearing(next); setError(null);
     command.clearRejection();
   }
-  return <Modal title={base.date + ' · 工作日历'} icon="calendar-days" onClose={onClose} guardOwner={guardOwner} locked={command.locked || reading}
-    footer={<><Button disabled={command.locked || reading} onClick={close}>{done ? '关闭' : '取消'}</Button>
-      {!done && !clearing && base.explicit && <Button icon="minus" disabled={disabled || !!review} onClick={() => toggleClearing(true)}>清除单独设置</Button>}
-      {!done && clearing && <Button disabled={disabled} onClick={() => toggleClearing(false)}>返回编辑</Button>}
-      {!done && <Button type="submit" form={formId} className="btn primary" icon={clearing ? 'minus' : 'check'} busy={disabled} reason={reason} reasonDisplay={command.stale ? 'tooltip' : 'inline'}>
+  return <Modal title={base.date + ' · 工作日历'} icon="calendar-days" onClose={close} guardOwner={guardOwner} locked={command.busy || reading}
+    footer={<><Button disabled={command.busy || reading} onClick={close}>{done ? '关闭' : '取消'}</Button>
+      {!done && !clearing && base.explicit && <Button icon="minus" disabled={editLocked || Boolean(reason)} onClick={() => toggleClearing(true)}>清除单独设置</Button>}
+      {!done && clearing && <Button disabled={editLocked} onClick={() => toggleClearing(false)}>返回编辑</Button>}
+      {!done && <Button type="submit" form={formId} className="btn primary" icon={clearing ? 'minus' : 'check'} busy={disabled} reason={command.unconfirmed ? '' : reason} reasonDisplay={command.stale || rejected ? 'tooltip' : 'inline'}>
         {clearing ? '确认清除，恢复默认' : '保存配置'}</Button>}</>}>
     <form id={formId} ref={formRef} className="modal-b form scroll" onSubmit={save} noValidate>
       <div style={{ borderBottom: '1px solid var(--ui-border)', paddingBottom: 12, marginBottom: 16 }}><Policy value={base} /></div>
       {clearing ? <p>将清除 <b>{base.date}</b> 的单独设置，改用该日期的默认规则。{WorkbenchTerms.personal_calendar}和班次不变。</p> :
-        <Fields value={value} error={error || command.error} disabled={disabled} onChange={next => { setValue(next); setError(null); command.clearRejection(); }} />}
+        <Fields value={value} error={error || command.error} disabled={editLocked} onChange={next => { setValue(next); setError(null); command.clearRejection(); }} />}
       <ErrorBox error={error} excludePaths={clearing ? [] : fieldPaths} /><Feedback command={command} excludePaths={clearing || error ? [] : fieldPaths} /><ErrorBox error={readError} />
-      {!done && <Button icon="refresh-cw" busy={reading} disabled={command.locked} onClick={reloadContext}>{WorkbenchTerms.refresh_latest}</Button>}
+      {!done && <Button icon="refresh-cw" busy={reading} disabled={command.busy} onClick={reloadContext}>{WorkbenchTerms.refresh_latest}</Button>}
       {review && <div className="match-note is-block">
-        <p>最新资料已读取，已填写的内容保持不变。请核对后继续编辑。</p><Policy value={review.day} />
-        <Button disabled={disabled} reason={C.blocked(review.day.write_context, 'calendar', clearing ? 'delete' : 'upsert', review.source)} onClick={accept}>{WorkbenchTerms.accept_latest}</Button></div>}
+        <p>最新资料已读取，已填写的内容保持不变。请核对后继续编辑。</p><Policy value={review} />
+        <Button disabled={disabled} onClick={accept}>{WorkbenchTerms.accept_latest}</Button></div>}
       {done && <RefreshResult state={refreshState} onRefresh={onRefresh} />}
     </form></Modal>;
 }

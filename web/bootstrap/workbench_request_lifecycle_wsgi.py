@@ -19,7 +19,7 @@ def stopping_response():
     if request.path.startswith("/api/workbench/"):
         from web.api_responses import failure
 
-        return failure("request_lifecycle_stopping", message, 503, committed=False)
+        return failure("request_lifecycle_stopping", message, 503)
     return Response(message, status=503, content_type="text/plain; charset=utf-8",
                     headers={"Cache-Control": "no-store"})
 

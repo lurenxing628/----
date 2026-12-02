@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Optional
 
 from core.algorithm_contracts.types import ScheduleSummary
 from core.models.batch import Batch
@@ -30,13 +30,6 @@ def _merge_warning_lists(primary: Any, extra: Any) -> List[str]:
         seen.add(text)
         merged.append(text)
     return merged
-
-
-def counter_dict(value: Optional[Mapping[str, int]]) -> Dict[str, int]:
-    # 计数桶只经 increment_counter / merge_algo_stats 写入，键非空、值是解码自己的整数计数。
-    if value is None:
-        return {}
-    return {key: count for key, count in value.items() if count}
 
 
 def build_runtime_state(

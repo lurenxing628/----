@@ -1,8 +1,14 @@
 """Independent batch route registration. Global mounting belongs to the host."""
 
-from flask import current_app, g, request
+from flask import current_app, g
 
-from core.models.workbench_batch import normalize_batch_input, normalize_operation_input, object_fields, public_ref
+from core.models.workbench_batch import (
+    SORTS,
+    normalize_batch_input,
+    normalize_operation_input,
+    object_fields,
+    public_ref,
+)
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_batch_query import batch_scope, snapshot_scope
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -17,24 +23,24 @@ from core.services.workbench.batch.service import WorkbenchBatchService
 from core.services.workbench.commands import WorkbenchCommandService
 from web.api_responses import json_response, query_success
 
-from .api_responses import api_endpoint, read_endpoint
-from .batch_context import BODY, STALE, load_preview, read_scope, retry_hint, retry_message, save_preview
+from .api_responses import api_endpoint
+from .batch_context import BODY, STALE, admit_preview, read_scope, retry_hint, retry_message, save_preview
 from .batch_files import register_batch_file_routes
-from .read_context import bind_read_snapshot, current_snapshot_time
+from .read_context import bind_read_snapshot, current_snapshot_time, rebind_read_snapshot, unbound_snapshot
 from .request_json import command_body, read_json_body, single_value_arguments
 from .write_context import (
+    admit_write_context,
     issue_write_context,
+    policy_write_context,
     preview_write_context,
-    validate_preview_confirmation,
-    validate_write_context,
 )
 
 COLLECTION = "batch:create"
 
 
-def entity_context(entity, issue_context):
+def entity_context(entity, state):
     actions, capabilities, blocked = batch_action_policy(entity)
-    context = issue_context(entity["ref"], actions)
+    context = issue_write_context(entity["ref"], actions, state)
     context["capabilities"].update(capabilities)
     context["blocked_reasons"] = blocked
     entity["write_context"] = context
@@ -50,9 +56,9 @@ def _list(query):
         snapshot = bind_read_snapshot(snapshot_scope(query), fingerprint, query.get("snapshot_ref"), as_of=reader.as_of)
 
     data, fingerprint = reader.read_page(query, bind=bind)
-    issue_context = issue_write_context.for_snapshot(fingerprint)
-    data["entities"] = [entity_context(entity, issue_context) for entity in data["entities"]]
-    data["create_context"] = issue_context(COLLECTION, ["batch.create"])
+    for entity in data["entities"]:
+        entity["write_context"] = policy_write_context(batch_action_policy(entity))
+    data["create_context"] = issue_write_context(COLLECTION, ["batch.create"], fingerprint)
     return query_success(data, snapshot)
 
 
@@ -61,12 +67,12 @@ def batch_list():
     return _list(read_scope())
 
 
-@read_endpoint
+@api_endpoint
 def batch_query():
     return _list(batch_scope(read_json_body(BODY)))
 
 
-@read_endpoint
+@api_endpoint
 def batch_selection():
     query = batch_scope(read_json_body(BODY))
     if not query.get("snapshot_ref"):
@@ -84,36 +90,45 @@ def batch_selection():
 
 @api_endpoint
 def batch_detail(ref):
-    single_value_arguments({"snapshot_ref"}, message="详情的查询条件不对，详情没有打开。请刷新页面后重新点开这一行。")
+    args = single_value_arguments({"snapshot_ref"}, message="详情的查询条件不对，详情没有打开。请刷新页面后重新点开这一行。")
+    ref = public_ref(ref)
+    token = args.get("snapshot_ref")
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
     snapshot = None
 
-    def bind(fingerprint):
+    def rebind(fingerprint):
         nonlocal snapshot
-        snapshot = bind_read_snapshot({"kind": "batch", "ref": ref}, fingerprint, request.args.get("snapshot_ref"), as_of=reader.as_of)
+        snapshot = rebind_read_snapshot({"kind": "batch", "ref": ref}, fingerprint, token)
 
-    with reader.facts.detached_read_snapshot(bind=bind, mode="single_template", target_ref=ref) as scope:
-        data = entity_context(reader.detail(scope, ref), issue_write_context.for_snapshot(scope.fingerprint()))
+    with reader.facts.detached_read_snapshot(
+        bind=rebind if token is not None else None,
+        mode="single_template",
+        target_ref=ref,
+    ) as scope:
+        detail_entity = reader.detail(scope, ref)
+        fingerprint = scope.fingerprint()
+        if snapshot is None:
+            snapshot = bind_read_snapshot({"kind": "batch", "ref": ref}, fingerprint, as_of=reader.as_of)
+        data = entity_context(detail_entity, fingerprint)
     return query_success(data, snapshot)
 
 
 @api_endpoint
 def batch_choices():
+    """No argument reads the batch-creation catalog; any argument names one operation, by both its batch's and
+    its own permanent refs."""
     incomplete = "请选择完整的批次及工序后再读取候选资源。"
     args = single_value_arguments({"batch_ref", "operation_ref"}, message=incomplete)
-    if bool(args.get("batch_ref")) != bool(args.get("operation_ref")):
+    if args and set(args) != {"batch_ref", "operation_ref"}:
         raise WorkbenchCommandRejected("invalid_input", incomplete, 400)
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
-    choices_scope = {"kind": "batch_choices", **args}
     if not args:
         data = reader.choices_catalog()
-        snapshot = bind_read_snapshot(choices_scope, data, as_of=reader.as_of)
     else:
-        batch_ref = args["batch_ref"]
-        with reader.facts.detached_read_snapshot(mode="single_choices", target_ref=batch_ref) as scope:
-            data = reader.operation_choices(scope, batch_ref, args["operation_ref"])
-            snapshot = bind_read_snapshot(choices_scope, scope.fingerprint(), as_of=reader.as_of)
-    return query_success(data, snapshot)
+        # Both refs are admitted before anything is read; the operation's membership is then looked up once.
+        data = reader.operation_choices(public_ref(args["batch_ref"]), public_ref(args["operation_ref"]))
+    # 候选资源只供填表选择，不续读；保存时由写令牌核对批次与资源。
+    return query_success(data, unbound_snapshot(reader.as_of))
 
 
 @api_endpoint
@@ -121,31 +136,61 @@ def batch_command(action, ref=None):
     body = command_body(BODY, stale=STALE)
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
     domain = WorkbenchBatchService(g.db, current_app.logger)
+    extra_refs = ()
     if action == "materials_update":
         normalized = normalize_material_changes(body["input"])
+    elif action == "operation_update":
+        op_input = normalize_operation_input(body["input"])
+        extra_refs = tuple(
+            value for key, value in op_input["fields"].items() if key.endswith("_ref") and value is not None
+        )
+        normalized = op_input
     else:
-        normalized = normalize_operation_input(body["input"]) if action == "operation_update" else normalize_batch_input(action, body["input"])
+        normalized = normalize_batch_input(action, body["input"])
     ref = None if action == "create" else public_ref(ref)
     subject = COLLECTION if ref is None else ref
     mode = "single_create" if ref is None else "single_instance"
-    with reader.facts.command_snapshot(mode=mode, target_ref=ref) as scope:
-        def guard():
-            fingerprint = scope.fingerprint()
-            if ref is not None:
-                scope.resolve(ref)
-            validate_write_context(body["write_token"], subject, "batch." + action, fingerprint)
 
-        def mutate(_checked):
+    def guard(ticket):
+        scope = BatchFactScope(reader.facts, command=True, mode=mode, target_ref=ref, extra_refs=extra_refs)
+        try:
+            located = None
+            if action == "operation_update":
+                located = WorkbenchBatchOperationService(g.db).locate_update_target(
+                    scope, ref, normalized["operation_ref"]
+                )
+            elif ref is not None and action in ("update", "delete"):
+                located = domain.locate_write_target(scope, action, normalized, ref)
+            elif ref is not None:
+                scope.resolve(ref)
+            ticket.confirm(scope.fingerprint())
+            return scope, located
+        except BaseException:
+            scope.clear()
+            raise
+
+    def mutate(checked):
+        scope, located = checked
+        try:
             if action == "materials_update":
                 return WorkbenchBatchMaterialService(g.db, current_app.logger).apply_normalized(scope, ref, normalized)
             if action == "operation_update":
                 operations = WorkbenchBatchOperationService(g.db)
-                return operations.apply_update(operations.prepare_update(scope, ref, normalized))
-            change = domain.preparation(scope).prepare(action, normalized, ref)
+                return operations.apply_update(operations.prepare_update(scope, ref, normalized, located))
+            change = domain.preparation(scope).prepare(action, normalized, ref, located=located)
             return domain.apply_prepared(change)
+        finally:
+            scope.clear()
 
-        return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(request_key=body["request_key"],
-            action="batch." + action, context_ref=subject, normalized_input=normalized, guard=guard, mutate=mutate))
+    return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
+        request_key=body["request_key"],
+        action="batch." + action,
+        context_ref=subject,
+        normalized_input=normalized,
+        admit_ticket=lambda: admit_write_context(body["write_token"], subject, "batch." + action),
+        guard=guard,
+        mutate=mutate,
+    ))
 
 
 def _preview_scope_mode(action, payload):
@@ -158,8 +203,10 @@ def _preview_scope_mode(action, payload):
     return "batch_closure", tuple(payload["refs"])
 
 
-@read_endpoint
+@api_endpoint
 def batch_preview(action, ref=None):
+    if ref is not None:
+        ref = public_ref(ref)
     body = read_json_body(BODY)
     required = ("input", "snapshot_ref", "scope") if action == "bulk_confirm" else ("input", "snapshot_ref")
     object_fields(body, required, required)
@@ -191,14 +238,11 @@ def batch_preview(action, ref=None):
         preview, expires_at = save_preview(action, ref, payload, fingerprint, with_expiry=True)
         data.update(preview_ref=preview, expires_at=expires_at,
                     write_context=preview_write_context(preview, expires_at, ["batch." + action]))
-        snapshot = bind_read_snapshot({"kind": "batch_preview", "preview_ref": preview}, fingerprint, as_of=reader.as_of)
-    return query_success(data, snapshot)
+    return query_success(data, unbound_snapshot(reader.as_of))
 
 
-@read_endpoint
+@api_endpoint
 def batch_facets():
-    from core.models.workbench_batch import SORTS
-
     body = object_fields(read_json_body(BODY), ("scope", "field"), ("scope", "field"))
     query = batch_scope(body["scope"])
     if body["field"] not in SORTS or not query.get("snapshot_ref"):
@@ -224,45 +268,46 @@ def batch_confirm(action, ref=None):
     if not isinstance(token, str) or not token:
         raise WorkbenchCommandRejected("invalid_input", retry_message(action, "预检结果编号缺失"), 400)
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
-    action_scope = None
 
-    def guard():
-        nonlocal action_scope
-        binding = load_preview(token, action, ref)
+    def guard(ticket):
+        binding = ticket.confirm_live()
         payload = binding["input"]
         mode, target_refs = _preview_scope_mode(action, payload)
-        action_scope = BatchFactScope(
+        scope = BatchFactScope(
             reader.facts,
             command=True,
             mode=mode,
             target_ref=ref,
             target_refs=target_refs,
         )
-        if binding["fingerprint"] != action_scope.fingerprint():
-            raise WorkbenchCommandRejected("stale_write", retry_message(action, "预检之后资料有变化", payload))
-        validate_preview_confirmation(body["write_token"], token)
-        return payload, action_scope
+        try:
+            if binding["fingerprint"] != scope.fingerprint():
+                raise WorkbenchCommandRejected("stale_write", retry_message(action, "预检之后资料有变化", payload))
+            return payload, scope
+        except BaseException:
+            scope.clear()
+            raise
 
     def mutate(checked):
         payload, scope = checked
-        if action == "split_confirm":
-            return WorkbenchQuantitySplitService(g.db, current_app.logger).apply_normalized(scope, ref, payload)
-        if action == "bulk_confirm":
-            return WorkbenchBatchBulkService(g.db, current_app.logger).apply_normalized(scope, payload)
-        return WorkbenchBatchOperationService(g.db).sync_normalized(scope, ref)
+        try:
+            if action == "split_confirm":
+                return WorkbenchQuantitySplitService(g.db, current_app.logger).apply_normalized(scope, ref, payload)
+            if action == "bulk_confirm":
+                return WorkbenchBatchBulkService(g.db, current_app.logger).apply_normalized(scope, payload)
+            return WorkbenchBatchOperationService(g.db).sync_normalized(scope, ref)
+        finally:
+            scope.clear()
 
-    try:
-        return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
-            request_key=body["request_key"],
-            action="batch." + action,
-            context_ref=ref or token,
-            normalized_input=normalized,
-            guard=guard,
-            mutate=mutate,
-        ))
-    finally:
-        if action_scope is not None:
-            action_scope.clear()
+    return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
+        request_key=body["request_key"],
+        action="batch." + action,
+        context_ref=ref or token,
+        normalized_input=normalized,
+        admit_ticket=lambda: admit_preview(token, action, ref, body["write_token"]),
+        guard=guard,
+        mutate=mutate,
+    ))
 
 
 def register_batch_routes(bp):

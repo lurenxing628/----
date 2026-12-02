@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TypedDict
 
-from .schedule_plan_identity import PlanIdentity
+
+class ScheduleTimeSpanRow(TypedDict):
+    start_time: str
+    end_time: str
+    end_includes_point: bool
 
 
 @dataclass(frozen=True)
 class SchedulePlanResolution:
     version: int
-    plan_identity: PlanIdentity
+    is_current_official: bool
+    time_span: ScheduleTimeSpanRow
 
 
-__all__ = ["SchedulePlanResolution"]
+__all__ = ["SchedulePlanResolution", "ScheduleTimeSpanRow"]

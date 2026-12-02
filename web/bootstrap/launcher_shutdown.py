@@ -10,9 +10,14 @@ from typing import Optional
 from werkzeug.serving import BaseWSGIServer
 from werkzeug.wrappers import Response
 
-from core.infrastructure.backup import BackupManager, MaintenanceWindowError
-from core.models.enums import YesNo
-from web.runtime_host import RESTORE_HOST_EXTENSION, runtime_identity
+from core.infrastructure.backup import BackupManager
+from core.infrastructure.maintenance_lock import MaintenanceWindowError
+from web.runtime_host import (
+    RESTORE_HOST_EXTENSION,
+    is_local_shutdown_peer,
+    resolve_bound_host,
+    runtime_identity,
+)
 
 HOST_STOP_PATH = "/system/runtime/host-stop"
 
@@ -47,8 +52,9 @@ class RuntimeHostStopTransport:
     def _stop(self, environ):
         expected = str(self.app.config.get("APS_RUNTIME_SHUTDOWN_TOKEN") or "")
         provided = str(environ.get("HTTP_X_APS_SHUTDOWN_TOKEN") or "")
-        if (environ.get("REMOTE_ADDR") not in ("127.0.0.1", "::1") or not expected
-                or not provided or not secrets.compare_digest(expected, provided)):
+        bound_host = resolve_bound_host(environ, server=self.server)
+        if (not is_local_shutdown_peer(environ.get("REMOTE_ADDR"), bound_host=bound_host)
+                or not expected or not provided or not secrets.compare_digest(expected, provided)):
             return "forbidden", 403
         if (environ.get("REQUEST_METHOD") != "POST" or environ.get("QUERY_STRING")
                 or environ.get("CONTENT_LENGTH", "") not in ("", "0")
@@ -92,9 +98,7 @@ def read_exit_backup_enabled(manager, connect):
         conn = connect(manager.db_path)
         from core.services.system.system_config_service import SystemConfigService
 
-        cfg = SystemConfigService(conn, logger=manager.logger).get_snapshot_readonly(
-            backup_keep_days_default=manager.app.config["BACKUP_KEEP_DAYS"])
-        enabled = cfg.auto_backup_enabled == YesNo.YES.value
+        enabled = SystemConfigService(conn, logger=manager.logger).is_auto_backup_enabled()
     except Exception as exc:
         manager.logger.error("读取退出自动备份配置失败：" + str(exc))
         enabled = None
@@ -108,8 +112,6 @@ def read_exit_backup_enabled(manager, connect):
 
 
 def run_exit_backup(manager, is_enabled):
-    from .workbench_system_restore_recovery import assert_exit_system_restore_ready
-
     try:
         drain_before_exit_backup(manager)
         enabled = is_enabled(manager)
@@ -123,7 +125,6 @@ def run_exit_backup(manager, is_enabled):
             manager.logger.info("退出自动备份已跳过：auto_backup_enabled=no。")
         return False
     try:
-        assert_exit_system_restore_ready(manager)
         manager.backup(suffix="exit")
         return True
     except MaintenanceWindowError as exc:

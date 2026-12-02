@@ -21,10 +21,8 @@ from core.algorithm_contracts.value_domains import EXTERNAL
 class GraphPriorityPruning:
     @classmethod
     def for_cache(cls, cache, graph_state):
-        if cache.timing is None:
-            return None
-        # The cache already certified the pool and the native probe; auto-assign operations
-        # are admitted only through that same certification.
+        # The cache binds eligibility only for an enabled pool; auto-assign operations are admitted
+        # only through it.
         return cls(
             graph_state,
             eligible_resources=cache.eligible_resources,
@@ -48,8 +46,8 @@ class GraphPriorityPruning:
     def _certify_operations(self, graph):
         for _op_id, (_batch_id, op) in graph["op_by_id"].items():
             if op.source == EXTERNAL:
-                # An admitted external cycle yields its natural-day window on the native calendar ``for_cache``
-                # requires; it names no resources, so the fixed-resource proof does not hold.
+                # An admitted external cycle yields its natural-day window on the run's calendar; it names
+                # no resources, so the fixed-resource proof does not hold.
                 self.fixed_resources = False
                 continue
             fixed = self._certified_resources(op)

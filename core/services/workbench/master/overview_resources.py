@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from core.models.enums import MERGE_MODE_LABELS, OP_TYPE_CATEGORY_LABELS, RESOURCE_STATUS_LABELS
-from core.models.resource_capabilities import machine_type_index, supports_source
+from core.models.resource_capabilities import machine_type_index, skills_are_declared, supports_source
 from core.models.workbench_resource_status import SPECIAL_INACTIVE_REASONS, reasoned_resource_state, table_status_label
 from core.shared.strict_parse import is_stored_number
 
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 CATALOGS = (("opType", "OpTypes", "op_type_id"), ("equipment", "Machines", "machine_id"),
             ("personnel", "Operators", "operator_id"), ("material", "Materials", "material_id"),
             ("supplier", "Suppliers", "supplier_id"))
-#: 有停用原因的两类资料各自的档案表。
+#: 有停用原因的两类资料各自的档案表与编号列。
 _PROFILES = {"operator": ("WorkbenchOperatorProfiles", "operator_id"), "supplier": ("WorkbenchSupplierProfiles", "supplier_id")}
 #: 暂时用不了、需要有人跟进的对外状态；停用的资料不算待办。
 _PAUSED = {
@@ -32,10 +32,10 @@ def add_resources(graph: MasterOverviewGraph):
     for domain, table, key in CATALOGS:
         for row in graph.facts.rows(table):
             entity = graph.add(domain, row[key], row[key], row["name"], category=row["category"] if domain == "opType" else None)
-            for name, label in ((key, "编号"), ("name", "名称")):
-                graph.field(entity, label, row[name], table + "." + name)
-                if not isinstance(row[name], str) or not row[name].strip():
-                    graph.issue(entity, name + ".missing", label + "未填写", "这条资料的" + label + "未填写，请补充。")
+            graph.field(entity, "编号", row[key], table + "." + key)
+            graph.field(entity, "名称", row["name"], table + ".name")
+            if not isinstance(row["name"], str) or not row["name"].strip():
+                graph.issue(entity, "name.missing", "名称未填写", "这条资料的名称未填写，请补充。")
             graph.field(entity, "备注", row["remark"], table + ".remark", required=False)
             if domain == "opType":
                 _op_type(graph, entity, row)
@@ -54,7 +54,9 @@ def _status(graph: MasterOverviewGraph, entity, row, domain, table):
     graph.field(entity, "状态", table_status_label(kind, status), table + ".status")
     if kind in SPECIAL_INACTIVE_REASONS:
         profile_table, key = _PROFILES[kind]
-        state = reasoned_resource_state(kind, status, graph.facts.index(profile_table, key).get(row[key]))
+        # 供应商档案沿用外协诊断这次已建好的索引，不再按同一张表另建一份。
+        profiles = graph.facts.template_source_facts.profiles if kind == "supplier" else graph.facts.index(profile_table, key)
+        state = reasoned_resource_state(kind, status, profiles.get(row[key]))
         status = state["status"]
         if state["inactive_reason"] is not None:
             graph.field(entity, "停用原因", RESOURCE_STATUS_LABELS[status], profile_table + ".inactive_reason")
@@ -94,9 +96,7 @@ def resource_links(graph: MasterOverviewGraph):
         entity = graph.by_key[("equipment", row["machine_id"])]
         codes = sorted(machine_types[row["machine_id"]])
         for code in codes or [None]:
-            target = graph.related(entity, "opType", code, "可做工种", "MachineOpTypes", "关联设备", required=True)
-            if target and not supports_source(facts.index("OpTypes", "op_type_id")[code]["category"], "internal"):
-                graph.issue(entity, "machine.category", "设备能力不支持自制", "请核对设备所选工种的适用归属。")
+            graph.related(entity, "opType", code, "可做工种", "MachineOpTypes", "关联设备", required=True)
     _explicit_links(graph, "OperatorSkill", "personnel", "operator_id", "opType", "op_type_id", "登记技能", "技能人员")
     _explicit_links(graph, "OperatorMachine", "personnel", "operator_id", "equipment", "machine_id", "设备操作授权", "获授权人员")
     _explicit_links(graph, "WorkbenchSupplierOpTypes", "supplier", "supplier_id", "opType", "op_type_id", "具备外协能力", "关联供应商")
@@ -106,41 +106,34 @@ def resource_links(graph: MasterOverviewGraph):
 
 def _explicit_links(graph: MasterOverviewGraph, table, domain, owner, other_domain, other_key, label, reverse):
     for row in graph.facts.rows(table):
-        entity = graph.by_key.get((domain, row[owner]))
-        if entity:
-            graph.related(entity, other_domain, row[other_key], label, table, reverse, required=True)
-        else:
-            other = graph.by_key.get((other_domain, row[other_key]))
-            if other:
-                graph.issue(other, table + ".owner_missing", "有一条关联的另一头记录已不存在", "关联里另一头的记录找不到了，这条反向关系确认不了。")
-                other["relations_complete"] = False
+        graph.link(
+            graph.by_key[(domain, row[owner])],
+            graph.by_key[(other_domain, row[other_key])],
+            label,
+            table,
+            reverse,
+        )
 
 
 def _qualification_fields(graph: MasterOverviewGraph):
     facts = graph.facts
     profiles = facts.index("WorkbenchOperatorProfiles", "operator_id")
     shifts = facts.index("WorkbenchShiftProfiles", "profile_id")
-    types = facts.index("OpTypes", "op_type_id")
     for domain, table, key in (("personnel", "Operators", "operator_id"), ("supplier", "Suppliers", "supplier_id")):
         for row in facts.rows(table):
             entity = graph.by_key[(domain, row[key])]
             relation_label = "登记技能" if domain == "personnel" else "具备外协能力"
             bound = [item for item in entity["relations"] if item["relation"] == relation_label]
-            if entity["relations_complete"]:
-                graph.field(entity, "登记工种数", len(bound), "OperatorSkill" if domain == "personnel" else "Suppliers + WorkbenchSupplierOpTypes")
-                if not bound:
-                    graph.issue(entity, "qualification.empty", "人员未登记技能" if domain == "personnel" else "供应商未选外协工种",
-                                "请登记该人员具备的技能工种。" if domain == "personnel"
-                                else "这家供应商没有登记任何可做的外协工种。")
-            expected = "internal" if domain == "personnel" else "external"
-            if any(not supports_source(types[item["business_code"]]["category"], expected) for item in bound):
-                graph.issue(entity, "qualification.category", "绑定工种类别不符",
-                            "人员请选择自制工种，供应商请选择外协工种。")
+            graph.field(entity, "登记工种数", len(bound), "OperatorSkill" if domain == "personnel" else "Suppliers + WorkbenchSupplierOpTypes")
+            if not bound:
+                graph.issue(entity, "qualification.empty", "人员未登记技能" if domain == "personnel" else "供应商未选外协工种",
+                            "请登记该人员具备的技能工种。" if domain == "personnel"
+                            else "这家供应商没有登记任何可做的外协工种。")
             if domain == "personnel":
-                _person_fields(graph, entity, row, profiles, shifts)
+                _person_fields(graph, entity, row, profiles, shifts, len(bound))
 
 
-def _person_fields(graph: MasterOverviewGraph, entity, row, profiles, shifts):
+def _person_fields(graph: MasterOverviewGraph, entity, row, profiles, shifts, skill_count):
     profile = profiles.get(row["operator_id"])
     shift = shifts.get(profile["shift_profile_id"]) if profile else None
     graph.field(entity, "班次", shift["name"] if shift else None, "WorkbenchOperatorProfiles.shift_profile_id -> WorkbenchShiftProfiles.name")
@@ -150,7 +143,7 @@ def _person_fields(graph: MasterOverviewGraph, entity, row, profiles, shifts):
         graph.field(entity, "班次状态", table_status_label("shift_profile", shift["status"]), "WorkbenchShiftProfiles.status")
         if shift["status"] != "active":
             graph.issue(entity, "shift.inactive", "人员班次未启用", "所在班次是" + text(shift["name"]) + "，这个班次当前不是启用状态。")
-    declared = bool(profile and profile["skills_declared"] or any(item["relation"] == "登记技能" for item in entity["relations"]))
+    declared = skills_are_declared(profile["skills_declared"] if profile else None, skill_count > 0)
     graph.field(entity, "技能登记情况", "已明确登记" if declared else "老数据，未单独登记", "WorkbenchOperatorProfiles.skills_declared + OperatorSkill")
     if not declared:
         graph.unknown(entity, "技能登记", "WorkbenchOperatorProfiles.skills_declared")

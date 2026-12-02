@@ -5,9 +5,22 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterator, Optional, Tuple
+import json
+from typing import Any, Dict, Iterator, Optional, Sequence, Tuple
+
+from core.shared.local_datetime import LocalWindow
 
 from .base_repo import BaseRepository
+from .schedule_plan_query_repo import official_adoption_entry
+
+_TASK_COLUMNS = "row_ref,operation_ref,ordinal,op_id,source,machine_id,operator_id,start_us,end_us,locked"
+
+
+def _task_window_overlap_sql(prefix: str = "") -> str:
+    return (
+        f"(({prefix}start_us < {prefix}end_us AND {prefix}start_us < ? AND {prefix}end_us > ?) "
+        f"OR ({prefix}start_us = {prefix}end_us AND {prefix}start_us >= ? AND {prefix}start_us < ?))"
+    )
 
 
 class WorkbenchRunCandidateRepository(BaseRepository):
@@ -23,9 +36,9 @@ class WorkbenchRunCandidateRepository(BaseRepository):
                            (run_ref,)).fetchone()
         return tuple(row) if row is not None else None
 
-    def candidate_rows(self, run_ref: str, limit: int) -> Iterator[Tuple[Any, ...]]:
-        """候选原件和 artifact 字节数，按 sequence 有界逐行读取。"""
-        rows = self.execute("""SELECT candidate_ref,run_ref,task_count,sequence,artifact_json,
+    def candidate_manifest_rows(self, run_ref: str, limit: int) -> Iterator[Tuple[Any, ...]]:
+        """候选标量清单和 artifact 字节数（不读 artifact_json 正文），按 sequence 有界逐行读取。"""
+        rows = self.execute("""SELECT candidate_ref,run_ref,task_count,sequence,
             length(CAST(artifact_json AS BLOB)) FROM WorkbenchRunCandidates
             WHERE run_ref=? ORDER BY sequence LIMIT ?""", (run_ref, limit))
         return (tuple(row) for row in rows)
@@ -41,20 +54,48 @@ class WorkbenchRunCandidateRepository(BaseRepository):
         row = self.execute("SELECT run_ref FROM WorkbenchRunCandidates WHERE candidate_ref=?", (candidate_ref,)).fetchone()
         return row[0] if row is not None else None
 
-    def candidate_identity(self, candidate_ref: str):
-        """永久 PK 与已保存 summary 小头；缺读模型由读取边界裁决。"""
-        return self.fetchone("""SELECT c.candidate_ref,c.run_ref,
-            m.summary_json,length(CAST(m.summary_json AS BLOB)) AS summary_bytes
-            FROM WorkbenchRunCandidates c LEFT JOIN WorkbenchRunCandidateReadModels m
-            ON m.candidate_ref=c.candidate_ref AND m.run_ref=c.run_ref WHERE c.candidate_ref=?""", (candidate_ref,))
+    def candidate_identity(self, candidate_ref: str, max_bytes: int):
+        """永久 PK 与已保存 summary 小头：先验类型与字节上限，json_valid 门只判一次，门内点取 label 与目录状态。
+
+        ``OFFSET`` 让 SQLite 不把内层子查询展平进外层（``AS MATERIALIZED`` 在 3.35.5 拦不住单次引用的展平），
+        外层两个 CASE 读的是内层算好的 ``summary_valid`` 列，而不是各自再展开一遍 json_valid。
+        """
+        return self.fetchone(
+            """SELECT
+                candidate_ref,
+                run_ref,
+                summary_typeof,
+                summary_bytes,
+                summary_valid,
+                CASE WHEN summary_valid THEN json_extract(summary_json, '$.label') END AS label,
+                CASE WHEN summary_valid THEN json_extract(summary_json, '$.catalog.status') END AS status
+            FROM (
+                SELECT
+                    c.candidate_ref,
+                    c.run_ref,
+                    m.summary_json,
+                    typeof(m.summary_json) AS summary_typeof,
+                    CASE WHEN typeof(m.summary_json) = 'text' THEN length(CAST(m.summary_json AS BLOB)) END AS summary_bytes,
+                    CASE
+                        WHEN typeof(m.summary_json) = 'text' AND length(CAST(m.summary_json AS BLOB)) <= ?
+                        THEN json_valid(m.summary_json)
+                        ELSE 0
+                    END AS summary_valid
+                FROM WorkbenchRunCandidates c
+                LEFT JOIN WorkbenchRunCandidateReadModels m
+                    ON m.candidate_ref = c.candidate_ref AND m.run_ref = c.run_ref
+                WHERE c.candidate_ref = ?
+                LIMIT 1 OFFSET 0
+            )""",
+            (max_bytes, candidate_ref),
+        )
 
     def job_capture(self, run_ref: str) -> Optional[Dict[str, Any]]:
-        """五份生产原件及各原件实际字节数。"""
+        """四份生产原件及各原件实际字节数。"""
         return self.fetchone(
-            """SELECT normalized_input_json,execution_json,baseline_json,revisions_json,conditions_archive_json,
+            """SELECT normalized_input_json,execution_json,revisions_json,conditions_archive_json,
                 length(CAST(normalized_input_json AS BLOB)) AS normalized_input_bytes,
                 length(CAST(execution_json AS BLOB)) AS execution_bytes,
-                length(CAST(baseline_json AS BLOB)) AS baseline_bytes,
                 length(CAST(revisions_json AS BLOB)) AS revisions_bytes,
                 length(CAST(conditions_archive_json AS BLOB)) AS conditions_archive_bytes
                 FROM WorkbenchRunJobs WHERE run_ref=?""",
@@ -64,12 +105,53 @@ class WorkbenchRunCandidateRepository(BaseRepository):
     def task_rows(self, candidate_ref: str, limit: int) -> Iterator[Dict[str, Any]]:
         """结构化任务原件，按 ordinal 有界逐行读取。"""
         return self.iter_rows(
-            """SELECT row_ref,operation_ref,ordinal,op_id,source,machine_id,operator_id,start_us,end_us,locked
+            f"""SELECT {_TASK_COLUMNS}
                 FROM WorkbenchRunCandidateTasks
                 WHERE candidate_ref=? ORDER BY ordinal LIMIT ?""",
             (candidate_ref, limit),
         )
 
-    def adoption_receipts(self, action: str, candidate_ref: str, limit: int):
-        return self.iter_rows("SELECT * FROM WorkbenchCommandReceipts WHERE action=? AND context_ref=? "
-                              "ORDER BY committed_at_utc,request_key LIMIT ?", (action, candidate_ref, limit))
+    def task_rows_for_operations(
+        self,
+        candidate_ref: str,
+        operation_refs: Sequence[str],
+        *,
+        window: Optional[LocalWindow] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """按 ``UNIQUE(candidate_ref, operation_ref)`` 点查单批工序在候选中的任务行（可选叠加半开时间窗）。"""
+        where_sql = ""
+        params: Tuple[Any, ...] = (json.dumps(operation_refs), candidate_ref)
+        if window is not None:
+            start_us, end_us = window.bounds_us
+            where_sql = f"WHERE {_task_window_overlap_sql('t.')}"
+            params = (*params, end_us, start_us, start_us, end_us)
+        return self.iter_rows(
+            f"""SELECT {_TASK_COLUMNS}
+                FROM json_each(?) AS ops
+                CROSS JOIN WorkbenchRunCandidateTasks t
+                ON t.candidate_ref = ? AND t.operation_ref = ops.value
+                {where_sql}""",
+            params,
+        )
+
+    def task_rows_in_window(
+        self, candidate_ref: str, window: LocalWindow, limit: int
+    ) -> Iterator[Dict[str, Any]]:
+        """按 ``UNIQUE(candidate_ref, ordinal)`` 扫描候选在半开时间窗内的任务行，零临时排序表。"""
+        start_us, end_us = window.bounds_us
+        return self.iter_rows(
+            f"""SELECT {_TASK_COLUMNS}
+                FROM WorkbenchRunCandidateTasks
+                WHERE candidate_ref = ?
+                  AND {_task_window_overlap_sql()}
+                ORDER BY ordinal ASC LIMIT ?""",
+            (candidate_ref, end_us, start_us, start_us, end_us, limit),
+        )
+
+    def adoption_entry(self, candidate_ref: str) -> Optional[Dict[str, Any]]:
+        """Official candidate-adoption entry joined directly to ScheduleHistory via plan_version FK and receipt commit fields."""
+        return official_adoption_entry(
+            self.conn,
+            source_kind="candidate_adoption",
+            ref_value=candidate_ref,
+        )

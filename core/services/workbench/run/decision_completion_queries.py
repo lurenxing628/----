@@ -1,19 +1,19 @@
 """Lazy batch membership and remaining requirements for one candidate anchor."""
 
-from typing import Union
-
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
 from core.services.workbench.facts.preparation_projection import preparation_summary, public_preparation_metrics
+from core.shared.pagination import page_dict
 
 from .decision_completion import compact_completion
-from .decision_queries import parse_page
 from .decision_recommendation import detail_drill
 from .decision_session import decision_read, decision_snapshot_scope
+from .decision_source import AdmittedDecisionQuery
 
 COMPLETION_FILTERS = {
     "all": None,
     "complete": "complete_batch_refs",
+    "closed_out": "closed_out_batch_refs",
     "unfinished": "incomplete_batch_refs",
     "ordinary": "ordinary_incomplete_batch_refs",
     "deferred": "deferred_batch_refs",
@@ -27,8 +27,8 @@ def normalize_completion_filters(*, completion_filter="all", sort="batch_id", or
     return {"section": "completion-batches", "completion_filter": completion_filter, "sort": sort, "order": order}
 
 
-def _remaining_drill(source, key, rows, *, batch_ref=None):
-    if not rows:
+def _remaining_drill(source, key, has_remaining: bool, *, batch_ref=None):
+    if not has_remaining:
         return None
     query = {"work_scope": "remaining"}
     if batch_ref is not None:
@@ -50,45 +50,51 @@ def _batch_row(source, key, item):
             "part_no": item["part_no"], "part_label": item["part_label"], "quantity": item["quantity"],
             "completion_state": item["completion_state"],
             "schedule_complete": item["schedule_complete"],
+            "delivery_source": item["delivery_source"],
             "scheduled_operation_count": item["scheduled_operation_count"],
             "unplanned_operation_count": unplanned_count,
             "deferred_operation_count": deferred_count,
             "remaining_work": {"operation_count": count,
                                "metrics": public_preparation_metrics(metrics)},
             "issues": item["issues"],
-            "remaining_drill": _remaining_drill(source, key, count, batch_ref=item["batch_ref"])}
+            "remaining_drill": _remaining_drill(source, key, count > 0, batch_ref=item["batch_ref"])}
 
 
-def completion_batches(source, filters, *, page: Union[int, str] = 1, size: Union[int, str] = 20):
+def completion_batches(source, filters, *, page: int = 1, size: int = 20):
     key, candidate = source.selected_ref, source.selected
     if key is None:
         reject("invalid_input", "请选择本次排产中的候选后查看工序安排。", 422)
     scope = source.completion.scope(key)
     membership = COMPLETION_FILTERS[filters["completion_filter"]]
-    refs = set(source.batch_refs if membership is None else scope[membership])
-    items = [row for row in source.completion.delivery(key) if row["batch_ref"] in refs]
-    items.sort(key=lambda row: row["batch_ref"])
-    known = [row for row in items if row["batch_id"] is not None]
-    unknown = [row for row in items if row["batch_id"] is None]
-    known.sort(key=lambda row: row["batch_id"], reverse=filters["order"] == "desc")
-    items = known + unknown
-    page, size = parse_page(page), parse_page(size, size=True)
     offset = (page - 1) * size
-    selected = items[offset:offset + size]
-    remaining = source.completion.remaining_operation_refs(key)
+    selected, total = source.paged_completion_deliveries(
+        key,
+        batch_refs=None if membership is None else scope[membership],
+        order=filters["order"],
+        offset=offset,
+        limit=size,
+    )
+    has_remaining = bool(scope["unplanned_operation_refs"] or scope["deferred_operation_refs"])
     return {"run_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
             "candidate": {"candidate_ref": key, "label": candidate["label"]},
             "source": {"role": "completion_anchor", "grain": "full_admission_per_candidate_batch",
                        "candidate_ref": key, "available": True, "reason": None},
             "filters": filters, "items": [_batch_row(source, key, item) for item in selected],
-            "page": {"number": page, "size": size, "total": len(items), "has_more": offset + size < len(items)},
-            "summary": compact_completion(scope, _remaining_drill(source, key, remaining)),
+            "page": page_dict(page, size, total, has_more=offset + size < total),
+            "summary": compact_completion(scope, _remaining_drill(source, key, has_remaining)),
             "metric_version": METRIC_VERSION}
 
 
-def read_completion_batches(conn, run_ref, *, bind_snapshot, completion_filter="all", sort="batch_id", order="asc",
-                            page: Union[int, str] = 1, size: Union[int, str] = 20, **query):
-    filters = normalize_completion_filters(completion_filter=completion_filter, sort=sort, order=order)
-    with decision_read(conn, run_ref, **query) as source:
+def read_completion_batches(
+    conn,
+    run_ref,
+    *,
+    bind_snapshot,
+    filters,
+    admitted_query: AdmittedDecisionQuery,
+    page: int = 1,
+    size: int = 20,
+):
+    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
         snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
         return completion_batches(source, filters, page=page, size=size), snapshot

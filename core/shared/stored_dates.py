@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
-from typing import Optional
+from decimal import Decimal
+from typing import Optional, cast
 
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _LOCAL_DT_PATTERNS = {
@@ -44,6 +45,15 @@ def stored_date(value: object) -> Optional[str]:
     if isinstance(value, str) and stored_day(value) is not None:
         return value
     return None
+
+
+def accumulate_arrival_day(
+    current: Optional[Decimal], raw_date: object, quantity: object, day: str
+) -> Optional[Decimal]:
+    """Accumulate one arrival row's ``<= day`` quantity onto ``current``; an invalid date poisons the total to ``None``."""
+    if current is None or stored_day(raw_date) is None:
+        return None
+    return current + Decimal(str(quantity)) if cast(str, raw_date) <= day else current
 
 
 def stored_local_iso_datetime(

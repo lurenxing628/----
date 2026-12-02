@@ -61,6 +61,7 @@ class WorkbenchResourceQueryService:
         names=None,
         machine_authorizations: bool = False,
         known_identities=(),
+        known_records=None,
     ) -> ResourceChangePreparation:
         repo = WorkbenchResourceTableRepository(self.conn, self.logger)
         facts = capture_change_facts(
@@ -72,6 +73,7 @@ class WorkbenchResourceQueryService:
             selected_codes=selected_codes,
             machine_authorizations=machine_authorizations,
             known_identities=known_identities,
+            known_records=known_records,
         )
         owners = {kind: repo.name_owners(kind, values) for kind, values in (names or {}).items()}
         return ResourceChangePreparation(facts, name_reader=repo.name_owners, names=owners)
@@ -86,7 +88,7 @@ class WorkbenchResourceQueryService:
         names = (
             {self.kind: [payload["label"]]}
             if self.kind in ("op_type", "machine_group", "shift_profile") and "label" in payload
-            else None
+            else {}
         )
         return self.preparation(
             refs=[] if ref is None else [ref],
@@ -109,21 +111,23 @@ class WorkbenchResourceQueryService:
             result.append(WorkbenchEntityIdentity.from_row(row))
         return result
 
-    def resolve(self, ref) -> WorkbenchEntityIdentity:
+    def resolve_record(self, ref):
+        """The live identity of ``ref`` and its stored resource row, read in one strong-join query."""
         if not is_ref(ref):
             raise WorkbenchCommandRejected(
                 "entity_not_found", "这条资源记录已失效，页面没有打开。请从列表重新选择。", 404
             )
-        return self.resolve_refs([ref])[0]
+        resolved = self.repo.active_record_by_ref(self.kind, ref)
+        if resolved is None:
+            raise WorkbenchCommandRejected("entity_not_found", "这条资源已经删除了。请从列表重新选择。", 404)
+        return resolved
 
-    def current_with_identity(self, identity):
-        known = {
-            "ref": identity.ref,
-            "kind": identity.kind,
-            "entity_key": identity.entity_key,
-            "revision": identity.revision,
-            "active": int(identity.active),
-        }
-        preparation = self.preparation(refs=[identity.ref], known_identities=[known])
-        current = preparation.current(self.kind, identity)
-        return preparation.state(self.kind, current.entity_key)
+    def record_state(self, ref):
+        """Resolve ``ref`` with one strong-join query and assemble its state without re-reading the main row."""
+        identity, record = self.resolve_record(ref)
+        preparation = self.preparation(
+            codes={self.kind: [identity.entity_key]},
+            known_identities=[identity],
+            known_records={self.kind: [record]},
+        )
+        return identity, preparation.state(self.kind, identity.entity_key)

@@ -19,6 +19,7 @@ from core.services.workbench.facts.trial_origin import (
 )
 
 _CURRENT_FIELDS = {"machine_ref", "operator_ref", "machine_id", "operator_id", "start", "end"}
+_SOURCE_BASIS_KINDS = ("planned", "execution_seed", "group_actual_derived")
 
 
 def _current_fields(value):
@@ -33,7 +34,7 @@ def _trial_source(conn, base_kind, admission) -> TrialSource:
     if type(document) is not dict:
         reject("trial_snapshot_invalid", TRIAL_FACTS_INVALID)
     if base_kind != "candidate_ref":
-        return OfficialTrialSource(document)
+        return OfficialTrialSource.of(document)
     run_ref = document.get("run_ref")
     if type(run_ref) is not str or not run_ref:
         reject("trial_snapshot_invalid", TRIAL_FACTS_INVALID)
@@ -50,65 +51,109 @@ def public_source_identity(source):
     return identity
 
 
-def load_draft(repo, draft_ref, *, header=None):
-    """(head, rows, source) of one draft: decoded snapshots and the typed base the admission stores; rejects
-    missing, truncated or malformed storage."""
-    head = repo.draft_header(draft_ref) if header is None else header
-    if head is None:
+def admit_draft_header(raw):
+    """Pure decode of one fetched draft header row (its ``admission_json``); rejects missing or corrupt storage."""
+    if raw is None:
         reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
-    head = dict(head)
-    raw_rows = repo.draft_rows(draft_ref)
-    admission_raw = head.pop("admission_json")
-    validation_raw = head.pop("validation_json")
-    admission = load_object(admission_raw)
+    head = dict(raw)
+    admission = load_object(head.pop("admission_json"))
     if "facts" not in admission:
         reject("trial_snapshot_invalid", TRIAL_FACTS_INVALID)
     try:
         validate_production_archive(admission["facts"])
     except ValueError:
         reject("trial_snapshot_invalid", TRIAL_FACTS_INVALID)
-    source = _trial_source(repo.conn, head["base_kind"], admission)
     head["admission"] = admission
-    head["validation"] = load_object(validation_raw)
+    return head
+
+
+def load_draft_admission_head(repo, draft_ref):
+    """Fixed narrow point-read of one draft's head row with only its admission decoded (no ``validation_json``)."""
+    return admit_draft_header(repo.draft_admission_header(draft_ref))
+
+
+def load_draft_admission(repo, draft_ref):
+    """(head, rows, source) of one draft without reading or decoding ``validation_json``."""
+    head = load_draft_admission_head(repo, draft_ref)
+    rows, source = load_draft_rows(repo, head)
+    return head, rows, source
+
+
+def load_draft_head(raw):
+    """Decode one already-fetched full draft head row (scalar columns + ``admission_json`` + ``validation_json``)."""
+    head = admit_draft_header(raw)
+    head["validation"] = load_object(head.pop("validation_json"))
+    return head
+
+
+def load_draft(repo, header):
+    """(head, rows, source) of one draft whose full head row (scalar + archives) was already fetched."""
+    head = load_draft_head(header)
+    rows, source = load_draft_rows(repo, head)
+    return head, rows, source
+
+
+def load_draft_rows(repo, head):
+    """(rows, source) of the draft ``load_draft_head`` admitted: its decoded rows and the typed base its admission
+    stores."""
+    source = _trial_source(repo.conn, head["base_kind"], head["admission"])
     rows = []
-    for item in raw_rows:
+    for item in repo.draft_rows(head["draft_ref"]):
         if item["ordinal"] != len(rows):
             reject("trial_snapshot_invalid", "草稿原始行顺序缺失。")
         orig_raw, curr_raw = item.pop("original_json"), item.pop("current_json")
         item["original"] = load_object(orig_raw)
+        if item["original"].get("source_basis_kind") not in _SOURCE_BASIS_KINDS:
+            reject("trial_snapshot_invalid", "草稿原始行缺少有效的排程来源类型。")
         item["current"] = load_object(curr_raw)
         if not _current_fields(item["current"]):
             reject("trial_snapshot_invalid", "草稿安排字段不完整。")
         rows.append(item)
     if len(rows) != head["row_count"] or not 0 < len(rows) <= MAX_WINDOW_OPERATIONS:
         reject("trial_snapshot_invalid", "草稿原范围行数不一致，未截断或重建。")
-    return head, rows, source
+    return rows, source
 
 
-def load_scenario_with_resources(repo, scenario_ref, *, row_limit=None, header=None):
-    """(header, compact snapshot, admitted save-time resources) of one immutable saved scenario; every consumer
-    shares the stored-bytes limit, a consumer may add its own row limit."""
-    resolved_header = repo.scenario_header(scenario_ref) if header is None else header
-    if resolved_header is None:
+def require_scenario_scalar_header(repo, scenario_ref):
+    """One saved scenario's scalar head row (no JSON archive columns); a missing scenario is not found."""
+    header = repo.scenario_scalar_header(scenario_ref)
+    if header is None:
         reject("entity_not_found", "未找到指定试调场景。", 404)
-    archive, header_bytes = load_object_with_size(resolved_header["snapshot_json"])
+    return header
+
+
+def require_scenario_header(repo, scenario_ref):
+    """One saved scenario's head row (JSON columns undecoded); a missing scenario is not found."""
+    header = repo.scenario_header(scenario_ref)
+    if header is None:
+        reject("entity_not_found", "未找到指定试调场景。", 404)
+    return header
+
+
+def _resolve_scenario_header(repo, scenario_ref, header):
+    return (
+        {**header, **repo.scenario_archives(scenario_ref)}
+        if "snapshot_json" not in header
+        else header
+    )
+
+
+def load_scenario_with_resources(repo, scenario_ref, *, header):
+    """(header, compact snapshot, admitted save-time resources) of one immutable saved scenario; every consumer
+    shares the stored-bytes limit.
+
+    When ``header`` is a scalar header (no JSON archive columns), the JSON columns are fetched once here in the
+    caller's same read transaction."""
+    resolved_header = _resolve_scenario_header(repo, scenario_ref, header)
     resources_raw, resources_bytes = load_object_with_size(resolved_header["resources_json"])
     resources = validate_scenario_resources(resources_raw)
+    archive, header_bytes = load_object_with_size(resolved_header["snapshot_json"])
     header_size = check_scenario_bytes(header_bytes + resources_bytes)
-    stored, columns, bodies = {}, {}, 0
+    tasks, bodies = [], 0
     for row in repo.iter_scenario_rows(scenario_ref):
-        if row_limit is not None and len(stored) >= row_limit:
-            reject("query_too_large", f"试调方案的明细超过 {row_limit} 条上限，这次没有读取。请缩小范围。", 413)
         task, task_bytes = load_object_with_size(row["payload_json"])
         bodies += task_bytes
         check_scenario_bytes(header_size + bodies)
-        stored[row["row_ref"]] = task
-        columns[row["row_ref"]] = row
-    snapshot = scenario_snapshot(archive, stored, columns)
+        tasks.append((task, row))
+    snapshot = scenario_snapshot(archive, tasks)
     return resolved_header, snapshot, resources
-
-
-def require_advanced(advanced):
-    """A draft transition that moved no head row lost the race to another save, change or discard."""
-    if not advanced:
-        reject("stale_write", "草稿已被其他操作保存或改变，请重新读取。")

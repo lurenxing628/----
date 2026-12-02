@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict
-
-from core.models.op_type import OpType
+from typing import Any, Dict, Mapping
 
 from .base_repo import BaseRepository
 
@@ -10,12 +8,11 @@ from .base_repo import BaseRepository
 class OpTypeRepository(BaseRepository):
     """工种仓库（OpTypes）。"""
 
-    def create(self, op_type: OpType) -> OpType:
-        self.execute(
-            "INSERT INTO OpTypes (op_type_id, name, category, default_hours, remark) VALUES (?, ?, ?, ?, ?)",
-            (op_type.op_type_id, op_type.name, op_type.category, op_type.default_hours, op_type.remark),
-        )
-        return op_type
+    def create(self, op_type_id: str, fields: Mapping[str, Any]) -> None:
+        """新增工种：写 ``fields`` 给出的列，没给的列取表结构声明的默认值。"""
+        columns = ["op_type_id", *fields]
+        sql = f"INSERT INTO OpTypes ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
+        self.execute(sql, (op_type_id, *fields.values()))
 
     def update(self, op_type_id: str, updates: Dict[str, Any]) -> None:
         set_parts = [f"{k} = ?" for k in updates]

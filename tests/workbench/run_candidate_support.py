@@ -2,7 +2,7 @@
 
 import json
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -12,7 +12,9 @@ import pytest
 from flask import Blueprint, Flask, g
 
 from core.infrastructure.database import ensure_schema
-from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION, current_schema_contract_issues
+from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
+from core.infrastructure.schema_registry import schema_contract_issues
+from core.infrastructure.schema_structure import SchemaStructure
 from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.services.workbench.facts.system_journal import system_journal_directory
 from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -37,7 +39,7 @@ def candidate_case(tmp_path):
     ensure_schema(str(path), logging.getLogger(__name__), schema_path=str(Path(__file__).resolve().parents[2] / "schema.sql"))
     conn = connect(path)
     assert conn.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
-    assert current_schema_contract_issues(conn, schema_version=CURRENT_SCHEMA_VERSION) == []
+    assert schema_contract_issues(SchemaStructure(conn)) == []
     # Historical locked plans in this fixture were made for an explicit 08:00-16:00 shift.
     conn.execute("INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
                  ('[{"start":"08:00","end":"16:00","day_offset":0}]',))
@@ -56,6 +58,7 @@ def candidate_case(tmp_path):
     case.config(algo_mode="greedy", time_budget_seconds=60, freeze_window_enabled="no")
     case.app = Flask("bl-candidate-tests")
     install_wall_clock(case.app, datetime.now)
+    case.app.extensions["aps.ensure_request_db"] = lambda: g.db
     case.app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"] = system_journal_directory(str(path))
     with case.app.app_context():
         yield case
@@ -64,7 +67,7 @@ def candidate_case(tmp_path):
 
 def compute(case, settings=None):
     accepted = case.accept(settings=settings)
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"])
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     return result["run_ref"], [row["candidate_ref"] for row in result["candidates"]]
 
 
@@ -185,12 +188,12 @@ def stored_candidate_artifact(conn, ref):
             "source": row["source"],
             "machine_id": row["machine_id"],
             "operator_id": row["operator_id"],
-            "start_time": row["start_time"],
-            "end_time": row["end_time"],
+            "start_us": row["start_us"],
+            "end_us": row["end_us"],
             "locked": bool(row["locked"]),
         }
         for row in conn.execute(
-            "SELECT op_id,source,machine_id,operator_id,start_time,end_time,locked "
+            "SELECT op_id,source,machine_id,operator_id,start_us,end_us,locked "
             "FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal",
             (ref,),
         )

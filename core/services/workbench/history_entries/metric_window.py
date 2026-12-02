@@ -1,46 +1,47 @@
 """Fixed resource window anchored at each saved source's own scheduling start."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Any, Dict, Optional
 
-from core.models.workbench_run_candidate import local_time
+from core.shared.local_datetime import LocalWindow
 
-from .packets import HistoryPacket, LightRunPacket, RunPacket, TrialPacket
-
-
-def _fixed_window(anchor, days):
-    """The anchor is a saved source's start; without one, or unreadable, the fixed window is unknown."""
-    if anchor is None:
-        return None, None
-    try:
-        start = local_time(anchor)
-        return start.isoformat(), (start + timedelta(days=days)).isoformat()
-    except (ValueError, OverflowError):
-        # 保存的起点不是工厂本地时间，或加上窗口天数超出可表示的日期。
-        return None, None
+from .packets import HistoryPacket, LightRunPacket, RunPacket
 
 
-def _source_settings(packet: HistoryPacket):
-    """The run settings a source recorded; an unavailable source saved none, and a trial's are its source's."""
+def fixed_history_window(start: datetime, days: int) -> LocalWindow:
+    """The anchor is a saved source's admitted run start."""
+    return LocalWindow(start, start + timedelta(days=days), end_inclusive=False)
+
+
+def source_start(packet: HistoryPacket) -> datetime:
+    """The run start a source admitted; a trial's is its source's."""
     if isinstance(packet, RunPacket):
-        return packet.capture["input"]
+        return packet.capture["input"].dates.start
     if isinstance(packet, LightRunPacket):
-        return packet.run_input
-    if isinstance(packet, TrialPacket):
-        return packet.origin.source.settings
-    return None
+        return packet.run_input.dates.start
+    return packet.origin.source.dates.start
 
 
-def history_window(packet: HistoryPacket, query):
-    start, end = query["range_start"], query["range_end"]
-    absolute = start is not None
-    days = None
-    if not absolute:
-        days = query["resource_window_days"]
-        settings = _source_settings(packet)
-        start, end = _fixed_window(settings["start_date"] + "T00:00:00" if settings is not None else None, days)
-    reason = None if start is not None and end is not None else {
-        "code": "history_window_start_missing", "message": "保存来源未记录有效排产起点，固定资源窗口未知。"}
-    return {"mode": "absolute" if absolute else "fixed_days", "start": start, "end": end, "days": days,
-            "anchor": "common_absolute_window" if absolute else "source_start", "time_basis": "factory_local",
-            "boundary": "half_open", "state": "available" if reason is None else "unavailable", "reason": reason,
-            "cohort": {"machine_refs": None, "operator_refs": None}}
+def history_window_bounds(packet: HistoryPacket) -> LocalWindow:
+    return fixed_history_window(source_start(packet), 7)
+
+
+def resolve_history_window(
+    bounds: LocalWindow,
+    *,
+    common_window: Optional[LocalWindow],
+    resource_window_days: int,
+) -> Dict[str, Any]:
+    absolute = common_window is not None
+    return {
+        "mode": "absolute" if absolute else "fixed_days",
+        "start": bounds.start.isoformat(),
+        "end": bounds.end.isoformat(),
+        "days": None if absolute else resource_window_days,
+        "anchor": "common_absolute_window" if absolute else "source_start",
+        "time_basis": "factory_local",
+        "boundary": "half_open",
+        "state": "available",
+        "reason": None,
+        "cohort": {"machine_refs": None, "operator_refs": None},
+    }

@@ -16,18 +16,20 @@ def _display(us: int) -> str:
 class MachineDowntimeRepository(BaseRepository):
     """设备停机时间段仓库（MachineDowntimes）。"""
 
-    def list_active_overlaps_with_machine_names(self, start: datetime, end: datetime) -> List[Dict[str, Any]]:
+    def list_active_overlaps_with_machine_names(self, start: datetime, end: datetime, *, limit: int) -> List[Dict[str, Any]]:
+        """最多多读一行：返回行数超过 ``limit`` 即表示超限，由调用方拒绝。"""
         return self.fetchall(
             """
             SELECT md.machine_id, m.name AS machine_name, md.start_us, md.end_us
             FROM MachineDowntimes md
-            LEFT JOIN Machines m ON m.machine_id = md.machine_id
+            JOIN Machines m ON m.machine_id = md.machine_id
             WHERE md.status = 'active' AND md.start_us < ? AND md.end_us > ?
+            LIMIT ?
             """,
-            (datetime_to_us(end), datetime_to_us(start)),
+            (datetime_to_us(end), datetime_to_us(start), limit + 1),
         )
 
-    def create(self, payload: Dict[str, Any]) -> int:
+    def create(self, payload: Dict[str, Any]) -> str:
         cur = self.execute(
             """
             INSERT INTO MachineDowntimes
@@ -47,7 +49,14 @@ class MachineDowntimeRepository(BaseRepository):
                 payload["status"],
             ),
         )
-        return cast(int, cur.lastrowid)
+        created_id = cast(int, cur.lastrowid)
+        return cast(
+            str,
+            self.fetchvalue(
+                "SELECT ref FROM WorkbenchDashboardDowntimeRefs WHERE source_id = ? AND active = 1",
+                (created_id,),
+            ),
+        )
 
     def update(self, downtime_id: int, updates: Dict[str, Any]) -> None:
         self.execute(

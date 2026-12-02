@@ -10,19 +10,21 @@ _MANDATORY_SET = frozenset(_MANDATORY)
 
 
 def sample_elapsed_points(points: List[Dict[str, Any]], *, elapsed_ms: int):
-    """Keep milestones and the last incumbent event in each equal elapsed-time bucket (POINT_BUDGET points)."""
-    mandatory = {index for index, row in enumerate(points) if not _MANDATORY_SET.isdisjoint(row.get("flags", ()))}
-    slots = max(POINT_BUDGET - len(mandatory), 0)
+    """Keep milestones and the last incumbent event in each equal elapsed-time bucket (POINT_BUDGET points).
+
+    Each milestone flag marks at most one point of a direction, so at least POINT_BUDGET - 3 buckets remain. A run whose
+    recorded elapsed time is 0 ms puts every point in bucket 0, whose width is 0."""
+    mandatory = {index for index, row in enumerate(points) if not _MANDATORY_SET.isdisjoint(row["flags"])}
+    slots = POINT_BUDGET - len(mandatory)
     buckets: Dict[int, int] = {}
-    if slots:
-        for index, row in enumerate(points):
-            bucket = min(int(row["elapsed_ms"] * slots / elapsed_ms), slots - 1) if elapsed_ms else 0
-            buckets[bucket] = index
+    for index, row in enumerate(points):
+        bucket = min(int(row["elapsed_ms"] * slots / elapsed_ms), slots - 1) if elapsed_ms else 0
+        buckets[bucket] = index
     selected = sorted(mandatory | set(buckets.values()))
     return [points[index] for index in selected], {
         "policy": SAMPLING_POLICY, "point_budget": POINT_BUDGET, "event_total_count": len(points),
         "retained_point_count": len(selected), "bucket_count": slots,
-        "bucket_width_ms": elapsed_ms / slots if slots else None, "mandatory": list(_MANDATORY),
+        "bucket_width_ms": elapsed_ms / slots, "mandatory": list(_MANDATORY),
     }
 
 

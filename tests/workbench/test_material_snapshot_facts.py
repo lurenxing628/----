@@ -17,7 +17,6 @@ from core.services.workbench.material.files import WorkbenchMaterialFileService
 from core.services.workbench.material.queries import WorkbenchMaterialQueryService
 from core.services.workbench.material.table_facts import material_row
 from data.repositories.sqlite_rows import sql_order
-from data.repositories.workbench_material_query_repo import _SELECT
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _BYTE_LOWER = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
@@ -99,7 +98,14 @@ def test_snapshot_sql_pagination_and_table_index_preserve_sqlite_scope(mem_conn,
         MaterialPageRequest(sort="label"),
         MaterialPageRequest(sort="label", direction="desc"),
     ]
-    expected_rows = reader.repo.fetchall(_SELECT + " ORDER BY m.material_id")
+    expected_rows = reader.repo.fetchall(
+        """SELECT m.*, r.ref, r.revision,
+                  (SELECT COUNT(*) FROM BatchMaterials AS b WHERE b.material_id = m.material_id) AS requirement_count
+           FROM Materials AS m
+           CROSS JOIN WorkbenchEntityRefs AS r
+             ON r.kind = 'material' AND r.active = 1 AND r.entity_key = m.material_id
+           ORDER BY m.material_id"""
+    )
     expected = []
     for scope in scopes:
         toolbar = _material_toolbar_rows(expected_rows, scope)
@@ -139,7 +145,7 @@ def test_snapshot_sql_pagination_and_table_index_preserve_sqlite_scope(mem_conn,
                 assert [asdict(record) for record in actual] == records
                 assert page["total"] == total and snapshot.metrics(scope)["counts"] == counts
             scope = MaterialPageRequest(sort="spec")
-            facets = snapshot.facets(scope, "spec")
+            facets = snapshot.facets(scope, "spec", "", 1, 100)
             assert facets["row_count"] == 6
             index = snapshot.table_index(scope)
             records, page = snapshot.page(scope)
@@ -147,7 +153,7 @@ def test_snapshot_sql_pagination_and_table_index_preserve_sqlite_scope(mem_conn,
                 record.state["material"] is index.rows[record.identity.entity_key].raw for record in records
             )
             assert snapshot.matching_rows(scope) == [index.rows[record.identity.entity_key] for record in records]
-            assert snapshot.facet_selection(scope, "spec")["total"] == len(facets["options"])
+            assert snapshot.facet_selection(scope, "spec", "")["total"] == len(facets["options"])
             filtered = MaterialPageRequest(
                 column_filters={"status": {"mode": "include", "values": [index.cells["M1"]["status"].key]}}
             )
@@ -193,12 +199,12 @@ def test_ordinary_page_defers_unshown_bad_stock_and_nested_snapshot_is_restored(
         statements = []
         mem_conn.set_trace_callback(statements.append)
         try:
-            assert file_service.export_rows(fresh, "csv", selected_refs=[]) == []
+            assert file_service.export_rows(fresh, selected_refs=[]) == []
             assert not any("FROM Materials" in sql for sql in statements)
             detail = fresh.detail(format(2, "048x"))
             assert detail.entity["business_code"] == "Z"
             assert not any("LIMIT 1 OFFSET 1" in sql for sql in statements)
-            exported = file_service.export_rows(fresh, "csv", selected_refs=[format(2, "048x")])
+            exported = file_service.export_rows(fresh, selected_refs=[format(2, "048x")])
             assert [row["business_code"] for row in exported] == ["Z"] and exported[0]["stock_qty"] == 2
             assert fresh.page(MaterialPageRequest(number=2, size=1))[0][0].entity["fields"]["stock_qty"] == 2
             assert sum("LIMIT 1 OFFSET 1" in sql for sql in statements) == 1

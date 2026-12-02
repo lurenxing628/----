@@ -2,8 +2,6 @@
 
 from dataclasses import asdict
 
-from core.models.workbench_supplier import supplier_state
-
 
 def machine_write_state(identity, record, profile, dependencies, op_types, group):
     return {"identity": asdict(identity), "record": record, "profile": profile, "dependencies": dependencies,
@@ -15,8 +13,3 @@ def operator_write_state(identity, record, profile, dependencies, skills, skill_
     return {"identity": asdict(identity), "record": record, "profile": profile, "dependencies": dependencies,
             "skills": skills, "skill_types": skill_types, "machine_authorizations": authorizations,
             "authorized_machines": authorized_machines, "shift": shift, "shift_pattern": pattern}
-
-
-def supplier_write_state(identity, supplier):
-    return {"identity": asdict(identity), "supplier": supplier,
-            "state": supplier_state(supplier["status"], supplier["profile"])}

@@ -3,10 +3,17 @@
 import csv
 import io
 import json
+import re
 
 import pytest
 from openpyxl import load_workbook
 
+from core.models.objective import OBJECTIVE_SPECS
+from core.models.workbench_terms import (
+    PROCESS_REASON_LABELS,
+    PROCESS_SCOPE_LABELS,
+    SEARCH_STAGE_LABELS,
+)
 from core.services.scheduler.run.optimizer.shared_process import UNIFIED_PROCESS_VERSION
 from core.services.workbench.run import decision_process, decision_process_export
 from core.services.workbench.run.decision_process_export import UNIFIED_PROCESS_CSV_HEADERS
@@ -51,18 +58,31 @@ def process_download(client, run_ref, query, token, *, fmt, section="process"):
                 headers = [cell.value for cell in next(cells)]
                 for cells_row in cells:
                     for cell in cells_row:
+                        # 是否格写“是 / 否”文本，过程各表不留原生布尔格。
+                        assert type(cell.value) is not bool, (title, cell.value)
                         if type(cell.value) is str:
                             assert cell.data_type == "s" and cell.number_format == "@"
-                        elif type(cell.value) is bool:
-                            assert cell.data_type == "b"
                         elif type(cell.value) in (int, float):
                             assert cell.data_type == "n"
                     rows.append(dict(zip(headers, [cell.value for cell in cells_row])))
+            # 「比较范围」附页每行是“项目、内容”两格；只读模式不回读行尾的空格子，按两列补齐。
+            scope = {row[0]: row[1] for row in book["比较范围"].iter_rows(max_col=2, values_only=True)}
         finally:
             book.close()
+        # 过程范围写本次实际导出的优化方向，与“目标预算”逐行同序；筛选条件仍是入口所选的那一个方向。
+        directions = "、".join(row["优化方向名称"] for row in rows if row["record_kind"] == "objective_budget")
+        assert scope["过程范围"] == "本轮共同计算；本次导出的优化方向：" + directions
+        entry_filters = scope["筛选条件"]
+        assert type(entry_filters) is str
+        assert "优化方向：" + OBJECTIVE_SPECS[query["objective"]].process_label in entry_filters.split(" · ")
     if section == "process":
         assert int(response.headers["X-Workbench-Row-Count"]) == len(rows)
     return rows
+
+
+YES_NO = {True: "是", False: "否"}
+# 行里是文本的格按文本写：数字样式或公式前缀的文本在 CSV 里加一撇，与表头叫什么无关。
+_NUMBER_LIKE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def exported_value(row, label, value, fmt):
@@ -70,9 +90,8 @@ def exported_value(row, label, value, fmt):
     if type(value) in (int, float):
         assert float(actual) == pytest.approx(value, rel=1e-12, abs=1e-9), label
     elif fmt == "csv":
-        expected = "" if value is None else str(value)
-        if type(value) is str and (value.lstrip().startswith(("=", "+", "-", "@"))
-                                  or label.endswith("编号") and value.isdecimal()):
+        expected = "" if value is None else value
+        if type(value) is str and (value.lstrip().startswith(("=", "+", "-", "@")) or _NUMBER_LIKE.fullmatch(value)):
             expected = "'" + value
         assert actual == expected, (label, actual, expected)
     else:
@@ -84,16 +103,17 @@ def check_scope_exports(rows, scopes, fmt):
     members = [row for row in rows if row["record_kind"] == "scope_member"]
     assert len(groups) == len(scopes)
     expected_members = [(ref, kind, index, member) for ref, scope in scopes.items()
-                        for kind, field in (("scheduled_operation", "scheduled_operation_refs"),
-                                            ("complete_batch", "complete_batch_refs"))
+                        for kind, field in (("已安排工序", "scheduled_operation_refs"),
+                                            ("已排齐批次", "complete_batch_refs"))
                         for index, member in enumerate(scope[field], 1)]
     assert len(members) == len(expected_members)
     for row, (ref, kind, index, member) in zip(members, expected_members):
-        for label, value in (("评价范围编号", ref), ("成员类型", kind), ("成员顺序", index), ("成员永久编号", member)):
+        for label, value in (("评价范围编号", ref), ("成员类型", kind), ("成员顺序", index),
+                             ("成员永久编号", member)):
             exported_value(row, label, value, fmt)
     for row, (ref, scope) in zip(groups, scopes.items()):
-        for label, value in (("评价范围编号", ref), ("目标评价范围", scope["objective_scope"]),
-                             ("评分分量已知", scope["components_known"]), ("本次工序已排齐", scope["is_complete"]),
+        for label, value in (("评价范围编号", ref), ("目标评价范围", PROCESS_SCOPE_LABELS[scope["objective_scope"]]),
+                             ("评分分量已知", YES_NO[scope["components_known"]]), ("本次工序已排齐", YES_NO[scope["is_complete"]]),
                              ("已排工序成员数", len(scope["scheduled_operation_refs"])),
                              ("排齐批次成员数", len(scope["complete_batch_refs"]))):
             exported_value(row, label, value, fmt)
@@ -196,8 +216,11 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
         assert empty["items"] == [] and empty["page"]["total"] == total and empty["page"]["has_more"] is False
         assert first["data"]["page"]["size"] == 20 and wide["data"]["page"]["size"] == 50
         projections = []
-        for module in (decision_process, decision_process_export):
-            monkeypatch.setattr(module, "project_unified_process", lambda *args, _project=module.project_unified_process, **kwargs:
+        for module, attr in (
+            (decision_process, "project_unified_process"),
+            (decision_process_export, "project_objective_process"),
+        ):
+            monkeypatch.setattr(module, attr, lambda *args, _project=getattr(module, attr), **kwargs:
                                 projections.append(kwargs["objective"]) or _project(*args, **kwargs))
         export_path = BASE + "/runs/" + run_ref + "/decision/export"
         statements.clear()
@@ -208,6 +231,9 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
                                                        filter_section="process", **changed), 409, "snapshot_stale")
         # A stale binding is rejected from the resolved candidate and direction before the saved process is read or projected.
         assert projections == [] and not any("PROCESS_JSON" in sql.upper() for sql in statements)
+        from web.read_cache import get_read_cache
+
+        get_read_cache(case.app).clear()
         statements.clear()
         assert detail(client, run_ref, "process", **dict(progress_query, snapshot_ref=token))["data"]["items"] == first["data"]["items"]
         assert projections == ["min_tardiness"] and sum("PROCESS_JSON" in sql.upper() for sql in statements) == 1
@@ -231,10 +257,15 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
             for label, value in (("过程版本", UNIFIED_PROCESS_VERSION), ("共同总耗时（毫秒）", raw["elapsed_ms"]),
                                  ("首次完整解（毫秒）", data["summary"]["first_complete_elapsed_ms"]),
                                  ("共同实际排程调用数", raw["counts"]["actual_decoder_calls"]),
-                                 ("查看过程候选编号", progress["candidate"]["candidate_ref"]), ("查看过程来源事件编号", progress["source_event"]["event_id"])):
+                                 ("查看过程候选编号", progress["candidate"]["candidate_ref"]), ("查看过程来源事件编号", progress["source_event"]["event_id"]),
+                                 ("共同计时来源", "共同计算计时"),
+                                 ("停止原因", PROCESS_REASON_LABELS[raw["stop_reason"]]),
+                                 ("主目标", OBJECTIVE_SPECS[raw["primary_objective"]].process_label)):
                 exported_value(summary[0], label, value, fmt)
+            assert "T" in first["meta"]["as_of"]
             for row in rows:
-                for label, value in (("读取编号", token), ("排产编号", run_ref), ("归档编号", run_ref),
+                for label, value in (("读取编号", token), ("读取时间", first["meta"]["as_of"].replace("T", " ")),
+                                     ("排产编号", run_ref), ("归档编号", run_ref),
                                      ("保存推荐候选编号", overview["data"]["recommendation"]["candidate_ref"]),
                                      ("当前查看候选编号", refs[-1]), ("查看基准编号", refs[0])):
                     exported_value(row, label, value, fmt)
@@ -247,7 +278,8 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
             for row, point in zip(points, expected_points):
                 for label, value in (("累计共同耗时（毫秒）", point["elapsed_ms"]), ("来源事件编号", point["source_event_id"]),
                                      ("评价范围编号", point["scope_ref"]), ("连续段", point["segment"]), ("业务主值", point["primary_value"]),
-                                     ("已验证", point["verified"]), ("主指标单位", "小时")):
+                                     ("已验证", YES_NO[point["verified"]]), ("主指标单位", "小时"),
+                                     ("阶段", SEARCH_STAGE_LABELS[point["phase"]]), ("实际来源", SEARCH_STAGE_LABELS[point["origin"]])):
                     exported_value(row, label, value, fmt)
                 fields = {field["key"]: field for field in progress["selected_objective"]["score_fields"]}
                 for index, (key, value) in enumerate(zip(point["field_order"], point["score"])):

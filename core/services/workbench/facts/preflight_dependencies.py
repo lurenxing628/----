@@ -1,9 +1,6 @@
 """Explain exclusions over the same route relations used by candidate input."""
 
-from collections import defaultdict
-
 from core.models.workbench_preflight import issue
-from core.shared.strict_parse import is_exact_positive_int
 
 
 def material_deferred_ids(rows, settings):
@@ -17,7 +14,7 @@ def material_deferred_ids(rows, settings):
     material_codes = {"material_not_ready", "material_after_window"}
     result = set()
     for row in rows:
-        codes = {item.get("code") for item in row.get("issues", [])}
+        codes = {item["code"] for item in row["issues"]}
         if (row["status"] == "skipped" and codes & material_codes
                 and codes <= material_codes | {"predecessor_excluded"}):
             result.add(row["op_id"])
@@ -53,22 +50,7 @@ def link_chain(chain):
         previous = row
 
 
-def link_predecessors(rows, *, piece_scope=None):
-    if piece_scope is not None:
-        by_id = {row["op_id"]: row for row in rows}
-        for work in sorted(piece_scope.operations, key=lambda item: (item.sequence, item.op_id)):
-            exclude_predecessors(by_id[work.op_id], [by_id[key] for key in work.predecessor_op_ids])
-        return
-    chains = defaultdict(list)
-    for row in rows:
-        chains[row["piece_id"] or ""].append(row)
-    for chain in chains.values():
-        invalid = any(not is_exact_positive_int(row["sequence"]) for row in chain)
-        duplicate = len({row["sequence"] for row in chain}) != len(chain)
-        if invalid or duplicate:
-            for row in chain:
-                if row["status"] != "protected":
-                    row["status"] = "blocked"
-                    row["issues"].append(issue("dependency_ambiguous", "同一个分件的工序顺序号缺失或重复，排不出前后关系。请到批次管理核对工序号。"))
-        else:
-            link_chain(chain)
+def link_predecessors(rows, piece_scope) -> None:
+    by_id = {row["op_id"]: row for row in rows}
+    for work in sorted(piece_scope.operations, key=lambda item: (item.sequence, item.op_id)):
+        exclude_predecessors(by_id[work.op_id], [by_id[key] for key in work.predecessor_op_ids])

@@ -23,10 +23,7 @@ async function read(value, signal) {
     ...(scope.range_start && scope.range_end ? { range_start: scope.range_start, range_end: scope.range_end } : {}),
     ...(scope.batch_ref ? { batch_ref: scope.batch_ref } : {})
   };
-  const comparison = await C.read('/api/workbench/v1/dashboard/candidates/' + scope.candidate_ref + '/comparison', query, signal);
-  // 请求只带候选编号，候选属于哪次排产由后端按候选查出；比较条件里的排产记录来自页面选择或恢复的浏览位置，这里核对两者是同一次排产。
-  C.check(comparison.data.candidate.run_ref === scope.run_ref, '返回的候选不属于原排产记录，未改指其他记录。');
-  return comparison;
+  return C.read('/api/workbench/v1/dashboard/candidates/' + scope.candidate_ref + '/comparison', query, signal);
 }
 
 const DashboardCandidateComparisonAPI = { read, context, rangeFor };

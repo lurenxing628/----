@@ -1,6 +1,6 @@
 import T from './shared/network/transport.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { object, token32, isDate, failure, checker } from './shared/contract/kit.js';
+import { object, token32, isDate, checker } from './shared/contract/kit.js';
 
 const states = Object.keys(WorkbenchTerms.run_statuses);
 const count = v => Number.isSafeInteger(v) && v >= 0;
@@ -18,15 +18,8 @@ function scope(query = {}) {
 }
 // 入参是已校验的查询状态（scope() 的产物或由它派生）；返回链接只去掉快照钉，不改动调用方的状态对象。
 function returnContext({ snapshot_ref, ...query }) { return query; }
-function validateCatalog(v, q) {
-  // 翻页和页面记忆都要用本次快照，不能为空。
-  check(token32(v.meta.snapshot_ref));
-  if (q.snapshot_ref && q.snapshot_ref !== v.meta.snapshot_ref) throw failure(WorkbenchTerms.outcomes.stale, { code: 'snapshot_stale' });
-  return v.data;
-}
-async function catalog(query, signal) {
-  const value = await T.read('/api/workbench/v1/scheduling/runs', query, { signal, timeout: 60000 });
-  validateCatalog(value, query); return value;
+function catalog(query, signal) {
+  return T.read('/api/workbench/v1/scheduling/runs', query, { signal, timeout: 60000 });
 }
 const RunHistoryAPI = { catalog, check, scope, returnContext };
 export { RunHistoryAPI, catalog, check, scope, returnContext };

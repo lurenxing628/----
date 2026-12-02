@@ -1,10 +1,12 @@
 """A real partial run (stage material deferral) keeps its schedulable candidate adoptable and guarded."""
+from contextlib import nullcontext
 from datetime import datetime
 
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from core.shared.local_datetime import us_to_iso
 from tests.workbench.run_candidate_adoption_support import BASE, INTENT, api, service, snapshot
 from tests.workbench.test_material_stage_release import add_requirement
 from tests.workbench.trial_support import connect
@@ -23,8 +25,8 @@ def persisted_partial_run(case):
     add_requirement(case, second, [])
     case.conn.commit()
     accepted = case.accept(settings=case.settings(material_strategy="stage"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"])
-    assert result["state"] == "partial" and result["result_persisted"] is True
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert result["state"] == "partial"
     assert result["candidates"] and all(row["task_count"] == 1 for row in result["candidates"])
     return result
 
@@ -46,10 +48,9 @@ def test_partial_run_candidate_http_preview_and_real_adoption(trial_case):
     assert case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (result["run_ref"],)).fetchone()[0] == "partial"
     actual = list(case.conn.execute("SELECT op_id,machine_id,operator_id,start_time,end_time FROM Schedule ORDER BY op_id"))
     expected = [
-        dict(row)
+        {**dict(row), "start_time": us_to_iso(row["start_us"]), "end_time": us_to_iso(row["end_us"])}
         for row in case.conn.execute(
-            "SELECT op_id, source, machine_id, operator_id, start_time, end_time, "
-            "start_us, end_us, is_point_event, locked "
+            "SELECT op_id, source, machine_id, operator_id, start_us, end_us, locked "
             "FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal",
             (ref,),
         )

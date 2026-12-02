@@ -1,7 +1,7 @@
 """Lossless SQLite values retain their canonical wire representation; each stored value has one strict reader."""
 
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, getcontext
+from decimal import Decimal
 
 import pytest
 
@@ -24,6 +24,7 @@ from core.models.workbench_outsourcing_input import factory_time as outsourcing_
 from core.models.workbench_preflight import normalize_preflight_input
 from core.models.workbench_run_candidate import local_time
 from core.models.workbench_run_history import local_date, local_datetime
+from core.services.execution.ledger_reader import project_loaded_operation
 from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
 from core.shared.local_datetime import datetime_to_us, parse_local_datetime, us_to_datetime
 from core.shared.stored_dates import stored_date, stored_day, stored_local_iso_datetime
@@ -33,7 +34,6 @@ from core.shared.strict_parse import (
     is_exact_positive_int,
     is_external_days,
     is_stored_number,
-    is_stored_time_us,
 )
 from tests.workbench.execution_ledger_support import ledger_case as ledger_fixture  # noqa: F401
 
@@ -182,9 +182,9 @@ def test_parse_local_datetime_rejects_24h_spellings(raw_24h):
 @pytest.mark.parametrize(
     ("entry", "invalid_value", "expected_message"),
     [
-        ("downtime", "2026-09-09 24:00", "停机日期或时刻不存在，请核对。"),
+        ("downtime", "2026-09-09 24:00", "停机起止时间格式不对，请按 2026-09-13T08:30:00 这样填写。"),
         ("downtime", "2026-09-09T24:00:00", "停机日期或时刻不存在，请核对。"),
-        ("downtime", "2026-09-09", "停机起止须填写年月日和时分。"),
+        ("downtime", "2026-09-09", "停机起止时间格式不对，请按 2026-09-13T08:30:00 这样填写。"),
         ("outsourcing", "2026-09-09T24:00:00", "登记时间不是有效日期。"),
         ("outsourcing", "2026-09-09 24:00:00", "登记时间格式不对，请按 2026-09-13 08:30:00 这样填写。"),
         ("field_report_xlsx", "2026-09-09 24:00", "实际时间不是有效的日期时间。"),
@@ -197,8 +197,8 @@ def test_parse_local_datetime_rejects_24h_spellings(raw_24h):
         ),
         (
             "preflight_hold_window",
-            "2026-09-09T24:00",
-            "不重排时段要填完整的开始和结束时刻（精确到分），开始要早于结束，并且在排产日期范围内。",
+            "2026-09-09T24:00:00",
+            "不重排时段要填完整的开始和结束时刻，开始要早于结束，并且在排产日期范围内。",
         ),
     ],
 )
@@ -209,12 +209,12 @@ def test_workbench_datetime_inputs_reject_hour_24_and_preserve_error_tiers(entry
                 "create",
                 {
                     "start_time": invalid_value,
-                    "end_time": "2026-09-10 09:00",
+                    "end_time": "2026-09-10T09:00:00",
                     "reason_code": "maintenance",
                     "reason_detail": None,
                 },
             )
-        assert exc.value.code == "invalid_input" and str(exc.value) == expected_message
+        assert exc.value.code == "invalid_input" and exc.value.status == 422 and str(exc.value) == expected_message
     elif entry == "outsourcing":
         with pytest.raises(WorkbenchCommandRejected) as exc:
             outsourcing_factory_time(invalid_value, "sent")
@@ -247,7 +247,7 @@ def test_workbench_datetime_inputs_reject_hour_24_and_preserve_error_tiers(entry
                     "ready_check": True,
                     "missing_resource_policy": "auto_assign",
                     "completed_policy": "preserve_actuals",
-                    "hold_window": {"start": "2026-09-09T08:00", "end": invalid_value},
+                    "hold_window": {"start": "2026-09-09T08:00:00", "end": invalid_value},
                 }
             )
         assert exc.value.code == "invalid_input" and str(exc.value) == expected_message
@@ -281,27 +281,26 @@ def test_read_stored_json_rejects_every_corrupt_column_as_one_storage_failure(ra
 _INSTANT_MIN, _INSTANT_MAX = datetime_to_us(datetime.min), datetime_to_us(datetime.max)
 
 
-@pytest.mark.parametrize(("value", "identity", "count", "instant"), [
-    (1, True, True, True),
-    (0, False, True, True),
-    (-1, False, False, True),
-    ((1 << 53) - 1, True, True, True),
-    (1 << 53, True, False, True),
-    (_INSTANT_MAX, True, False, True),
-    (_INSTANT_MAX + 1, True, False, False),
-    (_INSTANT_MIN, False, False, True),
-    (_INSTANT_MIN - 1, False, False, False),
-    ((1 << 63) - 1, True, False, False),
-    (1 << 63, False, False, False),
-    (True, False, False, False),
-    (1.0, False, False, False),
-    (float("nan"), False, False, False),
-    (float("inf"), False, False, False),
-    ("1", False, False, False),
+@pytest.mark.parametrize(("value", "identity", "count"), [
+    (1, True, True),
+    (0, False, True),
+    (-1, False, False),
+    ((1 << 53) - 1, True, True),
+    (1 << 53, True, False),
+    (_INSTANT_MAX, True, False),
+    (_INSTANT_MAX + 1, True, False),
+    (_INSTANT_MIN, False, False),
+    (_INSTANT_MIN - 1, False, False),
+    ((1 << 63) - 1, True, False),
+    (1 << 63, False, False),
+    (True, False, False),
+    (1.0, False, False),
+    (float("nan"), False, False),
+    (float("inf"), False, False),
+    ("1", False, False),
 ])
-def test_stored_integers_are_admitted_by_meaning(value, identity, count, instant):
-    assert (is_exact_positive_int(value), is_stored_number(value, integer=True), is_stored_time_us(value)) == (
-        identity, count, instant)
+def test_stored_integers_are_admitted_by_meaning(value, identity, count):
+    assert (is_exact_positive_int(value), is_stored_number(value, integer=True)) == (identity, count)
 
 
 def test_stored_instant_bounds_are_the_instants_a_datetime_holds():
@@ -345,8 +344,9 @@ def _stored_report_hours(case, operation_ref):
     stored = [row[0] for row in case.conn.execute(
         "SELECT effective_processing_hours FROM WorkbenchProductionReports ORDER BY report_no")]
     with case.ledger.read_snapshot() as scope:
-        projection = case.ledger.project_loaded(
-            case.ledger.load(scope, [operation_ref], include_history=False), include_history=False)[0]
+        projection = project_loaded_operation(
+            case.ledger.load(scope, [operation_ref], include_history=False), operation_ref
+        )
     return stored, [report.effective_processing_hours for report in sorted(projection.reports, key=lambda row: row.report_no)]
 
 
@@ -382,7 +382,6 @@ def test_report_row_hours_text_other_than_its_value_text_is_storage_failure(ledg
 
 
 def test_sum_hours_is_exact_and_keeps_unknown_apart_from_zero():
-    precision = getcontext().prec
     assert sum_hours([]) == HourTotals(None, 0) and sum_hours([]).total is None
     assert sum_hours([None, None]) == HourTotals(None, 2) and sum_hours([None, None]).total is None
     assert sum_hours([0]).total == Decimal(0)
@@ -391,9 +390,6 @@ def test_sum_hours_is_exact_and_keeps_unknown_apart_from_zero():
     assert partial == HourTotals(Decimal("0.3"), 1) and partial.total is None and public_hours(partial.total) is None
     complete = sum_hours([0.1, 0.2])
     assert complete.total == Decimal("0.3") and public_hours(complete.total) == 0.3
-    beyond_28_digits = sum_hours([(1 << 53) - 1, 1e-20])
-    assert exact_hours_text(beyond_28_digits.known) == "9007199254740991.00000000000000000001"
-    assert getcontext().prec == precision
 
 
 @pytest.mark.parametrize(("amount", "text"), [

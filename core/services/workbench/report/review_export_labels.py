@@ -1,6 +1,7 @@
 """Keep the existing official-review sheet contract, now labelled from the ledger."""
 
 from core.services.workbench.facts.execution_values import minutes
+from core.services.workbench.facts.export_cells import local_time_text
 
 
 def deviation(planned, actual, action):
@@ -15,12 +16,12 @@ def deviation(planned, actual, action):
 
 
 def export_labels(label, operation):
-    """Compose shared plan labels with the ledger's execution labels."""
-    result = dict(label)
-    result.update({"feedback_status_label": operation["execution_label"],
-        "actual_start_time_label": operation["actual_start"] or "暂无已确认实际开工",
-        "actual_end_time_label": operation["confirmed_finish"] or "未确认整道完工",
+    """Add the ledger's execution labels to the shared plan labels: ``label`` is the dict ``planned_review_labels`` just
+    built for this row and has no other holder, so it is completed in place and returned."""
+    label.update({"feedback_status_label": operation["execution_label"],
+        "actual_start_time_label": local_time_text(operation["actual_start"]) or "暂无已确认实际开工",
+        "actual_end_time_label": local_time_text(operation["confirmed_finish"]) or "未确认整道完工",
         "start_deviation_label": deviation(operation["planned_start"], operation["actual_start"], "开工"),
         "end_deviation_label": deviation(operation["planned_end"], operation["confirmed_finish"], "完成"),
         "actual_resource_label": operation["actual_machine_label"] + " / " + operation["actual_operator_label"]})
-    return result
+    return label

@@ -2,8 +2,8 @@
 
 DDL 模块用 ``enum_check`` / ``nullable_enum_check`` 生成值域约束，写入口准入、排序和显示都从这里取值，
 不在别处另写一份值域元组或标签表。导入文件的表头和填写叫法由各文件模块定义（多数直接取这里的叫法），这里不收别名。
-存储微秒与存储计数这两类整数列的 CHECK 片段（``time_us_check`` / ``nullable_time_us_check`` / ``count_check``）
-也在这里生成。
+存储微秒、存储计数与存储正整数序号这三类整数列的 CHECK 片段（``time_us_check`` / ``nullable_time_us_check`` / ``count_check`` /
+``nullable_count_check`` / ``positive_count_check`` / ``nullable_positive_count_check``）也在这里生成。
 """
 
 from __future__ import annotations
@@ -103,19 +103,11 @@ class OpTypeCategory(str, Enum):
 
 
 class BatchStatus(str, Enum):
+    """批次执行进度：只由报工台账归约，不存库。"""
+
     PENDING = "pending"
-    SCHEDULED = "scheduled"
     PROCESSING = "processing"
     COMPLETED = "completed"
-    CANCELLED = "cancelled"
-
-
-class BatchOperationStatus(str, Enum):
-    PENDING = "pending"
-    SCHEDULED = "scheduled"
-    PROCESSING = "processing"
-    COMPLETED = "completed"
-    SKIPPED = "skipped"
 
 
 class BatchPriority(str, Enum):
@@ -162,7 +154,6 @@ class MergeMode(str, Enum):
 
 
 class BatchExternalContextOrigin(str, Enum):
-    CREATION = "creation"
     TEMPLATE_COPY = "template_copy"
     INSTANCE_COPY = "instance_copy"
 
@@ -222,7 +213,6 @@ OP_TYPE_CATEGORY_VALUES = tuple(m.value for m in OpTypeCategory)
 SKILL_LEVEL_VALUES = tuple(m.value for m in SkillLevel)
 
 BATCH_STATUS_VALUES = tuple(m.value for m in BatchStatus)
-BATCH_OPERATION_STATUS_VALUES = tuple(m.value for m in BatchOperationStatus)
 BATCH_PRIORITY_VALUES = tuple(m.value for m in BatchPriority)
 READY_STATUS_VALUES = tuple(m.value for m in ReadyStatus)
 
@@ -258,8 +248,7 @@ MERGE_MODE_LABELS = {MergeMode.SEPARATE.value: "分别设置", MergeMode.MERGED.
 BATCH_PRIORITY_LABELS = {BatchPriority.NORMAL.value: "普通", BatchPriority.URGENT.value: "急件", BatchPriority.CRITICAL.value: "特急"}
 READY_STATUS_LABELS = {ReadyStatus.YES.value: "齐套", ReadyStatus.PARTIAL.value: "部分齐套", ReadyStatus.NO.value: "未齐套"}
 BATCH_STATUS_LABELS = {
-    BatchStatus.PENDING.value: "待排", BatchStatus.SCHEDULED.value: "已排", BatchStatus.PROCESSING.value: "加工中",
-    BatchStatus.COMPLETED.value: "已完成", BatchStatus.CANCELLED.value: "已取消",
+    BatchStatus.PENDING.value: "未开工", BatchStatus.PROCESSING.value: "加工中", BatchStatus.COMPLETED.value: "已完成",
 }
 SKILL_LEVEL_LABELS = {SkillLevel.BEGINNER.value: "初级", SkillLevel.NORMAL.value: "普通", SkillLevel.EXPERT.value: "熟练"}
 YES_NO_LABELS = {YesNo.YES.value: "是", YesNo.NO.value: "否"}
@@ -280,7 +269,7 @@ RESOURCE_STATUS_RANKS = {"active": 0, "maintain": 1, "leave": 1, "pending_review
 BATCH_PRIORITY_RANKS = {BatchPriority.CRITICAL.value: 0, BatchPriority.URGENT.value: 1, BatchPriority.NORMAL.value: 2}
 #: 齐套的在前，未齐套在后。
 READY_STATUS_RANKS = {ReadyStatus.YES.value: 0, ReadyStatus.PARTIAL.value: 1, ReadyStatus.NO.value: 2}
-#: 按批次流程先后：待排、已排、加工中、已完成，已取消在最后。
+#: 按执行进度先后：未开工、加工中、已完成。
 BATCH_STATUS_RANKS = {status.value: rank for rank, status in enumerate(BatchStatus)}
 #: 熟练的在前；排产挑人与列表排序共用。
 SKILL_LEVEL_RANKS = {SkillLevel.EXPERT.value: 0, SkillLevel.NORMAL.value: 1, SkillLevel.BEGINNER.value: 2}
@@ -350,23 +339,70 @@ def nullable_external_days_check(column: str) -> str:
 
 
 # ============================================================
-# 0/1 标志、单值来源种类、班次轮换区间与正数量：DDL 片段与归档准入共用这一份
+# 0/1 标志、业务编号、班次轮换区间、效率与工时数值：DDL 片段与归档准入共用这一份
 # ============================================================
 
 #: 存储 0/1 标志（是否有效、是否休息日、是否已登记技能这类）的值域。
 FLAG_VALUES = (0, 1)
 
-
-class PlanSourceKind(str, Enum):
-    OPERATION = "operation"
-
-
-#: 计划来源永久编号登记的来源种类，目前只有工序。
-PLAN_SOURCE_KIND_VALUES = tuple(m.value for m in PlanSourceKind)
+#: Python 3.8 ``str.isspace()`` 的精确 29 个空白码点，供业务编号首尾禁空白与必填非空白文本约束共用。
+PYTHON38_ISSPACE_CODEPOINTS = (
+    9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760,
+    8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202,
+    8232, 8233, 8239, 8287, 12288,
+)
+_ISSPACE_CHAR_SQL = "char(" + ", ".join(str(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS) + ")"
 
 #: 班次轮换周期 1..SHIFT_CYCLE_DAYS_MAX 天；轮换日偏移是周期内第几天，从 0 起。
 SHIFT_CYCLE_DAYS_MAX = 366
 SHIFT_DAY_OFFSET_MAX = SHIFT_CYCLE_DAYS_MAX - 1
+
+
+def _business_code_predicate(column: str) -> str:
+    return (
+        "typeof(" + column + ") = 'text' AND length(" + column + ") > 0 AND "
+        "instr(" + column + ", char(0)) = 0 AND trim(" + column + ", " + _ISSPACE_CHAR_SQL + ") = " + column
+    )
+
+
+def business_code_check(column: str) -> str:
+    """必填业务主键与工序编码列的约束：非空文本、无 NUL 字节、首尾无 Python 3.8 空白字符，列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _business_code_predicate(column) + ")"
+
+
+def nullable_business_code_check(column: str) -> str:
+    """可空业务编号列（分件号 ``piece_id``）的约束：``NULL`` 或 ``business_code_check`` 的同一值域。"""
+    return "CHECK(" + column + " IS NULL OR (" + _business_code_predicate(column) + "))"
+
+
+def nonblank_text_check(column: str) -> str:
+    """必填非空白文本列（工序名称 ``op_type_name``）的约束：无 NUL 字节、非空且不全是 Python 3.8 空白字符，保留引号首尾空格原文，列本身另写 ``NOT NULL``。"""
+    return (
+        "CHECK(typeof(" + column + ") = 'text' AND instr(" + column + ", char(0)) = 0 AND "
+        "length(trim(" + column + ", " + _ISSPACE_CHAR_SQL + ")) > 0)"
+    )
+
+
+def efficiency_check(column: str) -> str:
+    """必填日历效率列的约束：有限正数（``< 9e999`` 排除 ``+Inf``），列本身另写 ``NOT NULL``。"""
+    return "CHECK(typeof(" + column + ") IN ('integer', 'real') AND " + column + " > 0 AND " + column + " < 9e999)"
+
+
+def _nonnegative_hours_predicate(column: str) -> str:
+    return (
+        "typeof(" + column + ") IN ('integer', 'real') AND "
+        + column + " >= 0 AND " + column + " <= " + str(JS_SAFE_INT_MAX)
+    )
+
+
+def nullable_hours_check(column: str) -> str:
+    """可空标准工时列（换型/单件工时）的约束：``NULL`` 或 ``0..2**53-1`` 的有限非负数。"""
+    return "CHECK(" + column + " IS NULL OR (" + _nonnegative_hours_predicate(column) + "))"
+
+
+def nonnegative_amount_check(column: str) -> str:
+    """必填非负数值列（批次已有到料量、校准采用新单件工时）的约束：``0..2**53-1`` 的有限非负数，列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _nonnegative_hours_predicate(column) + ")"
 
 
 def flag_check(column: str) -> str:
@@ -380,20 +416,15 @@ def integer_range_check(column: str, low: int, high: int) -> str:
 
 
 def positive_amount_check(column: str) -> str:
-    """必填正数量列（到料量）的约束，取 ``strict_parse.is_stored_number(positive=True)`` 同一规则：
+    """必填正数量列（批次物料需求量、到料量）的约束，取 ``strict_parse.is_stored_number(positive=True)`` 同一规则：
     整数或实数、大于 0、不超过 2**53-1。REAL 亲和存得下文本和 +Inf，只有 typeof 加区间才把列定型。"""
     return ("CHECK(typeof(" + column + ") IN ('integer', 'real') AND " + column + " > 0 AND "
             + column + " <= " + str(JS_SAFE_INT_MAX) + ")")
 
 
 # ============================================================
-# 工艺来源、正式版本采纳来源、排程数量依据、报工来源与修订动作，以及可空单条计数
+# 正式版本采纳来源、排程数量依据与基准类别、报工来源与修订动作，以及可空单条计数
 # ============================================================
-
-
-class WorkflowOrigin(str, Enum):
-    LEGACY = "legacy"
-    MANAGED = "managed"
 
 
 class AdoptionSourceKind(str, Enum):
@@ -404,6 +435,12 @@ class AdoptionSourceKind(str, Enum):
 class ScheduleQuantityBasis(str, Enum):
     RUN_ADMISSION = "run_admission"
     TRIAL_CREATION = "trial_creation"
+
+
+class ScheduleBasisKind(str, Enum):
+    PLANNED = "planned"
+    EXECUTION_SEED = "execution_seed"
+    GROUP_ACTUAL_DERIVED = "group_actual_derived"
 
 
 class ReportSource(str, Enum):
@@ -417,12 +454,13 @@ class ReportRevisionAction(str, Enum):
     CORRECT = "correct"
 
 
-#: 零件工艺来自旧数据（legacy）还是在工作台逐级确认（managed）。
-WORKFLOW_ORIGIN_VALUES = tuple(m.value for m in WorkflowOrigin)
 #: 正式计划版本由候选采纳还是试调采纳写入。
 ADOPTION_SOURCE_KIND_VALUES = tuple(m.value for m in AdoptionSourceKind)
 #: 正式排程行的数量取自运行受理时还是试调创建时。
 SCHEDULE_QUANTITY_BASIS_VALUES = tuple(m.value for m in ScheduleQuantityBasis)
+#: 正式排程行的基准类别：计划行（planned）、执行种子（execution_seed）、组实际推导（group_actual_derived）；
+#: 写入时显式必填（NOT NULL）。
+SCHEDULE_BASIS_KIND_VALUES = tuple(m.value for m in ScheduleBasisKind)
 #: 报工来源与报工修订动作。
 REPORT_SOURCE_VALUES = tuple(m.value for m in ReportSource)
 REPORT_REVISION_ACTION_VALUES = tuple(m.value for m in ReportRevisionAction)
@@ -472,13 +510,6 @@ class RunState(str, Enum):
     INTERRUPTED = "interrupted"
 
 
-class RunStage(str, Enum):
-    QUEUED = "queued"
-    COMPUTING = "computing"
-    FINISHED = "finished"
-    AWAITING_RECONCILIATION = "awaiting_reconciliation"
-
-
 class RunResourceView(str, Enum):
     SELECTED_BATCHES = "selected_batches"
     FULL_CANDIDATE = "full_candidate"
@@ -501,11 +532,10 @@ DASHBOARD_HANDLING_ACTION_VALUES = tuple(m.value for m in DashboardHandlingActio
 #: 外协单发出方式（单工序或合并）与确认状态。
 OUTSOURCING_TARGET_KIND_VALUES = tuple(m.value for m in OutsourcingTargetKind)
 OUTSOURCING_CONFIRMED_STATE_VALUES = tuple(m.value for m in OutsourcingConfirmedState)
-#: 排产运行的状态与阶段；后四种状态是终态，运行结束后不再变。
+#: 排产运行的状态；后四种状态是终态，运行结束后不再变。
 RUN_STATE_VALUES = tuple(m.value for m in RunState)
 RUN_TERMINAL_STATE_VALUES = tuple(m.value for m in (RunState.COMPLETE, RunState.PARTIAL, RunState.FAILED, RunState.INTERRUPTED))
 RUN_TERMINAL_STATES = frozenset(RUN_TERMINAL_STATE_VALUES)
-RUN_STAGE_VALUES = tuple(m.value for m in RunStage)
 #: 决策读模型的资源视角：本次所选批次，或方案全部安排。
 RUN_RESOURCE_VIEW_VALUES = tuple(m.value for m in RunResourceView)
 #: 试调草稿的来源种类与状态。
@@ -519,9 +549,24 @@ def enum_predicate(column: str, values: Iterable[str]) -> str:
 
 
 def positive_count_check(column: str) -> str:
-    """必填正整数计数列（批次数量与物料核对时记下的批次数量、修订次数与序号）的约束，取 ``strict_parse.is_stored_number(integer=True,
-    positive=True)`` 同一规则：整数、1..2**53-1。列本身另写 ``NOT NULL``。"""
+    """必填正整数计数与工序号列（批次数量、修订次数与序号、工序号、外协组起止序）的约束，取
+    ``strict_parse.is_stored_number(integer=True, positive=True)`` 同一规则：整数、1..2**53-1。列本身另写 ``NOT NULL``。"""
     return "CHECK(" + _integer_between(column, 1, JS_SAFE_INT_MAX) + ")"
+
+
+def nullable_positive_count_check(column: str) -> str:
+    """合法可空正整数序号列（冻结外协组起止序）的约束：``NULL`` 或 ``positive_count_check`` 的同一值域。"""
+    return "CHECK(" + column + " IS NULL OR (" + _integer_between(column, 1, JS_SAFE_INT_MAX) + "))"
+
+
+def material_review_state_check(reviewed_column: str, required_column: str) -> str:
+    """批次物料复核三态互斥约束：未复核 ``(NULL, 0)``、改量待复核 ``(NULL, 1)``、已按正整数 N 复核 ``(N, 0)``。"""
+    return (
+        "CHECK(typeof(" + required_column + ") = 'integer' AND " + required_column + " IN (0, 1) AND ("
+        + reviewed_column + " IS NULL OR ("
+        + _integer_between(reviewed_column, 1, JS_SAFE_INT_MAX)
+        + " AND " + required_column + " = 0)))"
+    )
 
 
 def integer_sum_check(column: str) -> str:

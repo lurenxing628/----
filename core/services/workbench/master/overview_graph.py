@@ -34,7 +34,7 @@ class MasterOverviewGraph:
             context = {"source": "production", "kind": "calendar", "month": text(code)[:7], "date": text(code)}
         entity = {"key": domain + ":" + ref, "ref": ref, "domain": domain, "business_code": text(code),
                   "label": "" if label is None else text(label), "fields": [], "issues": [], "relations": [],
-                  "checks_complete": True, "relations_complete": True, "inactive": False,
+                  "checks_complete": True, "inactive": False,
                   "target": {"view": "process", "context": context}}
         self.entities.append(entity)
         self.by_key[(domain, key)] = entity
@@ -74,8 +74,6 @@ class MasterOverviewGraph:
         entity["fields"].append({"label": label, "value": None, "source": source, "state": "unknown", "checked": False, "filled": False})
 
     def link(self, entity, other, label, source, reverse=None):
-        if entity is None or other is None or entity["key"] == other["key"]:
-            return
         marker = (entity["key"], other["key"], label)
         if marker in self._link_keys:
             return
@@ -88,17 +86,11 @@ class MasterOverviewGraph:
             self.link(other, entity, reverse, source)
 
     def related(self, entity, domain, key, label, source, reverse, *, required=False, operation_ref=None, stage=None):
-        if key is None or key == "":
+        if key is None:
             if required:
                 self.issue(entity, source + ".unbound", label + "未选", "尚未设置关联，请选择对应记录。", operation_ref=operation_ref, stage=stage)
-            return None
-        target = self.by_key.get((domain, key))
-        if target is None:
-            self.issue(entity, source + ".missing", label + "指向的记录不存在", "关联记录已不存在，请重新选择。", operation_ref=operation_ref, stage=stage)
-            entity["relations_complete"] = False
-            return None
-        self.link(entity, target, label, source, reverse)
-        return target
+            return
+        self.link(entity, self.by_key[(domain, key)], label, source, reverse)
 
     def finalize(self):
         for entity in self.entities:
@@ -107,8 +99,7 @@ class MasterOverviewGraph:
                     item["target"]["unavailable_reason"] = entity["target"]["unavailable_reason"]
             checks = [row for row in entity["fields"] if row["checked"]]
             entity.update(filled_fields=sum(row["filled"] for row in checks), checked_fields=len(checks),
-                          issue_count=len(entity["issues"]), known_relation_count=len(entity["relations"]),
-                          relation_count=len(entity["relations"]) if entity["relations_complete"] else None)
+                          issue_count=len(entity["issues"]), relation_count=len(entity["relations"]))
             entity["status"] = "inactive" if entity.pop("inactive") else "attention" if entity["issues"] else "checked" if entity["checks_complete"] else "unknown"
             entity["summary"] = (entity["issues"][0]["title"] + (" 等 {} 项".format(len(entity["issues"])) if len(entity["issues"]) > 1 else "")) if entity["issues"] else "暂无待维护项。" if entity["checks_complete"] else "部分检查尚未完成，请核对资料项。"
         return self.entities

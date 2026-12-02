@@ -7,11 +7,9 @@ from flask import Blueprint, g
 from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
 from tests.workbench.run_candidate_support import candidate_case as candidate_case  # noqa: F401
 from tests.workbench.run_candidate_support import compute, connect
-from tests.workbench.run_jobs_support import data_context
 from tests.workbench.trial_adoption_support import assert_dashboard_task_appends
-from web.routes.workbench.commands import register_command_routes
 from web.routes.workbench.run_candidate_adoption import register_run_candidate_adoption_routes
-from web.routes.workbench.write_context import issue_write_context, validate_write_context
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 INTENT = {"confirm": True, "reason": "Approved production plan", "declared_operator": "Declared operator"}
 KEY = "candidate-adoption-000001"
@@ -20,8 +18,8 @@ BASE = "/api/workbench/v1/scheduling/candidates/"
 
 def service(conn, enabled=True):
     return WorkbenchRunCandidateAdoptionService(conn, integration_enabled=enabled,
-        context_factory=issue_write_context, context_validator=validate_write_context,
-        data_context=data_context(conn), clock=datetime.now)
+        context_factory=issue_write_context, context_admitter=admit_write_context,
+        clock=datetime.now)
 
 
 def candidate(case, settings=None):
@@ -48,7 +46,7 @@ def snapshot(conn):
 def assert_retained(before, after):
     append_only = {"Schedule", "ScheduleHistory", "ScheduleVersionSeq", "OperationLogs",
                    "WorkbenchCommandReceipts", "WorkbenchHistoryEntries", "WorkbenchPlanSourceRefs"}
-    mutable_clocks = {"sqlite_sequence", "WorkbenchPlanIdentityClock", "WorkbenchSourceRevisions"}
+    mutable_clocks = {"sqlite_sequence", "WorkbenchSourceRevisions"}
     assert set(before) == set(after)
     for name, rows in before.items():
         if name == "WorkbenchDashboardItems":
@@ -64,7 +62,6 @@ def api(case, enabled=True, connection_factory=connect):
     case.app.config["WORKBENCH_CANDIDATE_ADOPTION_ENABLED"] = enabled
     bp = Blueprint("workbench", __name__)
     register_run_candidate_adoption_routes(bp)
-    register_command_routes(bp)
     case.app.register_blueprint(bp)
 
     @case.app.before_request

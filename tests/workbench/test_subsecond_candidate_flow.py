@@ -8,6 +8,7 @@ from core.models.workbench_run_candidate import RunCandidateReadScope
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
 from core.services.workbench.run.candidates import WorkbenchRunCandidateQueryService
+from core.shared.local_datetime import us_to_iso
 from tests.workbench.ea_zero_duration_support import adoption_service
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_support import candidate_case as _case  # noqa: F401
@@ -36,7 +37,9 @@ def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_cas
     for ref in refs:
         preview = svc.preview(ref)
         assert preview["validation"]["can_adopt"], preview
-        workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(RunCandidateReadScope(ref), bind_snapshot=lambda scope, state: state)
+        workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
+            RunCandidateReadScope(ref), bind_snapshot=lambda scope, state: state, continuation=False
+        )
         tasks = sorted(workspace["tasks"], key=lambda row: row["sequence"])
         assert len(tasks) == 3
         assert tasks[1]["start"] == tasks[1]["end"] == tasks[0]["end"]
@@ -51,10 +54,9 @@ def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_cas
         assert analysis["baseline"]["available"] is False
     ref = selection["selected_candidate_ref"]
     expected = [
-        dict(row)
+        {**dict(row), "start_time": us_to_iso(row["start_us"]), "end_time": us_to_iso(row["end_us"])}
         for row in case.conn.execute(
-            "SELECT op_id, source, machine_id, operator_id, start_time, end_time, "
-            "start_us, end_us, is_point_event, locked "
+            "SELECT op_id, source, machine_id, operator_id, start_us, end_us, locked "
             "FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal",
             (ref,),
         )

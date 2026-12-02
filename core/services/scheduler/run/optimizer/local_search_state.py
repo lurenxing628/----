@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.sort_strategies import WeightedParams
 from core.algorithms.evaluation_completion import PreparedBatchDue
 from core.models.enums import SortStrategy
@@ -19,16 +20,24 @@ class LocalSearchState:
     current_order: List[str]
     # Current's pair-rank overrides of the run's pool; a neighborhood move adds to them.
     current_resource_pair_rank: Mapping[Tuple[str, str], int]
+    # The run's facts every candidate's result facts share: its prepared due facts, seed occupancies and
+    # outside occupancies.
     due_batches: Tuple[PreparedBatchDue, ...]
+    seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]]
+    outside_occupancies: Tuple[ResourceOccupancy, ...]
     current_facts: LocalSearchResultFacts
     best_facts: LocalSearchResultFacts
 
     @classmethod
-    def from_best(cls, best: Dict[str, Any], *, due_batches: Tuple[PreparedBatchDue, ...]) -> LocalSearchState:
+    def from_best(cls, best: Dict[str, Any], *, due_batches: Tuple[PreparedBatchDue, ...],
+                  seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
+                  outside_occupancies: Tuple[ResourceOccupancy, ...]) -> LocalSearchState:
         facts = LocalSearchResultFacts(
             best["results"],
             due_batches=due_batches,
             finish_by_batch=best["metrics"]._finish_by_batch,
+            seed_occupancies_by_op_id=seed_occupancies_by_op_id,
+            outside_occupancies=outside_occupancies,
         )
         return cls(
             current=best,
@@ -36,8 +45,19 @@ class LocalSearchState:
             current_order=list(best["order"]),
             current_resource_pair_rank=best["resource_pair_rank"],
             due_batches=due_batches,
+            seed_occupancies_by_op_id=seed_occupancies_by_op_id,
+            outside_occupancies=outside_occupancies,
             current_facts=facts,
             best_facts=facts,
+        )
+
+    def _result_facts(self, candidate: Dict[str, Any]) -> LocalSearchResultFacts:
+        return LocalSearchResultFacts(
+            candidate["results"],
+            due_batches=self.due_batches,
+            finish_by_batch=candidate["metrics"]._finish_by_batch,
+            seed_occupancies_by_op_id=self.seed_occupancies_by_op_id,
+            outside_occupancies=self.outside_occupancies,
         )
 
     def accept_current(self, candidate: Dict[str, Any]) -> None:
@@ -50,11 +70,7 @@ class LocalSearchState:
         if self.best_facts.results is results:
             self.current_facts = self.best_facts
         elif self.current_facts.results is not results:
-            self.current_facts = LocalSearchResultFacts(
-                results,
-                due_batches=self.due_batches,
-                finish_by_batch=candidate["metrics"]._finish_by_batch,
-            )
+            self.current_facts = self._result_facts(candidate)
 
     def set_best(self, candidate: Dict[str, Any]) -> None:
         self.best = candidate
@@ -62,11 +78,7 @@ class LocalSearchState:
         if self.current_facts.results is results:
             self.best_facts = self.current_facts
         elif self.best_facts.results is not results:
-            self.best_facts = LocalSearchResultFacts(
-                results,
-                due_batches=self.due_batches,
-                finish_by_batch=candidate["metrics"]._finish_by_batch,
-            )
+            self.best_facts = self._result_facts(candidate)
 
     def improve_best(self, candidate: Dict[str, Any]) -> None:
         self.best = candidate

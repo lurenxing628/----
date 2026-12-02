@@ -110,7 +110,7 @@ def validate_process_facet_request(column, search, number, size):
         raise WorkbenchCommandRejected("invalid_input", "筛选值页码或条数不正确，每页最多200条。", 400)
 
 
-def process_facet_scope(query, column, search="", size=100):
+def process_facet_scope(query, column, search, size):
     """Bind facets to toolbar AND other columns, never the queried column itself; arguments are already validated."""
     filters = {key: value for key, value in query.column_filters.items() if key != column}
     scope = {"kind": "part", "query": query.query, "stage": query.stage,

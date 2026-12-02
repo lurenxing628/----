@@ -1,20 +1,43 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Callable, Dict, Optional, Tuple, TypeVar
 
-from core.infrastructure.backup import MIN_KEEP_BACKUPS
 from core.infrastructure.logging import safe_log
 from core.models.enums import YesNo
 from core.models.system_job_state import SystemJobState
-from core.services.system.maintenance.backup_task import maybe_run_auto_backup
-from core.services.system.maintenance.cleanup_task import maybe_run_auto_backup_cleanup, maybe_run_auto_log_cleanup
+from core.models.workbench_system import CONFIG_FIELDS
+from core.services.system.maintenance.backup_task import run_auto_backup
+from core.services.system.maintenance.cleanup_task import run_auto_backup_cleanup, run_auto_log_cleanup
 from core.services.system.maintenance.telemetry import parse_job_time
-from core.services.system.maintenance.throttle import MaintenanceThrottle
+from data.repositories.system_config_repo import SystemConfigRepository
 from data.repositories.system_job_state_repo import SystemJobStateRepository
 
-from .system_config_service import SystemConfigService
+from .system_config_service import (
+    AutoBackupCleanupConfig,
+    AutoBackupConfig,
+    AutoLogCleanupConfig,
+    SystemConfigService,
+)
+
+_ConfigT = TypeVar("_ConfigT", AutoBackupConfig, AutoBackupCleanupConfig, AutoLogCleanupConfig)
+
+
+@dataclass(frozen=True)
+class _MaintenancePlan:
+    now: datetime
+    backup_cfg_error: Optional[str]
+    backup_due: bool
+    backup_cleanup_cfg: Optional[AutoBackupCleanupConfig]
+    backup_cleanup_cfg_error: Optional[str]
+    backup_cleanup_due: bool
+    due_log_cleanup_cfg: Optional[AutoLogCleanupConfig]
+    log_cleanup_cfg_error: Optional[str]
+
+    @property
+    def any_due(self) -> bool:
+        return self.backup_due or self.backup_cleanup_due or self.due_log_cleanup_cfg is not None
 
 
 class SystemMaintenanceService:
@@ -27,18 +50,17 @@ class SystemMaintenanceService:
     - 分钟级自动清理操作日志（保留策略，避免过度清理）
 
     约束：
-    - 不另启维护线程，复用宿主已有的运行线程
-    - 轻量：加进程内节流，避免每个请求都做 DB 查询/文件扫描
+    - 不另启维护线程，复用宿主已有的运行线程（运行线程持有单调时钟节流）
+    - 锁外只做轻量到期初筛，真正执行前必须在排他维护窗内重读配置与作业状态做权威判定
     """
 
-    # 进程内节流：避免静态资源/频繁刷新导致重复检查
+    # 运行线程的单调时钟节流间隔：避免静态资源/频繁刷新导致重复检查
     CHECK_THROTTLE_SECONDS = 10
 
     # 清理限额（避免一次请求删太多）
     MAX_BACKUP_DELETE_PER_RUN = 200
     MAX_LOG_DELETE_PER_RUN = 2000
     MIN_KEEP_LOGS = 50  # 至少保留最近 N 条日志，避免过度清理
-    MIN_KEEP_BACKUPS = MIN_KEEP_BACKUPS  # 至少保留最新 N 份备份，keep_days 修剪不越过该保底（B01）
 
     JOB_AUTO_BACKUP = "auto_backup"
     JOB_AUTO_BACKUP_CLEANUP = "auto_backup_cleanup"
@@ -56,101 +78,171 @@ class SystemMaintenanceService:
         op_logger,
         admission_window,
     ) -> None:
-        if not MaintenanceThrottle.allow_run(cls.CHECK_THROTTLE_SECONDS):
+        job_repo = SystemJobStateRepository(conn, logger=logger)
+        pre_plan = cls._plan(conn, job_repo=job_repo, backup_keep_days_default=backup_keep_days_default, logger=logger)
+        if not pre_plan.any_due:
+            cls._log_config_errors(pre_plan, logger)
+            if pre_plan.backup_cfg_error is not None and pre_plan.backup_cleanup_cfg is not None:
+                cls._log_backup_cleanup_paused(logger)
             return
 
-        cfg_svc = SystemConfigService(conn, logger=logger)
-        cfg = cfg_svc.get_snapshot_readonly(backup_keep_days_default=int(backup_keep_days_default))
-        job_repo = SystemJobStateRepository(conn, logger=logger)
-        job_states = None
+        with admission_window():
+            # 维护窗内权威重读：确保配置保存返回 200 后，紧随进入维护窗的后台任务 100% 看到最新开关与策略。
+            plan = cls._plan(conn, job_repo=job_repo, backup_keep_days_default=backup_keep_days_default, logger=logger)
+            cls._execute_plan(
+                conn,
+                plan=plan,
+                job_repo=job_repo,
+                db_path=db_path,
+                backup_dir=backup_dir,
+                logger=logger,
+                op_logger=op_logger,
+            )
 
+    @classmethod
+    def _plan(
+        cls,
+        conn,
+        *,
+        job_repo: SystemJobStateRepository,
+        backup_keep_days_default: int,
+        logger,
+    ) -> _MaintenancePlan:
+        stored_config = SystemConfigRepository(conn, logger=logger).read_values(CONFIG_FIELDS)
         now = datetime.now()
-        with ExitStack() as ownership:
-            admitted = False
+        active_backup_cfg, backup_cfg_error = cls._parse_config(
+            lambda: SystemConfigService.parse_auto_backup(stored_config)
+        )
+        enabled_backup_cleanup_cfg, backup_cleanup_cfg_error = cls._parse_config(
+            lambda: SystemConfigService.parse_auto_backup_cleanup(
+                stored_config, backup_keep_days_default=backup_keep_days_default
+            )
+        )
+        active_backup_cleanup_cfg = enabled_backup_cleanup_cfg if backup_cfg_error is None else None
+        active_log_cleanup_cfg, log_cleanup_cfg_error = cls._parse_config(
+            lambda: SystemConfigService.parse_auto_log_cleanup(stored_config)
+        )
+        job_states: Dict[str, SystemJobState] = (
+            {item.job_key: item for item in job_repo.list_all()}
+            if (active_backup_cfg is not None or active_backup_cleanup_cfg is not None or active_log_cleanup_cfg is not None)
+            else {}
+        )
+        backup_due = active_backup_cfg is not None and cls._is_due(
+            job_states.get(cls.JOB_AUTO_BACKUP), now, active_backup_cfg.interval_minutes
+        )
+        backup_cleanup_due = active_backup_cleanup_cfg is not None and cls._is_due(
+            job_states.get(cls.JOB_AUTO_BACKUP_CLEANUP), now, active_backup_cleanup_cfg.interval_minutes
+        )
+        due_log_cleanup_cfg = (
+            active_log_cleanup_cfg
+            if active_log_cleanup_cfg is not None
+            and cls._is_due(job_states.get(cls.JOB_AUTO_LOG_CLEANUP), now, active_log_cleanup_cfg.interval_minutes)
+            else None
+        )
+        return _MaintenancePlan(
+            now=now,
+            backup_cfg_error=backup_cfg_error,
+            backup_due=backup_due,
+            backup_cleanup_cfg=enabled_backup_cleanup_cfg,
+            backup_cleanup_cfg_error=backup_cleanup_cfg_error,
+            backup_cleanup_due=backup_cleanup_due,
+            due_log_cleanup_cfg=due_log_cleanup_cfg,
+            log_cleanup_cfg_error=log_cleanup_cfg_error,
+        )
 
-            def is_due(repo: SystemJobStateRepository, job_key: str, current: datetime, interval_minutes: int) -> bool:
-                nonlocal admitted, job_states
-                if job_states is None:
-                    job_states = {item.job_key: item for item in repo.list_all()}
-                captured = cls._is_due(job_states.get(job_key), current, interval_minutes)
-                if captured and not admitted:
-                    ownership.enter_context(admission_window())
-                    admitted = True
-                return captured
+    @staticmethod
+    def _parse_config(parser: Callable[[], _ConfigT]) -> Tuple[Optional[_ConfigT], Optional[str]]:
+        try:
+            cfg = parser()
+        except ValueError as exc:
+            return None, str(exc)
+        return (cfg if cfg.enabled == YesNo.YES.value else None), None
 
-            # -------------------------
-            # 1) 自动备份
-            # -------------------------
-            auto_backup_failed_this_round = False
-            if cfg.auto_backup_enabled == YesNo.YES.value:
-                due, ok = maybe_run_auto_backup(
+    @staticmethod
+    def _log_config_errors(plan: _MaintenancePlan, logger) -> None:
+        if plan.backup_cfg_error is not None:
+            safe_log(logger, "error", f"自动备份配置无效，已跳过本轮自动备份并暂停本轮自动清理备份：{plan.backup_cfg_error}")
+        if plan.backup_cleanup_cfg_error is not None:
+            safe_log(logger, "error", f"自动清理备份配置无效，已跳过本轮自动清理备份：{plan.backup_cleanup_cfg_error}")
+        if plan.log_cleanup_cfg_error is not None:
+            safe_log(logger, "error", f"自动清理操作日志配置无效，已跳过本轮自动清理操作日志：{plan.log_cleanup_cfg_error}")
+
+    @staticmethod
+    def _log_backup_cleanup_paused(logger) -> None:
+        # B01(2)：当轮自动备份失败或配置无效无法核实备份状态时跳过本轮自动清理——
+        # 没有新的好备份落地时不修剪历史备份，避免『备份失败/配置损坏 + 清理照跑』把仅存的好备份删光。
+        # 不写 cleanup job_state，下一轮备份恢复正常后清理照常恢复执行。
+        safe_log(
+            logger,
+            "warning",
+            "本轮自动备份失败或配置无效，已跳过本轮自动清理备份（reason=auto_backup_failed_this_round，"
+            "原因见 auto_backup 的 error 日志与 OperationLogs）。",
+        )
+
+    @classmethod
+    def _execute_plan(
+        cls,
+        conn,
+        *,
+        plan: _MaintenancePlan,
+        job_repo: SystemJobStateRepository,
+        db_path: str,
+        backup_dir: str,
+        logger,
+        op_logger,
+    ) -> None:
+        cls._log_config_errors(plan, logger)
+
+        # 1) 自动备份
+        auto_backup_failed_this_round = plan.backup_cfg_error is not None
+        if plan.backup_due:
+            ok = run_auto_backup(
+                conn,
+                job_repo=job_repo,
+                now=plan.now,
+                db_path=db_path,
+                backup_dir=backup_dir,
+                job_key=cls.JOB_AUTO_BACKUP,
+                logger=logger,
+                op_logger=op_logger,
+            )
+            # 到期但备份失败时，保留现有好备份，阻止本轮清理。
+            auto_backup_failed_this_round = not ok
+
+        # 2) 自动清理备份（保留策略）
+        if plan.backup_cleanup_cfg is not None:
+            if auto_backup_failed_this_round:
+                cls._log_backup_cleanup_paused(logger)
+            elif plan.backup_cleanup_due:
+                run_auto_backup_cleanup(
                     conn,
                     job_repo=job_repo,
-                    now=now,
-                    interval_minutes=int(cfg.auto_backup_interval_minutes),
-                    db_path=db_path,
+                    now=plan.now,
                     backup_dir=backup_dir,
-                    job_key=cls.JOB_AUTO_BACKUP,
+                    keep_days=plan.backup_cleanup_cfg.keep_days,
+                    max_backup_delete_per_run=cls.MAX_BACKUP_DELETE_PER_RUN,
+                    job_key=cls.JOB_AUTO_BACKUP_CLEANUP,
                     logger=logger,
                     op_logger=op_logger,
-                    is_due_fn=is_due,
                 )
-                # 到期但备份失败时，保留现有好备份，阻止本轮清理。
-                auto_backup_failed_this_round = due and not ok
 
-            # -------------------------
-            # 2) 自动清理备份（保留策略）
-            # -------------------------
-            if cfg.auto_backup_cleanup_enabled == YesNo.YES.value:
-                if auto_backup_failed_this_round:
-                    # B01(2)：当轮自动备份失败时跳过本轮自动清理——没有新的好备份落地时
-                    # 不修剪历史备份，避免『备份失败 + 清理照跑』把仅存的好备份删光。
-                    # 不写 cleanup job_state，下一轮备份成功后清理照常恢复执行。
-                    safe_log(
-                        logger,
-                        "warning",
-                        "本轮自动备份失败，已跳过本轮自动清理备份（reason=auto_backup_failed_this_round，"
-                        "失败原因见 auto_backup 的 error 日志与 OperationLogs）。",
-                    )
-                else:
-                    maybe_run_auto_backup_cleanup(
-                        conn,
-                        job_repo=job_repo,
-                        now=now,
-                        interval_minutes=int(cfg.auto_backup_cleanup_interval_minutes),
-                        backup_dir=backup_dir,
-                        keep_days=int(cfg.auto_backup_keep_days),
-                        max_backup_delete_per_run=int(cls.MAX_BACKUP_DELETE_PER_RUN),
-                        job_key=cls.JOB_AUTO_BACKUP_CLEANUP,
-                        logger=logger,
-                        op_logger=op_logger,
-                        is_due_fn=is_due,
-                        min_keep_backups=int(cls.MIN_KEEP_BACKUPS),
-                    )
+        # 3) 自动清理操作日志（保留策略）
+        if plan.due_log_cleanup_cfg is not None:
+            run_auto_log_cleanup(
+                conn,
+                job_repo=job_repo,
+                now=plan.now,
+                keep_days=plan.due_log_cleanup_cfg.keep_days,
+                min_keep_logs=cls.MIN_KEEP_LOGS,
+                max_log_delete_per_run=cls.MAX_LOG_DELETE_PER_RUN,
+                job_key=cls.JOB_AUTO_LOG_CLEANUP,
+                logger=logger,
+                op_logger=op_logger,
+            )
 
-            # -------------------------
-            # 3) 自动清理操作日志（保留策略）
-            # -------------------------
-            if cfg.auto_log_cleanup_enabled == YesNo.YES.value:
-                maybe_run_auto_log_cleanup(
-                    conn,
-                    job_repo=job_repo,
-                    now=now,
-                    interval_minutes=int(cfg.auto_log_cleanup_interval_minutes),
-                    keep_days=int(cfg.auto_log_cleanup_keep_days),
-                    min_keep_logs=int(cls.MIN_KEEP_LOGS),
-                    max_log_delete_per_run=int(cls.MAX_LOG_DELETE_PER_RUN),
-                    job_key=cls.JOB_AUTO_LOG_CLEANUP,
-                    logger=logger,
-                    op_logger=op_logger,
-                    is_due_fn=is_due,
-                )
-    # -------------------------
-    # 内部辅助方法
-    # -------------------------
     @classmethod
     def _is_due(cls, st: Optional[SystemJobState], now: datetime, interval_minutes: int) -> bool:
         last_run = parse_job_time(st.last_run_time if st else None).value
         if last_run is None:
             return True
-        return now - last_run >= timedelta(minutes=int(interval_minutes))
+        return now - last_run >= timedelta(minutes=interval_minutes)

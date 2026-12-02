@@ -34,13 +34,45 @@ function compactDateTime(value, { year = true } = {}) {
   return empty(value) || year ? text : text.slice(5);
 }
 
-function compactRange(start, end) {
-  const first = dateTime(start), last = dateTime(end);
-  if (empty(start) || empty(end)) return first + ' 至 ' + last;
+function dateTimeWithTitle(value) {
+  if (empty(value)) return { text: unknown, title: unknown };
+  const p = parts(value, false);
+  const text = p[1] + '-' + p[2] + '-' + p[3] + ' ' + p[4] + ':' + p[5];
+  const fraction = p[7] && /[1-9]/.test(p[7]) ? '.' + p[7] : '';
+  return { text, title: text + ':' + (p[6] || '00') + fraction };
+}
+
+function compactRangeFromExact(start, end, exactFirst, exactLast) {
+  if (empty(start) || empty(end)) {
+    return (empty(start) ? unknown : exactFirst.slice(0, 16)) + ' 至 ' + (empty(end) ? unknown : exactLast.slice(0, 16));
+  }
+  let first = exactFirst.slice(0, 16), last = exactLast.slice(0, 16);
+  if (first === last && exactFirst !== exactLast) { first = exactFirst; last = exactLast; }
   const sameYear = first.slice(0, 4) === last.slice(0, 4);
   const sameDate = first.slice(0, 10) === last.slice(0, 10);
-  return (sameYear ? first.slice(5) : first) + ' 至 ' +
-    (sameDate ? last.slice(11) : sameYear ? last.slice(5) : last);
+  return (sameYear ? first.slice(5) : first) + ' 至 ' + (sameDate ? last.slice(11) : sameYear ? last.slice(5) : last);
+}
+
+function rangeParts(start, end) {
+  const startExact = dateTime(start, { seconds: true, fractions: true });
+  const endExact = !empty(start) && start === end ? startExact : dateTime(end, { seconds: true, fractions: true });
+  return {
+    startExact,
+    endExact,
+    text: compactRangeFromExact(start, end, startExact, endExact),
+    title: startExact + ' 至 ' + endExact,
+  };
+}
+
+function compactRange(start, end) {
+  const exactFirst = dateTime(start, { seconds: true, fractions: true });
+  const exactLast = !empty(start) && start === end ? exactFirst : dateTime(end, { seconds: true, fractions: true });
+  return compactRangeFromExact(start, end, exactFirst, exactLast);
+}
+
+function rangeWithTitle(start, end) {
+  const { text, title } = rangeParts(start, end);
+  return { text, title };
 }
 
 function date(value) {
@@ -122,6 +154,25 @@ function hours(value, options) {
   return formatNumber(value, parsed) + HOURS_UNIT;
 }
 
-const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, compactRange, date, instant, number, integerText, percent, hours });
-export { dateTime, compactDateTime, compactRange, date, instant, number, integerText, percent, hours, WorkbenchFormat };
+// 当前报工的一项（现场当前与已撤销报工、撤销确认、报表报工记录、校准当前报工、实际甘特色块共用）：用户没填
+// （库里的空值、空串，或没有资源名称）写“未填写”，其余交 formatKnown；零与原文保真，单位由 formatKnown 在有值时拼。
+function currentReportValue(value, formatKnown = String) { return empty(value) ? '未填写' : formatKnown(value); }
+
+// 报工更正前后的一项，与报工导出 core/services/workbench/report/exports.py::_revision_value 同字：时刻写空格写法并保留秒，
+// 数量、有效工时写原精度、不带单位，没有值写“未知”，其余一项（备注）原样，空串也原样。
+const REVISION_TIMES = new Set(['actual_start', 'actual_end']);
+const REVISION_NUMBERS = new Set(['completed_quantity', 'effective_processing_hours']);
+function reportRevisionValue(key, value) {
+  if (value === null) return unknown;
+  if (REVISION_TIMES.has(key)) return dateTime(value, { seconds: true });
+  if (REVISION_NUMBERS.has(key)) return number(value, { exact: true });
+  return value;
+}
+
+// 已是中文的消息列表写成一格，与导出 core/services/workbench/facts/export_cells.py::messages_text 同字：
+// 用“；”连接；核过没有缺项写“无”。
+function issueText(messages) { return messages.length ? messages.join('；') : '无'; }
+
+const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, currentReportValue, reportRevisionValue, issueText });
+export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, currentReportValue, reportRevisionValue, issueText, WorkbenchFormat };
 export default WorkbenchFormat;

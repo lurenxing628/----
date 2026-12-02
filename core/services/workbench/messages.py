@@ -1,8 +1,7 @@
-"""工作台面向用户的提示模板与统一用词。
+"""工作台面向用户的提示模板、统一用词与本地时间换算。
 
 词表决策：.codestable/compound/2026-09-13-decision-ui-copy-glossary.md。
-前端对应 frontend/workbench/app/WorkbenchTerms.js，两边句式保持一致：
-结果未知这一族提示只从这里取，各服务不再自己写。
+前端对应 frontend/workbench/app/WorkbenchTerms.js，两边句式保持一致。
 """
 import re
 from datetime import datetime, timedelta, timezone
@@ -12,14 +11,6 @@ BEIJING = timezone(timedelta(hours=8))
 STALE = "数据已更新，请刷新后重试。刚才的选择已保留。"
 UNAVAILABLE = "此功能尚未开通。"
 FAILURE = "操作没有完成。请刷新重试；仍不行请联系维护人员，并告知下方编号。"
-
-
-def pending(action: str) -> str:
-    return f"上次{action}的结果还没查到，可能已经生效。请点「查询结果」，不要重复提交。"
-
-
-def unknown(action: str) -> str:
-    return f"{action}结果不确定，可能已经生效。请刷新后核对，不要重复提交。"
 
 
 def stored_utc_text(value: str) -> str:

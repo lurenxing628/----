@@ -2,23 +2,22 @@
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, Dict, Optional, Sequence, cast
+from typing import Any, Dict, Optional, Sequence, Tuple, cast
 
-from core.models.workbench_run_candidate import reference
 from core.models.workbench_run_receipt import PersistedReceipt, RunReceipt
 
 from .candidate_effort import candidate_operation_effort_projection
 from .candidate_facts import GenerationFacts
-from .candidate_projection import completed_dispositions, validate_manifest
+from .candidate_projection import completed_dispositions, validate_manifest, validate_single_candidate_receipt
 from .candidate_tasks import (
     ValidatedCandidateTasks,
     project_validated_tasks,
     unplanned_projection,
     validate_candidate_tasks,
 )
-from .candidate_values import corrupt
 from .decision_metrics import admission_operation_refs
 from .gantt_graph import candidate_gantt_graph
+from .plan_closeout import closed_out_disposition_ids
 
 
 def candidate_snapshot_identity(run_ref, candidate_ref):
@@ -29,12 +28,14 @@ def candidate_snapshot_identity(run_ref, candidate_ref):
 @dataclass(frozen=True)
 class SavedRun:
     """One run's saved archive as this snapshot read it: its head, its receipt (None while the run is queued or
-    running) bound to the run's candidate list, its capture and the capture's generation facts."""
+    running) bound to the run's candidate list, its capture and the capture's generation facts. Dispositions load
+    on demand from ``WorkbenchRunJobs.dispositions_json``."""
 
     run: Dict[str, Any]
     receipt: Optional[RunReceipt]
     capture: Dict[str, Any]
     facts: GenerationFacts
+    _store: Any = field(repr=False, compare=False)
 
     @property
     def persisted(self) -> PersistedReceipt:
@@ -43,10 +44,22 @@ class SavedRun:
 
     @cached_property
     def disposition(self) -> Dict[str, Dict[str, Any]]:
-        """The dispositions saved with the run's candidate results, covering its admitted operations; only a run
-        that saved results has them."""
-        return completed_dispositions(self.persisted.dispositions,
-                                      expected_refs=admission_operation_refs(self.facts, self.capture["input"]))
+        """The run's admitted operation dispositions from ``WorkbenchRunJobs.dispositions_json``, covering its
+        admitted operations."""
+        return completed_dispositions(
+            self._store.dispositions(self.run["run_ref"]),
+            expected_refs=admission_operation_refs(self.facts, self.capture["input"].settings),
+        )
+
+    @cached_property
+    def closed_out_op_ids(self):
+        return closed_out_disposition_ids(
+            self.disposition.values(),
+            self.capture["input"].dates.start,
+            operations=self.facts.tables["BatchOperations"].values(),
+            context_verdicts=self.facts.context_verdicts,
+            batches_by_id=self.facts.tables["Batches"],
+        )[1]
 
 
 def load_saved_run(store, run, catalog: Sequence[Dict[str, Any]]) -> SavedRun:
@@ -55,7 +68,20 @@ def load_saved_run(store, run, catalog: Sequence[Dict[str, Any]]) -> SavedRun:
     receipt = store.receipt(run)
     validate_manifest(catalog, receipt)
     capture = store.capture(run["run_ref"])
-    return SavedRun(run, receipt, capture, store.generation_facts(capture))
+    return SavedRun(run, receipt, capture, store.generation_facts(capture), store)
+
+
+def load_saved_candidate(store, candidate_ref: str, *, run_ref: str) -> Tuple[SavedRun, Dict[str, Any]]:
+    """Load one run's saved archive and one verified candidate record inside it without scanning sibling artifacts.
+
+    ``run_ref`` is the run the candidate's own relation row names (``CandidateStore.candidate_run``), read by the
+    caller from the same row ``store.candidate`` reads."""
+    run = store.run(run_ref)
+    receipt = store.receipt(run)
+    candidate = store.candidate(candidate_ref)
+    validate_single_candidate_receipt(candidate, receipt)
+    capture = store.capture(run_ref)
+    return SavedRun(run, receipt, capture, store.generation_facts(capture), store), candidate
 
 
 @dataclass(frozen=True)
@@ -70,22 +96,21 @@ class CandidateReadSource:
     scheduled_op_ids: set
     task_intervals: dict
     prepared_tasks: dict
+    _saved_run: SavedRun = field(repr=False, compare=False)
     _task_by_row_ref: dict = field(default_factory=dict, repr=False)
-    _unplanned_by_ref: dict = field(default_factory=dict, repr=False)
 
     @classmethod
-    def of(cls, run: SavedRun, candidate, tasks: ValidatedCandidateTasks, projected=()) -> "CandidateReadSource":
-        """A candidate of a run already read in this snapshot. ``projected`` are task views the caller already
-        projected from these validated rows; they seed the source's own projections."""
+    def of(cls, run: SavedRun, candidate, tasks: ValidatedCandidateTasks) -> "CandidateReadSource":
+        """A candidate of a run already read in this snapshot."""
         return cls(
             run.run, candidate, run.disposition, run.capture, run.facts, run.persisted,
             tasks.raw_tasks, tasks.scheduled_op_ids, tasks.task_intervals, tasks.prepared_tasks,
-            _task_by_row_ref={task["row_ref"]: task for task in projected},
+            run,
         )
 
     @property
-    def snapshot_identity(self):
-        return candidate_snapshot_identity(self.run["run_ref"], self.candidate["candidate_ref"])
+    def closed_out_op_ids(self):
+        return self._saved_run.closed_out_op_ids
 
     @cached_property
     def tasks(self):
@@ -93,7 +118,12 @@ class CandidateReadSource:
 
     @cached_property
     def unplanned(self):
-        return self.project_unplanned(self.disposition)
+        return unplanned_projection(
+            self.disposition,
+            self.facts,
+            closed_out_ids=self.closed_out_op_ids,
+            scheduled_op_ids=self.scheduled_op_ids,
+        )
 
     def project_tasks(self, rows):
         missing = [row for row in rows if row["row_ref"] not in self._task_by_row_ref]
@@ -104,19 +134,18 @@ class CandidateReadSource:
                 self._task_by_row_ref[task["row_ref"]] = task
         return [self._task_by_row_ref[row["row_ref"]] for row in rows]
 
-    def project_unplanned(self, disposition):
-        missing = {ref: row for ref, row in disposition.items() if ref not in self._unplanned_by_ref}
-        if missing:
-            for item in unplanned_projection(missing, self.raw_tasks, self.facts):
-                self._unplanned_by_ref[item["operation_ref"]] = item
-            for ref in missing:
-                self._unplanned_by_ref.setdefault(ref, None)
-        return [
-            item
-            for ref in disposition
-            for item in (self._unplanned_by_ref[ref],)
-            if item is not None
-        ]
+    def project_unplanned_for_batch(self, batch_ref):
+        batch_disposition = {
+            ref: row
+            for ref, row in self.disposition.items()
+            if self.facts.operation_batch_ref(ref) == batch_ref
+        }
+        return unplanned_projection(
+            batch_disposition,
+            self.facts,
+            closed_out_ids=self.closed_out_op_ids,
+            scheduled_op_ids=self.scheduled_op_ids,
+        )
 
     @cached_property
     def gantt_graph(self):
@@ -139,12 +168,9 @@ class CandidateReadSource:
 
 
 def read_candidate_source(store, candidate_ref) -> CandidateReadSource:
-    """Load one candidate's source on its own: its run, the run's candidates and the candidate's saved tasks."""
-    reference(candidate_ref)
+    """Load one candidate's source on its own: its run, lightweight candidate manifest, the target candidate's
+    artifact and its saved tasks (without decoding sibling candidates' artifacts). ``candidate_ref`` is an admitted
+    external reference (``workbench_trial.create_input``)."""
     run_ref = store.candidate_run(candidate_ref)
-    run, catalog = store.run(run_ref), store.candidates(run_ref)
-    saved = load_saved_run(store, run, catalog)
-    candidate = next((row for row in catalog if row["candidate_ref"] == candidate_ref), None)
-    if candidate is None:
-        corrupt()
+    saved, candidate = load_saved_candidate(store, candidate_ref, run_ref=run_ref)
     return CandidateReadSource.of(saved, candidate, validate_candidate_tasks(store, candidate, saved.facts))

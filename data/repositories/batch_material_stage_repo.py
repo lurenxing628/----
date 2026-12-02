@@ -4,10 +4,6 @@ from .base_repo import BaseRepository
 
 
 class BatchMaterialStageRepository(BaseRepository):
-    def review(self, requirement_id, batch_quantity):
-        self.execute("INSERT INTO BatchMaterialReviews(requirement_id,batch_quantity) VALUES(?,?) ON CONFLICT(requirement_id) DO UPDATE SET batch_quantity=excluded.batch_quantity",
-                     (requirement_id, batch_quantity))
-
     def replace_operation(self, requirement_id, operation_id):
         self.execute("DELETE FROM BatchMaterialStages WHERE requirement_id=?", (requirement_id,))
         if operation_id is not None:

@@ -1,26 +1,20 @@
 import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
 import P from './ProcessContract.js';
 import APSProcessAPI from './ProcessAPI.js';
 import APSResourceAPI from './resource-api.js';
 import { useQuery } from './shared/session/query.js';
+import { rejectSent } from './shared/session/command-session.js';
+import { usePublishedPreview } from './shared/session/preview-session.js';
 import E from './ProcessStageEditor.jsx';
 import D from './ProcessRouteDraft.js';
 import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Feedback } from './ResourceForms.jsx';
-import { failure } from './shared/contract/kit.js';
+import { failure, isBlankPySpace } from './shared/contract/kit.js';
 
 // The op_type page caps at 200 rows (core/models/workbench_resource_query.py), so a single read is the whole candidate list it can offer.
 const OP_TYPE_PAGE_SIZE = 200;
-// 依据可能是结构化的：数组按行列出，对应关系按「名：值」逐项列出，不把 JSON 直接上屏；原文折叠进编号区备查。
-const basisText = item => item === null || item === undefined ? '未填写' : typeof item === 'object' ? JSON.stringify(item) : String(item);
-function BasisRows({ value }) {
-  const rows = Array.isArray(value) ? value.map(basisText) : Object.keys(value).map(key => key + '：' + basisText(value[key]));
-  return <>{rows.length ? rows.map((row, index) => <div key={index}>{row}</div>) : <span className="muted">未填写</span>}
-    <WorkbenchReference label="依据原文" entries={{ '依据原文': value }} /></>;
-}
 function Preview({ result }) {
   const d = result.data, paging = E.usePage(d.operations);
   return <section data-process-preview>
@@ -35,7 +29,7 @@ function Preview({ result }) {
       <thead><tr><th scope="col" style={{ width: 90 }}>工序号</th><th scope="col" style={{ width: 160 }}>工种</th><th scope="col" style={{ width: 110 }}>建议归属</th><th scope="col" style={{ width: 150 }}>供应商</th><th scope="col" style={{ width: 130 }}>周期（天）</th><th scope="col">依据 / 问题</th></tr></thead>
       <tbody>{paging.rows.map((row, index) => <tr key={index}><td>{row.sequence}</td><td>{row.op_type_name}<div className="muted">{row.op_type_ref === null ? '未识别' : '已识别'}</div></td>
         <td>{P.sourceLabel(row.source_suggestion)}</td><td>{row.supplier_label === null ? '未选' : row.supplier_label}</td><td>{P.valueText(row.external_days)}</td>
-        <td>{typeof row.basis === 'string' ? row.basis : <BasisRows value={row.basis} />}<Issues issues={row.issues} /></td></tr>)}</tbody>
+        <td>{row.basis}<Issues issues={row.issues} /></td></tr>)}</tbody>
     </table></div><E.Pager paging={paging} />
   </section>;
 }
@@ -43,151 +37,261 @@ function Preview({ result }) {
 // a route without operations shows its saved route text and one blank row.
 const openingText = (data, rows) => rows.length ? D.serialize(rows) : data.fields.route_raw === null ? '' : data.fields.route_raw;
 const openingRows = rows => rows.length ? rows : [{ seq: '', op_type_name: '' }];
-function ProcessRouteEntry({ result, command, onClose, onDirty, refreshState = {}, onRefresh, active = true, disabled = false }) {
-  const [context, setContext] = React.useState(result);
+// context 是路线草稿依据的那次详情读取；basis 是 ProcessDetail 持有的这道零件的权威详情读取，现值与 context 不同、且到达时决定留待核对，就是待核对。
+// 路线预检与解析消费读快照票，确认消费预检签出的票。
+function ProcessRouteEntry({ basis, command, guardOwner, onClose, onDirty, onReloadPart, reloadingPart, refreshState, onRefresh, active, disabled, subjectRetired }) {
+  const [context, setContext] = React.useState(basis.current);
+  const current = basis.current, loadFailed = basis.loadFailed;
+  const retired = Boolean(subjectRetired);
   const entity = context.data, sequence = React.useRef(0), request = React.useRef(null);
   const initialRows = React.useRef(null);
   if (initialRows.current === null) initialRows.current = D.fromEntity(entity);
   const [mode, setMode] = React.useState('text'), [routeRaw, setRouteRaw] = React.useState(() => openingText(entity, initialRows.current));
   const [rows, setRows] = React.useState(() => openingRows(initialRows.current).map(row => ({ ...row, key: ++sequence.current })));
-  const draftText = mode === 'text' ? routeRaw : D.serialize(rows), baselineDraft = React.useRef(draftText);
-  React.useLayoutEffect(() => { onDirty('route', draftText !== baselineDraft.current); }, [draftText, onDirty]);
-  const [state, setState] = React.useState({ busy: false, result: null, error: null });
-  const [discarded, setDiscarded] = React.useState([]), [review, setReview] = React.useState(null);
+  const draftText = mode === 'text' ? routeRaw : D.serialize(rows), baselineDraft = React.useRef(openingText(entity, initialRows.current));
+  React.useLayoutEffect(() => { onDirty('route', !retired && draftText !== baselineDraft.current); }, [draftText, context, retired, onDirty]);
+  // 确认保存送出的是路线预检签出的写票；确认被拒或重检被服务端明确拒绝即撤下（规则见 preview-session.js）。
+  const preview = usePublishedPreview({
+    intent: command,
+    guardOwner,
+    getSubject: () => (active ? entity.ref : null),
+    tokenOf: value => value.response.data.write_context.write_token
+  });
+  const [localBusy, setLocalBusy] = React.useState(false);
+  const [localError, setLocalError] = React.useState(null);
+  const [parseResult, setParseResult] = React.useState(null);
+  const [refreshed, setRefreshed] = React.useState(false);
+  const [discarded, setDiscarded] = React.useState([]);
+  // 宿主发布的新读取只在到达时决定一次（见下方 effect），checked 记下决定留待核对的那份；自动接纳的读取不挂核对、不算差异。
+  const [checked, setChecked] = React.useState(null);
+  const review = current !== context && current === checked ? current : null;
   const [mergeReview, setMergeReview] = React.useState(null), [mergeChoices, setMergeChoices] = React.useState({});
-  const paging = E.usePage(rows), locked = command.locked || command.phase === 'done';
-  const blocked = disabled || locked;
+  const published = preview.value;
+  const previewResult = (published && published.response) || parseResult;
+  const shownError = localError || preview.error;
+  const paging = E.usePage(rows), done = command.phase === 'done';
+  const busy = preview.loading || localBusy || Boolean(reloadingPart) || Boolean(refreshState.loading) || Boolean(command.refreshing);
+  const closeLocked = command.busy || busy;
+  const blocked = disabled || command.busy || done, editLocked = blocked || retired || Boolean(command.unconfirmed);
+  const stale = !command.ledger.usable(context, context.meta.snapshot_ref);
   // Read the op_type catalog once on entry so the row inputs can suggest real names. Free text stays allowed and
   // the server route preflight remains the only authority on what is recognized.
   const opTypeListId = React.useId();
-  const opTypes = useQuery(signal => APSResourceAPI.forNamespace('resources').choices('op_type', { query: '', page: 1, size: OP_TYPE_PAGE_SIZE }, signal),
-    []);
+  const opTypes = useQuery(signal => APSResourceAPI.forNamespace('resources').list('op_type', { query: '', page: 1, size: OP_TYPE_PAGE_SIZE }, signal),
+    [], { enabled: mode === 'rows' });
   const opTypeNames = React.useMemo(() => opTypes.result ? Array.from(new Set(opTypes.result.data.entities.map(item => item.label).filter(Boolean))) : [],
     [opTypes.result]);
   function abort() { if (request.current) request.current.abort(); request.current = null; }
   React.useEffect(() => () => abort(), []);
-  React.useEffect(() => { invalidate(); }, [result, disabled, active, command.error]);
-  React.useEffect(() => {
-    if (result !== context) {
-      if (!active && draftText === baselineDraft.current && !state.result && !state.error) acceptFresh(result);
-      else { setReview(result); setMergeReview(null); setMergeChoices({}); }
-    }
-  }, [result]);
-  function invalidate() { abort(); setState({ busy: false, result: null, error: null }); setDiscarded([]); }
+  React.useEffect(() => { if (!command.unconfirmed) invalidate(); }, [disabled, active]);
+  // 别处发布的新读取到达：窗口收起、草稿未动、没有预检/解析/错误、依据未被判过期时直接接纳；
+  // 否则记成待核对，撤下建在旧读取上的预检与合并，等用户核对。本窗刷新来的读取随发布就记成待核对（reloadDetail），不经这里。
+  React.useLayoutEffect(() => {
+    if (current === context || current === checked) return;
+    if (!active && !command.unconfirmed && !stale && draftText === baselineDraft.current && !published && !parseResult && !shownError) { acceptFresh(current); return; }
+    setChecked(current);
+    if (!command.unconfirmed) invalidate();
+    setMergeReview(null); setMergeChoices({});
+  }, [current]);
+  function invalidate() {
+    abort();
+    preview.clear();
+    setLocalBusy(false);
+    setLocalError(null);
+    setParseResult(null);
+    setRefreshed(false);
+    setDiscarded([]);
+  }
   function edited() { invalidate(); setMergeReview(null); setMergeChoices({}); }
-  function close() { abort(); onClose(); }
+  function recordError(error) {
+    setLocalBusy(false);
+    setParseResult(null);
+    setLocalError(error);
+  }
+  async function close() {
+    if (closeLocked) return;
+    if (done) {
+      abort();
+      preview.cancel();
+      command.reset();
+      onClose({ resetDone: true });
+      return;
+    }
+    if (command.unconfirmed) {
+      if (!await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
+      command.abandon();
+    }
+    abort();
+    preview.cancel();
+    onClose();
+  }
   function changeRow(key, patch) { edited(); setRows(current => current.map(row => row.key === key ? { ...row, ...patch } : row)); }
   async function parsedDraft(snapshot) {
     const controller = new AbortController(); request.current = controller;
     try {
-      const body = P.previewBody('text', mode === 'rows' ? D.serialize(rows) : routeRaw, rows, snapshot);
-      const response = P.preview(await APSProcessAPI.routePreview(entity.ref, body, controller.signal), entity.ref, body);
+      const body = P.previewBody(mode, routeRaw, rows, snapshot);
+      const response = await APSProcessAPI.routePreview(entity.ref, body, controller.signal);
       if (controller.signal.aborted || request.current !== controller) return null;
-      const syntaxInvalid = !response.data.operations.length || response.data.diagnostics.some(row => row.severity === 'error' && !['legacy_sequence_invalid'].includes(row.code));
-      if (syntaxInvalid) { setState({ busy: false, result: response, error: failure('当前输入还不能准确识别，已保留原输入。请按路线预检提示修正后再继续。') }); return null; }
+      const syntaxInvalid = !response.data.operations.length || response.data.diagnostics.some(row => row.severity === 'error');
+      if (syntaxInvalid) {
+        setLocalBusy(false);
+        setParseResult(response);
+        setLocalError(failure('当前输入还不能准确识别，已保留原输入。请按路线预检提示修正后再继续。'));
+        return null;
+      }
       return response.data.operations.map(row => ({ seq: String(row.sequence), op_type_name: row.op_type_name }));
-    } catch (error) { if (!controller.signal.aborted) throw error; return null; }
+    } catch (error) {
+      if (controller.signal.aborted) return null;
+      rejectSent(command.ledger, snapshot, error);
+      throw error;
+    }
     finally { if (request.current === controller) request.current = null; }
   }
   async function switchMode(next) {
-    if (next === mode || blocked || review || state.busy) return;
-    if (!(mode === 'rows' ? D.serialize(rows) : routeRaw).trim()) {
+    if (next === mode || editLocked || review || loadFailed || stale || busy) return;
+    if (isBlankPySpace(draftText)) {
       invalidate(); setRows([{ key: ++sequence.current, seq: '', op_type_name: '' }]); setRouteRaw(''); setMode(next); return;
     }
-    invalidate(); setState({ busy: true, result: null, error: null });
+    invalidate(); setLocalBusy(true);
     try {
       const parsed = await parsedDraft(context.meta.snapshot_ref);
       if (!parsed) return;
       setRows(parsed.map(row => ({ ...row, key: ++sequence.current }))); setRouteRaw(D.serialize(parsed)); setMode(next);
-      setState({ busy: false, result: null, error: null });
-    } catch (error) { setState({ busy: false, result: null, error }); }
+      setLocalBusy(false); setLocalError(null); setParseResult(null);
+    } catch (error) { recordError(error); }
   }
   function acceptMerged(mergedRows) {
+    const target = review;
     const nextRows = mergedRows.map(row => ({ ...row, key: ++sequence.current })), text = D.serialize(mergedRows);
-    initialRows.current = D.fromEntity(review.data);
-    baselineDraft.current = D.serialize(initialRows.current);
-    setRows(nextRows); setRouteRaw(text); setContext(review); setReview(null); setMergeReview(null); setMergeChoices({}); invalidate();
+    const latest = D.fromEntity(target.data);
+    const advanced = E.advancedDetail(context, target) || stale;
+    initialRows.current = latest;
+    baselineDraft.current = openingText(target.data, latest);
+    setRows(nextRows); setRouteRaw(text); setContext(target); setMergeReview(null); setMergeChoices({}); invalidate();
+    const nextDraftText = mode === 'text' ? text : D.serialize(nextRows);
+    onDirty('route', !retired && nextDraftText !== baselineDraft.current);
+    if (advanced) command.clearRejection({ includeStale: true });
   }
   function acceptFresh(target = review) {
     const latest = D.fromEntity(target.data), text = openingText(target.data, latest), nextRows = openingRows(latest);
+    const advanced = E.advancedDetail(context, target) || stale;
     initialRows.current = latest;
-    baselineDraft.current = mode === 'text' ? text : D.serialize(nextRows);
-    setRows(nextRows.map(row => ({ ...row, key: ++sequence.current }))); setRouteRaw(text); setContext(target); setReview(null); setMergeReview(null); setMergeChoices({}); invalidate();
+    baselineDraft.current = text;
+    setRows(nextRows.map(row => ({ ...row, key: ++sequence.current }))); setRouteRaw(text); setContext(target); setMergeReview(null); setMergeChoices({}); invalidate();
+    const nextDraftText = mode === 'text' ? text : D.serialize(nextRows);
+    onDirty('route', !retired && nextDraftText !== baselineDraft.current);
+    if (advanced) command.clearRejection({ includeStale: true });
   }
   async function acceptLatest() {
-    if (blocked || state.busy) return;
-    if (mergeReview) { try { acceptMerged(D.resolve(mergeReview, mergeChoices)); } catch (error) { setState({ busy: false, result: null, error }); } return; }
+    if (blocked || retired || loadFailed || busy) return;
+    if (mergeReview) { try { acceptMerged(D.resolve(mergeReview, mergeChoices)); } catch (error) { recordError(error); } return; }
     // Nothing was typed or changed locally: there is no draft to merge, so take the latest route as is.
-    if (draftText === baselineDraft.current || !draftText.trim() && !initialRows.current.length) { acceptFresh(); return; }
-    abort(); setState({ busy: true, result: null, error: null });
+    if (draftText === baselineDraft.current || isBlankPySpace(draftText) && !initialRows.current.length) { acceptFresh(); return; }
+    abort(); preview.clear(); setLocalBusy(true); setLocalError(null); setParseResult(null);
     try {
       const parsed = await parsedDraft(review.meta.snapshot_ref);
       if (!parsed) return;
       const merged = D.merge(initialRows.current, parsed, D.fromEntity(review.data));
-      if (merged.conflicts.length) { setMergeReview(merged); setMergeChoices({}); setState({ busy: false, result: null, error: null }); }
+      if (merged.conflicts.length) { setMergeReview(merged); setMergeChoices({}); setLocalBusy(false); setLocalError(null); setParseResult(null); }
       else acceptMerged(merged.rows);
-    } catch (error) { setState({ busy: false, result: null, error }); }
+    } catch (error) { recordError(error); }
   }
   async function preflight() {
-    if (blocked || review || state.busy) return;
-    abort(); const controller = new AbortController(); request.current = controller;
-    setState({ busy: true, result: null, error: null });
-    try {
-      const body = P.previewBody(mode, routeRaw, rows, context.meta.snapshot_ref);
-      const response = P.preview(await APSProcessAPI.routePreview(entity.ref, body, controller.signal), entity.ref, body);
-      if (!controller.signal.aborted && request.current === controller) { const { snapshot_ref, ...route } = body; setState({ busy: false, result: response, route, error: null }); }
-    } catch (error) {
-      if (!controller.signal.aborted && request.current === controller) setState({ busy: false, result: null, error });
-    } finally { if (request.current === controller) request.current = null; }
+    if (blocked || retired || review || loadFailed || stale || busy) return;
+    const sent = context.meta.snapshot_ref;
+    await preview.run(
+      async signal => {
+        abort();
+        // 本页的解析结果与错误归这次读取；上一笔确认的反馈留到新预检发布时才结束。
+        setLocalError(null);
+        setParseResult(null);
+        const body = P.previewBody(mode, routeRaw, rows, sent);
+        const response = await APSProcessAPI.routePreview(entity.ref, body, signal);
+        const { snapshot_ref, ...route } = body;
+        return { response, route };
+      },
+      {
+        onCommit: () => {
+          setRefreshed(false);
+          setDiscarded([]);
+        },
+        onError: err => rejectSent(command.ledger, sent, err)
+      }
+    );
   }
   async function reloadDetail() {
-    if (blocked || state.busy) return;
-    abort(); const controller = new AbortController(); request.current = controller;
-    setState({ busy: true, result: null, error: null, reading: true });
-    try {
-      const fresh = P.detail(await APSProcessAPI.detail('part', entity.ref, controller.signal), entity.ref);
-      if (!controller.signal.aborted && request.current === controller) { setReview(fresh); setMergeReview(null); setMergeChoices({}); setState({ busy: false, result: null, error: null, refreshed: true }); }
-    } catch (error) {
-      if (!controller.signal.aborted && request.current === controller) setState({ busy: false, result: null, error });
-    } finally { if (request.current === controller) request.current = null; }
+    if (blocked || retired || busy) return;
+    let staged = null;
+    await preview.run(
+      async signal => {
+        abort();
+        staged = await onReloadPart(signal);
+        if (!staged) return undefined;
+        return null;
+      },
+      {
+        canCommit: () => staged.commit(),
+        onCommit: () => {
+          setChecked(staged.fresh);
+          setMergeReview(null);
+          setMergeChoices({});
+          setLocalError(null);
+          setParseResult(null);
+          setDiscarded([]);
+          setRefreshed(true);
+        }
+      }
+    );
   }
-  const affected = state.result ? state.result.data.affected_groups : [];
-  const saveReason = review ? '请先核对最新资料。' : !state.result || !state.result.data.can_confirm_route ? '请先完成当前路线预检。' :
-    !affected.every(row => discarded.includes(row.ref)) ? '请明确勾选解除所有受影响的外协组。' : C.blocked(state.result.data.write_context, 'process', 'route_confirm', state.result.meta.source);
+  const affected = published ? published.response.data.affected_groups : [];
+  const retiredReason = retired ? '当前零件已删除或不存在，请关闭窗口。' : '';
+  const preflightReason = retiredReason || (busy ? '正在读取最新资料。' : loadFailed ? '最新资料尚未刷新成功，请先再次刷新。' : review ? '请先核对最新资料。' : stale ? '零件资料已更新，请先点「刷新最新资料」并核对后再预检。' : '');
+  const saveReason = retiredReason || (busy ? '正在读取最新资料。' : loadFailed ? '最新资料尚未刷新成功，请先再次刷新。' : review ? '请先核对最新资料。' : stale ? '零件资料已更新，请先刷新最新资料并重新预检。' : !published || !published.response.data.can_confirm_route ? '请先完成当前路线预检。' :
+    !affected.every(row => discarded.includes(row.ref)) ? '请明确勾选解除所有受影响的外协组。' : '');
+  async function replayRoute() {
+    if (blocked || busy || !command.unconfirmed) return;
+    setLocalError(null);
+    preview.clearError();
+    await command.replay();
+  }
   async function save() {
-    if (blocked || saveReason) return;
-    await command.submit('process', 'route_confirm', entity.ref, state.result.data.write_context, { route: state.route, discard_group_refs: discarded });
+    if (command.unconfirmed && !blocked && !busy) { await replayRoute(); return; }
+    if (blocked || retired || busy || saveReason) return;
+    setLocalError(null);
+    preview.clearError();
+    await command.submit('process', 'route_confirm', entity.ref, published.response.data.write_context, { route: published.route, discard_group_refs: discarded });
   }
-  return <div className="process-route-entry"><Modal title={'录入工艺路线 · ' + entity.business_code} icon="chart-gantt" onClose={() => { if (!locked) close(); }} locked={locked} suspended={!active}
-    footer={<><Button onClick={close} disabled={locked}>取消</Button><Button icon="search" busy={state.busy} disabled={blocked || !!review} onClick={preflight}>预检路线</Button>
-      <Button icon="check" className="btn primary" disabled={blocked} reason={saveReason} onClick={save}>确认保存路线</Button></>}>
+  return <div className="process-route-entry"><Modal title={'录入工艺路线 · ' + entity.business_code} icon="chart-gantt" onClose={() => { if (!closeLocked) close(); }} locked={closeLocked} suspended={!active}
+    footer={<><Button onClick={close} disabled={closeLocked}>{done || retired ? '关闭' : '取消'}</Button><Button icon="search" busy={busy} disabled={blocked || retired || !!review || loadFailed || stale} reason={preflightReason} reasonDisplay="tooltip" onClick={preflight}>预检路线</Button>
+      <Button icon="check" className="btn primary" disabled={blocked || busy || (!command.unconfirmed && retired)} reason={command.unconfirmed ? '' : saveReason} onClick={save}>确认保存路线</Button></>}>
     <div className="modal-b scroll">
       <div className="seg re-mode" role="group" aria-label="路线录入模式" style={{ marginBottom: 16 }}>
-        {[['text', '整条录入'], ['rows', '逐行表格']].map(([value, label]) => <Button key={value} aria-pressed={mode === value} className={mode === value ? 'on' : ''} disabled={blocked || !!review || state.busy} onClick={() => switchMode(value)}>{label}</Button>)}
+        {[['text', '整条录入'], ['rows', '逐行表格']].map(([value, label]) => <Button key={value} aria-pressed={mode === value} className={mode === value ? 'on' : ''} disabled={editLocked || !!review || loadFailed || stale || busy} onClick={() => switchMode(value)}>{label}</Button>)}
       </div>
       <p className="muted">整条和逐行维护的是同一条路线。可直接填写“10: 车削；20: 热处理；30: 精磨”；原来的“10车削20热处理”也能识别。名称含数字或空格时，保留工序号后的冒号即可。</p>
-      {mode === 'text' ? <label className="field full">路线文字<textarea aria-label="路线文字" className="re-text" rows={5} value={routeRaw} disabled={blocked} onChange={event => { edited(); setRouteRaw(event.target.value); }} style={{ width: '100%', resize: 'vertical' }} /></label> : <>
+      {mode === 'text' ? <label className="field full">路线文字<textarea aria-label="路线文字" className="re-text" rows={5} value={routeRaw} disabled={editLocked} onChange={event => { edited(); setRouteRaw(event.target.value); }} style={{ width: '100%', resize: 'vertical' }} /></label> : <>
         {opTypeNames.length > 0 && <datalist id={opTypeListId}>{opTypeNames.map(name => <option key={name} value={name} />)}</datalist>}
         {opTypeNames.length > 0 && <p className="muted">工种输入会提示已登记的工种{opTypes.result.data.page.total > opTypeNames.length ? '，现有工种较多，只提示前 ' + opTypeNames.length + ' 个' : ''}；未登记的工种也可以直接输入。</p>}
         <div className="wb-table-frame wb-table-shell" data-sticky-head><table className="tbl wb-table wb-table--editable" aria-label="逐行路线录入" style={{ minWidth: 620, tableLayout: 'fixed' }}><caption className="wb-visually-hidden">{'逐行路线录入'}</caption>
           <thead><tr><th scope="col" style={{ width: 125 }}>工序号</th><th scope="col">工种</th><th scope="col" style={{ width: 140 }}>归属</th><th scope="col" style={{ width: 100 }}>操作</th></tr></thead><tbody>
-            {paging.rows.map((row, index) => <tr key={row.key}><td><input type="text" inputMode="numeric" aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工序号'} value={row.seq} disabled={blocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { seq: event.target.value })} /></td>
-              <td><input type="text" list={opTypeNames.length ? opTypeListId : undefined} aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工种'} value={row.op_type_name} disabled={blocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { op_type_name: event.target.value })} /></td>
-              <td className="muted">待预检</td><td><Button className="mini danger" icon="trash-2" aria-label={'删除第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行'} disabled={blocked} onClick={() => { edited(); setRows(current => current.filter(item => item.key !== row.key)); }}>删除</Button></td></tr>)}
+            {paging.rows.map((row, index) => <tr key={row.key}><td><input type="text" inputMode="numeric" aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工序号'} value={row.seq} disabled={editLocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { seq: event.target.value })} /></td>
+              <td><input type="text" list={opTypeNames.length ? opTypeListId : undefined} aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工种'} value={row.op_type_name} disabled={editLocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { op_type_name: event.target.value })} /></td>
+              <td className="muted">待预检</td><td><Button className="mini danger" icon="trash-2" aria-label={'删除第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行'} disabled={editLocked} onClick={() => { edited(); setRows(current => current.filter(item => item.key !== row.key)); }}>删除</Button></td></tr>)}
           </tbody></table></div>
-        <E.Pager paging={paging} disabled={blocked} /><Button icon="plus" disabled={blocked} onClick={() => { edited(); setRows(current => current.concat({ key: ++sequence.current, seq: '', op_type_name: '' })); paging.setNumber(Math.ceil((rows.length + 1) / paging.page.size)); }}>新增工序</Button>
+        <E.Pager paging={paging} disabled={blocked} /><Button icon="plus" disabled={editLocked} onClick={() => { edited(); setRows(current => current.concat({ key: ++sequence.current, seq: '', op_type_name: '' })); paging.setNumber(Math.ceil((rows.length + 1) / paging.page.size)); }}>新增工序</Button>
       </>}
-      {state.busy && <p role="status">{state.reading ? '正在刷新详情…' : '正在预检路线…'}</p>}<ErrorBox error={state.error} /><ErrorBox error={opTypes.error} />
-      {state.refreshed && <p role="status">已刷新详情，录入内容保留；请核对后重新预检。</p>}
-      {state.error && <Button icon="refresh-cw" disabled={blocked || !!review} onClick={preflight}>重试预检</Button>}
-      <Button icon="refresh-cw" disabled={blocked || state.busy} onClick={reloadDetail}>{WorkbenchTerms.refresh_latest}</Button>
-      {review && <E.Review before={context.data} after={review.data} disabled={blocked || state.busy} onAccept={acceptLatest} />}
+      {busy && <p role="status">{reloadingPart ? '正在刷新详情…' : '正在预检路线…'}</p>}<ErrorBox error={shownError} />{mode === 'rows' && <ErrorBox error={opTypes.error} />}
+      {refreshed && <p role="status">已刷新详情，录入内容保留；请核对后重新预检。</p>}
+      {shownError && !stale && !loadFailed && !retired && <Button icon="refresh-cw" disabled={blocked || !!review || busy} onClick={preflight}>重试预检</Button>}
+      <Button icon="refresh-cw" disabled={blocked || retired || busy} onClick={reloadDetail}>{WorkbenchTerms.refresh_latest}</Button>
+      {review && !retired && <E.Review before={context.data} after={review.data} disabled={blocked || busy || !basis.usable(review.meta.snapshot_ref)} onAccept={acceptLatest} />}
       {mergeReview && <section className="match-note is-block" role="alert"><p>以下工序同时被本次草稿和最新资料修改，请逐项选择后，再点“已核对，继续编辑”。其余工序会保留本地修改并采用最新资料。</p>
-        {mergeReview.conflicts.map(row => <fieldset key={row.seq}><legend>工序 {row.seq}</legend>{[['local', '保留我的修改'], ['latest', '采用最新资料']].map(([choice, label]) => <label key={choice} style={{ display: 'block' }}><input type="radio" name={'route-conflict-' + row.seq} checked={mergeChoices[row.seq] === choice} disabled={blocked} onChange={() => setMergeChoices(current => ({ ...current, [row.seq]: choice }))} />{label}：{row[choice] ? row[choice].op_type_name : '移除这道工序'}</label>)}</fieldset>)}</section>}
-      {state.result && <Preview result={state.result} />}
-      {state.result && <E.Groups title="受影响外协组" empty="本次预检未发现受影响外协组。" rows={affected} affected={affected.map(row => row.ref)} discarded={discarded} onDiscard={setDiscarded} disabled={blocked} />}
-      <Feedback command={command} />
-      <ErrorBox error={refreshState.error} />{refreshState.error && <Button icon="refresh-cw" onClick={onRefresh}>查询结果</Button>}
+        {mergeReview.conflicts.map(row => <fieldset key={row.seq}><legend>工序 {row.seq}</legend>{[['local', '保留我的修改'], ['latest', '采用最新资料']].map(([choice, label]) => <label key={choice} style={{ display: 'block' }}><input type="radio" name={'route-conflict-' + row.seq} checked={mergeChoices[row.seq] === choice} disabled={editLocked} onChange={() => setMergeChoices(current => ({ ...current, [row.seq]: choice }))} />{label}：{row[choice] ? row[choice].op_type_name : '移除这道工序'}</label>)}</fieldset>)}</section>}
+      {previewResult && <Preview result={previewResult} />}
+      {published && <E.Groups title="受影响外协组" empty="本次预检未发现受影响外协组。" rows={affected} affected={affected.map(row => row.ref)} discarded={discarded} onDiscard={setDiscarded} disabled={editLocked || busy} />}
+      <Feedback command={command} onReplay={replayRoute} />
+      {done && <p role="status">{refreshState.loading ? '保存已确认，正在刷新工艺详情…' : refreshState.done ? '保存已确认，工艺详情已刷新。' : refreshState.error ? '保存已确认，但刷新工艺详情失败。请重试或关闭此窗口。' : '保存已确认，等待刷新工艺详情。'}</p>}
+      <ErrorBox error={refreshState.error} />{refreshState.error && <Button icon="refresh-cw" disabled={closeLocked} onClick={onRefresh}>刷新详情</Button>}
     </div>
   </Modal></div>;
 }

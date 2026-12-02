@@ -48,34 +48,43 @@ class WorkbenchBatchBulkService:
             prepared.append((ref, batch, change))
         return prepared
 
-    def _prepare_copy_relations(self, facts, source_relations, changes):
-        bindings = {row["requirement_id"]: row["operation_id"] for row in facts["BatchMaterialStages"]}
-        requirements = {}
-        source_operations = []
+    @staticmethod
+    def _check_copy_stage_requirements(source_relations, changes):
         for _ref, batch, _change in changes:
-            batch_id = batch["batch_id"]
-            operations = source_relations[batch_id]["operations"]
-            operation_ids = {op["id"] for op in operations}
-            batch_requirements = []
-            for row in source_relations[batch_id]["materials"]:
-                operation_id = bindings.get(row["id"])
-                if operation_id is not None and operation_id not in operation_ids:
-                    raise WorkbenchCommandRejected("material_stage_invalid", "物料使用工序已失效或不属于本批，请重新选择。")
-                batch_requirements.append(dict(row, operation_id=operation_id))
-            requirements[batch_id] = batch_requirements
-            source_operations.extend(operations)
+            invalid_stage_reqs = source_relations[batch["batch_id"]]["invalid_stage_reqs"]
+            if invalid_stage_reqs:
+                problem = next(iter(invalid_stage_reqs.values()))
+                raise WorkbenchCommandRejected(problem.code, problem.message)
+
+    def _prepare_copy_write(self, facts, source_relations, changes):
+        self._check_copy_stage_requirements(source_relations, changes)
+        source_operations = [
+            op
+            for _ref, batch, _change in changes
+            for op in source_relations[batch["batch_id"]]["operations"]
+        ]
+        requirements = {
+            batch["batch_id"]: [
+                dict(row, operation_id=stage_by_req[row["id"]]["id"] if row["id"] in stage_by_req else None)
+                for row in relations["materials"]
+            ]
+            for _ref, batch, _change in changes
+            for relations in (source_relations[batch["batch_id"]],)
+            for stage_by_req in (relations["stage_by_req"],)
+        }
         writer = TemplateLineageWriter(self.conn)
-        prepared_rows = writer.prepare_instances(source_operations, facts=facts, complete_facts=True)
+        prepared_rows = writer.prepare_instances(source_operations, facts=facts)
         return writer, {op["id"]: ready for op, ready in zip(source_operations, prepared_rows)}, requirements
 
     def plan_normalized(self, scope: BatchFactScope, payload):
         facts = scope.load()
         preparation = self.domain.preparation(scope)
         prepared = self._prepare_changes(payload, preparation)
-        # 关系索引由 preparation 按需建一次（删除准备时已建好，修改和复制在这里首次建），投影直接复用同一份。
-        projection = BatchProjection(facts, preparation.relations)
+        # 关系索引由 preparation 按需建一次（删除准备时已建好，修改和复制在这里首次建），直接交给投影复用。
+        relations = preparation.relations
         if payload["action"] == "copy":
-            self._prepare_copy_relations(facts, projection.relations, prepared)
+            self._check_copy_stage_requirements(relations, prepared)
+        projection = BatchProjection(facts, relations)
         rows = []
         for ref, batch, change in prepared:
             before = projection.entity(batch)
@@ -90,7 +99,6 @@ class WorkbenchBatchBulkService:
             "action": payload["action"],
             "rows": rows,
             "count": len(rows),
-            "commit_policy": "atomic",
             "warnings": (
                 [{"code": "copied_materials_unconfirmed", "message": "复制时保留物料需求，到料量从 0 开始，齐套和齐套日期需要重新核对。"}]
                 if payload["action"] == "copy"
@@ -142,15 +150,14 @@ class WorkbenchBatchBulkService:
         return result
 
     def _copy(self, payload, facts, source_relations, changes):
-        writer, prepared, requirements = self._prepare_copy_relations(facts, source_relations, changes)
+        writer, prepared, requirements = self._prepare_copy_write(facts, source_relations, changes)
         applied = self.domain.apply_prepared_many([change for _ref, _batch, change in changes])
         outcomes = []
         for (ref, batch, change), result in zip(changes, applied):
             code = change.business_code
-            mapping = {
-                op["id"]: writer.copy_prepared_instance(code, prepared[op["id"]])
-                for op in source_relations[batch["batch_id"]]["operations"]
-            }
+            batch_ops = source_relations[batch["batch_id"]]["operations"]
+            copied_ids = writer.copy_prepared_instances(code, [prepared[op["id"]] for op in batch_ops])
+            mapping = {op["id"]: op_id for op, op_id in zip(batch_ops, copied_ids)}
             BatchMaterialRepository(self.conn).copy_requirements(
                 code, mapping, requirements=requirements[batch["batch_id"]]
             )
@@ -165,7 +172,6 @@ class WorkbenchBatchBulkService:
             {
                 "items": outcomes,
                 "count": len(outcomes),
-                "commit_policy": "atomic",
                 "action": payload["action"],
                 "deleted_refs": [],
             },

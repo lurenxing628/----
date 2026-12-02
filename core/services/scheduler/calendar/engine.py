@@ -2,30 +2,28 @@ from __future__ import annotations
 
 import heapq
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from fractions import Fraction
 from functools import lru_cache
-from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple, Union
 
-from core.algorithm_runtime.calendar_timing_memo import register_native_timing_calendar
 from core.algorithm_runtime.checkpoint_calendar import register_checkpoint_calendar
 from core.errors import BusinessError, ErrorCode, ValidationError
 from core.models.calendar import OperatorCalendar, WorkCalendar
 from core.models.calendar_periods import (
-    decode_periods,
-    encode_periods,
+    BUILTIN_DEFAULT_PERIOD_FACTS,
+    PeriodFacts,
+    decode_period_facts,
 )
 from core.models.enums import BatchPriority, CalendarDayType, YesNo
 
 from . import checkpoint_certificate
 from .day_policy import DayPolicy, priority_class
-from .defaults import default_periods_from_row, validate_default_periods
+from .defaults import validate_default_periods
 from .operator_shift import OperatorShiftCalendar
-from .period_offsets import offset_hours, period_offsets
 from .working_hours import WorkingHoursPrefix
 
-_DATE_LIMIT_MESSAGE = "已到可表示日期上限，没有后续可排产时间。"
 _NORMAL_PRIORITY = BatchPriority.NORMAL.value
 _ONE_MICROSECOND = timedelta(microseconds=1)
 _MICROSECONDS_PER_HOUR = 3_600_000_000
@@ -85,15 +83,18 @@ def overlay_overnight_tail_windows(
     return [(start, end, payload) for start, end, _, payload in result]
 
 
+PublicCalendarRow = Union[WorkCalendar, Mapping[str, Any]]
+
+
 @dataclass(frozen=True)
 class CalendarInputs:
     defaults: Optional[Sequence[Dict[str, Any]]] = ()
-    public_days: Optional[Sequence[Dict[str, Any]]] = ()
+    public_days: Optional[Collection[PublicCalendarRow]] = ()
     personal_days: Optional[Sequence[Dict[str, Any]]] = ()
     operator_profiles: Optional[Sequence[Dict[str, Any]]] = ()
     shift_profiles: Optional[Sequence[Dict[str, Any]]] = ()
     shift_patterns: Optional[Sequence[Dict[str, Any]]] = ()
-    decoded_periods: Optional[Mapping[str, List[Dict[str, Any]]]] = None
+    period_facts: Optional[Dict[str, PeriodFacts]] = None
 
 
 _EMPTY_CALENDAR_INPUTS = CalendarInputs()
@@ -124,34 +125,25 @@ class CalendarEngine:
     - 显式区分缺表（None）与空表（()），按 (operator_id, date) 惰性解析
     """
 
-    def __init__(self, inputs: CalendarInputs = _EMPTY_CALENDAR_INPUTS):
+    def _bind_state(
+        self,
+        *,
+        inputs: CalendarInputs,
+        global_rows: Mapping[str, Any],
+        operator_shift_calendar: OperatorShiftCalendar,
+        default_rows: Tuple[Dict[str, Any], ...],
+        personal_rows: Dict[Tuple[Any, str], Dict[str, Any]],
+        default_facts: Optional[PeriodFacts],
+        period_facts: Dict[str, PeriodFacts],
+    ) -> None:
         self._inputs = inputs
-        self.operator_shift_calendar = OperatorShiftCalendar(
-            operator_profiles=inputs.operator_profiles,
-            shift_profiles=inputs.shift_profiles,
-            shift_patterns=inputs.shift_patterns,
-        )
-        self.shift_profiles = self.operator_shift_calendar.facts.profiles
-        self._default_rows = () if inputs.defaults is None else tuple(inputs.defaults)
-        self.global_rows: Mapping[str, Any] = (
-            {}
-            if inputs.public_days is None
-            else {str(row["date"]): row for row in inputs.public_days}
-        )
-        self.personal_rows = (
-            {}
-            if inputs.personal_days is None
-            else {(row["operator_id"], str(row["date"])): row for row in inputs.personal_days}
-        )
-        self._default_facts: Optional[Tuple[List[Dict[str, Any]], str]] = None
-        self._period_facts: Dict[str, tuple] = {}
-        self._decoded_periods: Dict[str, List[Dict[str, Any]]] = (
-            inputs.decoded_periods
-            if isinstance(inputs.decoded_periods, dict)
-            else dict(inputs.decoded_periods)
-            if inputs.decoded_periods is not None
-            else {}
-        )
+        self.global_rows = global_rows
+        self.operator_shift_calendar = operator_shift_calendar
+        self.shift_profiles = operator_shift_calendar.facts.profiles
+        self._default_rows = default_rows
+        self.personal_rows = personal_rows
+        self._default_facts = default_facts
+        self._period_facts = period_facts
         self._public_calendar_rows: Dict[str, Any] = {}
         self._operator_calendar_rows: Dict[str, Dict[str, Any]] = {}
         self._public_policy_cache: Dict[str, DayPolicy] = {}
@@ -161,9 +153,53 @@ class CalendarEngine:
         self._working_hours_prefix: Dict[Tuple[str, str], WorkingHoursPrefix] = {}
         self._decode_checkpoint_signature: Optional[Tuple[str, tuple]] = None
 
-    @property
-    def inputs(self) -> CalendarInputs:
-        return self._inputs
+    def __init__(self, inputs: CalendarInputs = _EMPTY_CALENDAR_INPUTS):
+        global_rows: Dict[str, PublicCalendarRow] = (
+            {}
+            if inputs.public_days is None
+            else {
+                (row.date if isinstance(row, WorkCalendar) else str(row["date"])): row
+                for row in inputs.public_days
+            }
+        )
+        self._bind_state(
+            inputs=inputs,
+            global_rows=global_rows,
+            operator_shift_calendar=OperatorShiftCalendar(
+                operator_profiles=inputs.operator_profiles,
+                shift_profiles=inputs.shift_profiles,
+                shift_patterns=inputs.shift_patterns,
+            ),
+            default_rows=() if inputs.defaults is None else tuple(inputs.defaults),
+            personal_rows=(
+                {}
+                if inputs.personal_days is None
+                else {(row["operator_id"], str(row["date"])): row for row in inputs.personal_days}
+            ),
+            default_facts=None,
+            period_facts={} if inputs.period_facts is None else inputs.period_facts,
+        )
+
+    def with_global_rows(
+        self, rows: Mapping[str, PublicCalendarRow]
+    ) -> CalendarEngine:
+        """覆盖全局日历行并隔离日期/跨夜/前缀/断点派生缓存，共享不可变时段事实缓存。"""
+        global_rows = dict(rows)
+        derived = object.__new__(CalendarEngine)
+        derived._bind_state(
+            inputs=replace(
+                self._inputs,
+                public_days=global_rows.values(),
+                period_facts=self._period_facts,
+            ),
+            global_rows=global_rows,
+            operator_shift_calendar=self.operator_shift_calendar,
+            default_rows=self._default_rows,
+            personal_rows=self.personal_rows,
+            default_facts=self._default_facts,
+            period_facts=self._period_facts,
+        )
+        return derived
 
     def discard_operator_policy(self, operator_id: str) -> None:
         """Release one streamed person's policies; shared calendar/shift facts remain."""
@@ -194,44 +230,41 @@ class CalendarEngine:
         return self._decode_checkpoint_signature
 
     @staticmethod
-    def _normalize_text(value: Any) -> Optional[str]:
-        if value is None:
-            return None
-        text = value if isinstance(value, str) else str(value)
-        return text if text.strip() else None
+    def _normalize_text(value: Optional[str]) -> Optional[str]:
+        return value if value and value.strip() else None
 
-    def default_periods(self) -> List[Dict[str, Any]]:
-        """The engine owns these parsed defaults; callers consume them read-only."""
-        return self.default_period_facts()[0]
-
-    def default_period_facts(self) -> Tuple[List[Dict[str, Any]], str]:
-        """默认工作时段及其规范化文本，本快照只读一次、只编码一次。"""
+    def default_period_entry(self) -> PeriodFacts:
+        """默认工作时段定型事实，无数据库默认行时直接复用模块级不可变常量。"""
         if self._default_facts is None:
             row = next(iter(self._default_rows), None)
             if row is None:
-                periods = default_periods_from_row(None)
+                facts = self.register_period_facts(BUILTIN_DEFAULT_PERIOD_FACTS)
             else:
-                periods = validate_default_periods(self.decoded_periods_for_json(row["periods_json"]))
-            periods_json = encode_periods(periods)
-            self._decoded_periods.setdefault(periods_json, periods)
-            self._period_facts_for_json(periods_json, periods)
-            self._default_facts = periods, periods_json
+                facts = self.period_entry_for_json(row["periods_json"])
+                validate_default_periods(facts.periods)
+            self._default_facts = facts
         return self._default_facts
 
-    def decoded_periods_for_json(self, periods_json: str) -> List[Dict[str, Any]]:
-        if periods_json not in self._decoded_periods:
-            self._decoded_periods[periods_json] = decode_periods(periods_json)
-        return self._decoded_periods[periods_json]
+    def default_periods(self) -> List[Dict[str, Any]]:
+        """返回与引擎共享缓存隔离的新鲜默认工作时段字典列表。"""
+        return self.default_period_entry().period_dicts()
 
-    def _period_facts_for_json(self, periods_json, periods=None):
-        if periods_json not in self._period_facts:
-            if periods is None:
-                periods = self.decoded_periods_for_json(periods_json)
-            else:
-                self._decoded_periods.setdefault(periods_json, periods)
-            offsets = period_offsets(periods)
-            self._period_facts[periods_json] = offsets, offset_hours(offsets)
-        return self._period_facts[periods_json]
+    def register_period_facts(self, facts: PeriodFacts) -> PeriodFacts:
+        return self._period_facts.setdefault(facts.periods_json, facts)
+
+    def period_entry_for_json(self, periods_json: str) -> PeriodFacts:
+        facts = self._period_facts.get(periods_json)
+        if facts is None:
+            facts = decode_period_facts(periods_json)
+            self._period_facts[periods_json] = facts
+        return facts
+
+    def decoded_periods_for_json(self, periods_json: str) -> List[Dict[str, Any]]:
+        return self.period_entry_for_json(periods_json).period_dicts()
+
+    def period_facts_for_json(self, periods_json: str) -> Tuple[Tuple[Tuple[int, int], ...], int]:
+        facts = self.period_entry_for_json(periods_json)
+        return facts.offsets, facts.work_minutes
 
     def _default_for_date(self, date_str: str) -> WorkCalendar:
         if date_str in self._public_calendar_rows:
@@ -251,7 +284,7 @@ class CalendarEngine:
         else:
             if self._inputs.defaults is None:
                 self._missing("WorkbenchCalendarDefaults", date_str)
-            _, periods_json = self.default_period_facts()
+            periods_json = self.default_period_entry().periods_json
             row = WorkCalendar(
                 date=date_str,
                 day_type=CalendarDayType.WORKDAY.value,
@@ -287,7 +320,9 @@ class CalendarEngine:
         if date_str not in self._public_calendar_rows:
             raw = self.global_rows.get(date_str)
             self._public_calendar_rows[date_str] = (
-                WorkCalendar.from_row(raw) if raw is not None else self._default_for_date(date_str)
+                (raw if isinstance(raw, WorkCalendar) else WorkCalendar.from_row(raw))
+                if raw is not None
+                else self._default_for_date(date_str)
             )
         return self._public_calendar_rows[date_str]
 
@@ -312,7 +347,7 @@ class CalendarEngine:
                 p = self._policy_from_calendar(cal)
                 self._public_policy_cache[date_str] = p
             if op_id is not None:
-                p = self.operator_shift_calendar.apply_policy(p, op_id, prepare_periods=self._period_facts_for_json)
+                p = self.operator_shift_calendar.apply_policy(p, op_id, prepare_periods=self.period_facts_for_json)
         if op_id is not None:
             self._policy_cache[(op_id, date_str)] = p
             self._policy_operator_keys.setdefault(op_id, {})[(op_id, date_str)] = None
@@ -321,11 +356,11 @@ class CalendarEngine:
     def _policy_from_calendar(self, cal: Any) -> DayPolicy:
         """Normalize a public date once, or one explicit personal override."""
         periods_json = cal.periods_json
-        offsets, hours = self._period_facts_for_json(periods_json)
+        offsets, work_minutes = self.period_facts_for_json(periods_json)
         return DayPolicy(
             date_str=cal.date,
             day_type=cal.day_type,
-            hours=hours,
+            work_minutes=work_minutes,
             efficiency=cal.efficiency,
             allow_normal=cal.allow_normal,
             allow_urgent=cal.allow_urgent,
@@ -349,11 +384,10 @@ class CalendarEngine:
             return p_today
 
         # Today's empty/rest window may start at 00:00 while yesterday's night shift is still running.
-        if today > date.min:
-            prev_str = (today + timedelta(days=-1)).isoformat()
-            p_prev = self._policy_for_date(prev_str, operator_id=operator_id)
-            if any(start <= dt < end for start, end in p_prev.work_windows()):
-                return p_prev
+        prev_str = (today - timedelta(days=1)).isoformat()
+        p_prev = self._policy_for_date(prev_str, operator_id=operator_id)
+        if any(start <= dt < end for start, end in p_prev.work_windows()):
+            return p_prev
 
         return p_today
 
@@ -376,11 +410,17 @@ class CalendarEngine:
     def capacity_fraction_between(
         self, start: datetime, end: datetime, *, priority: str, operator_id: Optional[str],
     ) -> Fraction:
-        """Efficiency-weighted exact rational capacity over the same disjoint pieces used by scheduling."""
-        day, num, den = start.date(), 0, 1
-        if (end.date() - day).days > 4000:
+        """Efficiency-weighted exact rational capacity of the half-open span ``[start, end)``, over the same
+        disjoint pieces used by scheduling.
+
+        The span's last day holds its last microsecond, so an ``end`` at midnight never reads that midnight's day.
+        """
+        if start >= end:
+            return Fraction(0, 1)
+        day, last_day, num, den = start.date(), (end - _ONE_MICROSECOND).date(), 0, 1
+        if (last_day - day).days > 4000:
             raise ValidationError("产能计算日期范围过长。", field="calendar")
-        while day <= end.date() and start < end:
+        while day <= last_day:
             for low, high, policy in self._effective_segments(day, operator_id):
                 low, high = max(start, low), min(end, high)
                 if low < high and policy.is_priority_allowed(priority):
@@ -391,8 +431,6 @@ class CalendarEngine:
                         + ((high - low) // _ONE_MICROSECOND) * en * (denominator // ed)
                     )
                     den = denominator
-            if day == date.max:
-                break
             day += timedelta(days=1)
         return Fraction(num, den * _MICROSECONDS_PER_HOUR)
 
@@ -403,11 +441,11 @@ class CalendarEngine:
         if day in cache:
             return cache[day]
         lo = datetime.combine(day, time.min)
-        hi = datetime.max if day == date.max else lo + timedelta(days=1)
-        policies = []
-        if day > date.min:
-            policies.append(self._policy_for_date((day - timedelta(days=1)).isoformat(), operator_id=op_id))
-        policies.append(self._policy_for_date(day.isoformat(), operator_id=op_id))
+        hi = lo + timedelta(days=1)
+        policies = [
+            self._policy_for_date((day - timedelta(days=1)).isoformat(), operator_id=op_id),
+            self._policy_for_date(day.isoformat(), operator_id=op_id),
+        ]
         raw_windows = [
             (max(lo, start), min(hi, end), p.date_str, p)
             for p in policies
@@ -424,8 +462,6 @@ class CalendarEngine:
             for start, end in self._allowed_segments(cur.date(), priority=priority, operator_id=operator_id):
                 if cur < end:
                     return max(cur, start)
-            if cur.date() == date.max:
-                raise BusinessError(ErrorCode.CALENDAR_ERROR, _DATE_LIMIT_MESSAGE)
             cur = datetime.combine(cur.date() + timedelta(days=1), time.min)
         raise BusinessError(ErrorCode.CALENDAR_ERROR, "工作日历计算异常：循环次数过多，请检查日历配置。")
 
@@ -501,13 +537,7 @@ class CalendarEngine:
         """
         if days is None:
             raise ValidationError("缺少周期参数", field="days")
-        span = timedelta(days=days)
-        if span > datetime.max - start:
-            # 与 adjust_to_working_time 同口径：越过可表示日期上限就没有回厂时刻。
-            raise BusinessError(ErrorCode.CALENDAR_ERROR, _DATE_LIMIT_MESSAGE)
-        return start + span
+        return start + timedelta(days=days)
 
 
-# Subclasses that only change how calendar rows are resolved keep the engine's pure timing surface.
-register_native_timing_calendar(CalendarEngine)
 register_checkpoint_calendar(CalendarEngine, CalendarEngine.certified_decode_checkpoint_snapshot)

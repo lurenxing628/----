@@ -1,50 +1,9 @@
 {
   "candidate_catalog": {
-    "blocked_reasons": [
-      {
-        "capability": "adopt",
-        "code": "candidate_adoption_preview_required",
-        "message": "正式采用前，请先检查完整候选方案。"
-      },
-      {
-        "capability": "edit_draft",
-        "code": "candidate_draft_not_connected",
-        "message": "调整候选方案需先新增试调草稿。"
-      },
-      {
-        "capability": "report_actual",
-        "code": "candidate_execution_write_not_connected",
-        "message": "正式采用方案后，才能按计划报工。"
-      }
-    ],
     "candidate_count": 1,
     "candidates": [
       {
-        "blocked_reasons": [
-          {
-            "capability": "adopt",
-            "code": "candidate_adoption_preview_required",
-            "message": "正式采用前，请先检查完整候选方案。"
-          },
-          {
-            "capability": "edit_draft",
-            "code": "candidate_draft_not_connected",
-            "message": "调整候选方案需先新增试调草稿。"
-          },
-          {
-            "capability": "report_actual",
-            "code": "candidate_execution_write_not_connected",
-            "message": "正式采用方案后，才能按计划报工。"
-          }
-        ],
         "candidate_ref": "88ec5f4b111c5cd8d1d4bc139e93b64f34e0c87bd3d0ffc7",
-        "capabilities": {
-          "adopt": false,
-          "edit_draft": false,
-          "export": true,
-          "report_actual": false,
-          "view": true
-        },
         "completeness": "complete",
         "evaluations": {
           "min_changeover": {
@@ -125,10 +84,6 @@
         },
         "first_found_elapsed_ms": 1,
         "label": "交期优先 · 拖期更轻 · 切换更少",
-        "metric_scopes": {
-          "delivery": "completed_batches_only",
-          "resources": "scheduled_results_only"
-        },
         "metrics": {
           "changeover_count": {
             "reason": null,
@@ -210,17 +165,11 @@
         "task_count": 1
       }
     ],
-    "capabilities": {
-      "adopt": false,
-      "edit_draft": false,
-      "export": true,
-      "report_actual": false,
-      "view": true
-    },
     "catalog_complete": true,
     "page": {
       "has_more": false,
       "number": 1,
+      "pages": 1,
       "size": 20,
       "total": 1
     },
@@ -231,47 +180,20 @@
     "batch_ref": null,
     "blocked_reasons": [
       {
-        "capability": "adopt",
         "code": "candidate_adoption_preview_required",
         "message": "正式采用前，请先检查完整候选方案。"
       },
       {
-        "capability": "edit_draft",
         "code": "candidate_draft_not_connected",
         "message": "调整候选方案需先新增试调草稿。"
       },
       {
-        "capability": "report_actual",
         "code": "candidate_execution_write_not_connected",
         "message": "正式采用方案后，才能按计划报工。"
       }
     ],
     "candidate": {
-      "blocked_reasons": [
-        {
-          "capability": "adopt",
-          "code": "candidate_adoption_preview_required",
-          "message": "正式采用前，请先检查完整候选方案。"
-        },
-        {
-          "capability": "edit_draft",
-          "code": "candidate_draft_not_connected",
-          "message": "调整候选方案需先新增试调草稿。"
-        },
-        {
-          "capability": "report_actual",
-          "code": "candidate_execution_write_not_connected",
-          "message": "正式采用方案后，才能按计划报工。"
-        }
-      ],
       "candidate_ref": "88ec5f4b111c5cd8d1d4bc139e93b64f34e0c87bd3d0ffc7",
-      "capabilities": {
-        "adopt": false,
-        "edit_draft": false,
-        "export": true,
-        "report_actual": false,
-        "view": true
-      },
       "completeness": "complete",
       "evaluations": {
         "min_changeover": {
@@ -352,10 +274,6 @@
       },
       "first_found_elapsed_ms": 1,
       "label": "交期优先 · 拖期更轻 · 切换更少",
-      "metric_scopes": {
-        "delivery": "completed_batches_only",
-        "resources": "scheduled_results_only"
-      },
       "metrics": {
         "changeover_count": {
           "reason": null,
@@ -441,13 +359,6 @@
       "start": "2026-09-09T08:00:00"
     },
     "candidate_task_count": 1,
-    "capabilities": {
-      "adopt": false,
-      "edit_draft": false,
-      "export": true,
-      "report_actual": false,
-      "view": true
-    },
     "delivery_risks": {
       "basis": {
         "actual_completion": "not_evaluated",
@@ -808,15 +719,6 @@
       "state": "available"
     },
     "plan": {
-      "blocked_reasons": [],
-      "capabilities": {
-        "adopt": false,
-        "edit_draft": false,
-        "export": true,
-        "report_actual": false,
-        "view": true
-      },
-      "completeness": "complete",
       "display_name": "正式采用方案",
       "is_current_official": true,
       "kind": "official",
@@ -830,6 +732,7 @@
     "projections": {
       "baseline": {
         "baseline_plan": null,
+        "issues": [],
         "item_count": 0,
         "items": [],
         "items_complete": false,
@@ -1006,6 +909,9 @@
             "resource_ref": "2891ebde288ee3a1a5a3d516b9f7e35d4c1dfb528aa6b7ac",
             "segments": [],
             "state": "available",
+            "task_refs": [
+              "48ccdb9111581dbc855e71c8e472219ec71ec4fdc06a9993"
+            ],
             "utilization": 1.0
           },
           {
@@ -1032,6 +938,9 @@
             "resource_ref": "c37404cfd3a536f26720c47060690483159e24265a0a8046",
             "segments": [],
             "state": "available",
+            "task_refs": [
+              "48ccdb9111581dbc855e71c8e472219ec71ec4fdc06a9993"
+            ],
             "utilization": 1.0
           }
         ],
@@ -1096,12 +1005,10 @@
         "version": null
       },
       "finished_at": "2026-10-15T02:29:46.639621",
-      "reason": null,
       "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960",
       "source_kind": "candidate_adoption",
       "source_label": "交期优先 · 拖期更轻 · 切换更少",
-      "source_ref": "88ec5f4b111c5cd8d1d4bc139e93b64f34e0c87bd3d0ffc7",
-      "state": "available"
+      "source_ref": "88ec5f4b111c5cd8d1d4bc139e93b64f34e0c87bd3d0ffc7"
     },
     "resources": [
       {

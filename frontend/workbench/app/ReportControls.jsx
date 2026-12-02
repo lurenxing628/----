@@ -29,8 +29,10 @@ function Scope({ value, onChange, choices = {}, busy }) {
   const set = patch => setDraft(old => ({ ...old, ...patch }));
   const options = kind => choices[kind] || [];
   function selectOptions(kind, selected) {
-    const rows = options(kind).slice();
-    if (selected && selected !== 'unassigned' && !rows.some(row => row.ref === selected)) rows.unshift({ ref: selected, label: '当前范围外的已选项' });
+    const base = options(kind);
+    const rows = selected && selected !== 'unassigned' && !base.some(row => row.ref === selected)
+      ? [{ ref: selected, label: '当前范围外的已选项' }, ...base]
+      : base;
     return rows.map(row => <option value={row.ref} key={row.ref}>{row.label}{row.available === false ? '（原资料不可用）' : ''}</option>);
   }
   const choiceList = Object.values(choices).flat();
@@ -56,15 +58,17 @@ function Scope({ value, onChange, choices = {}, busy }) {
 }
 
 function Tabs({ topic, onChange }) {
-  const labels = ['工序完成情况', '报工记录', '设备工时', '人员工时', '数据完整性'];
-  return <div className="rw-tabs" role="tablist" aria-label="报表专题">{ReportAPI.topics.map((key, index) => <button key={key} id={'report-tab-' + key} type="button" role="tab"
+  const items = ReportAPI.topicDefs;
+  return <div className="rw-tabs" role="tablist" aria-label="报表专题">{items.map(({ key, label }, index) => <button key={key} id={'report-tab-' + key} type="button" role="tab"
     aria-selected={topic === key} aria-controls="report-topic-panel" tabIndex={topic === key ? 0 : -1} onClick={() => onChange(key)} onKeyDown={event => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault(); const next = event.key === 'Home' ? 0 : event.key === 'End' ? 4 : (index + (event.key === 'ArrowRight' ? 1 : -1) + 5) % 5;
-      const nextTopic = ReportAPI.topics[next];
+      event.preventDefault();
+      const count = items.length;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + count) % count;
+      const nextTopic = items[next].key;
       onChange(nextTopic); const el = document.getElementById('report-tab-' + nextTopic); if (el) el.focus();
-    }}>{labels[index]}</button>)}</div>;
+    }}>{label}</button>)}</div>;
 }
 
 function Page({ page, onChange, busy }) {

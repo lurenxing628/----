@@ -1,7 +1,10 @@
 """Whole-cohort totals from the shared resource windows, without a second clock."""
 
-from math import fsum, sqrt
+from fractions import Fraction
+from math import sqrt
 from typing import Any, Dict
+
+from core.services.capacity.plan_calendar_intervals import HOUR_MICROSECONDS
 
 HOUR_FIELDS = ("available_hours", "occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours",
                "span_occupied_hours", "span_summed_hours", "span_overlap_hours", "overlap_span_hours")
@@ -22,9 +25,28 @@ def _issues(items):
     return result
 
 
+def _microseconds(hours):
+    """Restore a resource row's hours to the integer microseconds they came from.
+
+    The shared resource windows measure durations in integer microseconds and hand each row those counts divided by
+    ``HOUR_MICROSECONDS`` (``plan_calendar_intervals``, ``resource_utilization_metrics``; a derived field subtracts two
+    such values). Within the ``MAX_CALENDAR_DATES``-day window, and for a real workshop's summed load, the float error
+    stays far below half a microsecond, so rounding returns the exact integer."""
+    return round(hours * HOUR_MICROSECONDS)
+
+
+def _total_hours(values):
+    """A group's hour total adds its rows' restored microseconds as integers and converts to hours once.
+
+    Adding the per-row float hours regroups their rounding: moving 0.1 hours of work from one machine to another
+    left the same 6.1 hours a binary tail apart, which read as a change. Integer totals keep equal workloads equal,
+    and the occupancy and demand ratios divide these same totals."""
+    return sum(_microseconds(value) for value in values) / HOUR_MICROSECONDS
+
+
 def _sum(values, *, empty=False):
     known = [value for value in values if value is not None]
-    return fsum(known) if known or empty else None
+    return _total_hours(known) if known or empty else None
 
 
 def _count(values):
@@ -35,7 +57,7 @@ def _count(values):
 def _known(row, field, work_available=True):
     if field != "available_hours" and (not work_available or not row["work_available"]):
         return None
-    return row["known_" + field] if "known_" + field in row else row[field]
+    return row["known_" + field]
 
 
 def _full_window_pairs(rows):
@@ -57,24 +79,27 @@ def _ratio(numerator, denominator):
 
 
 def _balance(rows):
-    positive = [row for row in rows if row["available_hours"] > 0]
-    capacity = fsum(row["available_hours"] for row in positive)
-    occupied = fsum(row["occupied_hours"] for row in positive)
+    """Capacity-weighted CV of the positive-capacity resources' occupancy ratios, exact until the final root.
+
+    With each resource's restored integer capacity ``c`` and occupancy ``o`` (``C = Σc``, ``O = Σo``), the weighted
+    variance over the squared mean ``O / C`` is ``CV² = C × Σ(o² / c) / O² − 1``. ``Fraction`` keeps that exact, so
+    scaling every resource's work alike keeps the same CV instead of a rounding tail."""
+    positive = [(_microseconds(row["available_hours"]), _microseconds(row["occupied_hours"]))
+                for row in rows if row["available_hours"] > 0]
+    capacity = sum(c for c, _ in positive)
+    occupied = sum(o for _, o in positive)
     if not capacity:
         return None, "no_positive_capacity"
-    mean = occupied / capacity
-    if mean == 0:
+    if not occupied:
         return None, "no_occupied_resources"
-    variance = fsum(row["available_hours"] * (row["occupied_hours"] / row["available_hours"] - mean) ** 2
-                    for row in positive) / capacity
-    return sqrt(variance) / mean, None
+    return sqrt(capacity * sum(Fraction(o * o, c) for c, o in positive) / occupied ** 2 - 1), None
 
 
 def _balance_fields(rows, identity_unknown, work_available):
     pairs = _full_window_pairs(rows if work_available else [])
     known, reason = _balance(pairs)
-    complete = work_available and not identity_unknown and all(row.get("available_hours") is not None
-                and (row["available_hours"] == 0 or row["work_available"] and row.get("occupied_hours") is not None)
+    complete = work_available and not identity_unknown and all(row["available_hours"] is not None
+                and (row["available_hours"] == 0 or row["work_available"] and row["occupied_hours"] is not None)
                 for row in rows)
     if not complete:
         state = "partial" if pairs else "unavailable"
@@ -88,10 +113,10 @@ def _balance_fields(rows, identity_unknown, work_available):
     return {"balance_cv": value, "known_balance_cv": known, "balance_state": state, "balance_reason": reason_value}
 
 
-def resource_summary(windows, *, kind=None, identity_issues=(), work_available=True):
-    """Sum complete facts and known lower bounds independently over a fixed cohort."""
-    rows = [row for row in windows if kind is None or row["resource_kind"] == kind]
-    identity = [item for item in identity_issues if kind is None or item.get("kind") in (None, kind)]
+def resource_summary(windows, *, kind, identity_issues=(), work_available=True):
+    """Sum complete facts and known lower bounds independently over ``kind``'s resources of a fixed cohort."""
+    rows = [row for row in windows if row["resource_kind"] == kind]
+    identity = [item for item in identity_issues if item["kind"] == kind]
     workload_unknown = not work_available or bool(identity) or any(not row["work_available"] for row in rows)
     result: Dict[str, Any] = {"resource_count": len(rows),
               "known_capacity_count": sum(row["available_hours"] is not None for row in rows),
@@ -100,7 +125,7 @@ def resource_summary(windows, *, kind=None, identity_issues=(), work_available=T
               "unknown_workload_resource_count": len(rows) if identity or not work_available else sum(not row["work_available"] for row in rows)}
     for field in HOUR_FIELDS:
         values = [row[field] for row in rows]
-        result[field] = None if (field != "available_hours" and workload_unknown) or None in values else fsum(values)
+        result[field] = None if (field != "available_hours" and workload_unknown) or None in values else _total_hours(values)
         result["known_" + field] = _sum([_known(row, field, work_available) for row in rows],
                                       empty=not rows and (field == "available_hours" or work_available and not identity))
     for field in ("task_count", "operation_count"):

@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import AbstractSet, Any, Dict, Iterable, Optional, Tuple
 
-from flask import current_app, g, request
+from flask import current_app, request
 from werkzeug.wsgi import get_input_stream
 
 from core.models.workbench_command import WorkbenchCommandRejected, validate_request_key
@@ -104,15 +104,14 @@ def command_body(texts: BodyTexts, *, stale: str, payload: str = "input",
                  limit: Optional[Tuple[int, str]] = None) -> Dict[str, Any]:
     """The command envelope: exactly ``request_key``, ``write_token`` and the entry's ``payload`` key.
 
-    Only the envelope's structure is judged here. The request key is bound for the receipt lookup as soon as
-    its form is valid; the write token must be a non-empty string (``stale`` otherwise). The token's validity
-    and the payload belong to the entry: a committed request replays before its guard resolves the token, so
-    nothing here looks a token up.
+    Only the envelope's structure is judged here. The write token must be a non-empty string (``stale`` otherwise).
+    The token's validity and the payload belong to the entry: a committed request replays before its guard resolves
+    the token, so nothing here looks a token up.
     """
     body = read_json_body(texts, limit=limit)
     if not keys_conform(body, ("request_key", "write_token", payload)):
         rejecter(texts.incomplete)()
-    g.workbench_request_key = validate_request_key(body["request_key"])
+    validate_request_key(body["request_key"])
     if type(body["write_token"]) is not str or not body["write_token"]:
         rejecter(stale)()
     return body

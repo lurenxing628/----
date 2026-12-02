@@ -5,7 +5,7 @@ from __future__ import annotations
 from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.services.common.excel_validators import get_batch_row_validate_and_normalize
 from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
-from core.shared.strict_parse import parse_required_int
+from core.shared.strict_parse import JS_SAFE_INT_MAX, parse_required_int
 
 
 def _expect_validation(label, func, field, message_contains=None, forbidden_message_text=None):
@@ -67,8 +67,10 @@ def test_strict_integer_parse_keeps_integers_beyond_float_precision_exact() -> N
     validator = get_batch_row_validate_and_normalize(parts_cache={"P001": {"part_name": "零件"}})
     fractional_row = {"批次号": "B1", "图号": "P001", "数量": "1.0000000001", "优先级": "普通", "维护齐套标记": "齐套"}
     assert validator(fractional_row) == "“数量”必须是整数"
-    exact_row = {"批次号": "B1", "图号": "P001", "数量": str(exact), "优先级": "普通", "维护齐套标记": "齐套"}
-    assert validator(exact_row) is None and exact_row["数量"] == exact
+    max_safe_row = {"批次号": "B1", "图号": "P001", "数量": str(JS_SAFE_INT_MAX), "优先级": "普通", "维护齐套标记": "齐套"}
+    assert validator(max_safe_row) is None and max_safe_row["数量"] == JS_SAFE_INT_MAX
+    over_limit_row = {"批次号": "B1", "图号": "P001", "数量": str(exact), "优先级": "普通", "维护齐套标记": "齐套"}
+    assert validator(over_limit_row) == f"“数量”不能超过 {JS_SAFE_INT_MAX}"
     # The config snapshot reads stored integer text through the min_value path.
     rows = [
         {"config_key": key, "config_value": value}

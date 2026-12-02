@@ -9,7 +9,7 @@ from core.models.workbench_outsourcing import reject
 from core.models.workbench_outsourcing_input import normalize_input, prepare_values
 from core.services.workbench.commands import WorkbenchCommandService
 
-from .projection import execution_boundary, values
+from .projection import values
 from .service import WorkbenchOutsourcingService
 
 
@@ -24,7 +24,7 @@ class WorkbenchOutsourcingCommandService:
     def now(self):
         return self.clock().replace(microsecond=0)
 
-    def _prepare(self, payload, *, parsed_times, now: datetime):
+    def _prepare(self, payload, *, parsed_times, now: datetime, ticket=None, prepared_new_values=None):
         ref = payload.get("outsourcing_ref")
         previous, header = None, None
         if ref is not None:
@@ -33,23 +33,10 @@ class WorkbenchOutsourcingCommandService:
         sources = self.reader.sources.capture(
             [target],
             include_routes=header is None,
-            revision=self.reader.sources.repo.plan_identity_revision(),
+            include_memberships=header is None,
         )
-        source = sources.load(target, new_registration=header is None)
-        if header and source["identity"] != header["identity"]:
-            reject("原登记的工序或所属批次已变化，请刷新后重新登记。", "identity_drift", 409)
-        memberships = sources.memberships(target["operation_refs"])
-        if header is None and memberships:
-            reject(
-                "这些工序已经有外协登记了；请打开原来的登记修改，不要重复登记或换组。",
-                "constraint_conflict",
-                409,
-            )
-        before = values(previous) if previous else None
-        prepared_values = prepare_values(
-            before, payload, now, parsed_times=parsed_times
-        )
-        after = prepared_values.values
+        source = sources.load_facts(target)
+        memberships = sources.memberships(target["operation_refs"]) if header is None else None
         snapshot = {
             "input": payload,
             "source": source["scoped"],
@@ -57,6 +44,27 @@ class WorkbenchOutsourcingCommandService:
             "header": header,
             "latest_fact_ref": previous["fact_ref"] if previous else None,
         }
+        if ticket is not None:
+            ticket.confirm(snapshot)
+        sources.validate_target_rules(
+            target,
+            source["supplier"],
+            source["operations"],
+            new_registration=header is None,
+        )
+        if header is None and memberships:
+            reject(
+                "这些工序已经有外协登记了；请打开原来的登记修改，不要重复登记或换组。",
+                "constraint_conflict",
+                409,
+            )
+        before = values(previous) if previous else None
+        prepared_values = (
+            prepared_new_values
+            if prepared_new_values is not None
+            else prepare_values(before, payload, now, parsed_times=parsed_times)
+        )
+        after = prepared_values.values
         return {
             "ref": ref,
             "target": target,
@@ -83,13 +91,12 @@ class WorkbenchOutsourcingCommandService:
                 "after": prepared["after"],
                 "input": normalized,
                 "can_confirm": True,
-                "execution": execution_boundary(prepared["target"]),
                 "write_context": self.context_factory(
                     prepared["subject"], ["confirm"], prepared["snapshot"]
                 ),
             }
 
-    def execute(self, payload, *, request_key, validate_context):
+    def execute(self, payload, *, request_key, admit_context):
         parsed_times = {}
         normalized = normalize_input(payload, parsed_times=parsed_times)
         subject = cast(
@@ -99,9 +106,27 @@ class WorkbenchOutsourcingCommandService:
             else cast(dict, normalized["target"])["batch_ref"],
         )
 
-        def guard():
-            prepared = self._prepare(normalized, parsed_times=parsed_times, now=self.now())
-            validate_context(subject, "confirm", prepared["snapshot"])
+        def admit_ticket():
+            now = self.now()
+            # 新增登记的纯输入一致性（422 字段定位）不依赖库状态，先于验票拒绝无效输入；
+            # 涉及库事实的 memberships 与来源规则均留在锁内事实核票之后。
+            prepared_new_values = (
+                prepare_values(None, normalized, now, parsed_times=parsed_times)
+                if "outsourcing_ref" not in normalized
+                else None
+            )
+            ticket = admit_context(subject, "confirm")
+            return ticket, prepared_new_values
+
+        def guard(admitted):
+            ticket, prepared_new_values = admitted
+            prepared = self._prepare(
+                normalized,
+                parsed_times=parsed_times,
+                now=self.now(),
+                ticket=ticket,
+                prepared_new_values=prepared_new_values,
+            )
             actor = self.actor_provider()
             if type(actor) is not str or not actor.strip() or "\x00" in actor or len(actor) > 200:
                 raise RuntimeError("Actual local application operator is required")
@@ -130,7 +155,6 @@ class WorkbenchOutsourcingCommandService:
                     "reason": normalized["reason"],
                     "confirmed_at": now_text,
                     "refresh_required": True,
-                    "execution": execution_boundary(prepared["target"]),
                 },
             )
 
@@ -139,6 +163,7 @@ class WorkbenchOutsourcingCommandService:
             action="outsourcing.confirm",
             context_ref=subject,
             normalized_input=normalized,
+            admit_ticket=admit_ticket,
             guard=guard,
             mutate=mutate,
         )

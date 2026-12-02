@@ -1,18 +1,18 @@
 import React from './shared/runtime/react.js';
 import { Button, Icon } from './ReportControls.jsx';
-import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import { DataTable } from './shared/ui/Table.jsx';
 import { MetricStrip, Metric } from './shared/ui/Metric.jsx';
 import { noFeedback, actualValue } from './ReportEvidence.jsx';
 import { EmptyState } from './ResourceControls.jsx';
 
-const text = value => value == null ? '未知' : Array.isArray(value) ? value.join('；') : String(value);
+const text = value => value == null ? '未知' : String(value);
 // 实际时间缺失写「未确认」，计划时间缺失写「未排」；由调用处按列传缺值说明。
 const time = (value, missing = '未确认') => value ? WorkbenchFormat.dateTime(value) : missing;
-// 表头已写明单位的列，格子里只放整形后的数字；写在句子里的工时带「小时」；缺值只写缺值说明，不拼单位。
-const amount = (value, missing = '未知') => value == null ? missing : WorkbenchFormat.number(value, { digits: 3, trim: true });
-const hoursText = (value, missing = '未知') => value == null ? missing : WorkbenchFormat.hours(value, { digits: 3, trim: true });
-const minutes = (value, missing = '未知') => value == null ? missing : WorkbenchFormat.number(value, { digits: 2, trim: true }) + ' 分钟';
+// 表头已写明单位的列，格子里只放整形后的数字；写在句子里的工时带「小时」；缺值只写「未知」，不拼单位。
+const amount = value => value == null ? '未知' : WorkbenchFormat.number(value, { digits: 3, trim: true });
+const hoursText = value => value == null ? '未知' : WorkbenchFormat.hours(value, { digits: 3, trim: true });
+const minutes = value => value == null ? '未知' : WorkbenchFormat.number(value, { digits: 2, trim: true }) + ' 分钟';
 const signedMinutes = value => (value > 0 ? '+' : '') + minutes(value);
 const hoursColumns = new Set(['effective_processing_hours', 'known_effective_processing_hours']);
 const defaultEmpty = { title: '当前筛选没有结果', hint: '调整计划完工日期、批次或搜索条件后重新查询。' };
@@ -25,7 +25,7 @@ function CellText({ value, label }) {
 const stack = (first, second) => <div className="rw-stack"><div><CellText value={first} label="主信息" /></div><div className="rw-muted"><CellText value={second} label="工序信息" /></div></div>;
 function status(row) { return <span className={row.finish_late ? 'rw-danger' : row.late_open ? 'rw-warning' : row.complete ? 'rw-success' : 'rw-muted'}>{row.execution_label}</span>; }
 
-function Table({ data, onDetail, onLocate, busy, primary, empty: emptyState = defaultEmpty }) {
+function Table({ data, title, onDetail, onLocate, busy, primary, empty: emptyState = defaultEmpty }) {
   const empty = noFeedback(data.summary);
   const actual = value => actualValue(value, empty);
   const actualTime = value => value == null && empty ? actual(value) : time(value);
@@ -47,18 +47,18 @@ function Table({ data, onDetail, onLocate, busy, primary, empty: emptyState = de
   else if (data.topic === 'records') columns = [
     { key: 'batch_label', title: '批次 / 工序', width: 185, render: row => stack(row.batch_label, row.operation_label) },
     { key: 'record_kind_label', title: '记录类型 / 单号', width: 140, render: row => stack(row.record_kind_label, row.report_no) },
-    { key: 'event_time', title: '实际时段 / 记录时间', width: 164, render: row => stack(time(row.actual_start), time(row.actual_end)) },
-    { key: 'completed_quantity', title: '本次完成数量', width: 130, render: row => text(row.completed_quantity) },
-    { key: 'effective_processing_hours', title: '有效工时（小时）', width: 100, render: row => amount(row.effective_processing_hours) },
+    { key: 'event_time', title: '实际开工 / 本次实际结束', width: 164, render: row => stack(currentReportValue(row.actual_start, WorkbenchFormat.dateTime), currentReportValue(row.actual_end, WorkbenchFormat.dateTime)) },
+    { key: 'completed_quantity', title: '本次完成数量', width: 130, render: row => currentReportValue(row.completed_quantity) },
+    { key: 'effective_processing_hours', title: '有效工时（小时）', width: 100, render: row => currentReportValue(row.effective_processing_hours, amount) },
     { key: 'machine_label', title: '实际设备 / 人员', width: 148, render: row => stack(row.machine_label, row.operator_label) },
-    { key: 'remark', title: '备注', width: 150, render: row => <CellText value={row.remark || '无'} label="备注" /> },
+    { key: 'remark', title: '备注', width: 150, render: row => <CellText value={currentReportValue(row.remark)} label="备注" /> },
     { key: 'action', title: '工序', width: 66, render: detail }
   ];
   else if (data.topic === 'quality') columns = [
     { key: 'batch_label', title: '批次 / 工序', width: 210, render: row => stack(row.batch_label, row.operation_label) },
     { key: 'execution_label', title: '执行情况', width: 135, render: status },
     { key: 'production_report_count', title: '逐次报工数', width: 110 },
-    { key: 'data_gaps', title: '数据缺口', render: row => <span className="rw-warning">{text(row.data_gaps)}</span> },
+    { key: 'data_gaps_text', title: '数据缺口', render: row => <span className="rw-warning">{row.data_gaps_text}</span> },
     { key: 'action', title: '详情', width: 66, render: detail }
   ];
   else columns = data.columns.filter(column => !column.key.endsWith('_ref')).map(column => ({
@@ -71,11 +71,10 @@ function Table({ data, onDetail, onLocate, busy, primary, empty: emptyState = de
     render: row => <Button className="rw-icon-button" icon="chart-gantt" aria-label={'定位实际甘特 ' + row.report_no} disabled={busy} onClick={() => onLocate(row)} />
   });
   const visible = columns.filter(column => column.key !== 'action' || typeof onDetail === 'function');
-  const recordsTitle = '逐次报工记录';
   return data.rows.length ? <div className={'rw-table-scroll wb-table-frame' + (primary ? ' rw-primary-table' : '')} tabIndex={0} role="region" aria-label={primary ? '报表结果表格' : '报表明细表格'}><DataTable className={['machines', 'people'].includes(data.topic) ? 'rw-resource-table' : 'rw-table'}
-    caption={data.topic === 'records' ? recordsTitle : '当前范围报表结果'}
+    caption={title}
     actionColumn={visible.findIndex(column => ['action', 'locate'].includes(column.key))}
-    aria-label={data.topic === 'records' ? recordsTitle : '当前筛选范围的' + ({ delivery: '工序完成情况', quality: '数据完整性', machines: '设备工时', people: '人员工时' }[data.topic] || '报表结果')}
+    aria-label={title}
     columns={visible}
     rows={data.rows.map((row, index) => ({ ...row, _key: (row.operation_ref || row.resource_ref || row.batch_ref || 'row') + ':' + (row.projection_index == null ? index : row.projection_index) }))} rowKey="_key" /></div> : <EmptyState kind="empty" title={emptyState.title} hint={emptyState.hint} />;
 }
@@ -100,7 +99,7 @@ function Metrics({ summary: s, topic }) {
   return <MetricStrip columns={4} className="rw-metrics">{values.map(([label, value, helper, tone, unit]) => <Metric key={label} label={label} value={value} unit={unit} helper={helper} tone={tone} />)}</MetricStrip>;
 }
 
-const ReportTable = { Table, Metrics, text, time, amount, hoursText };
+const ReportTable = { Table, Metrics, text, time, hoursText };
 
-export { ReportTable, Table, Metrics, text, time, amount, hoursText };
+export { ReportTable, Table, Metrics, text, time, hoursText };
 export default ReportTable;

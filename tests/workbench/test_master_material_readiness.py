@@ -67,20 +67,20 @@ def test_overview_material_readiness_follows_arrival_day_and_quantity_review(ove
                                  [("R18-" + str(index).zfill(2), "test material") for index in range(20)])
     client.batch_conn.commit()
     original, calls = MasterOverviewReadScope.page, []
-    load_facts, captures = overview_facts.MasterOverviewFactScope._load, []
+    pull_tables, captures = overview_facts.WorkbenchMasterQueryRepository.overview_tables, []
 
-    def page(view, scope, number=1):
+    def page(view, scope, number):
         calls.append(number)
         return original(view, scope, number)
 
-    def capture(facts):
-        captures.append(facts)
-        return load_facts(facts)
+    def capture(repo):
+        captures.append(repo)
+        return pull_tables(repo)
 
     query = {"scope": json.dumps(SCOPE), "page": 2}
     with monkeypatch.context() as patch:
         patch.setattr(MasterOverviewReadScope, "page", page)
-        patch.setattr(overview_facts.MasterOverviewFactScope, "_load", capture)
+        patch.setattr(overview_facts.WorkbenchMasterQueryRepository, "overview_tables", capture)
         restored = client.get(BASE, query_string=query)
     assert restored.status_code == 200, restored.get_json()
     direct = restored.get_json()
@@ -157,10 +157,20 @@ def test_bad_requirement_does_not_own_other_materials_pending_diagnosis(overview
     conn = client.batch_conn
     conn.execute("INSERT INTO Materials(material_id,name,spec,unit) VALUES ('MAT2','second material','second spec','kg')")
     conn.execute("UPDATE Batches SET ready_status=? WHERE batch_id='FREE-001'", (stored_status,))
-    conn.executemany("INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
-                     "VALUES ('FREE-001',?,?,?,?)", [("MAT1", 0, 0, stored_status), ("MAT2", 10, 2, stored_status)])
-    if reviewed:
-        conn.execute("INSERT INTO BatchMaterialReviews(requirement_id,batch_quantity) SELECT id,5 FROM BatchMaterials")
+    conn.execute(
+        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
+        "reviewed_batch_quantity,quantity_review_required) VALUES ('FREE-001','MAT1',5,1,?,5,0)",
+        (stored_status,),
+    )
+    conn.execute(
+        "INSERT INTO BatchMaterialArrivals(requirement_id,arrival_date,quantity) "
+        "SELECT id,'2026-02-30',4 FROM BatchMaterials WHERE material_id='MAT1'"
+    )
+    conn.execute(
+        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
+        "reviewed_batch_quantity,quantity_review_required) VALUES ('FREE-001','MAT2',10,2,?,?,0)",
+        (stored_status, 5 if reviewed else None),
+    )
     conn.commit()
 
     current = detail(client)["data"]
@@ -171,7 +181,9 @@ def test_bad_requirement_does_not_own_other_materials_pending_diagnosis(overview
     result, invalid = _overview(client)
     pending = next(row for row in result["data"]["rows"] if row["business_code"] == "MAT2")
     invalid_issues = _section(client, result, invalid, "issues")
-    assert [row["rule"] for row in invalid_issues] == ["batch_material.required_qty"]
+    assert [row["rule"] for row in invalid_issues] == ["batch_material.arrivals"]
+    invalid_fields = {row["label"]: row for row in _section(client, result, invalid, "fields")}
+    assert [invalid_fields["FREE-001 " + label]["state"] for label in ("需求数量", "已有到料数量")] == ["known", "known"]
     pending_issues = _section(client, result, pending, "issues")
     assert [row["rule"] for row in pending_issues] == ["batch_material.pending"]
     assert "已到料 2" in pending_issues[0]["evidence"]
@@ -191,9 +203,8 @@ def test_bad_requirement_does_not_own_other_materials_pending_diagnosis(overview
 def test_bad_arrival_date_is_an_arrival_problem_not_corrupt_stock(overview_client):
     # 到料日期列只有 NOT NULL，日期写法由读取侧齐套诊断判断；坏日期只算到料问题，需求量和已有库存仍是已知值。
     conn = overview_client.batch_conn
-    conn.execute("INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
-                 "VALUES ('FREE-001','MAT1',10,2,'partial')")
-    conn.execute("INSERT INTO BatchMaterialReviews(requirement_id,batch_quantity) SELECT id,5 FROM BatchMaterials")
+    conn.execute("INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
+                 "reviewed_batch_quantity,quantity_review_required) VALUES ('FREE-001','MAT1',10,2,'partial',5,0)")
     conn.execute("INSERT INTO BatchMaterialArrivals(requirement_id,arrival_date,quantity) SELECT id,'2026-02-30',3 FROM BatchMaterials")
     conn.commit()
 
@@ -210,15 +221,17 @@ def test_material_display_diagnosis_does_not_make_later_stage_release_eager():
 
     batch = {"batch_id": "B1", "quantity": 5, "ready_status": "no"}
     readiness = MaterialReadiness(
-        requirements=[{"id": 1, "batch_id": "B1", "required_qty": 5, "available_qty": 0, "ready_status": "no"}],
-        reviews=[{"requirement_id": 1, "batch_quantity": 5}],
+        requirements=[{
+            "id": 1, "batch_id": "B1", "required_qty": 5, "available_qty": 0, "ready_status": "no",
+            "reviewed_batch_quantity": 5, "quantity_review_required": 0,
+        }],
         arrivals=[{"requirement_id": 1, "arrival_date": "bad-day", "quantity": 5}],
     )
     release = MaterialRelease(readiness, stages=[{"requirement_id": 1, "operation_id": 2}],
                               operations=[{"id": 2, "batch_id": "B1", "seq": 2, "piece_id": None}], contexts=())
     status, problems = readiness.readiness_state(batch, date.today().isoformat())
     assert status is None and [problem["code"] for problem in problems] == ["material_unknown"]
-    assert release.operation_release(batch, {"seq": 1}, "stage") == "1900-01-01"
+    assert release.operation_release(batch, {"id": 1, "seq": 1, "piece_id": None}, "stage") == "1900-01-01"
 
 
 def _overview_entity(client, domain, code):
@@ -259,6 +272,40 @@ def test_overview_resource_states_use_the_shared_status_words_and_rule(overview_
     assert _overview_entity(overview_client, "material", "MAT1")[1]["状态"] == "启用"
     assert _overview_entity(overview_client, "opType", "OT-BOTH")[1]["工种归属"] == "自制和外协都可"
 
+    # 工号是纯数字时，清单 CSV 的“编号”按文本加一撇（打开不丢前导零）；已填项、检查项等计数仍按数写，不加撇。
+    import csv
+    import io
+
+    conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES ('0012','数字工号','active')")
+    conn.commit()
+    scope = json.dumps({"domain": "personnel", "view": "entities"})
+    listed = overview_client.get(BASE, query_string={"scope": scope}).get_json()
+    entity = next(row for row in listed["data"]["rows"] if row["business_code"] == "0012")
+    download = overview_client.get(BASE + "/export", query_string={"scope": scope, "snapshot_ref": listed["meta"]["snapshot_ref"]})
+    assert download.status_code == 200, download.get_json()
+    exported = {row["编号"]: row for row in csv.DictReader(io.StringIO(download.data.decode("utf-8-sig")))}
+    assert (exported["'0012"]["资料类别"], exported["'0012"]["名称"], exported["'0012"]["已填项"], exported["'0012"]["检查项"]) == (
+        "人员", "数字工号", str(entity["filled_fields"]), str(entity["checked_fields"]))
+
+
+@pytest.mark.parametrize("change,status", [
+    # 总览不读个人日历：改备注不让读票过期。
+    ("UPDATE OperatorCalendar SET remark='改过的备注' WHERE operator_id='O1'", 200),
+    ("UPDATE Operators SET remark='改过的备注' WHERE operator_id='O1'", 409),
+])
+def test_overview_snapshot_binds_only_the_tables_it_reads(overview_client, change, status):
+    conn = overview_client.batch_conn
+    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,"
+                 "periods_json) VALUES ('O1','2026-12-01','workday',1,'yes','yes','原备注','[]')")
+    conn.commit()
+    listed, _ = _overview(overview_client)
+    conn.execute(change)
+    conn.commit()
+    reread = overview_client.get(BASE, query_string={"scope": json.dumps(SCOPE), "snapshot_ref": listed["meta"]["snapshot_ref"]})
+    assert reread.status_code == status, reread.get_json()
+    if status == 409:
+        assert reread.get_json()["error"]["code"] == "snapshot_stale"
+
 
 _OVERVIEW_FORMAT = "资料总览的查询条件格式不对，请刷新页面后重试。"
 
@@ -276,3 +323,27 @@ def test_overview_scope_rejects_duplicate_keys_nonfinite_numbers_and_oversized_u
     body = response.get_json()
     assert response.status_code == 400 and body["ok"] is False and body["error"]["code"] == "invalid_input", body
     assert body["error"]["message"] == message
+
+
+def test_batch_pending_review_only_flags_unreviewed_rows_while_reviewed_shortfall_keeps_pending_issue(overview_client):
+    """BM-11：同批存在未复核行与已复核缺料行时，待复核只挂未复核行，已复核行照常发出 batch_material.pending。"""
+    conn = overview_client.batch_conn
+    conn.execute("INSERT INTO Materials(material_id,name,spec,unit) VALUES ('MAT2','second material','second spec','kg')")
+    # MAT1 未复核 (NULL, 1)，MAT2 已复核 (5, 0) 但需求 10 仅到料 2。
+    conn.executemany(
+        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
+        "reviewed_batch_quantity,quantity_review_required) VALUES ('FREE-001',?,?,?,?,?,?)",
+        [
+            ("MAT1", 10, 10, "no", None, 1),
+            ("MAT2", 10, 2, "no", 5, 0),
+        ],
+    )
+    conn.commit()
+
+    result, mat1 = _overview(overview_client)
+    mat2 = next(row for row in result["data"]["rows"] if row["business_code"] == "MAT2")
+    mat1_issues = _section(overview_client, result, mat1, "issues")
+    mat2_issues = _section(overview_client, result, mat2, "issues")
+    assert [row["rule"] for row in mat1_issues] == ["batch_material.material_review_required"]
+    assert [row["rule"] for row in mat2_issues] == ["batch_material.pending"]
+    assert "已到料 2" in mat2_issues[0]["evidence"]

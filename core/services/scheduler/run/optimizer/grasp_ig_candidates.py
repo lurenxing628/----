@@ -57,7 +57,7 @@ def _evaluate_candidate(
         "decoded_batch_order": decoded.decoded_batch_order,
         "metrics": decoded.metrics,
         "score": (float(decoded.summary.failed_ops),) + objective_score(objective_name, decoded.metrics),
-        "algo_stats": decoded.algo_stats,
+        "fallback_counts": decoded.fallback_counts,
         "resource_pair_rank": {},
     }
     candidate["archive_ref"] = decoded.archive_ref()

@@ -31,18 +31,18 @@ def common_prefix_length(first: Sequence[int], second: Sequence[int]) -> int:
 class CheckpointStore:
     def __init__(self, count: int) -> None:
         self.count = count
-        self.disabled_reason: Optional[str] = None
 
     @property
     def enabled(self) -> bool:
-        return self.count > 0 and self.disabled_reason is None
+        return self.count > 0
 
-    def disable(self, reason: str) -> None:
-        self.disabled_reason = reason
+    def disable(self) -> None:
+        """A capture refused mid-decode turns checkpoints off for the rest of the search."""
+        self.count = 0
 
     def request_for(self, size: int) -> Tuple[Optional[DecodeCheckpointRequest], List[DecodeCheckpoint]]:
         captured: List[DecodeCheckpoint] = []
-        positions = checkpoint_positions(size, self.count) if self.enabled else []
+        positions = checkpoint_positions(size, self.count)
         if not positions:
             return None, captured
         return DecodeCheckpointRequest(positions, captured.append), captured

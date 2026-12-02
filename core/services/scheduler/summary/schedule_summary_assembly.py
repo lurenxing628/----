@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 from core.algorithm_contracts.types import ScheduleSummary
 from core.models.enums import YesNo
 from core.models.objective import best_score_schema, comparison_metric_key
-from core.services.scheduler.contracts.graph_public_summary import project_public_graph_analysis
 from core.services.scheduler.contracts.schedule_summary_types import (
     AlgorithmSummaryState,
     RuntimeState,
@@ -40,22 +39,17 @@ def _actionable_missing_internal_resource_op_ids(
 def _algo_freeze_window_dict(
     state: AlgorithmSummaryState,
 ) -> Dict[str, Any]:
-    freeze_state = state.freeze_state
-    freeze_window = {
-        "enabled": YesNo.YES.value if bool(freeze_state.get("enabled")) else YesNo.NO.value,
-        "days": freeze_state["days"],
-        "frozen_op_count": len(state.ctx.frozen_op_ids),
-        "frozen_batch_count": len(state.frozen_batch_ids),
+    freeze = state.ctx.freeze
+    freeze_window: Dict[str, Any] = {
+        "enabled": YesNo.YES.value if freeze.enabled else YesNo.NO.value,
+        "days": freeze.days,
+        "frozen_op_count": len(freeze.frozen_op_ids),
+        "frozen_batch_count": len({seed["batch_id"] for seed in freeze.seed_results}),
     }
-    if freeze_state.get("freeze_applied"):
-        freeze_window["freeze_state"] = freeze_state.get("freeze_state")
+    if freeze.applied:
         freeze_window["freeze_applied"] = True
-        freeze_window["freeze_application_status"] = freeze_state.get("freeze_application_status")
-    if (
-        freeze_state["freeze_state"] == "disabled"
-        and freeze_state.get("freeze_disabled_reason") is not None
-    ):
-        freeze_window["freeze_disabled_reason"] = freeze_state.get("freeze_disabled_reason")
+    elif freeze.disabled_reason is not None:
+        freeze_window["freeze_disabled_reason"] = freeze.disabled_reason
     return freeze_window
 
 
@@ -75,7 +69,6 @@ def _apply_fallback_algo_fields(algo: Dict[str, Any], fallback_counts: Dict[str,
 def _algo_dict(state: AlgorithmSummaryState) -> Dict[str, Any]:
     ctx = state.ctx
     comparison = ctx.candidate_comparison_public
-    best_score = list(comparison["selection"]["selected_score"]) if comparison is not None else list(ctx.best_score)
     metrics = ctx.best_metrics.public_dict()
     algo: Dict[str, Any] = {
         "mode": ctx.algo_mode,
@@ -86,25 +79,19 @@ def _algo_dict(state: AlgorithmSummaryState) -> Dict[str, Any]:
         "hard_constraints": state.hard_constraints,
         "soft_objectives": [ctx.objective_name],
         "best_score_schema": best_score_schema(ctx.objective_name),
-        "attempts": [],
         # 自动分配开启时资源池建成，extend_downtime_map_for_resource_pool 把池内设备的停机并入。
         "downtime_avoid": {"extend_attempted": ctx.cfg.auto_assign_enabled},
         "freeze_window": _algo_freeze_window_dict(state),
-        "best_score": best_score,
+        "primary_objective": comparison["primary_objective"],
+        "target_objectives": comparison["target_objectives"],
     }
     if metrics:
         algo["metrics"] = metrics
-    if comparison is not None:
-        for key in ("primary_objective", "target_objectives"):
-            algo[key] = comparison[key]
-    if ctx.graph_analysis_public is not None:
-        graph_analysis = project_public_graph_analysis(ctx.graph_analysis_public)
-        if graph_analysis:
-            algo["graph_analysis"] = graph_analysis
-    if comparison is not None:
-        algo["candidate_comparison"] = comparison
+    if ctx.graph_analysis_public:
+        algo["graph_analysis"] = ctx.graph_analysis_public
+    algo["candidate_comparison"] = comparison
     algo["resource_pool"] = _algo_resource_pool_dict(ctx.cfg.auto_assign_enabled)
-    _apply_fallback_algo_fields(algo, state.fallback_counts)
+    _apply_fallback_algo_fields(algo, ctx.fallback_counts)
     return algo
 
 
@@ -114,30 +101,12 @@ def _apply_visible_degradations(
     events: List[Dict[str, Any]],
     counters: Dict[str, Any],
     causes: List[str],
-    completion_status: str,
-    graph_analysis_public: Optional[Dict[str, Any]],
     failure_details: List[Dict[str, Any]],
-) -> Tuple[bool, int, int, int]:
-    degraded_success = False
+) -> Tuple[int, int, int]:
     op_count, scheduled_ops, failed_ops = summary_counts(summary)
-    if _graph_enhancement_degraded(graph_analysis_public):
-        record_summary_degradation(
-            events=events,
-            counters=counters,
-            causes=causes,
-            code="graph_enhancement_degraded",
-            scope="schedule.summary.graph_analysis",
-            field="graph_analysis",
-            message="工序图报告已生成，但图增强排队因循环依赖关闭，本次退回普通排法。",
-            count=1,
-        )
-        degraded_success = completion_status == "success"
     # Every failure detail carries a literal code (run_state._failure_detail).
     dispatch_failure_count = len(failure_details)
     if dispatch_failure_count:
-        # 注意：这里不像上面 graph 分支那样抬 degraded_success——这是刻意的，不是漏写。
-        # 有派工失败/跳过明细蕴含 failed_count>0，故 completion_status 必非 "success"，二者代码层面互斥；
-        # 补 `or completion=="success"` 只会引入一条永不成立的死逻辑。
         record_summary_degradation(
             events=events,
             counters=counters,
@@ -148,21 +117,7 @@ def _apply_visible_degradations(
             message="部分工序没有形成有效排程，摘要已保留失败和跳过明细。",
             count=dispatch_failure_count,
         )
-    return degraded_success, op_count, scheduled_ops, failed_ops
-
-
-def _graph_enhancement_degraded(graph_analysis_public: Optional[Dict[str, Any]]) -> bool:
-    # Every graph public projection carries literal status/mode (schedule_graph_report.py); a disallowed
-    # enhancement always names its literal disabled reason (schedule_graph_dispatch_context.py).
-    if graph_analysis_public is None:
-        return False
-    public = graph_analysis_public
-    return bool(
-        public["status"] == "available"
-        and public["mode"] == "on"
-        and public.get("graph_enhancement_allowed") is False
-        and public["graph_enhancement_disabled_reason"] == "schedule_graph_cycle"
-    )
+    return op_count, scheduled_ops, failed_ops
 
 
 def build_result_summary_obj(
@@ -186,13 +141,11 @@ def build_result_summary_obj(
     degradation_events = list(summary_degradation["events"])
     degradation_counters = dict(summary_degradation["counters"])
     result_degraded_causes: List[str] = []
-    result_degraded_success, op_count, scheduled_ops, failed_ops = _apply_visible_degradations(
+    op_count, scheduled_ops, failed_ops = _apply_visible_degradations(
         summary=ctx.summary,
         events=degradation_events,
         counters=degradation_counters,
         causes=result_degraded_causes,
-        completion_status=completion_status,
-        graph_analysis_public=ctx.graph_analysis_public,
         failure_details=failure_details,
     )
 
@@ -215,7 +168,6 @@ def build_result_summary_obj(
         "unscheduled_batch_ids_sample": runtime_state.unscheduled_batch_ids_sample,
         "degradation_events": degradation_events,
         "degradation_counters": degradation_counters,
-        "degraded_success": result_degraded_success,
         "degraded_causes": result_degraded_causes,
         "counts": {
             "batch_count": len(ctx.batches),
@@ -252,14 +204,13 @@ def build_result_summary_obj(
         "warnings": warnings,
         "time_cost_ms": time_cost_ms,
     }
-    if ctx.execution_snapshot_revision:
-        op_ids = list(ctx.execution_snapshot_op_ids)
-        result_summary["execution_snapshot"] = {
-            "revision_kind": "content_v2",
-            "execution_snapshot_op_ids": op_ids,
-            "execution_snapshot_op_count": ctx.execution_snapshot_op_count,
-            "execution_snapshot_op_ids_sample": op_ids[:50],
-            "execution_snapshot_op_ids_truncated": len(op_ids) > 50,
-        }
+    op_ids = ctx.execution_snapshot_op_ids
+    result_summary["execution_snapshot"] = {
+        "revision_kind": "content_v2",
+        "execution_snapshot_op_ids": op_ids,
+        "execution_snapshot_op_count": ctx.execution_snapshot_op_count,
+        "execution_snapshot_op_ids_sample": op_ids[:50],
+        "execution_snapshot_op_ids_truncated": len(op_ids) > 50,
+    }
     apply_summary_diagnostics(result_summary, ctx)
     return result_summary

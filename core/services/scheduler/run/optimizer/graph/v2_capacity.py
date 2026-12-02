@@ -3,74 +3,83 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta
 from fractions import Fraction
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from core.algorithm_contracts.resource_occupancy import PreparedSeedApplication
-from core.algorithm_contracts.resource_pool import ResourcePool
+from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.value_domains import INTERNAL
 
-_RESIDUAL_CAPACITY_MAX_WINDOW_DAYS = 30
+if TYPE_CHECKING:
+    from core.algorithms.greedy.auto_assign import ResourceCandidates
+
+_RESIDUAL_CAPACITY_MAX_WINDOW = timedelta(days=30)
 _ResourceKey = Tuple[Optional[str], Optional[str], str]
+# A machine/operator pair's exact (window, residual) capacity hours, ``0 <= residual <= window``.
+_Capacity = Tuple[Fraction, Fraction]
 
 
 class FixedResourceBlockingFacts:
-    """Fixed blocking spans and resource candidates owned by one captured feature input, across its windows."""
+    """Fixed blocking spans and resource candidates owned by one captured feature input, across its windows.
 
-    def __init__(self, *, downtime_map: Dict[str, List[Tuple[datetime, datetime]]],
-                 seed_results_by_resource_id: Dict[str, Dict[str, List[Tuple[datetime, datetime]]]],
-                 resource_pool: ResourcePool) -> None:
+    ``occupancies`` are the resource occupancies every decode holds before its first operation: the run's seed
+    applications and its completed actual production outside the run, the spans ``prepare_run_state`` occupies on
+    the decode timelines. They are indexed by resource once here.
+    """
+
+    def __init__(
+        self,
+        *,
+        downtime_map: Dict[str, List[Tuple[datetime, datetime]]],
+        occupancies: Iterable[ResourceOccupancy],
+        resource_candidates_for: Callable[[Any], ResourceCandidates],
+    ) -> None:
         self._downtime_map = downtime_map
-        self._seed_results = seed_results_by_resource_id
-        self.resource_pool = resource_pool
-        self._pairs: Dict[Tuple[str, Optional[str]], List[Tuple[datetime, datetime]]] = {}
-        self._window_capacities: Dict[Tuple[str, Optional[str], Any, datetime, datetime], Tuple[float, float, float]] = {}
-        self._calendar_windows: Dict[Tuple[Optional[str], Any, datetime, datetime], Fraction] = {}
+        self._occupancies = _occupancies_by_resource_id(occupancies)
+        self.resource_candidates_for = resource_candidates_for
+        self._pairs: Dict[Tuple[str, str], List[Tuple[datetime, datetime]]] = {}
+        self._window_capacities: Dict[Tuple[str, str, Any, datetime, datetime], _Capacity] = {}
+        self._calendar_windows: Dict[Tuple[str, Any, datetime, datetime], Fraction] = {}
         self._machine_operators: Dict[_ResourceKey, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {}
 
-    def machine_operators(self, op: Any, *, machine_ids: Tuple[str, ...]) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
-        """Each candidate machine with the operators that could staff ``op`` on it; a machine that needs an
-        automatically chosen operator and has none drops out."""
+    def machine_operators(self, op: Any, *, candidates: ResourceCandidates) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+        """Each candidate machine with the non-empty operators that could staff ``op`` on it; a machine with no
+        qualified operator drops out. A fixed operator keeps its own calendar even when the automatic pool is empty."""
         key = (op.machine_id, op.operator_id, op.op_type_id)
         if key not in self._machine_operators:
-            pool = self.resource_pool
-            fixed_operator = op.operator_id
-            requires_auto_operator = not fixed_operator and (bool(op.machine_id) or op.op_type_id in pool.machines_by_op_type)
-            fixed_operator_ids = pool.qualified_operators((fixed_operator,), op.op_type_id) if fixed_operator else None
-            pairs: List[Tuple[str, Tuple[str, ...]]] = []
-            for machine_id in machine_ids:
-                operator_ids = (
-                    fixed_operator_ids
-                    if fixed_operator_ids is not None
-                    else pool.qualified_operators(pool.operators_by_machine.get(machine_id, ()), op.op_type_id)
+            fixed_operator = candidates.fixed_operator
+            if fixed_operator:
+                self._machine_operators[key] = tuple(
+                    (machine_id, (fixed_operator,)) for machine_id in candidates.machines
                 )
-                if requires_auto_operator and not operator_ids:
-                    continue
-                pairs.append((machine_id, operator_ids))
-            self._machine_operators[key] = tuple(pairs)
+            else:
+                pairs: List[Tuple[str, Tuple[str, ...]]] = []
+                for machine_id in candidates.machines:
+                    operator_ids = candidates.operators_for_machine(machine_id)
+                    if not operator_ids:
+                        continue
+                    pairs.append((machine_id, operator_ids))
+                self._machine_operators[key] = tuple(pairs)
         return self._machine_operators[key]
 
-    def _resource_seeds(self, kind: str, resource_id: Optional[str]) -> List[Tuple[datetime, datetime]]:
-        # seed_results_by_resource_id always holds both kinds, keyed only by non-empty ids.
-        return self._seed_results[kind].get(resource_id or "", [])
+    def _resource_occupancies(self, kind: str, resource_id: str) -> List[Tuple[datetime, datetime]]:
+        # _occupancies_by_resource_id always holds both kinds, keyed only by non-empty ids.
+        return self._occupancies[kind].get(resource_id, [])
 
-    def segments_for(self, machine_id: str, operator_id: Optional[str]) -> List[Tuple[datetime, datetime]]:
+    def segments_for(self, machine_id: str, operator_id: str) -> List[Tuple[datetime, datetime]]:
         key = machine_id, operator_id
         if key not in self._pairs:
             self._pairs[key] = _merge_segments(
                 self._downtime_map.get(machine_id, [])
-                + self._resource_seeds("machine", machine_id)
-                + self._resource_seeds("operator", operator_id)
+                + self._resource_occupancies("machine", machine_id)
+                + self._resource_occupancies("operator", operator_id)
             )
         return self._pairs[key]
 
-    def window_capacity(
-        self, key: Tuple[str, Optional[str], Any, datetime, datetime]
-    ) -> Optional[Tuple[float, float, float]]:
+    def window_capacity(self, key: Tuple[str, str, Any, datetime, datetime]) -> Optional[_Capacity]:
         return self._window_capacities.get(key)
 
     def remember_window_capacity(
-        self, key: Tuple[str, Optional[str], Any, datetime, datetime], value: Tuple[float, float, float]
-    ) -> Tuple[float, float, float]:
+        self, key: Tuple[str, str, Any, datetime, datetime], value: _Capacity
+    ) -> _Capacity:
         self._window_capacities[key] = value
         return value
 
@@ -81,10 +90,8 @@ class FixedResourceBlockingFacts:
         due_exclusive: datetime,
         *,
         priority: Any,
-        operator_id: Optional[str],
+        operator_id: str,
     ) -> Fraction:
-        if due_exclusive <= start_dt:
-            return Fraction(0)
         key = (operator_id, priority, start_dt, due_exclusive)
         cached = self._calendar_windows.get(key)
         if cached is not None:
@@ -110,26 +117,25 @@ def residual_capacity_for_operation(
 ) -> Dict[str, float]:
     if op.source != INTERNAL:
         return _capacity_payload(
-            0.0,
-            0.0,
-            0.0,
+            Fraction(0),
+            Fraction(0),
             candidate_machine_count=0,
             resource_candidate_machine_count=0,
             bottleneck_machine_count=0,
         )
-    machine_ids = prepared.resource_pool.static_machine_candidates(op.machine_id, op.operator_id, op.op_type_id)
+    resource_candidates = prepared.resource_candidates_for(op)
+    machine_ids = resource_candidates.machines
     if not machine_ids or window_end <= start_dt:
         return _capacity_payload(
-            0.0,
-            0.0,
-            0.0,
+            Fraction(0),
+            Fraction(0),
             candidate_machine_count=0,
             resource_candidate_machine_count=len(machine_ids),
             bottleneck_machine_count=1 if machine_ids else 0,
         )
 
     priority = batch.priority
-    machine_operators = prepared.machine_operators(op, machine_ids=machine_ids)
+    machine_operators = prepared.machine_operators(op, candidates=resource_candidates)
     effective_candidate_machine_count = len(machine_operators)
     candidates = [
         _machine_residual_capacity(
@@ -144,49 +150,33 @@ def residual_capacity_for_operation(
         for machine_id, operator_ids in machine_operators
     ]
     if not candidates:
+        # Every candidate machine needs an automatically chosen operator and has none qualified.
         return _capacity_payload(
-            0.0,
-            0.0,
-            0.0,
+            Fraction(0),
+            Fraction(0),
             candidate_machine_count=0,
             resource_candidate_machine_count=len(machine_ids),
-            bottleneck_machine_count=1 if machine_ids else 0,
+            bottleneck_machine_count=1,
         )
-    window_hours, blocked_hours, residual_hours = max(candidates, key=_capacity_rank)
+    window, residual = max(candidates, key=_capacity_rank)
     return _capacity_payload(
-        window_hours,
-        blocked_hours,
-        residual_hours,
+        window,
+        residual,
         candidate_machine_count=effective_candidate_machine_count,
         resource_candidate_machine_count=len(machine_ids),
         bottleneck_machine_count=effective_candidate_machine_count,
     )
 
 
-def seed_results_by_resource_id(
-    seed_applications: Iterable[PreparedSeedApplication],
-) -> Dict[str, Dict[str, List[Tuple[datetime, datetime]]]]:
-    out: Dict[str, Dict[str, List[Tuple[datetime, datetime]]]] = {"machine": {}, "operator": {}}
-    for app in seed_applications:
-        for occ in app.occupancies:
-            span = (occ.start_time, occ.end_time)
-            if occ.machine_id:
-                out["machine"].setdefault(occ.machine_id, []).append(span)
-            if occ.operator_id:
-                out["operator"].setdefault(occ.operator_id, []).append(span)
-    return out
-
-
-def residual_capacity_window_end(*, start_dt: datetime, due_exclusive: Optional[datetime]) -> datetime:
-    max_end = start_dt + timedelta(days=_RESIDUAL_CAPACITY_MAX_WINDOW_DAYS)
-    return max_end if due_exclusive is None else min(due_exclusive, max_end)
+def residual_capacity_window_end(*, start_dt: datetime, due_exclusive: datetime) -> datetime:
+    """The due end, cut at the residual-capacity horizon after ``start_dt``."""
+    return min(due_exclusive, start_dt + _RESIDUAL_CAPACITY_MAX_WINDOW)
 
 
 def bottleneck_on(*, bottleneck_score: float, residual_capacity_pressure: float, machine_count: int) -> float:
-    if int(machine_count) <= 0:
-        return float(bottleneck_score)
-    residual_bonus = float(residual_capacity_pressure) / math.sqrt(float(machine_count))
-    return float(bottleneck_score + residual_bonus)
+    if machine_count <= 0:
+        return bottleneck_score
+    return bottleneck_score + residual_capacity_pressure / math.sqrt(machine_count)
 
 
 def _machine_residual_capacity(
@@ -198,7 +188,7 @@ def _machine_residual_capacity(
     priority: Any,
     calendar_service: Any,
     prepared: FixedResourceBlockingFacts,
-) -> Tuple[float, float, float]:
+) -> _Capacity:
     operator_payloads = [
         _machine_operator_residual_capacity(
             machine_id=machine_id,
@@ -209,7 +199,7 @@ def _machine_residual_capacity(
             calendar_service=calendar_service,
             prepared=prepared,
         )
-        for operator_id in (operator_ids or (None,))
+        for operator_id in operator_ids
     ]
     return max(operator_payloads, key=_capacity_rank)
 
@@ -217,13 +207,13 @@ def _machine_residual_capacity(
 def _machine_operator_residual_capacity(
     *,
     machine_id: str,
-    operator_id: Optional[str],
+    operator_id: str,
     start_dt: datetime,
     due_exclusive: datetime,
     priority: Any,
     calendar_service: Any,
     prepared: FixedResourceBlockingFacts,
-) -> Tuple[float, float, float]:
+) -> _Capacity:
     cache_key = (machine_id, operator_id, priority, start_dt, due_exclusive)
     cached = prepared.window_capacity(cache_key)
     if cached is not None:
@@ -244,40 +234,49 @@ def _machine_operator_residual_capacity(
         operator_id=operator_id,
         prepared=prepared,
     )
-    residual = window - blocked
-    return prepared.remember_window_capacity(
-        cache_key, (float(window), float(blocked), float(residual))
-    )
+    return prepared.remember_window_capacity(cache_key, (window, window - blocked))
 
 
 def _capacity_payload(
-    window_hours: float,
-    blocked_hours: float,
-    residual_hours: float,
+    window: Fraction,
+    residual: Fraction,
     *,
     candidate_machine_count: int,
     resource_candidate_machine_count: int,
     bottleneck_machine_count: int,
 ) -> Dict[str, float]:
-    if window_hours <= 0.0:
-        pressure = 1.0 if int(resource_candidate_machine_count) > 0 else 0.0
+    """The exact capacity hours (``0 <= residual <= window``) leave this payload as floats: the pressure is the
+    window share the fixed blocking takes; without window capacity it is full exactly when a machine is a candidate."""
+    if window > 0:
+        pressure = float(1 - residual / window)
     else:
-        ratio = max(0.0, min(1.0, float(residual_hours) / float(window_hours)))
-        pressure = max(0.0, min(1.0, 1.0 - ratio))
+        pressure = 1.0 if resource_candidate_machine_count > 0 else 0.0
     return {
-        "residual_capacity_window_hours": float(window_hours),
-        "residual_capacity_blocked_hours": float(blocked_hours),
-        "residual_capacity_hours": float(residual_hours),
-        "residual_capacity_pressure": float(pressure),
-        "candidate_machine_count": int(candidate_machine_count),
-        "bottleneck_machine_count": int(bottleneck_machine_count),
+        "residual_capacity_window_hours": float(window),
+        "residual_capacity_pressure": pressure,
+        "candidate_machine_count": candidate_machine_count,
+        "bottleneck_machine_count": bottleneck_machine_count,
     }
 
 
-def _capacity_rank(item: Tuple[float, float, float]) -> Tuple[float, float, float, float]:
-    window_hours, blocked_hours, residual_hours = item
-    ratio = float(residual_hours) / float(window_hours) if float(window_hours) > 0.0 else 0.0
-    return (ratio, float(residual_hours), float(window_hours), -float(blocked_hours))
+def _capacity_rank(item: _Capacity) -> Tuple[Fraction, Fraction, Fraction]:
+    window, residual = item
+    ratio = residual / window if window > 0 else Fraction(0)
+    return (ratio, residual, window)
+
+
+def _occupancies_by_resource_id(
+    occupancies: Iterable[ResourceOccupancy],
+) -> Dict[str, Dict[str, List[Tuple[datetime, datetime]]]]:
+    # A seed occupancy may leave its machine or operator empty; an outside occupancy always names both.
+    out: Dict[str, Dict[str, List[Tuple[datetime, datetime]]]] = {"machine": {}, "operator": {}}
+    for occ in occupancies:
+        span = (occ.start_time, occ.end_time)
+        if occ.machine_id:
+            out["machine"].setdefault(occ.machine_id, []).append(span)
+        if occ.operator_id:
+            out["operator"].setdefault(occ.operator_id, []).append(span)
+    return out
 
 
 def _merge_segments(segments: Iterable[Tuple[datetime, datetime]]) -> List[Tuple[datetime, datetime]]:
@@ -301,7 +300,7 @@ def _blocked_capacity_fraction(
     segments: Iterable[Tuple[datetime, datetime]],
     *,
     priority: Any,
-    operator_id: Optional[str],
+    operator_id: str,
     prepared: FixedResourceBlockingFacts,
 ) -> Fraction:
     total = Fraction(0)
@@ -327,5 +326,4 @@ __all__ = [
     "residual_capacity_window_end",
     "bottleneck_on",
     "residual_capacity_for_operation",
-    "seed_results_by_resource_id",
 ]

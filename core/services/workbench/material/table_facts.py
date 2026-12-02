@@ -19,18 +19,14 @@ class MaterialRow:
 
 
 def material_row(raw):
-    """The one storage-boundary check of a read Materials row. Every query LEFT JOINs the active identity for ref and
-    revision; the identity table's CHECKs pin both, so only a missing identity fails."""
-    ref = raw["ref"]
-    if ref is None:
-        raise WorkbenchCommandRejected("storage_failure", "物料缺少系统编号，请联系维护人员核对资料。", 500)
+    """The one storage-boundary check of a read Materials row, which joins its active identity."""
     stock = raw["stock_qty"]
     if stock is not None and not is_stored_number(stock):
         cause = ValueError("Materials material_id={!r} stock_qty={!r}".format(raw["material_id"], stock))
         raise WorkbenchCommandRejected(
             "storage_failure", "物料「{}」的库存数量不是有效数字或超出有效范围，请核对原资料。".format(raw["material_id"]),
             500) from cause
-    return MaterialRow(raw, ref, stock)
+    return MaterialRow(raw, raw["ref"], stock)
 
 
 def material_table_index(rows):

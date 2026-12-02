@@ -49,7 +49,7 @@ def native_calendar(rows=(), operator_rows=()):
         conn.commit()
         conn.execute("PRAGMA query_only = ON")
         before = conn.total_changes
-        yield CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+        yield CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=("O1",)))
         assert conn.total_changes == before, "Scheduling wrote to the calendar fixture"
     finally:
         conn.close()

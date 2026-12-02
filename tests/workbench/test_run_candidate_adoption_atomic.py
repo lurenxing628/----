@@ -1,17 +1,14 @@
-"""Actual SQL rollback, concurrent receipt replay and adoption command resolution."""
+"""Actual SQL rollback, concurrent receipt replay and direct adoption history recording."""
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 
-from core.models.workbench_command import WorkbenchCommandRejected, WorkbenchCommandUncertain
-from core.services.workbench.facts.candidate_facts import TABLE_KEYS
-from core.services.workbench.facts.run_data_context import restored_context_ref
+from core.models.workbench_command import WorkbenchCommandRejected
 from tests.workbench.run_candidate_adoption_support import BASE, INTENT, KEY, api, candidate, preview, service, snapshot
 from tests.workbench.run_candidate_adoption_support import candidate_case as _case  # noqa: F401
-from tests.workbench.run_candidate_support import connect
-from tests.workbench.trial_adoption_support import BAD_RESOURCE_NAMES
+from tests.workbench.run_candidate_support import compute_two_objectives, connect
 
 
 def test_receipt_insert_failure_rolls_back_candidate_adoption(candidate_case):
@@ -28,12 +25,13 @@ def test_receipt_insert_failure_rolls_back_candidate_adoption(candidate_case):
     ref = candidate(case)
     token = preview(case, ref)
     before = snapshot(case.conn)
-    with pytest.raises(WorkbenchCommandUncertain):
+    with pytest.raises(WorkbenchCommandRejected) as not_saved:
         service(case.conn).adopt(ref, token, KEY, INTENT)
+    assert not_saved.value.code == "storage_failure"
     assert snapshot(case.conn) == before
     assert not case.conn.in_transaction
     svc = service(case.conn)
-    assert svc.commands.lookup(KEY, action=svc._action, context_ref=ref) is None
+    assert svc.commands.repo.get(KEY) is None
 
 
 def test_two_connections_concurrently_replay_one_adoption(candidate_case):
@@ -58,6 +56,42 @@ def test_two_connections_concurrently_replay_one_adoption(candidate_case):
     assert len({row["receipt_ref"] for row in results}) == 1
     assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 1
     assert case.conn.execute("SELECT COUNT(*) FROM OperationLogs WHERE action='adopt_run_candidate'").fetchone()[0] == 1
+
+
+def test_same_key_adoption_replays_when_scheduler_lock_is_taken_after_concurrent_commit(candidate_case, monkeypatch):
+    """双请求同 request_key：后到请求错过锁外重放后，前一个请求提交且 worker 立刻占走 RUN_SCHEDULE_LOCK 时，
+    仍在锁内二次重放命中已提交回执，而非误报 scheduling_busy；不同 request_key 仍报 scheduling_busy。"""
+    from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
+
+    case = candidate_case
+    ref = candidate(case)
+    token = preview(case, ref)
+    second_svc = service(case.conn)
+    real_replay = second_svc.commands.replay_prepared
+    committed = []
+
+    def racing_replay(**kwargs):
+        if not committed:
+            other = connect(case.path)
+            try:
+                with case.app.app_context():
+                    committed.append(service(other).adopt(ref, token, KEY, INTENT))
+            finally:
+                other.close()
+            assert RUN_SCHEDULE_LOCK.acquire(blocking=False)
+            return None
+        return real_replay(**kwargs)
+
+    monkeypatch.setattr(second_svc.commands, "replay_prepared", racing_replay)
+    try:
+        replayed = second_svc.adopt(ref, token, KEY, INTENT)
+        assert replayed == {**committed[0], "replayed": True}
+        with pytest.raises(WorkbenchCommandRejected) as busy:
+            service(case.conn).adopt(ref, token, KEY + "-other", INTENT)
+        assert busy.value.code == "scheduling_busy"
+    finally:
+        if RUN_SCHEDULE_LOCK.locked():
+            RUN_SCHEDULE_LOCK.release()
 
 
 def test_adoption_reuses_one_capture_through_input_and_constraints(candidate_case, monkeypatch):
@@ -87,109 +121,61 @@ def test_adoption_reuses_one_capture_through_input_and_constraints(candidate_cas
     assert counts and set(counts.values()) == {1}
 
 
-def test_adoption_command_resolution_keeps_live_pending_and_identifies_replaced_context(candidate_case, monkeypatch):
-    case = candidate_case
-    ref = candidate(case)
-    adopter = service(case.conn)
-    checked = adopter.preview(ref)
-    current = checked["data_context_ref"]
-    reads = []
-
-    def context_ref():
-        reads.append(case.conn.in_transaction)
-        return current
-
-    monkeypatch.setattr(adopter.data_context, "ref", context_ref)
-    pending = adopter.resolve_command(ref, KEY, run_ref=checked["run_ref"], data_context_ref=current)
-    assert pending == {
-        "state": "not_observed",
-        "receipt": None,
-        "may_be_in_flight": True,
-        "resolution": "unresolved",
-        "data_context_ref": current,
-    }
-    assert reads == [True]
-    other = restored_context_ref("another-database", [])
-    for candidate_ref, options in (
-        ("f" * 48, {"data_context_ref": current}),
-        (ref, {"run_ref": "e" * 48, "data_context_ref": current}),
-        (ref, {"data_context_ref": other}),
-    ):
-        replaced = adopter.resolve_command(candidate_ref, KEY, **options)
-        assert replaced == {
-            "state": "not_observed",
-            "receipt": None,
-            "may_be_in_flight": False,
-            "resolution": "context_replaced",
-            "data_context_ref": current,
-        }
-    assert not case.conn.in_transaction
-    # A bare 64-hex digest is not a data generation that production ever issued.
-    for options in ({"run_ref": "invalid", "data_context_ref": current}, {"data_context_ref": "f" * 48},
-                    {"data_context_ref": "a" * 64}):
-        with pytest.raises(WorkbenchCommandRejected) as exc:
-            adopter.resolve_command(ref, KEY, **options)
-        assert exc.value.code == "invalid_input" and exc.value.status == 400
-    assert reads == [True] * 4
-
-
-def test_candidate_preview_does_not_read_data_context_for_missing_candidate(candidate_case, monkeypatch):
-    adopter = service(candidate_case.conn)
-
-    def unexpected_context():
-        raise AssertionError("missing candidates must not read the maintenance journal")
-
-    monkeypatch.setattr(adopter.data_context, "ref", unexpected_context)
-    with pytest.raises(WorkbenchCommandRejected) as exc:
-        adopter.preview("f" * 48)
-    assert exc.value.code == "entity_not_found" and exc.value.status == 404
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_candidate_preview_maps_data_context_failure_to_storage_failure(candidate_case, monkeypatch, enabled):
-    from core.services.workbench.facts.run_data_context import RunDataContext
+def test_adoption_history_entry_digests_the_checked_run_archive_with_one_archive_read(candidate_case, monkeypatch):
+    from core.services.workbench.facts.candidate_store import CandidateStore
+    from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+    from core.services.workbench.history_entries.conditions import extract_entry_condition_digests
+    from core.services.workbench.history_entries.metric_window import history_window_bounds
+    from core.services.workbench.history_entries.packets import RunPacket
+    from core.shared.strict_json import canonical_json
+    from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
 
     case = candidate_case
-    ref = candidate(case)
+    _run_ref, refs = compute_two_objectives(case)
+    ref, sibling_ref = refs[0], refs[1]
+    sql_statements = []
+    case.conn.set_trace_callback(sql_statements.append)
+    try:
+        token = preview(case, ref)
+        reads = []
+        with monkeypatch.context() as patch:
+            for name in ("job_capture", "receipt_state_and_result", "candidate_manifest_rows", "candidate_row", "task_rows"):
+                def counted(repo, *args, _read=getattr(WorkbenchRunCandidateRepository, name), _name=name):
+                    reads.append(_name)
+                    return _read(repo, *args)
+                patch.setattr(WorkbenchRunCandidateRepository, name, counted)
+            adopted = service(case.conn).adopt(ref, token, KEY, INTENT)
+    finally:
+        case.conn.set_trace_callback(None)
+    assert adopted["ok"] and not adopted["replayed"], adopted
+    # 核对与写历史条目在同一个写事务里：条件归档、回执、单候选记录与安排行各只读一次，0 次按 run_ref 扫描兄弟候选归档长度。
+    assert sorted(reads) == ["candidate_row", "job_capture", "receipt_state_and_result", "task_rows"]
+    cand_sql = [s for s in sql_statements if "WorkbenchRunCandidates" in s]
+    assert cand_sql
+    assert not any("WHERE run_ref" in s or "ORDER BY sequence" in s or sibling_ref in s for s in cand_sql)
+    entry = case.conn.execute(
+        "SELECT entry_ref, run_ref, candidate_ref, objective_json, static_condition_digest, default_7d_calendar_digest"
+        " FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,),
+    ).fetchone()
+    assert entry["candidate_ref"] == ref
+    store = CandidateStore(case.conn)
+    with candidate_read_snapshot(case.conn):
+        capture = store.capture(entry["run_ref"])
+        packet = RunPacket(entry["run_ref"], entry["entry_ref"], capture, store.generation_facts(capture),
+                           store.receipt(store.run(entry["run_ref"])), store.candidate(ref), store.tasks(ref))
+        objective, static_digest, calendar_digest = extract_entry_condition_digests(
+            packet, history_window_bounds(packet)
+        )
+    # 核对没有改动它读出的存档：条目与重新读出的存档算出同一份目标与条件摘要。
+    assert static_digest is not None and calendar_digest is not None
+    assert (entry["objective_json"], entry["static_condition_digest"], entry["default_7d_calendar_digest"]) == (
+        canonical_json(objective), static_digest, calendar_digest
+    )
 
-    def unavailable_context(self, *args, **kwargs):
-        raise RuntimeError("maintenance journal unavailable")
 
-    monkeypatch.setattr(RunDataContext, "ref", unavailable_context)
-    response = api(case, enabled=enabled).post(BASE + ref + "/adopt-preview", json={})
-    assert response.status_code == 500, response.get_data(as_text=True)
-    assert response.get_json()["error"]["code"] == "storage_failure"
+def test_candidate_preview_route_is_read_only_and_adoption_writes_final_history_entry(candidate_case):
+    import json
 
-
-def test_recorded_adoption_replays_before_reading_the_data_context(candidate_case, monkeypatch):
-    case = candidate_case
-    ref = candidate(case)
-    adopter = service(case.conn)
-    checked = adopter.preview(ref)
-
-    def unavailable_context():
-        raise RuntimeError("maintenance journal unavailable")
-
-    monkeypatch.setattr(adopter.data_context, "ref", unavailable_context)
-    adopted = adopter.adopt(ref, checked["write_context"]["write_token"], KEY, INTENT)
-    other = restored_context_ref("another-database", [])
-    resolved = adopter.resolve_command(ref, KEY, run_ref="e" * 48, data_context_ref=other)
-    assert resolved == {
-        "state": "recorded",
-        "receipt": {**adopted, "replayed": True},
-        "may_be_in_flight": False,
-        "resolution": "recorded",
-        "data_context_ref": other,
-    }
-    assert adopter.adopt(ref, "", KEY, INTENT)["receipt_ref"] == adopted["receipt_ref"]
-    with pytest.raises(WorkbenchCommandRejected) as exc:
-        adopter.resolve_command("f" * 48, KEY, data_context_ref=other)
-    assert exc.value.code == "request_key_conflict"
-    with pytest.raises(RuntimeError, match="maintenance journal unavailable"):
-        adopter.resolve_command(ref, "candidate-adoption-not-recorded", data_context_ref=other)
-
-
-def test_candidate_adoption_resolution_route_is_read_only_and_not_cached(candidate_case):
     case = candidate_case
     ref = candidate(case)
     before = snapshot(case.conn)
@@ -205,31 +191,22 @@ def test_candidate_adoption_resolution_route_is_read_only_and_not_cached(candida
     assert preview_response.headers["Cache-Control"] == "no-store"
     preview_payload = preview_response.get_json()
     assert preview_payload["meta"]["snapshot_ref"] is None and "." not in preview_payload["meta"]["as_of"]
-    checked = preview_payload["data"]
-    response = client.get(BASE + ref + "/adoption-commands/" + KEY,
-                          query_string={"run_ref": checked["run_ref"], "data_context_ref": checked["data_context_ref"]})
-    assert response.status_code == 200, response.get_data(as_text=True)
-    assert response.headers["Cache-Control"] == "no-store"
-    assert response.get_json() == {
-        "state": "not_observed",
-        "receipt": None,
-        "may_be_in_flight": True,
-        "resolution": "unresolved",
-        "data_context_ref": checked["data_context_ref"],
-    }
-    replaced = client.get(BASE + "f" * 48 + "/adoption-commands/" + KEY,
-                          query_string={"data_context_ref": checked["data_context_ref"]})
-    assert replaced.status_code == 200 and replaced.get_json() == {
-        "state": "not_observed",
-        "receipt": None,
-        "may_be_in_flight": False,
-        "resolution": "context_replaced",
-        "data_context_ref": checked["data_context_ref"],
-    }
-    for query in ({}, {"run_ref": checked["run_ref"]}, {"data_context_ref": "a" * 64}):
-        rejected = client.get(BASE + ref + "/adoption-commands/" + KEY, query_string=query)
-        assert rejected.status_code == 400 and rejected.get_json()["error"]["code"] == "invalid_input"
+    assert "data_context_ref" not in preview_payload["data"]
     assert snapshot(case.conn) == before
+
+    with pytest.raises(WorkbenchCommandRejected) as missing:
+        service(case.conn).preview("f" * 48)
+    assert missing.value.code == "entity_not_found" and missing.value.status == 404
+
+    adopted = service(case.conn).adopt(ref, preview_payload["data"]["write_context"]["write_token"], KEY, INTENT)
+    assert adopted["ok"] and not adopted["replayed"]
+    assert service(case.conn).adopt(ref, "", KEY, INTENT) == {**adopted, "replayed": True}
+    entry = case.conn.execute(
+        "SELECT entry_ref, receipt_ref, times_json FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,)
+    ).fetchone()
+    assert entry["entry_ref"] == "adoption:" + adopted["receipt_ref"]
+    assert entry["receipt_ref"] == adopted["receipt_ref"]
+    assert json.loads(entry["times_json"])["committed_at_utc"].endswith("Z")
 
 
 @pytest.mark.parametrize("failure", [KeyError("missing internal field"), TypeError("invalid internal call")])
@@ -254,108 +231,6 @@ def test_internal_adoption_proof_errors_remain_system_failures(candidate_case, m
     assert case.conn.execute("SELECT COUNT(*) FROM Schedule").fetchone()[0] == 0
 
 
-def test_archive_column_order_corruption_is_rejected_at_admission_boundary(candidate_case, monkeypatch):
-    from copy import deepcopy
-
-    from core.services.workbench.facts.candidate_store import CandidateStore
-    from core.services.workbench.run.candidate_adoption_validation import validate_adoption
-
-    case = candidate_case
-    ref = candidate(case)
-    read = CandidateStore.capture
-
-    def reordered(store, run_ref):
-        # 列与行同步倒序违背存档内嵌 DDL 列序，在读取候选准入源头即拦截；采用预览与采用都原样报 500。
-        capture = dict(read(store, run_ref))
-        facts = deepcopy(capture["facts"])
-        facts["columns"]["Parts"] = facts["columns"]["Parts"][::-1]
-        facts["tables"]["Parts"] = [row[::-1] for row in facts["tables"]["Parts"]]
-        capture["facts"] = facts
-        return capture
-
-    monkeypatch.setattr(CandidateStore, "capture", reordered)
-    before = snapshot(case.conn)
-    with pytest.raises(WorkbenchCommandRejected) as read_rejected:
-        store = CandidateStore(case.conn)
-        with store.snapshot():
-            store.generation_facts(store.capture(store.candidate_run(ref)))
-    assert (read_rejected.value.code, read_rejected.value.status) == ("candidate_artifact_invalid", 500)
-    for adoption in (lambda: validate_adoption(case.conn, ref), lambda: service(case.conn).preview(ref)):
-        with pytest.raises(WorkbenchCommandRejected) as rejected:
-            adoption()
-        assert (rejected.value.code, rejected.value.status) == ("candidate_artifact_invalid", 500)
-    response = api(case).post(BASE + ref + "/adopt-preview", json={})
-    assert response.status_code == 500 and response.get_json()["error"]["code"] == "candidate_artifact_invalid"
-    assert snapshot(case.conn) == before
-
-
-def _drop_rows(archive, name, **match):
-    columns = archive["columns"][name]
-    positions = {columns.index(column): value for column, value in match.items()}
-    archive["tables"][name] = [row for row in archive["tables"][name]
-                               if any(row[position] != value for position, value in positions.items())]
-
-
-def _swap_operation_ids(archive):
-    position = archive["columns"]["WorkbenchPlanSourceRefs"].index("source_key")
-    first, second = archive["tables"]["WorkbenchPlanSourceRefs"]
-    first[position], second[position] = second[position], first[position]
-
-
-def _rename(archive, table, key, value):
-    columns = archive["columns"][table]
-    (row,) = [row for row in archive["tables"][table] if row[columns.index(TABLE_KEYS[table])] == key]
-    row[columns.index("name")] = value
-
-
-# A stored generation archive the admission boundary takes whole, lacking one relation an adopted task records,
-# naming each operation's ref with the other operation's id, or naming the arranged machine or the operations' type
-# with a name readers do not show.
-_ARCHIVE_DAMAGE = {
-    "machine_row_missing": lambda archive: _drop_rows(archive, "Machines", machine_id="M1"),
-    "machine_ref_missing": lambda archive: _drop_rows(archive, "WorkbenchEntityRefs", kind="machine", entity_key="M1"),
-    "batch_row_missing": lambda archive: _drop_rows(archive, "Batches", batch_id="B1"),
-    "operation_ref_misbound": _swap_operation_ids,
-    **{"machine_name_" + kind: lambda archive, value=value: _rename(archive, "Machines", "M1", value)
-       for kind, value in BAD_RESOURCE_NAMES.items()},
-    **{"op_type_name_" + kind: lambda archive, value=value: _rename(archive, "OpTypes", "T1", value)
-       for kind, value in BAD_RESOURCE_NAMES.items()},
-}
-
-
-@pytest.mark.parametrize("damage", sorted(_ARCHIVE_DAMAGE))
-def test_adoption_reads_archive_relations_and_rejects_a_missing_misbound_or_unshowable_one(candidate_case, monkeypatch,
-                                                                                         damage):
-    import json
-
-    from core.shared.strict_json import canonical_json
-    from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
-
-    case = candidate_case
-    case.operation(seq=2)
-    case.conn.commit()
-    ref = candidate(case)
-    token = preview(case, ref)
-    read = WorkbenchRunCandidateRepository.job_capture
-
-    def damaged(repo, run_ref):
-        row = dict(read(repo, run_ref))
-        archive = json.loads(row["conditions_archive_json"])
-        _ARCHIVE_DAMAGE[damage](archive)
-        text = canonical_json(archive)
-        row.update(conditions_archive_json=text, conditions_archive_bytes=len(text.encode("utf-8")))
-        return row
-
-    monkeypatch.setattr(WorkbenchRunCandidateRepository, "job_capture", damaged)
-    before = snapshot(case.conn)
-    with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).adopt(ref, token, KEY, INTENT)
-    assert (rejected.value.code, rejected.value.status) == ("candidate_artifact_invalid", 500)
-    response = api(case).post(BASE + ref + "/adopt-preview", json={})
-    assert response.status_code == 500 and response.get_json()["error"]["code"] == "candidate_artifact_invalid"
-    assert snapshot(case.conn) == before
-
-
 def test_adoption_records_the_operation_type_name_as_the_run_archived_it(candidate_case):
     # 工种名与资源名同一准入：合法名称首尾的空白原样写进正式计划，不裁剪。
     case = candidate_case
@@ -366,21 +241,9 @@ def test_adoption_records_the_operation_type_name_as_the_run_archived_it(candida
     assert [row[0] for row in case.conn.execute("SELECT DISTINCT op_type_label FROM Schedule")] == [" Turning "]
 
 
-def test_http_candidate_adopt_binds_adoption_command_result_target_on_lost_ack(candidate_case):
-    from flask import g, request
-
-    from tests.workbench.trial_support import CommitFailureConnection
-    from tests.workbench.trial_support import connect as trial_connect
-
+def test_http_candidate_adopt_invalid_ref_returns_400(candidate_case):
     case = candidate_case
-    ref = candidate(case)
-    client = api(case, connection_factory=lambda path: trial_connect(path, factory=CommitFailureConnection))
-
-    @case.app.before_request
-    def lose_ack():
-        if request.method == "POST" and request.path.endswith("/adopt"):
-            g.db.fail_commit = g.db.acknowledge_only = True
-
+    client = api(case)
     invalid_ref_resp = client.post(
         BASE + "not-a-valid-ref/adopt",
         json={"write_token": "unused", "request_key": KEY, "input": INTENT},
@@ -389,35 +252,6 @@ def test_http_candidate_adopt_binds_adoption_command_result_target_on_lost_ack(c
     invalid_payload = invalid_ref_resp.get_json()
     assert invalid_payload["committed"] is False
     assert "result_target" not in invalid_payload["error"]
-
-    preview_data = client.post(BASE + ref + "/adopt-preview", json={}).get_json()["data"]
-    response = client.post(
-        BASE + ref + "/adopt",
-        json={
-            "write_token": preview_data["write_context"]["write_token"],
-            "request_key": KEY,
-            "input": INTENT,
-        },
-    )
-    assert response.status_code == 500
-    value = response.get_json()
-    expected_target = BASE + ref + "/adoption-commands/" + KEY
-    assert value["committed"] == "unknown"
-    assert value["error"]["request_key"] == KEY
-    assert value["error"]["result_target"] == expected_target
-    assert value["error"]["retryable"] is False
-
-    resolved = client.get(
-        value["error"]["result_target"],
-        query_string={
-            "run_ref": preview_data["run_ref"],
-            "data_context_ref": preview_data["data_context_ref"],
-        },
-    )
-    assert resolved.status_code == 200
-    receipt = resolved.get_json()
-    assert receipt["state"] == "recorded" and receipt["may_be_in_flight"] is False and receipt["resolution"] == "recorded"
-    assert receipt["receipt"]["data"]["candidate_ref"] == ref
 
 
 
@@ -469,20 +303,27 @@ def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_su
     from core.models.content import StoredJsonCorrupt
     from core.models.workbench_run_adoption import CandidateAdoptionBlocked
     from core.services.workbench.run import candidate_adoption_validation
+    from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
 
     case = candidate_case
     ref = candidate(case)
-    case.conn.execute("UPDATE WorkbenchCommandReceipts SET outcome_json='{' WHERE action='scheduling.run'")
-    case.conn.commit()
-    before = snapshot(case.conn)
-    with pytest.raises(CandidateAdoptionBlocked) as blocked:
-        candidate_adoption_validation.validate_adoption(case.conn, ref)
-    assert blocked.value.code == "candidate_artifact_invalid"
-    assert isinstance(blocked.value.__cause__, StoredJsonCorrupt)
-    checked = service(case.conn).preview(ref)
-    assert checked["validation"]["can_adopt"] is False
-    assert [row["code"] for row in checked["validation"]["issues"]] == ["candidate_artifact_invalid"]
-    assert snapshot(case.conn) == before
+    read_receipt = WorkbenchRunCandidateRepository.receipt_state_and_result
+
+    def corrupt_receipt(repo, run_ref):
+        state, _result_json, _result_bytes = read_receipt(repo, run_ref)
+        return state, "{", 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkbenchRunCandidateRepository, "receipt_state_and_result", corrupt_receipt)
+        before = snapshot(case.conn)
+        with pytest.raises(CandidateAdoptionBlocked) as blocked:
+            candidate_adoption_validation.validate_adoption(case.conn, ref)
+        assert blocked.value.code == "candidate_artifact_invalid"
+        assert isinstance(blocked.value.__cause__, StoredJsonCorrupt)
+        checked = service(case.conn).preview(ref)
+        assert checked["validation"]["can_adopt"] is False
+        assert [row["code"] for row in checked["validation"]["issues"]] == ["candidate_artifact_invalid"]
+        assert snapshot(case.conn) == before
 
     failure = WorkbenchCommandRejected("storage_failure", "注入的其他存储失败", 500)
 
@@ -493,3 +334,17 @@ def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_su
     with pytest.raises(WorkbenchCommandRejected) as raised:
         candidate_adoption_validation.validate_adoption(case.conn, ref)
     assert raised.value is failure
+
+
+def test_candidate_adoption_disabled_rejects_bad_token_with_stale_write_before_409(candidate_case):
+    """BM-5：候选采用未开通时，坏票先返 409 stale_write，合法票才返 409 candidate_adoption_not_connected。"""
+    case = candidate_case
+    ref = candidate(case)
+    valid_token = preview(case, ref)
+    disabled_svc = service(case.conn, enabled=False)
+    with pytest.raises(WorkbenchCommandRejected) as bad:
+        disabled_svc.adopt(ref, "bad-token", "bm5-cand-bad-token-01", INTENT)
+    assert (bad.value.code, bad.value.status) == ("stale_write", 409)
+    with pytest.raises(WorkbenchCommandRejected) as disabled:
+        disabled_svc.adopt(ref, valid_token, "bm5-cand-valid-token-01", INTENT)
+    assert (disabled.value.code, disabled.value.status) == ("candidate_adoption_not_connected", 409)

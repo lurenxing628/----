@@ -1,4 +1,4 @@
-/* Actual marks keep their report / baseline / remaining meaning; gold carries process emphasis. */
+/* Actual marks keep their report / baseline meaning; gold carries process emphasis. */
 .fg-live .fg-track>.fg-mark,.fg-live .fg-track>.wb-point,.fg-live .fg-row-canvas { z-index:var(--wb-z-gantt-mark); }
 .fg-live .fg-mark[data-gantt-muted],.fg-live .wb-point[data-gantt-muted] { opacity:.66; }
 .aps-workbench .fg-live .fg-mark[data-gantt-critical]>.fg-mark-face { outline:1px solid var(--wb-gantt-gold);outline-offset:-1px; }

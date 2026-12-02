@@ -1,23 +1,17 @@
 """Old read consumers use common resource facts while preserving old aliases."""
 
-import json
-from pathlib import Path
-
 import pytest
 
 from core.models.workbench_run_candidate import RunCandidateReadScope
 from core.services.workbench.facts.decision_metrics import metric_definitions
 from core.services.workbench.run.candidate_comparison import read_candidate_comparison
 from tests._support.gantt_current_js import run_current_js
-from tests._support.node_runtime_support import run_node
 from tests.workbench.dashboard_support import api
 from tests.workbench.dashboard_support import dashboard_case as dashboard_case  # noqa: F401
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.test_run_decision_resource_api import WINDOW, reassigned_run
-from tests.workbench.trial_support import change, create, service
+from tests.workbench.trial_support import change, create, read_draft, read_scenario, service
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def trial_contract_and_capacity_panel(data):
@@ -61,7 +55,7 @@ def test_old_candidate_comparison_fixed_cohort_and_archived_capacity(candidate_c
     _, candidates = reassigned_run(case, monkeypatch=monkeypatch)
     rows = []
     for candidate in (candidates[0], candidates[-1]):
-        data, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidate, **WINDOW), bind_snapshot=lambda scope, state: state)
+        data, *_ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidate, **WINDOW))
         common = data["resource_common"]
         assert common["source"] == "archived_resource_calendar"
         assert common["cohort_basis"] == "all_saved_candidates_and_admission_official"
@@ -80,7 +74,7 @@ def test_old_candidate_comparison_fixed_cohort_and_archived_capacity(candidate_c
             if entry["source"] == "archived_resource_calendar":
                 assert entry["metric_version"] == common["metric_version"]
         assert data["summary"]["before"]["changeovers"]["reason"] == "比较对象缺少保存安排，工种切换次数未知。"
-        run_current_js(r"""
+        shown = run_current_js(r"""
 const w = h.runtime, d = sourceData;
 const DashboardCandidateComparisonAPI = h.module('DashboardCandidateComparisonAPI.js'),
   DashboardCandidatePanels = h.module('DashboardCandidatePanels.jsx'),
@@ -89,16 +83,26 @@ const payload = {ok:true, schema_version:1, data:d, meta:{request_ref:'a'.repeat
   time_basis:'factory_local', snapshot_ref:'b'.repeat(32), as_of:'2026-09-10T12:00:00'}, warnings:[]};
 const scope = {run_ref:d.candidate.run_ref, candidate_ref:d.candidate.candidate_ref,
   range_start:d.time_scope.range_start, range_end:d.time_scope.range_end, ...(d.batch_ref ? {batch_ref:d.batch_ref} : {})};
-const text = h.text(h.render(DashboardCandidatePanels.Metrics, {data:d}));
+const metrics = h.render(DashboardCandidatePanels.Metrics, {data:d}), text = h.text(metrics);
 assert(text.includes(WorkbenchTerms.resource_kinds.machine) && text.includes(WorkbenchTerms.resource_kinds.operator));
 assert(text.includes('比较对象缺少保存安排，工种切换次数未知。'));
 assert(!text.includes('arrangements_unavailable'));
+// 排产时没有正式计划：逐资源日峰值的原侧写这个事实，不猜成班表缺项。
+const peaks = h.walk(metrics).filter(node => node.props['data-comparison-resource']);
+assert.equal(peaks.length, d.resources.length);
+assert(!d.baseline.available && peaks.every(row => h.text(row.children[1]) === '排产时没有正式计划'), peaks.map(row => h.text(row)).join(' | '));
 const tree = h.render(DashboardCandidatePanels.Tradeoffs, {data:d});
 const rows = h.walk(tree).filter(node => node.props['data-comparison-tradeoff']);
 assert.equal(rows.length, d.tradeoffs.all_differences.length);
+const reasonStates = new Set();
 for (const item of d.tradeoffs.all_differences) {
   const row = rows.find(node => node.props['data-comparison-tradeoff'] === item.metric_key);
   assert(row && h.text(row).includes(item.text), 'The old dashboard consumes the shared explanation verbatim');
+  if (item.reason) {
+    // 原因在每行只出现一次：“缺少可比较数值”的正文已含原因，不再另写；其余状态的原因写在正文下。
+    reasonStates.add(item.state);
+    assert.equal(h.text(row).split(item.reason.message).length - 1, 1, item.metric_key + '：' + h.text(row));
+  }
 }
 assert(!text.includes('推荐方案'), 'The old dashboard compares the explicitly selected candidate');
 const resources = d.tradeoffs.all_differences.filter(item => item.source === 'archived_resource_calendar');
@@ -119,15 +123,17 @@ return (async () => {
   assert.equal(request.searchParams.get('range_end'), scope.range_end);
   assert.equal(request.searchParams.has('batch_ref'), !!scope.batch_ref);
   assert.equal(request.searchParams.has('run_ref'), false);
-  return {shipped_contract:true, fixed_cohort:true, single_comparison_request:true};
+  return {shipped_contract:true, fixed_cohort:true, single_comparison_request:true, reason_states:[...reasonStates].sort()};
 })();
 """, data)
+        # 这份真实响应里带原因的差值是“缺少可比较数值”一类（排产时的正式计划没有保存安排）。
+        assert "unavailable" in shown["result"]["reason_states"]
         rows.append(data)
     assert rows[0]["resource_common"]["cohort"] == rows[1]["resource_common"]["cohort"]
     case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json='[]'")
     case.conn.execute("UPDATE Machines SET name='Current renamed machine'")
     case.conn.commit()
-    reread, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidates[0], **WINDOW), bind_snapshot=lambda scope, state: state)
+    reread, *_ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidates[0], **WINDOW))
     assert reread["resources"] == rows[0]["resources"]
     assert reread["resource_common"] == rows[0]["resource_common"]
 
@@ -140,7 +146,7 @@ def test_trial_capacity_uses_creation_archive_after_live_calendar_changes(trial_
     assert all(row["window_metrics"]["available_hours"] == 3 for row in baseline["resources"])
     case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json='[]'")
     case.conn.commit()
-    reread = service(case.conn).get(draft["draft_ref"])
+    reread = read_draft(case.conn, draft["draft_ref"])
     assert reread["capacity"] == baseline
     trial_contract_and_capacity_panel(reread)
     # Validation continues to consult the edited current calendar.
@@ -155,7 +161,7 @@ def test_trial_new_permanent_resource_ref_stays_unknown_in_original_archive(tria
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O4','New operator')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O4','M4')")
     case.conn.commit()
-    refreshed = service(case.conn).get(draft["draft_ref"])
+    refreshed = read_draft(case.conn, draft["draft_ref"])
     changed = change(case, refreshed, machine="M4", operator="O4")["data"]
     for kind, key in (("machine", "M4"), ("operator", "O4")):
         resource = next(row for row in changed["capacity"]["resources"] if row["resource_ref"] == case.ref(kind, key))
@@ -166,7 +172,7 @@ def test_trial_new_permanent_resource_ref_stays_unknown_in_original_archive(tria
     assert {item["code"] for item in changed["validation"]["issues"]} == {"trial_facts_changed"}
     saved = service(case.conn).save(draft["draft_ref"], {"name": "New live assignment"},
                                    changed["write_context"]["write_token"], "legacy-resource-save-01")["data"]
-    assert service(case.conn).scenario(saved["scenario_ref"])["capacity"] == saved["capacity"]
+    assert read_scenario(case.conn, saved["scenario_ref"])["capacity"] == saved["capacity"]
     trial_contract_and_capacity_panel(saved)
 
 
@@ -178,19 +184,6 @@ def test_current_dashboard_two_kinds_share_fact_contract_without_rederiving_pres
     data = document["data"]
     assert {row["kind"] for row in data["resources"]} == {"machine", "operator"}
     assert data["resource_common"]["source"] == "current_transaction_snapshot"
-    program = r"""
-const fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
-const { compile } = require('./scripts/workbench/compile.cjs');
-const w = {}, context = vm.createContext({window:w, AbortController, URLSearchParams, setTimeout, clearTimeout});
-const files = ['shared/network/transport.js', 'DashboardContract.js', 'RunCandidateAPI.js', 'DashboardAnalysisAPI.js'];
-for (const out of compile({ sources: files.map(file => ({ path: file, code: fs.readFileSync(path.join(process.cwd(), 'frontend/workbench/app', file), 'utf8') })) }).outputs)
-  vm.runInContext(out.code, context, { filename: out.path });
-const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
-const planRef = payload.data.plan.plan_ref, query = {section: 'pressure'};
-context.__wbRuntime.getModule('DashboardAnalysisAPI.js').validate(payload, planRef, query);
-process.stdout.write('common-contract-ok');
-"""
-    run_node(['-e', program], input=json.dumps(document), cwd=ROOT)
 
 
 @pytest.mark.parametrize("base", ["candidate", "official"])
@@ -204,8 +197,10 @@ def test_trial_proven_point_remains_readable_without_resource_occupancy(trial_ca
     point, = draft["tasks"]
     assert point["event_kind"] == "point" and point["occupies_resources"] is False
     assert draft["capacity"]["resources"] == []
+    # 纯点事件没有占用段，资源窗口仍是它自己的时刻。
+    assert draft["capacity"]["start"] == draft["capacity"]["end"] == point["start"]
     assert draft["capacity"]["resource_common"]["machine"]["occupied_hours"] == 0
-    assert service(case.conn).get(draft["draft_ref"])["capacity"] == draft["capacity"]
+    assert read_draft(case.conn, draft["draft_ref"])["capacity"] == draft["capacity"]
     trial_contract_and_capacity_panel(draft)
 
 

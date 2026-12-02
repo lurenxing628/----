@@ -1,18 +1,32 @@
 """Cell texts shared by every decision export table."""
 
+from core.models.workbench_terms import DECISION_DIRECTION_LABELS
+from core.services.workbench.facts.export_cells import messages_text
+
+#: 覆盖与资料状态（应排范围、交付覆盖、指标覆盖、工序变化覆盖、班表与切换事件）的中文叫法；页面没有同一格的词，沿用导出现有写法。
+STATE_LABELS = {"complete": "完整", "partial": "部分", "unavailable": "缺少资料", "not_applicable": "范围无适用对象"}
+
+
+def delta_direction_text(delta):
+    """变化方向格，与页面 ``RunDecisionMetrics.jsx`` 的 ``deltaDirectionText`` 同一读法：差值为空写“完整差值待确认”，
+    有数（含 0）写方向词表的中文。``neutral`` 既交给没有差值的比较，也交给不评好坏的真实变化，只看方向会把前者说成“变化”。"""
+    return "完整差值待确认" if delta["value"] is None else DECISION_DIRECTION_LABELS[delta["direction"]]
+
 
 def issue_text(value):
-    """One cell for an issue code, an issue dict, or a list of either; nothing recorded stays empty."""
-    if isinstance(value, str):
-        return value
+    """缺项格，原因已带中文说明：一条原因（``{code, message, …}``）写它的说明；若干条原因用“；”连接，一条也没有写“无”；
+    没有记录的保持空。"""
+    if value is None:
+        return None
     if isinstance(value, dict):
-        return value.get("message") or value.get("code")
-    return "；".join(str(item.get("message") or item.get("code")) if isinstance(item, dict) else str(item) for item in value or ()) or None
+        return value["message"]
+    return messages_text([item["message"] for item in value])
+
+
+def code_issue_text(codes, labels):
+    """缺项格，原因是代号：每个代号按这一列自己的词表 ``labels`` 写中文，多条用“；”连接，一条也没有写“无”。"""
+    return messages_text([labels[code] for code in codes])
 
 
 def baseline_ref(baseline):
     return baseline["candidate_ref"] if baseline["kind"] == "candidate" else baseline["baseline_ref"]
-
-
-def boolean_text(value):
-    return None if value is None else "是" if value else "否"

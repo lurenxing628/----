@@ -1,14 +1,22 @@
 """Fixed source preparation, 6-column lineage eligibility and zero post-lock split SQL."""
 
-import json
-from datetime import date
+from datetime import date, timedelta
 
 from core.infrastructure.transaction import TransactionManager
-from core.services.scheduler import template_lineage_query
+from core.services.material import stage_availability
 from core.services.scheduler.template_lineage import TemplateLineageWriter
+from core.services.workbench.batch import quantity_split as split_module
 from core.services.workbench.batch.facts import BatchFacts
+from core.services.workbench.batch.quantity_split import WorkbenchQuantitySplitService, normalize_split
 from core.services.workbench.batch.scope import BatchFactScope
-from tests.workbench.template_lineage_support import create, instance_for, lineage, origin
+from core.services.workbench.batch.service import WorkbenchBatchService
+from tests.workbench.template_lineage_support import (
+    create,
+    instance_for,
+    lineage,
+    lineage_problems_for_ref,
+    origin,
+)
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
 
@@ -43,24 +51,30 @@ def test_batch_copies_prepare_raw_sources_once_and_reuse_across_targets(lineage_
     conn.commit()
     facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
     source_rows = [row for row in facts["BatchOperations"] if row["batch_id"] == "PREP-SOURCE"]
+    prep_trace = []
     trace.clear()
     with TransactionManager(conn).transaction():
         writer = TemplateLineageWriter(conn)
-        conn.set_trace_callback(trace.append)
+        conn.set_trace_callback(prep_trace.append)
         try:
-            prepared = writer.prepare_instances(source_rows, facts=facts, complete_facts=True)
-            for code in ("PREP-FIRST", "PREP-SECOND"):
-                conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)", (code,))
-                for row in prepared:
-                    writer.copy_prepared_instance(code, row)
+            prepared = writer.prepare_instances(source_rows, facts=facts)
         finally:
             conn.set_trace_callback(None)
-    selects = [sql for sql in trace if sql.lstrip().upper().startswith("SELECT")]
+        conn.set_trace_callback(trace.append)
+        try:
+            for code in ("PREP-FIRST", "PREP-SECOND"):
+                conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)", (code,))
+                writer.copy_prepared_instances(code, prepared)
+        finally:
+            conn.set_trace_callback(None)
+    assert len(prep_trace) == 1 and "WorkbenchTemplateLineageOrigins" in prep_trace[0], prep_trace
+    assert "WorkbenchPlanSourceRefs" not in prep_trace[0], prep_trace
+    selects = [sql for sql in prep_trace + trace if sql.lstrip().upper().startswith("SELECT")]
     assert not any(
         "FROM WorkbenchEntityRefs r" in sql or "FROM BatchExternalContexts" in sql
         for sql in selects
     )
-    assert sum("FROM WorkbenchTemplateLineageOrigins" in sql for sql in selects) == 1
+    assert sum("WorkbenchTemplateLineageOrigins" in sql for sql in selects) == 1
     assert not any("WorkbenchTemplateLineageEvents" in sql or "birth_event_id" in sql for sql in trace)
     contexts = [
         dict(row)
@@ -87,13 +101,11 @@ def test_copy_eligibility_freezes_at_birth_after_change_back_replacement_and_mul
     def copy_from(op_id, code):
         with TransactionManager(conn).transaction():
             conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)", (code,))
+            loaded_facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
+            source_rows = [row for row in loaded_facts["BatchOperations"] if row["id"] == op_id]
             writer = TemplateLineageWriter(conn)
-            prepared = writer.prepare_instances(
-                [{"id": op_id}],
-                facts=BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load(),
-                complete_facts=True,
-            )[0]
-            return writer.copy_prepared_instance(code, prepared)
+            prepared = writer.prepare_instances(source_rows, facts=loaded_facts)
+            return writer.copy_prepared_instances(code, prepared)[0]
 
     early_first, early_second = copy_from(source_id, "HISTORY-EARLY-1"), copy_from(source_id, "HISTORY-EARLY-2")
     with TransactionManager(conn).transaction():
@@ -123,18 +135,13 @@ def test_copy_eligibility_freezes_at_birth_after_change_back_replacement_and_mul
     assert not case.lineage_repo.origin_rows([instance_for(case, replaced_id)["operation_ref"]])
 
     for operation_id in (early_first, early_second):
-        facts = lineage(case, operation_id)
-        ref = instance_for(case, operation_id)["operation_ref"]
-        assert not facts["problems"][ref]
-        assert set(facts) == {"origins", "problems"}
-        assert "_prepared" not in json.dumps(facts)
+        assert lineage(case, operation_id) == []
 
-    combined = template_lineage_query.TemplateLineageQuery(conn).read([source["operation_ref"], changed_ref])
-    assert [row["code"] for row in combined["problems"][source["operation_ref"]]] == [
+    assert [row["code"] for row in lineage_problems_for_ref(conn, source["operation_ref"])] == [
         "template_instance_retired",
         "template_instance_modified",
     ]
-    assert [row["code"] for row in combined["problems"][changed_ref]] == [
+    assert [row["code"] for row in lineage_problems_for_ref(conn, changed_ref)] == [
         "template_copy_source_unqualified",
         "template_instance_retired",
         "template_instance_modified",
@@ -161,40 +168,100 @@ def test_calibration_merges_and_sorts_duplicate_exclusion_reasons_across_bound_a
     assert by_code["production_reports_missing"] == 3
 
 
-def test_single_split_captures_lineage_in_same_snapshot_with_zero_post_lock_sql(lineage_case):
+def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write_transaction(lineage_case, monkeypatch):
     case, conn = lineage_case, lineage_case.conn
+    today = date.today().isoformat()
+    later_day = (date.fromisoformat(today) + timedelta(days=3)).isoformat()
     ancestor_op_id = create(case, "SPLIT-ANCESTOR", quantity=10)
     with TransactionManager(conn).transaction():
-        conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('SPLIT-GEN2','P1',6)")
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,ready_status,ready_date) "
+            "VALUES ('SPLIT-GEN2','P1','Part 1',6,'no',?)",
+            (today,),
+        )
+        conn.execute("INSERT INTO Materials(material_id,name,unit,status) VALUES ('MAT-SPLIT','Steel','件','active')")
+        req_cur = conn.execute(
+            "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
+            "reviewed_batch_quantity,quantity_review_required) "
+            "VALUES ('SPLIT-GEN2','MAT-SPLIT',6,1,'no',6,0)"
+        )
+        req_id = req_cur.lastrowid
+        conn.executemany(
+            "INSERT INTO BatchMaterialArrivals(requirement_id,arrival_date,quantity) VALUES (?,?,?)",
+            [(req_id, today, 1), (req_id, later_day, 4)],
+        )
+        gen1_facts = BatchFactScope(BatchFacts(conn, material_day=today)).load()
+        gen1_rows = [row for row in gen1_facts["BatchOperations"] if row["id"] == ancestor_op_id]
         writer = TemplateLineageWriter(conn)
-        gen1_prepared = writer.prepare_instances(
-            [{"id": ancestor_op_id}],
-            facts=BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load(),
-            complete_facts=True,
-        )[0]
-        gen2_op_id = writer.copy_prepared_instance("SPLIT-GEN2", gen1_prepared)
+        gen1_prepared = writer.prepare_instances(gen1_rows, facts=gen1_facts)
+        (gen2_op_id,) = writer.copy_prepared_instances("SPLIT-GEN2", gen1_prepared)
     gen2_ref = instance_for(case, gen2_op_id)["operation_ref"]
     gen2_batch_ref = conn.execute(
         "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key='SPLIT-GEN2' AND active=1"
     ).fetchone()[0]
 
-    reader = BatchFacts(conn, material_day=date.today().isoformat())
-    with reader.detached_read_snapshot(mode="single_split", target_ref=gen2_batch_ref) as split_scope:
-        conn.execute("UPDATE Batches SET quantity=99 WHERE batch_id='SPLIT-ANCESTOR'")
-        conn.commit()
-        trace = []
-        conn.set_trace_callback(trace.append)
+    reader = BatchFacts(conn, material_day=today)
+    split_service = WorkbenchQuantitySplitService(conn)
+    payload = normalize_split({"as_of_date": today, "quantity": 2})
+
+    normalize_calls = []
+    orig_normalize = split_module.normalize_batch_fields
+
+    def counted_normalize(fields):
+        normalize_calls.append(dict(fields))
+        return orig_normalize(fields)
+
+    monkeypatch.setattr(split_module, "normalize_batch_fields", counted_normalize)
+    monkeypatch.setattr(
+        WorkbenchBatchService,
+        "preparation",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("拆批预检与确认均不应构造 BatchChangePreparation")),
+    )
+
+    preview_trace = []
+    with monkeypatch.context() as preview_mp:
+        preview_mp.setattr(
+            split_module,
+            "reduce_material_readiness",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("拆批预检不应做写专用齐套归约")),
+        )
+        conn.set_trace_callback(preview_trace.append)
         try:
-            facts = split_scope.load()
-            source_ops = [row for row in facts["BatchOperations"] if row["batch_id"] == "SPLIT-GEN2"]
-            captured_lineage = template_lineage_query.TemplateLineageQuery(conn).read_captured(
-                facts["template_lineage_capture"]
-            )
-            prepared = TemplateLineageWriter(conn).prepare_instances(
-                source_ops, facts=facts, complete_facts=False
-            )
+            with reader.detached_read_snapshot(bind=lambda _fingerprint: None, mode="single_split", target_ref=gen2_batch_ref) as preview_scope:
+                plan = split_service.plan_normalized(preview_scope, gen2_batch_ref, payload)
         finally:
             conn.set_trace_callback(None)
-        assert trace == []
-        assert captured_lineage["problems"][gen2_ref] == []
-        assert len(prepared) == 1 and prepared[0].source_eligible is True
+    assert plan["child_code"] == "SPLIT-GEN3" and plan["quantity"] == 2 and plan["remaining_quantity"] == 4
+    assert len(normalize_calls) == 1, normalize_calls
+    assert not any("WorkbenchTemplateLineageOrigins" in sql for sql in preview_trace), preview_trace
+
+    normalize_calls.clear()
+    arrival_day_calls = []
+    orig_arrival_day = stage_availability.arrival_day
+
+    def counted_arrival_day(value):
+        arrival_day_calls.append(value)
+        return orig_arrival_day(value)
+
+    monkeypatch.setattr(stage_availability, "arrival_day", counted_arrival_day)
+    confirm_trace = []
+    with TransactionManager(conn).transaction(begin_immediate=True):
+        confirm_scope = BatchFactScope(reader, command=True, mode="single_split", target_ref=gen2_batch_ref)
+        conn.set_trace_callback(confirm_trace.append)
+        try:
+            outcome = split_service.apply_normalized(confirm_scope, gen2_batch_ref, payload)
+        finally:
+            conn.set_trace_callback(None)
+            confirm_scope.clear()
+    assert outcome.result == "committed" and outcome.data["business_code"] == "SPLIT-GEN3"
+    assert len(normalize_calls) == 1, normalize_calls
+    assert sorted(arrival_day_calls) == sorted([today, later_day]), arrival_day_calls
+    assert conn.execute("SELECT +ready_date FROM Batches WHERE batch_id='SPLIT-GEN3'").fetchone()[0] == today
+    assert sum(
+        sql.lstrip().upper().startswith("SELECT") and "WorkbenchTemplateLineageOrigins" in sql
+        for sql in confirm_trace
+    ) == 1, confirm_trace
+    child_op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='SPLIT-GEN3'").fetchone()[0]
+    assert origin(case, child_op_id)["source_eligible"] == 1
+    assert lineage(case, child_op_id) == []
+    assert [row["code"] for row in lineage_problems_for_ref(conn, gen2_ref)] == ["template_instance_modified"]

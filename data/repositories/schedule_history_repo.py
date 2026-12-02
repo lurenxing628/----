@@ -8,11 +8,8 @@ _INSERT_COLUMNS = (
     "version",
     "plan_ref",
     "adopted_at",
-    "strategy",
     "batch_count",
     "op_count",
-    "result_status",
-    "created_by",
     "request_key",
     "declared_operator",
     "application_operator",
@@ -54,10 +51,10 @@ class ScheduleHistoryRepository(BaseRepository):
 
     def allocate_next_version(self) -> int:
         """
-        原子分配排产版本号（避免并发下 MAX(version)+1 复用）。
+        在正式采用写事务内串行分配排产版本号（避免并发下 MAX(version)+1 复用）。
 
         版本号只由这里从 `ScheduleVersionSeq` 自增表分配（version=PRIMARY KEY AUTOINCREMENT），
-        所以 ScheduleHistory 的版本号不会超过序列表。允许“跳号”（例如落库失败/回滚），但保证不会复用。
+        保证已提交的正式计划版本号永不复用（即使历史行缺失亦不回退）；未提交事务回滚会随事务一起回滚该次序号插入。
         """
         cur = self.execute("INSERT INTO ScheduleVersionSeq DEFAULT VALUES")
         return cast(int, cur.lastrowid)

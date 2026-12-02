@@ -1,10 +1,12 @@
 """Trial commands and public validation, independent of legacy plan roles."""
 
-from typing import NoReturn
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, NoReturn, Optional
 
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES, too_many_batches
-from core.models.workbench_plan_scope import local_time
+from core.models.workbench_plan_scope import parse_local_time, request_window
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
 
@@ -16,6 +18,7 @@ CHANGE = "trial.change"
 SAVE = "trial.save"
 DISCARD = "trial.discard"
 ACTIONS = (CHANGE, SAVE, DISCARD)
+ADOPTION_STALENESS_CODES = frozenset(("trial_facts_changed", "trial_baseline_changed"))
 
 
 def reject(code, message, status=409) -> NoReturn:
@@ -42,13 +45,33 @@ def create_input(value):
     return {"base": {key: reference(base[key])}, "scope": _scope(value.get("scope", {}))}
 
 
+@dataclass(frozen=True)
+class AdmittedTrialChange:
+    task_ref: str
+    start: datetime
+    start_text: str
+    machine_ref: Optional[str]
+    operator_ref: Optional[str]
+
+    def to_command_input(self) -> Dict[str, Optional[str]]:
+        return {
+            "task_ref": self.task_ref,
+            "start": self.start_text,
+            "machine_ref": self.machine_ref,
+            "operator_ref": self.operator_ref,
+        }
+
+
 def _scope(scope):
     fields(scope, (), ("range_start", "range_end", "batch_refs", "resource_type", "resource_ref", "query"))
-    if (scope.get("range_start") is None) != (scope.get("range_end") is None):
+    if any(key in scope and scope[key] is None for key in ("range_start", "range_end")):
         reject("invalid_input", "显示范围起止时间必须一起提供。", 400)
-    if scope.get("range_start") is not None:
-        if local_time(scope["range_start"]) >= local_time(scope["range_end"]):
-            reject("invalid_input", "显示范围开始必须早于结束。", 400)
+    request_window(
+        scope.get("range_start"),
+        scope.get("range_end"),
+        missing_message="显示范围起止时间必须一起提供。",
+        order_message="显示范围开始必须早于结束。",
+    )
     if "batch_refs" in scope:
         if type(scope["batch_refs"]) is not list:
             reject("invalid_input", "请从批次列表里勾选批次。", 400)
@@ -66,19 +89,28 @@ def _scope(scope):
     return scope
 
 
-def change_input(value):
+def change_input(value) -> AdmittedTrialChange:
     fields(value, ("task_ref", "machine_ref", "operator_ref", "start"))
-    return {"task_ref": reference(value["task_ref"]), "start": local_time(value["start"]),
-            **{key: reference(value[key]) if value[key] is not None else None
-               for key in ("machine_ref", "operator_ref")}}
+    start_text = value["start"]
+    start = parse_local_time(start_text)
+    return AdmittedTrialChange(
+        task_ref=reference(value["task_ref"]),
+        start=start,
+        start_text=start_text,
+        machine_ref=reference(value["machine_ref"]) if value["machine_ref"] is not None else None,
+        operator_ref=reference(value["operator_ref"]) if value["operator_ref"] is not None else None,
+    )
 
 
 def save_input(value):
     fields(value, ("name",))
     name = value["name"]
-    if type(name) is not str or not name.strip() or len(name.strip()) > 120:
+    if type(name) is not str:
         reject("invalid_input", "试调方案名称请填 1 至 120 个字。", 400)
-    return {"name": name.strip()}
+    trimmed = name.strip()
+    if not trimmed or len(trimmed) > 120:
+        reject("invalid_input", "试调方案名称请填 1 至 120 个字。", 400)
+    return {"name": trimmed}
 
 
 def discard_input(value):
@@ -99,6 +131,4 @@ def issue(code, message, task_ref=None, related_task_ref=None, severity="blocker
 
 def validation(issues):
     state = "blocked" if any(row["severity"] == "blocker" for row in issues) else "warning" if issues else "valid"
-    review = issue("scenario_adoption_preview_required", "保存试调方案后，正式采用前需要单独预检。", severity="warning")
-    return {"status": state, "can_adopt": False, "issues": issues,
-            "constraints_status": state, "adoption": {"available": False, "blocked_reasons": [review]}}
+    return {"constraints_status": state, "issues": issues}

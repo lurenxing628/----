@@ -2,18 +2,19 @@ from __future__ import annotations
 
 import math
 import sys
-from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
+from datetime import datetime
+from itertools import chain
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, cast
 
 from core.algorithm_contracts.date_parsers import due_exclusive
+from core.algorithm_contracts.material_release import released_start
 from core.algorithm_contracts.priority_constants import PRIORITY_WEIGHT
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.algorithm_contracts.value_domains import EXTERNAL, MERGED
-from core.errors import ValidationError
 from core.services.scheduler.run.optimizer.graph_ready_feature_basis import (
-    BASELINE_ORDERING_FIELD,
     BATCH_WORKLOAD_BASIS,
     SUCCESSOR_WORKLOAD_BASIS,
+    GraphReadyFeatureViews,
 )
 
 from .v2_capacity import (
@@ -21,7 +22,6 @@ from .v2_capacity import (
     bottleneck_on,
     residual_capacity_for_operation,
     residual_capacity_window_end,
-    seed_results_by_resource_id,
 )
 from .workload import batch_ordering_workload_signals, build_work_buckets, operation_workload_signals
 
@@ -37,56 +37,57 @@ _NO_DUE_SACRIFICE_PENALTY = 2.0
 def enrich_graph_ready_v2_metrics(
     metrics_by_op_id: Dict[int, Dict[str, Any]],
     *,
-    operations: List[OpForScheduleAlgo],
+    operations_by_id: Dict[int, OpForScheduleAlgo],
     batches: Dict[str, Any],
     start_dt: datetime,
     calendar_service: Any,
     downtime_map: Dict[str, List[Tuple[datetime, datetime]]],
     seed_results: List[Any],
     graph_ready_context: Dict[str, Any],
+    readiness_gate_enabled: bool,
     budget: SharedSearchBudget,
     native_preparation: NativeSchedulePreparation,
-) -> Optional[Dict[int, Dict[str, Any]]]:
+) -> Optional[GraphReadyFeatureViews]:
+    """Both feature views from one shared preparation, or None once the budget runs out."""
     if budget.clock() >= budget.deadline:
         return None
     inputs = dict(batches=batches, start_dt=start_dt, calendar_service=calendar_service,
                   seed_results=seed_results, graph_ready_context=graph_ready_context)
     inputs["prepared"] = _prepare_common_features(
-        metrics_by_op_id, operations=operations, batches=batches, start_dt=start_dt,
-        downtime_map=downtime_map, native_preparation=native_preparation)
-    out = _enrich_feature_basis(
+        metrics_by_op_id, op_by_id=operations_by_id, batches=batches, start_dt=start_dt,
+        downtime_map=downtime_map, readiness_gate_enabled=readiness_gate_enabled,
+        native_preparation=native_preparation)
+    successor = _enrich_feature_basis(
         feature_basis=SUCCESSOR_WORKLOAD_BASIS, budget=budget, **inputs
     )
-    if out is None:
+    if successor is None:
         return None
     baseline = _enrich_feature_basis(
         feature_basis=BATCH_WORKLOAD_BASIS, budget=budget, **inputs
     )
     if baseline is None:
         return None
-    for op_id, row in out.items():
-        row[BASELINE_ORDERING_FIELD] = baseline[op_id]
-    return out
+    return GraphReadyFeatureViews(successor=successor, baseline=baseline)
 
 
-def _prepare_common_features(metrics, *, operations, batches, start_dt, downtime_map,
-                             native_preparation: NativeSchedulePreparation):
-    op_by_id = {op.id: op for op in operations}
+def _prepare_common_features(metrics, *, op_by_id, batches, start_dt, downtime_map,
+                             readiness_gate_enabled: bool, native_preparation: NativeSchedulePreparation):
     batch_by_op_id = {op_id: batches[op_by_id[op_id].batch_id] for op_id in metrics}
     durations = {
         op_id: _operation_hours(op_by_id[op_id], total_hours_by_op_id=native_preparation.total_hours_by_op_id)
         for op_id in metrics
     }
     due_dates = native_preparation.parsed_due_dates()
-    ready_starts = native_preparation.parsed_ready_starts()
     due_exclusive_by_batch: Dict[str, Optional[datetime]] = {}
     due_hours_by_batch: Dict[str, float] = {}
     priority_weight_by_batch: Dict[str, float] = {}
     for op_id, batch in batch_by_op_id.items():
         batch_id = op_by_id[op_id].batch_id
         if batch_id not in due_exclusive_by_batch:
-            due_day = due_dates[batch_id]
-            due = None if due_day is None else due_exclusive(due_day)
+            deadline = due_exclusive(due_dates[batch_id])
+            # due_exclusive gives both spellings of "no due date" (none, and the 9999-12-31 sentinel) the last
+            # moment; such a batch takes the no-due budget, not a deadline window.
+            due = None if deadline == datetime.max else deadline
             due_exclusive_by_batch[batch_id] = due
             due_hours_by_batch[batch_id] = (
                 _NO_DUE_DEADLINE_HOURS if due is None else _deadline_hours(start_dt=start_dt, due_exclusive=due)
@@ -94,7 +95,6 @@ def _prepare_common_features(metrics, *, operations, batches, start_dt, downtime
             priority_weight_by_batch[batch_id] = PRIORITY_WEIGHT[batch.priority]
     family_ids = sorted({op_by_id[op_id].op_type_id for op_id in metrics})
     family_ranks = {type_id: index for index, type_id in enumerate(family_ids)}
-    processing_ranks = _processing_time_ranks(durations)
     base_row_by_op_id: Dict[int, Dict[str, Any]] = {}
     for op_id, metric in metrics.items():
         op = op_by_id[op_id]
@@ -103,39 +103,53 @@ def _prepare_common_features(metrics, *, operations, batches, start_dt, downtime
         base_row = dict(metric)
         base_row.update(
             {
-                "priority_weight": float(priority_weight),
-                "due_deadline_hours": float(due_hours_by_batch[batch_id]),
-                "weighted_processing_hours": float(durations[op_id] / priority_weight),
+                "priority_weight": priority_weight,
+                "due_deadline_hours": due_hours_by_batch[batch_id],
+                "weighted_processing_hours": durations[op_id] / priority_weight,
                 "changeover_family_rank": family_ranks[op.op_type_id],
-                "processing_time_rank": float(processing_ranks[op_id]),
+                "processing_hours": durations[op_id],
             }
         )
         base_row_by_op_id[op_id] = base_row
-    resource_seeds = seed_results_by_resource_id(native_preparation.seed_applications)
     return {
         "operations": op_by_id,
         "metrics": metrics,
         "durations": durations,
         "batch_by_op_id": batch_by_op_id,
-        "priority_weight_by_op_id": {
-            op_id: priority_weight_by_batch[op_by_id[op_id].batch_id]
-            for op_id in batch_by_op_id
-        },
-        "bottleneck_score_by_op_id": {
-            op_id: float(metric["bottleneck_machine_score"]) for op_id, metric in metrics.items()
-        },
         "due_exclusive_by_op_id": {
             op_id: due_exclusive_by_batch[op_by_id[op_id].batch_id]
             for op_id in batch_by_op_id
         },
         "base_row_by_op_id": base_row_by_op_id,
+        # The decode's fixed occupancies (prepare_run_state): outside actual production and the seed applications.
         "resource_blocking": FixedResourceBlockingFacts(
-            downtime_map=downtime_map, seed_results_by_resource_id=resource_seeds,
-            resource_pool=native_preparation.resource_pool),
+            downtime_map=downtime_map,
+            occupancies=chain(native_preparation.outside_occupancies,
+                              *(app.occupancies for app in native_preparation.seed_applications)),
+            resource_candidates_for=native_preparation.resource_candidates_for),
         "capacity_by_window": {},
         "work_buckets": build_work_buckets(op_by_id, durations),
-        "ready_starts": ready_starts,
+        "release_by_op_id": _operation_releases(
+            op_by_id, metrics, start_dt=start_dt, readiness_gate_enabled=readiness_gate_enabled,
+            native_preparation=native_preparation),
     }
+
+
+def _operation_releases(op_by_id: Dict[int, OpForScheduleAlgo], op_ids: Iterable[int], *, start_dt: datetime,
+                        readiness_gate_enabled: bool,
+                        native_preparation: NativeSchedulePreparation) -> Dict[int, datetime]:
+    """Each operation's own earliest start under the decode's release rules (run_state_setup.prepare_run_state,
+    material_release.released_start): a batch ready start holds its batch back only under the readiness gate,
+    an operation's material release always holds the operation back."""
+    if not readiness_gate_enabled:
+        return {op_id: released_start(op_by_id[op_id], start_dt) for op_id in op_ids}
+    ready_starts = native_preparation.parsed_ready_starts()
+    releases: Dict[int, datetime] = {}
+    for op_id in op_ids:
+        op = op_by_id[op_id]
+        ready_start = ready_starts[op.batch_id]
+        releases[op_id] = released_start(op, start_dt if ready_start is None else max(start_dt, ready_start))
+    return releases
 
 
 def _enrich_feature_basis(*, batches, start_dt, calendar_service,
@@ -149,22 +163,22 @@ def _enrich_feature_basis(*, batches, start_dt, calendar_service,
     signals = _workload_signals(
         feature_basis, op_by_id, duration_by_op_id, batches=batches, start_dt=start_dt,
         graph_ready_context=graph_ready_context, seed_results=seed_results, calendar_service=calendar_service,
-        work_buckets=prepared["work_buckets"], ready_starts=prepared["ready_starts"],
+        work_buckets=prepared["work_buckets"], release_by_op_id=prepared["release_by_op_id"],
         budget=budget)
     if signals is None:
         return None
-    remaining_by_op_id, ready_offset_hours_by_op_id = signals
+    remaining_by_op_id, window_start_by_op_id = signals
     base_row_by_op_id = prepared["base_row_by_op_id"]
     capacity_by_window = prepared["capacity_by_window"]
     for op_id in metrics_by_op_id:
         if budget.clock() >= budget.deadline:
             return None
+        base_row = base_row_by_op_id[op_id]
         remaining_hours = remaining_by_op_id[op_id]
-        priority_weight = prepared["priority_weight_by_op_id"][op_id]
         parsed_due_exclusive = prepared["due_exclusive_by_op_id"][op_id]
         if parsed_due_exclusive is None:
             due_budget_hours = _NO_DUE_DEADLINE_HOURS
-            slack_hours = float(_NO_DUE_DEADLINE_HOURS - remaining_hours)
+            slack_hours = _NO_DUE_DEADLINE_HOURS - remaining_hours
             due_pressure = 0.0
             saveability = 0.0
             sacrifice_penalty = _NO_DUE_SACRIFICE_PENALTY
@@ -173,8 +187,7 @@ def _enrich_feature_basis(*, batches, start_dt, calendar_service,
         else:
             op = op_by_id[op_id]
             batch = prepared["batch_by_op_id"][op_id]
-            bottleneck_score = prepared["bottleneck_score_by_op_id"][op_id]
-            capacity_start_dt = start_dt + timedelta(hours=float(ready_offset_hours_by_op_id[op_id]))
+            capacity_start_dt = window_start_by_op_id[op_id]
             window_end = residual_capacity_window_end(
                 start_dt=capacity_start_dt,
                 due_exclusive=parsed_due_exclusive,
@@ -198,12 +211,13 @@ def _enrich_feature_basis(*, batches, start_dt, calendar_service,
                     prepared=prepared["resource_blocking"],
                 )
             capacity = capacity_by_window[window_key]
-            due_budget_hours = _deadline_budget_hours(
-                op,
-                due_wall_hours=_ordering_deadline_hours(feature_basis, start_dt, capacity_start_dt, parsed_due_exclusive),
-                capacity=capacity,
+            # A baseline row orders by its batch's deadline from the run start, already on the base row.
+            due_wall_hours = (
+                base_row["due_deadline_hours"] if feature_basis == BATCH_WORKLOAD_BASIS
+                else _deadline_hours(start_dt=capacity_start_dt, due_exclusive=parsed_due_exclusive)
             )
-            slack_hours = float(due_budget_hours - remaining_hours)
+            due_budget_hours = _deadline_budget_hours(op, due_wall_hours=due_wall_hours, capacity=capacity)
+            slack_hours = due_budget_hours - remaining_hours
             due_pressure = _due_pressure(due_hours=due_budget_hours, remaining_hours=remaining_hours)
             saveability = _saveability(due_hours=due_budget_hours, remaining_hours=remaining_hours)
             sacrifice_penalty = _sacrifice_penalty(
@@ -213,46 +227,40 @@ def _enrich_feature_basis(*, batches, start_dt, calendar_service,
             )
             critical_ratio = _critical_ratio(due_hours=due_budget_hours, remaining_hours=remaining_hours)
             bottleneck_score_with_capacity = bottleneck_on(
-                bottleneck_score=bottleneck_score,
+                bottleneck_score=base_row["bottleneck_machine_score"],
                 residual_capacity_pressure=capacity["residual_capacity_pressure"],
-                machine_count=int(capacity["bottleneck_machine_count"]),
+                machine_count=capacity["bottleneck_machine_count"],
             )
-            bottleneck_due_gate = float(bottleneck_score_with_capacity * due_pressure * saveability)
-        row = dict(base_row_by_op_id[op_id])
+            bottleneck_due_gate = bottleneck_score_with_capacity * due_pressure * saveability
+        row = dict(base_row)
         row.update(
             {
-                "due_budget_hours": float(due_budget_hours),
-                "due_pressure": float(due_pressure),
-                "slack_hours": float(slack_hours),
-                "remaining_due_burden_hours": float(remaining_hours),
-                "weighted_due_pressure": float(due_pressure * priority_weight),
-                "saveability": float(saveability),
-                "sacrifice_penalty": float(sacrifice_penalty),
-                "critical_ratio": float(critical_ratio),
-                "bottleneck_due_gate": float(bottleneck_due_gate),
-                "graph_ready_workload_version": feature_basis,
+                "due_budget_hours": due_budget_hours,
+                "due_pressure": due_pressure,
+                "slack_hours": slack_hours,
+                "remaining_due_burden_hours": remaining_hours,
+                "weighted_due_pressure": due_pressure * base_row["priority_weight"],
+                "saveability": saveability,
+                "sacrifice_penalty": sacrifice_penalty,
+                "critical_ratio": critical_ratio,
+                "bottleneck_due_gate": bottleneck_due_gate,
             }
         )
-        out[int(op_id)] = row
+        out[op_id] = row
     return out
 
 
-def _ordering_deadline_hours(basis, start_dt, capacity_start_dt, due_exclusive):
-    return _deadline_hours(start_dt=start_dt if basis == BATCH_WORKLOAD_BASIS else capacity_start_dt,
-                           due_exclusive=due_exclusive)
-
-
 def _workload_signals(
-    basis, operations, durations, *, work_buckets, budget: SharedSearchBudget, **kwargs,
+    basis, operations, durations, *, start_dt, work_buckets, budget: SharedSearchBudget, **kwargs,
 ):
+    """Each operation's remaining burden and capacity-window start under ``basis``: enrich_graph_ready_v2_metrics
+    prepares exactly the successor and the batch workload bases."""
     if budget.clock() >= budget.deadline:
         return None
     if basis == BATCH_WORKLOAD_BASIS:
-        return batch_ordering_workload_signals(operations, durations, work_buckets=work_buckets)
-    if basis != SUCCESSOR_WORKLOAD_BASIS:
-        raise ValidationError("GraphReady 候选特征语义不支持。", field="graph_ready_v2_features")
+        return batch_ordering_workload_signals(operations, durations, start_dt=start_dt, work_buckets=work_buckets)
     return operation_workload_signals(
-        operations, work_buckets=work_buckets, budget=budget, **kwargs
+        operations, start_dt=start_dt, work_buckets=work_buckets, budget=budget, **kwargs
     )
 
 
@@ -267,12 +275,12 @@ def _operation_hours(op: OpForScheduleAlgo, *, total_hours_by_op_id: Dict[int, f
 def _external_operation_hours(op: OpForScheduleAlgo) -> float:
     # 排产输入构建已保证外协周期为正有限数，合并外协组必带组身份。
     if op.ext_merge_mode == MERGED:
-        return float(cast(float, op.ext_group_total_days)) * 24.0
-    return float(cast(float, op.ext_days)) * 24.0
+        return cast(float, op.ext_group_total_days) * 24.0
+    return cast(float, op.ext_days) * 24.0
 
 
 def _deadline_hours(*, start_dt: datetime, due_exclusive: datetime) -> float:
-    return float((due_exclusive - start_dt).total_seconds() / 3600.0)
+    return (due_exclusive - start_dt).total_seconds() / 3600.0
 
 
 def _deadline_budget_hours(
@@ -281,14 +289,12 @@ def _deadline_budget_hours(
     due_wall_hours: float,
     capacity: Dict[str, Any],
 ) -> float:
-    if due_wall_hours <= 0.0:
-        return float(due_wall_hours)
-    if op.source == EXTERNAL:
-        return float(due_wall_hours)
+    if due_wall_hours <= 0.0 or op.source == EXTERNAL:
+        return due_wall_hours
     # The production calendar is always present (scheduler.calendar), so a candidate machine decides the budget.
-    if int(capacity["candidate_machine_count"]) > 0:
-        return float(capacity["residual_capacity_window_hours"])
-    return float(due_wall_hours)
+    if capacity["candidate_machine_count"] > 0:
+        return capacity["residual_capacity_window_hours"]
+    return due_wall_hours
 
 
 def _due_pressure(*, due_hours: float, remaining_hours: float) -> float:
@@ -321,12 +327,7 @@ def _sacrifice_penalty(*, due_hours: float, remaining_hours: float, saveability:
         return 1.0
     # 长尾启发阈值:剩余工时达交期窗口 70% 以上视为难救长尾,叠加一档牺牲惩罚;0.70 为经验值,可随基准调参。
     long_tail_penalty = 1.0 if remaining_hours >= due_hours * 0.70 else 0.0
-    return float(long_tail_penalty + max(0.0, 1.0 - saveability))
-
-
-def _processing_time_ranks(duration_by_op_id: Dict[int, float]) -> Dict[int, int]:
-    ordered = sorted(duration_by_op_id.items(), key=lambda item: (item[1], item[0]))
-    return {op_id: index for index, (op_id, _hours) in enumerate(ordered)}
+    return long_tail_penalty + max(0.0, 1.0 - saveability)
 
 
 __all__ = ["enrich_graph_ready_v2_metrics"]

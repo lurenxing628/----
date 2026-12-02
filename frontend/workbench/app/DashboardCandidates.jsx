@@ -14,18 +14,19 @@ const rangeDraft = value => value.range_start === undefined ? { start: '', end: 
 
 // 后续页钉在第一页的数据版本上；数据版本绑定这次排产和它的状态，排产结束后候选清单不再变，各页拼起来就是完整目录。
 async function allCandidates(runRef, signal) {
-  const first = await A.catalog(runRef, { size: 50 }, signal), rows = first.data.candidates.slice();
-  let page = 1, next = first;
+  const first = await A.catalog(runRef, { size: 50 }, signal);
+  let rows = first.data.candidates, page = 1, next = first;
   while (next.data.page.has_more) {
+    if (rows === first.data.candidates) rows = rows.slice();
     next = await A.catalog(runRef, { page: ++page, size: 50, snapshot_ref: first.meta.snapshot_ref }, signal);
     rows.push(...next.data.candidates);
   }
-  return { ...first.data, candidates: rows };
+  return rows;
 }
 
 function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectBatch, issueBatchRef }) {
-  const [chosen, setChoice] = React.useState(() => { const value = Q.context(initialContext); delete value.batch_ref; return value; }), [revision, refresh] = React.useReducer(n => n + 1, 0);
-  const scoped = value => Q.context({ ...value, ...(issueBatchRef ? { batch_ref: issueBatchRef } : {}) });
+  const [chosen, setChoice] = React.useState(() => { const { batch_ref: _batchRef, ...value } = initialContext; return value; }), [revision, refresh] = React.useReducer(n => n + 1, 0);
+  const scoped = value => issueBatchRef ? { ...value, batch_ref: issueBatchRef } : value;
   const [range, setRange] = React.useState(() => rangeDraft(chosen)), [rangeError, setRangeError] = React.useState(null);
   // 方案摘要跟着打开它时的那份比较结果：重新读取后自动收起。
   const [summaryOf, setSummaryOf] = React.useState(null), [rangeOpen, setRangeOpen] = React.useState(false);
@@ -47,6 +48,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
   React.useLayoutEffect(() => { onState({ context, caption }); }, [onState, signature, captionKey]);
   function changeRun(ref) {
     setRangeError(null);
+    if (chosen.run_ref && ref !== chosen.run_ref) onSelectBatch(null);
     if (!ref) { setChoice({}); return; }
     const run = catalog.runs.find(row => row.run_ref === ref);
     let bounds = {};
@@ -78,18 +80,18 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
       {catalog.runs.map(run => <option key={run.run_ref} value={run.run_ref}>{WorkbenchFormat.compactDateTime(run.accepted_at)} · {run.candidate_count} 份候选</option>)}
     </select></label>
     <Issues issues={catalog.issues} /><ErrorBox error={list.error} /><ErrorBox error={rangeError || comparison.error} />
-    {context.batch_ref && <div className="dy-context">仅比较原问题批次。<WorkbenchReference entries={{ '原问题批次编号': context.batch_ref }} /></div>}
+    {context.batch_ref && <div className="dy-context">仅比较原问题批次。<WorkbenchReference entries={{ '原问题批次编号': context.batch_ref }} /><Button reasonDisplay="inline" className="mini" icon="x" onClick={() => onSelectBatch(null)}>清除批次筛选</Button></div>}
     {list.loading && <p role="status">正在读取这次排产已保存的候选方案列表。</p>}
-    {options && <fieldset className="dy-candidate-options"><legend>候选方案</legend>{options.candidates.map(row => <label key={row.candidate_ref} data-candidate-choice={row.candidate_ref} data-selected={choice.candidate_ref === row.candidate_ref}>
+    {options && <fieldset className="dy-candidate-options"><legend>候选方案</legend>{options.map(row => <label key={row.candidate_ref} data-candidate-choice={row.candidate_ref} data-selected={choice.candidate_ref === row.candidate_ref}>
       <input type="radio" name="dashboard-candidate" value={row.candidate_ref} checked={choice.candidate_ref === row.candidate_ref}
         onChange={() => setChoice({ ...choice, candidate_ref: row.candidate_ref })} />
       <span><b>{row.label}</b><small>{WorkbenchTerms.candidate_status(row.status)} · {row.task_count} 道安排</small></span>
-    </label>)}{!options.candidates.length && <EmptyState kind="empty" title="这次排产还没有保存候选方案。" />}</fieldset>}
+    </label>)}{!options.length && <EmptyState kind="empty" title="这次排产还没有保存候选方案。" />}</fieldset>}
     {choice.run_ref && rangeOpen && <form id="dashboard-comparison-range" className="dy-compare-range" onSubmit={applyRange}><label>开始（包含）<input type="text" data-picker-type="factory-local" spellCheck={false} aria-label="候选比较共同开始" value={range.start} onChange={event => setRange({ ...range, start: event.target.value })} /></label>
       <label>结束（不含）<input type="text" data-picker-type="factory-local" spellCheck={false} aria-label="候选比较共同结束" value={range.end} onChange={event => setRange({ ...range, end: event.target.value })} /></label><Button reasonDisplay="inline" icon="check" type="submit">应用范围</Button></form>}
     {comparison.loading && <p role="status">正在核对所选候选方案、排产时的正式计划和共同范围。</p>}
     {data && <>
-      <P.Metrics data={data} /><P.Batches data={data} selected={selectedBatch} onSelect={onSelectBatch} />
+      <P.Metrics data={data} /><P.Batches data={data} selected={selectedBatch || context.batch_ref || null} onSelect={onSelectBatch} />
       <div className="dy-tools"><Button reasonDisplay="inline" icon="chart-gantt" onClick={() => setSummaryOf(result)}>查看方案摘要</Button></div>
       <details className="dy-evidence"><summary>排产时的范围与规则</summary><dl className="dy-facts"><div><dt>比较批次</dt><dd>{data.batch_refs.length} 批；预计完工按全部工序安排计算</dd></div><div><dt>齐套检查</dt><dd>{data.generation.input.ready_check ? '开启' : '关闭'}</dd></div>
         <div><dt>物料齐套规则</dt><dd>{WorkbenchTerms.material_strategy(data.generation.input.material_strategy, data.generation.input.ready_check)}</dd></div>
@@ -103,5 +105,5 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
 
 const DashboardCandidates = Candidates;
 
-export { DashboardCandidates, Candidates, allCandidates };
+export { DashboardCandidates, Candidates };
 export default DashboardCandidates;

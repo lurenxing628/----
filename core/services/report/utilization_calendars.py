@@ -1,6 +1,11 @@
-"""Bounded resource calendars using the workbench's exact policy projection."""
+"""Bounded resource calendars using the workbench's exact policy projection.
 
-from datetime import date, timedelta
+Two steps: ``read_resource_calendars`` reads the raw rows inside the caller's read snapshot, and
+``ResourceCalendarFacts.project`` builds each resource's calendar in memory once that snapshot is released."""
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from core.services.capacity.plan_calendar_io import CalendarFacts, ProjectionLimit
 from core.services.capacity.plan_calendar_limits import MAX_CALENDAR_DATES, MAX_POLICY_CELLS
@@ -14,24 +19,49 @@ def resource_ids_from_groups(groups):
             "operator": sorted(key for kind, key in groups if kind == "operator")}
 
 
-def resource_calendars_for_ids(conn, ids, start, end):
-    if not ids["machine"] and not ids["operator"]:
-        return {}
+@dataclass(frozen=True)
+class ResourceCalendarFacts:
+    """The raw rows read for ``ids`` over [start, end), projected over the dates ``first`` to ``last``.
+
+    ``unavailable`` is why no projection can be made: too many dates or cells (decided before reading) or too many
+    fact rows (found while reading). ``rows`` is None then, and also when there is no resource to project."""
+
+    ids: Mapping[str, List[str]]
+    start: datetime
+    end: datetime
+    first: date
+    last: date
+    rows: Optional[Dict[str, Any]] = None
+    unavailable: Optional[str] = None
+
+    def project(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """Each resource's calendar from the rows already read; memory only."""
+        if self.unavailable is not None:
+            return _unavailable(self.ids, self.unavailable)
+        if self.rows is None:
+            return {}
+        return _project_resources(self.ids, self.rows, self.first, self.last, self.start, self.end)
+
+
+def read_resource_calendars(conn, ids, start, end) -> ResourceCalendarFacts:
+    """Read, in the caller's snapshot, the calendar, resource-state and downtime rows the projection needs."""
     first, last = _projection_dates(start, end)
+    if not ids["machine"] and not ids["operator"]:
+        return ResourceCalendarFacts(ids, start, end, first, last)
     limit = _projection_limit_reason(ids, first, last)
     if limit is not None:
-        return _unavailable(ids, limit)
+        return ResourceCalendarFacts(ids, start, end, first, last, unavailable=limit)
     reader = CalendarFacts(conn)
     try:
         _read_calendar_facts(reader, ids, first, last, start, end)
     except ProjectionLimit as exc:
-        return _unavailable(ids, str(exc))
-    return _project_resources(ids, reader.rows, first, last, start, end)
+        return ResourceCalendarFacts(ids, start, end, first, last, unavailable=str(exc))
+    return ResourceCalendarFacts(ids, start, end, first, last, rows=reader.rows)
 
 
 def _projection_dates(start, end):
     """Dates to project: the day before the window through the last day it covers."""
-    first = start.date() - timedelta(days=1) if start.date() > date.min else date.min
+    first = start.date() - timedelta(days=1)
     last = (end - timedelta(microseconds=1)).date()
     return first, last
 

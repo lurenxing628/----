@@ -45,7 +45,10 @@ def lower_input(case, *batch_ids):
 def slot_payload(prepared, *, placements=None):
     """Real slot-engine results, never a claim of a completed production run."""
     placements = placements or {}
-    scope = build_piece_adoption_scope(prepared.operations, {key: batch.quantity for key, batch in prepared.batches.items()})
+    scope = build_piece_adoption_scope(
+        [{"id": op.id, "batch_id": op.batch_id, "piece_id": op.piece_id, "seq": op.seq} for op in prepared.operations],
+        {key: batch.quantity for key, batch in prepared.batches.items()},
+    )
     work = {row.op_id: row for row in scope.operations}
     downtimes = runtime_resource_inputs(prepared.facts).downtimes
     result = {row.op_id: row for row in coerce_seed_results(prepared.seeds.seed_results)}

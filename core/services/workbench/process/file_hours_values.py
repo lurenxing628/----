@@ -2,23 +2,24 @@
 
 from core.errors import ValidationError
 from core.models.workbench_process_commands import process_days, process_number
-from core.shared.strict_parse import wire_sequence
-
-from .part_actions_facts import plain_part_action_facts as _plain
 
 HOURS_FIELDS = ("setup_hours", "unit_hours", "external_days", "group_total_days")
 
 
 def flat_hours(operation, group):
     internal = operation["source"] == "internal"
-    return _plain({"business_code": operation["part_no"], "sequence": wire_sequence(operation["seq"]),
-                   "op_type_name": operation["op_type_name"], "source": operation["source"],
-                   "setup_hours": operation["setup_hours"] if internal else None,
-                   "unit_hours": operation["unit_hours"] if internal else None,
-                   "external_days": operation["ext_days"] if not internal else None,
-                   "group_start": wire_sequence(group["start_seq"]) if group else None,
-                   "group_end": wire_sequence(group["end_seq"]) if group else None,
-                   "group_total_days": group["total_days"] if group and group["merge_mode"] == "merged" else None})
+    return {
+        "business_code": operation["part_no"],
+        "sequence": operation["seq"],
+        "op_type_name": operation["op_type_name"],
+        "source": operation["source"],
+        "setup_hours": operation["setup_hours"] if internal else None,
+        "unit_hours": operation["unit_hours"] if internal else None,
+        "external_days": operation["ext_days"] if not internal else None,
+        "group_start": group["start_seq"] if group else None,
+        "group_end": group["end_seq"] if group else None,
+        "group_total_days": group["total_days"] if group and group["merge_mode"] == "merged" else None,
+    }
 
 
 def assertions(values, operation, group):

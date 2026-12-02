@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Sequence, Tuple
+from typing import Dict, Tuple
 
 from core.errors import AppError, ErrorCode
-from core.models.workbench_execution import ExecutionProjection
-from core.services.execution.ledger_reader import ExecutionLedgerReadScope
+from core.services.execution.ledger_reader import AdmittedExecutionProjections, ExecutionLedgerReadScope
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact, ExecutionFactProvider
 from core.services.scheduler.execution.execution_snapshot import (
     ExecutionSnapshot,
@@ -22,16 +21,16 @@ def execution_conflict(reason: str) -> AppError:
 
 def collect_resource_execution_facts(
     *, prev_version: int,
-    execution_projections: Sequence[ExecutionProjection],
+    execution_projections: AdmittedExecutionProjections,
     capture, ledger: ExecutionLedgerReadScope,
-) -> Tuple[Dict[int, ExecutionFact], Dict[int, Dict[str, Any]], ExecutionSnapshot]:
+) -> Tuple[Dict[int, ExecutionFact], ExecutionSnapshot]:
     try:
         plan_rows = capture.latest_plan_rows(prev_version)
         facts = ExecutionFactProvider(ledger=ledger).facts_by_op_id_for_plan_rows(
             list(plan_rows.values()),
             execution_projections=execution_projections,
         )
-        snapshot = build_execution_snapshot(facts, plan_rows=plan_rows)
+        snapshot = build_execution_snapshot(facts)
     except (ValueError, TypeError, OverflowError) as exc:
         raise execution_conflict("invalid_execution_fact") from exc
-    return facts, plan_rows, snapshot
+    return facts, snapshot

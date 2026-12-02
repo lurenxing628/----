@@ -84,11 +84,11 @@ def _prepare_piece_validation_context(prepared):
     scope = current_piece_scope(prepared)
     context = prepare_schedule_validation_context(prepared)
     _material_deferrals(prepared, context["checks"], context["ops"], context["raw_batches"])
-    scope_ids = {work.op_id for work in scope.operations}
-    expected_ids = scope_ids - {row["op_id"] for row in prepared.dispositions if row["status"] == "skipped"}
+    active_scope_ids = {work.op_id for work in scope.operations} - prepared.closed_out_op_ids
+    expected_ids = active_scope_ids - {row["op_id"] for row in prepared.dispositions if row["status"] == "skipped"}
     if prepared.allowed_op_ids != expected_ids:
         block("piece_scope_incomplete", "排产结果没有把共同工序和每个分件各排一次，本次没有采用。请回「执行排产」重新排一次。")
-    context["scope_ids"] = scope_ids
+    context["active_scope_ids"] = active_scope_ids
     return context
 
 
@@ -110,7 +110,7 @@ def _validate_piece(prepared, calendar, payload, *, purpose, context, failure_de
 
 def _payload(prepared, payload, context, *, purpose):
     if purpose == "adoption":
-        adoption_ids = context["scope_ids"] - material_deferred_ids(prepared.dispositions, prepared.settings)
+        adoption_ids = context["active_scope_ids"] - material_deferred_ids(prepared.dispositions, prepared.settings)
         if payload.scheduled_op_ids != adoption_ids:
             block("piece_scope_incomplete", "排产结果没有把共同工序和每个分件各排一次，本次没有采用。请回「执行排产」重新排一次。")
 

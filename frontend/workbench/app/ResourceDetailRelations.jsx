@@ -3,10 +3,8 @@ import C from './resource-contract.js';
 import { useQuery } from './shared/session/query.js';
 import APSResourceAPI from './resource-api.js';
 import { Button, Icon, Issues, Status, EmptyState, Pager } from './ResourceControls.jsx';
-import { object } from './shared/contract/kit.js';
 
 const names = { machines: '关联设备', operators: '关联人员', suppliers: '关联供应商' };
-const count = value => Number.isSafeInteger(value) && value >= 0;
 function Association({ entity, relation, onOpen }) {
   const [scope, setScope] = React.useState({ relation, query: '', page: 1, size: 5 });
   const [search, setSearch] = React.useState('');
@@ -28,8 +26,7 @@ function Association({ entity, relation, onOpen }) {
         <button type="button" className="wb-resource-relation" onClick={() => onOpen(item.kind, item.ref)} aria-label={'查看' + C.resourceName(item.kind) + ' ' + item.business_code + ' ' + item.label}>
           <span className="wb-resource-relation-content"><span className="lnk">{item.business_code} · {item.label}</span>
             {item.fields.relation_source_label && <span className="muted">{item.fields.relation_source_label}</span>}
-            {relation === 'operators' && <span className="muted">匹配设备授权 {count(item.fields.matching_machine_authorization_count) ? item.fields.matching_machine_authorization_count : '未知'} 项
-              {typeof item.fields.qualification_matches === 'boolean' && (item.fields.qualification_matches ? ' · 工种资格匹配' : ' · 工种资格不匹配')}</span>}</span>
+            {relation === 'operators' && <span className="muted">匹配设备授权 {item.fields.matching_machine_authorization_count} 项{item.fields.qualification_matches ? ' · 工种资格匹配' : ' · 工种资格不匹配'}</span>}</span>
           <Status kind={item.kind} entity={item} /><Icon name="chevron-right" />
         </button><Issues issues={item.issues} /></div>)}</div>
       {!data.entities.length && <EmptyState kind={scope.query ? 'filtered' : 'empty'}
@@ -40,9 +37,8 @@ function Association({ entity, relation, onOpen }) {
 }
 function ResourceDetailRelations({ entity, onOpen }) {
   const relations = entity.fields.category === 'both' ? ['machines', 'operators', 'suppliers'] : entity.fields.category === 'internal' ? ['machines', 'operators'] : ['suppliers'];
-  const available = object(entity.availability);
   return <div className="wb-resource-relations">
-    {['internal', 'both'].includes(entity.fields.category) && <p className="muted">当前可用数量：设备 {available ? entity.availability.machines : '未知'} 台 · 人员 {available ? entity.availability.operators : '未知'} 人。关联列表包含停用及资格待核对的记录。</p>}
+    {['internal', 'both'].includes(entity.fields.category) && <p className="muted">当前可用数量：设备 {entity.availability.machines} 台 · 人员 {entity.availability.operators} 人。关联列表包含停用及资格待核对的记录。</p>}
     {relations.map(relation => <Association key={relation} entity={entity} relation={relation} onOpen={onOpen} />)}
   </div>;
 }

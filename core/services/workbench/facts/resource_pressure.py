@@ -1,7 +1,5 @@
 """Daily pressure over an explicit local range, reusing calendar interval algebra."""
 
-from .resource_summary import resource_summary
-
 DEFAULT_PRESSURE_THRESHOLD = 0.9
 
 
@@ -21,10 +19,20 @@ def pressure_from_index(index, resource, calendar, *, include_days=True):
             "window_metrics": window}
 
 
-def pressure_summary(resources):
-    windows = [row["window_metrics"] for row in resources]
-    summary = resource_summary(windows)
-    return {"threshold": DEFAULT_PRESSURE_THRESHOLD, "count": summary["high_pressure_count"], "known_count": summary["known_high_pressure_count"],
-            "unknown_resources": summary["unknown_day_resource_count"], "zero_capacity_resources": sum(
-                row["available_hours"] == 0 for row in windows),
-            "resource_count": len(resources), "basis": "same_range_daily_peak_available_occupancy"}
+def pressure_summary(summaries, *, zero_capacity_resources, work_available: bool):
+    """资源压力头条：设备、人员两组 ``resource_summary`` 直接相加。
+
+    身份缺口已按资源类型计入各组：任一组高负荷总数未知（身份缺口、班表缺日或占用未读），头条总数也未知，
+    不把缺口算成 0；没有占用事实时整条头条不可用。"""
+    counts = [summary["high_pressure_count"] for summary in summaries]
+    count = sum(counts) if work_available and None not in counts else None
+    return {
+        "state": "unavailable" if not work_available else "available" if count is not None else "partial",
+        "threshold": DEFAULT_PRESSURE_THRESHOLD,
+        "count": count,
+        "known_count": sum(summary["known_high_pressure_count"] for summary in summaries) if work_available else None,
+        "unknown_resources": sum(summary["unknown_day_resource_count"] for summary in summaries),
+        "zero_capacity_resources": zero_capacity_resources,
+        "resource_count": sum(summary["resource_count"] for summary in summaries) if work_available else None,
+        "basis": "same_range_daily_peak_available_occupancy",
+    }

@@ -1,81 +1,49 @@
 """Request-local reads of original history sources inside one read snapshot."""
 
-from typing import Dict, List, Optional
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple, Union
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts.candidate_read_source import CandidateReadSource, SavedRun, load_saved_run
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import validate_candidate_tasks
 from core.services.workbench.facts.candidate_values import corrupt
+from core.services.workbench.facts.decision_read_models import decode_model
 from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
 from core.services.workbench.history_entries.conditions import (
     prepare_history_condition_side,
     prepare_history_condition_source,
 )
+from core.services.workbench.history_entries.metric_window import fixed_history_window, source_start
 from core.services.workbench.history_entries.packets import (
+    EmptyComparisonPacket,
     HistoryPacket,
     LightRunPacket,
     RunPacket,
     TrialPacket,
-    UnavailablePacket,
 )
 from core.services.workbench.run.decision import decision_history_candidate
-from core.services.workbench.run.decision_source import DecisionSource
-from data.repositories.workbench_history_catalog_repo import WorkbenchHistoryCatalogRepository
+from core.services.workbench.run.decision_source import AdmittedDecisionQuery, DecisionSource
+from core.shared.local_datetime import LocalWindow
+from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
 
 def _condition_key(packet):
-    if isinstance(packet, UnavailablePacket):
-        if packet.ref is None:
-            return ("empty", packet.source_issue["code"], packet.source_issue["message"])
-        return ("entry", packet.entry_ref)
+    if isinstance(packet, EmptyComparisonPacket):
+        return ("empty", packet.source_issue["code"], packet.source_issue["message"])
     if isinstance(packet, RunPacket):
         return ("run", packet.ref, packet.candidate_ref)
-    return ("trial", packet.ref, None)
+    if isinstance(packet, TrialPacket):
+        return ("trial", packet.ref, None)
+    raise TypeError(f"不支持的历史条件数据包类型：{type(packet).__name__}")
 
 
 def _cached(cache, key, load):
+    """This request's one read of ``key``. A failed read is not kept: a history request ends at its first failure
+    (a repository 404 becomes a 500 through ``_translate_missing_source``), so nothing reads the key again."""
     if key not in cache:
-        try:
-            cache[key] = load()
-        except WorkbenchCommandRejected as exc:
-            if exc.status != 404:
-                raise
-            cache[key] = exc.with_traceback(None)
-    value = cache[key]
-    if isinstance(value, WorkbenchCommandRejected):
-        raise value.with_traceback(None)
-    return value
-
-
-class _HistoryCandidateStore(CandidateStore):
-    """Request-local CandidateStore sharing 404 lookups and archives across history events."""
-
-    def __init__(self, conn):
-        super().__init__(conn)
-        self._saved = {}
-
-    def run(self, run_ref):
-        return _cached(self._saved, ("run", run_ref), lambda: super(_HistoryCandidateStore, self).run(run_ref))
-
-    def receipt(self, run):
-        return _cached(self._saved, ("receipt", run["run_ref"]), lambda: super(_HistoryCandidateStore, self).receipt(run))
-
-    def candidates(self, run_ref):
-        return _cached(self._saved, ("candidates", run_ref), lambda: super(_HistoryCandidateStore, self).candidates(run_ref))
-
-    def candidate_run(self, candidate_ref):
-        return _cached(
-            self._saved,
-            ("candidate_run", candidate_ref),
-            lambda: super(_HistoryCandidateStore, self).candidate_run(candidate_ref),
-        )
-
-    def capture(self, run_ref):
-        return _cached(self._saved, ("capture", run_ref), lambda: super(_HistoryCandidateStore, self).capture(run_ref))
-
-    def tasks(self, candidate_ref):
-        return _cached(self._saved, ("tasks", candidate_ref), lambda: super(_HistoryCandidateStore, self).tasks(candidate_ref))
+        cache[key] = load()
+    return cache[key]
 
 
 def _translate_missing_source(load):
@@ -92,14 +60,15 @@ def _translate_missing_source(load):
 class HistoryReader:
     """Load only requested entries; repeated adoption events share their source."""
 
-    def __init__(self, conn):
+    def __init__(self, conn, *, common_window: Optional[LocalWindow]):
         if not conn.in_transaction:
             raise RuntimeError("History sources require the caller's read transaction")
         self.conn = conn
-        self.store = _HistoryCandidateStore(conn)
-        self.catalog_repo = WorkbenchHistoryCatalogRepository(conn)
+        self.common_window = common_window
+        self.store = CandidateStore(conn)
+        self.run_repo = WorkbenchRunRepository(conn)
         self._runs = {}
-        self._run_batches = {}
+        self._admitted_batches = {}
         self._candidates = {}
         self._run_candidates: Dict[str, List[CandidateReadSource]] = {}
         self._scenarios = {}
@@ -109,8 +78,16 @@ class HistoryReader:
         self._decisions = {}
         self._condition_sources = {}
         self._condition_sides = {}
+        self._window_bounds: Dict[Tuple[datetime, int], LocalWindow] = {}
         self.history_metrics_cache = {}
-        self.history_range_facts = {}
+
+    def window_bounds(self, packet: HistoryPacket, resource_window_days: int) -> LocalWindow:
+        if self.common_window is not None:
+            return self.common_window
+        key = (source_start(packet), resource_window_days)
+        if key not in self._window_bounds:
+            self._window_bounds[key] = fixed_history_window(*key)
+        return self._window_bounds[key]
 
     def prepared_condition_source(self, packet):
         key = _condition_key(packet)
@@ -121,46 +98,44 @@ class HistoryReader:
     def condition_source(self, packet):
         return self.prepared_condition_source(packet)["source"]
 
-    def condition_side(self, packet, window):
-        source_key = _condition_key(packet)
-        key = (source_key, window["start"], window["end"])
+    def condition_side(self, packet, window: Optional[LocalWindow]):
+        key = (_condition_key(packet), window)
         if key not in self._condition_sides:
             self._condition_sides[key] = prepare_history_condition_side(
                 self.prepared_condition_source(packet), window
             )
         return self._condition_sides[key]
 
-    def run_batches(self, run_ref):
-        if run_ref not in self._run_batches:
-            self._run_batches[run_ref] = self.catalog_repo.run_batch_quantities(run_ref)
-        return self._run_batches[run_ref]
+    def _admitted(self, run_ref):
+        """The run's admitted batches by permanent ref, as its decision read model's scope saved them."""
+        if run_ref not in self._admitted_batches:
+            scope = decode_model(self.run_repo.decision_read_model(run_ref, ("scope",)), ("scope",))["scope"]
+            self._admitted_batches[run_ref] = {row["batch_ref"]: row for row in scope["batches"]}
+        return self._admitted_batches[run_ref]
 
     def _run(self, run_ref) -> SavedRun:
         return _cached(
             self._runs,
             run_ref,
-            lambda: load_saved_run(self.store, self.store.run(run_ref), self.store.candidates(run_ref)),
+            lambda: load_saved_run(self.store, self.store.run(run_ref), self.store.candidate_manifest(run_ref)),
         )
-
-    def _loaded_run(self, run_ref) -> Optional[SavedRun]:
-        """The run this reader already read, or None; a missing source it found is raised again."""
-        return self._run(run_ref) if run_ref in self._runs else None
 
     def _candidate(self, run_ref, candidate_ref):
         def load():
             saved = self._run(run_ref)
-            candidate = next((row for row in self.store.candidates(run_ref) if row["candidate_ref"] == candidate_ref), None)
-            if candidate is None:
+            manifest = self.store.candidate_manifest(run_ref)
+            if not any(row["candidate_ref"] == candidate_ref for row in manifest):
                 if self.store.candidate_run(candidate_ref) != run_ref:
                     raise WorkbenchCommandRejected("history_source_invalid", "历史候选与原排产编号不一致。", 500)
                 corrupt()
+            candidate = self.store.candidate(candidate_ref)
             source = CandidateReadSource.of(saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts))
             self._run_candidates.setdefault(run_ref, []).append(source)
             return source
 
         return _cached(self._candidates, (run_ref, candidate_ref), load)
 
-    def read(self, descriptor):
+    def read(self, descriptor) -> Union[RunPacket, TrialPacket]:
         entry_ref = descriptor["entry_ref"]
         if entry_ref not in self._entries:
             self._entries[entry_ref] = self._read(descriptor)
@@ -176,84 +151,81 @@ class HistoryReader:
         return self._metric_packets[entry_ref]
 
     def _build_metric_packet(self, descriptor) -> HistoryPacket:
-        _source_kind, refs, kind, ref, source_issue = self._descriptor_identity(descriptor)
-        if source_issue is not None:
-            return UnavailablePacket(kind, ref, descriptor["entry_ref"], source_issue)
-        if kind == "trial":
-            return self.read(descriptor)
+        refs, kind, ref = self._descriptor_identity(descriptor)
+        entry_ref = descriptor["entry_ref"]
         candidate_ref = refs["candidate_ref"]
-        if candidate_ref is None:
-            return self.read(descriptor)
+        if kind == "trial" or candidate_ref is None:
+            packet = self._read_resolved(entry_ref, refs, kind, ref)
+            self._entries[entry_ref] = packet
+            return packet
         # A run's catalog entry joins its stored input, admitted there (catalog.admitted_run_input).
         run_input = descriptor["run_input"]
         if run_input is None:
             raise WorkbenchCommandRejected("history_source_invalid", "历史记录的保存来源缺失，请联系维护人员核对。", 500)
-        return LightRunPacket(ref, descriptor["entry_ref"], run_input, candidate_ref)
+        return LightRunPacket(ref, run_input, candidate_ref, self._admitted(ref))
 
     @staticmethod
     def _descriptor_identity(descriptor):
         source_kind, refs = descriptor["source_kind"], descriptor["source"]
-        kind = "trial" if source_kind == "trial_adoption" else "run"
-        ref = refs["run_ref"] if kind == "run" else refs["scenario_ref"]
-        source_issue = None
-        if source_kind in ("candidate_adoption", "trial_adoption"):
-            gap = next(
-                (row for row in descriptor["evidence_gaps"] if row["code"] == "audit_missing"),
-                None,
-            )
-            if gap is not None:
-                source_issue = {"code": gap["code"], "message": gap["message"]}
-        return source_kind, refs, kind, ref, source_issue
+        if source_kind in ("run", "candidate_adoption"):
+            return refs, "run", refs["run_ref"]
+        if source_kind == "trial_adoption":
+            return refs, "trial", refs["scenario_ref"]
+        raise ValueError(f"未知历史来源类型：{source_kind!r}")
 
-    def _read(self, descriptor) -> HistoryPacket:
-        _source_kind, refs, kind, ref, source_issue = self._descriptor_identity(descriptor)
-        entry_ref = descriptor["entry_ref"]
-        if source_issue is not None:
-            return UnavailablePacket(kind, ref, entry_ref, source_issue)
-        return _translate_missing_source(
-            lambda: self._read_run(ref, entry_ref, refs) if kind == "run" else self._read_trial(ref, entry_ref, refs)
-        )
+    def _read(self, descriptor) -> Union[RunPacket, TrialPacket]:
+        refs, kind, ref = self._descriptor_identity(descriptor)
+        return self._read_resolved(descriptor["entry_ref"], refs, kind, ref)
 
-    def _read_run(self, ref, entry_ref, refs) -> RunPacket:
-        saved = self._run(refs["run_ref"])
-        candidate_ref = refs["candidate_ref"]
+    def _read_resolved(self, entry_ref, refs, kind, ref) -> Union[RunPacket, TrialPacket]:
+        if kind == "run":
+            return _translate_missing_source(lambda: self._read_run(ref, entry_ref, refs["candidate_ref"]))
+        return _translate_missing_source(lambda: self._read_trial(ref, entry_ref))
+
+    def _read_run(self, ref, entry_ref, candidate_ref) -> RunPacket:
+        saved = self._run(ref)
         if candidate_ref is None:
             return RunPacket(ref, entry_ref, saved.capture, saved.facts, saved.receipt, None, None)
-        source = self._candidate(refs["run_ref"], candidate_ref)
+        source = self._candidate(ref, candidate_ref)
         return RunPacket(ref, entry_ref, saved.capture, saved.facts, saved.receipt, source.candidate, source.raw_tasks)
 
-    def _read_trial(self, ref, entry_ref, refs) -> TrialPacket:
+    def _read_trial(self, ref, entry_ref) -> TrialPacket:
         source = _cached(
             self._scenarios,
-            refs["scenario_ref"],
-            lambda: load_verified_scenario(self.conn, refs["scenario_ref"]),
+            ref,
+            lambda: load_verified_scenario(self.conn, ref),
         )
         return TrialPacket(ref, entry_ref, source.saved, source.head, source.rows, source.origin)
 
     def source_state(self, descriptor):
-        _source_kind, _refs, kind, ref, source_issue = self._descriptor_identity(descriptor)
+        refs, kind, ref = self._descriptor_identity(descriptor)
         return {
             "kind": kind,
             "ref": ref,
             "entry_ref": descriptor["entry_ref"],
-            "source": descriptor["source"],
+            "source": refs,
             "state": descriptor["state"],
-            "source_issue": source_issue,
+            "source_issue": None,
         }
 
-    def run_source(self, run_ref, candidate_ref, *, range_start, range_end):
-        key = (run_ref, candidate_ref, range_start, range_end)
+    def run_source(self, run_ref, candidate_ref, *, window: Optional[LocalWindow]):
+        key = (run_ref, candidate_ref, window)
 
         def load():
+            admitted = AdmittedDecisionQuery(
+                comparison_mode="candidates",
+                reference_candidate_ref=None,
+                selected_candidate_ref=candidate_ref,
+                window=window,
+                resource_view="full_candidate",
+            )
             source = _translate_missing_source(
                 lambda: DecisionSource(
                     self.store,
                     run_ref,
-                    selected_candidate_ref=candidate_ref,
-                    range_start=range_start,
-                    range_end=range_end,
-                    resource_view="full_candidate",
-                    run=self._loaded_run(run_ref),
+                    admitted_query=admitted,
+                    # The run this reader already read, if any.
+                    run=self._runs.get(run_ref),
                     candidate_sources=tuple(self._run_candidates.get(run_ref, ())),
                 )
             )
@@ -266,13 +238,13 @@ class HistoryReader:
 
         return _cached(self._sources, key, load)
 
-    def decision(self, run_ref, range_start, range_end, *, candidate_ref, metric_keys=None):
-        key = (run_ref, candidate_ref, range_start, range_end, None if metric_keys is None else tuple(metric_keys))
+    def decision(self, run_ref, window: Optional[LocalWindow], *, candidate_ref, metric_keys):
+        key = (run_ref, candidate_ref, window, tuple(metric_keys))
         return _cached(
             self._decisions,
             key,
             lambda: decision_history_candidate(
-                self.run_source(run_ref, candidate_ref, range_start=range_start, range_end=range_end),
+                self.run_source(run_ref, candidate_ref, window=window),
                 metric_keys=metric_keys,
             ),
         )

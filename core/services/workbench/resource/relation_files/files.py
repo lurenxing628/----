@@ -4,7 +4,6 @@
 一个人可以有多台主操设备，改一行不牵动同一个人的其他设备。
 """
 
-from dataclasses import asdict
 from typing import Any, Dict, List, Tuple
 
 from core.errors import ValidationError
@@ -25,7 +24,7 @@ from core.models.workbench_resource_action import (
     resource_refs,
 )
 from core.models.workbench_resource_file_source import PreparedImportSource
-from core.models.workbench_resource_input import resource_text
+from core.models.workbench_resource_input import has_surrounding_py_space, resource_text
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.services.personnel.operator_machine_service import OperatorMachineService
 from data.repositories.operator_machine_repo import OperatorMachineRepository
@@ -74,27 +73,27 @@ class WorkbenchRelationFileService:
     def _prepare_import(self, prepared):
         request = prepared.request()
         source, notices = prepared.parsed()
+        # 人员和设备两端都只是这次选中的资料：按编号捕获身份与关联资料，不当写入主体去读档案、技能和班次。
         codes = {entity: {item["values"][field] for item in source
                           if type(item["values"].get(field)) is str} for field, entity in _ENTITY_OF.items()}
-        preparation = self.reader.preparation(codes=codes)
-        rows = self._build_rows(source, preparation)
-        operators = sorted({row["values"]["operator_code"] for row in rows if not _blocked(row)})
-        current_rows = [link for code in operators for link in preparation.authorizations("operator", code)]
-        targets = [OperatorMachine(row["after"]["operator_code"], row["after"]["machine_code"],
-                                   row["after"]["skill_level"], row["after"]["is_primary"])
-                   for row in rows if row["result"] in ("new", "update")]
-        changes = self.domain.prepare_changes(current_rows, targets)
-        return AtomicActionPreview.build(self.kind + ".import", request, rows, notices, source=prepared), changes
-
-    def _build_rows(self, source, preparation) -> List[Dict[str, Any]]:
+        preparation = self.reader.preparation(selected_codes=codes)
         rows = [self._parse_row(item) for item in source]
         self._reject_duplicate_pairs(rows)
         for row in rows:
             self._resolve_entities(row, preparation)
-        current = self._load_current_links(rows, preparation)
+        # 同一事务里一次取回涉及人员的全部现有授权：行分类、关联数（按人统计，不只看文件里这几行）和最终写入共用。
+        operators = sorted({row["values"]["operator_code"] for row in rows if not _blocked(row)})
+        links = self.links.list_simple_rows_for_operators(operators)
+        current: Dict[str, Dict[str, Dict[str, Any]]] = {code: {} for code in operators}
+        for link in links:
+            current[link["operator_id"]][link["machine_id"]] = link
         for row in rows:
             self._classify(row, current)
-        return rows
+        targets = [OperatorMachine(row["after"]["operator_code"], row["after"]["machine_code"],
+                                   row["after"]["skill_level"], row["after"]["is_primary"])
+                   for row in rows if row["result"] in ("new", "update")]
+        changes = self.domain.prepare_changes(links, targets)
+        return AtomicActionPreview.build(self.kind + ".import", request, rows, notices, source=prepared), changes
 
     def _parse_row(self, source) -> Dict[str, Any]:
         row = action_row(source["row"])
@@ -108,7 +107,7 @@ class WorkbenchRelationFileService:
                 resource_text(raw, key)
                 parsed[key] = raw
             except ValidationError as exc:
-                reject_action_row(row, exc.message, field=exc.field or key)
+                reject_action_row(row, exc.message, field=key)
         # 文件里只有填了 \N 才会带上值为 None 的列；这两列在库里不能为空，留空才表示保持原样。
         for key, label in (("skill_level", "技能等级"), ("is_primary", "主操设备")):
             if key not in values:
@@ -138,34 +137,24 @@ class WorkbenchRelationFileService:
                                       + " 行。请去掉重复项后重新上传。", field="machine_code", code="duplicate_entry")
 
     def _resolve_entities(self, row, preparation) -> None:
+        """两端按编号找到的人员与设备，以关联资料（``related_fact``）签进这一行的预检。"""
         if _blocked(row):
             return
         expected = {}
         for key, entity in _ENTITY_OF.items():
             code = row["values"][key]
-            raw = preparation.raw(entity, code)
-            if raw is None:
+            if preparation.raw(entity, code) is None:
                 message = (
                     "编号不能有首尾空格，请修正后重新导入。"
-                    if code != code.strip()
+                    if has_surrounding_py_space(code)
                     else "系统里找不到这个编号，这一行没有导入。请先在基础资料里维护好再导入。"
                 )
                 reject_action_row(row, message, field=key)
                 return
-            identity = preparation.identity_by_code(entity, code)
-            expected[entity] = {"record": raw, "identity": asdict(identity)}
+            expected[entity] = preparation.facts.raw_related(entity, code)
         row["expected"] = expected
         row["values"]["operator_label"] = expected["operator"]["record"]["name"]
         row["values"]["machine_label"] = expected["machine"]["record"]["name"]
-
-    def _load_current_links(self, rows, preparation) -> Dict[str, Dict[str, Dict[str, str]]]:
-        """一次取回涉及人员的全部现有关联；关联数按人统计，不只看文件里这几行。"""
-        codes = sorted({row["values"]["operator_code"] for row in rows if not _blocked(row)})
-        current: Dict[str, Dict[str, Dict[str, str]]] = {code: {} for code in codes}
-        for code in codes:
-            for link in preparation.authorizations("operator", code):
-                current[code][link["machine_id"]] = {"skill_level": link["skill_level"], "is_primary": link["is_primary"]}
-        return current
 
     def _classify(self, row, current) -> None:
         if _blocked(row):
@@ -219,20 +208,33 @@ class WorkbenchRelationFileService:
         if selection == "selected":
             refs = resource_refs(selected_refs, allow_empty=True)
             codes = [identity.entity_key for identity in self.reader.resolve_refs(refs)]
-            return {"request": request, "selected_refs": refs}, len(self._links_for(scope, codes))
-        effective = ResourcePageRequest(kind="operator") if selection == "all" else request
-        return {"request": effective}, len(self._links_for(scope, scope.matching_keys(effective)))
+            return {"request": request, "selected_refs": refs}, scope.repo.operator_authorization_count(codes=codes)
+        if selection == "all":
+            effective = ResourcePageRequest(kind="operator")
+            return {"request": effective}, scope.repo.operator_authorization_count()
+        if not request.column_filters:
+            return {"request": request}, scope.repo.operator_authorization_count(request)
+        codes = scope.filter_keys(request)
+        return {"request": request}, scope.repo.operator_authorization_count(codes=codes)
 
-    def _links_for(self, scope: ResourceFactScope, codes) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _reusable_facts(scope: ResourceFactScope, *, request, selected_refs):
+        if selected_refs is not None:
+            return None
+        return scope.table_facts_for(request)
+
+    def _links_for(self, codes, *, facts=None) -> List[Dict[str, Any]]:
         if not codes:
             return []
-        if scope.table_facts_instance is not None:
-            grouped = scope.table_facts_instance.grouped("authorizations", "operator_id")
+        if facts is not None:
+            facts.ensure_authorizations("operator_id", codes)
+            grouped = facts.grouped("authorizations", "operator_id")
             return [link for code in sorted(set(codes)) for link in grouped[code]]
         return self.links.list_simple_rows_for_operators(codes)
 
-    def _rows_for(self, scope: ResourceFactScope, codes) -> List[Dict[str, Any]]:
-        links = self._links_for(scope, codes)
+    def _rows_for(self, scope: ResourceFactScope, codes, *, request, selected_refs) -> List[Dict[str, Any]]:
+        facts = self._reusable_facts(scope, request=request, selected_refs=selected_refs)
+        links = self._links_for(codes, facts=facts)
         if not links:
             return []
         rows = []
@@ -246,18 +248,16 @@ class WorkbenchRelationFileService:
                 "skill_level": EXPORT_LABELS["skill_level"][link["skill_level"]],
                 "is_primary": EXPORT_LABELS["is_primary"][link["is_primary"]],
             })
-        if scope.table_facts_instance is not None:
-            metrics = scope.table_facts_instance.metrics
-            operators = metrics.kind_records("operator")
-            machines = metrics.kind_records("machine")
+        if facts is not None:
+            operators = facts.metrics.kind_records("operator")
+            facts.ensure_raw_rows("machine", [row["machine_code"] for row in rows])
+            machines = facts.metrics.kind_records("machine")
         else:
             operators = self.repo.raw_many("operator", [row["operator_code"] for row in rows])
             machines = self.repo.raw_many("machine", [row["machine_code"] for row in rows])
         for row in rows:
-            operator = operators.get(row["operator_code"])
-            machine = machines.get(row["machine_code"])
-            row["operator_label"] = operator["name"] if operator is not None else None
-            row["machine_label"] = machine["name"] if machine is not None else None
+            row["operator_label"] = operators[row["operator_code"]]["name"]
+            row["machine_label"] = machines[row["machine_code"]]["name"]
         return rows
 
     def export_rows(self, scope: ResourceFactScope, *, request, selected_refs=None):
@@ -265,7 +265,7 @@ class WorkbenchRelationFileService:
         if not self.conn.in_transaction:
             raise RuntimeError("关系导出必须在已验证的查询快照事务中执行。")
         if selected_refs is None:
-            codes = scope.matching_keys(request)
+            codes = scope.filter_keys(request)
         else:
             codes = [identity.entity_key for identity in self.reader.resolve_refs(selected_refs)]
-        return self._rows_for(scope, codes)
+        return self._rows_for(scope, codes, request=request, selected_refs=selected_refs)

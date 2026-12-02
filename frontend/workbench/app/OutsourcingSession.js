@@ -1,159 +1,70 @@
 import React from './shared/runtime/react.js';
 import C from './OutsourcingContract.js';
-import T from './shared/network/transport.js';
-import { pendingStore, exclusive } from './shared/session/pending-store.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import { object, nonempty, ref48, localSecond, failure } from './shared/contract/kit.js';
+import { useIntentKey, useRefreshLock, NO_FAILURE, commandFailure, hasCleanTerminalRejection } from './shared/session/command-session.js';
 
-const KEY = 'aps_outsourcing_pending_v1', EVENT = KEY + '_changed';
-
-// 磁盘记录的唯一校验点：回厂事实与目标先按契约核过，提交内容再对照它们；写入的记录由已校验的预检构造，写前不再重验。
-function originalInput(v) {
-  const p = v.input, creating = Object.prototype.hasOwnProperty.call(p, 'target');
-  const allowed = ['declared_operator', 'reason', creating ? 'target' : 'outsourcing_ref', ...C.fields];
-  return Object.keys(p).every(k => allowed.includes(k)) && ['declared_operator', 'reason'].every(k => nonempty(p[k]) && p[k] === p[k].trim() && !p[k].includes('\0'))
-    && C.fields.every(k => creating || Object.prototype.hasOwnProperty.call(p, k) ? p[k] === v.after[k] : true)
-    && (creating ? C.equal(p.target, C.targetValues(v.target)) : ref48(p.outsourcing_ref));
-}
-
-function entityLabel(entity, expected) {
-  return entity === null || object(entity) && entity.ref === expected && ref48(expected)
-    && ['business_code', 'label'].every(k => entity[k] === null || nonempty(entity[k]) && entity[k].trim().length > 0);
-}
-
-function validStoredTarget(t) {
-  const { operation_refs } = C.target(t);
-  return t.grouping_basis === 'explicit_receipt_membership' && object(t.batch) && t.batch.ref === t.batch_ref
-    && object(t.supplier) && t.supplier.ref === t.supplier_ref && Array.isArray(t.operations) && t.operations.length === operation_refs.length
-    && C.equal(t.operations.map(o => o && o.operation_ref).sort(), operation_refs)
-    && (t.part === undefined || object(t.part) && ref48(t.part.ref) && entityLabel(t.part, t.part.ref));
-}
-
-function validStoredReceipt(r, v) {
-  C.receipt(r, v);
-  if (typeof r.receipt_ref !== 'string' || !/^[a-f0-9]{32}$/.test(r.receipt_ref) || typeof r.replayed !== 'boolean' || !Array.isArray(r.warnings)) return false;
-  const d = r.data, e = d.execution;
-  return ref48(d.outsourcing_ref) && ref48(d.fact_ref) && C.equal(d.target, v.target) && nonempty(d.local_operator) && localSecond(d.confirmed_at)
-    && d.refresh_required === true && object(e) && e.automatically_reported === false && Array.isArray(e.operation_refs)
-    && C.equal(e.operation_refs.slice().sort(), C.targetValues(d.target).operation_refs)
-    && e.service === 'WorkbenchProductionReportService' && nonempty(e.reason);
-}
-
-function valid(v) {
-  try {
-    return v && v.version === 1 && /^outsourcing-[a-f0-9]{48}$/.test(v.request_key) && ['pending', 'confirmed', 'rejected'].includes(v.phase)
-      && object(v.input) && C.facts(v.after) && validStoredTarget(v.target) && originalInput(v) && !Object.prototype.hasOwnProperty.call(v, 'write_token')
-      && (v.phase !== 'confirmed' || validStoredReceipt(v.receipt, v));
-  } catch (_) { return false; }
-}
-
-const { read, flush, save, subscribe } = pendingStore({
-  key: KEY, event: EVENT, validate: valid,
-  readError: '上次操作记录读不出来，不能开始新的登记。请重新打开页面。',
-  corruptError: '上次操作记录已损坏，不能开始新的登记。请不要再操作，联系维护人员。',
-  invalidError: '上次操作记录不完整，不能重新提交。请不要再操作，联系维护人员。',
-  conflictError: '上次操作已在另一个页面变化，这里没有覆盖它。请刷新后重试。',
-  writeError: '上次操作记录保存不了，不能开始登记。请重新打开页面。'
-});
-
+// 外协登记的命令会话，与 shared/session/command-session.js 的 useCommand 同一套意图协议：
+// 冻结意图（isUnconfirmed/frozen/abandon）、刷新锁（runRefresh），失败反馈同一形状 { error, rejection }（NO_FAILURE / commandFailure）：
+// 明确终拒（hasCleanTerminalRejection）才带拒绝事件 rejection = { writeToken, error }，writeToken 是这次实际送出的票，
+// 发布式预检据此按票撤下被拒的那份预检。clearRejection 结束上一笔已确定的失败；结果未知时不清（已保存时本就没有失败）。
 function useCommand() {
-  const [initial] = React.useState(() => { try { return { saved: read() }; } catch (error) { return { saved: error.saved || null, error }; } });
-  const [saved, setSaved] = React.useState(initial.saved), [storageError, setStorageError] = React.useState(initial.error || null);
-  const [error, setError] = React.useState(null), [notice, setNotice] = React.useState(''), [busy, setBusy] = React.useState(false);
-  const active = React.useRef(saved), running = React.useRef(false), mounted = React.useRef(false); active.current = saved;
-  function sync(event, load = read) {
-    try {
-      const v = event && event.type === EVENT ? event.detail : load();
-      if (!C.equal(v, active.current)) { active.current = v; setSaved(v); setError(null); setNotice(''); }
-      setStorageError(null);
-    } catch (e) {
-      if (e.saved !== undefined && !C.equal(e.saved, active.current)) { active.current = e.saved; setSaved(e.saved); setError(null); setNotice(''); }
-      setStorageError(e);
-    }
-  }
+  const [saved, setSaved] = React.useState(null);
+  const [failure, setFailure] = React.useState(NO_FAILURE), [busy, setBusy] = React.useState(false);
+  const intentKey = useIntentKey('outsourcing');
+  const running = React.useRef(false), mounted = React.useRef(false);
+  const refreshLock = useRefreshLock(running);
   React.useEffect(() => {
     mounted.current = true;
-    const unsubscribe = subscribe(sync);
-    return () => { mounted.current = false; unsubscribe(); };
+    return () => { mounted.current = false; };
   }, []);
-  // C.command/C.lookup already checked the receipt; a failed local write belongs to storageError. Callers hold the cross-page lock.
-  function accept(v, original) {
-    if (!C.equal(active.current, original)) { if (mounted.current) sync(); return; }
-    const confirmed = { ...original, phase: 'confirmed', receipt: v };
-    try { save(confirmed, original); active.current = confirmed; }
-    catch (e) {
-      if (!mounted.current) return;
-      if (!C.equal(active.current, confirmed)) sync();
-      setStorageError(e);
-    }
-    if (mounted.current && C.equal(active.current, confirmed)) { setError(null); setNotice('请点「完成」查看最新登记。'); }
-  }
-  async function lookup(preserveError = false) {
-    if (running.current || !active.current || active.current.phase !== 'pending') return;
-    const original = active.current; running.current = true; setBusy(true); if (!preserveError) setError(null);
+
+  async function dispatch(entry) {
+    running.current = true; setBusy(true); setFailure(NO_FAILURE);
+    const intent = { request_key: entry.requestKey, input: entry.payload.input };
     try {
-      const v = await C.lookup(original);
-      if (v) await exclusive(KEY, { wait: true }, () => accept(v, original));
-      else if (mounted.current && C.equal(active.current, original)) setNotice('还是没有查到结果。请稍后再点「查询结果」，不要重复提交。');
+      const receipt = await C.command(intent, entry.writeToken);
+      intentKey.settle(null);
+      if (mounted.current) setSaved({ receipt });
+    } catch (e) {
+      intentKey.settle(e);
+      if (mounted.current) setFailure(commandFailure(e, entry.writeToken, hasCleanTerminalRejection(e)));
+    } finally {
+      running.current = false;
+      if (mounted.current) setBusy(false);
     }
-    catch (e) { if (mounted.current && C.equal(active.current, original)) setError(e); }
-    finally { running.current = false; if (mounted.current) setBusy(false); }
   }
-  React.useEffect(() => { if (initial.saved && initial.saved.phase === 'pending') lookup(); }, []);
+
   async function submit(preview) {
-    if (running.current || storageError || active.current) return;
-    running.current = true; setBusy(true); setError(null); setNotice(''); let original, needLookup = false;
-    try {
-      // 新登记的本机记录、提交和结果写回在跨页互斥里串行，持锁跨过提交命令。
-      const { acquired } = await exclusive(KEY, {}, async () => {
-        if (!mounted.current) return;
-        // C.preview 已校验过这份预检结果。
-        const d = preview.data;
-        original = {
-          version: 1, phase: 'pending', request_key: T.requestKey('outsourcing'),
-          input: d.input, after: d.after, target: d.target
-        };
-        try { save(original, null); } catch (e) { setStorageError(e); return; }
-        active.current = original;
-        try { accept(await C.command(original, d.write_context.write_token), original); }
-        catch (e) {
-          if (!C.equal(active.current, original)) { if (mounted.current) sync(); return; }
-          // 明确被拒的登记什么都没写入：直接放弃这条待确认记录，表单回到可编辑状态，改好后重新预检提交。
-          const rejected = T.rejected(e);
-          if (rejected) {
-            try { save(null, original); active.current = null; }
-            catch (storageErr) {
-              if (!mounted.current) return;
-              if (active.current !== null) { sync(); setStorageError(storageErr); return; }
-              setStorageError(storageErr);
-            }
-            if (mounted.current && active.current === null) { setError(e); setNotice(WorkbenchTerms.outcomes.rejected('外协登记')); }
-          } else {
-            needLookup = true;
-            if (mounted.current) { setError(e); setNotice(''); }
-          }
-        }
-      });
-      if (!acquired && mounted.current) setError(failure('另一个页面有还没确认的外协登记，请先在那里点「查询结果」。'));
-    } catch (e) { if (mounted.current) setError(e); }
-    finally { running.current = false; if (mounted.current) setBusy(false); }
-    if (mounted.current && needLookup && active.current && active.current.request_key === original.request_key && active.current.phase === 'pending') await lookup(true);
+    if (running.current || refreshLock.isRefreshing() || saved) return;
+    if (intentKey.isUnconfirmed()) return dispatch(intentKey.frozen());
+    const d = preview.data;
+    const entry = intentKey.acquire(d.write_context.write_token, { input: d.input });
+    return dispatch(entry);
   }
-  // 丢弃用户眼前这条已有结论的本机记录，写入在跨页互斥里做；返回是否已清掉。
-  async function finish() {
-    if (running.current) return false;
-    try {
-      const v = active.current && active.current.phase !== 'pending' ? active.current : read();
-      C.check(v && v.phase !== 'pending', '上次外协登记的结果还没有确认，不能丢弃这条记录。请先点「查询结果」。');
-      await exclusive(KEY, { wait: true }, () => save(null, v));
-      setError(null); setNotice(''); return true;
-    } catch (e) { setStorageError(e); return false; }
+
+  async function replay() {
+    if (running.current || refreshLock.isRefreshing() || saved || !intentKey.isUnconfirmed()) return;
+    return dispatch(intentKey.frozen());
   }
-  // 「刷新上次操作记录」在跨页互斥里把本页没写进去的记录写回再读。
-  const reload = () => exclusive(KEY, { wait: true }, () => sync(undefined, flush)).catch(setStorageError);
-  // 用户改了表单就清掉被拒的错误和它的标红（与 command-session 的 clearRejection 同一协议）；有本机记录时错误属于那条记录，不清。
-  function clearRejection() { if (!active.current) setError(null); }
-  return { saved, storageError, error, notice, busy, sync: reload, submit, lookup: () => lookup(), finish, clearRejection };
+
+  function finish() {
+    if (running.current || !saved) return false;
+    setSaved(null); setFailure(NO_FAILURE);
+    return true;
+  }
+
+  function clearRejection() {
+    if (!intentKey.isUnconfirmed()) setFailure(NO_FAILURE);
+  }
+
+  function abandon() {
+    if (!running.current && !saved) { intentKey.abandon(); setFailure(NO_FAILURE); }
+  }
+
+  return {
+    saved, error: failure.error, rejection: failure.rejection, busy,
+    unconfirmed: intentKey.unconfirmed, isUnconfirmed: intentKey.isUnconfirmed, frozen: intentKey.frozen,
+    runRefresh: refreshLock.runRefresh, submit, replay, abandon, finish, clearRejection
+  };
 }
 
 function memberConflict(first, row) {
@@ -177,7 +88,7 @@ function input(draft, selected, item) {
   return p;
 }
 
-const OutsourcingSession = { KEY, read, save, useCommand, input, memberConflict };
+const OutsourcingSession = { useCommand, input, memberConflict };
 
-export { OutsourcingSession, KEY, read, save, useCommand, input, memberConflict };
+export { OutsourcingSession, useCommand, input, memberConflict };
 export default OutsourcingSession;

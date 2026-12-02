@@ -29,6 +29,9 @@ class ManagedSystemAPI(SystemTestAPI):
         return self.client.post(BASE + path, json={"request_key": key, "write_token": token,
                                                  "input": input_value}, buffered=True)
 
+    def post_file(self, path, input_value, token):
+        return self.client.post(BASE + path, json={"write_token": token, "input": input_value}, buffered=True)
+
 
 @pytest.fixture(name="system_api")
 def system_api(db_env, tmp_path, monkeypatch):

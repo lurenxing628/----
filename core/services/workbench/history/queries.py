@@ -3,13 +3,14 @@
 from core.models.workbench_decision_history import (
     HISTORY_VERSION,
     MAX_HISTORY_EXPORT_ROWS,
+    admit_history_query,
     history_snapshot_scope,
-    normalize_history_query,
     reject_history,
 )
-from core.services.workbench.facts.decision_metrics import metric_definitions
+from core.services.workbench.facts.decision_metrics import METRIC_DEFINITIONS_BY_KEY, metric_definitions
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.history_entries.catalog import read_history_entries_page, read_history_snapshot_context
+from core.shared.pagination import page_dict
 
 from .metric_gate import COVERAGE_FIELDS, gate_history_metric
 from .projection import (
@@ -33,15 +34,14 @@ def _anchor_descriptor(anchors, reference):
     return value
 
 
-def _read(conn, values, *, all_rows, section=None, bind_snapshot=None):
-    query = normalize_history_query(values)
-    definitions = metric_definitions()
-    by_metric = {row["key"]: row for row in definitions}
+def _read(conn, values, *, all_rows, section=None, bind_snapshot):
+    query, common_window = admit_history_query(values, strict_json=False)
+    by_metric = METRIC_DEFINITIONS_BY_KEY
     if set(query["metric_keys"]) - set(by_metric):
         reject_history("指标列表含目录外项目，请从历史指标目录重新选择。")
     selected_ref = query["selected_entry_ref"]
     reference_ref = "run:" + query["reference_run_ref"] if query["reference_run_ref"] else None
-    anchor_refs = [ref for ref in (selected_ref, reference_ref) if ref is not None]
+    anchor_refs = list(dict.fromkeys(ref for ref in (selected_ref, reference_ref) if ref is not None))
     need_entries = section in (None, "entries")
     need_comparison = section in (None, "conditions", "configurations")
     with candidate_read_snapshot(conn):
@@ -51,69 +51,61 @@ def _read(conn, values, *, all_rows, section=None, bind_snapshot=None):
                            "history_capacity_exceeded", 413)
         selected_descriptor = _anchor_descriptor(anchors, selected_ref)
         reference_descriptor = _anchor_descriptor(anchors, reference_ref)
-        reader, projected, pairs = HistoryReader(conn), {}, {}
-        state["source_anchors"] = [
-            reader.source_state(descriptor)
-            for descriptor in (selected_descriptor, reference_descriptor)
-            if descriptor is not None
-        ]
+        reader, projected, pairs = HistoryReader(conn, common_window=common_window), {}, {}
+        anchor_descriptors = (
+            (selected_descriptor,)
+            if selected_descriptor is not None and reference_descriptor is selected_descriptor
+            else tuple(descriptor for descriptor in (selected_descriptor, reference_descriptor) if descriptor is not None)
+        )
+        state["source_anchors"] = [reader.source_state(descriptor) for descriptor in anchor_descriptors]
         scope = history_snapshot_scope(query)
-        snapshot = bind_snapshot(scope, state) if bind_snapshot is not None else scope
+        snapshot = bind_snapshot(scope, state)
 
-        page_rows = read_history_entries_page(conn, query, all_rows=all_rows) if need_entries else []
+        page_rows = (
+            read_history_entries_page(conn, query, all_rows=all_rows, decoded_by_ref=anchors)
+            if need_entries
+            else []
+        )
         start = (query["page"] - 1) * query["size"]
         filtered_total = totals["filtered"]
-        page = {
-            "number": query["page"],
-            "size": query["size"],
-            "total": filtered_total,
-            "has_more": False if all_rows else start + query["size"] < filtered_total,
-        }
+        page = page_dict(
+            query["page"],
+            query["size"],
+            filtered_total,
+            has_more=False if all_rows else start + query["size"] < filtered_total,
+        )
         descriptors = {**anchors, **{row["entry_ref"]: row for row in page_rows}}
+        range_facts = {} if not all_rows and len(page_rows) > 1 else None
 
-        def entry(descriptor):
+        def entry(descriptor, *, entry_range_facts):
             if descriptor is None:
                 return None
             key = descriptor["entry_ref"]
             if key not in projected:
-                projected[key] = project_entry(reader, descriptor, query)
+                projected[key] = project_entry(reader, descriptor, query, range_facts=entry_range_facts)
             return projected[key]
 
-        entries = [entry(row) for row in page_rows] if need_entries else []
+        entries = [entry(row, entry_range_facts=range_facts) for row in page_rows] if need_entries else []
         if section is None:
-            selected, reference = entry(selected_descriptor), entry(reference_descriptor)
-        elif need_comparison:
+            selected = entry(selected_descriptor, entry_range_facts=None)
+            reference = entry(reference_descriptor, entry_range_facts=None)
+        else:
             selected = {"entry_ref": selected_descriptor["entry_ref"]} if selected_descriptor is not None else None
             reference = {"entry_ref": reference_descriptor["entry_ref"]} if reference_descriptor is not None else None
-        else:
-            selected, reference = None, None
         if need_comparison:
-            if section == "configurations":
-                pair = configuration_pair(reader, reference_descriptor, selected_descriptor)
-            else:
-                pair = condition_pair(
-                    reader,
-                    reference_descriptor,
-                    selected_descriptor,
-                    selected if section is None else None,
-                    query,
-                    pairs,
-                    include_rows=True,
-                    include_configurations=section is None,
-                    all_rows=all_rows,
-                )
-            conditions = pair["conditions"]
             has_pair = selected is not None and reference is not None
             deltas = {}
             if section is None:
+                conditions = condition_pair(reader, reference_descriptor, selected_descriptor, query, pairs, all_rows=all_rows)
+                configurations, objective = configuration_pair(reader, reference_descriptor, selected_descriptor)
                 for key in query["metric_keys"]:
                     if selected is not None and reference is not None:
                         deltas[key] = gate_history_metric(
                             by_metric[key],
                             reference["metrics"][key],
                             selected["metrics"][key],
-                            production_state=pair["conditions"]["state"],
-                            objective_state=pair["objective"]["state"],
+                            production_state=conditions["state"],
+                            objective_state=objective["state"],
                             window_comparable=window_comparable(reference, selected, by_metric[key]),
                         )
                     else:
@@ -125,6 +117,14 @@ def _read(conn, values, *, all_rows, section=None, bind_snapshot=None):
                             "selected_value": selected["metrics"][key]["value"] if selected else None,
                             "reason": reason("history_pair_required", "比较指标需要实际历史条目和明确基准运行。"),
                         }
+            elif section == "conditions":
+                # A section export reads only its own partition.
+                conditions = condition_pair(reader, reference_descriptor, selected_descriptor, query, pairs, all_rows=all_rows)
+                configurations = objective = None
+            else:
+                conditions = None
+                configurations, objective = configuration_pair(reader, reference_descriptor, selected_descriptor)
+            pair = {"conditions": conditions, "configurations": configurations, "objective": objective}
             conclusion = (
                 comparison_conclusion(query["comparison"], pair, deltas, has_pair)
                 if section is None or not has_pair
@@ -133,8 +133,8 @@ def _read(conn, values, *, all_rows, section=None, bind_snapshot=None):
             comparison = {
                 "mode": query["comparison"],
                 "conditions": conditions,
-                "configurations": pair["configurations"],
-                "objective": pair["objective"],
+                "configurations": configurations,
+                "objective": objective,
                 "metric_deltas": deltas,
                 "conclusion": conclusion,
             }
@@ -144,7 +144,15 @@ def _read(conn, values, *, all_rows, section=None, bind_snapshot=None):
             {"point_scope": "current_page", "order": "asc", "points": []}
             if all_rows
             else trend_projection(
-                reader, entries, descriptors, reference, reference_descriptor, query, by_metric, pairs
+                reader,
+                entries,
+                descriptors,
+                reference,
+                reference_descriptor,
+                query,
+                by_metric,
+                pairs,
+                range_facts=range_facts,
             )
         )
         absolute = query["range_start"] is not None
@@ -163,17 +171,20 @@ def _read(conn, values, *, all_rows, section=None, bind_snapshot=None):
             "entries": entries,
             "page": page,
             "totals": totals,
-            "metric_definitions": definitions,
+            "metric_definitions": metric_definitions(),
             "selection": {"entry": selected, "reference": reference},
             "comparison": comparison,
             "trend": trend,
             "resource_window": policy,
         }
-        return data, snapshot, state
+        return data, snapshot
+
+
+_INTERNAL_METRIC_FIELDS = COVERAGE_FIELDS
 
 
 def _public_metric(item):
-    return {key: value for key, value in item.items() if key not in COVERAGE_FIELDS}
+    return {key: value for key, value in item.items() if key not in _INTERNAL_METRIC_FIELDS}
 
 
 def _public_scope(scope):
@@ -217,8 +228,8 @@ def _public_trend_point(point):
     }
 
 
-def read_decision_history(conn, query, *, bind_snapshot=None):
-    data, snapshot, state = _read(conn, query, all_rows=False, bind_snapshot=bind_snapshot)
+def read_decision_history(conn, query, *, bind_snapshot):
+    data, snapshot = _read(conn, query, all_rows=False, bind_snapshot=bind_snapshot)
     data = {
         **data,
         "entries": [_public_entry(row) for row in data["entries"]],
@@ -231,8 +242,8 @@ def read_decision_history(conn, query, *, bind_snapshot=None):
             "points": [_public_trend_point(point) for point in data["trend"]["points"]],
         },
     }
-    return data, snapshot, state
+    return data, snapshot
 
 
-def read_history_all(conn, query, *, section=None, bind_snapshot=None):
+def read_history_all(conn, query, *, section=None, bind_snapshot):
     return _read(conn, query, all_rows=True, section=section, bind_snapshot=bind_snapshot)

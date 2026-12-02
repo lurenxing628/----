@@ -2,31 +2,34 @@
 
 import pytest
 
+from core.infrastructure.schema_registry import schema_contract_issues
 from core.infrastructure.schema_structure import SchemaStructure
 from core.infrastructure.transaction import TransactionManager
-from core.infrastructure.workbench_calibration_adoption_schema import contract_issues
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_process_route import normalize_route_preview_input
 from core.services.process.template_hours import ProcessTemplateHours
-from core.services.process.workflow_state import record_confirmation
+from core.services.process.workflow_state import stamp_stage_confirmation
 from core.services.workbench.process.file_codec import encode_process_file
 from core.services.workbench.process.files import WorkbenchProcessFileService
-from core.services.workbench.process.group_defaults import default_suppliers
 from core.services.workbench.process.queries import WorkbenchProcessQueryService
-from core.services.workbench.process.route_apply import apply_route, prepare_route
+from core.services.workbench.process.route_plan import apply_route_plan, plan_route
+from core.services.workbench.process.route_preview import ProcessRoutePreviewService
 from core.services.workbench.process.stage_apply import (
     apply_prepared_hours,
-    apply_source,
+    apply_source_updates,
+    hours_op_changes,
     prepare_hours,
     prepare_source,
     source_catalog,
+    source_op_updates,
 )
+from data.repositories.part_repo import PartRepository
 from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
 from tests.workbench.calibration_adoption_support import INTENT, KEY, PREVIEW_INTENT, service, snapshot, token
 from tests.workbench.calibration_adoption_support import adoption_case as _adoption_case  # noqa: F401
 from tests.workbench.calibration_adoption_support import ready_adoption_case as _ready_case  # noqa: F401
 from tests.workbench.process_commands_support import CONFIRMED_AT
-from tests.workbench.process_route_support import load_route_reference_facts
 from tests.workbench.template_lineage_support import completed, create
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
@@ -37,13 +40,15 @@ def adopt(case, key=KEY):
 
 
 def current(case):
-    return WorkbenchProcessQueryRepository(case.conn, part_ref=case.ref('part', 'P1')).operations()[0]
+    _parts, operations, _groups = WorkbenchProcessQueryRepository(case.conn).part_closure(['P1'])
+    return operations[0]
 
 
 def confirm_hours(case):
     with TransactionManager(case.conn).transaction():
-        for stage in ('route', 'source', 'hours'):
-            record_confirmation(case.conn, 'P1', stage, confirmed_at=CONFIRMED_AT)
+        PartRepository(case.conn).set_stage_confirmed_at('P1', 'route', CONFIRMED_AT)
+        for stage in ('source', 'hours'):
+            stamp_stage_confirmation(case.conn, 'P1', stage, confirmed_at=CONFIRMED_AT)
 
 
 def import_hours(case, value, fmt):
@@ -66,7 +71,7 @@ def test_all_writers_preserve_existing_batches_and_plans_after_adoption(ready_ad
     case = ready_adoption_case
     adopt(case)
     before = snapshot(case.conn)
-    assert not contract_issues(SchemaStructure(case.conn))
+    assert not schema_contract_issues(SchemaStructure(case.conn))
     ref, revision = case.template_ref, current(case)['revision']
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
@@ -74,10 +79,11 @@ def test_all_writers_preserve_existing_batches_and_plans_after_adoption(ready_ad
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
         with WorkbenchProcessQueryService(case.conn, part_ref=case.ref('part', 'P1')).read_snapshot() as scope:
-            workflow = scope.facts().workflow
+            workflow = scope.workflows()
         prepared = prepare_hours({'operations': [{'ref': ref, 'setup_hours': 0, 'unit_hours': 5.5}],
                                   'groups': [], 'confirm_zero_unit_hours': False}, [old], [], workflow=workflow)
-        assert apply_prepared_hours(case.conn, prepared)
+        apply_prepared_hours(case.conn, prepared, op_changes=hours_op_changes(prepared[0]))
+        assert current(case)['unit_hours'] == 5.5
     confirm_hours(case)
     import_hours(case, 6.5, 'csv')
     import_hours(case, 7.5, 'xlsx')
@@ -111,8 +117,10 @@ def test_repeated_adoption_uses_fresh_samples_of_the_current_version(ready_adopt
         old = current(case)
         ProcessTemplateHours(case.conn).revise_current(old, {'setup_hours': 0, 'unit_hours': 8})
     assert current(case)['unit_hours'] == 8
-    receipt = service(case.conn).receipt(case.template_ref, KEY)
-    assert receipt is not None and receipt['data'] == first
+    row = service(case.conn).commands.repo.get(KEY)
+    assert row is not None
+    receipt = service(case.conn).commands.repo.public_result(row)
+    assert receipt['data'] == first
 
 
 def test_same_value_adoption_history_invalidates_old_preview(adoption_case):
@@ -138,22 +146,29 @@ def test_actual_work_type_change_clears_old_hours_without_lock(ready_adoption_ca
     ref = case.ref('op_type', 'T2')
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
-        facts = load_route_reference_facts(case.conn)
-        if entry == 'source':
-            changes = prepare_source({'operations': [
-                {'ref': old['ref'], 'op_type_ref': ref, 'source': 'internal', 'supplier_ref': None}]}, [old], facts.identities,
-                                     catalog=source_catalog(facts.references))
-            apply_source(case.conn, changes, [old])
-        else:
-            preview, _ = prepare_route(
-                None,
-                [old],
-                facts=facts,
-                normalized=normalize_route_preview_input({'mode': 'rows', 'rows': [{'seq': 1, 'op_type_name': 'Milling'}]}),
-            )
-            assert preview['can_confirm_route'], preview
-            assert apply_route(case.conn, {'part_no': 'P1', 'route_raw': None, 'route_parsed': 'no'}, [old], preview, facts.identities,
-                               default_catalog_reader=lambda: default_suppliers(facts.references))
+        with WorkbenchProcessQueryService(case.conn, part_ref=case.ref('part', 'P1')).read_snapshot() as scope:
+            if entry == 'source':
+                op_types, outsourcing = scope.op_type_catalog(), scope.outsourcing_catalog()
+                references = {**op_types.references, **outsourcing.references}
+                identities = {
+                    row['ref']: WorkbenchEntityIdentity.from_row(row)
+                    for row in op_types.identities + outsourcing.identities
+                }
+                changes = prepare_source(
+                    {'operations': [{'ref': old['ref'], 'op_type_ref': ref, 'source': 'internal', 'supplier_ref': None}]},
+                    [old],
+                    identities,
+                    catalog=source_catalog(references),
+                )
+                apply_source_updates(case.conn, source_op_updates(changes, [old]))
+            else:
+                plan = plan_route(
+                    ProcessRoutePreviewService(facts=scope.route_facts()),
+                    normalize_route_preview_input({'mode': 'rows', 'rows': [{'seq': 1, 'op_type_name': 'Milling'}]}),
+                    part=scope.raw_facts().parts[0], operations=[old], groups=[],
+                )
+                assert plan.can_confirm, plan.preview
+                assert apply_route_plan(case.conn, 'P1', plan, part_fields={})
     new = current(case)
     assert new['id'] == old['id'] and new['ref'] == old['ref'] and new['revision'] > old['revision']
     assert new['op_type_id'] == 'T2' and new['setup_hours'] is None and new['unit_hours'] is None
@@ -192,7 +207,7 @@ def test_import_rejects_preview_made_stale_by_a_newer_import_without_a_file_hash
     assert current(case)['unit_hours'] == 6
 
 
-def test_calibration_median_and_deviation_use_exact_decimal_ratios(adoption_case):
+def test_calibration_median_uses_exact_decimal_ratios(adoption_case):
     from datetime import datetime, timedelta
 
     from tests.workbench.template_lineage_support import calibration
@@ -221,64 +236,3 @@ def test_calibration_median_and_deviation_use_exact_decimal_ratios(adoption_case
     row = facts['rows'][0]
     assert '_raw_suggested_unit_hours' not in row
     assert row['suggested_unit_hours'] == 0.667
-
-    # Revise template old_unit_hours to 0.5, then complete 5 batches of quantity=2 with split reports
-    # (1.2h + 5e-17h): float effective_processing_hours rounds to 1.2 and unit_hours rounds to 0.6 (exact 20%),
-    # while exact Decimal sum (1.2 + 5e-17) / 2 = 0.600000000000000025 exceeds old_unit_hours by strictly > 20%.
-    with TransactionManager(case.conn).transaction(begin_immediate=True):
-        ProcessTemplateHours(case.conn).revise_current(current(case), {'setup_hours': 0, 'unit_hours': 0.5})
-    split_ids = [create(case, f'EXACT-DEV-{idx:03d}', quantity=2) for idx in range(5)]
-    case.plan(3, split_ids)
-    for idx, op_id in enumerate(split_ids):
-        t0 = datetime(2026, 9, 9, 11) + timedelta(minutes=idx * 5)
-        t1 = t0 + timedelta(hours=2)
-        t2 = t1 + timedelta(minutes=1)
-        task_ref = case.task(3, op_id)
-        case.command(
-            'create',
-            task_ref,
-            case.values(1, effective_processing_hours=1.2, actual_start=t0.isoformat(), actual_end=t1.isoformat()),
-        )
-        case.command(
-            'create',
-            task_ref,
-            case.values(1, effective_processing_hours=5e-17, actual_start=t1.isoformat(), actual_end=t2.isoformat()),
-        )
-    revised_facts = calibration(case)
-    revised_row = revised_facts['rows'][0]
-    selected_samples = [revised_facts['samples_by_ref'][ref] for ref in revised_row['sample_refs']]
-    assert len(selected_samples) == 5
-    assert all(item['effective_processing_hours'] == 1.2 and item['unit_hours'] == 0.6 for item in selected_samples)
-    assert revised_row['suggested_unit_hours'] == 0.6
-    assert revised_row['deviation_percent'] == 20.0
-    assert revised_row['over_20_percent'] is True
-
-    # Also verify split reports beyond the default 28-digit Decimal precision (1.2h + 5e-29h):
-    # exact Fraction sum (1.2 + 5e-29) / 2 relative to old_unit_hours=0.5 still exceeds 20% strictly.
-    with TransactionManager(case.conn).transaction(begin_immediate=True):
-        ProcessTemplateHours(case.conn).revise_current(current(case), {'setup_hours': 1, 'unit_hours': 0.5})
-    deep_ids = [create(case, f'EXACT-FRAC-{idx:03d}', quantity=2) for idx in range(5)]
-    case.plan(4, deep_ids)
-    for idx, op_id in enumerate(deep_ids):
-        t0 = datetime(2026, 9, 9, 12) + timedelta(minutes=idx * 5)
-        t1 = t0 + timedelta(hours=2)
-        t2 = t1 + timedelta(minutes=1)
-        task_ref = case.task(4, op_id)
-        case.command(
-            'create',
-            task_ref,
-            case.values(1, effective_processing_hours=1.2, actual_start=t0.isoformat(), actual_end=t1.isoformat()),
-        )
-        case.command(
-            'create',
-            task_ref,
-            case.values(1, effective_processing_hours=5e-29, actual_start=t1.isoformat(), actual_end=t2.isoformat()),
-        )
-    deep_facts = calibration(case)
-    deep_row = deep_facts['rows'][0]
-    deep_selected = [deep_facts['samples_by_ref'][ref] for ref in deep_row['sample_refs']]
-    assert len(deep_selected) == 5
-    assert all(item['effective_processing_hours'] == 1.2 and item['unit_hours'] == 0.6 for item in deep_selected)
-    assert deep_row['suggested_unit_hours'] == 0.6
-    assert deep_row['deviation_percent'] == 20.0
-    assert deep_row['over_20_percent'] is True

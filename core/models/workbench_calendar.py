@@ -6,10 +6,11 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from core.errors import ValidationError
-from core.models.calendar_periods import apply_rest_day_rules, normalize_periods
+from core.models.calendar_periods import PeriodFacts, admit_periods, apply_rest_day_rules
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_input import resource_object
 from core.shared.strict_parse import EXTERNAL_DAYS_MAX
 
@@ -18,6 +19,7 @@ from core.shared.strict_parse import EXTERNAL_DAYS_MAX
 MAX_CALENDAR_RANGE_DAYS = EXTERNAL_DAYS_MAX
 CALENDAR_PREVIEW_TTL_SECONDS = 900
 TIME = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
+_MONTH_INVALID = "请填写有效的年份和 1 至 12 的月份，当前月份没有变化。"
 _FIELDS = frozenset(("type", "periods", "eff", "allowNormal", "allowUrgent", "note"))
 _DOMAIN_FIELDS = {"periods": "periods", "eff": "efficiency", "allowNormal": "allow_normal",
                   "allowUrgent": "allow_urgent", "note": "remark", "type": "day_type"}
@@ -39,11 +41,27 @@ def calendar_date(value: Any, field: str = "date") -> str:
         raise ValidationError("日期不存在，请核对年月日。", field=field) from exc
 
 
-def operator_clock(value: Any, field: str) -> str:
-    """班次时刻只收 HH:MM，秒必须为零，跨零点由结束早于开始表达。"""
+def calendar_month_query(arguments: Dict[str, str]) -> Dict[str, int]:
+    """全局与个人日历月读共用的年月准入：年份是不带前导零的 1 至 9999，月份 1 至 12，缺项或写法不对都拒绝。
+
+    ``arguments`` 是月读路由按各自领域提示词核过单值、无多余项的查询参数；准入后的年月直接交给日历服务，服务不再重验。
+    """
+    values = {}
+    for key in ("year", "month"):
+        text = arguments.get(key, "")
+        if re.fullmatch(r"[1-9][0-9]{0,3}", text) is None:
+            raise WorkbenchCommandRejected("invalid_input", _MONTH_INVALID, 400)
+        values[key] = int(text)
+    if not 1 <= values["month"] <= 12:
+        raise WorkbenchCommandRejected("invalid_input", _MONTH_INVALID, 400)
+    return values
+
+
+def operator_clock(value: Any, field: str) -> Tuple[str, int]:
+    """班次时刻只收 HH:MM，秒必须为零，跨零点由结束早于开始表达；一次校验同时返回文本与当天分钟数。"""
     if type(value) is not str or TIME.fullmatch(value) is None:
         raise ValidationError("时刻必须填成 08:00 这样的 24 小时制，分钟到分为止。", field=field)
-    return value
+    return value, int(value[:2]) * 60 + int(value[3:])
 
 
 def _note(raw: Any) -> Optional[str]:
@@ -61,32 +79,49 @@ def _choice(key: str, raw: Any) -> str:
     return raw
 
 
-def _eff(value: Any) -> float:
+def check_efficiency_percent(number: float, *, field: str = "eff") -> float:
+    """校验已转为 float 的日历效率百分比：须为 (0, 200] 有限数字。"""
+    if not math.isfinite(number) or number <= 0 or number > 200:
+        raise ValidationError("效率须大于 0 且不超过 200%。", field=field)
+    return number
+
+
+def calendar_efficiency_percent(value: Any, *, field: str = "eff") -> float:
+    """日历效率百分比准入（全局/个人表单）：须为 (0, 200] 有限数字。"""
     if type(value) not in (int, float):
-        raise ValidationError("效率必须填数字。", field="eff")
+        raise ValidationError("效率必须填数字。", field=field)
     try:
         number = float(value)
     except OverflowError as exc:
-        raise ValidationError("效率须大于 0 且不超过 200%。", field="eff") from exc
-    if not math.isfinite(number) or number <= 0 or number > 200:
-        raise ValidationError("效率须大于 0 且不超过 200%。", field="eff")
-    return number
+        raise ValidationError("效率须大于 0 且不超过 200%。", field=field) from exc
+    return check_efficiency_percent(number, field=field)
 
 
 def _field_value(key: str, raw: Any) -> Any:
     if key == "periods":
-        return normalize_periods(raw)
+        return admit_periods(raw)
     if key == "eff":
-        return _eff(raw)
+        return calendar_efficiency_percent(raw)
     if key == "note":
         return _note(raw)
     return _choice(key, raw)
 
 
+def calendar_command_json(normalized: Mapping[str, Any]) -> Dict[str, Any]:
+    """提取传给 WorkbenchCommandService 的纯 JSON 命令意图，不重拆或重编码时段。"""
+    if "fields" not in normalized:
+        return dict(normalized)
+    fields = dict(normalized["fields"])
+    if "periods" in fields:
+        facts: PeriodFacts = fields["periods"]
+        fields["periods"] = facts.period_dicts()
+    return {**normalized, "fields": fields}
+
+
 def form_field_error(exc: ValidationError) -> ValidationError:
     """日历领域规则只报中立字段名；表单入口把表单里有的字段映射到界面路径 ``fields.*``，只在这一处做。
 
-    不是表单字段的（例如跨出 9999-12-31 报的 ``date``）原样保留，不造一条界面上没有的路径。
+    不是表单字段的（例如 ``date``）原样保留，不造一条界面上没有的路径。
     """
     return ValidationError(exc.message, field=f"fields.{exc.field}" if exc.field in _FIELDS else exc.field)
 
@@ -151,7 +186,7 @@ def _range_input(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def calendar_domain_fields(fields: Dict[str, Any]) -> Dict[str, Any]:
-    """Map normalized private UI units/names; validation still belongs to CalendarAdmin."""
+    """Map already-admitted private UI units/names to CalendarAdmin domain columns."""
     patch = {_DOMAIN_FIELDS[name]: value for name, value in fields.items()}
     if "type" in fields:
         patch["day_type"] = "workday" if fields["type"] == "work" else "holiday"
@@ -192,5 +227,6 @@ class CalendarRangePreview:
     created_at: str
     expires_at: str
     request: Dict[str, Any]
+    proposed_fields: Dict[str, Any]
     dates: List[str]
     days: List[Dict[str, Any]]

@@ -5,8 +5,7 @@ from datetime import datetime
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from core.models.operation_execution_scope import EXECUTION_STATUS_NOT_STARTED, OperationExecutionScope
-from core.models.workbench_execution import ExecutionProjection
-from core.services.execution.ledger_reader import ExecutionLedgerReadScope
+from core.services.execution.ledger_reader import AdmittedExecutionProjections, ExecutionLedgerReadScope
 
 from .execution_ledger_adapter import adapt_ledger_facts
 from .operation_execution_scope_read import scopes_by_op_id_for_plan_rows
@@ -29,9 +28,20 @@ class ExecutionFact:
     remaining_quantity: Optional[int] = None
     target_quantity: Optional[int] = None
     quantity_basis: Optional[str] = None
-    execution_effective_intervals: Tuple[Tuple[datetime, datetime], ...] = ()
     execution_protection_reasons: Tuple[str, ...] = ()
-    execution_resource_segments: Tuple[Tuple[datetime, datetime, str, str], ...] = ()
+    entry_report_ref: Optional[str] = None
+    exit_report_ref: Optional[str] = None
+    execution_frozen_segments: Tuple[Tuple[datetime, datetime, str, str, str], ...] = ()
+
+    @property
+    def execution_resource_segments(self) -> Tuple[Tuple[datetime, datetime, str, str], ...]:
+        """多段自制实占向求解器、修订签名与约束边界投影的四元组视图（单段及点事件为 ``()``）。"""
+        if len(self.execution_frozen_segments) <= 1:
+            return ()
+        return tuple(
+            (start, end, machine_id, operator_id)
+            for start, end, machine_id, operator_id, _ in self.execution_frozen_segments
+        )
 
     def __post_init__(self) -> None:
         if not self.state_revision:
@@ -58,7 +68,7 @@ class ExecutionFactProvider:
 
     def facts_by_scope(
         self, scopes: Sequence[OperationExecutionScope], *,
-        execution_projections: Sequence[ExecutionProjection],
+        execution_projections: AdmittedExecutionProjections,
     ) -> Dict[OperationExecutionScope, ExecutionFact]:
         normalized = list(dict.fromkeys(scopes))
         facts = {scope: _initial_fact(scope) for scope in normalized}
@@ -68,7 +78,7 @@ class ExecutionFactProvider:
         self,
         rows: Sequence[Mapping[str, Any]],
         *,
-        execution_projections: Sequence[ExecutionProjection],
+        execution_projections: AdmittedExecutionProjections,
     ) -> Dict[int, ExecutionFact]:
         scopes_by_op_id = scopes_by_op_id_for_plan_rows(rows)
         facts_by_scope = self.facts_by_scope(

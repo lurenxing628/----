@@ -57,7 +57,13 @@ function ResourceTableHeader({ column, kind, scope, sort, direction, sortActive,
   const baseScope = scopeTransform(scope, column.key), scopeKey = M.signature(baseScope), identity = M.signature({ kind, column: column.key, scope: baseScope });
   const resize = useResize({ columnKey: column.key, kind, scopeKey, width, disabled, onResize }, holder);
   const sorted = !!sortActive && sort === column.key, next = !sorted ? 'asc' : direction === 'asc' ? 'desc' : null;
-  const filtered = React.useMemo(() => M.active(filter), [filter]);
+  // 排序按钮说按什么排：排序依据与列头不同的列另传 sortTitle（校准“偏差”列按绝对偏差排），其余列就是列头。
+  const sortTitle = column.sortTitle || column.title;
+  const preparedRule = React.useMemo(() => {
+    try { return { rule: M.ruleSet(filter), error: null }; }
+    catch (error) { return { rule: M.ruleSet(null), error }; }
+  }, [filter]);
+  const filtered = preparedRule.rule.mode === 'include' || preparedRule.rule.keys.size > 0;
   function close(restore) {
     const owner = opened && opened.owner; setOpened(null);
     if (restore && owner) requestAnimationFrame(() => { if (owner.isConnected && !owner.disabled) owner.focus({ preventScroll: true }); });
@@ -67,7 +73,7 @@ function ResourceTableHeader({ column, kind, scope, sort, direction, sortActive,
   return <span ref={holder} className="wb-resource-th" data-column-key={column.key} data-sort-direction={sorted ? direction : undefined}
     style={{ display: 'flex', alignItems: 'center', gap: 3, minWidth: 0, width: '100%', position: 'relative', paddingRight: 5, boxSizing: 'border-box' }}>
     <span className="wb-th-sort-shell"><Button className="wb-th-sort" disabled={disabled}
-      title={column.title + '：' + (next === 'asc' ? '升序' : next === 'desc' ? '降序' : '恢复默认顺序')} aria-label={column.title + '排序'}
+      title={sortTitle + '：' + (next === 'asc' ? '升序' : next === 'desc' ? '降序' : '恢复默认顺序')} aria-label={sortTitle + '排序'}
       style={{ justifyContent: column.numeric ? 'flex-end' : 'flex-start' }} onClick={event => { event.stopPropagation(); onSort(column.key, next); }}>
       <span className="wb-th-title">{column.title}</span>{sorted && <span className="wb-th-sort-glyph" aria-hidden="true">
         <span style={direction === 'asc' ? { transform: 'rotate(180deg)' } : undefined}><Icon name="chevron-down" /></span></span>}
@@ -78,7 +84,7 @@ function ResourceTableHeader({ column, kind, scope, sort, direction, sortActive,
     <span role="separator" aria-orientation="vertical" aria-label={'调整' + column.title + '列宽'} aria-valuemin={56} aria-valuenow={resize.currentWidth}
       aria-valuetext={resize.currentWidth + ' 像素'} aria-disabled={disabled} tabIndex={disabled ? -1 : 0}
       className="wb-th-resize" data-dragging={resize.moving || undefined} onPointerDown={resize.start} onKeyDown={resize.keyboard} onClick={event => event.stopPropagation()} />
-    {current && <ResourceTableFilter key={identity} {...{ column, kind, filter, matchingCount, onFilter, scope, scopeTransform, pageSize }} owner={opened.owner} onClose={close} />}
+    {current && <ResourceTableFilter key={identity} {...{ column, kind, baseScope, scopeKey, preparedRule, matchingCount, onFilter, pageSize }} owner={opened.owner} onClose={close} />}
   </span>;
 }
 

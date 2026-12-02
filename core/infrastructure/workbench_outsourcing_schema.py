@@ -1,14 +1,11 @@
 """Workbench outsourcing schema and contract validation."""
 
-from core.infrastructure.workbench_metadata_schema import canonical_sql
 from core.models.enums import (
     OUTSOURCING_CONFIRMED_STATE_VALUES,
     OUTSOURCING_TARGET_KIND_VALUES,
     OutsourcingConfirmedState,
     enum_check,
 )
-
-from .schema_structure import SchemaStructure
 
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 _CONFIRMED_STATE = enum_check("confirmed_state", OUTSOURCING_CONFIRMED_STATE_VALUES)
@@ -101,17 +98,8 @@ def workbench_outsourcing_objects():
             "CREATE TRIGGER wb_outsourcing_receipts_no_delete BEFORE DELETE ON WorkbenchOutsourcingReceipts "
             "BEGIN SELECT RAISE(ABORT,'outsourcing evidence is permanent'); END"
         ),
-        "wb_outsourcing_receipts_no_replace": (
-            "CREATE TRIGGER wb_outsourcing_receipts_no_replace BEFORE INSERT ON WorkbenchOutsourcingReceipts "
-            "WHEN EXISTS(SELECT 1 FROM WorkbenchOutsourcingReceipts WHERE outsourcing_ref=NEW.outsourcing_ref) "
-            "BEGIN SELECT RAISE(ABORT,'outsourcing evidence cannot be replaced'); END"
-        ),
     }
-    conflicts = {
-        "Members": "operation_ref=NEW.operation_ref",
-        "Facts": "fact_ref=NEW.fact_ref OR request_key=NEW.request_key OR (outsourcing_ref=NEW.outsourcing_ref AND sequence=NEW.sequence)",
-    }
-    for suffix, condition in conflicts.items():
+    for suffix in ("Members", "Facts"):
         table = "WorkbenchOutsourcing" + suffix
         for event in ("UPDATE", "DELETE"):
             name = "wb_outsourcing_" + suffix.lower() + "_no_" + event.lower()
@@ -119,16 +107,4 @@ def workbench_outsourcing_objects():
                 "CREATE TRIGGER " + name + " BEFORE " + event + " ON " + table +
                 " BEGIN SELECT RAISE(ABORT,'outsourcing evidence is permanent'); END"
             )
-        name = "wb_outsourcing_" + suffix.lower() + "_no_replace"
-        objects[name] = (
-            "CREATE TRIGGER " + name + " BEFORE INSERT ON " + table + " WHEN EXISTS(SELECT 1 FROM " +
-            table + " WHERE " + condition + ") BEGIN SELECT RAISE(ABORT,'outsourcing evidence cannot be replaced'); END"
-        )
     return objects
-
-
-def workbench_outsourcing_contract_issues(structure: SchemaStructure):
-    actual = structure.sql
-    return [("missing_outsourcing_schema:" if name not in actual else "invalid_outsourcing_schema:") + name
-            for name, sql in workbench_outsourcing_objects().items()
-            if name not in actual or canonical_sql(actual[name]) != canonical_sql(sql)]

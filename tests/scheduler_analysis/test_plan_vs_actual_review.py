@@ -127,15 +127,18 @@ def test_workbench_report_bounds_finish_cohort_before_detail_admission(ledger_ca
     case.conn.commit()
     stale_choices = client.get(url + '/export', query_string=export_scope)
     assert stale_choices.status_code == 409 and stale_choices.get_json()['error']['code'] == 'snapshot_stale'
-    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Historical lathe')")
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Active reported lathe')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M4','Unused lathe')")
     case.conn.commit()
     historical_ref = case.ref('machine', 'M2')
+    unused_ref = case.ref('machine', 'M4')
     case.command('create', case.task(2, case.op_id), case.values(10, actual_machine_ref=historical_ref))
-    case.conn.execute("DELETE FROM OperatorMachine WHERE machine_id='M2'")
-    case.conn.execute("DELETE FROM Machines WHERE machine_id='M2'")
+    case.conn.execute("DELETE FROM Machines WHERE machine_id='M4'")
     case.conn.commit()
+    deleted = client.get(url, query_string={'resource_type': 'machine', 'resource_ref': unused_ref})
+    assert deleted.status_code == 404 and deleted.get_json()['error']['code'] == 'entity_not_found'
     empty = client.get(url, query_string={'resource_type': 'machine', 'resource_ref': historical_ref,
         'plan_finish_date_from': '2026-09-20', 'plan_finish_date_to': '2026-09-20'})
     assert empty.status_code == 200 and empty.get_json()['data']['summary']['operations'] == 0
@@ -153,7 +156,7 @@ def test_workbench_report_bounds_finish_cohort_before_detail_admission(ledger_ca
     reader = plan_queries.WorkbenchPlanQueryService(case.conn)
     with reader.read_snapshot() as context:
         selected, _ = context.selected(case.plan_ref(2))
-        assert selected.can_view
+        assert selected.version == 2
         with pytest.raises(WorkbenchCommandRejected) as rejection:
             reader.workspace(context, PlanReadScope(case.plan_ref(2)))
     assert rejection.value.code == 'query_too_large'
@@ -164,7 +167,8 @@ def test_workbench_report_bounds_finish_cohort_before_detail_admission(ledger_ca
     reused = report_facts.WorkbenchReportFacts(case.conn)
     scope = ReportScope(**dates)
     with reused.read_snapshot() as plan_context:
-        assert len(reused.read(plan_context, scope, bind_snapshot=lambda _scope, _fp: None)['rows']) == 1
+        assert len(reused.read(plan_context, scope, bind_snapshot=lambda _scope, _fp: None,
+                               include_choices=False)['rows']) == 1
 
 def test_workbench_report_restores_second_page_once_and_keeps_export_binding(ledger_case, monkeypatch, record_property):
     from flask import Blueprint, Flask, g
@@ -293,18 +297,25 @@ def test_workbench_report_restores_second_page_once_and_keeps_export_binding(led
     assert missing.status_code == 400 and missing.get_json()['error']['code'] == 'snapshot_required'
     from core.services.workbench.report import exports as report_exports
 
-    static_encodes, original_json = [], report_exports.canonical_json
+    static_encodes, original_scope_text = [], report_exports.scope_text
 
-    def capture_scope(value):
-        if value is direct_catalog['data']['scope'] or isinstance(value, dict) and value.get('kind') == 'utilization':
-            static_encodes.append(value)
-        return original_json(value)
+    def capture_scope(data):
+        static_encodes.append(data['scope'])
+        return original_scope_text(data)
 
     with monkeypatch.context() as patch:
-        patch.setattr(report_exports, 'canonical_json', capture_scope)
+        patch.setattr(report_exports, 'scope_text', capture_scope)
         exported = client.get(catalog_url + '/export', query_string={**query, 'snapshot_ref': catalog_token, 'format': 'csv'})
     assert len(static_encodes) == 1
     assert exported.status_code == 200 and exported.headers['X-Workbench-Row-Count'] == '12'
+    # 每行同一句中文筛选范围：统计对象与占用来源写中文，计划编号、统计起止日与计算方式版本照原值。
+    import csv
+    from io import StringIO
+
+    scope = direct_catalog['data']['scope']
+    assert {row['筛选范围'] for row in csv.DictReader(StringIO(exported.data.decode('utf-8-sig')))} == {
+        '统计对象：与统计起止日相交的安排 · 计划编号：' + scope['plan_ref'] + ' · 统计起日：' + scope['window_date_from']
+        + ' · 统计止日：' + scope['window_date_to'] + ' · 占用来源：正式计划安排 · 计算方式版本：available_occupancy_v1'}
     assert case.conn.total_changes == before
 
 def _all_workbook_values(wb) -> str:
@@ -385,7 +396,6 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
     ledger_case, monkeypatch
 ):
     import csv
-    import json
     from io import StringIO
 
     from flask import Blueprint, Flask, g
@@ -398,7 +408,8 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
     case = ledger_case
     other_op_id = case.op("OP2", seq=2)
     case.plan(2, [case.op_id, other_op_id])
-    created = case.command("create", case.task(2, other_op_id), case.values(5, remark="initial"))["data"]["rows"][0]
+    created = case.command(
+        "create", case.task(2, other_op_id), case.values(5, remark="initial", report_no="000123"))["data"]["rows"][0]
     first_report = case.report_projection(created["report_ref"])
     case.command(
         "correct",
@@ -418,14 +429,14 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
         g.db = case.conn
 
     client, url = app.test_client(), "/api/workbench/v1/analytics"
-    history_calls, orig_build_history = [], exec_projection.build_correction_history
+    history_calls, orig_build_history = [], exec_projection.validated_correction_history
 
     def counted_history(rows, *args, **kwargs):
         history_calls.append(len(rows))
         return orig_build_history(rows, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(exec_projection, "build_correction_history", counted_history)
+        patch.setattr(exec_projection, "validated_correction_history", counted_history)
         listing = client.get(url)
         records_listing = client.get(url, query_string={"topic": "records"})
     assert listing.status_code == 200, listing.get_json()
@@ -436,7 +447,7 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
 
     token = listing.get_json()["meta"]["snapshot_ref"]
     with monkeypatch.context() as patch:
-        patch.setattr(exec_projection, "build_correction_history", counted_history)
+        patch.setattr(exec_projection, "validated_correction_history", counted_history)
         delivery_export = client.get(
             url + "/export", query_string={"topic": "delivery", "format": "csv", "snapshot_ref": token}
         )
@@ -444,7 +455,7 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
     assert history_calls == []
 
     with monkeypatch.context() as patch:
-        patch.setattr(exec_projection, "build_correction_history", counted_history)
+        patch.setattr(exec_projection, "validated_correction_history", counted_history)
         records_export = client.get(
             url + "/export", query_string={"topic": "records", "format": "csv", "snapshot_ref": token}
         )
@@ -452,15 +463,41 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
     assert history_calls == [2]
     exported_rows = list(csv.DictReader(StringIO(records_export.data.decode("utf-8-sig"))))
     assert len(exported_rows) == 1
-    exported_history = json.loads(exported_rows[0]["完整更正记录"])
-    assert len(exported_history) == 2 and exported_history[1]["reason"] == "复核数量"
+    # 完整更正记录逐次写成中文明细：每次修订一条，动作、登记时间、原因、人员、前后各项与编号都在。
+    created_history, corrected_history = case.report_history(created["report_ref"])["correction_history"]
+    machine_ref, operator_ref = case.ref("machine", "M1"), case.ref("operator", "O1")
+
+    def revision_head(revision, action, reason):
+        assert "T" in revision["recorded_at"]
+        return ["动作：" + action, "登记时间：" + revision["recorded_at"].replace("T", " "), "原因：" + reason,
+                "记录人：" + revision["local_operator"], "经办人：" + revision["declared_operator"]]
+
+    def revision_refs(revision):
+        return ["版本编号：" + revision["revision_ref"], "结果编号：" + revision["receipt_ref"]]
+
+    # 数字样式的报工单号在 CSV 里加一撇当文本；本次实际起止、登记时间写空格分隔的工厂本地时刻。
+    assert exported_rows[0]["报工单号"] == "'000123"
+    assert [exported_rows[0][name] for name in ("实际开工", "本次实际结束", "实际记录时间")] == [
+        "2026-09-09 08:00:00", "2026-09-09 10:00:00", "2026-09-09 10:00:00"]
+    assert exported_rows[0]["登记时间"] == created_history["recorded_at"].replace("T", " ")
+    assert exported_rows[0]["完整更正记录"].split("；") == [
+        " · ".join(revision_head(created_history, "新增", "无") + [
+            "更正前：新增，无原值", "实际开工：2026-09-09 08:00:00", "本次实际结束：2026-09-09 10:00:00",
+            "本次完成数量：5", "有效加工工时（小时）：1.5", "备注：initial"] + revision_refs(created_history) + [
+            "新设备编号：" + machine_ref, "新人员编号：" + operator_ref]),
+        " · ".join(revision_head(corrected_history, "更正", "复核数量") + [
+            "实际开工：2026-09-09 08:00:00 → 2026-09-09 08:00:00", "本次实际结束：2026-09-09 10:00:00 → 2026-09-09 10:00:00",
+            "本次完成数量：5 → 6", "有效加工工时（小时）：1.5 → 1.5", "备注：initial → initial"] + revision_refs(corrected_history) + [
+            "原设备编号：" + machine_ref, "新设备编号：" + machine_ref, "原人员编号：" + operator_ref,
+            "新人员编号：" + operator_ref]),
+    ]
 
     healthy_ref = case.conn.execute(
-        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key=? AND active=1",
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1",
         (str(case.op_id),),
     ).fetchone()[0]
     other_ref = case.conn.execute(
-        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key=? AND active=1",
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1",
         (str(other_op_id),),
     ).fetchone()[0]
 
@@ -472,7 +509,7 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
         return orig_to_dict(self)
 
     with monkeypatch.context() as patch:
-        patch.setattr(exec_projection, "build_correction_history", counted_history)
+        patch.setattr(exec_projection, "validated_correction_history", counted_history)
         patch.setattr(ExecutionProjection, "to_dict", counted_to_dict)
         healthy_detail = client.get(f"{url}/operations/{healthy_ref}", query_string={"snapshot_ref": token})
     assert healthy_detail.status_code == 200, healthy_detail.get_json()
@@ -483,12 +520,16 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
     assert other_detail.status_code == 200, other_detail.get_json()
     assert len(other_detail.get_json()["data"]["detail"]["records"][0]["correction_history"]) == 2
 
+    # 详情只读目标工序自己：整个范围超额时列表仍拒绝，健康工序的详情照常打开，自己超额的工序才被拒绝。
     with monkeypatch.context() as patch:
         patch.setattr(report_facts, "MAX_WINDOW_REPORTS", 1)
         too_many_list = client.get(url)
-        too_many_detail = client.get(f"{url}/operations/{healthy_ref}", query_string={"snapshot_ref": token})
+        healthy_under_cap = client.get(f"{url}/operations/{healthy_ref}", query_string={"snapshot_ref": token})
+        own_too_many = client.get(f"{url}/operations/{other_ref}", query_string={"snapshot_ref": token})
     assert too_many_list.status_code == 413 and too_many_list.get_json()["error"]["code"] == "query_too_large"
-    assert too_many_detail.status_code == 413 and too_many_detail.get_json()["error"]["code"] == "query_too_large"
+    assert healthy_under_cap.status_code == 200, healthy_under_cap.get_json()
+    assert healthy_under_cap.get_json()["data"]["detail"]["operation"]["operation_ref"] == healthy_ref
+    assert own_too_many.status_code == 413 and own_too_many.get_json()["error"]["code"] == "query_too_large"
 
 
 def test_unassigned_resource_never_collides_with_literal_none_resource_id_and_external_boundary_holds(ledger_case):
@@ -591,3 +632,107 @@ def test_unassigned_resource_never_collides_with_literal_none_resource_id_and_ex
         url, query_string={"resource_type": "machine", "resource_ref": "unassigned"}
     ).get_json()["data"]
     assert [row["operation_label"] for row in unassigned_filtered["rows"]] == ["OP-UNASSIGNED / Turning"]
+
+    # 导出的筛选范围写页面已选条件的中文：资源类型、未分配写“未填写”；没选的条件不写。
+    import csv
+    from io import StringIO
+
+    def export(fmt, **scope):
+        listing = client.get(url, query_string=scope)
+        assert listing.status_code == 200, listing.get_json()
+        exported = client.get(url + "/export", query_string={
+            **scope, "format": fmt, "snapshot_ref": listing.get_json()["meta"]["snapshot_ref"]})
+        assert exported.status_code == 200, exported.get_json()
+        return listing.get_json()["data"]["plan"]["plan_ref"], exported.data
+
+    plan_ref, data = export("csv", resource_type="machine", resource_ref="unassigned")
+    assert {row["筛选范围"] for row in csv.DictReader(StringIO(data.decode("utf-8-sig")))} == {
+        "计划编号：" + plan_ref + " · 资源类型：设备 · 关联资源：未填写"}
+    # 选中的批次、资源写实际所选对象（批次号、资源名称），分析范围写页面叫法，日期与搜索词照原值；人员专题的行里没有批次，
+    # 批次号取自命中的工序。
+    plan_ref, data = export("xlsx", topic="people", batch_ref=case.ref("batch", "B1"), resource_type="operator",
+                            resource_ref=case.ref("operator", "None"), plan_finish_date_from="2026-09-09",
+                            plan_finish_date_to="2026-09-09", query="OP1", focus="complete")
+    workbook = openpyxl.load_workbook(BytesIO(data), read_only=True)
+    try:
+        items = {row[0]: row[1] for row in workbook["范围与计算方式"].iter_rows(values_only=True)}
+    finally:
+        workbook.close()
+    assert items["筛选范围"] == (
+        "计划编号：" + plan_ref + " · 计划完工起日：2026-09-09 · 计划完工止日：2026-09-09 · 批次：B1 · 搜索：OP1"
+        " · 资源类型：人员 · 关联资源：Literal None Operator · 分析范围：已确认整道完工")
+
+
+def test_padded_operation_name_preserved_in_review_screen_and_xlsx_export(ledger_case):
+    from flask import Blueprint, Flask, g
+
+    from tests.workbench.execution_ledger_support import END, START, publish_official_plan
+    from web.routes.workbench.reports import register_report_routes
+
+    case = ledger_case
+    pad_op_id = case.conn.execute(
+        """INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)
+           VALUES ('OP-PAD','B1',2,'T1',' A ','internal',0.5,0.25)"""
+    ).lastrowid
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {
+                "op_id": pad_op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": END,
+                "end_time": "2026-09-09T11:00:00",
+            },
+        ],
+    )
+    case.conn.commit()
+
+    app = Flask("padded-op-name-review")
+    install_wall_clock(app, datetime.now)
+    app.config.update(TESTING=True, SECRET_KEY="padded-op-name-review-test")
+    bp = Blueprint("padded_op_name_review", __name__)
+    register_report_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def database():
+        g.db = case.conn
+
+    client, url = app.test_client(), "/api/workbench/v1/analytics"
+    resp = client.get(url)
+    assert resp.status_code == 200, resp.get_json()
+    payload = resp.get_json()
+    labels = [row["operation_label"] for row in payload["data"]["rows"]]
+    assert "OP-PAD /  A " in labels
+
+    exported = client.get(
+        url + "/export",
+        query_string={"format": "xlsx", "snapshot_ref": payload["meta"]["snapshot_ref"]},
+    )
+    assert exported.status_code == 200
+    workbook = openpyxl.load_workbook(BytesIO(exported.data), data_only=True)
+    try:
+        sheet = workbook["范围全部结果"]
+        headers = [cell.value for cell in sheet[1]]
+        op_col = headers.index("工序") + 1
+        xlsx_labels = [sheet.cell(row=idx, column=op_col).value for idx in range(2, sheet.max_row + 1)]
+        assert "OP-PAD /  A " in xlsx_labels
+    finally:
+        workbook.close()
+
+    # 正式执行复盘走真实下载出口，整行标签里的工序名同样保留首尾空格。
+    official = client.get("/api/workbench/v1/reports/official-review")
+    assert official.status_code == 200, official.get_json()
+    reviewed = client.get("/api/workbench/v1/reports/official-review/export",
+                          query_string={"snapshot_ref": official.get_json()["meta"]["snapshot_ref"]})
+    assert reviewed.status_code == 200, reviewed.get_json()
+    review_wb = openpyxl.load_workbook(BytesIO(reviewed.data), data_only=True)
+    try:
+        review_sheet = review_wb["计划和现场实际"]
+        review_labels = [review_sheet.cell(row=idx, column=2).value for idx in range(2, review_sheet.max_row + 1)]
+        assert "OP-PAD /  A " in review_labels
+    finally:
+        review_wb.close()

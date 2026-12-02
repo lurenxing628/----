@@ -1,14 +1,14 @@
 import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
 import K from './CalendarContract.js';
 import APSResourceAPI from './resource-api.js';
+import { usePublishedPreview } from './shared/session/preview-session.js';
 import { Button, ErrorBox, Issues, Modal, Field, focusFirstInvalid, Pager, EmptyState } from './ResourceControls.jsx';
 import { Fields, Segment, Policy, RefreshResult, fieldPaths } from './CalendarFields.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { failure, monthRange, isDate } from './shared/contract/kit.js';
+import { monthRange, dateRange } from './shared/contract/kit.js';
 
 function RangePreview({ result, page, setPage, onBack, disabled }) {
   const data = result.data, size = 10, pages = Math.max(1, Math.ceil(data.days.length / size));
@@ -26,62 +26,183 @@ function RangePreview({ result, page, setPage, onBack, disabled }) {
         <td><Policy value={row.before} /></td><td><Policy value={row.after} /></td></tr>)}</tbody></table></div>
   </>;
 }
-function CalendarRangeDialog({ month, defaultPeriods, source, command, onClose, refreshState, onRefresh }) {
+function CalendarRangeDialog({ month, defaultPeriods, command, onClose, refreshState, onRefresh }) {
   const fullMonth = monthRange(month);
   const [range, setRange] = React.useState({ ...fullMonth, scope: 'all', operation: 'upsert' });
   const [value, setValue] = React.useState(() => K.draft(defaultPeriods));
   const [replaceNote, setReplaceNote] = React.useState(false);
-  const [result, setResult] = React.useState(null), [loading, setLoading] = React.useState(false), [error, setError] = React.useState(null), [page, setPage] = React.useState(1);
-  const controller = React.useRef(null), mounted = React.useRef(true), formRef = React.useRef(null), formId = React.useId();
-  React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; if (controller.current) controller.current.abort(); }; }, []);
-  const done = command.phase === 'done', disabled = command.locked || done || loading;
-  const snapshot = JSON.stringify({ range, value, replaceNote }), original = React.useRef(snapshot);
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: 'calendar-range-' + formId,
-    dirty: !done && snapshot !== original.current, locked: command.locked, message: '批量日历维护有尚未保存的范围或规则。' });
-  async function close() { if (!command.locked && !loading && await WorkbenchGuards.confirmLeave({ owner: guardOwner })) onClose(); }
-  React.useEffect(() => { if (error || command.error) focusFirstInvalid(formRef.current); }, [error, command.error]);
-  const reason = command.stale ? '预览变更已过期，没有写入。请点「重新预览变更」。' : !result ? '请先点「预览变更」查看全部命中日期。' :
-    !result.data.counts.selected ? '当前范围没有命中日期。' : C.blocked(result.data.write_context, 'calendar', 'confirm', result.meta.source);
-  async function preview(event) {
-    event.preventDefault(); if (disabled) return;
-    try {
-      if (source !== 'production') throw failure('当前不是生产数据，不能执行日历维护。');
-      if (!isDate(range.start_date) || !isDate(range.end_date) || range.start_date > range.end_date) throw failure('请选择正确的开始和结束日期。',
-        { fields: [{ path: !isDate(range.start_date) ? 'start_date' : 'end_date', message: '日期须有效，且结束日期不能早于开始日期。' }] });
-      const fields = range.operation === 'delete' ? {} : K.input(value);
-      if (!replaceNote) delete fields.note;
-      if (!command.reset()) return;
-      setError(null); setResult(null); setLoading(true); controller.current = new AbortController();
-      const next = K.preview(await APSResourceAPI.forNamespace('calendar').preview(K.path + '/range/preview', { input: { ...range, fields } }, controller.current.signal));
-      if (mounted.current) { setResult(next); setPage(1); }
-    } catch (failure) { if (mounted.current) setError(failure); }
-    finally { if (mounted.current) setLoading(false); }
+  const [error, setError] = React.useState(null), [page, setPage] = React.useState(1);
+  const dialogIdentity = React.useRef({}), formRef = React.useRef(null), formId = React.useId();
+  const guardId = 'calendar-range-' + formId;
+  const leaseRef = React.useRef(null), busyRef = React.useRef(false), unconfirmedRef = React.useRef(false), mounted = React.useRef(true);
+  function releaseBestEffort(ref) {
+    if (!ref) return;
+    APSResourceAPI.forNamespace('calendar').preview(K.path + '/range/release', { input: { preview_ref: ref } }).then(() => {
+      if (leaseRef.current === ref) leaseRef.current = null;
+    }, () => {});
   }
-  function back() { if (!disabled && command.reset()) { setResult(null); setError(null); } }
+  function releaseActiveLease() {
+    if (!leaseRef.current) return;
+    const ref = leaseRef.current;
+    leaseRef.current = null;
+    releaseBestEffort(ref);
+  }
+  function releaseLiveLease(ref) {
+    if (!ref) return;
+    APSResourceAPI.forNamespace('calendar').preview(K.path + '/range/release', { input: { preview_ref: ref } }).then(() => {
+      if (leaseRef.current === ref) leaseRef.current = null;
+    }, problem => {
+      if (mounted.current && leaseRef.current === ref) setError(problem);
+    });
+  }
+  // 预览能不能确认由预检会话回答（规则见 preview-session.js）：确认被拒、重检被服务端明确否决都撤下预览；
+  // 预览名额已满（preview_capacity）是 503，不撤。服务端租约的登记、替换与释放由本窗处理（见 preview() 与 back()）。
+  const previewSession = usePublishedPreview({
+    intent: command,
+    guardOwner: guardId,
+    getSubject: () => dialogIdentity.current,
+    onStale: next => releaseBestEffort(next.data.preview_ref),
+    tokenOf: next => next.data.write_context.write_token
+  });
+  const result = previewSession.value, loading = previewSession.loading;
+  const shownError = error || previewSession.error;
+  const done = command.phase === 'done', disabled = command.busy || command.refreshing || done || loading, editLocked = disabled || command.unconfirmed;
+  busyRef.current = Boolean(command.busy);
+  unconfirmedRef.current = Boolean(command.unconfirmed);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (leaseRef.current && !busyRef.current && !unconfirmedRef.current) releaseActiveLease();
+    };
+  }, []);
+  const original = React.useRef({ range, value, replaceNote });
+  const rangeChanged = range.start_date !== original.current.range.start_date || range.end_date !== original.current.range.end_date
+    || range.scope !== original.current.range.scope || range.operation !== original.current.range.operation;
+  const draftDirty = rangeChanged || replaceNote !== original.current.replaceNote
+    || (range.operation === 'upsert' && !K.sameDraft(value, original.current.value));
+  const guardOwner = WorkbenchGuards.useDirtyGuard({
+    owner: guardId,
+    dirty: !done && (loading || command.busy || Boolean(command.unconfirmed) || draftDirty || Boolean(result)),
+    message: '批量日历维护有尚未保存的范围、预览结果或待核对提交。'
+  });
+  async function close(detail) {
+    if (command.busy || command.refreshing || loading) return;
+    if (!(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
+    mounted.current = false;
+    previewSession.cancel();
+    if (!done) releaseActiveLease();
+    if (command.unconfirmed) command.abandon();
+    onClose();
+  }
+  React.useEffect(() => { if (shownError || command.error) focusFirstInvalid(formRef.current); }, [shownError, command.error]);
+  React.useEffect(() => {
+    if (done) leaseRef.current = null;
+  }, [done]);
+  // 租约规则：确认收到明确未提交（含字段 422）时服务端已释放这份预览的租约（calendar_range_confirm），它不能再确认。
+  // 预检会话只按票撤下明确终拒的那份；字段错误、约束冲突不算终拒，但租约同样结束了，所以这里对明确未提交一律撤下。
+  const leaseEnded = command.phase === 'rejected' && command.error.confirmedUncommitted;
+  React.useEffect(() => {
+    if (leaseEnded) {
+      leaseRef.current = null;
+      previewSession.clear();
+    }
+  }, [leaseEnded, previewSession.clear]);
+  const reason = !result ? '请先点「预览变更」查看全部命中日期。' : !result.data.counts.selected ? '当前范围没有命中日期。' : '';
+  async function preview(event) {
+    if (event) event.preventDefault();
+    if (disabled) return;
+    let fields;
+    try {
+      dateRange(range);
+      fields = range.operation === 'delete' ? {} : K.input(value);
+      if (!replaceNote) delete fields.note;
+    } catch (problem) { setError(problem); return; }
+    let sentPreviewRef = null;
+    await previewSession.run(
+      () => {
+        setError(null);
+        const previousPreviewRef = leaseRef.current;
+        sentPreviewRef = previousPreviewRef;
+        const body = { input: { ...range, fields }, ...(previousPreviewRef ? { replace_preview_ref: previousPreviewRef } : {}) };
+        return APSResourceAPI.forNamespace('calendar').preview(K.path + '/range/preview', body);
+      },
+      {
+        // 读取期间，「返回修改范围」释放旧租约失败（releaseLiveLease）仍会写本地错误；这份预览已凭旧租约替换原槽，那条错误作废，发布时再清。
+        onCommit: next => {
+          leaseRef.current = next.data.preview_ref;
+          setError(null);
+          setPage(1);
+        },
+        // 带着旧租约重检却没拿到结果（超时、500 等）：服务端可能已替换并释放旧租约，旧预览不能再确认；有未决提交时留着它供重放。
+        // 服务端明确拒绝（预检会话已撤下预览）或名额已满（503，已显示的预览不撤）都发生在替换之前，旧租约仍有效：
+        // 留着租约编号，下次预览凭它替换原槽，关窗时释放。
+        onError: problem => {
+          if (problem.confirmedUncommitted || problem.code === 'preview_capacity') return;
+          if (!sentPreviewRef) return;
+          if (leaseRef.current === sentPreviewRef) leaseRef.current = null;
+          if (!command.isUnconfirmed()) {
+            previewSession.clear();
+            setError(problem);
+          }
+        }
+      }
+    );
+  }
+  // 显式「返回修改范围」：有未决提交时先确认离开再放弃原键，然后撤下预览并释放它的服务端租约。
+  async function back() {
+    if (disabled) return;
+    if (command.unconfirmed && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
+    if (command.unconfirmed) command.abandon();
+    else if (!command.reset()) return;
+    const activeRef = leaseRef.current;
+    previewSession.clear();
+    setError(null);
+    releaseLiveLease(activeRef);
+  }
+  // 开始日期、结束日期与「当前整月」都是改日期：改完就结束本次表单错误和上一次预检的错误。
+  function changeDates(patch) {
+    setRange({ ...range, ...patch });
+    setError(null);
+    previewSession.clearError();
+  }
+  function replayRange() {
+    if (disabled) return;
+    setError(null);
+    previewSession.clearError();
+    return command.replay();
+  }
+  function confirmRange() {
+    if (command.unconfirmed) return replayRange();
+    if (disabled || Boolean(reason)) return;
+    setError(null);
+    previewSession.clearError();
+    return command.submit('calendar', 'confirm', result.data.preview_ref, result.data.write_context, { preview_ref: result.data.preview_ref });
+  }
   return <div className={'calendar-range-dialog' + (result ? ' is-preview' : '')}>
-    <Modal title="批量维护工作日历" icon="calendar-days" onClose={onClose} guardOwner={guardOwner} locked={command.locked || loading}
-    footer={<><Button disabled={command.locked || loading} onClick={close}>{done ? '关闭' : '取消'}</Button>
+    <Modal title="批量维护工作日历" icon="calendar-days" onClose={close} guardOwner={guardOwner} locked={command.busy || loading}
+    footer={<><Button disabled={command.busy || loading} onClick={close}>{done ? '关闭' : '取消'}</Button>
       {!done && result && <Button disabled={disabled} onClick={back}>返回修改范围</Button>}
-      {!done && (!result || command.stale) && <Button type="submit" form={formId} icon="list-checks" className="btn primary" busy={disabled}>{command.stale ? '重新预览变更' : '预览变更'}</Button>}
-      {!done && result && <Button icon="check" className="btn primary" busy={disabled} reason={reason} onClick={() => command.submit('calendar', 'confirm', result.data.preview_ref,
-        result.data.write_context, { preview_ref: result.data.preview_ref })}>确认全部 {result.data.counts.selected} 天</Button>}</>}>
+      {!done && !result && <Button type="submit" form={formId} icon="list-checks" className="btn primary" busy={disabled}>{command.revoked ? '重新预览变更' : '预览变更'}</Button>}
+      {!done && result && <Button icon="refresh-cw" disabled={disabled} busy={loading} onClick={preview}>重新预览</Button>}
+      {!done && result && <Button icon="check" className="btn primary" busy={disabled} reason={command.unconfirmed ? '' : reason} onClick={confirmRange}>确认全部 {result.data.counts.selected} 天</Button>}</>}>
     <form id={formId} ref={formRef} className="modal-b form scroll" onSubmit={preview} noValidate>
-      {!result && <><div className="fgrid"><Field label="开始日期" path="start_date" error={error} required>
-        <input id={formId + '-from'} type="date" value={range.start_date} disabled={disabled} onChange={event => { setRange({ ...range, start_date: event.target.value }); setError(null); }} /></Field>
-        <Field label="结束日期" path="end_date" error={error} required><input id={formId + '-to'} type="date" value={range.end_date}
-          disabled={disabled} onChange={event => { setRange({ ...range, end_date: event.target.value }); setError(null); }} /></Field></div>
-        <Button disabled={disabled} icon="calendar-days" onClick={() => setRange({ ...range, ...fullMonth })}>当前整月</Button>
-        <Segment label="应用到" value={range.scope} disabled={disabled} options={[['all', '范围内每天'], ['weekday', '仅周一至周五'], ['weekend', '仅周六、周日']]}
+      {!result && <><div className="fgrid"><Field label="开始日期" path="start_date" error={shownError} required>
+        <input id={formId + '-from'} type="date" value={range.start_date} disabled={editLocked} onChange={event => changeDates({ start_date: event.target.value })} /></Field>
+        <Field label="结束日期" path="end_date" error={shownError} required><input id={formId + '-to'} type="date" value={range.end_date}
+          disabled={editLocked} onChange={event => changeDates({ end_date: event.target.value })} /></Field></div>
+        <Button disabled={editLocked} icon="calendar-days" onClick={() => changeDates(fullMonth)}>当前整月</Button>
+        <Segment label="应用到" value={range.scope} disabled={editLocked} options={[['all', '范围内每天'], ['weekday', '仅周一至周五'], ['weekend', '仅周六、周日']]}
           onChange={scope => setRange({ ...range, scope })} />
-        <Segment label="维护方式" value={range.operation} disabled={disabled} options={[['upsert', '设置日历'], ['delete', '清除单独设置，恢复默认']]}
-          onChange={operation => { setRange({ ...range, operation }); setError(null); command.clearRejection(); }} />
+        <Segment label="维护方式" value={range.operation} disabled={editLocked} options={[['upsert', '设置日历'], ['delete', '清除单独设置，恢复默认']]}
+          onChange={operation => { setRange({ ...range, operation }); setError(null); previewSession.clearError(); command.clearRejection(); }} />
         {range.operation === 'upsert' ? <><label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '12px 0' }}>
-          <input type="checkbox" checked={replaceNote} disabled={disabled} style={{ width: 15, height: 15 }} onChange={event => setReplaceNote(event.target.checked)} />
-          同时替换备注（留空即清除）</label><Fields value={value} error={error || command.error} onChange={next => { setValue(next); setError(null); command.clearRejection(); }} disabled={disabled} noteEnabled={replaceNote} /></> : <p>清除范围内命中日期的单独设置，恢复默认规则。{WorkbenchTerms.personal_calendar}和班次不变。</p>}</>}
+          <input type="checkbox" checked={replaceNote} disabled={editLocked} style={{ width: 15, height: 15 }} onChange={event => setReplaceNote(event.target.checked)} />
+          同时替换备注（留空即清除）</label><Fields value={value} error={shownError || command.error} onChange={next => { setValue(next); setError(null); previewSession.clearError(); command.clearRejection(); }} disabled={editLocked} noteEnabled={replaceNote} /></> : <p>清除范围内命中日期的单独设置，恢复默认规则。{WorkbenchTerms.personal_calendar}和班次不变。</p>}</>}
       {loading && <p role="status">正在读取全部命中日期并计算变更前后配置…</p>}
       {result && <RangePreview result={result} page={page} setPage={setPage} onBack={back} disabled={disabled} />}
-      <ErrorBox error={error} excludePaths={result ? [] : ['start_date', 'end_date'].concat(range.operation === 'upsert' ? fieldPaths : [])} />
-      <Issues issues={result ? result.warnings : undefined} /><Feedback command={command} excludePaths={result || error ? [] : (range.operation === 'upsert' ? fieldPaths : [])} />
+      <ErrorBox error={shownError} excludePaths={result ? [] : ['start_date', 'end_date'].concat(range.operation === 'upsert' ? fieldPaths : [])} />
+      <Issues issues={result ? result.warnings : undefined} /><Feedback command={command} onReplay={replayRange} excludePaths={result || shownError ? [] : (range.operation === 'upsert' ? fieldPaths : [])} />
       {done && <RefreshResult state={refreshState} onRefresh={onRefresh} />}
     </form></Modal></div>;
 }

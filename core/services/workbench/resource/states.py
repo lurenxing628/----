@@ -3,11 +3,13 @@
 from dataclasses import asdict, dataclass
 from typing import Optional
 
-from core.models.resource_capabilities import supports_source
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from data.repositories.workbench_resource_dependencies import counted_references
 
+from .file_input import check_selected_record
+from .file_projection import resource_export_state
+from .metrics import RESOURCE_KEYS
 from .table_states import resource_table_states
 
 
@@ -23,10 +25,10 @@ class ResourceChange:
 class ResourceChangePreparation:
     """One operation's captured resource rows, identities and complete current states."""
 
-    def __init__(self, facts, *, name_reader=None, names=None):
+    def __init__(self, facts, *, name_reader, names: dict):
         self.facts = facts
         self._states = {}
-        self._names = names or {}
+        self._names = names
         self._name_reader = name_reader
         self._references = {}
 
@@ -49,13 +51,9 @@ class ResourceChangePreparation:
         return current
 
     def find_identity(self, kind, code):
-        if kind not in self.facts.identity_kinds:
-            self.facts.load_identity_kinds([kind])
         return self.identity_by_code(kind, code) if (kind, code) in self.facts.identities else None
 
     def raw(self, kind, code):
-        from .metrics import RESOURCE_KEYS
-
         return self.facts.raw_lookup(kind, RESOURCE_KEYS[kind]).get(code)
 
     def states(self, kind, codes):
@@ -82,30 +80,19 @@ class ResourceChangePreparation:
     def state(self, kind, code):
         return self.states(kind, [code])[code]
 
-    def selected_record(self, kind, identity, *, category=None):
+    def selected_record(self, kind, identity, *, category=None) -> None:
         raw = self.facts.raw_record(kind, identity.entity_key)
-        if kind != "op_type" and raw["status"] != "active":
-            raise WorkbenchCommandRejected("constraint_conflict", "选中的关联资源已经停用，没有保存。请重新选择一个在用的。")
-        if category is not None and not supports_source(raw["category"], category):
-            raise WorkbenchCommandRejected("constraint_conflict", "选中工种的自制或外协归属和当前资源不匹配，没有保存。请换一个工种。")
-        return identity, raw
+        check_selected_record(kind, raw, category=category)
 
     def name_owner(self, kind, name):
-        if self._name_reader is not None:
-            owners = self._names.setdefault(kind, {})
-            if name not in owners:
-                owners.update(self._name_reader(kind, [name]))
-            return owners[name]
-        if kind not in self._names:
-            self._names[kind] = {row["name"]: code for code, row in self.facts.raw_lookup(kind,
-                {"op_type": "op_type_id", "machine_group": "group_id", "shift_profile": "profile_id"}[kind]).items()}
-        return self._names[kind].get(name)
+        owners = self._names.setdefault(kind, {})
+        if name not in owners:
+            owners.update(self._name_reader(kind, [name]))
+        return owners[name]
 
     def authorizations(self, kind, code):
         key = "machine_id" if kind == "machine" else "operator_id"
         return self.facts.grouped("authorizations", key)[code]
 
     def export_state(self, kind, code):
-        from .file_projection import resource_export_state
-
         return resource_export_state(self.facts, kind, code)

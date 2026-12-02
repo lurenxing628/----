@@ -1,32 +1,28 @@
-import M, { resourceLabel } from './RunCandidateModel.js';
-import RunBaselineAPI from './RunBaselineAPI.js';
+import M, { resourceLabel, segmentResourceLabel } from './RunCandidateModel.js';
 import PointContract from './PointContract.js';
-import PointGanttModel from './PointGanttModel.js';
+import PointGanttModel, { instant } from './PointGanttModel.js';
+import SegmentLaneModel from './SegmentLaneModel.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 const resourceLabels = { machine: '设备', operator: '人员', supplier: '供应商' };
-const sourceLabel = side => WorkbenchTerms.operation_sources[side.source] || '来源未记录';
+const sourceLabel = side => WorkbenchTerms.operation_sources[side.source];
 const statusLabels = { matched: '可对照安排', newly_scheduled: '新增安排', unscheduled: '候选未排', baseline_only: '仅原安排' };
-function searchText(row) {
-  return [row.operation_ref, row.row_ref, row.batch_ref, row.batch_label, row.part_label, row.sequence, row.process_label,
-    row.candidate, row.baseline_segment].flatMap(value => typeof value === 'object' && value ? [value.row_ref, value.machine && value.machine.label, value.operator && value.operator.label, value.supplier && value.supplier.label] : [value])
-    .filter(value => value != null).join(' ').toLocaleLowerCase();
-}
-function title(item) {
-  const r = item.comparison, s = item.segment;
-  return ['原安排 · ' + (r.batch_label || '批次未记录') + ' · ' + M.number(r.sequence) + ' ' + (r.process_label || '工序未记录'),
-    M.timeLabel(s.start) + ' 至 ' + M.timeLabel(s.end), '来源：' + sourceLabel(s),
-    ...Object.keys(resourceLabels).map(kind => resourceLabels[kind] + '：' + resourceLabel(s, kind)),
+const searchText = row => [...M.operationSearchTerms(row), ...M.sideSearchTerms(row.candidate), ...M.sideSearchTerms(row.baseline_segment)]
+  .filter(value => value != null).join(' ').toLocaleLowerCase();
+// segIndex 默认是这一条自己的实占段；批次视图整道一条时由调用方传入投影到这一条上的所选段（与 RunCandidateModel.title 同一口径）。
+function title(item, segIndex = item.segIndex) {
+  const r = item.comparison, s = item.segment, seg = segIndex === null ? null : s.occupied_segments[segIndex];
+  const start = seg ? seg.start : s.start, end = seg ? seg.end : s.end;
+  return ['原安排 · ' + r.batch_label + ' · ' + M.number(r.sequence) + ' ' + r.process_label,
+    (seg ? SegmentLaneModel.segmentOrdinal(segIndex, s.occupied_segments.length) : '') + M.timeLabel(start) + ' 至 ' + M.timeLabel(end),
+    ...(seg ? ['整道工序：' + M.timeLabel(s.start) + ' 至 ' + M.timeLabel(s.end)] : []),
+    '来源：' + sourceLabel(s),
+    ...Object.keys(resourceLabels).map(kind => resourceLabels[kind] + '：' + (seg && kind !== 'supplier' ? segmentResourceLabel(s, seg, kind) : resourceLabel(s, kind))),
     statusLabels[r.status], ...(r.comparison_available ? Object.keys(resourceLabels).map(kind => resourceLabels[kind] + '变化：' + resourceChange(r, kind)) : [])].join('\n');
 }
+// 可对照（matched）行两边的资源身份都已知：资源都带永久编号，没有这类资源的一边就是没有。
 function resourceChange(row, kind) {
-  const changed = row.delta[kind + '_changed'];
-  if (changed !== null) return changed ? '有' : '无';
-  const label = resourceLabels[kind];
-  return [['原安排', row.baseline_segment], ['新安排', row.candidate]].filter(([, side]) => RunBaselineAPI.resourceIdentity(side, kind) === undefined).map(([name, side]) => {
-    const problem = side.data_gaps.find(gap => gap.field === kind || gap.field === kind + '.ref');
-    return name + label + '身份无法核对：' + (problem ? problem.message : '历史记录未保存资源身份。');
-  }).join('；');
+  return row.delta[kind + '_changed'] ? '有' : '无';
 }
 function push(heap, value) {
   let i = heap.length; heap.push(value);
@@ -50,50 +46,65 @@ function tracks(items) {
   }
   return rows;
 }
+// 搜索文本随原安排读取结果算一次；换维度、换资源焦点只重新分组。
 function prepare(baseline) {
-  return { hasBaseline: !!baseline, facts: baseline ? baseline.comparisons.map(comparison => { const segment = comparison.baseline_segment;
-    return { comparison, bar: segment && { comparison, segment, start: M.instant(segment.start), end: M.instant(segment.end), point: PointContract.isPoint(segment) } }; }) : [] };
+  const facts = baseline ? baseline.comparisons.map(comparison => { const segment = comparison.baseline_segment;
+    // 实占段在单资源筛选前按原始 occupied_segments 下标解析（SegmentLaneModel.parse），段序号即叠层条的身份。
+    return { comparison, search: searchText(comparison), bar: segment && { comparison, segment, start: instant(segment.start), end: instant(segment.end), point: PointContract.isPoint(segment),
+      segments: SegmentLaneModel.parse(segment.occupied_segments) } }; }) : [];
+  return { facts };
 }
 function groupPrepared(prepared, mode, focus) {
   const groups = new Map(), comparisons = []; let start = null, end = null, hasPoints = false;
+  function pushItem(item, id, label) {
+    start = start === null ? item.start : Math.min(start, item.start); end = end === null ? item.end : Math.max(end, item.end); hasPoints = hasPoints || item.point;
+    if (!groups.has(id)) groups.set(id, { id, label, before: [] });
+    groups.get(id).before.push(item);
+  }
   for (const fact of prepared.facts) {
     const source = fact.bar && M.resourceMatches(fact.bar.segment, focus) ? fact.bar : null;
-    const comparison = focus ? { ...fact.comparison, baseline_segment: source && source.segment } : fact.comparison;
-    const entry = { comparison, search: searchText(comparison) }; comparisons.push(entry);
+    // 聚焦资源时，原安排或新安排至少一侧占用这台资源的工序才进对照列表；跨资源迁移的工序两侧事实都保留，
+    // 原安排只在它占用当前资源时绘到画布上。两侧都在别的资源上的工序不列出。
+    if (source || !focus || fact.comparison.candidate && M.resourceMatches(fact.comparison.candidate, focus)) comparisons.push(fact);
     if (!source) continue;
-    const item = { ...source, comparison }, resource = mode === 'batch' ? { ref: comparison.batch_ref, label: comparison.batch_label } : item.segment[mode];
-    const id = resource && resource.ref || 'baseline-missing:' + item.segment.row_ref;
-    start = start === null ? item.start : Math.min(start, item.start); end = end === null ? item.end : Math.max(end, item.end); hasPoints = hasPoints || item.point;
-    if (!groups.has(id)) groups.set(id, { id, label: mode === 'batch' ? resource.label || '批次未记录' : resourceLabel(item.segment, mode), before: [] });
-    groups.get(id).before.push(item);
+    for (const item of SegmentLaneModel.bars(source, mode)) {
+      if (item.seg) {
+        if (!focus || item.seg[focus.kind].ref === focus.ref) pushItem(item, item.seg[mode].ref, segmentResourceLabel(source.segment, item.seg, mode));
+        continue;
+      }
+      const resource = mode === 'batch' ? null : item.segment[mode];
+      const id = mode === 'batch' ? source.comparison.batch_ref : resource ? resource.ref : 'baseline-missing:' + item.segment.row_ref;
+      pushItem(item, id, mode === 'batch' ? source.comparison.batch_label : resourceLabel(item.segment, mode));
+    }
   }
   for (const group of groups.values()) {
     group.intervals = tracks(group.before.filter(item => !item.point)); group.points = PointGanttModel.prepareTracks(group.before.filter(item => item.point));
   }
-  return { ...prepared, groups, comparisons, start, end, hasPoints };
+  return { groups, comparisons, start, end, hasPoints };
 }
 function selectPrepared(candidate, baseline, query, operationRefs, baselineVisible) {
   const groups = new Map(), needle = query.trim().toLocaleLowerCase();
   const comparisons = (baselineVisible ? baseline.comparisons : []).filter(entry => (!operationRefs || operationRefs.has(entry.comparison.operation_ref)) && (!needle || entry.search.includes(needle))).map(entry => entry.comparison);
   const included = new Set(comparisons.map(row => row.operation_ref));
-  for (const group of candidate.groups.values()) groups.set(group.id, { id: group.id, label: group.label, candidate: group, intervals: [], points: [], before: [], shown: new Set() });
+  for (const group of candidate.groups.values()) groups.set(group.id, { id: group.id, label: group.label, candidate: group, intervals: [], points: [] });
   for (const [id, source] of baselineVisible ? baseline.groups : []) {
     const before = source.before.filter(item => included.has(item.comparison.operation_ref)); if (!before.length) continue;
     const shown = new Set(before), group = groups.get(id) || { id, label: source.label, current: [] };
-    groups.set(id, { ...group, before, shown, intervals: source.intervals.map(lane => lane.filter(item => shown.has(item))), points: source.points });
+    groups.set(id, { ...group, shown, intervals: source.intervals.map(lane => lane.filter(item => shown.has(item))), points: source.points });
   }
   let start = candidate.start, end = candidate.end;
   if (baselineVisible && baseline.start !== null) { start = start === null ? baseline.start : Math.min(start, baseline.start); end = end === null ? baseline.end : Math.max(end, baseline.end); }
   if (baselineVisible && baseline.hasPoints) ({ start, end } = PointGanttModel.bounds(start, end, true));
-  return { candidate, groups, start, end, comparisons, hasBaseline: baselineVisible && baseline.hasBaseline };
+  return { candidate, groups, start, end, comparisons, comparisonRefs: included };
 }
+// barLocations 按条身份（SegmentLaneModel.barKey）定位，规则见 SegmentLaneModel.place。
 function layoutPrepared(prepared, width) {
   const { candidate, start, end } = prepared;
-  const rows = [], locations = new Map(), baselineLocations = new Map(); let top = 0;
+  const rows = [], barLocations = new Map(); let top = 0;
+  const scope = Number.isFinite(candidate.rangeStart) && Number.isFinite(candidate.rangeEnd) ? { start: candidate.rangeStart, end: candidate.rangeEnd } : null;
   function append(source) {
-    const row = { ...source, top };
-    row.items.forEach(item => (row.baseline ? baselineLocations : locations).set(
-      row.baseline ? item.segment.row_ref : item.task.row_ref, { row: rows.length, top, item }));
+    const row = { ...source, top }, baseline = !!row.baseline;
+    row.items.forEach(item => SegmentLaneModel.place(barLocations, (baseline ? item.segment : item.task).row_ref, baseline, { row: rows.length, top, item }, scope));
     rows.push(row); top += row.height;
   }
   for (const [id, group] of prepared.groups) {
@@ -102,13 +113,14 @@ function layoutPrepared(prepared, width) {
     const points = group.points.length ? PointGanttModel.layoutTracks(group.points, start, end, width).map(lane => lane.filter(item => group.shown.has(item))) : [];
     for (const [baselinePoint, lanes] of [[false, group.intervals], [true, points]]) lanes.forEach((items, lane) => { if (items.length) append({
       id, key: 'baseline:' + id + ':' + (baselinePoint ? 'point:' : '') + lane, label: group.label, items,
+      taskCount: SegmentLaneModel.taskCount(items, item => item.comparison),
       height: 30, lane, laneCount: lanes.length, baseline: true, baselinePoint
     }); });
   }
-  // comparisons 恒为数组：没有原安排时是空数组，“有没有原安排”由 hasBaseline 表达。
-  return { tasks: candidate.tasks, unplottableTasks: candidate.unplottableTasks, rows, height: top, locations, baselineLocations, start, end, groupCount: prepared.groups.size,
+  // comparisons 恒为数组：没有原安排或原安排未显示时是空数组。
+  return { tasks: candidate.tasks, rows, height: top, barLocations, start, end, groupCount: prepared.groups.size,
     comparisons: prepared.comparisons };
 }
-const RunBaselineModel = { prepare, groupPrepared, selectPrepared, layoutPrepared, title, resourceLabel, resourceChange, sourceLabel, statusLabels };
-export { RunBaselineModel, prepare, groupPrepared, selectPrepared, layoutPrepared, title, resourceLabel, resourceChange, sourceLabel, statusLabels };
+const RunBaselineModel = { prepare, groupPrepared, selectPrepared, layoutPrepared, title, resourceChange, sourceLabel, statusLabels };
+export { RunBaselineModel, prepare, groupPrepared, selectPrepared, layoutPrepared, title, resourceChange, sourceLabel, statusLabels };
 export default RunBaselineModel;

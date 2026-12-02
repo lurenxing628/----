@@ -9,9 +9,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 const cellLabel = (key, value) => key === 'ready_status' ? B.readyLabel(value) : B.label(key, value);
 function ColumnFilter({ scope, field, onApply, onClose }) {
   const [selected, setSelected] = React.useState(null), [search, setSearch] = React.useState('');
-  const read = useQuery(async signal => {
-    return B.facets(await APSBatchAPI.facets(scope, field, signal), scope);
-  }, [scope, field]);
+  const read = useQuery(signal => APSBatchAPI.facets(scope, field, signal), [scope, field]);
   const all = read.result && read.result.data.values, chosen = selected || scope.column_filters[field] || all || [];
   const chosenSet = React.useMemo(() => new Set(chosen), [chosen]);
   return <Modal title={'筛选' + B.columns.find(row => row[0] === field)[1]} icon="filter" onClose={onClose} footer={<>
@@ -25,13 +23,13 @@ function ColumnFilter({ scope, field, onApply, onClose }) {
 }
 function OperationOverview({ row }) {
   const [expanded, setExpanded] = React.useState(false);
-  const read = useQuery(async signal => B.detail(await APSBatchAPI.detail('batch', row.ref, signal), row.ref), [row], { enabled: expanded && row.relationships.operation_count > 0 });
+  const read = useQuery(signal => APSBatchAPI.detail(row.ref, signal), [row], { enabled: expanded && row.relationships.operation_count > 0 });
   return <details onToggle={event => setExpanded(event.currentTarget.open)} aria-busy={expanded && read.loading}>
     <summary>工序概况{row.relationships.gap_count ? ' · 待补 ' + row.relationships.gap_count : ''}</summary>
     {expanded && (row.relationships.operation_count === 0 ? '尚未生成工序' : <>
       {read.loading && <p role="status">正在读取工序…</p>}<ErrorBox error={read.error} />
       {read.error && <Button onClick={read.reload}>重新读取工序</Button>}
-      {read.result && (read.result.data.operations.length ? read.result.data.operations.map(op => <div key={op.ref}>{op.sequence} · {op.label}{op.issues.length ? ' · 待补齐' : ''}</div>) : '尚未生成工序')}
+      {read.result && (read.result.data.operations.length ? read.result.data.operations.map(op => <div key={op.business_code}>{op.sequence} · {op.label}{op.issues.length ? ' · 待补齐' : ''}</div>) : '尚未生成工序')}
     </>)}
   </details>;
 }
@@ -59,13 +57,13 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onSo
       })}<th scope="col" className="wb-col-actions" style={{ width: 184 }}>操作</th></tr></thead>
     <tbody>{rows.map(row => <tr key={row.ref}><td><input type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
       <td className="wb-col-key"><Button className="linkbtn" onClick={() => onOpen(row.ref)} disabled={disabled}>{row.business_code}</Button></td><td><strong>{row.relationships.part_no}</strong><div className="muted">{row.label}</div></td>
-      <td>{WorkbenchFormat.number(row.fields.quantity, { digits: 0 })}</td><td>{WorkbenchFormat.date(row.fields.due_date)}</td><td><div className="batch-progress"><progress aria-label={row.business_code + '已完成工序'} value={row.relationships.completed_count} max={row.relationships.operation_count || 1} /><span>{row.relationships.completed_count} / {row.relationships.operation_count}</span></div>
+      <td>{WorkbenchFormat.number(row.fields.quantity, { digits: 0 })}</td><td>{cellLabel('due_date', row.fields.due_date)}</td><td><div className="batch-progress"><progress aria-label={row.business_code + '已完成工序'} value={row.relationships.completed_count} max={row.relationships.operation_count || 1} /><span>{row.relationships.completed_count} / {row.relationships.operation_count}</span></div>
         <OperationOverview row={row} /></td>
       {['priority', 'ready_status', 'status'].map(key => {
         const val = key === 'status' ? row.status : key === 'ready_status' ? row.display_ready_status : row.fields[key];
         return <td key={key}><span className={'pill ' + (key === 'ready_status' ? val === 'yes' ? 'ok' : 'warn' : key === 'priority' ? val === 'normal' ? 'off' : 'warn' : val === 'completed' ? 'ok' : val === 'processing' ? 'warn' : 'off')}>{cellLabel(key, val)}</span></td>;
       })}
-      <td className="wb-col-actions"><div className="batch-head"><Button icon="square-pen" onClick={() => onOpen(row.ref)} disabled={disabled}>查看/编辑</Button><Button icon="trash-2" className="btn danger" aria-label={'删除批次 ' + row.business_code} onClick={() => onDelete(row)} disabled={disabled} reasonDisplay="tooltip" reason={B.reason(row.write_context, 'delete', 'production')}>删除</Button></div></td>
+      <td className="wb-col-actions"><div className="batch-head"><Button icon="square-pen" onClick={() => onOpen(row.ref)} disabled={disabled}>查看/编辑</Button><Button icon="trash-2" className="btn danger" aria-label={'删除批次 ' + row.business_code} onClick={() => onDelete(row)} disabled={disabled} reasonDisplay="tooltip" reason={B.reason(row.write_context, 'delete')}>删除</Button></div></td>
     </tr>)}{!rows.length && <tr><td colSpan={10}><EmptyState kind={loading ? 'loading' : error ? 'error' : filtered ? 'filtered' : 'empty'} error={error}
       title={loading ? '正在读取批次…' : error || filtered ? undefined : '暂无批次'} action={error ? <Button onClick={onRetry}>刷新</Button> : filtered ? <Button onClick={onClear}>清除筛选</Button> : undefined} /></td></tr>}</tbody>
   </table></div>;

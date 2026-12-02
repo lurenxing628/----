@@ -7,52 +7,59 @@
 """
 
 from datetime import date
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 from core.errors import ValidationError
 from core.infrastructure.transaction import TransactionManager
 from core.models.calendar import OperatorCalendar
-from core.models.calendar_period_columns import export_period_columns, parse_period_columns
-from core.models.calendar_periods import apply_rest_day_rules, period_hours
+from core.models.calendar_period_columns import export_period_columns
+from core.models.calendar_periods import apply_rest_day_rules
 from core.models.workbench_action_values import AtomicActionPreview
-from core.models.workbench_calendar import operator_clock
+from core.models.workbench_calendar import check_efficiency_percent, operator_clock
 from core.models.workbench_calendar_file import (
     CLOCK_FIELDS,
     CODE_FIELDS,
     DATE_FIELDS,
     ENUMS,
-    MAX_RANGE_DAYS,
     NULLABLE,
     NUMERIC,
     READONLY,
-    REQUIRED,
-    UI_FIELDS,
     file_columns,
     import_request,
-    row_identity,
 )
 from core.models.workbench_command import (
     WorkbenchCommandOutcome,
     WorkbenchCommandRejected,
 )
-from core.models.workbench_resource_action import (
-    action_row,
-    reject_action_row,
-)
+from core.models.workbench_resource_action import reject_action_row
 from core.models.workbench_resource_file_source import PreparedImportSource
-from core.models.workbench_resource_input import resource_text
+from core.models.workbench_resource_input import (
+    PYTHON38_ISSPACE_CHARS,
+    has_surrounding_py_space,
+    resource_text,
+)
 from core.models.workbench_resource_query import ResourcePageRequest
-from core.services.scheduler.calendar.admin import CalendarAdmin
+from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
+from core.services.scheduler.calendar.admin import CalendarAdmin, CalendarNormalizationContext
 from core.services.scheduler.calendar.engine import CalendarEngine
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 from data.repositories.workbench_resource_file_repo import WorkbenchResourceFileRepository
 
-from ..calendar_reading import CalendarProjection
-from ..operator_calendars import WorkbenchOperatorCalendarService
+from ..operator_calendars import WorkbenchOperatorCalendarService, date_key
 from ..queries import WorkbenchResourceQueryService
 from .file_codec import read_calendar_file, read_clock, read_date, read_number
 from .file_writer import number_text, percent_text
-from .files import DAY_TYPE_TEXT, YES_NO_TEXT, file_error_field, row_blocked, zero_hour_workday_note
+from .files import (
+    DAY_TYPE_TEXT,
+    YES_NO_TEXT,
+    PreparedCalendarRow,
+    check_calendar_file_span,
+    file_error_field,
+    materialize_prepared_row,
+    prepare_static_calendar_rows,
+    row_blocked,
+    zero_hour_workday_note,
+)
 
 KIND = "operator_calendar"
 
@@ -62,6 +69,7 @@ class WorkbenchOperatorCalendarFileService:
         self.conn, self.kind = conn, KIND
         self.logger = logger
         self.repo = WorkbenchResourceFileRepository(conn, logger)
+        self._query = WorkbenchCalendarQueryRepository(conn, logger)
         self.tx = TransactionManager(conn)
         self._calendars: Dict[str, WorkbenchOperatorCalendarService] = {}
         self._calendar_admin = CalendarAdmin(conn, logger=logger)
@@ -83,7 +91,10 @@ class WorkbenchOperatorCalendarFileService:
     def _prepare_source(self, content, *, file_format, mode):
         request = import_request(self.kind, file_format, mode)
         source, notices = read_calendar_file(self.kind, content, file_format)
-        return PreparedImportSource.build(request, source, notices)
+        prepared_rows = prepare_static_calendar_rows(
+            self.kind, source, self._value, duplicate_subject="同一个人的同一个日期"
+        )
+        return PreparedImportSource.build(request, prepared_rows, notices)
 
     def preview_import(self, content, *, file_format, mode):
         prepared = self._prepare_source(content, file_format=file_format, mode=mode)
@@ -92,44 +103,23 @@ class WorkbenchOperatorCalendarFileService:
 
     def _preview_import(self, prepared: PreparedImportSource):
         request = prepared.request()
-        source, notices = prepared.parsed()
-        context = self._calendar_admin.normalization_context()
-        rows = self._build_rows(source, context=context)
+        specs, notices = prepared.parsed()
+        context = CalendarNormalizationContext(self.conn, logger=self.logger)
+        rows = self._build_rows(specs, context=context)
         calendars = {row["row"]: row.pop("calendar") for row in rows if "calendar" in row}
         return AtomicActionPreview.build(
             self.kind + ".import", request, rows, notices, source=prepared
         ), calendars
 
-    def _build_rows(self, source, *, context) -> List[Dict[str, Any]]:
-        rows = [self._parse_row(item) for item in source]
-        self._reject_duplicate_pairs(rows)
+    def _build_rows(self, specs: Sequence[PreparedCalendarRow], *, context) -> List[Dict[str, Any]]:
+        rows = [materialize_prepared_row(spec) for spec in specs]
+        planned = [(row, spec.parsed_day) for row, spec in zip(rows, specs)]
         self._resolve_operators(rows)
-        states = self._load_states(rows)
-        projection = CalendarProjection({}, engine=self._engine)
-        for row in rows:
+        states = self._load_states(planned)
+        for row, spec in zip(rows, specs):
             if not row_blocked(row):
-                self._classify(row, states, context=context, projection=projection)
+                self._classify(row, spec, states, context=context)
         return rows
-
-    def _parse_row(self, source) -> Dict[str, Any]:
-        row = action_row(source["row"])
-        row["errors"] = list(source["errors"])
-        values = source["values"]
-        row["reference_fields"] = [key for key in READONLY[self.kind] if key in values]
-        parsed: Dict[str, Any] = {}
-        for key in file_columns(self.kind):
-            if key in READONLY[self.kind] or key not in values:
-                continue
-            try:
-                parsed[key] = self._value(key, values[key])
-            except ValidationError as exc:
-                reject_action_row(row, exc.message, field=key)
-        for key in REQUIRED[self.kind]:
-            if key not in parsed and not any(item["field"] == key for item in row["errors"]):
-                reject_action_row(row, "这一项必须填写。", field=key)
-        row["business_code"] = row_identity(self.kind, parsed)
-        row["values"] = parsed
-        return row
 
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
@@ -144,14 +134,14 @@ class WorkbenchOperatorCalendarFileService:
         if key in CLOCK_FIELDS[self.kind]:
             return operator_clock(read_clock(raw, key), key)
         if key in NUMERIC[self.kind]:
-            return self._efficiency(raw, key)
+            return check_efficiency_percent(read_number(raw, key), field=key)
         if key in ENUMS:
             return self._choice(raw, key)
-        text = str(raw).strip() if not isinstance(raw, str) else raw.strip()
+        text = str(raw).strip(PYTHON38_ISSPACE_CHARS) if not isinstance(raw, str) else raw.strip(PYTHON38_ISSPACE_CHARS)
         if not text:
             # 与全局日历同一口径：空格子是"保持原样"，纯空格原来被当成"清除"，
             # 两者在文件里看不出区别。
-            raise ValidationError("这一格只填了空格。留空表示保持原样，要清除请填 \\N。", field=key)
+            raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=key)
         return text
 
     @staticmethod
@@ -160,31 +150,11 @@ class WorkbenchOperatorCalendarFileService:
         return cast(str, raw)
 
     @staticmethod
-    def _efficiency(raw: Any, key: str) -> float:
-        number = read_number(raw, key)
-        if not 0 < number <= 200:
-            raise ValidationError("效率要填大于 0 且不超过 200 的数字。", field=key)
-        return number
-
-    @staticmethod
     def _choice(raw: Any, key: str) -> str:
         text = raw.strip() if type(raw) is str else raw
         if text not in ENUMS[key]:
             raise ValidationError("只能填：" + " / ".join(ENUMS[key]) + "。", field=key)
         return ENUMS[key][text]
-
-    @staticmethod
-    def _reject_duplicate_pairs(rows) -> None:
-        seen: Dict[str, List[Dict[str, Any]]] = {}
-        for row in rows:
-            if row["business_code"] is not None:
-                seen.setdefault(row["business_code"], []).append(row)
-        for repeated in seen.values():
-            if len(repeated) > 1:
-                numbers = ", ".join(str(item["row"]) for item in repeated)
-                for item in repeated:
-                    reject_action_row(item, "同一个人的同一个日期在文件里出现了多次，这些行都没有导入：第 " + numbers
-                                      + " 行。请只保留一行。", field="date", code="duplicate_entry")
 
     def _resolve_operators(self, rows) -> None:
         """按文件里的工号分块读取人员原行。"""
@@ -199,46 +169,46 @@ class WorkbenchOperatorCalendarFileService:
             if raw is None:
                 message = (
                     "工号不能有首尾空格，请修正后重新导入。"
-                    if code != code.strip()
+                    if has_surrounding_py_space(code)
                     else "系统里找不到这个工号，这一行没有导入。请先在人员资料里维护好再导入。"
                 )
                 reject_action_row(row, message, field="operator_code")
                 continue
-            if not any(item["active"] == 1 for item in histories[code]):
-                raise WorkbenchCommandRejected(
-                    "storage_failure",
-                    "这条资源在资料里查不到编号，这一行没有导入，资料也没有被改动。请到资料总览核对后重试。",
-                    500,
-                )
             row["expected"] = {"operator": raw, "operator_history": histories[code]}
             row["values"]["operator_label"] = raw["name"]
 
-    def _load_states(self, rows) -> Dict[str, Dict[str, Dict[str, Any]]]:
-        """按工号分块读回日历和永久编号历史。"""
-        days = sorted({row["values"]["date"] for row in rows if not row_blocked(row)})
-        if not days:
+    def _load_states(
+        self, planned: Sequence[Tuple[Dict[str, Any], Optional[date]]]
+    ) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """按精确 (工号, 日期) 成对分块读回日历和永久编号历史（含墓碑）。"""
+        active_days: List[date] = []
+        active_pairs: List[Tuple[str, str]] = []
+        for row, day in planned:
+            if not row_blocked(row):
+                active_days.append(cast(date, day))
+                active_pairs.append((row["values"]["operator_code"], row["values"]["date"]))
+        if not active_pairs:
             return {}
-        if (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days + 1 > MAX_RANGE_DAYS:
-            raise ValidationError(
-                "文件里最早和最晚的日期相差超过 " + str(MAX_RANGE_DAYS) + " 天，一行都没有导入。请拆成几个文件分次上传。",
-                field="date")
-        codes = sorted({row["values"]["operator_code"] for row in rows if not row_blocked(row)})
-        return self._states_for(codes, days[0], days[-1])
+        check_calendar_file_span(min(active_days), max(active_days))
+        return self._states_for_pairs(active_pairs)
 
-    def _states_for(self, codes, start_date, end_date):
-        repo = WorkbenchCalendarQueryRepository(self.conn, self.logger)
-        rows = repo.operator_calendar_rows_many(codes, start_date, end_date)
-        histories = repo.operator_identity_rows_many(codes, start_date, end_date)
-        return {code: WorkbenchOperatorCalendarService.states_from_rows(rows[code], histories[code]) for code in codes}
+    def _states_for_pairs(self, pairs: Sequence[Tuple[str, str]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        ordered_pairs = sorted(set(pairs))
+        rows = self._query.operator_calendar_rows_for_pairs(ordered_pairs)
+        histories = self._query.operator_identity_rows_for_pairs(ordered_pairs)
+        return {
+            code: WorkbenchOperatorCalendarService.states_from_rows(rows[code], histories[code])
+            for code in rows
+        }
 
-    def _classify(self, row, states, *, context, projection: CalendarProjection) -> None:
+    def _classify(self, row, spec: PreparedCalendarRow, states, *, context) -> None:
         code, day = row["values"]["operator_code"], row["values"]["date"]
         calendar = self._calendar(code)
         before = calendar.day_state(day, states[code])
-        fields = self._fields_for(row, before)
+        fields = self._fields_for(row, spec, before)
         if fields is None:
             return
-        after = self._after_row(row, calendar, fields, before, context=context, projection=projection)
+        after = self._after_row(row, calendar, fields, before, context=context)
         if after is None:
             return
         row["expected"] = {**row["expected"], "state": before}
@@ -246,12 +216,15 @@ class WorkbenchOperatorCalendarFileService:
         row["input"] = after.to_dict()
         self._describe(row, before, row["input"])
 
-    def _fields_for(self, row, before) -> Optional[Dict[str, Any]]:
+    def _fields_for(self, row, spec: PreparedCalendarRow, before) -> Optional[Dict[str, Any]]:
         """把这一行的取值翻成人员详情用的字段名；人员详情存不了的组合在这里就挡住，返回 None。"""
-        fields = {UI_FIELDS[self.kind][key]: value for key, value in row["values"].items()
-                  if key in UI_FIELDS[self.kind]}
+        if spec.period_error is not None:
+            reject_action_row(row, spec.period_error[0], field=spec.period_error[1])
+            return None
+        fields = dict(spec.ui_fields)
         try:
-            fields.update(parse_period_columns(row["values"]))
+            if spec.period_facts is not None:
+                fields["periods"] = spec.period_facts
             fields.setdefault("type", "rest" if (before["row"] or {}).get("day_type") == "holiday" else "work")
             if fields["type"] == "rest":
                 apply_rest_day_rules(fields)
@@ -268,11 +241,10 @@ class WorkbenchOperatorCalendarFileService:
         before,
         *,
         context,
-        projection: CalendarProjection,
     ) -> Optional[OperatorCalendar]:
         """交给人员详情那条链算出保存后的行；它不认的组合按原因标红这一行。"""
         try:
-            return calendar.proposed_row(fields, before, context=context, projection=projection)
+            return calendar.proposed_row(fields, before, context=context, projection=self._engine)
         except WorkbenchCommandRejected as exc:
             reject_action_row(row, str(exc), code=exc.code, field="date")
         except ValidationError as exc:
@@ -295,9 +267,6 @@ class WorkbenchOperatorCalendarFileService:
         row["reference_count"] = 1 if before["row"] is not None else 0
         self._add_notes(row, after)
 
-    def _periods(self, row: Dict[str, Any]):
-        return self._engine.decoded_periods_for_json(row["periods_json"])
-
     def _add_notes(self, row, after) -> None:
         # 不写入的行不提醒、也不要求确认，与全局日历文件和关系文件同一口径。
         if row["result"] == "unchanged":
@@ -305,7 +274,8 @@ class WorkbenchOperatorCalendarFileService:
         # 要写入的每一行都要说明它会盖过班次轮换，不然用户看不出导进去的代价。
         row["notes"].append("这一天这个人整天按这里的安排排产，不再套用他的班次轮换，也不看全局工作日历。")
         # 工作时段数填 0 又把类型填成工作日，会存成 0 工时的工作日；与全局日历文件同样在预检里说清楚。
-        zero_hours = zero_hour_workday_note(after, self._periods(after), "这个人",
+        periods = self._engine.period_entry_for_json(after["periods_json"]).periods
+        zero_hours = zero_hour_workday_note(after, periods, "这个人",
                                             "要上班请填班次起止或工作时段；要休息请把类型填成「假期」。")
         if zero_hours is not None:
             row["notes"].append(zero_hours)
@@ -315,13 +285,13 @@ class WorkbenchOperatorCalendarFileService:
         """把领域行翻成文件列口径，导出、预检对比、回导用的是同一份翻译。"""
         if row is None:
             return None
-        periods = self._periods(row)
+        facts = self._engine.period_entry_for_json(row["periods_json"])
         return {"operator_code": row["operator_id"], "date": row["date"],
                 "day_type": DAY_TYPE_TEXT[row["day_type"]],
                 "efficiency": percent_text(row["efficiency"]),
                 "allow_normal": YES_NO_TEXT[row["allow_normal"]], "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
-                "remark": row["remark"], "operator_label": label, "shift_hours": number_text(period_hours(periods)),
-                **export_period_columns(periods)}
+                "remark": row["remark"], "operator_label": label, "shift_hours": number_text(facts.hours),
+                **export_period_columns(facts.periods)}
 
     def confirm_import(self, preview):
         if not self.conn.in_transaction:
@@ -341,37 +311,33 @@ class WorkbenchOperatorCalendarFileService:
     # ---------- 导出 ----------
 
     def export_codes(self, selected_refs) -> List[str]:
-        """本次读事务里导出的人员工号：给了已准入的 refs 就逐个核对仍在，None 表示当前全部人员。"""
+        """本次读事务里导出的人员工号：给了已准入的 refs 就逐个核对仍在，None 表示当前全部人员（无序唯一工号）。"""
         reader = self._reader()
         if selected_refs is not None:
             return [identity.entity_key for identity in reader.resolve_refs(selected_refs)]
-        with reader.read_snapshot(capture_fingerprint=False) as scope:
-            return scope.matching_keys(ResourcePageRequest(kind="operator"))
+        return reader.repo.toolbar_keys(ResourcePageRequest(kind="operator"))
 
-    def _rows_for(self, start_date: str, end_date: str, codes: List[str]):
-        """只导出这段时间里单独设置过的日期；没设置过的天按班次或全局日历走，不出现在文件里。"""
-        rows = []
-        codes = sorted(set(codes))
-        operators = self.repo.raw_many("operator", codes)
-        states = self._states_for(codes, start_date, end_date)
-        for code in codes:
+    def _rows_for(self, start_date: str, end_date: str, codes: Sequence[str]):
+        """只导出这段时间里单独设置过的日期；直接消费只读行与人员名称，不搭建永久编号与退役历史闭包。"""
+        ordered_codes = sorted(codes)
+        if not ordered_codes:
+            return []
+        operators = self.repo.raw_many("operator", ordered_codes)
+        rows_by_code = self._query.operator_calendar_rows_many(ordered_codes, start_date, end_date)
+        result = []
+        for code in ordered_codes:
             label = operators[code]["name"]
-            for state in states[code].values():
-                if state["row"] is not None:
-                    rows.append(self._public(state["row"], label))
-        return rows
+            for row in rows_by_code[code]:
+                row["date"] = date_key(row["date"])
+                result.append(self._public(row, label))
+        return result
 
-    def preview_export(self, *, start_date: str, end_date: str, codes: List[str]):
+    def preview_export(self, *, start_date: str, end_date: str, codes: Sequence[str]) -> int:
         if not self.conn.in_transaction:
             raise RuntimeError("个人日历范围读取必须在快照事务中执行。")
-        states = self._states_for(sorted(set(codes)), start_date, end_date)
-        return sum(
-            state["row"] is not None
-            for operator_states in states.values()
-            for state in operator_states.values()
-        )
+        return self._query.operator_calendar_row_count(codes, start_date, end_date)
 
-    def export_rows(self, start_date: str, end_date: str, *, codes: List[str]):
+    def export_rows(self, start_date: str, end_date: str, *, codes: Sequence[str]):
         if not self.conn.in_transaction:
             raise RuntimeError("个人日历范围读取必须在快照事务中执行。")
         return self._rows_for(start_date, end_date, codes)

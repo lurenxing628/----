@@ -1,19 +1,25 @@
 """Exact remembered scheduling input, ordinary command receipts and shared input freshness."""
 
 import json
+from contextlib import nullcontext
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from flask import Blueprint, g
 
-from core.models.workbench_command import WorkbenchCommandRejected, WorkbenchCommandUncertain
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import SCHEDULING_PREFERENCES_KEY, normalize_preflight_input
 from core.services.workbench.facts.candidate_facts import admit_generation_facts
-from core.services.workbench.facts.production_capture import ProductionFactsCapture, validate_production_archive
+from core.services.workbench.facts.production_capture import (
+    ProductionFactsCapture,
+    resolve_active_scope,
+    validate_production_archive,
+)
 from core.services.workbench.run.preferences import SchedulingPreferencesService
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from core.services.workbench.trial.facts import saved_capture
+from core.services.workbench.trial.facts import saved_capture, trial_source_state
 from data.repositories.system_config_repo import SystemConfigRepository
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from tests._support.node_runtime_support import run_node
@@ -40,9 +46,9 @@ def save(pf, value, token, key="scheduling-preferences-0001"):
     return pf.post(ROOT, json={"request_key": key, "write_token": token, "input": value})
 
 
-def assert_frontend_run_queries(preview, run, lookup, *, input_ref, run_ref, request_key):
-    documents = {"input_ref": input_ref, "run_ref": run_ref, "request_key": request_key}
-    for name, response in (("preview", preview), ("run", run), ("lookup", lookup)):
+def assert_frontend_run_queries(preview, run, *, input_ref, run_ref):
+    documents = {"input_ref": input_ref, "run_ref": run_ref}
+    for name, response in (("preview", preview), ("run", run)):
         assert response.status_code == 200, response.get_json()
         assert response.headers["Cache-Control"] == "no-store"
         documents[name] = response.get_json()
@@ -57,18 +63,12 @@ for (const out of compile({ sources: files.map(name => ({ path: name, code: fs.r
     // The real transport envelope check runs on each actual backend document; only the network is replaced.
     const T = context.__wbRuntime.getModule('shared/network/transport.js'), envelope = T.envelope;
     context.__wbRuntime.setStub('shared/network/transport.js', {
-      modes: T.modes,
       envelope,
       preview: async (path, body) => { assert.equal(path, base + '/runs/preview'); assert.equal(JSON.stringify(body), JSON.stringify({input_ref: input.input_ref})); return envelope(input.preview); },
       read: async (path, query) => {
         assert.equal(path, base + '/runs/' + input.run_ref);
         assert.equal(JSON.stringify(query), '{}');
         return envelope(input.run);
-      },
-      lookup: async (path, query) => {
-        assert.equal(path, base + '/requests/' + input.request_key);
-        assert.equal(JSON.stringify(query), JSON.stringify({data_context_ref: input.preview.data.data_context_ref}));
-        return input.lookup;
       },
     });
   }
@@ -77,11 +77,9 @@ for (const out of compile({ sources: files.map(name => ({ path: name, code: fs.r
 const RunJobAPI = context.__wbRuntime.getModule('RunJobAPI.js');
 (async () => {
   const preview = await RunJobAPI.preview(input.input_ref);
+  assert.ok(preview.write_context);
   const run = await RunJobAPI.get(input.run_ref);
-  const found = await RunJobAPI.lookup({schema_version: 2, input_ref: input.input_ref, request_key: input.request_key,
-    run_ref: input.run_ref, data_context_ref: preview.data_context_ref});
-  assert.equal(found.found, true);
-  assert.equal(found.run.state, run.state);
+  assert.equal(run.run_ref, input.run_ref);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     run_node(["-e", script], input=json.dumps(documents), cwd=Path(__file__).resolve().parents[2])
@@ -139,8 +137,9 @@ def test_unreadable_saved_preferences_are_an_actionable_409_on_read_and_save(pf,
     service = SchedulingPreferencesService(pf.conn)
     with pytest.raises(WorkbenchCommandRejected) as read_error:
         service.snapshot()
+    noop = SimpleNamespace(confirm=lambda _snap: None, confirm_live=lambda: None)
     with pytest.raises(WorkbenchCommandRejected) as save_error:
-        service.save(payload(pf), request_key="scheduling-preferences-0003", validate_context=lambda *_args: None)
+        service.save(payload(pf), request_key="scheduling-preferences-0003", admit_context=lambda *_args: noop)
     for error in (read_error.value, save_error.value):
         assert (error.code, error.status) == ("scheduling_preferences_invalid", 409)
         assert isinstance(error.__context__, StoredJsonCorrupt)
@@ -180,28 +179,30 @@ def test_preferences_save_does_not_expire_existing_preflight_or_worker_facts(pf)
     assert production_facts(pf.conn) == before
     assert ProductionFactsCapture(pf.conn).matches_recorded(recorded)
     from core.services.workbench.run.preflight_facts import PreflightFacts
-    from web.routes.workbench.preflight import evaluate_preflight_input_prepared
+    from web.routes.workbench.preflight import admit_preflight_input_token, evaluate_preflight_input_prepared
 
     with pf.application.app_context():
+        admitted_input = admit_preflight_input_token(checked.get_json()["data"]["input_ref"])
         pf.conn.execute("BEGIN")
         try:
             with PreflightFacts.open(pf.conn) as facts:
                 prepared = evaluate_preflight_input_prepared(
-                    pf.conn, checked.get_json()["data"]["input_ref"], facts=facts, material_day=date.today().isoformat()
+                    pf.conn, admitted_input, facts=facts, material_day=date.today().isoformat()
                 )
             assert prepared.data["normalized_input"] == payload(pf, material_strategy="strict")
         finally:
             pf.conn.rollback()
 
-    # The exclusion is only this one interface preference; normal system configuration stays in the facts.
+    # SystemConfig 的普通维护配置改动只影响整库转储，不污染排产与运行事实的来源修订。
     SystemConfigRepository(pf.conn).set("auto_backup_enabled", "yes")
     pf.conn.commit()
     assert production_facts(pf.conn) != before
-    assert not ProductionFactsCapture(pf.conn).matches_recorded(recorded)
+    assert ProductionFactsCapture(pf.conn).matches_recorded(recorded)
 
 
 def test_saved_archive_admits_only_the_scoped_tables_under_current_declared_columns(pf):
     capture = ProductionFactsCapture(pf.conn)
+    capture.bind_scope(resolve_active_scope(pf.conn, batch_refs=payload(pf)["batch_refs"]))
     scoped = capture.scoped_archive(payload(pf)["batch_refs"])
     validate_production_archive(scoped)
     assert capture.matches_admitted(scoped)
@@ -243,7 +244,9 @@ def test_saved_archive_admits_only_the_scoped_tables_under_current_declared_colu
     ):
         with pytest.raises(ValueError, match="Corrupt production facts archive"):
             capture.matches_recorded(broken_recorded)
-    assert saved_capture(pf.conn, {"facts": scoped}).matches_admitted(scoped)
+    source_state = trial_source_state(pf.conn)
+    saved, unchanged = saved_capture(pf.conn, {"facts": scoped}, source_state)
+    assert unchanged and saved.matches_admitted(scoped)
 
 
 def test_receipt_failure_rolls_back_preference_and_audit_in_same_transaction(pf, monkeypatch):
@@ -254,8 +257,10 @@ def test_receipt_failure_rolls_back_preference_and_audit_in_same_transaction(pf,
         raise RuntimeError("receipt write failed")
 
     monkeypatch.setattr(WorkbenchCommandRepository, "insert", failed_receipt)
-    with pytest.raises(WorkbenchCommandUncertain):
-        service.save(payload(pf), request_key="scheduling-preferences-rollback", validate_context=lambda *args: None)
+    noop = SimpleNamespace(confirm=lambda _snap: None, confirm_live=lambda: None)
+    with pytest.raises(WorkbenchCommandRejected) as not_saved:
+        service.save(payload(pf), request_key="scheduling-preferences-rollback", admit_context=lambda *_args: noop)
+    assert not_saved.value.code == "storage_failure"
     assert service.snapshot()[0] == before
     assert not pf.conn.execute("SELECT 1 FROM OperationLogs WHERE action='workbench_scheduling_preferences_save'").fetchone()
 
@@ -268,7 +273,7 @@ def test_public_preferences_during_real_worker_keep_admitted_scope_and_business_
     case.conn.commit()
     dispatched = []
     case.app.config["WORKBENCH_RUN_JOBS_ENABLED"] = True
-    case.app.extensions["workbench_run_dispatcher"] = dispatched.append
+    case.app.extensions["workbench_run_dispatcher"] = SimpleNamespace(wake=lambda: dispatched.append(True))
     bp = Blueprint("workbench", __name__)
     register_preflight_routes(bp)
     register_scheduling_job_routes(bp)
@@ -298,12 +303,12 @@ def test_public_preferences_during_real_worker_keep_admitted_scope_and_business_
         "write_token": context["write_token"], "request_key": RUN_KEY})
     assert accepted.status_code == 202, accepted.get_json()
     ref = accepted.get_json()["run_ref"]
-    assert dispatched == [ref]
+    assert dispatched == [True]
     saved = []
 
     persist = WorkbenchRunWorker._persist
 
-    def after_real_compute(worker, row, prepared, admission):
+    def after_real_compute(worker, row, prepared):
         assert row["run_ref"] == ref and 1 <= len(prepared.candidates) <= 3
         selection = json.loads(prepared.result["result_json"])["selection"]
         candidate_refs = {candidate["candidate_ref"] for candidate in prepared.candidates}
@@ -317,24 +322,22 @@ def test_public_preferences_during_real_worker_keep_admitted_scope_and_business_
         saved.append(response.get_json())
         if business_change:
             case.config(objective="min_tardiness")
-        return persist(worker, row, prepared, admission)
+        return persist(worker, row, prepared)
 
     # Preference changes happen after actual computation and before the real atomic write.
     monkeypatch.setattr(WorkbenchRunWorker, "_persist", after_real_compute)
     worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
     if business_change:
         with pytest.raises(WorkbenchCommandRejected) as rejected:
-            worker.execute(ref)
+            worker.execute(ref, admit_claim=nullcontext(True))
         assert rejected.value.code == "snapshot_stale"
     else:
-        assert worker.execute(ref)["state"] == "complete"
+        assert worker.execute(ref, admit_claim=nullcontext(True))["state"] == "complete"
     assert len(saved) == 1 and client.get(ROOT).get_json()["data"]["input"] == {**changed, "material_strategy": "strict"}
     stored_input = case.conn.execute("SELECT normalized_input_json FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0]
     assert json.loads(stored_input) == admitted_input
     final_response = client.get("/api/workbench/v1/scheduling/runs/" + ref)
-    lookup = client.get("/api/workbench/v1/scheduling/requests/" + RUN_KEY,
-                        query_string={"data_context_ref": preview.get_json()["data"]["data_context_ref"]})
-    assert_frontend_run_queries(preview, final_response, lookup, input_ref=input_ref, run_ref=ref, request_key=RUN_KEY)
+    assert_frontend_run_queries(preview, final_response, input_ref=input_ref, run_ref=ref)
     final = final_response.get_json()["data"]
     if business_change:
         assert final["state"] == "failed" and final["error"]["code"] == "snapshot_stale"
@@ -343,5 +346,5 @@ def test_public_preferences_during_real_worker_keep_admitted_scope_and_business_
         assert final["state"] == "complete" and final["result_persisted"] and 1 <= len(final["candidates"]) <= 3
         batches = {row[0] for row in case.conn.execute("SELECT DISTINCT b.batch_id FROM WorkbenchRunCandidateTasks t "
             "JOIN WorkbenchPlanSourceRefs r ON r.ref=t.operation_ref "
-            "JOIN BatchOperations b ON CAST(b.id AS TEXT)=r.source_key WHERE r.kind='operation'")}
+            "JOIN BatchOperations b ON CAST(b.id AS TEXT)=r.source_key")}
         assert batches == {"B1"}

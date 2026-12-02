@@ -1,26 +1,17 @@
-import C from './resource-contract.js';
-import P from './ProcessContract.js';
 import M from './ResourceTableFilterModel.js';
-import APSResourceMaterial from './ResourceMaterialContract.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import { failure, object, ref48, token32 } from './shared/contract/kit.js';
+import { failure, hasSurroundingPySpace, isBlankPySpace, object, ref48, token32 } from './shared/contract/kit.js';
 
 const fields = { business_code: '图号', label: '零件名称', route_raw: '原始路线', route_parsed: '路线解析标记', remark: '备注', operation_count: '工序数量', external_group_count: '外协组数量' };
-function filters(value) {
-  if (value === undefined) return {};
-  if (!object(value) || Object.keys(value).some(key => !P.columns.some(column => column.key === key) || !object(value[key]))) throw failure('工艺列筛选不完整，未改为全量范围。');
-  return M.rules(value);
-}
-function scope(value = {}) {
-  if (!object(value) || value.query !== undefined && typeof value.query !== 'string'
-      || value.stage !== undefined && value.stage !== null && value.stage !== '' && !['route', 'source', 'hours', 'ready'].includes(value.stage)) throw failure('工艺列表范围不完整。');
-  const result = { query: value.query || '', sort: P.ordering(value), column_filters: filters(value.column_filters) };
+function scope(value) {
+  const result = { query: value.query, sort: value.sort, column_filters: M.rules(value.column_filters) };
   if (value.stage) result.stage = value.stage;
   return result;
 }
+// 列面候选按除本列外的范围读：不带排序；去掉本列筛选用自己复制出的筛选对象，不动页面范围。
 function facetScope(value, column) {
-  const result = scope(value); delete result.sort; delete result.column_filters[column];
-  return result;
+  const column_filters = { ...value.column_filters };
+  delete column_filters[column];
+  return { query: value.query, column_filters, ...(value.stage ? { stage: value.stage } : {}) };
 }
 function selection(refs, allowEmpty = false) {
   if (!Array.isArray(refs) || !allowEmpty && !refs.length || !refs.every(ref48) || new Set(refs).size !== refs.length)
@@ -30,83 +21,39 @@ function selection(refs, allowEmpty = false) {
 function listContext(request) {
   if (!request || !token32(request.snapshot_ref) || !Number.isSafeInteger(request.page_size) || request.page_size < 1 || request.page_size > 200)
     throw failure('请先刷新零件列表，再操作。');
-  return { scope: scope(request.scope), snapshot_ref: request.snapshot_ref, page_size: request.page_size };
+  return { scope: request.scope, snapshot_ref: request.snapshot_ref, page_size: request.page_size };
 }
 function deleteBody(request) { return { ...listContext(request), refs: selection(request.refs) }; }
 function createInput(draft) {
-  const errors = [], value = {};
-  ['business_code', 'label'].forEach(key => {
-    value[key] = typeof draft[key] === 'string' ? draft[key].trim() : '';
-    if (!value[key]) errors.push({ path: key, message: key === 'business_code' ? '请填写图号。' : '请填写零件名称。' });
-  });
-  ['route_raw', 'remark'].forEach(key => { if (typeof draft[key] !== 'string') errors.push({ path: key, message: '请填写文字或留空。' }); else if (draft[key] !== '') value[key] = draft[key]; });
+  const errors = [], value = { business_code: draft.business_code, label: draft.label.trim() };
+  if (isBlankPySpace(draft.business_code)) errors.push({ path: 'business_code', message: '请填写图号。' });
+  else if (hasSurroundingPySpace(draft.business_code)) errors.push({ path: 'business_code', message: '图号不能有首尾空格，请重新输入。' });
+  if (!value.label) errors.push({ path: 'label', message: '请填写零件名称。' });
+  ['route_raw', 'remark'].forEach(key => { if (draft[key] !== '') value[key] = draft[key]; });
   if (errors.length) throw failure('请核对新增零件的内容。', { fields: errors });
   return value;
 }
-function createReason(context, source) {
-  if (source !== 'production') return '尚未读取可保存的零件资料。';
-  if (!object(context) || !token32(context.write_token) || !object(context.capabilities) || context.capabilities['process.create'] !== true)
+function createReason(context) {
+  if (!object(context) || !token32(context.write_token))
     return '现在不能新增零件，请刷新列表后重试。';
   return '';
 }
-function deletePreview(raw, request) {
-  const expected = selection(request.refs), result = APSResourceMaterial.create('part', '零件').preview(raw, 'bulk', expected);
-  const d = result.data;
-  if (!object(d.scope) || M.signature(scope(d.scope)) !== M.signature(scope(request.scope)))
-    throw failure('删除预检与原筛选范围或业务列不一致，请重新预检。');
-  return result;
-}
-function blocked(result, source, capability) {
+function blocked(result) {
   if (!result) return '请先完成预检。';
-  if (source !== 'production') return '尚未读取可保存的工艺资料。';
-  const data = result.data;
-  if (!data.can_confirm || data.summary.rejected) return '预检含有不能提交的行，本次全部不提交。';
-  if (data.write_context.capabilities[capability] !== true) {
-    return (data.write_context.blocked_reasons.find(item => item.action === capability) || {}).message || '本次未取得确认许可，请重新预检。';
-  }
-  if (Date.now() >= Date.parse(data.expires_at)) return '预检已过期，请重新预检。';
-  return '';
+  return !result.data.can_confirm ? '预检含有不能提交的行，本次全部不提交。' : '';
 }
-// 回执在命令发出之后核对：对不上时结果未知，本机待确认记录不能清。
-const UNKNOWN = { committed: 'unknown' };
-function receipt(result, intent, expectedRefs) {
-  if (!intent || C.receipt(result) !== 'terminal' || result.result !== 'committed') throw failure(WorkbenchTerms.outcomes.pending('操作'), UNKNOWN);
-  const data = result.data;
-  if (intent.kind === 'process' && intent.action === 'create' && intent.ref === null) {
-    if (!ref48(data.entity_ref) || typeof data.business_code !== 'string' || !data.business_code)
-      throw failure('新增结果不完整，没有自动打开这条零件。请点「查询结果」核对，不要重复提交。', UNKNOWN);
-    if (intent.input && data.business_code !== intent.input.business_code) throw failure('新增结果的图号和录入的不一致。请点「查询结果」核对，不要重复提交。', UNKNOWN);
-  } else if (intent.kind === 'process_bulk' && intent.action === 'confirm' && (intent.ref === undefined || token32(intent.ref))) {
-    if (!Array.isArray(data.rows) || expectedRefs && (data.rows.length !== expectedRefs.length || data.rows.some((row, index) => !object(row) || row.entity_ref !== expectedRefs[index])))
-      throw failure('删除结果没有逐条对上，不算部分成功。请点「查询结果」核对，不要重复提交。', UNKNOWN);
-  } else throw failure('保存结果和当前操作不一致。请点「查询结果」核对，不要重复提交。', UNKNOWN);
-  return data;
-}
-function restored(intent) {
-  if (!intent) return null;
-  if (intent.kind === 'process' && intent.action === 'create' && intent.ref === null) return { mode: 'create', recovery: true };
-  if (intent.kind === 'process_bulk' && intent.action === 'confirm' && (intent.ref === undefined || token32(intent.ref))) return { mode: 'bulk', recovery: true };
-  if (['process_route_import', 'process_hours_import'].includes(intent.kind) && intent.action === 'confirm' && (intent.ref === undefined || token32(intent.ref)))
-    return { mode: 'import', fileKind: intent.kind === 'process_route_import' ? 'route' : 'hours', recovery: true };
-  if (intent.kind === 'process' && ref48(intent.ref) && ['route_confirm', 'source_confirm', 'hours_confirm', 'groups_confirm'].includes(intent.action)) return { ref: intent.ref };
-  return null;
-}
-const APSProcessActions = { fields, scope, facetScope, filters, selection, listContext, deleteBody, createInput, createReason, deletePreview, blocked, receipt, restored };
+const APSProcessActions = { fields, scope, facetScope, selection, listContext, deleteBody, createInput, createReason, blocked };
 
 export {
   APSProcessActions,
   fields,
   scope,
   facetScope,
-  filters,
   selection,
   listContext,
   deleteBody,
   createInput,
   createReason,
-  deletePreview,
-  blocked,
-  receipt,
-  restored
+  blocked
 };
 export default APSProcessActions;

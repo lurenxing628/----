@@ -3,21 +3,23 @@
 文件不做删除：把某一天恢复成默认规则要用日历页的范围清除。这样文件里少写一天永远是安全的，
 不会因为漏抄一行就把配置抹掉。
 
-取值校验在这里做，领域一致性交给 `WorkbenchCalendarService.proposed_state`，与日历页走同一条校验链，
+取值校验在这里做，领域一致性交给 `WorkbenchCalendarService.proposed_row`，与日历页走同一条校验链，
 所以界面拒绝的组合文件也拒绝。唯一的例外是假期带工时：界面的输入模型禁止，文件放行，见 4.5 的裁决。
 """
 
+from dataclasses import dataclass
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 from core.errors import ValidationError
 from core.infrastructure.transaction import TransactionManager
-from core.models.calendar_period_columns import export_period_columns, parse_period_columns
-from core.models.calendar_periods import period_hours
+from core.models.calendar_period_columns import admit_period_columns, export_period_columns
+from core.models.calendar_periods import PeriodFacts, empty_period_facts
 from core.models.workbench_action_values import AtomicActionPreview
-from core.models.workbench_calendar import operator_clock
+from core.models.workbench_calendar import check_efficiency_percent, operator_clock
 from core.models.workbench_calendar_file import (
     CLOCK_FIELDS,
+    DATE_FIELDS,
     ENUMS,
     LABELS,
     MAX_RANGE_DAYS,
@@ -39,13 +41,14 @@ from core.models.workbench_resource_action import (
     reject_action_row,
 )
 from core.models.workbench_resource_file_source import PreparedImportSource
+from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
+from core.services.scheduler.calendar.engine import CalendarEngine
 from core.shared.stored_dates import stored_day
 
 from ..calendars import WorkbenchCalendarService
 from .file_codec import read_calendar_file, read_clock, read_date, read_number
 from .file_writer import number_text, percent_text
 
-_LIMITS = {"efficiency": (0.0, 200.0, True)}
 DAY_TYPE_TEXT = {"workday": "工作日", "holiday": "假期"}
 YES_NO_TEXT = {"yes": "是", "no": "否"}
 
@@ -69,12 +72,11 @@ def zero_hour_workday_note(after: Dict[str, Any], periods, subject: str, remedy:
 _RULE_COLUMNS = {"allowNormal": "allow_normal", "allowUrgent": "allow_urgent", "效率": "efficiency"}
 
 
-def file_error_field(field: Optional[str], values: Dict[str, Any]) -> str:
+def file_error_field(field: str, values: Dict[str, Any]) -> str:
     """校验报错的字段落到文件里该改的那一列；全局和个人日历文件都只在这里映射一次。
 
     时段规则与日历服务的补丁规则都报领域的中立字段 periods，落到这一行该填的时段列：
     填了段数归段数，否则归班次开始。文件列自己报的错原样保留，其余归日期列。
-    这一天的现状本身算不出来（例如库里的默认工作时间坏了）不经过这里，调用方直接归日期列。
     """
     if field == "periods":
         return "period_count" if "period_count" in values else "shift_start"
@@ -99,6 +101,122 @@ def check_range(start_date: str, end_date: str) -> None:
             fields=("range.end_date",))
 
 
+def check_calendar_file_span(start_day: date, end_day: date) -> None:
+    """导入文件里未阻断行的最早与最晚日期跨度准入；全局与个人日历文件共用。"""
+    if (end_day - start_day).days + 1 > MAX_RANGE_DAYS:
+        raise ValidationError(
+            "文件里最早和最晚的日期相差超过 " + str(MAX_RANGE_DAYS) + " 天，一行都没有导入。请拆成几个文件分次上传。",
+            field="date",
+        )
+
+
+@dataclass(frozen=True)
+class PreparedCalendarRow:
+    """单次文件静态准入产物：日期、时刻、效率、枚举、重复键与时段事实均在 _prepare_source 完成。"""
+
+    row: int
+    reference_fields: Tuple[str, ...]
+    business_code: Optional[str]
+    values: Dict[str, Any]
+    ui_fields: Dict[str, Any]
+    parsed_day: Optional[date]
+    errors: Tuple[Dict[str, Any], ...]
+    period_facts: Optional[PeriodFacts]
+    period_error: Optional[Tuple[str, str]]
+
+
+def materialize_prepared_row(spec: PreparedCalendarRow) -> Dict[str, Any]:
+    row = action_row(spec.row)
+    row["errors"] = [dict(err) for err in spec.errors]
+    row["reference_fields"] = list(spec.reference_fields)
+    row["business_code"] = spec.business_code
+    row["values"] = dict(spec.values)
+    return row
+
+
+def prepare_static_calendar_rows(
+    kind: str,
+    source_rows: Sequence[Dict[str, Any]],
+    value_parser: Callable[[str, Any], Any],
+    *,
+    duplicate_subject: str,
+) -> List[PreparedCalendarRow]:
+    staged: List[Tuple[Dict[str, Any], Tuple[str, ...], Optional[date], Dict[str, int]]] = []
+    seen: Dict[str, List[Dict[str, Any]]] = {}
+    for source in source_rows:
+        row = action_row(source["row"])
+        row["errors"] = list(source["errors"])
+        values = source["values"]
+        ref_fields = tuple(key for key in READONLY[kind] if key in values)
+        parsed: Dict[str, Any] = {}
+        clock_minutes: Dict[str, int] = {}
+        parsed_day: Optional[date] = None
+        for key in file_columns(kind):
+            if key in READONLY[kind] or key not in values:
+                continue
+            try:
+                value = value_parser(key, values[key])
+                if key in DATE_FIELDS[kind]:
+                    parsed_day = value
+                    parsed[key] = value.isoformat()
+                elif key in CLOCK_FIELDS[kind]:
+                    clock_text, minutes = value
+                    parsed[key] = clock_text
+                    clock_minutes[key] = minutes
+                else:
+                    parsed[key] = value
+            except ValidationError as exc:
+                reject_action_row(row, exc.message, field=key)
+        for key in REQUIRED[kind]:
+            if key not in parsed and not any(item["field"] == key for item in row["errors"]):
+                reject_action_row(row, "这一项必须填写。", field=key)
+        code = row_identity(kind, parsed)
+        row["business_code"] = code
+        row["values"] = parsed
+        if code is not None:
+            seen.setdefault(code, []).append(row)
+        staged.append((row, ref_fields, parsed_day, clock_minutes))
+
+    for repeated in seen.values():
+        if len(repeated) > 1:
+            numbers = ", ".join(str(item["row"]) for item in repeated)
+            for item in repeated:
+                reject_action_row(
+                    item,
+                    duplicate_subject + "在文件里出现了多次，这些行都没有导入：第 " + numbers + " 行。请只保留一行。",
+                    field="date",
+                    code="duplicate_entry",
+                )
+
+    prepared: List[PreparedCalendarRow] = []
+    ui_map = UI_FIELDS[kind]
+    for row, ref_fields, parsed_day, clock_minutes in staged:
+        errors = tuple(dict(err) for err in row["errors"])
+        parsed_values = row["values"]
+        ui_fields = {ui_map[key]: value for key, value in parsed_values.items() if key in ui_map}
+        period_facts: Optional[PeriodFacts] = None
+        period_error: Optional[Tuple[str, str]] = None
+        if not errors:
+            try:
+                period_facts = admit_period_columns(parsed_values, clock_minutes)
+            except ValidationError as exc:
+                period_error = (exc.message, file_error_field(exc.field, parsed_values))
+        prepared.append(
+            PreparedCalendarRow(
+                row=row["row"],
+                reference_fields=ref_fields,
+                business_code=row["business_code"],
+                values=parsed_values,
+                ui_fields=ui_fields,
+                parsed_day=parsed_day,
+                errors=errors,
+                period_facts=period_facts,
+                period_error=period_error,
+            )
+        )
+    return prepared
+
+
 class WorkbenchCalendarFileService:
     def __init__(self, conn, kind, logger=None):
         self.conn, self.kind = conn, kind
@@ -111,7 +229,10 @@ class WorkbenchCalendarFileService:
     def _prepare_source(self, content, *, file_format, mode):
         request = import_request(self.kind, file_format, mode)
         source, notices = read_calendar_file(self.kind, content, file_format)
-        return PreparedImportSource.build(request, source, notices)
+        prepared_rows = prepare_static_calendar_rows(
+            self.kind, source, self._value, duplicate_subject="同一个日期"
+        )
+        return PreparedImportSource.build(request, prepared_rows, notices)
 
     def preview_import(self, content, *, file_format, mode):
         prepared = self._prepare_source(content, file_format=file_format, mode=mode)
@@ -120,42 +241,22 @@ class WorkbenchCalendarFileService:
 
     def _preview_import(self, prepared: PreparedImportSource):
         request = prepared.request()
-        source, notices = prepared.parsed()
+        specs, notices = prepared.parsed()
         context = self.calendar._normalization_context()
-        rows = self._build_rows(source, context=context)
+        rows = self._build_rows(specs, context=context)
         calendars = {row["row"]: row.pop("calendar") for row in rows if "calendar" in row}
         return AtomicActionPreview.build(
             self.kind + ".import", request, rows, notices, source=prepared
         ), calendars
 
-    def _build_rows(self, source, *, context) -> List[Dict[str, Any]]:
-        rows = [self._parse_row(item) for item in source]
-        self._reject_duplicate_dates(rows)
-        states = self._load_states(rows)
+    def _build_rows(self, specs: Sequence[PreparedCalendarRow], *, context) -> List[Dict[str, Any]]:
+        rows = [materialize_prepared_row(spec) for spec in specs]
+        planned = [(row, spec.parsed_day) for row, spec in zip(rows, specs)]
+        states = self._load_states(planned)
         projection = self.calendar.projection(states)
-        for row in rows:
-            self._classify(row, states, projection=projection, context=context)
+        for row, spec in zip(rows, specs):
+            self._classify(row, spec, states, projection=projection, context=context)
         return rows
-
-    def _parse_row(self, source) -> Dict[str, Any]:
-        row = action_row(source["row"])
-        row["errors"] = list(source["errors"])
-        values = source["values"]
-        row["reference_fields"] = [key for key in READONLY[self.kind] if key in values]
-        parsed: Dict[str, Any] = {}
-        for key in file_columns(self.kind):
-            if key in READONLY[self.kind] or key not in values:
-                continue
-            try:
-                parsed[key] = self._value(key, values[key])
-            except ValidationError as exc:
-                reject_action_row(row, exc.message, field=key)
-        for key in REQUIRED[self.kind]:
-            if key not in parsed and not any(item["field"] == key for item in row["errors"]):
-                reject_action_row(row, "这一项必须填写。", field=key)
-        row["business_code"] = row_identity(self.kind, parsed)
-        row["values"] = parsed
-        return row
 
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
@@ -164,14 +265,10 @@ class WorkbenchCalendarFileService:
             return None
         if key in CLOCK_FIELDS[self.kind]:
             return operator_clock(read_clock(raw, key), key)
-        if key in ("date",):
+        if key in DATE_FIELDS[self.kind]:
             return read_date(raw, key)
         if key in NUMERIC[self.kind]:
-            number = read_number(raw, key)
-            low, high, positive = _LIMITS[key]
-            if not low <= number <= high or (positive and number == low):
-                raise ValidationError("效率要填大于 0 且不超过 200 的数字。", field=key)
-            return number
+            return check_efficiency_percent(read_number(raw, key), field=key)
         if key in ENUMS:
             text = raw.strip() if type(raw) is str else raw
             if text not in ENUMS[key]:
@@ -182,51 +279,42 @@ class WorkbenchCalendarFileService:
             # 只填了空格的格子，和真正的空格子在文件里长得一模一样，含义却相反：
             # 空格子是"保持原样"（根本走不到这里），纯空格原来被 strip 成 None 当作"清除"。
             # 与其替用户猜，不如让他明确表达。
-            raise ValidationError("这一格只填了空格。留空表示保持原样，要清除请填 \\N。", field=key)
+            raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=key)
         return text
 
-    @staticmethod
-    def _reject_duplicate_dates(rows) -> None:
-        seen: Dict[str, List[Dict[str, Any]]] = {}
-        for row in rows:
-            if row["business_code"] is not None:
-                seen.setdefault(row["business_code"], []).append(row)
-        for repeated in seen.values():
-            if len(repeated) > 1:
-                numbers = ", ".join(str(item["row"]) for item in repeated)
-                for item in repeated:
-                    reject_action_row(item, "同一个日期在文件里出现了多次，这些行都没有导入：第 " + numbers
-                                      + " 行。请只保留一行。", field="date", code="duplicate_entry")
-
-    def _load_states(self, rows) -> Dict[str, Dict[str, Any]]:
+    def _load_states(
+        self, planned: Sequence[Tuple[Dict[str, Any], Optional[date]]]
+    ) -> Dict[str, Dict[str, Any]]:
         """一次读回整段日期的状态，不逐行查库（roadmap 4.7）。"""
-        days = sorted({row["values"]["date"] for row in rows if not row_blocked(row)})
-        if not days:
+        dated = [
+            (cast(date, day), row["values"]["date"])
+            for row, day in planned
+            if not row_blocked(row)
+        ]
+        if not dated:
             return {}
-        if (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days + 1 > MAX_RANGE_DAYS:
-            raise ValidationError(
-                "文件里最早和最晚的日期相差超过 " + str(MAX_RANGE_DAYS) + " 天，一行都没有导入。请拆成几个文件分次上传。",
-                field="date")
-        return self.calendar.range_states(days[0], days[-1])
+        start_day, start_iso = min(dated, key=lambda item: item[0])
+        end_day, end_iso = max(dated, key=lambda item: item[0])
+        check_calendar_file_span(start_day, end_day)
+        return self.calendar.range_states(start_iso, end_iso)
 
-    def _classify(self, row, states, *, projection, context) -> None:
+    def _classify(self, row, spec: PreparedCalendarRow, states, *, projection: CalendarEngine, context) -> None:
         if row_blocked(row):
             return
-        day = row["values"]["date"]
-        fields = {UI_FIELDS[self.kind][key]: value for key, value in row["values"].items() if key in UI_FIELDS[self.kind]}
-        try:
-            # 这一天的现状也可能算不出来（例如 9999-12-31 的班次跨到次日、库里的默认工作时间坏了），
-            # 错不在这一行填的哪一列，只拒这一行并归到日期列。
-            before = self.calendar.day_state(day, states, projection=projection)
-        except ValidationError as exc:
-            reject_action_row(row, exc.message, field="date")
+        # 预检只签这一天存储里的事实（原行、永久编号、墓碑），不算页面用的生效投影：
+        # 借用默认时段的新建行由下面保存规则算出的 after 体现默认时段的变化。
+        before = self.calendar.stored_day(row["values"]["date"], states)
+        if spec.period_error is not None:
+            reject_action_row(row, spec.period_error[0], field=spec.period_error[1])
             return
+        fields = dict(spec.ui_fields)
+        if spec.period_facts is not None:
+            fields["periods"] = spec.period_facts
+        elif fields.get("type") == "rest":
+            # 假期留空工作时段按零工时，不沿用这一天原来的时段；填了时段就是 4.5 裁决保留的假期加班。
+            fields["periods"] = empty_period_facts()
         try:
-            fields.update(parse_period_columns(row["values"]))
-            if fields.get("type") == "rest":
-                # 假期留空工作时段按零工时，不沿用这一天原来的时段；填了时段就是 4.5 裁决保留的假期加班。
-                fields.setdefault("periods", [])
-            model, after, _ = self.calendar.proposed_state(
+            model, after = self.calendar.proposed_row(
                 fields, before, context=context, projection=projection
             )
         except WorkbenchCommandRejected as exc:
@@ -235,9 +323,10 @@ class WorkbenchCalendarFileService:
         except ValidationError as exc:
             reject_action_row(row, exc.message, field=file_error_field(exc.field, row["values"]))
             return
-        row["expected"], row["input"], row["calendar"] = before, after, model
-        row["before"] = self._public(before["row"])
-        row["after"] = row["before"] if after == before["row"] else self._public(after)
+        row["expected"] = before
+        row["input"], row["calendar"] = after, model
+        row["before"] = self._public(before["row"], engine=projection)
+        row["after"] = row["before"] if after == before["row"] else self._public(after, engine=projection)
         row["action"] = "create" if before["row"] is None else "update"
         if before["row"] is None:
             # 只填日期、其余全空的行，对没配置过的天什么都不写（这天继续走默认规则）。
@@ -250,16 +339,13 @@ class WorkbenchCalendarFileService:
                               for key in writable if row["before"][key] != row["after"][key]}
             row["result"] = "update" if row["changes"] else "unchanged"
         row["reference_count"] = 1 if before["row"] is not None else 0
-        self._add_notes(row, after)
+        self._add_notes(row, after, engine=projection)
 
-    def _periods(self, row: Dict[str, Any]):
-        return self.calendar.decoded_periods_for_json(row["periods_json"])
-
-    def _add_notes(self, row, after) -> None:
+    def _add_notes(self, row, after, *, engine: CalendarEngine) -> None:
         # 不写入的行不提醒、也不要求确认：原样再导一次已确认过的天，不必每次再勾一遍（与关系文件同一口径）。
         if after is None or row["result"] == "unchanged":
             return
-        periods = self._periods(after)
+        periods = engine.period_entry_for_json(after["periods_json"]).periods
         if after["day_type"] == "holiday" and periods:
             row["notes"].append(
                 "这一天是假期但安排了工时（填了效率按所填算；留空时已有记录保持原效率，"
@@ -278,15 +364,19 @@ class WorkbenchCalendarFileService:
             row["notes"].append(zero_hours)
             row["requires_confirmation"] = True
 
-    def _public(self, row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """把领域行翻成文件列口径，导出、预检对比、回导用的是同一份翻译。"""
-        if row is None:
-            return None
-        periods = self._periods(row)
+    @staticmethod
+    def _public_row(row: Dict[str, Any], *, engine: CalendarEngine) -> Dict[str, Any]:
+        """把非空领域行翻成文件列口径，导出、预检对比、回导用的是同一份翻译。"""
+        facts = engine.period_entry_for_json(row["periods_json"])
         return {"date": row["date"], "day_type": DAY_TYPE_TEXT[row["day_type"]],
-                "shift_hours": number_text(period_hours(periods)), "efficiency": percent_text(row["efficiency"]),
+                "shift_hours": number_text(facts.hours),
+                "efficiency": percent_text(row["efficiency"]),
                 "allow_normal": YES_NO_TEXT[row["allow_normal"]], "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
-                "remark": row["remark"], **export_period_columns(periods)}
+                "remark": row["remark"], **export_period_columns(facts.periods)}
+
+    @classmethod
+    def _public(cls, row: Optional[Dict[str, Any]], *, engine: CalendarEngine) -> Optional[Dict[str, Any]]:
+        return None if row is None else cls._public_row(row, engine=engine)
 
     def confirm_import(self, preview):
         if not self.conn.in_transaction:
@@ -305,22 +395,14 @@ class WorkbenchCalendarFileService:
 
     # ---------- 导出 ----------
 
-    def _rows_from_states(self, states: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-        rows: List[Dict[str, Any]] = []
-        for state in states.values():
-            public = self._public(state["row"])
-            if public is not None:
-                rows.append(public)
-        return rows
-
-    def preview_export(self, *, start_date: str, end_date: str):
+    def preview_export(self, *, start_date: str, end_date: str) -> int:
         if not self.conn.in_transaction:
             raise RuntimeError("日历范围读取必须在快照事务中执行。")
-        states = self.calendar.range_states(start_date, end_date)
-        return sum(state["row"] is not None for state in states.values())
+        return self.calendar.readonly_row_count(start_date, end_date)
 
     def export_rows(self, *, start_date: str, end_date: str) -> List[Dict[str, Any]]:
         if not self.conn.in_transaction:
             raise RuntimeError("日历范围读取必须在快照事务中执行。")
-        states = self.calendar.range_states(start_date, end_date)
-        return self._rows_from_states(states)
+        # 导出只解析行上已存 periods_json，用无库输入的纯内存引擎复用同类时段缓存，不读默认时段表。
+        engine = CalendarEngine()
+        return [self._public_row(row, engine=engine) for row in self.calendar.readonly_rows(start_date, end_date)]

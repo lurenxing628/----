@@ -2,22 +2,20 @@ import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
 import P from './ProcessContract.js';
 import A from './ProcessActionContract.js';
+import M from './ResourceTableFilterModel.js';
 import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
 import { useQuery } from './shared/session/query.js';
-import { Button, Icon, ErrorBox, Issues, EmptyState } from './ResourceControls.jsx';
+import { useWriteBasis } from './shared/session/write-basis.js';
+import { Button, Icon, Issues, EmptyState } from './ResourceControls.jsx';
 import FileButtons from './ProcessControls.jsx';
-import APSProcessReadView, { scopeKeys as readScopeKeys } from './ProcessReadView.js';
+import { scopeKeys as readScopeKeys } from './ProcessReadView.js';
 import ResourceTableHeader from './ResourceTableHeader.jsx';
-import { navigation as workspaceNavigation } from './ResourceWorkspace.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import { Feedback } from './ResourceForms.jsx';
 import { Pager as ResourceTablePager } from './ResourceTables.jsx';
 import ProcessFileActions from './ProcessFileActions.jsx';
 import ProcessCollectionActions from './ProcessCollectionActions.jsx';
 import ProcessDetail from './ProcessDetail.jsx';
-import { failure } from './shared/contract/kit.js';
 
 function Pipeline({ entity }) {
   const w = entity.workflow;
@@ -36,7 +34,7 @@ function ProcessTable({ entities, selected, setSelected, onOpen, onDelete, disab
   const allRef = React.useRef(null), visible = entities.map(row => row.ref);
   const table = React.useRef(null), [widths, setWidths] = React.useState(null);
   const selectedSet = new Set(selected), all = !!visible.length && visible.every(ref => selectedSet.has(ref));
-  const ordering = P.ordering(scope), width = column => widths ? widths[column.key] : column.width;
+  const width = column => widths ? widths[column.key] : column.width;
   React.useEffect(() => { if (allRef.current) allRef.current.indeterminate = !all && visible.some(ref => selectedSet.has(ref)); }, [entities, selected, all]);
   function resize(key, value) {
     if (disabled || !Number.isFinite(value)) return;
@@ -49,7 +47,7 @@ function ProcessTable({ entities, selected, setSelected, onOpen, onDelete, disab
   return <div className="wb-table-frame" data-sticky-head="true" data-sticky-actions="true"><table ref={table} className="tbl wb-table" aria-label="零件工艺列表" aria-busy={loading} style={{ ...sizing, tableLayout: 'fixed' }}><caption className="wb-visually-hidden">{'零件工艺列表'}</caption>
     <thead><tr><th scope="col" data-column="__selection" style={{ width: widths ? widths.__selection : 44 }}><input ref={allRef} type="checkbox" aria-label="全选当前页" checked={all} disabled={disabled || loading || !visible.length}
       onChange={event => setSelected(event.target.checked ? Array.from(new Set(selected.concat(visible))) : selected.filter(ref => !visible.includes(ref)))} /></th>
-      {P.columns.map(column => { const sorted = ordering.find(row => row.field === column.key); return <th scope="col" key={column.key} data-column={column.key} style={{ width: width(column) }} aria-sort={sorted ? sorted.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
+      {P.columns.map(column => { const sorted = scope.sort.find(row => row.field === column.key); return <th scope="col" key={column.key} data-column={column.key} style={{ width: width(column) }} aria-sort={sorted ? sorted.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
         <ResourceTableHeader column={column} kind="part" scope={scope} sort={sorted && sorted.field} direction={sorted && sorted.direction} sortActive={!!sorted}
           onSort={onSort} onFilter={rule => onFilter(column.key, rule)} filter={scope.column_filters[column.key]} matchingCount={matchingCount}
           width={width(column)} onResize={value => resize(column.key, value)} disabled={disabled} scopeTransform={A.facetScope} pageSize={50} />
@@ -58,65 +56,44 @@ function ProcessTable({ entities, selected, setSelected, onOpen, onDelete, disab
       <td><input type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled || loading} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
       <td><Button className="lnk" disabled={disabled || loading} aria-label={'查看 ' + row.business_code} onClick={() => onOpen(row.ref)} style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' }}>{row.business_code}</Button></td>
       <td>{row.label}{row.issues.length > 0 && <Issues issues={row.issues} />}</td><td className="r">{row.relationships.operation_count}</td><td><Pipeline entity={row} /></td>
-      <td className="wb-col-actions"><div className="wb-actions" style={{ flexWrap: 'wrap' }}><Button className="linkbtn" icon="arrow-right" disabled={disabled || loading} aria-label={'浏览步骤 ' + row.business_code} onClick={() => onOpen(row.ref)}>{row.workflow.route.state !== 'confirmed' ? '确认路线' : ({ source: '确认归属', hours: '填写工时', ready: '已就绪 · 汇总' })[row.workflow.stage]}</Button>
+      <td className="wb-col-actions"><div className="wb-actions" style={{ flexWrap: 'wrap' }}><Button className="linkbtn" icon="arrow-right" disabled={disabled || loading} aria-label={'浏览步骤 ' + row.business_code} onClick={() => onOpen(row.ref)}>{({ route: '确认路线', source: '确认归属', hours: '填写工时', ready: '已就绪 · 汇总' })[row.workflow.stage]}</Button>
         <Button className="mini" icon="trash-2" disabled={disabled || loading} aria-label={'删除 ' + row.business_code} onClick={() => onDelete([row.ref])}>删除</Button></div></td>
     </tr>)}{!entities.length && <tr><td colSpan={P.columns.length + 2}><TableEmpty loading={loading} error={error} onClear={onClear} onRetry={onRetry}
       filtered={!!(scope.query || scope.stage || Object.keys(scope.column_filters).length)} /></td></tr>}</tbody>
   </table></div>;
 }
-function ProcessWorkspace({ onCommitted, disabled = false, initialContext, onNavigationReady, rememberEnabled = true }) {
-  const command = S.useCommand(APSProcessAPI);
-  const [target] = React.useState(() => {
-    if (initialContext == null) return { context: null };
-    const parsed = workspaceNavigation(initialContext);
-    return parsed.context && parsed.context.kind !== 'part' ? { error: failure('工艺导航必须指向原零件记录。') } : parsed;
-  });
-  const [deferred, setDeferred] = React.useState(() => !!target.context && command.phase !== 'idle');
-  const [navigationError, setNavigationError] = React.useState(target.error === undefined ? null : target.error);
-  const restored = target.context && target.context.read_view;
-  const restoredRef = restored ? restored.entity_ref : target.context && target.context.entity_ref;
-  const navigationDialog = () => restoredRef ? ({ ref: restoredRef, navigation: target.context }) : null;
-  const [recoveryError, setRecoveryError] = React.useState(null);
+// admittedContext 是父层 ResourceWorkspace.navigation 已准入的零件定位或浏览位置（恢复的排序已在 ProcessReadView 核过），这里直接用。
+function ProcessWorkspace({ onCommitted, disabled = false, admittedContext, rememberEnabled = true }) {
+  const restored = admittedContext && admittedContext.read_view;
+  const restoredRef = restored ? restored.entity_ref : admittedContext && admittedContext.entity_ref;
   const [scope, setScope] = React.useState(() => restored ? restored.scope : { query: '', page: 1, size: 20, sort: [], column_filters: {} });
   const [search, setSearch] = React.useState(() => restored ? restored.scope.query : '');
-  const [selected, setSelected] = React.useState(() => restored ? restored.selected_refs : []), [dialog, setDialog] = React.useState(() => !deferred && target.context ? navigationDialog() : null);
-  WorkbenchGuards.useDirtyGuard({ dirty: false, locked: !dialog && command.locked, message: '上次操作的结果还没查到，请先留在本页。' });
-  React.useEffect(() => { onNavigationReady(!dialog && command.phase === 'idle' && !recoveryError); }, [dialog, command.phase, recoveryError, onNavigationReady]);
-  React.useEffect(() => {
-    try {
-      const intent = APSProcessAPI.readPending();
-      const restored = A.restored(intent);
-      if (restored) setDialog(restored);
-      setRecoveryError(null);
-    } catch (error) { setRecoveryError(error); }
-  }, []);
-  React.useEffect(() => {
-    const restored = A.restored(command.intent);
-    if (restored && ['sending', 'pending', 'checking', 'done'].includes(command.phase))
-      setDialog(current => current && (current.ref && restored.fileKind
-        || current.mode === restored.mode && current.ref === restored.ref && current.fileKind === restored.fileKind) ? current : restored);
-  }, [command.intent, command.phase]);
-  const list = useQuery(async signal => P.list(await APSProcessAPI.list('part', scope, signal), scope), [scope]);
+  const [selected, setSelected] = React.useState(() => restored ? restored.selected_refs : []), [dialog, setDialog] = React.useState(() => restoredRef ? { ref: restoredRef, navigation: admittedContext } : null);
+  const collectionCommand = S.useCommand(APSProcessAPI);
+  const list = useQuery(signal => APSProcessAPI.listPage('part', scope, signal), [scope]);
+  // 新增零件的依据归列表读取：新增窗刷新成功即向它发布，刷新失败也记在它身上，关窗重开仍按它取票。
+  const createBasis = useWriteBasis(collectionCommand.ledger, list.result);
   const data = list.result && list.result.data, counts = data && data.metrics.counts;
-  const savedScope = Object.fromEntries(readScopeKeys.filter(key => scope[key] !== undefined).map(key => [key, scope[key]]));
+  const createContext = createBasis.current && createBasis.current.data.create_context;
+  const effectiveScope = list.result ? { ...scope, page: data.page.number, snapshot_ref: list.result.meta.snapshot_ref } : scope;
+  const savedScope = Object.fromEntries(readScopeKeys.filter(key => effectiveScope[key] !== undefined).map(key => [key, effectiveScope[key]]));
   WorkbenchPageContext.useSnapshot({ source: 'production', kind: 'part', read_view: { scope: savedScope, selected_refs: selected,
     entity_ref: dialog && !dialog.mode && !dialog.fileKind ? dialog.ref : null } },
-    rememberEnabled && !!data && !list.loading && !list.error && !navigationError && !deferred && !recoveryError && command.phase === 'idle'
-    && list.result.meta.source === 'production' && (!dialog || !dialog.mode && !dialog.fileKind && data.entities.some(row => row.ref === dialog.ref)));
+    rememberEnabled && !!data && !list.loading && !list.error
+    && (!dialog || !dialog.mode && !dialog.fileKind && data.entities.some(row => row.ref === dialog.ref)));
   const filter = patch => { if (!disabled) setScope(current => ({ ...current, ...patch, page: 1, snapshot_ref: undefined })); };
   const clearFilters = () => { setSearch(''); filter({ query: '', stage: undefined, column_filters: {} }); };
   function sortBy(key, direction) {
-    const ordering = P.ordering(scope), next = ordering.filter(item => item.field !== key);
-    if (direction) { const index = ordering.findIndex(item => item.field === key); next.splice(index < 0 ? next.length : index, 0, { field: key, direction }); }
-    filter({ sort: next, direction: undefined });
+    const next = scope.sort.filter(item => item.field !== key);
+    if (direction) { const index = scope.sort.findIndex(item => item.field === key); next.splice(index < 0 ? next.length : index, 0, { field: key, direction }); }
+    filter({ sort: next });
   }
   function columnFilter(key, rule) {
-    const filters = A.filters(scope.column_filters);
+    const filters = M.rules(scope.column_filters);
     if (rule === null) delete filters[key]; else filters[key] = rule;
     filter({ column_filters: filters });
   }
   function committed(receipt) {
-    if (C.receipt(receipt) !== 'terminal') return;
     setScope(current => ({ ...current, page: 1, snapshot_ref: undefined }));
     const removed = new Set(C.removedRefs(receipt));
     if (removed.size) setSelected(current => current.filter(ref => !removed.has(ref)));
@@ -124,17 +101,11 @@ function ProcessWorkspace({ onCommitted, disabled = false, initialContext, onNav
   }
   function action(mode, refs = selected, fileKind) {
     if (!data || blocked || list.loading) return;
-    setDialog({ mode, fileKind, refs, scope: A.scope(scope), snapshot_ref: list.result.meta.snapshot_ref, page_size: data.page.size,
-      source: list.result.meta.source, create_context: data.create_context });
+    setDialog({ mode, fileKind, refs, scope: A.scope(effectiveScope), snapshot_ref: list.result.meta.snapshot_ref, page_size: data.page.size });
   }
-  const activeStage = scope.stage === undefined ? '' : scope.stage;
-  const blocked = disabled || !!dialog || command.locked || !!recoveryError;
-  function continueNavigation() {
-    if (blocked || command.phase !== 'idle') { setNavigationError(failure('请先处理完上次操作并关闭工艺详情，再继续。')); return; }
-    setDeferred(false); setNavigationError(null); setDialog(navigationDialog());
-  }
+  const activeStage = effectiveScope.stage === undefined ? '' : effectiveScope.stage;
+  const blocked = disabled || !!dialog;
   return <div className="process-workspace wb-fill-viewport" data-process-workspace>
-    <ErrorBox error={navigationError} />{deferred && <div role="status"><p>上次操作还没处理完，暂时没有跳转到指定零件。</p><Button icon="arrow-right" onClick={continueNavigation}>继续跳转</Button></div>}
     <div className="statline wb-metrics" style={{ '--wb-columns': 4 }}>
       {[['total', '零件总数', 'primary'], ['source', '待定归属', 'warn'], ['hours', '待填工时', 'warn'], ['ready', '已就绪', 'ok']].map(([key, label, tone]) =>
         <div key={key} className="stat wb-metric" data-tone={tone}><span className="sl wb-metric-label">{label}</span><span className="sv wb-metric-value">{counts ? counts[key] : '未读取'}</span></div>)}
@@ -147,28 +118,26 @@ function ProcessWorkspace({ onCommitted, disabled = false, initialContext, onNav
       <span className="tb-spacer" /><div className="wb-actions" style={{ flexWrap: 'wrap' }}>
         <FileButtons disabled={blocked || list.loading || !data}
           onAction={(kind, mode) => action(mode, selected, kind)} />
-        <Button icon="plus" className="btn primary" disabled={blocked || list.loading} reason={A.createReason(data && data.create_context, list.result && list.result.meta.source)} onClick={() => action('create')}>新增零件</Button>
+        <Button icon="plus" className="btn primary" disabled={blocked || list.loading} reason={A.createReason(createContext)} onClick={() => action('create')}>新增零件</Button>
       </div>
     </form>
     <div className="toolbar"><span className="muted" aria-live="polite">已选 <b data-process-selection-count>{selected.length}</b> 项{selected.some(ref => !data || !data.entities.some(row => row.ref === ref)) ? ' · 含非当前页记录' : ''}</span>
       <Button icon="x" aria-label="清除所有选择" disabled={blocked || !selected.length} onClick={() => setSelected([])}>清除选择</Button>
       <Button icon="trash-2" className="btn danger" disabled={blocked || list.loading || !data || !selected.length} onClick={() => action('bulk')}>批量删除</Button>
     </div></div>
-    <ErrorBox error={recoveryError} />{!dialog && command.locked && <Feedback command={command} />}
     {list.result && <Issues issues={list.result.warnings} />}
     <ProcessTable entities={data ? data.entities : []} selected={selected} setSelected={setSelected} onOpen={ref => setDialog({ ref })} onDelete={refs => action('bulk', refs)}
-      disabled={blocked} loading={list.loading} error={list.error} scope={scope} onSort={sortBy} onFilter={columnFilter} matchingCount={data && data.page.total}
+      disabled={blocked} loading={list.loading} error={list.error} scope={effectiveScope} onSort={sortBy} onFilter={columnFilter} matchingCount={data && data.page.total}
       onClear={clearFilters} onRetry={() => filter({})} />
-    <ResourceTablePager page={data ? data.page : { number: scope.page, size: scope.size }} disabled={blocked || list.loading || !data} onSize={size => filter({ size })}
+    <ResourceTablePager page={data ? data.page : { number: effectiveScope.page, size: effectiveScope.size }} disabled={blocked || list.loading || !data} onSize={size => filter({ size })}
       onPage={page => setScope(current => ({ ...current, page, snapshot_ref: list.result.meta.snapshot_ref }))} />
     {dialog && (dialog.fileKind ? <ProcessFileActions kind={dialog.fileKind} mode={dialog.mode} request={dialog} disabled={disabled} onCommitted={committed} onClose={() => setDialog(null)} /> :
-      dialog.mode ? <ProcessCollectionActions request={dialog} disabled={disabled} onCommitted={committed} onClose={() => setDialog(null)} onOpen={ref => setDialog({ ref })} /> :
-      <ProcessDetail key={dialog.ref} partRef={dialog.ref} disabled={disabled} onCommitted={committed} onClose={() => setDialog(null)}
+      dialog.mode ? <ProcessCollectionActions request={dialog} command={collectionCommand} basis={createBasis} disabled={disabled} onCommitted={committed} onClose={() => setDialog(null)} onOpen={(ref, initialDetail) => setDialog({ ref, initialDetail })} /> :
+      <ProcessDetail key={dialog.ref} partRef={dialog.ref} initialDetail={dialog.initialDetail} disabled={disabled} onCommitted={committed} onClose={() => setDialog(null)}
         navigationReadOnly={!!dialog.navigation} initialStage={dialog.navigation && dialog.navigation.stage}
         templateOperationRef={dialog.navigation && dialog.navigation.template_operation_ref} templateExternalGroupRef={dialog.navigation && dialog.navigation.template_external_group_ref} />)}
   </div>;
 }
-ProcessWorkspace.readView = APSProcessReadView.read;
 
 export { ProcessWorkspace };
 export default ProcessWorkspace;

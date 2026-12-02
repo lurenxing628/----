@@ -6,53 +6,22 @@
       "batch_ref": "4c0a10c4918965272b7248fb43c1b1f9d14fa2e3e988ccd1",
       "blocked_reasons": [
         {
-          "capability": "adopt",
           "code": "candidate_adoption_preview_required",
           "message": "正式采用前，请先检查完整候选方案。"
         },
         {
-          "capability": "edit_draft",
           "code": "candidate_draft_not_connected",
           "message": "调整候选方案需先新增试调草稿。"
         },
         {
-          "capability": "report_actual",
           "code": "candidate_execution_write_not_connected",
           "message": "正式采用方案后，才能按计划报工。"
         }
       ],
       "candidate": {
-        "blocked_reasons": [
-          {
-            "capability": "adopt",
-            "code": "candidate_adoption_preview_required",
-            "message": "正式采用前，请先检查完整候选方案。"
-          },
-          {
-            "capability": "edit_draft",
-            "code": "candidate_draft_not_connected",
-            "message": "调整候选方案需先新增试调草稿。"
-          },
-          {
-            "capability": "report_actual",
-            "code": "candidate_execution_write_not_connected",
-            "message": "正式采用方案后，才能按计划报工。"
-          }
-        ],
         "candidate_ref": "695ccfbbf5bfa9439522a0d1bd33df6e47b552a225092626",
-        "capabilities": {
-          "adopt": false,
-          "edit_draft": false,
-          "export": true,
-          "report_actual": false,
-          "view": true
-        },
         "completeness": "partial",
         "label": "重点工序优先方案 3/3",
-        "metric_scopes": {
-          "delivery": "completed_batches_only",
-          "resources": "scheduled_results_only"
-        },
         "metrics": {
           "changeover_count": {
             "reason": null,
@@ -161,13 +130,6 @@
         "start": "2026-10-13T08:00:00"
       },
       "candidate_task_count": 30,
-      "capabilities": {
-        "adopt": false,
-        "edit_draft": false,
-        "export": true,
-        "report_actual": false,
-        "view": true
-      },
       "delivery_risks": {
         "basis": {
           "actual_completion": "not_evaluated",
@@ -738,8 +700,8 @@
           "completed_policy": "preserve_actuals",
           "end_date": "2026-10-30",
           "hold_window": {
-            "end": "2026-10-13T09:01",
-            "start": "2026-10-13T09:00"
+            "end": "2026-10-13T09:01:00",
+            "start": "2026-10-13T09:00:00"
           },
           "material_strategy": "stage",
           "missing_resource_policy": "auto_assign",

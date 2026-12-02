@@ -1,7 +1,6 @@
 import { object, ref48, failure } from './shared/contract/kit.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
-// 本文件另外保证：清单与详情的筛选范围、数据版本和所选资料一致。
 const domains = [['part', '零件'], ['route', '工艺路线'], ['opType', '工种'], ['equipment', '设备'],
   ['personnel', '人员'], ['material', '物料'], ['supplier', '供应商'], ['calendar', '日历配置']];
 const statuses = { attention: '待维护', checked: '已检查', inactive: '停用', unknown: '未检查' };
@@ -14,11 +13,6 @@ const columns = {
   issues: common.concat([['title', '待维护项', 180], ['evidence', '当前记录', 260]])
 };
 const INVALID = '读到的基础资料不完整，请刷新后重试。';
-function canonical(value) {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-  if (object(value)) return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
-  return JSON.stringify(value);
-}
 function scope(value) {
   if (!object(value) || Object.keys(value).some(key => !Object.hasOwnProperty.call(defaults, key))) throw failure('基础资料的筛选条件不正确，当前筛选没有变化。请重新选择。');
   if (value.column_filters !== undefined && !object(value.column_filters)) throw failure('列筛选条件格式不对，当前筛选没有变化。请重新填写。');
@@ -45,24 +39,6 @@ function target(value) {
   for (const key of ['template_operation_ref', 'template_external_group_ref']) if (c[key] !== undefined && !ref48(c[key])) throw failure('模板定位编号不正确，页面没有跳转。请刷新后重试。');
   return value;
 }
-function bound(result) {
-  if (!result.meta.snapshot_ref) throw failure(INVALID);
-}
-function list(result, expected, snapshot) {
-  bound(result);
-  const data = result.data;
-  if (expected && canonical(data.scope) !== canonical(expected)) throw failure('读到的数据和当前筛选不一致，请刷新后重试。');
-  if (snapshot && result.meta.snapshot_ref !== snapshot) throw failure('数据已更新，请刷新后重试。刚才的选择已保留。');
-  if (!object(data.page) || !object(data.scope)) throw failure(INVALID);
-  return result;
-}
-function detail(result, expected, selection, section, snapshot) {
-  bound(result);
-  const data = result.data;
-  if (canonical(data.scope) !== canonical(expected) || result.meta.snapshot_ref !== snapshot
-    || data.section !== section || !object(data.entity) || data.entity.ref !== selection.entity_ref || data.entity.domain !== selection.domain) throw failure('详情和所选资料对不上，页面没有切换。请刷新后重试。');
-  return result;
-}
 function value(input) {
   if (input === null || input === undefined) return '未知';
   if (Array.isArray(input)) return input.length ? input.map(value).join('、') : '无';
@@ -73,11 +49,11 @@ function value(input) {
   return String(input);
 }
 function cell(item, column) {
-  if (column === 'domain') return (domains.find(row => row[0] === item.domain) || [null, '批次'])[1];
+  if (column === 'domain') return domains.find(row => row[0] === item.domain)[1];
   if (column === 'status') return statuses[item.status];
   return value(item[column]);
 }
-const APSMasterOverviewContract = { domains, statuses, columns, scope, target, list, detail, value, cell, canonical };
+const APSMasterOverviewContract = { domains, statuses, columns, scope, target, value, cell };
 
 export {
   APSMasterOverviewContract,
@@ -86,10 +62,7 @@ export {
   columns,
   scope,
   target,
-  list,
-  detail,
   value,
-  cell,
-  canonical
+  cell
 };
 export default APSMasterOverviewContract;

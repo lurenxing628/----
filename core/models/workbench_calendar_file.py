@@ -11,7 +11,6 @@ from core.models.workbench_table_descriptor import (
 )
 
 IMPORT_ROW_LIMIT = 2000
-TEMPLATE_VERSION = 1
 #: 导出与导入的日期跨度上限，与 roadmap 4.1 一致。
 MAX_RANGE_DAYS = 1096
 CALENDAR_KINDS = ("work_calendar", "operator_calendar")

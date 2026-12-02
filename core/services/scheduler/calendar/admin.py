@@ -1,43 +1,45 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional
 
-from core.errors import ValidationError
 from core.models.calendar import OperatorCalendar, WorkCalendar
-from core.models.calendar_periods import (
-    decode_periods,
-    encode_periods,
-    normalize_periods,
-)
-from core.models.enums import CALENDAR_DAY_TYPE_STORED_VALUES, YESNO_VALUES, CalendarDayType, YesNo
-from core.services.common.datetime_normalize import normalize_date
-from core.services.common.normalize import normalize_text
+from core.models.calendar_periods import encode_periods
+from core.models.enums import CalendarDayType, YesNo
 from core.services.scheduler.config.config_field_spec import coerce_config_field
-from core.shared.strict_parse import parse_optional_float
-from data.repositories.calendar_defaults_repo import CalendarDefaultsRepository
 from data.repositories.calendar_repo import CalendarRepository
 from data.repositories.config_repo import ConfigRepository
 from data.repositories.operator_calendar_repo import OperatorCalendarRepository
 
-from .defaults import default_periods_from_row
-
 
 class CalendarNormalizationContext:
-    def __init__(self, conn, logger=None, *, period_reader: Callable[[], List[Dict[str, Any]]]):
+    """日历归一化共享上下文：在一次批量/单日归一化内缓存假期默认效率。"""
+
+    def __init__(self, conn, logger=None):
         self._conn = conn
         self._logger = logger
-        self._period_reader = period_reader
         self._efficiency: Optional[float] = None
 
     def holiday_efficiency(self) -> float:
         if self._efficiency is None:
             key = "holiday_default_efficiency"
             raw_value = ConfigRepository(self._conn, logger=self._logger).get_value(key)
-            self._efficiency = float(coerce_config_field(key, raw_value, missing=(raw_value is None)))
+            efficiency: float = coerce_config_field(key, raw_value, missing=(raw_value is None))
+            self._efficiency = efficiency
         return self._efficiency
 
-    def workday_periods(self) -> List[Dict[str, Any]]:
-        return self._period_reader()
+
+class WorkCalendarNormalizationContext(CalendarNormalizationContext):
+    """全局工作日历归一化上下文：在假期效率缓存之外，按需提供全局默认工作时段 JSON。"""
+
+    def __init__(self, conn, logger=None, *, periods_json_reader: Callable[[], str]):
+        super().__init__(conn, logger=logger)
+        self._periods_json_reader = periods_json_reader
+        self._workday_periods_json: Optional[str] = None
+
+    def workday_periods_json(self) -> str:
+        if self._workday_periods_json is None:
+            self._workday_periods_json = self._periods_json_reader()
+        return self._workday_periods_json
 
 
 class CalendarAdmin:
@@ -56,107 +58,65 @@ class CalendarAdmin:
         self.repo = CalendarRepository(conn, logger=logger)
         self.operator_calendar_repo = OperatorCalendarRepository(conn, logger=logger)
 
-    def normalization_context(self) -> CalendarNormalizationContext:
-        """One calendar-row normalization context; workday defaults are read at most once per context."""
-        periods: Optional[List[Dict[str, Any]]] = None
-
-        def read_once() -> List[Dict[str, Any]]:
-            nonlocal periods
-            if periods is None:
-                periods = default_periods_from_row(CalendarDefaultsRepository(self.conn).get())
-            return periods
-
-        return CalendarNormalizationContext(self.conn, logger=self.logger, period_reader=read_once)
-
     # -------------------------
     # 规范化与校验
     # -------------------------
 
-    @staticmethod
-    def _require_operator_id(operator_id: Any) -> str:
-        op_id = (operator_id if operator_id.strip() else None) if type(operator_id) is str else normalize_text(operator_id)
-        if not op_id:
-            raise ValidationError("人员编号不能为空", field="operator_id")
-        return op_id
-
-    @staticmethod
-    def _validate_day_type(value: Any) -> str:
-        """省略按工作日；给了就只能是存储的两种类型，周末按假期存。"""
-        if value is None:
-            return CalendarDayType.WORKDAY.value
-        if value not in CALENDAR_DAY_TYPE_STORED_VALUES:
-            raise ValidationError("“类型”不正确，请选择：工作日 / 假期。", field="类型")
-        return value
-
-    @staticmethod
-    def _normalize_yesno(value: Any, field: str) -> str:
-        """省略按允许；给了就只能是 yes / no。"""
-        if value is None:
-            return YesNo.YES.value
-        if value not in YESNO_VALUES:
-            raise ValidationError(f"“{field}”不正确，请选择：是 / 否。", field=field)
-        return value
-
     def _normalize_calendar_common_fields(
         self,
         *,
-        date_value: Any,
-        day_type: Any,
-        efficiency: Any,
-        allow_normal: Any,
-        allow_urgent: Any,
-        remark: Any,
-        periods: Any,
+        calendar_payload: Dict[str, Any],
         context: CalendarNormalizationContext,
     ) -> Dict[str, Any]:
-        """工作时段是唯一的时间事实：未给时段的工作日取默认时段，假期为空数组；起止与工时一律由它现算。"""
-        d = normalize_date(date_value)
-        dt = self._validate_day_type(day_type)
-        eff = parse_optional_float(efficiency, field="效率")
-        if eff is None:
-            eff = 1.0 if dt == CalendarDayType.WORKDAY.value else context.holiday_efficiency()
-        if eff <= 0:
-            raise ValidationError("“效率”必须大于 0", field="效率")
-        an = self._normalize_yesno(allow_normal, field="允许普通件")
-        au = self._normalize_yesno(allow_urgent, field="允许急件")
-        rmk = normalize_text(remark)
-        if periods is None:
-            periods = context.workday_periods() if dt == CalendarDayType.WORKDAY.value else []
+        """全局与个人日历共用的字段装配：消费已准入字段并补齐新建省略项默认推导。"""
+        raw_day_type = calendar_payload.get("day_type")
+        day_type = CalendarDayType.WORKDAY.value if raw_day_type is None else raw_day_type
+        raw_efficiency = calendar_payload.get("efficiency")
+        if raw_efficiency is None:
+            efficiency = 1.0 if day_type == CalendarDayType.WORKDAY.value else context.holiday_efficiency()
+        else:
+            efficiency = raw_efficiency
+        raw_allow_normal = calendar_payload.get("allow_normal")
+        raw_allow_urgent = calendar_payload.get("allow_urgent")
         return {
-            "date": d,
-            "day_type": dt,
-            "efficiency": float(eff),
-            "allow_normal": an,
-            "allow_urgent": au,
-            "remark": rmk,
-            "periods_json": encode_periods(periods),
+            "date": calendar_payload["date"],
+            "day_type": day_type,
+            "efficiency": efficiency,
+            "allow_normal": YesNo.YES.value if raw_allow_normal is None else raw_allow_normal,
+            "allow_urgent": YesNo.YES.value if raw_allow_urgent is None else raw_allow_urgent,
+            "remark": calendar_payload.get("remark"),
         }
 
     @staticmethod
-    def _payload_periods(payload):
-        """提交的时段按外部输入准入；只带已存时段文本的按存储读取。两条入口各规范化一次，都没给返回 None。"""
+    def _work_periods_json(
+        payload: Dict[str, Any],
+        *,
+        day_type: str,
+        context: WorkCalendarNormalizationContext,
+    ) -> str:
+        """全局日历时段：已提交时段直接编码，未改沿用既有 periods_json，新建工作日取全局默认时段，假期为空数组。"""
         if "periods" in payload:
-            return normalize_periods(payload["periods"])
-        raw = payload.get("periods_json")
-        return None if raw is None else decode_periods(raw)
+            return encode_periods(payload["periods"])
+        if "periods_json" in payload:
+            return payload["periods_json"]
+        return context.workday_periods_json() if day_type == CalendarDayType.WORKDAY.value else "[]"
 
     def build_work_calendar_from_payload(
         self,
         calendar_payload: Dict[str, Any],
         *,
-        context: CalendarNormalizationContext,
+        context: WorkCalendarNormalizationContext,
     ) -> WorkCalendar:
         fields = self._normalize_calendar_common_fields(
-            date_value=calendar_payload.get("date"),
-            day_type=calendar_payload.get("day_type"),
-            efficiency=calendar_payload.get("efficiency"),
-            allow_normal=calendar_payload.get("allow_normal"),
-            allow_urgent=calendar_payload.get("allow_urgent"),
-            remark=calendar_payload.get("remark"),
-            periods=self._payload_periods(calendar_payload),
+            calendar_payload=calendar_payload,
             context=context,
         )
-        return WorkCalendar(**fields)
+        periods_json = self._work_periods_json(
+            calendar_payload,
+            day_type=fields["day_type"],
+            context=context,
+        )
+        return WorkCalendar(periods_json=periods_json, **fields)
 
     def build_operator_calendar_from_payload(
         self,
@@ -164,16 +124,13 @@ class CalendarAdmin:
         *,
         context: CalendarNormalizationContext,
     ) -> OperatorCalendar:
-        periods = self._payload_periods(calendar_payload)
-        op_id = self._require_operator_id(calendar_payload.get("operator_id"))
         fields = self._normalize_calendar_common_fields(
-            date_value=calendar_payload.get("date"),
-            day_type=calendar_payload.get("day_type"),
-            efficiency=calendar_payload.get("efficiency"),
-            allow_normal=calendar_payload.get("allow_normal"),
-            allow_urgent=calendar_payload.get("allow_urgent"),
-            remark=calendar_payload.get("remark"),
-            periods=periods,
+            calendar_payload=calendar_payload,
             context=context,
         )
-        return OperatorCalendar(operator_id=op_id, **fields)
+        periods_json = (
+            encode_periods(calendar_payload["periods"])
+            if "periods" in calendar_payload
+            else calendar_payload["periods_json"]
+        )
+        return OperatorCalendar(operator_id=calendar_payload["operator_id"], periods_json=periods_json, **fields)

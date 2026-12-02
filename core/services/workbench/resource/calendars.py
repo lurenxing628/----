@@ -9,10 +9,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.errors import ValidationError
 from core.infrastructure.transaction import TransactionManager, in_transaction_context
+from core.models.calendar_periods import PeriodFacts
 from core.models.enums import CalendarDayType
 from core.models.workbench_calendar import (
     CALENDAR_PREVIEW_TTL_SECONDS,
     CalendarRangePreview,
+    calendar_command_json,
     calendar_date,
     calendar_domain_fields,
     calendar_range_dates,
@@ -21,13 +23,12 @@ from core.models.workbench_calendar import (
     require_periods_when_rest_turns_work,
 )
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.services.scheduler.calendar.admin import CalendarAdmin, CalendarNormalizationContext
+from core.services.scheduler.calendar.admin import CalendarAdmin, WorkCalendarNormalizationContext
 from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_connection
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 
 from .calendar_reading import (
-    CalendarProjection,
     CalendarRow,
     effective_calendar_day,
     month_stats,
@@ -58,20 +59,28 @@ class WorkbenchCalendarService:
             self._engine = CalendarEngine(calendar_inputs_from_connection(self.conn, public_days=()))
         return self._engine
 
-    def _normalization_context(self) -> CalendarNormalizationContext:
-        return CalendarNormalizationContext(
+    def _normalization_context(self) -> WorkCalendarNormalizationContext:
+        return WorkCalendarNormalizationContext(
             self.conn,
             logger=self.logger,
-            period_reader=lambda: self._base_engine().default_periods(),
+            periods_json_reader=lambda: self._base_engine().default_period_entry().periods_json,
         )
-
-    def decoded_periods_for_json(self, periods_json: str) -> List[Dict[str, Any]]:
-        return self._base_engine().decoded_periods_for_json(periods_json)
 
     @staticmethod
     def normalize(action: str, payload: Any) -> Dict[str, Any]:
         """Private pure input API; see normalize_calendar_input for the complete shapes."""
         return normalize_calendar_input(action, payload)
+
+    def readonly_row_count(self, start_date: str, end_date: str) -> int:
+        """只读导出预检：直接按范围数 WorkCalendar 行数，不读永久编号与退役历史。"""
+        return self._query.calendar_row_count(start_date, end_date)
+
+    def readonly_rows(self, start_date: str, end_date: str) -> List[Dict[str, Any]]:
+        """只读导出下载：直接读取范围内 WorkCalendar 原始行并规范日期键，不读永久编号与退役历史。"""
+        rows = self._query.calendar_rows(start_date, end_date)
+        for row in rows:
+            row["date"] = _date_key(row["date"])
+        return rows
 
     def range_states(self, start_date: str, end_date: str) -> Dict[str, Dict[str, Any]]:
         """Merge raw rows with lifetime refs per date; caller owns one transaction for both reads.
@@ -99,37 +108,44 @@ class WorkbenchCalendarService:
         return result
 
     @staticmethod
-    def _snapshot(day: str, states: Dict[str, Dict[str, Any]], *, projection: CalendarProjection) -> Dict[str, Any]:
+    def stored_day(day: str, states: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """某一天存储里的事实：原行、当前永久编号与修订、日期墓碑；states 必须来自同一次 range_states。
+
+        日历文件逐日核对和写入只用这一份；页面与范围预览另在 ``_snapshot`` 里补默认时段和生效投影。"""
         state = states.get(day, {"row": None, "identity": None, "history": []})
         identity = state["identity"]
         return {"date": day, "explicit": state["row"] is not None,
                 "calendar_ref": identity["ref"] if identity else None,
-                "revision": identity["revision"] if identity else None,
-                **state, "default_periods": projection.default_periods(),
-                "effective": effective_calendar_day(day, state["row"], projection=projection)}
+                "revision": identity["revision"] if identity else None, **state}
 
-    def snapshot(self, date_value: str) -> Dict[str, Any]:
+    @classmethod
+    def _snapshot(cls, day: str, states: Dict[str, Dict[str, Any]], *, projection: CalendarEngine) -> Dict[str, Any]:
+        stored = cls.stored_day(day, states)
+        return {**stored, "default_periods": projection.default_periods(),
+                "effective": effective_calendar_day(day, stored["row"], projection=projection)}
+
+    def snapshot(self, day: str) -> Dict[str, Any]:
         """Private full guard state, not public DTO: raw row, ref/revision and tombstones.
 
+        ``day`` is the date ``normalize()`` already admitted at the route boundary.
         No record differs from a stored row, even when both compute the same policy.
         Absent rows have no current ref/revision; historical refs remain in history.
-        The HTTP owner must bind this full snapshot to its short-lived write context.
+        The HTTP owner binds this state to its short-lived write context and passes it to ``apply_checked``.
         """
-        day = calendar_date(date_value)
         if not self.conn.in_transaction:
             raise RuntimeError("日历读取必须在快照事务中执行。")
         states = self.range_states(day, day)
-        return self._snapshot(day, states, projection=self.projection(states))
+        projection = self.projection(states)
+        return self._snapshot(day, states, projection=projection)
 
     def month(self, year: int, month: int, *, as_of: datetime) -> Dict[str, Any]:
-        """Private monthly read: one-based month, real date cells, Monday-first padding.
+        """Private monthly read: one-based month, one entry per real date, each with its Monday-first weekday.
 
         Counts/policies use actual domain results, not weekday guesses. No statutory
         holiday feed exists: unconfigured weekdays remain normal domain defaults.
         Rows carry internal revisions for HTTP context assembly, never for public URLs.
+        Year and month arrive admitted by the route boundary (``_month_input``).
         """
-        if type(year) is not int or type(month) is not int or not 1 <= year <= 9999 or not 1 <= month <= 12:
-            raise ValidationError("年月不合法，月份应为 1 至 12。", field="month")
         first = date(year, month, 1)
         count = calendar.monthrange(year, month)[1]
         last = first.replace(day=count)
@@ -137,7 +153,7 @@ class WorkbenchCalendarService:
             raise RuntimeError("日历读取必须在快照事务中执行。")
         states = self.range_states(first.isoformat(), last.isoformat())
         rows = {day: state["row"] for day, state in states.items() if state["row"] is not None}
-        projection = CalendarProjection(rows, engine=self._base_engine())
+        projection = self._base_engine().with_global_rows(rows)
         periods = projection.default_periods()
         days = []
         for offset in range(count):
@@ -147,11 +163,9 @@ class WorkbenchCalendarService:
                          "is_weekend": day.weekday() >= 5, "is_today": day == as_of.date()})
         following = self._following_row(last, days[-1])
         if following:
-            projection = projection.with_rows({**rows, **following})
-        cells = [None] * first.weekday() + days
-        cells += [None] * (-len(cells) % 7)
+            projection = projection.with_global_rows({**rows, **following})
         return {"year": year, "month": month, "as_of": as_of.isoformat(timespec="seconds"),
-                "time_basis": "factory_local", "days": days, "cells": cells,
+                "time_basis": "factory_local", "days": days,
                 "previous_month": self._adjacent(year, month, -1), "next_month": self._adjacent(year, month, 1),
                 "default_periods": periods, "stats": month_stats(days, projection)}
 
@@ -160,8 +174,6 @@ class WorkbenchCalendarService:
 
         这一行只用于月合计，不进本月的日期状态，也不核对永久引用；读坏了只让合计未知，不牵连本月。
         """
-        if last == date.max:
-            return {}
         following = (last + timedelta(days=1)).isoformat()
         if tail["effective"]["window_end"] <= following + "T00:00:00":
             return {}
@@ -170,53 +182,28 @@ class WorkbenchCalendarService:
         return {following: {**rows[0], "date": following}} if rows else {}
 
     @staticmethod
-    def _adjacent(year: int, month: int, delta: int) -> Optional[Dict[str, int]]:
+    def _adjacent(year: int, month: int, delta: int) -> Dict[str, int]:
         shifted_year, shifted_month = divmod(year * 12 + month - 1 + delta, 12)
-        return {"year": shifted_year, "month": shifted_month + 1} if 1 <= shifted_year <= 9999 else None
+        return {"year": shifted_year, "month": shifted_month + 1}
 
     # ---------- 供日历文件家族使用的公开入口 ----------
     # 文件导入要一次处理上千天，逐日调 snapshot() 会开上千次事务、查上万次库（见 roadmap 4.7），
-    # 所以这几个入口把"一次读回整段 / 算一天 / 写一天"拆开，由调用方持有一个事务。
+    # 所以把"一次读回整段（range_states）/ 取一天的存储事实（stored_day）/ 算一天 / 写一天"拆开，由调用方持有一个事务。
 
-    def projection(self, states: Dict[str, Dict[str, Any]]) -> CalendarProjection:
+    def projection(self, states: Dict[str, Dict[str, Any]]) -> CalendarEngine:
         rows = {day: state["row"] for day, state in states.items() if state["row"] is not None}
-        return CalendarProjection(rows, engine=self._base_engine())
+        return self._base_engine().with_global_rows(rows)
 
-    def day_state(self, day: str, states: Dict[str, Dict[str, Any]],
-                  *, projection: CalendarProjection) -> Dict[str, Any]:
-        """某一天的完整状态。states 必须来自同一次 range_states。"""
-        return self._snapshot(day, states, projection=projection)
-
-    def proposed_state(
+    def _build_work_row(
         self,
         fields: Dict[str, Any],
         before: Dict[str, Any],
         *,
-        context: CalendarNormalizationContext,
-        projection: CalendarProjection,
-    ) -> Tuple[Optional[CalendarRow], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-        """按领域规则算出这一天保存后的行与生效时间窗；与界面走同一条一致性校验，不合规直接抛拒绝。
-
-        fields 用的是界面字段名（type/periods/eff/allowNormal/allowUrgent/note），不经过界面的
-        输入模型，所以文件可以表达界面表达不了的组合（例如假期带工时），取值合法性由调用方自己校验。
-        """
-        if not fields and "effective" in before:
-            return before["row"], before["row"], before["effective"]
-        model, row = self._proposed(fields, before, context=context)
-        if row == before["row"] and "effective" in before:
-            return model, row, before["effective"]
-        return model, row, self._window_checked(before["date"], model, projection=projection)
-
-    def _proposed(
-        self,
-        fields: Dict[str, Any],
-        before: Dict[str, Any],
-        *,
-        context: CalendarNormalizationContext,
-    ) -> Tuple[Optional[CalendarRow], Optional[Dict[str, Any]]]:
+        context: WorkCalendarNormalizationContext,
+    ) -> Tuple[Optional[CalendarRow], Optional[Dict[str, Any]], Optional[PeriodFacts]]:
         row = before["row"]
         if not fields:
-            return row, row
+            return row, row, None
         if row is not None:
             payload = dict(row)
         else:
@@ -230,47 +217,49 @@ class WorkbenchCalendarService:
                     payload["day_type"] = CalendarDayType.HOLIDAY.value
         patch = calendar_domain_fields(fields)
         require_periods_when_rest_turns_work(before["date"], row, patch)
+        facts: Optional[PeriodFacts] = None
+        if "periods" in patch:
+            admitted_facts: PeriodFacts = patch.pop("periods")
+            payload["periods_json"] = admitted_facts.periods_json
+            facts = admitted_facts
         payload.update(patch)
         proposed = self._admin.build_work_calendar_from_payload(payload, context=context)
-        return proposed, proposed.to_dict()
+        return proposed, proposed.to_dict(), facts
 
-    @staticmethod
-    def _window_checked(day: str, row: Optional[CalendarRow],
-                        *, projection: CalendarProjection) -> Optional[Dict[str, Any]]:
-        """保存前先把这一天的时间窗算一遍：算不出来（例如跨出 9999-12-31）就在预检和保存前拒绝，不等写库后整批回滚。
+    def proposed_row(
+        self,
+        fields: Dict[str, Any],
+        before: Dict[str, Any],
+        *,
+        context: WorkCalendarNormalizationContext,
+        projection: CalendarEngine,
+    ) -> Tuple[Optional[CalendarRow], Optional[Dict[str, Any]]]:
+        """按领域规则算出这一天保存后的行，并将新时段登记到 ``projection`` 缓存免后续二次解码。
 
-        范围预览本来就逐日算保存后的时间窗，不走这里，免得大范围预览重复计算。
+        fields 用的是界面字段名（type/periods/eff/allowNormal/allowUrgent/note），不经过界面的
+        输入模型，所以文件可以表达界面表达不了的组合（例如假期带工时），取值合法性由调用方自己校验。
         """
-        if row is None:
-            return None
-        return effective_calendar_day(day, row, projection=projection)
+        proposed, row_dict, facts = self._build_work_row(fields, before, context=context)
+        if facts is not None:
+            projection.register_period_facts(facts)
+        return proposed, row_dict
 
     def _require_write_transaction(self) -> None:
         if not self.conn.in_transaction or not in_transaction_context(self.conn):
             raise RuntimeError("日历写入必须由外层 WorkbenchCommandService 持有写事务。")
 
-    def apply_checked(self, action, normalized_input, checked):
-        """Consume the guard's current facts in its same outer command transaction."""
-        payload = normalized_input
-        if action not in ("upsert", "delete"):
-            raise ValidationError("「预览变更」不能当成保存操作。", field="action")
-        return self._apply_day(action, payload, checked)
+    def apply_checked(self, action, normalized_input, before: Dict[str, Any]):
+        """Consume the guard's current facts in its same outer command transaction.
 
-    def _apply_day(self, action, payload, before):
+        ``action`` is a registered single-day route action (upsert/delete) whose input ``normalize()`` admitted."""
+        if action != "upsert":
+            return self._write(before, None, None)
         context = self._normalization_context()
-        after, row, _ = (
-            self._form_proposed(payload["fields"], before, context=context, projection=self.projection({}))
-            if action == "upsert"
-            else (None, None, None)
-        )
-        return self._write(before, after, row)
-
-    def _form_proposed(self, fields, before, *, context, projection):
-        """表单入口（单日、范围）：领域规则报的中立字段名在这里映射成界面路径。"""
         try:
-            return self.proposed_state(fields, before, context=context, projection=projection)
+            after, row, _ = self._build_work_row(normalized_input["fields"], before, context=context)
         except ValidationError as exc:
             raise form_field_error(exc) from exc
+        return self._write(before, after, row)
 
     def _write(self, before, after, row) -> WorkbenchCommandOutcome:
         return self.write_days([(before, after, row)])[0]
@@ -308,24 +297,30 @@ class WorkbenchCalendarService:
     def _preview_days(
         self,
         request: Dict[str, Any],
-        expected: Optional[CalendarRangePreview] = None,
         *,
-        context: CalendarNormalizationContext,
+        proposed_fields: Dict[str, Any],
+        expected: Optional[CalendarRangePreview] = None,
+        context: WorkCalendarNormalizationContext,
     ) -> Dict[str, Any]:
-        dates = calendar_range_dates(request)
-        if expected is not None and dates != expected.dates:
-            raise WorkbenchCommandRejected("snapshot_stale", "命中的日期已经变了，请重新点「预览变更」。")
+        dates = expected.dates if expected is not None else calendar_range_dates(request)
         states = self.range_states(request["start_date"], request["end_date"])
         projection = self.projection(states)
-        periods = projection.default_periods()
         days, calendars = [], []
         for index, day in enumerate(dates):
             before = self._snapshot(day, states, projection=projection)
             if expected is not None and before != expected.days[index]["before"]:
                 raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历已经变了，请重新点「预览变更」。")
             if request["operation"] == "upsert":
-                model, row, after_effective = self._form_proposed(
-                    request["fields"], before, context=context, projection=projection
+                try:
+                    model, row = self.proposed_row(
+                        proposed_fields, before, context=context, projection=projection
+                    )
+                except ValidationError as exc:
+                    raise form_field_error(exc) from exc
+                after_effective = (
+                    before["effective"]
+                    if row == before["row"]
+                    else effective_calendar_day(day, model, projection=projection)
                 )
             else:
                 model = row = None
@@ -334,10 +329,16 @@ class WorkbenchCalendarService:
                     if before["row"] is None
                     else effective_calendar_day(day, None, projection=projection)
                 )
+            after = {
+                "explicit": row is not None,
+                "row": row,
+                "default_periods": projection.default_periods(),
+                "effective": after_effective,
+            }
+            if expected is not None and after != expected.days[index]["after"]:
+                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历或命中的日期已经变了，请重新点「预览变更」。")
             calendars.append(model)
-            days.append({"date": day, "before": before,
-                         "after": {"explicit": row is not None, "row": row, "default_periods": periods,
-                                   "effective": after_effective}})
+            days.append({"date": day, "before": before, "after": after})
         return {"request": request, "dates": dates, "days": days, "calendars": calendars}
 
     def preview(self, payload: Dict[str, Any], *, now: datetime) -> CalendarRangePreview:
@@ -347,34 +348,39 @@ class WorkbenchCalendarService:
         and overtime, exactly as the prototype. Conflicting hidden shift windows reject
         the preview instead of advertising hours that the domain would not save.
         """
-        request = self.normalize("preview", payload)
+        admitted = self.normalize("preview", payload)
+        public_request = calendar_command_json(admitted)
+        proposed_fields = admitted["fields"]
         with self._tx.transaction():
             context = self._normalization_context()
-            facts = self._preview_days(request, context=context)
+            facts = self._preview_days(
+                public_request, proposed_fields=proposed_fields, context=context
+            )
         return CalendarRangePreview(
-            preview_ref=uuid.uuid4().hex, created_at=now.isoformat(timespec="seconds"),
+            preview_ref=uuid.uuid4().hex,
+            created_at=now.isoformat(timespec="seconds"),
             expires_at=(now + timedelta(seconds=CALENDAR_PREVIEW_TTL_SECONDS)).isoformat(timespec="seconds"),
-            request=facts["request"], dates=facts["dates"], days=facts["days"])
+            request=facts["request"],
+            proposed_fields=proposed_fields,
+            dates=facts["dates"],
+            days=facts["days"],
+        )
 
-    def confirm(self, normalized_input: Dict[str, Any], preview: CalendarRangePreview, *,
-                now: datetime) -> WorkbenchCommandOutcome:
+    def confirm(self, preview: CalendarRangePreview) -> WorkbenchCommandOutcome:
         """Private confirm callback, inside the same outer write transaction and receipt.
 
-        Revalidate TTL, exact date set and current calendar facts before
-        any writes. Any later failure propagates to the owner for whole-batch rollback.
+        Revalidate current calendar facts before any writes; TTL liveness is owned by the preview registry guard.
+        Any later failure propagates to the owner for whole-batch rollback.
         A stale preview never silently selects fresh dates or substitutes another ref.
         """
         self._require_write_transaction()
-        payload = normalized_input
-        if preview.preview_ref != payload["preview_ref"]:
-            raise WorkbenchCommandRejected("snapshot_stale", "这份变更清单已失效，请重新点「预览变更」。")
-        now_text = now.isoformat(timespec="seconds")
-        if not preview.created_at <= now_text < preview.expires_at:
-            raise WorkbenchCommandRejected("snapshot_stale", "这份变更清单已过期或内容有变化，请重新点「预览变更」。")
         context = self._normalization_context()
-        current = self._preview_days(preview.request, expected=preview, context=context)
-        if current["days"] != preview.days:
-            raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历或命中的日期已经变了，请重新点「预览变更」。")
+        current = self._preview_days(
+            preview.request,
+            proposed_fields=preview.proposed_fields,
+            expected=preview,
+            context=context,
+        )
         results = self.write_days(
             [(item["before"], model, item["after"]["row"]) for item, model in zip(current["days"], current["calendars"])]
         )

@@ -56,7 +56,9 @@ def test_relation_pages_reuse_captured_facts_and_keep_search_and_errors(resource
     first = get(size=2)
     conn.set_trace_callback(None)
     assert sum("WITH selected AS" in statement for statement in sql) == 1
-    assert not any("SELECT COUNT(*) FROM (" in statement or "SELECT business_code FROM (" in statement for statement in sql)
+    assert any("COUNT(*) OVER()" in statement for statement in sql)
+    assert not any("SELECT COUNT(*)" in statement for statement in sql)
+    assert any("ORDER BY selected.operator_id ASC LIMIT 2 OFFSET 0" in statement for statement in sql)
     assert sum("FROM OperatorSkill AS s" in statement for statement in sql) == 1
     assert not any("FROM Operators AS o" in statement for statement in sql)
     assert first["data"]["page"] == {"number": 1, "size": 2, "total": 4, "pages": 2,
@@ -83,35 +85,35 @@ def test_relation_pages_reuse_captured_facts_and_keep_search_and_errors(resource
     assert not any("WITH selected AS" in statement or "FROM OperatorSkill" in statement for statement in stale_sql)
 
     conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='OT1'")
-    insert_row(conn, "Machines", {"machine_id": " M1 ", "name": "padded-lathe",
+    insert_row(conn, "Machines", {"machine_id": "M 1", "name": "spaced-lathe",
                                   "category": "precision", "status": "active"})
-    insert_row(conn, "MachineOpTypes", {"machine_id": " M1 ", "op_type_id": "OT1"})
-    insert_row(conn, "Operators", {"operator_id": " O1 ", "name": "padded-operator", "status": "active"})
-    insert_row(conn, "OperatorMachine", {"operator_id": " O1 ", "machine_id": " M1 ",
+    insert_row(conn, "MachineOpTypes", {"machine_id": "M 1", "op_type_id": "OT1"})
+    insert_row(conn, "Operators", {"operator_id": "O 1", "name": "spaced-operator", "status": "active"})
+    insert_row(conn, "OperatorMachine", {"operator_id": "O 1", "machine_id": "M 1",
                                          "skill_level": "expert", "is_primary": "yes"})
-    insert_row(conn, "OperatorSkill", {"operator_id": " O1 ", "op_type_id": "OT1",
+    insert_row(conn, "OperatorSkill", {"operator_id": "O 1", "op_type_id": "OT1",
                                        "skill_level": "normal", "is_primary": "no"})
-    insert_row(conn, "Suppliers", {"supplier_id": " S1 ", "name": "padded-supplier",
+    insert_row(conn, "Suppliers", {"supplier_id": "S 1", "name": "spaced-supplier",
                                    "default_days": 2.0, "status": "active"})
-    for supplier_id in ("S1", " S1 "):
+    for supplier_id in ("S1", "S 1"):
         insert_row(conn, "WorkbenchSupplierOpTypes", {"supplier_id": supplier_id, "op_type_id": "OT1"})
     conn.commit()
 
     identities = WorkbenchIdentityRepository(conn)
-    for relation, kind, padded, plain in (
-        ("machines", "machine", " M1 ", "M1"),
-        ("operators", "operator", " O1 ", "O1"),
-        ("suppliers", "supplier", " S1 ", "S1"),
+    for relation, kind, spaced, plain in (
+        ("machines", "machine", "M 1", "M1"),
+        ("operators", "operator", "O 1", "O1"),
+        ("suppliers", "supplier", "S 1", "S1"),
     ):
         payload = get(relation=relation)
         by_code = {row["business_code"]: row for row in payload["data"]["entities"]}
-        assert padded in by_code and plain in by_code
-        padded_identity = identities.find_active(kind, padded)
+        assert spaced in by_code and plain in by_code
+        spaced_identity = identities.find_active(kind, spaced)
         plain_identity = identities.find_active(kind, plain)
-        assert padded_identity is not None and plain_identity is not None
-        assert by_code[padded]["ref"] == padded_identity.ref
+        assert spaced_identity is not None and plain_identity is not None
+        assert by_code[spaced]["ref"] == spaced_identity.ref
         assert by_code[plain]["ref"] == plain_identity.ref
-        assert by_code[padded]["ref"] != by_code[plain]["ref"]
+        assert by_code[spaced]["ref"] != by_code[plain]["ref"]
 
     assert run_current_js(r"""
 const ResourceControls = h.module('ResourceControls.jsx');
@@ -152,7 +154,7 @@ return true;
 """)["result"] is True
 
 
-def test_padded_existing_resources_can_update_select_relations_and_delete_by_ref(resource_conn):
+def test_spaced_existing_resources_can_update_select_relations_and_delete_by_ref(resource_conn):
     conn = resource_conn
     insert_row(conn, "WorkbenchMachineGroups", {"group_id": "G1", "name": "group-plain", "status": "active", "remark": "g1-note"})
     insert_row(conn, "WorkbenchShiftProfiles", {
@@ -166,21 +168,21 @@ def test_padded_existing_resources_can_update_select_relations_and_delete_by_ref
     insert_row(conn, "OpTypes", {"op_type_id": "OT_INT", "name": "ot-int-plain", "category": "internal", "remark": "ot-int-note"})
     insert_row(conn, "OpTypes", {"op_type_id": "OT_EXT", "name": "ot-ext-plain", "category": "external", "remark": "ot-ext-note"})
 
-    insert_row(conn, "WorkbenchMachineGroups", {"group_id": " G1 ", "name": "group-padded", "status": "active", "remark": "g1-pad"})
+    insert_row(conn, "WorkbenchMachineGroups", {"group_id": "G 1", "name": "group-spaced", "status": "active", "remark": "g1-spc"})
     insert_row(conn, "WorkbenchShiftProfiles", {
-        "profile_id": " SP1 ", "name": "shift-padded", "anchor_date": "2026-09-09",
-        "cycle_days": 1, "status": "active", "remark": "sp1-pad",
+        "profile_id": "SP 1", "name": "shift-spaced", "anchor_date": "2026-09-09",
+        "cycle_days": 1, "status": "active", "remark": "sp1-spc",
     })
     insert_row(conn, "WorkbenchShiftPatternDays", {
-        "profile_id": " SP1 ", "day_offset": 0, "is_rest": 0,
+        "profile_id": "SP 1", "day_offset": 0, "is_rest": 0,
         "periods_json": '[{"start":"08:00","end":"16:00","day_offset":0}]',
     })
-    insert_row(conn, "OpTypes", {"op_type_id": " OT1 ", "name": "ot1-padded", "category": "both", "remark": "ot1-pad"})
-    insert_row(conn, "OpTypes", {"op_type_id": " OT_INT ", "name": "ot-int-padded", "category": "internal", "remark": "ot-int-pad"})
-    insert_row(conn, "OpTypes", {"op_type_id": " OT_EXT ", "name": "ot-ext-padded", "category": "external", "remark": "ot-ext-pad"})
-    insert_row(conn, "Machines", {"machine_id": " M1 ", "name": "machine-padded", "category": "general", "status": "active", "remark": "m1-pad"})
-    insert_row(conn, "Operators", {"operator_id": " O1 ", "name": "operator-padded", "status": "active", "remark": "o1-pad"})
-    insert_row(conn, "Suppliers", {"supplier_id": " S1 ", "name": "supplier-padded", "default_days": 2.0, "status": "active", "remark": "s1-pad"})
+    insert_row(conn, "OpTypes", {"op_type_id": "OT 1", "name": "ot1-spaced", "category": "both", "remark": "ot1-spc"})
+    insert_row(conn, "OpTypes", {"op_type_id": "OT INT", "name": "ot-int-spaced", "category": "internal", "remark": "ot-int-spc"})
+    insert_row(conn, "OpTypes", {"op_type_id": "OT EXT", "name": "ot-ext-spaced", "category": "external", "remark": "ot-ext-spc"})
+    insert_row(conn, "Machines", {"machine_id": "M 1", "name": "machine-spaced", "category": "general", "status": "active", "remark": "m1-spc"})
+    insert_row(conn, "Operators", {"operator_id": "O 1", "name": "operator-spaced", "status": "active", "remark": "o1-spc"})
+    insert_row(conn, "Suppliers", {"supplier_id": "S 1", "name": "supplier-spaced", "default_days": 2.0, "status": "active", "remark": "s1-spc"})
     conn.commit()
 
     identities = WorkbenchIdentityRepository(conn)
@@ -205,23 +207,23 @@ def test_padded_existing_resources_can_update_select_relations_and_delete_by_ref
         }
 
     siblings_before = capture_siblings()
-    g1_pad = identities.find_active("machine_group", " G1 ")
-    sp1_pad = identities.find_active("shift_profile", " SP1 ")
-    ot1_pad = identities.find_active("op_type", " OT1 ")
-    ot_int_pad = identities.find_active("op_type", " OT_INT ")
-    ot_ext_pad = identities.find_active("op_type", " OT_EXT ")
-    m1_pad = identities.find_active("machine", " M1 ")
-    o1_pad = identities.find_active("operator", " O1 ")
-    s1_pad = identities.find_active("supplier", " S1 ")
+    g1_spc = identities.find_active("machine_group", "G 1")
+    sp1_spc = identities.find_active("shift_profile", "SP 1")
+    ot1_spc = identities.find_active("op_type", "OT 1")
+    ot_int_spc = identities.find_active("op_type", "OT INT")
+    ot_ext_spc = identities.find_active("op_type", "OT EXT")
+    m1_spc = identities.find_active("machine", "M 1")
+    o1_spc = identities.find_active("operator", "O 1")
+    s1_spc = identities.find_active("supplier", "S 1")
     assert (
-        g1_pad is not None
-        and sp1_pad is not None
-        and ot1_pad is not None
-        and ot_int_pad is not None
-        and ot_ext_pad is not None
-        and m1_pad is not None
-        and o1_pad is not None
-        and s1_pad is not None
+        g1_spc is not None
+        and sp1_spc is not None
+        and ot1_spc is not None
+        and ot_int_spc is not None
+        and ot_ext_spc is not None
+        and m1_spc is not None
+        and o1_spc is not None
+        and s1_spc is not None
     )
 
     def execute_by_ref(kind, ref, action, payload):
@@ -236,96 +238,96 @@ def test_padded_existing_resources_can_update_select_relations_and_delete_by_ref
         assert outcome.result == "committed"
         return outcome
 
-    # 6. 按永久 ref 更新带首尾空格的 op_type（名称/备注/合并规则）
+    # 6. 按永久 ref 更新含内部空格的 op_type（名称/备注/合并规则）
     out_ot = execute_by_ref(
         "op_type",
-        ot1_pad.ref,
+        ot1_spc.ref,
         "update",
-        {"label": "ot1-padded-v2", "fields": {"remark": "ot1-pad-v2", "default_merge_mode": "merged"}},
+        {"label": "ot1-spaced-v2", "fields": {"remark": "ot1-spc-v2", "default_merge_mode": "merged"}},
     )
-    assert out_ot.data == {"entity_ref": ot1_pad.ref, "business_code": " OT1 "}
-    ot1_row = dict(conn.execute("SELECT name, remark FROM OpTypes WHERE op_type_id=' OT1 '").fetchone())
-    assert ot1_row == {"name": "ot1-padded-v2", "remark": "ot1-pad-v2"}
+    assert out_ot.data == {"entity_ref": ot1_spc.ref, "business_code": "OT 1"}
+    ot1_row = dict(conn.execute("SELECT name, remark FROM OpTypes WHERE op_type_id='OT 1'").fetchone())
+    assert ot1_row == {"name": "ot1-spaced-v2", "remark": "ot1-spc-v2"}
     assert conn.execute(
-        "SELECT default_merge_mode FROM WorkbenchOpTypePolicies WHERE op_type_id=' OT1 '"
+        "SELECT default_merge_mode FROM WorkbenchOpTypePolicies WHERE op_type_id='OT 1'"
     ).fetchone()[0] == "merged"
 
-    # 1, 2, 7. machine 关联选择带首尾空格的 machine_group (" G1 ") 与自制 op_type (" OT_INT ")，并按 ref 更新 machine（名称/状态/关联）
+    # 1, 2, 7. machine 关联选择含内部空格的 machine_group ("G 1") 与自制 op_type ("OT INT")，并按 ref 更新 machine（名称/状态/关联）
     out_m = execute_by_ref(
         "machine",
-        m1_pad.ref,
+        m1_spc.ref,
         "update",
         {
-            "label": "machine-padded-v2",
-            "fields": {"status": "maintain", "remark": "m1-pad-v2"},
-            "relationships": {"group_ref": g1_pad.ref, "op_type_refs": [ot_int_pad.ref]},
+            "label": "machine-spaced-v2",
+            "fields": {"status": "maintain", "remark": "m1-spc-v2"},
+            "relationships": {"group_ref": g1_spc.ref, "op_type_refs": [ot_int_spc.ref]},
         },
     )
-    assert out_m.data == {"entity_ref": m1_pad.ref, "business_code": " M1 "}
-    m1_row = dict(conn.execute("SELECT name, status, remark FROM Machines WHERE machine_id=' M1 '").fetchone())
-    assert m1_row == {"name": "machine-padded-v2", "status": "maintain", "remark": "m1-pad-v2"}
+    assert out_m.data == {"entity_ref": m1_spc.ref, "business_code": "M 1"}
+    m1_row = dict(conn.execute("SELECT name, status, remark FROM Machines WHERE machine_id='M 1'").fetchone())
+    assert m1_row == {"name": "machine-spaced-v2", "status": "maintain", "remark": "m1-spc-v2"}
     assert [
-        row[0] for row in conn.execute("SELECT op_type_id FROM MachineOpTypes WHERE machine_id=' M1 '")
-    ] == [" OT_INT "]
+        row[0] for row in conn.execute("SELECT op_type_id FROM MachineOpTypes WHERE machine_id='M 1'")
+    ] == ["OT INT"]
     assert conn.execute(
-        "SELECT group_id FROM WorkbenchMachineGroupMembers WHERE machine_id=' M1 '"
-    ).fetchone()[0] == " G1 "
+        "SELECT group_id FROM WorkbenchMachineGroupMembers WHERE machine_id='M 1'"
+    ).fetchone()[0] == "G 1"
 
-    # 3, 4, 8. operator 关联选择带首尾空格的 shift_profile (" SP1 ") 与自制 op_type (" OT_INT ")，并按 ref 更新 operator（名称/状态/关联）
+    # 3, 4, 8. operator 关联选择含内部空格的 shift_profile ("SP 1") 与自制 op_type ("OT INT")，并按 ref 更新 operator（名称/状态/关联）
     out_o = execute_by_ref(
         "operator",
-        o1_pad.ref,
+        o1_spc.ref,
         "update",
         {
-            "label": "operator-padded-v2",
-            "fields": {"status": "leave", "remark": "o1-pad-v2"},
-            "relationships": {"shift_profile_ref": sp1_pad.ref, "skill_refs": [ot_int_pad.ref]},
+            "label": "operator-spaced-v2",
+            "fields": {"status": "leave", "remark": "o1-spc-v2"},
+            "relationships": {"shift_profile_ref": sp1_spc.ref, "skill_refs": [ot_int_spc.ref]},
         },
     )
-    assert out_o.data == {"entity_ref": o1_pad.ref, "business_code": " O1 "}
-    o1_row = dict(conn.execute("SELECT name, status, remark FROM Operators WHERE operator_id=' O1 '").fetchone())
-    assert o1_row == {"name": "operator-padded-v2", "status": "inactive", "remark": "o1-pad-v2"}
+    assert out_o.data == {"entity_ref": o1_spc.ref, "business_code": "O 1"}
+    o1_row = dict(conn.execute("SELECT name, status, remark FROM Operators WHERE operator_id='O 1'").fetchone())
+    assert o1_row == {"name": "operator-spaced-v2", "status": "inactive", "remark": "o1-spc-v2"}
     o1_prof = dict(conn.execute(
-        "SELECT shift_profile_id, skills_declared, inactive_reason FROM WorkbenchOperatorProfiles WHERE operator_id=' O1 '"
+        "SELECT shift_profile_id, skills_declared, inactive_reason FROM WorkbenchOperatorProfiles WHERE operator_id='O 1'"
     ).fetchone())
-    assert o1_prof == {"shift_profile_id": " SP1 ", "skills_declared": 1, "inactive_reason": "leave"}
+    assert o1_prof == {"shift_profile_id": "SP 1", "skills_declared": 1, "inactive_reason": "leave"}
     assert [
-        row[0] for row in conn.execute("SELECT op_type_id FROM OperatorSkill WHERE operator_id=' O1 '")
-    ] == [" OT_INT "]
+        row[0] for row in conn.execute("SELECT op_type_id FROM OperatorSkill WHERE operator_id='O 1'")
+    ] == ["OT INT"]
 
-    # 5, 9. supplier 关联选择带首尾空格的外协 op_type (" OT_EXT ")，并按 ref 更新 supplier（名称/默认周期/状态/关联）
+    # 5, 9. supplier 关联选择含内部空格的外协 op_type ("OT EXT")，并按 ref 更新 supplier（名称/默认周期/状态/关联）
     out_s = execute_by_ref(
         "supplier",
-        s1_pad.ref,
+        s1_spc.ref,
         "update",
         {
-            "label": "supplier-padded-v2",
-            "fields": {"default_days": 5.5, "status": "pending_review", "remark": "s1-pad-v2"},
-            "relationships": {"op_type_refs": [ot_ext_pad.ref]},
+            "label": "supplier-spaced-v2",
+            "fields": {"default_days": 5.5, "status": "pending_review", "remark": "s1-spc-v2"},
+            "relationships": {"op_type_refs": [ot_ext_spc.ref]},
         },
     )
-    assert out_s.data == {"entity_ref": s1_pad.ref, "business_code": " S1 "}
-    s1_row = dict(conn.execute("SELECT name, default_days, status, remark FROM Suppliers WHERE supplier_id=' S1 '").fetchone())
-    assert s1_row == {"name": "supplier-padded-v2", "default_days": 5.5, "status": "inactive", "remark": "s1-pad-v2"}
+    assert out_s.data == {"entity_ref": s1_spc.ref, "business_code": "S 1"}
+    s1_row = dict(conn.execute("SELECT name, default_days, status, remark FROM Suppliers WHERE supplier_id='S 1'").fetchone())
+    assert s1_row == {"name": "supplier-spaced-v2", "default_days": 5.5, "status": "inactive", "remark": "s1-spc-v2"}
     assert conn.execute(
-        "SELECT inactive_reason FROM WorkbenchSupplierProfiles WHERE supplier_id=' S1 '"
+        "SELECT inactive_reason FROM WorkbenchSupplierProfiles WHERE supplier_id='S 1'"
     ).fetchone()[0] == "pending_review"
     assert [
-        row[0] for row in conn.execute("SELECT op_type_id FROM WorkbenchSupplierOpTypes WHERE supplier_id=' S1 '")
-    ] == [" OT_EXT "]
+        row[0] for row in conn.execute("SELECT op_type_id FROM WorkbenchSupplierOpTypes WHERE supplier_id='S 1'")
+    ] == ["OT EXT"]
 
-    # 解除关联后按永久 ref 删除带首尾空格的 machine / operator / supplier / op_type（10, 11, 12, 13）
-    execute_by_ref("machine", m1_pad.ref, "update", {"relationships": {"group_ref": None, "op_type_refs": []}})
-    execute_by_ref("operator", o1_pad.ref, "update", {"relationships": {"shift_profile_ref": None, "skill_refs": []}})
-    execute_by_ref("supplier", s1_pad.ref, "update", {"relationships": {"op_type_refs": []}})
+    # 解除关联后按永久 ref 删除含内部空格的 machine / operator / supplier / op_type（10, 11, 12, 13）
+    execute_by_ref("machine", m1_spc.ref, "update", {"relationships": {"group_ref": None, "op_type_refs": []}})
+    execute_by_ref("operator", o1_spc.ref, "update", {"relationships": {"shift_profile_ref": None, "skill_refs": []}})
+    execute_by_ref("supplier", s1_spc.ref, "update", {"relationships": {"op_type_refs": []}})
 
     for kind, ref, code, table, key in (
-        ("machine", m1_pad.ref, " M1 ", "Machines", "machine_id"),
-        ("operator", o1_pad.ref, " O1 ", "Operators", "operator_id"),
-        ("supplier", s1_pad.ref, " S1 ", "Suppliers", "supplier_id"),
-        ("op_type", ot1_pad.ref, " OT1 ", "OpTypes", "op_type_id"),
-        ("op_type", ot_int_pad.ref, " OT_INT ", "OpTypes", "op_type_id"),
-        ("op_type", ot_ext_pad.ref, " OT_EXT ", "OpTypes", "op_type_id"),
+        ("machine", m1_spc.ref, "M 1", "Machines", "machine_id"),
+        ("operator", o1_spc.ref, "O 1", "Operators", "operator_id"),
+        ("supplier", s1_spc.ref, "S 1", "Suppliers", "supplier_id"),
+        ("op_type", ot1_spc.ref, "OT 1", "OpTypes", "op_type_id"),
+        ("op_type", ot_int_spc.ref, "OT INT", "OpTypes", "op_type_id"),
+        ("op_type", ot_ext_spc.ref, "OT EXT", "OpTypes", "op_type_id"),
     ):
         deleted = execute_by_ref(kind, ref, "delete", {})
         assert deleted.data == {"entity_ref": ref, "business_code": code}
@@ -333,3 +335,76 @@ def test_padded_existing_resources_can_update_select_relations_and_delete_by_ref
         assert identities.find_active(kind, code) is None
 
     assert capture_siblings() == siblings_before
+
+
+def test_supplier_op_types_change_only_when_a_complete_list_is_submitted(resource_conn):
+    """外协工种按一份完整列表改：表单不带工种、文件里工种列与现有相同或没有这一列，原工种都不动；明确提交空列表才清空。"""
+    from core.models.workbench_resource_file import column_label
+    from core.services.workbench.resource.files import WorkbenchResourceFileService
+    from tests.workbench.resource_file_support import confirm, file_bytes
+
+    conn = resource_conn
+    insert_row(conn, "WorkbenchSupplierOpTypes", {"supplier_id": "S1", "op_type_id": "EXT"})
+    conn.commit()
+    reader = WorkbenchResourceQueryService(conn, "supplier")
+
+    def op_types():
+        return [row[0] for row in conn.execute("SELECT op_type_id FROM WorkbenchSupplierOpTypes WHERE supplier_id='S1'")]
+
+    def updated(payload):
+        supplier = identity_for(conn, "supplier", "S1")
+        assert supplier is not None
+        normalized = reader.domain.normalize_input("update", payload)
+        with TransactionManager(conn).transaction():
+            preparation = reader.preparation_for("update", normalized, ref=supplier.ref)
+            checked = preparation.state("supplier", preparation.current("supplier", supplier).entity_key)
+            return reader.domain.apply_prepared(reader.domain.prepare("update", normalized, checked, preparation)).result
+
+    def imported(row, headers):
+        preview = WorkbenchResourceFileService(conn, "supplier").preview_import(
+            file_bytes([row], headers=tuple(column_label("supplier", key) for key in headers)),
+            file_format="csv", mode="upsert", category=None)
+        assert not preview.as_dict()["summary"]["rejected"], preview.as_dict()["rows"]
+        return confirm(conn, "supplier", preview)["result"]
+
+    assert updated({"fields": {"remark": "只改备注"}}) == "committed" and op_types() == ["EXT"]
+    assert imported(("S1", 7, "EXT"), ("business_code", "default_days", "op_type_codes")) == "committed"
+    assert op_types() == ["EXT"]
+    assert imported(("S1", 8), ("business_code", "default_days")) == "committed" and op_types() == ["EXT"]
+    assert conn.execute("SELECT default_days FROM Suppliers WHERE supplier_id='S1'").fetchone()[0] == 8
+    assert updated({"relationships": {"op_type_refs": []}}) == "committed" and op_types() == []
+
+
+def test_choice_catalog_changes_show_new_entries_until_candidates_reread():
+    # 目录维护只从单选的设备组、班次字段打开：回执里删掉的已选项撤选；新建项在候选重读失败期间也留在选项里，重读成功后以候选为准。
+    assert run_current_js(r"""
+const ResourceControls = h.module('ResourceControls.jsx');
+const kept = h.reference(11), removed = h.reference(12), created = h.reference(13);
+let entities = [{ ref: kept, label: '一组', status: 'active', fields: {} }, { ref: removed, label: '二组', status: 'active', fields: {} }], fail = false;
+h.serve({ 'GET /api/workbench/v1/entities/machine_group': () => fail
+  ? h.route.json(h.route.failure('storage_failure', '候选读取失败，请重试。'), 503)
+  : h.route.envelope({ entities, page: { number: 1, pages: 1, total: entities.length, size: 50 } }) });
+const chosen = [];
+let apply = null;
+const props = {
+  field: { key: 'group_ref', label: '设备组', kind: 'machine_group', catalog: true },
+  value: removed, original: { relationships: { group_ref: removed, group: { ref: removed, label: '二组' } } },
+  onChange: value => { chosen.push(value); props.value = value; choice.render({ ...props }); }, onCatalog: (_field, applyChanges) => { apply = applyChanges; }, catalogBusy: false
+};
+const choice = h.mount(ResourceControls.Choice, props);
+let tree = await choice.settle();
+const button = label => h.walk(tree).find(node => node.type === 'button' && h.text(node) === label);
+const options = () => h.text(h.walk(tree).find(node => node.type === 'select'));
+button('维护设备组').props.onClick({ currentTarget: {}, preventDefault() {} });
+fail = true;
+apply([{ ref: removed, deleted: true }, { ref: created, deleted: false, business_code: 'G-3', label: '新建三组', status: 'active', fields: { remark: null } }]);
+tree = await choice.settle();
+assert.deepStrictEqual(chosen, [''], 'The deleted chosen group is cleared');
+assert(h.text(tree).includes('候选读取失败'), 'The failed candidate reread is reported');
+assert(options().includes('新建三组') && !options().includes('二组'), 'The created group stays offered and the deleted one is gone while candidates fail: ' + options());
+fail = false; entities = [entities[0], { ref: created, label: '新建三组（已入库）', status: 'active', fields: {} }];
+button('刷新选项').props.onClick({ currentTarget: {}, preventDefault() {} });
+tree = await choice.settle();
+assert(options().includes('新建三组（已入库）') && !options().includes('二组'), 'A successful reread replaces the overlay: ' + options());
+return true;
+""")["result"] is True

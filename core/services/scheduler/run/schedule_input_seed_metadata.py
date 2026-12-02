@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
 
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.algorithm_contracts.value_domains import EXTERNAL, MERGED
@@ -9,9 +9,13 @@ from core.errors import ValidationError
 MERGED_EXECUTION_GROUP_SOURCE = "merged_execution_group"
 
 
-def _enrich_external_seed(seed: Dict[str, Any], by_id: Dict[int, OpForScheduleAlgo]) -> Dict[str, Any]:
-    op = by_id[seed["op_id"]]
-    identity = merged_external_group_identity(op)
+def _enrich_external_seed(
+    seed: Dict[str, Any],
+    groups: Mapping[int, Optional[Tuple[str, str, Optional[str]]]],
+) -> Dict[str, Any]:
+    if seed["source"] != EXTERNAL:
+        return seed
+    identity = groups[seed["op_id"]]
     if identity is None:
         return seed
     batch_id, group_id, piece = identity
@@ -22,15 +26,15 @@ def _enrich_external_seed(seed: Dict[str, Any], by_id: Dict[int, OpForScheduleAl
 
 
 def with_external_seed_metadata(
-    seed_results: List[Dict[str, Any]], *, algo_ops: List[OpForScheduleAlgo],
+    seed_results: List[Dict[str, Any]],
+    *,
+    groups: Mapping[int, Optional[Tuple[str, str, Optional[str]]]],
 ) -> List[Dict[str, Any]]:
     # All protected seeds bind to the same enriched input before their operations are filtered.
-    # 种子与算法工序都由本次输入构建给出规范编号和来源，这里直接按字段比对。
-    external_seeds = {seed["op_id"] for seed in seed_results if seed["source"] == EXTERNAL}
-    if not external_seeds:
+    # 合并外协组身份已在上游按完整 algo_ops 算过一次，这里直接复用 groups 映射。
+    if not any(seed["source"] == EXTERNAL for seed in seed_results):
         return seed_results
-    by_id = {op.id: op for op in algo_ops if op.id in external_seeds}
-    return [_enrich_external_seed(seed, by_id) if seed["op_id"] in external_seeds else seed for seed in seed_results]
+    return [_enrich_external_seed(seed, groups) for seed in seed_results]
 
 
 def merged_group_identity(
@@ -101,7 +105,7 @@ def with_merged_actual_group_seeds(seed_results, *, algo_ops, groups, actual_op_
     return result, derived, external_intervals
 
 
-def protected_interval_problem(previous, current, *, previous_group=None, current_group=None):
+def protected_interval_problem(previous, current, *, previous_group, current_group):
     """Merged members share the exact interval; ordinary dependencies follow completion."""
     if previous_group is not None and previous_group == current_group:
         if (previous["start_time"], previous["end_time"]) != (current["start_time"], current["end_time"]):

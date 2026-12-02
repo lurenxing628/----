@@ -20,13 +20,19 @@ class _StubCalendarService:
     说明：此回归用例只验证“失败阻断语义一致性”，不依赖真实工作日历逻辑。
     """
 
-    def adjust_to_working_time(self, dt: datetime, priority=None) -> datetime:  # noqa: D401
+    def adjust_to_working_time(self, dt: datetime, priority=None, operator_id=None) -> datetime:  # noqa: D401
         return dt
 
-    def add_working_hours(self, dt: datetime, hours: float, priority=None) -> datetime:
-        return dt + timedelta(hours=float(hours or 0.0))
+    def add_effective_hours(self, start: datetime, hours: float, priority=None, operator_id=None) -> datetime:
+        return start + timedelta(hours=float(hours or 0.0))
 
-    def get_efficiency(self, dt: datetime) -> float:
+    def working_hours_between(self, start: datetime, end: datetime, priority=None, operator_id=None) -> float:
+        return (end - start).total_seconds() / 3600.0
+
+    def certified_slot_window(self, dt: datetime, *, priority=None, operator_id=None):
+        return None  # certifies no constant work window, so no busy block is ever skipped
+
+    def get_efficiency(self, dt: datetime, *, operator_id=None) -> float:
         return 1.0
 
     def add_calendar_days(self, dt: datetime, days: float) -> datetime:
@@ -185,7 +191,7 @@ def test_graph_skipped_operation_blocks_its_cross_batch_successors_once() -> Non
                             setup_hours=0.0, unit_hours=hours, op_type_name="TYPE1")
 
     context = {
-        "enabled": True, "schedulable_op_ids": [10, 1, 2, 3], "fixed_op_ids": [], "score_enabled": True,
+        "schedulable_op_ids": [10, 1, 2, 3], "fixed_op_ids": [], "score_enabled": True,
         "predecessor_op_ids_by_op_id": {10: [], 1: [], 2: [10], 3: [2]},
         "successor_op_ids_by_op_id": {10: [2], 1: [], 2: [3], 3: []},
         "sort_key_by_op_id": {10: (0, 0, 10), 1: (1, 0, 1), 2: (1, 1, 2), 3: (2, 0, 3)},

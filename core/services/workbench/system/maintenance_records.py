@@ -1,7 +1,6 @@
 """Read-only file/event union; maintenance events never carry file capabilities."""
 
 import json
-from datetime import datetime
 
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.services.system.maintenance.telemetry import (
@@ -19,38 +18,32 @@ from data.repositories.workbench_system_maintenance_repo import WorkbenchSystemM
 _AUDIT_LIMIT = 500
 _JOBS = {"auto_backup_cleanup": ("cleanup", "备份清理"),
          "auto_log_cleanup": ("logs_cleanup", "操作日志清理")}
-_FILE_ACTIONS = {"download": False, "restore": False, "delete": False}
-
-
-def _journal_time(value):
-    """外部维护日志（system_journal）的 updated_at；作业状态时间走 parse_job_time。"""
-    if not isinstance(value, str):
-        return None
-    try:
-        value = value.replace(" ", "T", 1)
-        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
-        return parsed.isoformat(timespec="seconds")
-    except ValueError:
-        return None
 
 
 def _event(kind, source, identity, time, status, summary, detail):
     body = public_system_text(json.dumps(detail, ensure_ascii=False, sort_keys=True, allow_nan=False), 32768)
     return {"key": canonical_json([source, str(identity)]),
             "record_kind": kind + "_event", "type": kind, "time": time, "status": status,
-            "summary": summary, "body": body, "event_ref": str(identity), "event_source": source,
-            "file_capabilities": dict(_FILE_ACTIONS)}
+            "summary": summary, "body": body, "event_ref": str(identity), "event_source": source}
 
 
-def _restore_records(journal, records):
+_JOURNAL_ACTIONS = {
+    "restore": ("restore", "恢复 · "),
+    "create": ("backup_create", "新增备份 · "),
+    "delete": ("backup_delete", "删除备份 · "),
+}
+
+
+def _journal_records(journal, records):
+    """``records`` passed the journal's read admission; ``updated_at`` is the second-precision local ISO time the
+    journal wrote, the same form as the other events' ``time``."""
     rows = []
     for record in records:
-        if record["action"] != "restore":
-            continue
+        kind, prefix = _JOURNAL_ACTIONS[record["action"]]
         event = journal.public(record)
         filename = event["filename"] or "文件名未读取"
-        rows.append(_event("restore", "external_maintenance_journal", event["job_ref"],
-                           _journal_time(event["updated_at"]), event["state"], "恢复 · " + filename, event))
+        rows.append(_event(kind, "external_maintenance_journal", event["job_ref"],
+                           event["updated_at"], event["state"], prefix + filename, event))
     return rows
 
 
@@ -125,14 +118,14 @@ def maintenance_records(conn, backup_dir, journal, *, journal_records):
     """Caller owns the database read snapshot. Journal validation failures propagate."""
     files, issues = backup_records(backup_dir)
     rows = [{**row, "record_kind": "backup_file"} for row in files]
-    rows.extend(_restore_records(journal, journal_records))
+    rows.extend(_journal_records(journal, journal_records))
     audits, present, truncated = _cleanup_audits(conn)
     latest, latest_issues = _latest_cleanup(conn, present)
     rows.extend(audits)
     rows.extend(latest)
     sources = issues + latest_issues
     sources.append({"code": "maintenance_sources", "message":
-                    f"这里分三部分列出：备份文件的基本信息、已核对的恢复操作记录、最近 {_AUDIT_LIMIT} 条清理记录；记录里的文件现在不一定还在。"})
+                    f"这里分三部分列出：备份文件的基本信息、已核对的维护操作记录、最近 {_AUDIT_LIMIT} 条清理记录；记录里的文件现在不一定还在。"})
     if truncated:
         sources.append({"code": "cleanup_audit_window_truncated", "message": "清理记录超过本次能读的条数，这里不是完整历史。"})
     return rows, sources

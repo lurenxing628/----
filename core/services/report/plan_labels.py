@@ -1,21 +1,19 @@
 """Planned labels of one report row (``WorkbenchReportFactsRepository.plan_rows``) for screen and exports.
 
-Rows come from ``Schedule s LEFT JOIN BatchOperations bo``: ``Schedule.op_id`` is a NOT NULL foreign key
-(enforced on every connection), so ``bo.op_code`` / ``bo.op_type_name`` / ``bo.batch_id`` are present
-NOT NULL text; legacy rows may still hold blank text. Planned machine and operator are nullable.
+Rows come from ``Schedule s JOIN BatchOperations bo ON bo.id = s.op_id`` (``data/repositories/schedule_detail_query.py``):
+``batch_id`` and ``op_type_name`` come from frozen ``Schedule`` columns (preserving stored text such as ``" A "``),
+while ``op_code`` comes from the live ``BatchOperations`` row (``business_code_check``).
+Planned machine and operator are nullable.
 """
 
 from typing import Any, Dict
 
 from core.models.resource_identity import resource_display_label
+from core.services.workbench.facts.export_cells import local_time_text
 
 
-def _operation_label(row: Dict[str, Any]) -> str:
-    op_name = row["op_type_name"].strip()
-    op_code = row["op_code"].strip()
-    if op_name and op_code:
-        return f"{op_code} / {op_name}"
-    return op_name or op_code or "未命名工序"
+def operation_label(row: Dict[str, Any]) -> str:
+    return f"{row['op_code']} / {row['op_type_name']}"
 
 
 def resource_pair_label(machine_display: str, operator_display: str, *, empty_label: str) -> str:
@@ -34,9 +32,9 @@ def planned_review_labels(row: Dict[str, Any]) -> Dict[str, Any]:
     operator = resource_display_label(row["operator_id"], row["operator_name"])
     return {
         "batch_id_label": row["batch_id"],
-        "operation_label": _operation_label(row),
-        # Schedule.start_time/end_time 是 NOT NULL 的 ISO 文本，屏幕与导出用同一原文。
-        "planned_start_time_label": row["start_time"],
-        "planned_end_time_label": row["end_time"],
+        "operation_label": operation_label(row),
+        # Schedule.start_time/end_time 是 NOT NULL 的工厂本地 ISO 文本，复盘导出写成空格分隔的展示写法。
+        "planned_start_time_label": local_time_text(row["start_time"]),
+        "planned_end_time_label": local_time_text(row["end_time"]),
         "planned_resource_label": resource_pair_label(machine, operator, empty_label="未安排计划资源"),
     }

@@ -12,8 +12,9 @@ from core.models.workbench_dashboard import bounded
 from core.models.workbench_outsourcing_input import prepare_values
 from core.services.workbench.outsourcing.projection import values
 from core.services.workbench.outsourcing.service import WorkbenchOutsourcingService
+from core.services.workbench.outsourcing.source import target_supplier_issues
 
-from .external_sources import gap, subject
+from .external_sources import gap
 from .facts import source_issue
 from .projection import category
 
@@ -41,14 +42,13 @@ def _receipts(reader, now, result, facts, sources):
             issues = [source_issue("outsourcing_fact_invalid", "外协登记的时间或状态无效，请核对物流登记。")]
             result["evaluation_gaps"].append(gap(ref, "外协原登记", issues))
             continue
-        item, admitted_source = reader.entry_from_facts(
-            header, latest, now, sources=sources, projection="deferred_scoped"
-        )
-        captured[ref].update(receipt=item, admitted_source=admitted_source)
-        if item["source_state"] != "current":
-            title = subject(item["target"]["batch"]["business_code"], "外协原登记")
-            result["evaluation_gaps"].append(gap(ref, title, item["issues"]))
+        item, registered = reader.receipt_from_facts(header, latest, now, sources=sources)
+        captured[ref]["receipt"] = item
+        if registered is None:
+            result["evaluation_gaps"].append(gap(ref, item["target"]["batch"]["business_code"], item["issues"]))
             continue
+        # 处置要签票时直接用这次核对过的来源事实，不再按登记目标重新解析一遍。
+        captured[ref]["registered"] = registered
         result["current_receipt_count"] += 1
         result["awaiting_return_count"] += int(item["awaiting_return"])
         result["overdue_count"] += int(item["overdue"])
@@ -60,38 +60,30 @@ def _receipts(reader, now, result, facts, sources):
     return captured
 
 
-def _targets(result, rows, sources):
-    entries = sources.load_target_rows(rows)
-    for item in entries:
+def _targets(result, rows):
+    for row in rows:
         result["unregistered_count"] += 1
-        issues = item["issues"]
+        issues = target_supplier_issues(row)
         if not issues:
             issues = [source_issue("outsourcing_unregistered", "尚未登记外协发出或回厂信息，请补充物流登记。")]
-        title = subject(item["label"], "外协工序")
-        code = subject(item["business_code"], "")
-        if code:
-            title += "（" + code + "）"
-        detail = gap(item["operation_ref"], title, issues)
-        detail["operation"] = {"code": item["business_code"], "name": item["label"]}
+        label, business_code = row["op_type_name"], row["op_code"]
+        detail = gap(row["operation_ref"], label + "（" + business_code + "）", issues)
+        detail["operation"] = {"code": business_code, "name": label}
         result["evaluation_gaps"].append(detail)
 
 
 def load_external(conn, now):
     """Capture receipt facts once for the dashboard summary and handling projection."""
-    if not conn.in_transaction:
-        raise RuntimeError("External dashboard reads require a caller-owned snapshot")
     reader = WorkbenchOutsourcingService(conn)
     result = summary()
     receipt_facts = reader.capture_receipts()
     target_rows = reader.sources.unregistered_operation_rows()
-    source_targets = [rows["header"]["target"] for rows in receipt_facts.values()]
-    source_targets.extend(reader.sources.target_from_row(row) for row in target_rows)
-    sources = reader.sources.capture(
-        source_targets,
-        revision=reader.sources.repo.plan_identity_revision(),
-    )
-    captured = _receipts(reader, now, result, receipt_facts, sources)
-    _targets(result, target_rows, sources)
+    if receipt_facts:
+        sources = reader.sources.capture([rows["header"]["target"] for rows in receipt_facts.values()])
+        captured = _receipts(reader, now, result, receipt_facts, sources)
+    else:
+        captured = {}
+    _targets(result, target_rows)
     gaps = bounded(result["evaluation_gaps"])
     result["unknown_count"] = len(gaps)
     result["source_gap_count"] = sum(item["code"] != "outsourcing_unregistered" for item in gaps)
@@ -104,17 +96,12 @@ def load_external(conn, now):
 
 def load_external_item(conn, now, outsourcing_ref):
     """Capture a single receipt's facts and source closure without scanning unregistered targets."""
-    if not conn.in_transaction:
-        raise RuntimeError("External dashboard reads require a caller-owned snapshot")
     reader = WorkbenchOutsourcingService(conn)
     result = summary()
     raw = reader.repo.receipt_facts([outsourcing_ref])[outsourcing_ref]
     header = reader.header_from_row(raw["header"])
     receipt_facts = {outsourcing_ref: {"header": header, "latest": raw["latest"]}}
-    sources = reader.sources.capture(
-        [header["target"]],
-        revision=reader.sources.repo.plan_identity_revision(),
-    )
+    sources = reader.sources.capture([header["target"]])
     captured = _receipts(reader, now, result, receipt_facts, sources)
     gap_row = result["evaluation_gaps"][0] if result["evaluation_gaps"] else None
     return captured[outsourcing_ref], gap_row

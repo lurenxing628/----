@@ -106,12 +106,9 @@ def test_permission_replacement_reuses_capture_and_rejects_stale_before_writing(
         machine = identity_for(conn, "machine", code)
         assert machine is not None
         desired.append({"machine_ref": machine.ref, "skill_level": skill, "is_primary": primary})
-    reader = WorkbenchResourceQueryService(conn, "operator")
     service = WorkbenchOperatorMachinePermissions(conn)
-    with reader.read_snapshot() as scope:
-        preparation = scope.table_preparation()
-        preparation.state("operator", "O1")
-        preview = service.preview(ref, desired, preparation=preparation)
+    with service.reader.read_snapshot():
+        preview = service.preview(ref, desired)
     written = _writes(monkeypatch)
     sql = []
     conn.set_trace_callback(sql.append)
@@ -123,6 +120,9 @@ def test_permission_replacement_reuses_capture_and_rejects_stale_before_writing(
     assert Counter(written) == Counter([("O1", "M1", "remove"), ("O1", "M2", "update"), ("O1", "M3", "add")])
     assert sum(statement.startswith("SELECT * FROM OperatorMachine WHERE operator_id IN") for statement in sql) == 1
     assert not any(statement == "SELECT * FROM OperatorMachine ORDER BY operator_id,machine_id" for statement in sql)
+    # 所选设备只按永久编号捕获身份与关联资料，不当写入主体去读机组成员和设备能力。
+    assert not any("FROM WorkbenchMachineGroupMembers" in statement or "FROM MachineOpTypes" in statement
+                   for statement in sql), sql
 
     with service.reader.read_snapshot():
         preview = service.preview(ref, desired)
@@ -155,8 +155,10 @@ def test_relation_import_writes_each_changed_row_once_and_keeps_untouched_rows(r
     conn.set_trace_callback(None)
     assert _rows(conn) == [("M1", "expert", "yes"), ("M2", "expert", "no"), ("M3", "normal", "yes")]
     assert Counter(written) == Counter([("O1", "M2", "update"), ("O1", "M3", "add")])
-    assert sum(statement.startswith("SELECT * FROM OperatorMachine WHERE operator_id IN") for statement in sql) == 1
-    assert not any(statement == "SELECT * FROM OperatorMachine ORDER BY operator_id,machine_id" for statement in sql)
+    # 确认时按文件涉及的人一次取回其全部授权，行分类、关联数和写入共用这一份，不读整表。
+    link_reads = [statement for statement in sql
+                  if statement.lstrip().startswith("SELECT") and "FROM OperatorMachine" in statement]
+    assert len(link_reads) == 1 and "WHERE operator_id IN" in link_reads[0], link_reads
 
     conn.execute("UPDATE OperatorMachine SET skill_level='beginner',is_primary='no' WHERE machine_id='M2'")
     conn.commit()
@@ -323,15 +325,31 @@ def test_permission_routes_accept_existing_write_context_and_replay_receipt(reso
     identity = identity_for(conn, "operator")
     assert identity is not None
     with app.app_context(), TransactionManager(conn).transaction():
-        state = WorkbenchResourceQueryService(conn, "operator").current_with_identity(identity)
+        _, state = WorkbenchResourceQueryService(conn, "operator").record_state(identity.ref)
         context = issue_write_context(identity.ref, ["operator.update"], state)
     path = "/api/workbench/v1/entities/operator/" + identity.ref + "/machine-permissions/"
     client = app.test_client()
     machine = identity_for(conn, "machine", "M2")
     assert machine is not None
-    response = client.post(path + "preview", json={"write_token": context["write_token"], "machine_permissions": [
-        {"machine_ref": machine.ref, "skill_level": "expert", "is_primary": "yes"}]})
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        bad_resp = client.post(path + "preview", json={"write_token": context["write_token"], "machine_permissions": "bad"})
+    finally:
+        conn.set_trace_callback(None)
+    assert bad_resp.status_code == 422 and statements == []
+
+    statements.clear()
+    conn.set_trace_callback(statements.append)
+    try:
+        response = client.post(path + "preview", json={"write_token": context["write_token"], "machine_permissions": [
+            {"machine_ref": machine.ref, "skill_level": "expert", "is_primary": "yes"}]})
+    finally:
+        conn.set_trace_callback(None)
     assert response.status_code == 200, response.get_json()
+    # The preview issues no read snapshot, so it never reads the resource source revisions.
+    assert response.get_json()["meta"]["snapshot_ref"] is None
+    assert not any("WorkbenchSourceRevisions" in sql for sql in statements), statements
     preview = response.get_json()["data"]
     body = {"request_key": "operator-permission-0001", "write_token": preview["write_context"]["write_token"],
             "input": {"preview_ref": preview["preview_ref"]}}
@@ -349,53 +367,299 @@ def test_permission_routes_accept_existing_write_context_and_replay_receipt(reso
     assert response.status_code == 200 and response.get_json()["replayed"] is True
 
 
-def test_permission_replacement_preserves_whitespace_operator_and_machine_identities(resource_conn):
+def test_permission_replacement_preserves_internal_whitespace_operator_and_machine_identities(resource_conn):
     conn = resource_conn
-    insert_row(conn, "Operators", {"operator_id": " O1 ", "name": "Padded Operator"})
-    insert_row(conn, "Machines", {"machine_id": " M1 ", "name": "Padded Machine"})
-    insert_row(conn, "MachineOpTypes", {"machine_id": " M1 ", "op_type_id": "OT1"})
+    insert_row(conn, "Operators", {"operator_id": "O 1", "name": "Spaced Operator"})
+    insert_row(conn, "Machines", {"machine_id": "M 1", "name": "Spaced Machine"})
+    insert_row(conn, "MachineOpTypes", {"machine_id": "M 1", "op_type_id": "OT1"})
     conn.commit()
-    padded_operator = identity_for(conn, "operator", " O1 ")
-    padded_machine = identity_for(conn, "machine", " M1 ")
-    assert padded_operator is not None and padded_operator.entity_key == " O1 "
-    assert padded_machine is not None and padded_machine.entity_key == " M1 "
+    spaced_operator = identity_for(conn, "operator", "O 1")
+    spaced_machine = identity_for(conn, "machine", "M 1")
+    assert spaced_operator is not None and spaced_operator.entity_key == "O 1"
+    assert spaced_machine is not None and spaced_machine.entity_key == "M 1"
     assert _rows(conn) == [("M1", "expert", "yes")]
 
-    def padded_rows():
+    def spaced_rows():
         return [tuple(row) for row in conn.execute(
-            "SELECT operator_id,machine_id,skill_level,is_primary FROM OperatorMachine WHERE operator_id=' O1 '")]
+            "SELECT operator_id,machine_id,skill_level,is_primary FROM OperatorMachine WHERE operator_id='O 1'")]
 
     service = WorkbenchOperatorMachinePermissions(conn)
 
     preview = service.preview(
-        padded_operator.ref,
-        [{"machine_ref": padded_machine.ref, "skill_level": "beginner", "is_primary": "no"}],
+        spaced_operator.ref,
+        [{"machine_ref": spaced_machine.ref, "skill_level": "beginner", "is_primary": "no"}],
     )
     row = preview.as_dict()["rows"][0]
-    assert row["result"] == "new" and row["business_code"] == " M1 "
+    assert row["result"] == "new" and row["business_code"] == "M 1"
     with TransactionManager(conn).transaction():
         outcome = service.confirm(preview)
-    assert outcome.result == "committed" and outcome.data["business_code"] == " O1 "
-    assert padded_rows() == [(" O1 ", " M1 ", "beginner", "no")]
+    assert outcome.result == "committed" and outcome.data["business_code"] == "O 1"
+    assert spaced_rows() == [("O 1", "M 1", "beginner", "no")]
     assert _rows(conn) == [("M1", "expert", "yes")]
 
     preview = service.preview(
-        padded_operator.ref,
-        [{"machine_ref": padded_machine.ref, "skill_level": "expert", "is_primary": "yes"}],
+        spaced_operator.ref,
+        [{"machine_ref": spaced_machine.ref, "skill_level": "expert", "is_primary": "yes"}],
     )
     row = preview.as_dict()["rows"][0]
-    assert row["result"] == "update" and row["business_code"] == " M1 "
+    assert row["result"] == "update" and row["business_code"] == "M 1"
     with TransactionManager(conn).transaction():
         outcome = service.confirm(preview)
-    assert outcome.result == "committed" and outcome.data["business_code"] == " O1 "
-    assert padded_rows() == [(" O1 ", " M1 ", "expert", "yes")]
+    assert outcome.result == "committed" and outcome.data["business_code"] == "O 1"
+    assert spaced_rows() == [("O 1", "M 1", "expert", "yes")]
     assert _rows(conn) == [("M1", "expert", "yes")]
 
-    preview = service.preview(padded_operator.ref, [])
+    preview = service.preview(spaced_operator.ref, [])
     row = preview.as_dict()["rows"][0]
-    assert row["result"] == "delete" and row["business_code"] == " M1 "
+    assert row["result"] == "delete" and row["business_code"] == "M 1"
     with TransactionManager(conn).transaction():
         outcome = service.confirm(preview)
-    assert outcome.result == "committed" and outcome.data["business_code"] == " O1 "
-    assert padded_rows() == []
+    assert outcome.result == "committed" and outcome.data["business_code"] == "O 1"
+    assert spaced_rows() == []
     assert _rows(conn) == [("M1", "expert", "yes")]
+
+
+def test_permission_confirm_ignores_other_operator_links_on_same_machine_but_rejects_rename_or_delete(resource_conn):
+    """B3-m07：O1 对 M1 预检后，给 O2 新增 M1 授权不令 O1 预检票过期（200 committed）；M1 改名或被删则仍报 409 stale_write。"""
+    conn = resource_conn
+    _machines(conn)
+    insert_row(conn, "Operators", {"operator_id": "O2", "name": "Operator Two"})
+    conn.commit()
+
+    app = Flask(__name__)
+    install_wall_clock(app, datetime.now)
+    app.config.update(TESTING=True, SECRET_KEY="operator-permission-m07-fixture")
+    bp = Blueprint("operator_permissions_m07", __name__)
+    register_operator_machine_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def isolated_connection():
+        g.db = conn
+
+    client = app.test_client()
+    o1 = identity_for(conn, "operator", "O1")
+    o2 = identity_for(conn, "operator", "O2")
+    m1 = identity_for(conn, "machine", "M1")
+    m3 = identity_for(conn, "machine", "M3")
+    assert o1 is not None and o2 is not None and m1 is not None and m3 is not None
+
+    def make_preview(operator_identity, permissions):
+        with app.app_context(), TransactionManager(conn).transaction():
+            _, state = WorkbenchResourceQueryService(conn, "operator").record_state(operator_identity.ref)
+            ctx = issue_write_context(operator_identity.ref, ["operator.update"], state)
+        resp = client.post(
+            f"/api/workbench/v1/entities/operator/{operator_identity.ref}/machine-permissions/preview",
+            json={"write_token": ctx["write_token"], "machine_permissions": permissions},
+        )
+        assert resp.status_code == 200, resp.get_json()
+        return resp.get_json()["data"]
+
+    # 1) O1 对 M1 预检 -> O2 新增 M1 授权提交 -> O1 原预检票确认正常 200 committed。
+    o1_preview = make_preview(o1, [{"machine_ref": m1.ref, "skill_level": "normal", "is_primary": "no"}])
+    o2_preview = make_preview(o2, [{"machine_ref": m1.ref, "skill_level": "beginner", "is_primary": "no"}])
+    o2_confirm = client.post(
+        f"/api/workbench/v1/entities/operator/{o2.ref}/machine-permissions/confirm",
+        json={
+            "request_key": "m07-o2-add-m1-0001",
+            "write_token": o2_preview["write_context"]["write_token"],
+            "input": {"preview_ref": o2_preview["preview_ref"]},
+        },
+    )
+    assert o2_confirm.status_code == 200 and o2_confirm.get_json()["result"] == "committed"
+
+    o1_confirm = client.post(
+        f"/api/workbench/v1/entities/operator/{o1.ref}/machine-permissions/confirm",
+        json={
+            "request_key": "m07-o1-confirm-m1-0001",
+            "write_token": o1_preview["write_context"]["write_token"],
+            "input": {"preview_ref": o1_preview["preview_ref"]},
+        },
+    )
+    assert o1_confirm.status_code == 200 and o1_confirm.get_json()["result"] == "committed", o1_confirm.get_json()
+    assert _rows(conn) == [("M1", "normal", "no")]
+
+    # 2) M1 改名 -> O1 预检票确认报 409 stale_write。
+    rename_preview = make_preview(o1, [{"machine_ref": m1.ref, "skill_level": "expert", "is_primary": "yes"}])
+    conn.execute("UPDATE Machines SET name='M1 Renamed' WHERE machine_id='M1'")
+    conn.commit()
+    rename_confirm = client.post(
+        f"/api/workbench/v1/entities/operator/{o1.ref}/machine-permissions/confirm",
+        json={
+            "request_key": "m07-o1-rename-m1-0001",
+            "write_token": rename_preview["write_context"]["write_token"],
+            "input": {"preview_ref": rename_preview["preview_ref"]},
+        },
+    )
+    assert rename_confirm.status_code == 409 and rename_confirm.get_json()["error"]["code"] == "stale_write"
+
+    # 3) M3 被删除 -> O1 预检票确认报 409 stale_write。
+    delete_preview = make_preview(o1, [{"machine_ref": m3.ref, "skill_level": "normal", "is_primary": "yes"}])
+    conn.execute("DELETE FROM MachineOpTypes WHERE machine_id='M3'")
+    conn.execute("DELETE FROM Machines WHERE machine_id='M3'")
+    conn.commit()
+    delete_confirm = client.post(
+        f"/api/workbench/v1/entities/operator/{o1.ref}/machine-permissions/confirm",
+        json={
+            "request_key": "m07-o1-delete-m3-0001",
+            "write_token": delete_preview["write_context"]["write_token"],
+            "input": {"preview_ref": delete_preview["preview_ref"]},
+        },
+    )
+    assert delete_confirm.status_code == 409 and delete_confirm.get_json()["error"]["code"] == "stale_write"
+
+
+def test_permission_tickets_survive_authorized_machine_remark_but_not_rename_or_own_link_change(resource_conn):
+    """人员详情票、授权预检票只签授权设备的永久身份、名称和停用状态：已授权设备只改备注并提交，
+    旧详情票再预检、旧预检票再确认都通过；设备改名、本人授权被别人改了，两段都过期；改名后回滚仍通过。"""
+    conn = resource_conn
+    _machines(conn)
+    app = Flask(__name__)
+    install_wall_clock(app, datetime.now)
+    app.config.update(TESTING=True, SECRET_KEY="operator-permission-related-fixture")
+    bp = Blueprint("operator_permissions_related", __name__)
+    register_resource_routes(bp)
+    register_operator_machine_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def isolated_connection():
+        g.db = conn
+
+    client = app.test_client()
+    o1, m1, m2 = (identity_for(conn, kind, code) for kind, code in (("operator", "O1"), ("machine", "M1"), ("machine", "M2")))
+    assert o1 is not None and m1 is not None and m2 is not None
+    path = "/api/workbench/v1/entities/operator/" + o1.ref
+    both = [{"machine_ref": m1.ref, "skill_level": "expert", "is_primary": "yes"},
+            {"machine_ref": m2.ref, "skill_level": "normal", "is_primary": "no"}]
+    only_m1 = both[:1]
+
+    def previewed(token, permissions):
+        return client.post(path + "/machine-permissions/preview",
+                           json={"write_token": token, "machine_permissions": permissions})
+
+    def opened(permissions):
+        detail = client.get(path)
+        assert detail.status_code == 200, detail.get_json()
+        token = detail.get_json()["data"]["write_context"]["write_token"]
+        response = previewed(token, permissions)
+        assert response.status_code == 200, response.get_json()
+        return token, response.get_json()["data"]
+
+    def confirmed(preview, key):
+        return client.post(path + "/machine-permissions/confirm", json={
+            "request_key": key, "write_token": preview["write_context"]["write_token"],
+            "input": {"preview_ref": preview["preview_ref"]}})
+
+    def stale(response):
+        return response.status_code == 409 and response.get_json()["error"]["code"] == "stale_write"
+
+    # 1) 已授权的 M1 只改备注并提交：两段旧票都通过。
+    token, preview = opened(both)
+    conn.execute("UPDATE Machines SET remark='只改备注' WHERE machine_id='M1'")
+    conn.commit()
+    assert previewed(token, both).status_code == 200
+    response = confirmed(preview, "related-remark-confirm-0001")
+    assert response.status_code == 200 and response.get_json()["result"] == "committed", response.get_json()
+    assert _rows(conn) == [("M1", "expert", "yes"), ("M2", "normal", "no")]
+
+    # 2) 已授权的 M2 改名：确认行显示的名称变了，两段旧票都过期。
+    token, preview = opened(only_m1)
+    conn.execute("UPDATE Machines SET name='M2 改名' WHERE machine_id='M2'")
+    conn.commit()
+    assert stale(previewed(token, only_m1))
+    assert stale(confirmed(preview, "related-rename-confirm-0001"))
+
+    # 3) 本人的授权被别人改了：全量替换不能盖掉它，两段旧票都过期。
+    token, preview = opened(only_m1)
+    conn.execute("UPDATE OperatorMachine SET skill_level='beginner' WHERE operator_id='O1' AND machine_id='M2'")
+    conn.commit()
+    assert stale(previewed(token, only_m1))
+    assert stale(confirmed(preview, "related-own-link-confirm-0001"))
+    assert _rows(conn) == [("M1", "expert", "yes"), ("M2", "beginner", "no")]
+
+    # 4) 改名没提交就回滚：两段旧票都通过。
+    token, preview = opened(only_m1)
+    conn.execute("UPDATE Machines SET name='临时改名' WHERE machine_id='M1'")
+    conn.rollback()
+    assert previewed(token, only_m1).status_code == 200
+    response = confirmed(preview, "related-rollback-confirm-0001")
+    assert response.status_code == 200 and response.get_json()["result"] == "committed", response.get_json()
+    assert _rows(conn) == [("M1", "expert", "yes")]
+
+
+def test_newly_selected_machine_signs_the_same_related_fact_in_form_and_file_previews(resource_conn):
+    """新选设备与已授权设备签同一份关联资料：O1 已有 M1，表单和关联文件都预检新增 M2。M2 只改备注，两份预检照样能确认；
+    M2 经设备维护命令改成停机，两份预检都过期，库里不会多出 O1→M2。"""
+    conn = resource_conn
+    _machines(conn)
+    app = Flask(__name__)
+    install_wall_clock(app, datetime.now)
+    app.config.update(TESTING=True, SECRET_KEY="operator-permission-new-machine-fixture",
+                      EXCEL_MAX_UPLOAD_BYTES=Config.EXCEL_MAX_UPLOAD_BYTES)
+    bp = Blueprint("operator_permissions_new_machine", __name__)
+    register_resource_routes(bp)
+    register_operator_machine_routes(bp)
+    register_relation_file_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def isolated_connection():
+        g.db = conn
+
+    client = app.test_client()
+    o1, m1, m2 = (identity_for(conn, kind, code) for kind, code in (("operator", "O1"), ("machine", "M1"), ("machine", "M2")))
+    assert o1 is not None and m1 is not None and m2 is not None
+    entities = "/api/workbench/v1/entities/"
+    form_path = entities + "operator/" + o1.ref + "/machine-permissions/"
+    file_path = "/api/workbench/v1/relation-files/operator_machine/"
+    permissions = [{"machine_ref": m1.ref, "skill_level": "expert", "is_primary": "yes"},
+                   {"machine_ref": m2.ref, "skill_level": "normal", "is_primary": "no"}]
+    content = file_bytes([("O1", "M2", "普通", "否")], headers=("工号", "设备编号", "技能等级", "主操设备"))
+
+    def form_preview():
+        detail = client.get(entities + "operator/" + o1.ref)
+        assert detail.status_code == 200, detail.get_json()
+        response = client.post(form_path + "preview", json={
+            "write_token": detail.get_json()["data"]["write_context"]["write_token"], "machine_permissions": permissions})
+        assert response.status_code == 200, response.get_json()
+        return response.get_json()["data"]
+
+    def file_preview():
+        response = client.post(file_path + "preview", content_type="multipart/form-data",
+                               data={"file": (BytesIO(content), "relation.csv"), "format": "csv", "mode": "upsert"})
+        assert response.status_code == 200, response.get_json()
+        return response.get_json()["data"]
+
+    def confirmed(path, preview, key):
+        return client.post(path + "confirm", json={
+            "request_key": key, "write_token": preview["write_context"]["write_token"],
+            "input": {"preview_ref": preview["preview_ref"]}})
+
+    def drop_new_link():
+        conn.execute("DELETE FROM OperatorMachine WHERE operator_id='O1' AND machine_id='M2'")
+        conn.commit()
+
+    # 1) 新选的 M2 只改备注：备注不进关联资料，两份预检都照常确认。
+    for path, preview, key in ((form_path, form_preview(), "new-machine-remark-form-0001"),
+                               (file_path, file_preview(), "new-machine-remark-file-0001")):
+        conn.execute("UPDATE Machines SET remark=? WHERE machine_id='M2'", (key,))
+        conn.commit()
+        response = confirmed(path, preview, key)
+        assert response.status_code == 200 and response.get_json()["result"] == "committed", response.get_json()
+        assert _rows(conn) == [("M1", "expert", "yes"), ("M2", "normal", "no")]
+        drop_new_link()
+
+    # 2) 预检后 M2 经设备维护命令改成停机：表单与文件的预检都过期，什么也没写。
+    form, upload = form_preview(), file_preview()
+    machine_context = client.get(entities + "machine/" + m2.ref).get_json()["data"]["write_context"]
+    maintained = client.post(entities + "machine/" + m2.ref + "/update", json={
+        "request_key": "new-machine-maintain-0001", "write_token": machine_context["write_token"],
+        "input": {"fields": {"status": "maintain"}}})
+    assert maintained.status_code == 200 and maintained.get_json()["result"] == "committed", maintained.get_json()
+    for path, preview, key in ((form_path, form, "new-machine-stale-form-0001"),
+                               (file_path, upload, "new-machine-stale-file-0001")):
+        response = confirmed(path, preview, key)
+        assert response.status_code == 409 and response.get_json()["error"]["code"] == "stale_write", response.get_json()
+    assert _rows(conn) == [("M1", "expert", "yes")]
+    assert conn.execute("SELECT status FROM Machines WHERE machine_id='M2'").fetchone()[0] == "maintain"

@@ -38,7 +38,7 @@ def _evaluate_multi_start_candidate(
     dispatch_mode: str,
     dispatch_rule: str,
     objective_name: str,
-    graph_ready_context: Optional[Any],
+    graph_enabled: bool,
     decode_session: SharedDecodeSession,
 ) -> Dict[str, Any]:
     decoded = decode_and_metrics(
@@ -48,9 +48,10 @@ def _evaluate_multi_start_candidate(
         batch_order_override=order,
         dispatch_mode=dispatch_mode,
         dispatch_rule=dispatch_rule,
-        graph_enabled=graph_ready_context is not None,
-        graph_score_enabled=bool(graph_ready_context and graph_ready_context.get("score_enabled")),
-        graph_priority_key_by_op_id=(graph_ready_context or {}).get("graph_priority_key_by_op_id"),
+        # A piece run constructs over its real DAG; construction never scores (graph-ready candidates bring keys).
+        graph_enabled=graph_enabled,
+        graph_score_enabled=False,
+        graph_priority_key_by_op_id=None,
         resource_pair_rank={},
     )
     candidate = {
@@ -66,7 +67,7 @@ def _evaluate_multi_start_candidate(
         "decoded_batch_order": decoded.decoded_batch_order,
         "metrics": decoded.metrics,
         "score": (float(decoded.summary.failed_ops),) + objective_score(objective_name, decoded.metrics),
-        "algo_stats": decoded.algo_stats,
+        "fallback_counts": decoded.fallback_counts,
         "resource_pair_rank": {},
     }
     candidate["archive_ref"] = decoded.archive_ref()
@@ -123,7 +124,7 @@ class MultiStartStage(SearchStage):
         self, *, keys: List[str], dispatch_modes: List[str], dispatch_rule_cfg: str,
         valid_dispatch_rules: List[str], cfg: ScheduleConfigSnapshot, objective_name: str,
         build_order: Callable[[SortStrategy, Optional[WeightedParams]], Tuple[str, ...]],
-        graph_ready_context: Optional[Any],
+        graph_enabled: bool,
         search_report_state: OptimizationSearchReportState,
         state: OptimizerSearchState,
         decode_session: SharedDecodeSession,
@@ -135,7 +136,7 @@ class MultiStartStage(SearchStage):
         self.decode_session = decode_session
         self.evaluate = partial(
             _evaluate_multi_start_candidate, objective_name=objective_name,
-            graph_ready_context=graph_ready_context, decode_session=decode_session,
+            graph_enabled=graph_enabled, decode_session=decode_session,
         )
         rules_by_mode = {
             dm: _dispatch_rules_for_mode(dm, dispatch_rule_cfg, valid_dispatch_rules)

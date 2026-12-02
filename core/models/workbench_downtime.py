@@ -5,24 +5,23 @@
 准入，读侧都直接用 ``us_to_datetime`` 换算。
 """
 
-import re
 from datetime import datetime
 
 from core.models.enums import MACHINE_DOWNTIME_REASON_VALUES
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_plan_scope import parse_local_time
 from core.shared.key_sets import keys_conform
 from core.shared.local_datetime import datetime_to_us
 from core.shared.refs import is_ref
-from core.shared.stored_dates import stored_local_iso_datetime
 
 
 def _time(value) -> datetime:
-    if type(value) is not str or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2})?", value) is None:
-        raise WorkbenchCommandRejected("invalid_input", "停机起止须填写年月日和时分。", 422)
-    parsed = stored_local_iso_datetime(value, allow_space=True, allow_minutes_only=True)
-    if parsed is None:
-        raise WorkbenchCommandRejected("invalid_input", "停机日期或时刻不存在，请核对。", 422)
-    return parsed
+    return parse_local_time(
+        value,
+        status=422,
+        format_message="停机起止时间格式不对，请按 2026-09-13T08:30:00 这样填写。",
+        nonexistent_message="停机日期或时刻不存在，请核对。",
+    )
 
 
 def normalize_downtime(action, value):

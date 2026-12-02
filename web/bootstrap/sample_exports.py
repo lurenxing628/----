@@ -5,8 +5,8 @@ import io
 import json
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import urlopen
 
+from .launcher_network import urlopen_local
 from .sample_constraint_checks import require
 from .sample_http import SampleAPIError
 
@@ -57,7 +57,7 @@ def _read_export_rows(content, fmt):
 def _download(client, path, fmt, document, folder, name):
     client.request_count += 1
     try:
-        response = urlopen(client.base_url + path, timeout=client.timeout)
+        response = urlopen_local(client.base_url + path, timeout=client.timeout)
     except HTTPError as exc:
         body = json.loads(exc.read().decode("utf-8"))
         raise SampleAPIError(path, exc.code, body) from exc

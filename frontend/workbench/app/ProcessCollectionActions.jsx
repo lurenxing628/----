@@ -1,37 +1,64 @@
 import React from './shared/runtime/react.js';
-import P from './ProcessContract.js';
 import A from './ProcessActionContract.js';
-import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
-import { useQuery } from './shared/session/query.js';
+import { useSnapshotTicket } from './shared/session/query.js';
+import { useGuardedRun, usePublishedPreview } from './shared/session/preview-session.js';
 import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import ProcessActionPreview from './ProcessActionPreview.jsx';
 import { Feedback } from './ResourceForms.jsx';
 
-function ProcessCollectionActions({ request, onClose, onCommitted, onOpen, disabled = false }) {
-  const [original] = React.useState(() => ({ ...request, scope: A.scope(request.scope) }));
+// basis 是新增零件依据的持有者（ProcessWorkspace 的列表读取），base 是新增草稿依据的那次列表读取（开窗时取现值）。
+// 新增窗刷新成功即向 basis 发布，现值与 base 不同就是待核对；批量删除只用自己的预检，不碰 basis。
+function ProcessCollectionActions({ request, command, basis, onClose, onCommitted, onOpen, disabled = false }) {
+  const [base, setBase] = React.useState(() => basis.current);
   const [draft, setDraft] = React.useState({ business_code: '', label: '', route_raw: '', remark: '' });
-  const [error, setError] = React.useState(null), [discard, setDiscard] = React.useState(false), [job, setJob] = React.useState(null);
-  const [ack, setAck] = React.useState(false), [now, setNow] = React.useState(Date.now()), [opening, setOpening] = React.useState(false);
-  const [context, setContext] = React.useState(original), [review, setReview] = React.useState(null), [reading, setReading] = React.useState(false);
-  const command = S.useCommand(APSProcessAPI), notified = React.useRef(null), controller = React.useRef(null), formId = React.useId();
-  const create = original.mode === 'create', recovery = original.recovery === true;
-  let saved = null, receiptError = null;
-  if (command.phase === 'done') { try { saved = A.receipt(command.result, command.intent, !create && !recovery ? original.refs : undefined); } catch (failure) { receiptError = failure; } }
-  const visible = receiptError ? { ...command, phase: 'pending', locked: true, error: receiptError } : command;
-  const done = !!saved, dirty = !done && Object.values(draft).some(value => value !== ''), locked = visible.locked || opening || reading;
-  const preview = useQuery(async signal => A.deletePreview(await APSProcessAPI.bulkPreview(job.body, signal), original), [job], { enabled: !!job });
-  const result = preview.result, data = result && result.data;
+  const [error, setError] = React.useState(null), [discard, setDiscard] = React.useState(false);
+  const [ackedPreview, setAckedPreview] = React.useState(null), [now, setNow] = React.useState(Date.now()), [opening, setOpening] = React.useState(false);
+  const notified = React.useRef(null), controller = React.useRef(null), formId = React.useId();
+  const guardId = 'process-collection-' + React.useId();
+  const create = request.mode === 'create';
+  // 只有批量删除发布预检：确认删除送出预检签出的写票。新增零件直接消费列表的 create_context。
+  const preview = usePublishedPreview({
+    intent: command,
+    guardOwner: guardId,
+    getSubject: () => request,
+    tokenOf: value => value.data.write_context.write_token
+  });
+  const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => request });
+  const refreshSnapshot = React.useCallback(async signal => {
+    const scope = { ...request.scope, page: 1, size: request.page_size, snapshot_ref: undefined };
+    const value = await APSProcessAPI.list('part', scope, signal);
+    return value.meta.snapshot_ref;
+  }, [request]);
+  const ticket = useSnapshotTicket(request.snapshot_ref, refreshSnapshot);
+  const done = command.phase === 'done';
+  const saved = done ? command.result.data : null;
+  const result = preview.value, data = result && result.data;
+  // “已核对全部明细”只属于勾选时的那份预检：预检撤下或换新，勾选随之失效。
+  const ack = result !== null && ackedPreview === result;
+  // 保存成功后父列表随即重读，现值会暂空；回执窗不再核对，也不读现值。
+  const review = create && !done && basis.current !== base;
+  const dirty = !done && (create
+    ? Object.values(draft).some(value => value !== '') || command.busy || Boolean(command.unconfirmed)
+    : preview.loading || Boolean(result) || ack || command.busy || Boolean(command.unconfirmed));
+  const locked = command.busy || opening || reread.loading, editLocked = disabled || locked || Boolean(command.unconfirmed);
+  const runPreview = signal => ticket.withFresh(snap => {
+    const body = A.deleteBody({ ...request, snapshot_ref: snap });
+    return APSProcessAPI.bulkPreview(body, signal);
+  }, { isAlive: () => !signal.aborted, signal });
   React.useEffect(() => () => { if (controller.current) controller.current.abort(); }, []);
-  WorkbenchGuards.useDirtyGuard({ dirty, locked: visible.locked,
-    message: create ? '新增零件的图号、名称或路线填写尚未保存。' : '上次操作的结果还没查到，先不要离开。' });
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty, message: create ? '新增零件的图号、名称或路线填写尚未保存。' : '批量删除预检或确认尚未完成，离开会放弃当前确认。' });
   React.useEffect(() => {
     if (!done || notified.current === command.result.receipt_ref) return;
     notified.current = command.result.receipt_ref;
     onCommitted(command.result);
   }, [done, command.result, onCommitted]);
+  // 确认删除被判过期：列表读快照票也已作废，下次预检先续票。
+  React.useEffect(() => {
+    if (command.stale) ticket.markStale();
+  }, [command.stale, ticket]);
   React.useEffect(() => {
     if (!data) return undefined;
     const timer = setTimeout(() => setNow(Date.now()), Math.max(0, Date.parse(data.expires_at) - Date.now() + 1));
@@ -39,73 +66,99 @@ function ProcessCollectionActions({ request, onClose, onCommitted, onOpen, disab
   }, [data]);
   function close(force = false) {
     if (locked) return;
-    if (dirty && !force) { setDiscard(true); return; }
-    if (command.reset()) onClose();
+    const confirmed = force === true || (force && force.guardConfirmed === true && force.guardOwner === guardOwner);
+    if (dirty && !confirmed) { setDiscard(true); return; }
+    preview.cancel();
+    if (command.unconfirmed) command.abandon();
+    else if (!command.reset()) return;
+    onClose();
   }
-  function preflight() {
-    if (disabled || locked || done || recovery || !command.reset()) return;
-    setError(null); setAck(false);
-    try { const body = A.deleteBody(original); setJob({ body }); setNow(Date.now()); }
-    catch (failure) { setError(failure); }
+  async function preflight() {
+    if (disabled || locked || done || preview.loading) return;
+    await preview.run(
+      signal => {
+        setError(null);
+        return runPreview(signal);
+      },
+      {
+        onCommit: () => setNow(Date.now())
+      }
+    );
   }
   async function readCurrent() {
-    if (locked || done || controller.current) return;
-    const abort = new AbortController(); controller.current = abort; setReading(true); setError(null);
-    try {
-      const scope = { ...original.scope, page: 1, size: original.page_size || 20 };
-      const value = P.list(await APSProcessAPI.list('part', scope, abort.signal), scope);
-      if (!abort.signal.aborted) setReview({ ...context, create_context: value.data.create_context, source: value.meta.source });
-    } catch (failure) { if (!abort.signal.aborted) setError(failure); }
-    finally { if (controller.current === abort) { controller.current = null; if (!abort.signal.aborted) setReading(false); } }
+    if (locked || done) return;
+    await reread.run(
+      signal => {
+        setError(null);
+        return APSProcessAPI.list('part', { ...request.scope, page: 1, size: request.page_size }, signal);
+      },
+      {
+        onCommit: read => basis.publish(read),
+        onError: problem => {
+          basis.fail();
+          setError(problem);
+        }
+      }
+    );
   }
   async function openCreated() {
     if (!saved || locked || controller.current) return;
     const abort = new AbortController(); controller.current = abort; setOpening(true); setError(null);
     try {
-      P.detail(await APSProcessAPI.detail('part', saved.entity_ref, abort.signal), saved.entity_ref);
-      if (!abort.signal.aborted && command.reset()) onOpen(saved.entity_ref);
-    } catch (failure) { if (!abort.signal.aborted) setError(failure); }
+      const detail = await APSProcessAPI.detail('part', saved.entity_ref, abort.signal);
+      if (!abort.signal.aborted && command.reset()) onOpen(saved.entity_ref, detail);
+    } catch (problem) { if (!abort.signal.aborted) setError(problem); }
     finally { if (controller.current === abort) { controller.current = null; if (!abort.signal.aborted) setOpening(false); } }
   }
-  let reason = create ? A.createReason(context.create_context, context.source) : A.blocked(result, original.source, 'process_bulk.confirm');
-  if (!create && data && now >= Date.parse(data.expires_at)) reason = '预检已过期，请重新预检。';
+  const expired = Boolean(!create && data && now >= Date.parse(data.expires_at));
+  let reason = create ? A.createReason(base.data.create_context) : A.blocked(result);
+  if (!create && !reason && expired) reason = '预检已过期，请重新预检。';
   if (!create && !reason && !ack) reason = '请先核对并勾选完整删除范围。';
+  if (create && !basis.usable(base.data.create_context.write_token)) reason = '本次未保存，请刷新资料后再试。';
   if (review) reason = '请先核对新读取的资料。';
-  if (command.phase === 'rejected' && (!create || command.stale)) reason = create ? '本次未保存，请刷新资料后再试。' : '本次未删除，请重新预检。';
+  else if (create && basis.loadFailed) reason = '最新资料尚未刷新成功，请再次刷新或取消关闭。';
   function updateDraft(key, value) {
     setDraft(current => ({ ...current, [key]: value })); setError(null);
     command.clearRejection();
   }
-  function confirm(event) {
-    event.preventDefault();
-    if (disabled || locked || done || reason || recovery) return;
+  function replay() {
+    if (disabled || locked || done || preview.loading || !command.unconfirmed) return;
     setError(null);
+    preview.clearError();
+    return command.replay();
+  }
+  function confirm(event) {
+    if (event) event.preventDefault();
+    if (disabled || locked || done || preview.loading) return;
+    if (command.unconfirmed) { replay(); return; }
+    if (reason) return;
+    setError(null);
+    preview.clearError();
     try {
-      if (create) command.submit('process', 'create', null, context.create_context, A.createInput(draft));
+      if (create) command.submit('process', 'create', null, base.data.create_context, A.createInput(draft));
       else command.submit('process_bulk', 'confirm', data.preview_ref, data.write_context, { preview_ref: data.preview_ref });
-    } catch (failure) { setError(failure); }
+    } catch (problem) { setError(problem); }
   }
   return <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
-    <Modal title={create ? '新增零件' : original.refs && original.refs.length === 1 ? '删除零件' : '批量删除零件'} icon={create ? 'plus' : 'trash-2'} locked={locked} suspended={discard} onClose={() => close()}
+    <Modal title={create ? '新增零件' : request.refs && request.refs.length === 1 ? '删除零件' : '批量删除零件'} icon={create ? 'plus' : 'trash-2'} guardOwner={guardOwner} locked={locked} suspended={discard} onClose={close}
       footer={<><Button disabled={locked} onClick={() => close()}>{done ? '完成' : '取消'}</Button>
-        {!create && !recovery && !done && <Button icon="check" disabled={disabled || locked} busy={!!job && preview.loading} onClick={preflight}>{job ? '重新预检' : '检查删除范围'}</Button>}
-        {!recovery && !done && (create || data) && <Button icon={create ? 'plus' : 'trash-2'} className={'btn ' + (create ? 'primary' : 'danger')} disabled={disabled || locked || preview.loading} reason={reason}
+        {!create && !done && <Button icon="check" disabled={disabled || locked} busy={preview.loading} onClick={preflight}>{result || preview.error || command.phase === 'rejected' ? '重新预检' : '检查删除范围'}</Button>}
+        {!done && (create || data) && <Button icon={create ? 'plus' : 'trash-2'} className={'btn ' + (create ? 'primary' : 'danger')} disabled={disabled || locked || preview.loading} reason={command.unconfirmed ? '' : reason}
           type={create ? 'submit' : 'button'} form={create ? formId : undefined} onClick={create ? undefined : confirm}>{create ? '保存零件' : '确认删除'}</Button>}
         {done && create && <Button icon="arrow-right" className="btn primary" busy={opening} disabled={disabled || locked} onClick={openCreated}>打开工艺详情</Button>}</>}>
       <div className="modal-b scroll rm-body">
-        {create && !recovery && !done && <form id={formId} className="fgrid" onSubmit={confirm}>{[['business_code', '图号'], ['label', '零件名称'], ['route_raw', '路线文字（选填）'], ['remark', '备注（选填）']].map(([key, label]) => <label className={'field' + (['route_raw', 'remark'].includes(key) ? ' full' : '')} key={key}>{label}
-          {['route_raw', 'remark'].includes(key) ? <textarea aria-label={label} rows={key === 'route_raw' ? 4 : 2} disabled={disabled || locked} value={draft[key]} onChange={event => updateDraft(key, event.target.value)} /> : <input aria-label={label} required disabled={disabled || locked} value={draft[key]} onChange={event => updateDraft(key, event.target.value)} />}</label>)}</form>}
-        {create && !done && !recovery && <><p>新增后，请继续确认工艺。</p><Button icon="refresh-cw" disabled={disabled || locked} onClick={readCurrent}>{WorkbenchTerms.refresh_latest}</Button></>}
-        {review && <div role="status"><p>已读取最新资料，填写内容未改。请核对后继续保存。</p><Button disabled={locked} onClick={() => { if (command.reset()) { setContext(review); setReview(null); } }}>{WorkbenchTerms.accept_latest}</Button></div>}
-        {!create && !recovery && <p>本次选中 {original.refs.length} 个零件，包含其他页的选择；已被批次使用的零件不能删除。有一项不能删，本次就一项也不删。</p>}
-        {recovery && <p>正在查询上次操作结果，请稍候。</p>}
-        {!!job && preview.loading && <p role="status">正在检查完整删除范围，尚未删除…</p>}
+        {create && !done && <form id={formId} className="fgrid" onSubmit={confirm}>{[['business_code', '图号'], ['label', '零件名称'], ['route_raw', '路线文字（选填）'], ['remark', '备注（选填）']].map(([key, label]) => <label className={'field' + (['route_raw', 'remark'].includes(key) ? ' full' : '')} key={key}>{label}
+          {['route_raw', 'remark'].includes(key) ? <textarea aria-label={label} rows={key === 'route_raw' ? 4 : 2} disabled={editLocked} value={draft[key]} onChange={event => updateDraft(key, event.target.value)} /> : <input aria-label={label} required disabled={editLocked} value={draft[key]} onChange={event => updateDraft(key, event.target.value)} />}</label>)}</form>}
+        {create && !done && <><p>新增后，请继续确认工艺。</p><Button icon="refresh-cw" disabled={disabled || locked} onClick={readCurrent}>{WorkbenchTerms.refresh_latest}</Button></>}
+        {review && <div role="status"><p>已读取最新资料，填写内容未改。请核对后继续保存。</p><Button disabled={locked} onClick={() => { if (command.reset()) setBase(basis.current); }}>{WorkbenchTerms.accept_latest}</Button></div>}
+        {!create && <p>本次选中 {request.refs.length} 个零件，包含其他页的选择；已被批次使用的零件不能删除。有一项不能删，本次就一项也不删。</p>}
+        {preview.loading && <p role="status">正在检查完整删除范围，尚未删除…</p>}
         <ErrorBox error={error} /><ErrorBox error={preview.error} /><Issues issues={result && result.warnings || []} />
-        {data && <><ProcessActionPreview data={data} />{!done && <label className="rm-check"><input type="checkbox" checked={ack} disabled={disabled || locked} onChange={event => setAck(event.target.checked)} />已核对全部明细，确认删除这些零件。</label>}</>}
-        <Feedback command={visible} />
-        {done && <p role="status">{create ? '零件已登记，工艺仍待确认。打开详情前会先刷新这条零件。' : '上次操作已确认删除 ' + saved.deleted_count + ' 个零件。'}</p>}
+        {data && <><ProcessActionPreview data={data} />{!done && <label className="rm-check"><input type="checkbox" checked={ack} disabled={editLocked || preview.loading || expired} onChange={event => setAckedPreview(event.target.checked ? result : null)} />已核对全部明细，确认删除这些零件。</label>}</>}
+        <Feedback command={command} onReplay={replay} />
+        {done && <p role="status">{create ? '零件已登记，工艺仍待确认。打开详情前会先刷新这条零件。' : '已确认删除 ' + saved.deleted_count + ' 个零件。'}</p>}
       </div></Modal>
-    {discard && <Modal title="放弃新增零件的填写内容？" icon="square-pen" onClose={() => setDiscard(false)} footer={<><Button onClick={() => setDiscard(false)}>继续编辑</Button><Button className="btn danger" onClick={() => close(true)}>放弃填写并关闭</Button></>}><div className="modal-b">未保存的内容将被丢弃。</div></Modal>}
+    {discard && <Modal title={create ? '放弃新增零件的填写内容？' : '放弃批量删除核对？'} icon={create ? 'square-pen' : 'trash-2'} onClose={() => setDiscard(false)} footer={<><Button onClick={() => setDiscard(false)}>{create ? '继续编辑' : '继续核对'}</Button><Button className="btn danger" onClick={() => close(true)}>{create ? '放弃填写并关闭' : '放弃删除核对并关闭'}</Button></>}><div className="modal-b">{command.unconfirmed ? (create ? '上次新增零件的提交结果尚未确认，可能已生效；放弃并关闭将丢失原提交编号，请先刷新列表核对。' : '上次删除提交结果尚未确认，删除可能已生效；放弃并关闭将丢失原提交编号，请先刷新列表核对。') : (create ? '未保存的新增零件内容将被丢弃。' : '当前批量删除预检与勾选确认将被放弃，不会删除任何零件。')}</div></Modal>}
   </div>;
 }
 

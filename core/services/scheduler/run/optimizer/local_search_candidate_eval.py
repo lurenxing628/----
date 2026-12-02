@@ -38,7 +38,7 @@ def evaluate_local_search_candidate(
     )
     metrics, summary = decoded.metrics, decoded.summary
     candidate = {
-        "algo_stats": decoded.algo_stats,
+        "fallback_counts": decoded.fallback_counts,
         "results": decoded.results,
         "summary": summary,
         "strategy": decoded.used_strategy,

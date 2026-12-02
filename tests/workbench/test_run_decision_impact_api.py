@@ -2,6 +2,7 @@
 
 import csv
 import io
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 import pytest
@@ -10,7 +11,7 @@ from openpyxl import load_workbook
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_metrics import project_official_core_metrics
 from core.services.workbench.run.decision_queries import decision_details, normalize_filters, read_decision_details
-from core.services.workbench.run.decision_source import DecisionSource
+from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.plan_catalog_support import update_schedule_rows
 from tests.workbench.run_candidate_adoption_support import INTENT, service
@@ -32,7 +33,8 @@ def many_batches(case):
     codes = ["B1", "000001"] + [f"B{index:02d}" for index in range(3, 28)]
     for code in codes[1:]:
         due = "9999-12-31" if code == "B25" else None if code in ("B26", "B27") else "2026-09-25"
-        case.batch(code, due_date=due, part_name=r"零件'甲\N")
+        # 批次 000001 的零件名称是数字样式文本：导出按文本写（CSV 加撇），不按表头猜。
+        case.batch(code, due_date=due, part_name="0012" if code == "000001" else r"零件'甲\N")
         case.operation(code, unit_hours=0.05)
     case.conn.execute("UPDATE Batches SET part_name=? WHERE batch_id='B1'", (r"零件'甲\N",))
     case.conn.execute("UPDATE Parts SET part_name=? WHERE part_no='P1'", (r"零件'甲\N",))
@@ -50,14 +52,18 @@ def test_mixed_due_values_keep_nulls_last_and_permanent_ties_across_pages(candid
              "sort": "after_delay_hours", "order": "desc"}
     with CandidateStore(case.conn).snapshot():
         batch_source = DecisionSource(
-            CandidateStore(case.conn), run_ref,
-            selected_candidate_ref=refs[-1], reference_candidate_ref=refs[-1],
+            CandidateStore(case.conn),
+            run_ref,
+            admitted_query=admit_decision_query(
+                selected_candidate_ref=refs[-1],
+                reference_candidate_ref=refs[-1],
+            ),
         )
         for section in ("batches", "operations"):
-            decision_details(batch_source, section, normalize_filters(section), all_rows=True)
+            decision_details(batch_source, section, normalize_filters(section))
         # Both detail tabs page the saved comparison rows; neither reloads the archive or the candidate tasks.
         assert batch_source._saved_run is None
-        assert not batch_source._validated and not batch_source._projected
+        assert not batch_source._candidate_sources
     first = detail(client, run_ref, "batches", **query)
     assert first["data"]["candidate"]["candidate_ref"] == refs[-1]
     page = first["data"]["page"]
@@ -175,21 +181,29 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
     assert all(value["total_count"] == 2 and value["scope"] == "full_admission" for value in changes.values())
     if mode == "stage":
         assert {row["operation_ref"] for row in filtered["items"]} == {operation_ref(case, case.op_id)}
+        # 两侧都缺料待排是已知的同一状态：持平，不算差值待确认，也不进调整工序的未知计数。
         unknown = detail(client, run_ref, "operations", **dict(query, batch_ref=batch_ref, change_kind="unknown"))["data"]
-        assert [row["operation_ref"] for row in unknown["items"]] == [second_ref]
+        assert unknown["items"] == []
         assert missing["before_state"]["status"] == "deferred"
-        assert missing["changed_fields"] == [] and missing["change_kinds"] == ["unknown"]
-        current, _ = read_decision_details(case.conn, run_ref, "batches", bind_snapshot=lambda scope, state: state, **query, delivery_filter="attention", sort="current_priority")
+        assert missing["changed_fields"] == [] and missing["change_kinds"] == ["unchanged"]
+        current, _ = read_decision_details(
+            case.conn,
+            run_ref,
+            "batches",
+            bind_snapshot=lambda scope, state: state,
+            filters=normalize_filters("batches", delivery_filter="attention", sort="current_priority"),
+            admitted_query=admit_decision_query(**query),
+        )
         assert [row["batch_ref"] for row in current["items"]] == [batch_ref]
         assert current["items"][0]["attention_kinds"] == ["deferred"]
-        assert current["items"][0]["operation_unknown_count"] == 1
+        assert current["items"][0]["operation_unknown_count"] == 0
         assert missing["after_state"]["reason"]["code"] == "input_operation_skipped"
         assert missing["after_state"]["reason"]["message"].startswith("缺料未安排")
         for seq in range(3, 24):
             case.operation(seq=seq)
         case.conn.commit()
         accepted = case.accept(key="impact-stage-paged-run", settings=case.settings(material_strategy="stage"))
-        paged_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"])
+        paged_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         paged_run_ref, paged_selected = paged_result["run_ref"], paged_result["candidates"][0]["candidate_ref"]
         paged_workspace = client.get(BASE + "/candidates/" + paged_selected).get_json()["data"]
         paged_unplanned = {row["operation_ref"]: row["reason"] for row in paged_workspace["unplanned_operations"]}
@@ -213,7 +227,7 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
                 "operations",
                 selected_candidate_ref=paged_selected,
                 reference_candidate_ref=paged_selected,
-                change_kind="unknown",
+                change_kind="unchanged",
             )
             token = first_page["meta"]["snapshot_ref"]
             second_page = detail(
@@ -222,7 +236,7 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
                 "operations",
                 selected_candidate_ref=paged_selected,
                 reference_candidate_ref=paged_selected,
-                change_kind="unknown",
+                change_kind="unchanged",
                 page=2,
                 snapshot_ref=token,
             )
@@ -236,9 +250,12 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
                 assert row["after_state"] == {"status": "arranged", "reason": None}
             else:
                 assert row["after_state"]["reason"] == paged_unplanned[row["operation_ref"]]
+        # 候选自比：已排工序与 22 道两侧都缺料待排的工序都持平，两页按同一快照接续。
         all_paged_items = first_page["data"]["items"] + second_page["data"]["items"]
-        assert len(all_paged_items) == 22
-        for row in all_paged_items:
+        assert len(all_paged_items) == 23
+        deferred_items = [row for row in all_paged_items if row["operation_ref"] != arranged_ref]
+        assert len(deferred_items) == 22
+        for row in deferred_items:
             assert row["after_state"]["reason"] == row["before_state"]["reason"] == paged_unplanned[row["operation_ref"]]
         export_resp = client.get(
             BASE + "/runs/" + paged_run_ref + "/decision/export",
@@ -247,14 +264,15 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
                 "reference_candidate_ref": paged_selected,
                 "snapshot_ref": token,
                 "section": "operations",
-                "change_kind": "unknown",
+                "change_kind": "unchanged",
                 "format": "csv",
             },
         )
         assert export_resp.status_code == 200, export_resp.get_json()
-        assert int(export_resp.headers["X-Workbench-Row-Count"]) == 22
-        exported_deferred = list(csv.DictReader(io.StringIO(export_resp.data.decode("utf-8-sig"))))
-        assert [row["工序永久编号"] for row in exported_deferred] == [row["operation_ref"] for row in all_paged_items]
+        assert int(export_resp.headers["X-Workbench-Row-Count"]) == 23
+        exported = list(csv.DictReader(io.StringIO(export_resp.data.decode("utf-8-sig"))))
+        assert [row["工序永久编号"] for row in exported] == [row["operation_ref"] for row in all_paged_items]
+        exported_deferred = [row for row in exported if row["工序永久编号"] != arranged_ref]
         assert all(
             row["基准未排说明"] == row["所选未排说明"] == paged_unplanned[row["工序永久编号"]]["message"]
             for row in exported_deferred
@@ -288,7 +306,7 @@ def test_admission_official_details_and_gantt_keep_archived_facts_after_live_cha
                      ('[{"start":"07:15","end":"16:00","day_offset":0}]',))
     case.conn.commit()
     accepted = case.accept(key="impact-second-real-run")
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"])
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
     client, _ = api(case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": selected}
@@ -311,7 +329,6 @@ def test_admission_official_details_and_gantt_keep_archived_facts_after_live_cha
     assert reference_drill["plan_ref"] == official["plan_ref"] and reference_drill["candidate_ref"] == selected
     assert reference_drill["reference_view"] is True
     assert workspace["data"]["tasks"][0]["end"] == row["before"]["end"]
-    assert all(workspace["data"]["capabilities"][name] is False for name in ("edit_draft", "adopt", "report_actual"))
     update_schedule_rows(
         case.conn, official["version"], start_time="2026-09-12T08:00:00", end_time="2026-09-12T10:00:00"
     )
@@ -333,6 +350,8 @@ def test_admission_official_details_and_gantt_keep_archived_facts_after_live_cha
 
 
 def test_absent_official_reference_preserves_selected_facts_and_null_differences(candidate_case):
+    candidate_case.conn.execute("UPDATE Batches SET part_name='Original part' WHERE batch_id='B1'")
+    candidate_case.conn.commit()
     run_ref, refs = compute(candidate_case)
     client, _ = api(candidate_case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": refs[0]}
@@ -346,15 +365,21 @@ def test_absent_official_reference_preserves_selected_facts_and_null_differences
         assert data["baseline"]["baseline_ref"] is None
         assert data["summary"]["operation_changes"] == changes
         assert all(value["state"] == "unavailable" and value["value"] is value["known_subtotal"] is None
-                   and value["reason"]["code"] == "reference_required" for value in changes.values())
+                   and value["reason"]["code"] == "no_admission_baseline" for value in changes.values())
         assert len(data["items"]) == 1
         row = data["items"][0]
         assert row["drill"]["reference"] is None and row["drill"]["selected"]["candidate_ref"] == refs[0]
         assert row["change_kinds"] == ["unknown"]
         if section == "batches":
             assert row["after"]["schedule_complete"] is True
-            assert row["before"]["completion_state"] == row["before"]["risk"] == "unknown"
-            assert "no_admission_baseline" in row["before"]["issues"]
+            before = row["before"]
+            # 没有正式基准的一侧只交知道的事实：干净批次的原因只有这一条，准入工序数照实；安排、完工与拖期都未知。
+            assert before["issues"] == ["no_admission_baseline"] and before["operation_count"] == 1
+            assert before["schedule_complete"] is False
+            assert before["completion_state"] == before["risk"] == "unknown"
+            assert all(before[key] is None for key in (
+                "scheduled_operation_count", "unscheduled_operation_count", "deferred_operation_count",
+                "ordinary_unscheduled_operation_count", "planned_finish", "partial_planned_finish", "delay_hours"))
             assert row["finish_delta_hours"] is row["delay_delta_hours"] is None
         else:
             assert row["after"]["end"] is not None and row["before"] is None
@@ -385,7 +410,7 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
     assert (other["machine_id"], other["operator_id"]) == ("M2", "O2")
     assert (datetime.fromisoformat(other["end_time"]) - datetime.fromisoformat(other["start_time"])).total_seconds() == 6 * 3600
     accepted = case.accept(key="impact-scope-b1-only-run", settings=case.settings("B1"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"])
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
     client, _ = api(case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": selected}
@@ -416,8 +441,11 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
     assert {row["ref"] for row in operations["filter_options"]["resources"]} == {
         case.ref("machine", "M1"), case.ref("operator", "O1"),
     }
-    source = DecisionSource(CandidateStore(case.conn), run_ref, comparison_mode="admission_official",
-                            selected_candidate_ref=selected)
+    source = DecisionSource(
+        CandidateStore(case.conn),
+        run_ref,
+        admitted_query=admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=selected),
+    )
     # An out-of-scope arrangement must not enlarge the in-scope span to the other batch's 50 hours.
     tasks = [dict(row) for row in source.analysis_tasks("reference")]
     tasks.append({**tasks[0], "operation_ref": operation_ref(case, second_id),
@@ -429,18 +457,11 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
         True,
         source.delivery("reference"),
         task_intervals=source.task_intervals("reference"),
+        closed_out_refs=frozenset(),
     )
     assert values["makespan_hours"] == overview["baseline"]["metrics"]["makespan_hours"]
     assert values["makespan_hours"]["value"] == 0.75
     assert coverage == {key: overview["baseline"]["coverage"][key] for key in ("schedulable", "delivery")}
-
-    from core.services.workbench.run.decision_workspace import _reference_workspace
-
-    source.before_tasks = [{**row, "machine": {"ref": None, "label": None}} for row in source.before_tasks]
-    degraded = _reference_workspace(source, None)
-    assert degraded["gantt_graph"]["state"] == "unavailable"
-    assert degraded["gantt_graph"]["scope"] == "admission_official"
-    assert len(degraded["tasks"]) == 1 and degraded["tasks"][0]["machine"] == {"ref": None, "label": None}
 
 
 def test_detail_snapshot_downloads_all_filtered_pages_and_preserves_cell_types(candidate_case):
@@ -479,14 +500,20 @@ def test_detail_snapshot_downloads_all_filtered_pages_and_preserves_cell_types(c
         actual = [values(item) for item in exported]
         assert [item["批次永久编号"] for item in actual] == [item["batch_ref"] for item in rows]
         assert actual[0]["批次编号"] == ("'000001" if fmt == "csv" else "000001")
-        assert all(item["零件名称"] == r"零件'甲\N" for item in actual)
+        assert actual[0]["零件名称"] == ("'0012" if fmt == "csv" else "0012")
+        assert all(item["零件名称"] == r"零件'甲\N" for item in actual[1:])
+        # 代号写页面的词，缺项与时刻写中文与空格写法。
+        assert (actual[0]["优先级"], actual[0]["交期状态"], actual[0]["交期缺项"], actual[0]["变化类型"],
+                actual[0]["基准工序安排"], actual[0]["所选缺项"]) == ("普通", "明确交期", "无", "持平", "工序已排齐", "无")
+        assert actual[0]["所选预计完工"] == rows[0]["after"]["planned_finish"].replace("T", " ")
         assert all(item["已确认变化工序数"] == ("0" if fmt == "csv" else 0)
                    and item["变化待确认工序数"] == ("0" if fmt == "csv" else 0)
                    and item["工序变化覆盖状态"] == "完整" for item in actual)
         missing = next(item for item in actual if item["批次编号"] == "B25")
         assert missing["所选拖期（小时）"] == ("" if fmt == "csv" else None)
+        assert missing["交期状态"] == "未指定交期"
         if fmt == "xlsx":
-            assert exported[0]["批次编号"].data_type == "s"
+            assert exported[0]["批次编号"].data_type == "s" and exported[0]["零件名称"].data_type == "s"
             assert exported[0]["数量"].data_type == "n" and exported[0]["数量"].value == 3
     task_calls = []
     original_tasks = DecisionSource.analysis_tasks
@@ -517,13 +544,22 @@ def test_detail_snapshot_downloads_all_filtered_pages_and_preserves_cell_types(c
                 iterator = book["工序变化"].iter_rows(values_only=True)
                 headers = next(iterator)
                 exported = [dict(zip(headers, row)) for row in iterator]
+                # 「比较范围」附页筛选条件里所选资源写页面下拉显示的名称，不写永久编号。
+                notes = {row[0]: row[1] if len(row) > 1 else None for row in book["比较范围"].iter_rows(values_only=True)}
+                resource = next(row for row in first_operations["data"]["filter_options"]["resources"]
+                                if row["ref"] == operation_query["resource_ref"])
+                assert "资源：" + resource["label"] in notes["筛选条件"].split(" · ")
             finally:
                 book.close()
         assert [row["工序永久编号"] for row in exported] == [row["operation_ref"] for row in operation_rows]
         assert all(row["基准排产状态"] == row["所选排产状态"] == "已安排"
                    and row["排产状态变化"] == "否"
                    and row["已确认变化字段"] == ("" if fmt == "csv" else None) for row in exported)
-        assert [row["所选结束"] for row in exported] == [row["after"]["end"] for row in operation_rows]
+        assert [row["所选结束"] for row in exported] == [row["after"]["end"].replace("T", " ") for row in operation_rows]
+        assert [(row["基准来源"], row["所选来源"], row["排产时执行状态"], row["变化类型"], row["基准缺项"]) for row in exported] == [
+            ("自制", "自制", "待报工", "持平", "；".join(gap["message"] for gap in row["before"]["data_gaps"]) or "无")
+            for row in operation_rows]
+        assert {row["基准缺项"] for row in exported} == {"无", "排产时没有记下这一项。"}
         assert all(row["零件名称"] == r"零件'甲\N" for row in exported)
         assert all(row["单件编号"] == ("" if fmt == "csv" else None) for row in exported)
     all_book = client.get(path, query_string=dict(query, snapshot_ref=token, section="all", filter_section="batches", format="xlsx"))
@@ -535,6 +571,17 @@ def test_detail_snapshot_downloads_all_filtered_pages_and_preserves_cell_types(c
                                   "评价范围", "范围成员", "真实桥接", "指标计算方式", "比较范围"]
         assert len(list(book["批次影响"].iter_rows(values_only=True))) - 1 == 25
         assert len(list(book["工序变化"].iter_rows(values_only=True))) - 1 == 27
+        # 「比较范围」附页：所选页签写工作表名，筛选条件逐项写“项目：值”，所选批次写页面上显示的批次号（它不在导出的
+        # 行里）；时刻写空格。
+        notes = {row[0]: row[1] if len(row) > 1 else None for row in book["比较范围"].iter_rows(values_only=True)}
+        assert notes["筛选页签"] == "批次影响"
+        assert notes["筛选条件"] == ("当前状态：全部批次 · 变化：持平 · 排序：批次编号 · 顺序：升序 · 当前查看："
+                                     + first["data"]["selected_batch"]["batch_id"])
+        assert (notes["比较模式"], notes["资源视角"]) == ("同次候选", "本次选中批次")
+        assert notes["范围起点（含）"] == first["data"]["scope"]["range_start"].replace("T", " ")
+        assert notes["读取时间"] == first["meta"]["as_of"].replace("T", " ")
+        definitions = {row[0]: row for row in book["指标计算方式"].iter_rows(values_only=True)}
+        assert (definitions["超期批次"][1], definitions["超期批次"][7]) == ("批次交付", "是")
     finally:
         book.close()
     stale = client.get(path, query_string=dict(query, snapshot_ref=token, section="batches", format="csv", change_kind="unknown"))
@@ -582,3 +629,387 @@ def test_unselected_point_operation_resources_stay_in_filter_options_without_tas
         resource_ref=m2_ref,
     )["data"]
     assert [row["operation_ref"] for row in filtered_match["items"]] == [operation_ref(case, case.op_id)]
+
+
+def test_multisegment_actuals_share_one_resource_identity_across_details_filters_counts_and_exports(candidate_case):
+    """原安排 M1/O1 单段，候选按两段实绩 M1/O1、M2/O2 固定：工序明细、资源筛选、调整计数、推荐依据与导出同用全段资源。"""
+    case, day = candidate_case, "2026-09-09"
+    add_pair(case, "M2", "O2")
+    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.conn.commit()
+    adopter = service(case.conn)
+    _, v1_refs = compute(case, case.settings("B1", start_date=day))
+    v1_preview = adopter.preview(v1_refs[0])
+    v1 = adopter.adopt(v1_refs[0], v1_preview["write_context"]["write_token"], "decision-multi-seg-v1", INTENT)["data"]["official_plan"]
+    added_id = case.operation("B1", seq=3, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.conn.commit()
+    m1, m2, o1, o2 = case.ref("machine", "M1"), case.ref("machine", "M2"), case.ref("operator", "O1"), case.ref("operator", "O2")
+    for quantity, (start, end, machine, operator) in ((1, ("08", "09", m1, o1)), (2, ("09", "10", m2, o2))):
+        case.command("create", case.task(v1["version"], case.op_id), case.values(
+            quantity, actual_start=f"{day}T{start}:00:00", actual_end=f"{day}T{end}:00:00", effective_processing_hours=1.0,
+            actual_machine_ref=machine, actual_operator_ref=operator))
+    accepted = case.accept(key="decision-multi-seg-run-02", settings=case.settings("B1", start_date=day, completed_policy="preserve_actuals"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, cand_ref = result["run_ref"], result["candidates"][0]["candidate_ref"]
+    client, _ = api(case)
+    labels = {ref: case.conn.execute(f"SELECT name FROM {table} WHERE {key}=?", (code,)).fetchone()[0]
+              for ref, table, key, code in ((m1, "Machines", "machine_id", "M1"), (m2, "Machines", "machine_id", "M2"),
+                                            (o1, "Operators", "operator_id", "O1"), (o2, "Operators", "operator_id", "O2"))}
+    segments = [{"start": f"{day}T{start}:00:00", "end": f"{day}T{end}:00:00",
+                 "machine": {"ref": machine, "label": labels[machine]}, "operator": {"ref": operator, "label": labels[operator]}}
+                for start, end, machine, operator in (("08", "09", m1, o1), ("09", "10", m2, o2))]
+    op_ref = operation_ref(case, case.op_id)
+    query = {"selected_candidate_ref": cand_ref, "comparison_mode": "admission_official"}
+    operations_doc = detail(client, run_ref, "operations", **query)
+    operations = operations_doc["data"]
+    row = next(item for item in operations["items"] if item["operation_ref"] == op_ref)
+    assert row["after"]["occupied_segments"] == segments and row["before"]["occupied_segments"] == []
+    assert {"machine_changed", "operator_changed"} <= set(row["change_kinds"])
+    assert row["machine_changed"] is row["operator_changed"] is True and row["supplier_changed"] is False
+    assert {"machine", "operator"} <= set(row["changed_fields"]) and "supplier" not in row["changed_fields"]
+    # An arrangement that appears names its time, source and resources as changed; machine changes are pairs only.
+    added = next(item for item in operations["items"] if item["operation_ref"] == operation_ref(case, added_id))
+    assert added["change_kinds"] == ["added", "status_changed"] and added["machine_changed"] is None
+    assert added["changed_fields"] == ["status", "start", "end", "machine", "operator", "source"]
+    assert {m2, o2} <= {item["ref"] for item in operations["filter_options"]["resources"]}
+    second_machine = detail(client, run_ref, "operations", **dict(query, resource_ref=m2))["data"]
+    assert op_ref in {item["operation_ref"] for item in second_machine["items"]}
+    machine_changes = operations["summary"]["operation_changes"]["machine_change_count"]
+    assert machine_changes["value"] == machine_changes["known_subtotal"] == 1
+    overview = decision(client, run_ref, **query)["data"]
+    supports = [support["ref"] for entry in overview["recommendation"]["current_comparison"]["all_differences"]
+                if entry["metric_key"] == "machine_change_count" for support in entry["supporting_refs"]]
+    assert overview["recommendation"]["candidate_ref"] == cand_ref and op_ref in supports
+    exported = client.get(BASE + "/runs/" + run_ref + "/decision/export",
+                          query_string=dict(query, section="operations", format="csv",
+                                            snapshot_ref=operations_doc["meta"]["snapshot_ref"]))
+    assert exported.status_code == 200, exported.get_json()
+    cells = next(item for item in csv.DictReader(io.StringIO(exported.data.decode("utf-8-sig"))) if item["工序永久编号"] == op_ref)
+    assert cells["所选设备编号"] == m1 + "、" + m2 and cells["所选设备"] == labels[m1] + "、" + labels[m2]
+    assert cells["所选人员"] == labels[o1] + "、" + labels[o2] and cells["基准设备"] == labels[m1] and cells["设备变化"] == "是"
+    preparation_doc = detail(client, run_ref, "preparation", **dict(query, machine_ref=m2))
+    preparation = preparation_doc["data"]
+    prepared = next(item for item in preparation["items"] if item["operation_ref"] == op_ref)
+    assert prepared["after"]["arrangement"]["occupied_segments"] == segments
+    assert m2 in {item["ref"] for item in preparation["filter_options"]["machines"]}
+    prepared_export = client.get(BASE + "/runs/" + run_ref + "/decision/export", query_string=dict(
+        query, section="preparation", format="csv", machine_ref=m2, snapshot_ref=preparation_doc["meta"]["snapshot_ref"]))
+    assert prepared_export.status_code == 200, prepared_export.get_json()
+    prepared_cells = next(item for item in csv.DictReader(io.StringIO(prepared_export.data.decode("utf-8-sig")))
+                          if item["工序永久编号"] == op_ref)
+    assert prepared_cells["所选设备编号"] == m1 + "、" + m2 and prepared_cells["所选设备"] == labels[m1] + "、" + labels[m2]
+    assert prepared_cells["基准设备编号"] == m1 and prepared_cells["基准设备"] == labels[m1]
+    workspace = client.get(BASE + "/candidates/" + cand_ref + "/workspace")
+    assert workspace.status_code == 200, workspace.get_json()
+    candidate_export = client.get(BASE + "/candidates/" + cand_ref + "/export", query_string={
+        "format": "csv", "snapshot_ref": workspace.get_json()["meta"]["snapshot_ref"]})
+    assert candidate_export.status_code == 200, candidate_export.get_json()
+    candidate_cells = next(item for item in csv.DictReader(io.StringIO(candidate_export.data.decode("utf-8-sig")))
+                           if item["工序编号"] == "'" + op_ref)
+    assert candidate_cells["设备名称"] == "'" + labels[m1] + "、" + labels[m2]
+    assert candidate_cells["人员名称"] == "'" + labels[o1] + "、" + labels[o2]
+    # 没有这类资源的一侧照常是空单元格。
+    assert candidate_cells["供应商名称"] == "'\\N"
+    # 换型序列按实占段各自的设备排：第二实占段设备进入切换页的设备选项；它上面只有这一段，没有切换，
+    # 按它导出整份 XLSX（section="all"）或直查换型明细时返回 200（换型 0 行并带回 selected_machine），非归档外部设备仍返 404。
+    assert preparation["selected_machine"] == {"ref": m2, "label": labels[m2], "kind": "machine"}
+    changeovers = detail(client, run_ref, "changeovers", **query)["data"]
+    assert m2 in {item["ref"] for item in changeovers["filter_options"]["machines"]}
+    assert changeovers["selected_machine"] is None
+    changeovers_m2 = detail(client, run_ref, "changeovers", **dict(query, machine_ref=m2))["data"]
+    assert changeovers_m2["items"] == [] and changeovers_m2["page"]["total"] == 0
+    assert changeovers_m2["selected_machine"] == {"ref": m2, "label": labels[m2], "kind": "machine"}
+    from data.repositories.workbench_run_repo import WorkbenchRunRepository
+
+    catalog_calls = []
+    original_catalog_machines = WorkbenchRunRepository.saved_catalog_machines
+
+    def tracked_catalog_machines(self, ref):
+        catalog_calls.append(ref)
+        return original_catalog_machines(self, ref)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(WorkbenchRunRepository, "saved_catalog_machines", tracked_catalog_machines)
+        all_export = client.get(
+            BASE + "/runs/" + run_ref + "/decision/export",
+            query_string=dict(
+                query,
+                section="all",
+                filter_section="preparation",
+                format="xlsx",
+                machine_ref=m2,
+                snapshot_ref=preparation_doc["meta"]["snapshot_ref"],
+            ),
+        )
+    assert all_export.status_code == 200, all_export.get_json()
+    assert catalog_calls == [run_ref]
+    book = load_workbook(io.BytesIO(all_export.data), read_only=True, data_only=True)
+    try:
+        prep_rows = list(book["准备需求"].iter_rows(values_only=True))
+        prep_headers = prep_rows[0]
+        assert [dict(zip(prep_headers, r))["工序永久编号"] for r in prep_rows[1:]] == [op_ref]
+        changeover_rows = list(book["工种切换"].iter_rows(values_only=True))
+        assert len(changeover_rows) == 1
+    finally:
+        book.close()
+    unknown_machine = "f" * 48
+    for section_name in ("preparation", "changeovers"):
+        missing_machine = client.get(
+            BASE + "/runs/" + run_ref + "/decision/" + section_name,
+            query_string=dict(query, machine_ref=unknown_machine),
+        )
+        assert missing_machine.status_code == 404 and missing_machine.get_json()["error"]["code"] == "entity_not_found"
+
+
+@pytest.mark.parametrize("reports, machines, changed", [
+    ((("08", "09", "M1", "O1", 1), ("09", "10", "M1", "O1", 2)), ("M1",), False),
+    ((("08", "09", "M1", "O1", 1), ("09", "10", "M2", "O2", 1), ("10", "11", "M1", "O1", 1)), ("M1", "M2", "M1"), True),
+], ids=["adjacent_same_machine", "switch_back"])
+def test_actual_segments_merge_adjacent_same_machine_and_keep_switch_back_order(candidate_case, reports, machines,
+                                                                                changed):
+    """原安排 B1 第 1 道在 M1，同起日保留实绩重排。在 M1 分两次报 1+2 件：两段实占，设备只列一次，设备没变；
+    在 M1、M2、M1 各报 1 件：三段实占，设备按时间顺序列 M1、M2、M1（换回不并入前面），设备变了。"""
+    case, day = candidate_case, "2026-09-09"
+    add_pair(case, "M2", "O2")
+    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.conn.commit()
+    adopter = service(case.conn)
+    _, v1_refs = compute(case, case.settings("B1", start_date=day))
+    v1_preview = adopter.preview(v1_refs[0])
+    v1 = adopter.adopt(v1_refs[0], v1_preview["write_context"]["write_token"], "decision-merged-seg-v1",
+                       INTENT)["data"]["official_plan"]
+    for start, end, machine, operator, quantity in reports:
+        case.command("create", case.task(v1["version"], case.op_id), case.values(
+            quantity, actual_start=f"{day}T{start}:00:00", actual_end=f"{day}T{end}:00:00", effective_processing_hours=1.0,
+            actual_machine_ref=case.ref("machine", machine), actual_operator_ref=case.ref("operator", operator)))
+    accepted = case.accept(key="decision-merged-seg-run-01",
+                           settings=case.settings("B1", start_date=day, completed_policy="preserve_actuals"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, cand_ref = result["run_ref"], result["candidates"][0]["candidate_ref"]
+    client, _ = api(case)
+    labels = [case.conn.execute("SELECT name FROM Machines WHERE machine_id=?", (code,)).fetchone()[0] for code in machines]
+    op_ref = operation_ref(case, case.op_id)
+    query = {"selected_candidate_ref": cand_ref, "comparison_mode": "admission_official"}
+    operations_doc = detail(client, run_ref, "operations", **query)
+    row = next(item for item in operations_doc["data"]["items"] if item["operation_ref"] == op_ref)
+    assert [segment["machine"]["ref"] for segment in row["after"]["occupied_segments"]] == [
+        case.ref("machine", machine) for _, _, machine, _, _ in reports]
+    assert row["machine_changed"] is changed
+    exported = client.get(BASE + "/runs/" + run_ref + "/decision/export",
+                          query_string=dict(query, section="operations", format="csv",
+                                            snapshot_ref=operations_doc["meta"]["snapshot_ref"]))
+    assert exported.status_code == 200, exported.get_json()
+    cells = next(item for item in csv.DictReader(io.StringIO(exported.data.decode("utf-8-sig"))) if item["工序永久编号"] == op_ref)
+    assert cells["所选设备编号"] == "、".join(case.ref("machine", code) for code in machines)
+    assert cells["所选设备"] == "、".join(labels) and cells["基准设备"] == labels[0]
+    assert cells["设备变化"] == ("是" if changed else "否")
+    # 准备需求两侧的安排记录：安排本身一条，其后每个实占段按报工顺序各一条；时刻写空格，来源写中文。每个设备、人员
+    # 写“名称（编号：永久编号）”，编号按报工时登记的设备、人员核。两侧安排本身都在 M1、O1；基准是排产时的正式计划，
+    # 没有实占段。
+    from core.models.enums import SOURCE_TYPE_LABELS
+    from core.services.workbench.facts.export_cells import local_time_text
+
+    def resource(kind, code):
+        table, key = ("Machines", "machine_id") if kind == "machine" else ("Operators", "operator_id")
+        name = case.conn.execute(f"SELECT name FROM {table} WHERE {key}=?", (code,)).fetchone()[0]
+        return f"{name}（编号：{case.ref(kind, code)}）"
+
+    def record(arrangement, segments):
+        return "；".join(
+            [f"安排永久编号：{arrangement['row_ref']} · 开始：{local_time_text(arrangement['start'])} · "
+             f"结束：{local_time_text(arrangement['end'])} · 设备：{resource('machine', 'M1')} · "
+             f"人员：{resource('operator', 'O1')} · 来源：{SOURCE_TYPE_LABELS[arrangement['source']]}"]
+            + [f"实占开始：{day} {start}:00:00 · 实占结束：{day} {end}:00:00 · "
+               f"设备：{resource('machine', machine)} · 人员：{resource('operator', operator)}"
+               for start, end, machine, operator, _quantity in segments])
+
+    prep_doc = detail(client, run_ref, "preparation", **query)
+    prep = next(item for item in prep_doc["data"]["items"] if item["operation_ref"] == op_ref)
+    assert len(prep["after"]["arrangement"]["occupied_segments"]) == len(reports)
+    prep_export = client.get(BASE + "/runs/" + run_ref + "/decision/export", query_string=dict(
+        query, section="preparation", format="csv", snapshot_ref=prep_doc["meta"]["snapshot_ref"]))
+    assert prep_export.status_code == 200, prep_export.get_json()
+    prep_cells = next(item for item in csv.DictReader(io.StringIO(prep_export.data.decode("utf-8-sig"))) if item["工序永久编号"] == op_ref)
+    assert (prep_cells["基准安排记录"], prep_cells["所选安排记录"]) == (
+        record(prep["before"]["arrangement"], ()), record(prep["after"]["arrangement"], reports))
+    workspace = client.get(BASE + "/candidates/" + cand_ref + "/workspace")
+    assert workspace.status_code == 200, workspace.get_json()
+    candidate_export = client.get(BASE + "/candidates/" + cand_ref + "/export", query_string={
+        "format": "csv", "snapshot_ref": workspace.get_json()["meta"]["snapshot_ref"]})
+    assert candidate_export.status_code == 200, candidate_export.get_json()
+    candidate_cells = next(item for item in csv.DictReader(io.StringIO(candidate_export.data.decode("utf-8-sig")))
+                           if item["工序编号"] == "'" + op_ref)
+    assert candidate_cells["设备名称"] == "'" + "、".join(labels)
+
+
+def test_official_stability_metrics_and_changed_filter_count_only_active_operations_after_closeout(candidate_case):
+    """B1 在第二轮排产起日前整批完工结案退出，B2 被候选挪到 9 月 10 日。正式基准对比下，调整工序与换设备工序两侧都只数
+    仍在计划里的工序：差值可比，分别为 +1 与 0；工序明细筛“有调整”只列 B2，筛“移除”仍能查到结案退出的 B1。"""
+    case = candidate_case
+    case.batch("B2", due_date="2026-09-20")
+    op_b2 = case.operation("B2", unit_hours=1.0)
+    case.conn.commit()
+    adopter = service(case.conn)
+    _, v1_cands = compute(case, case.settings("B1", "B2", start_date="2026-09-09"))
+    checked = adopter.preview(v1_cands[0])
+    assert checked["validation"]["can_adopt"] is True, checked
+    v1 = adopter.adopt(v1_cands[0], checked["write_context"]["write_token"], "active-scope-closeout-v1", INTENT)
+    reported = case.command("create", case.task(v1["data"]["official_plan"]["version"], case.op_id), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=2.0))
+    assert reported["result"] == "committed", reported
+    accepted = case.accept(key="active-scope-closeout-run-02", settings=case.settings("B1", "B2", start_date="2026-09-10"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
+    client, _ = api(case)
+    query = {"comparison_mode": "admission_official", "selected_candidate_ref": selected}
+    overview = decision(client, run_ref, **query)["data"]
+    candidate = next(row for row in overview["candidates"] if row["candidate_ref"] == selected)
+    for key, delta in (("changed_operation_count", 1), ("machine_change_count", 0)):
+        assert overview["baseline"]["metrics"][key]["total_count"] == candidate["metrics"][key]["total_count"] == 1
+        assert candidate["deltas"][key]["state"] == "comparable", candidate["deltas"][key]
+        assert candidate["deltas"][key]["value"] == delta
+    closed_op_ref, active_op_ref = operation_ref(case, case.op_id), operation_ref(case, op_b2)
+    changed = detail(client, run_ref, "operations", **query, change_kind="changed")["data"]
+    assert [row["operation_ref"] for row in changed["items"]] == [active_op_ref]
+    assert changed["items"][0]["drill"]["selected"]["operation_ref"] == active_op_ref
+    removed = detail(client, run_ref, "operations", **query, change_kind="removed")["data"]
+    assert [row["operation_ref"] for row in removed["items"]] == [closed_op_ref]
+    assert removed["items"][0]["drill"]["selected"] is None
+    assert removed["items"][0]["drill"]["reference"]["operation_ref"] == closed_op_ref
+    assert removed["items"][0]["drill"]["reference"]["reference_view"] is True
+    prep_official = {row["operation_ref"]: row for row in detail(client, run_ref, "preparation", **query)["data"]["items"]}
+    assert prep_official[closed_op_ref]["drill"]["selected"] is None
+    assert prep_official[closed_op_ref]["drill"]["reference"]["operation_ref"] == closed_op_ref
+    assert prep_official[closed_op_ref]["drill"]["reference"]["reference_view"] is True
+    assert prep_official[active_op_ref]["drill"]["selected"]["operation_ref"] == active_op_ref
+    cand_query = {"comparison_mode": "candidates", "selected_candidate_ref": selected, "reference_candidate_ref": selected}
+    for section_name in ("operations", "preparation"):
+        cand_rows = {row["operation_ref"]: row for row in detail(client, run_ref, section_name, **cand_query)["data"]["items"]}
+        assert cand_rows[closed_op_ref]["drill"] == {"selected": None, "reference": None}
+        assert cand_rows[active_op_ref]["drill"]["selected"]["operation_ref"] == active_op_ref
+
+
+def test_official_changeover_out_of_scope_predecessor_drills_into_full_reference_workspace(candidate_case):
+    """正式计划同一设备先后排 B1（T1）、B2（T2），下一轮仅受理 B2（默认 resource_view=selected_batches）：
+    正式侧工种切换的前序钻取自动切到 full_candidate 并带 selected_row_ref，请求 reference-workspace 返回 200 且含 B1 安排。"""
+    case = candidate_case
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','精车')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T2')")
+    case.conn.execute("UPDATE Batches SET quantity=1,due_date='2026-09-09' WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.batch("B2", quantity=1, due_date="2026-09-10")
+    op_b2 = case.operation("B2", op_type_id="T2", op_type_name="精车", unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.config(dispatch_mode="batch_order", sort_strategy="due_date_first")
+    case.conn.commit()
+    _, first_refs = compute(case, case.settings("B1", "B2", start_date="2026-09-09"))
+    adopter = service(case.conn)
+    preview = adopter.preview(first_refs[0])
+    assert preview["validation"]["can_adopt"] is True, preview
+    adopted = adopter.adopt(first_refs[0], preview["write_context"]["write_token"], "changeover-pred-v1", INTENT)
+    official = adopted["data"]["official_plan"]
+    saved = {
+        row["op_id"]: row
+        for row in case.conn.execute(
+            "SELECT op_id,machine_id,start_time,end_time FROM Schedule WHERE version=?",
+            (official["version"],),
+        )
+    }
+    assert saved[case.op_id]["machine_id"] == saved[op_b2]["machine_id"] == "M1"
+    assert saved[case.op_id]["end_time"] <= saved[op_b2]["start_time"]
+    accepted = case.accept(key="changeover-pred-b2-only", settings=case.settings("B2", start_date="2026-09-09"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
+    client, _ = api(case)
+    op_b1_ref, op_b2_ref = operation_ref(case, case.op_id), operation_ref(case, op_b2)
+    changeovers = detail(
+        client,
+        run_ref,
+        "changeovers",
+        comparison_mode="admission_official",
+        selected_candidate_ref=selected,
+    )["data"]
+    assert changeovers["scope"]["resource_view"] == "selected_batches"
+    ref_events = [row for row in changeovers["items"] if row["event_side"] == "reference"]
+    assert len(ref_events) == 1
+    event = ref_events[0]
+    assert (event["previous_operation_ref"], event["next_operation_ref"]) == (op_b1_ref, op_b2_ref)
+    prev_drill, next_drill = event["drill"]["previous"], event["drill"]["next"]
+    assert prev_drill["reference_view"] is True
+    assert prev_drill["resource_view"] == "full_candidate"
+    assert prev_drill["selected_row_ref"] == event["previous_row_ref"]
+    assert prev_drill["batch_ref"] == case.ref("batch", "B1")
+    assert next_drill["resource_view"] == "selected_batches"
+    assert next_drill["selected_row_ref"] == event["next_row_ref"]
+    workspace = detail(
+        client,
+        run_ref,
+        "reference-workspace",
+        selected_candidate_ref=prev_drill["candidate_ref"],
+        comparison_mode=prev_drill["comparison_mode"],
+        resource_view=prev_drill["resource_view"],
+        batch_ref=prev_drill["batch_ref"],
+        range_start=prev_drill["range_start"],
+        range_end=prev_drill["range_end"],
+    )["data"]
+    assert workspace["workspace_scope"]["resource_view"] == "full_candidate"
+    assert any(
+        task["operation_ref"] == op_b1_ref and task["row_ref"] == event["previous_row_ref"]
+        for task in workspace["tasks"]
+    )
+
+
+def test_one_operation_pair_changing_over_on_two_machines_keeps_one_event_per_machine(candidate_case):
+    """B1.op1（T1）与 B2.op1（T2）都分两段完工：B1 在 M1 08-09、M2 09-10，B2 在 M1 09-10、M2 10-11。
+    候选按实占段分设备排换型序列：同一对父任务在 M1、M2 上各切换一次，两个事件的永久编号带设备与两端段序号互不撞号，
+    M2 上的切换来自两道工序的第二段；钻取定位到各自的设备与段。"""
+    case, day = candidate_case, "2026-09-09"
+    add_pair(case, "M2", "O2")
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','精车')")
+    case.conn.executemany("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,'T2')", (("M1",), ("M2",)))
+    case.batch("B2")
+    op_b2 = case.operation("B2", op_type_id="T2", op_type_name="精车")
+    # B1 第 2 道（T2，未报工）让下一轮仍有可排工序；它排在 M1 上 B2 之后且同工种，不新增切换。
+    case.operation("B1", seq=2, op_type_id="T2", op_type_name="精车")
+    case.conn.commit()
+    adopter = service(case.conn)
+    _, v1_refs = compute(case, case.settings("B1", "B2", start_date=day))
+    v1_preview = adopter.preview(v1_refs[0])
+    assert v1_preview["validation"]["can_adopt"] is True, v1_preview
+    v1 = adopter.adopt(v1_refs[0], v1_preview["write_context"]["write_token"], "pair-two-machines-v1", INTENT)
+    version = v1["data"]["official_plan"]["version"]
+    m1, m2 = case.ref("machine", "M1"), case.ref("machine", "M2")
+    o1, o2 = case.ref("operator", "O1"), case.ref("operator", "O2")
+    for op_id, first_hour in ((case.op_id, 8), (op_b2, 9)):
+        for quantity, hour, machine, operator in ((1, first_hour, m1, o1), (2, first_hour + 1, m2, o2)):
+            outcome = case.command("create", case.task(version, op_id), case.values(
+                quantity, actual_start=f"{day}T{hour:02d}:00:00", actual_end=f"{day}T{hour + 1:02d}:00:00",
+                effective_processing_hours=1.0, actual_machine_ref=machine, actual_operator_ref=operator))
+            assert outcome["result"] == "committed", outcome
+    accepted = case.accept(key="pair-two-machines-run-2",
+                           settings=case.settings("B1", "B2", start_date=day, completed_policy="preserve_actuals"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert result["state"] == "complete", result
+    run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
+    client, _ = api(case)
+    query = {"selected_candidate_ref": selected, "reference_candidate_ref": selected}
+    changeovers = detail(client, run_ref, "changeovers", **dict(query, event_side="selected"))["data"]
+    previous_ref, next_ref = operation_ref(case, case.op_id), operation_ref(case, op_b2)
+    events = {item["machine_ref"]: item for item in changeovers["items"]}
+    assert set(events) == {m1, m2} and changeovers["page"]["total"] == 2
+    assert len({item["event_ref"] for item in changeovers["items"]}) == 2
+    previous_row, next_row = events[m1]["previous_row_ref"], events[m1]["next_row_ref"]
+    for machine, segment in ((m1, 0), (m2, 1)):
+        event = events[machine]
+        assert (event["previous_operation_ref"], event["next_operation_ref"]) == (previous_ref, next_ref)
+        # 同一对父任务行；第 2 台设备上的切换是两道工序各自第二段之间的切换。
+        assert (event["previous_row_ref"], event["next_row_ref"]) == (previous_row, next_row)
+        assert (event["previous_segment_index"], event["next_segment_index"]) == (segment, segment)
+        assert event["event_ref"] == ":".join(("selected", machine, previous_row, str(segment), next_row, str(segment)))
+        for name in ("previous", "next"):
+            drill = event["drill"][name]
+            assert (drill["resource_ref"], drill["selected_segment_index"]) == (machine, segment)
+    assert {m1, m2} <= {item["ref"] for item in changeovers["filter_options"]["machines"]}
+    on_m2 = detail(client, run_ref, "changeovers", **dict(query, event_side="selected", machine_ref=m2))["data"]
+    assert [item["event_ref"] for item in on_m2["items"]] == [events[m2]["event_ref"]]
+    summary = changeovers["summary"]["after"]["type_changeover_count"]
+    assert summary["value"] == 2

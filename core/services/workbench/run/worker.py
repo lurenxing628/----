@@ -1,34 +1,41 @@
 """One scheduler lock, short claim/result transactions, actual read-only computation."""
 
 from datetime import datetime
-from typing import Callable
+from typing import Any, Callable, ContextManager, Dict, cast
 
 from core.errors import AppError
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import read_stored_json
-from core.models.workbench_command import WorkbenchCommandRejected, WorkbenchCommandUncertain
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_compute import CandidateRunInputError
-from core.models.workbench_run_job import PROCESS_EXECUTOR_REF, validate_run_ref
 from core.models.workbench_run_receipt import FailedReceipt
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench.facts.candidate_facts import admit_generation_facts
 from core.services.workbench.facts.candidate_values import corrupt
-from core.services.workbench.facts.decision_read_models import decode_model, public_job_head
-from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from core.services.workbench.facts.decision_read_models import decode_model
+from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
 from core.services.workbench.facts.run_history_projection import (
     COMPUTATION_FAILED,
     admitted_run_input,
     failure_message,
     hold_failure_message,
 )
-from core.services.workbench.facts.run_input_codec import restore_execution_projections
+from core.services.workbench.facts.run_input_codec import (
+    prepare_execution_projections,
+    restore_execution_projections,
+)
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from data.repositories.workbench_run_repo import WorkbenchRunRepository
+from core.services.workbench.facts.run_input_rows import admit_run_dispositions
+from data.repositories.workbench_run_repo import DECISION_BASELINE_FIELDS, WorkbenchRunRepository
 from data.repositories.workbench_run_result_repo import WorkbenchRunResultRepository
 
 from .compute import compute_candidate_run
 from .result_preparation import prepare_run_result
-from .terminal import record_run_terminal, record_terminal_without_results
+from .terminal import (
+    prepare_terminal_without_results_from_row,
+    record_run_terminal,
+    record_terminal_without_results,
+)
 from .worker_claim import claim_run
 from .worker_snapshot import computation_database
 
@@ -58,28 +65,40 @@ def _check_facts(row, capture):
     return recorded
 
 
-def compute_owned_snapshot(snapshot, row, admission):
-    """Consume the caller's isolated database without copying it again; computation reads no clock."""
+def compute_owned_snapshot(snapshot, row):
+    """Consume the caller's isolated database without copying it again; computation reads no clock.
+
+    Solves strictly from ``WorkbenchRunJobs`` (``row``) first; only after solving succeeds does it read the
+    five comparison baseline columns from ``WorkbenchRunDecisionReadModels`` to build the decision read models.
+    """
     with candidate_read_snapshot(snapshot):
         current_capture = ProductionFactsCapture(snapshot)
         recorded = _check_facts(row, current_capture)
         raw_execution = read_stored_json(row["execution_json"], list)
-        normalized_input = admitted_run_input(read_stored_json(row["normalized_input_json"], dict))
+        dispositions = admit_run_dispositions(read_stored_json(row["dispositions_json"], list))
+        run_input = admitted_run_input(read_stored_json(row["normalized_input_json"], dict))
+        # 计算只读所选批次与最新正式计划的活跃闭包；范围外报工的工序行由台账快照按编号读。
+        current_capture.bind_scope(resolve_active_scope(snapshot, batch_refs=run_input.settings["batch_refs"]))
         captured_facts = read_stored_json(row["conditions_archive_json"], dict)
-        projections = restore_execution_projections(raw_execution)
-        computation = compute_candidate_run(snapshot, normalized_input, projections, capture=current_capture,
-                                            dispositions=admission["dispositions"])
+        prepared_execution = prepare_execution_projections(raw_execution)
+        projections = restore_execution_projections(prepared_execution)
+        computation = compute_candidate_run(snapshot, run_input, projections, capture=current_capture,
+                                            dispositions=dispositions)
+        admission = decode_model(
+            WorkbenchRunRepository(snapshot).decision_read_model(row["run_ref"], DECISION_BASELINE_FIELDS),
+            DECISION_BASELINE_FIELDS,
+        )
         capture = {
             "run_ref": row["run_ref"],
-            "input": normalized_input,
+            "input": run_input,
             "execution": raw_execution,
-            "baseline": read_stored_json(row["baseline_json"], dict),
             "revisions": recorded,
             "facts": captured_facts,
         }
-        facts = admit_generation_facts(capture)
-        identities = {op_id: ref for ref, op_id in facts.operations.items()}
-        return prepare_run_result(computation, identities, run=row, capture=capture, admission=admission, facts=facts)
+        facts = admit_generation_facts(capture, admitted_execution=prepared_execution)
+        return prepare_run_result(
+            computation, run=row, capture=capture, admission=admission, facts=facts, disposition=dispositions.by_ref
+        )
 
 
 class WorkbenchRunWorker:
@@ -95,60 +114,63 @@ class WorkbenchRunWorker:
     def _now(self):
         return self.clock().isoformat(timespec="microseconds")
 
-    def execute(self, run_ref, *, retry_original=None):
-        validate_run_ref(run_ref)
+    def execute(self, run_ref, *, admit_claim: ContextManager[bool]):
+        """Claim, compute and persist one run under the scheduler lock.
+
+        ``admit_claim`` is held across the short claim transaction only, which reads the run head; when it
+        yields False the host has stopped admitting claims, the run stays queued and nothing is returned.
+        The claimed run's admitted archive is read after the barrier, never inside it.
+        """
         if self.conn.in_transaction:
             raise RuntimeError("Run worker must own its connection's transactions")
         lock = RUN_SCHEDULE_LOCK
         if not lock.acquire(blocking=False):
             raise WorkbenchCommandRejected("scheduling_busy", "已经有一次排产在跑，这次没有重复计算。请等它结束后再看。")
         try:
-            row, existing = claim_run(self.conn, run_ref, self._now, retry_original)
+            with admit_claim as admitted:
+                if not admitted:
+                    return None
+                existing = claim_run(self.conn, run_ref, self._now)
             if existing is not None:
                 return existing
-            admission = decode_model(self.repo.admission_read_model(run_ref, fields=("scope", "decision")), ("scope", "decision"))
+            row = cast(Dict[str, Any], self.repo.get(run_ref))
             try:
-                prepared_result = self._compute(row, admission["decision"])
+                prepared_result = self._compute(row)
             except Exception as exc:
-                self._record_failure(row, exc, admission["decision"])
+                self._record_failure(row, exc)
                 raise
-            written = self._persist(row, prepared_result, admission["decision"])
-            return public_job_head({**row, **written}, admission["scope"], prepared_result.status_header)
+            written = self._persist(row, prepared_result)
+            return {"run_ref": run_ref, **written, "candidates": prepared_result.result_body.candidates}
         finally:
             lock.release()
 
-    def _compute(self, row, admission):
+    def _compute(self, row):
         if self.compute_runner is not None:
-            return self.compute_runner(self.conn, row, admission=admission)
+            return self.compute_runner(self.conn, row)
         with computation_database(self.conn) as snapshot:
-            return compute_owned_snapshot(snapshot, row, admission)
+            return compute_owned_snapshot(snapshot, row)
 
-    def _persist(self, row, prepared, admission):
+    def _persist(self, row, prepared):
         candidates, result = prepared.candidates, prepared.result
         try:
             with TransactionManager(self.conn).transaction(begin_immediate=True):
                 _check_facts(row, ProductionFactsCapture(self.conn))
-                current = self.repo.claim_head(row["run_ref"])
-                if current is None or current["state"] != "running" or current["executor_ref"] != PROCESS_EXECUTOR_REF:
-                    raise RuntimeError("Run ownership changed before result persistence")
                 self.results.save(row["run_ref"], candidates)
-                self.repo.insert_prepared_decision_read_models(
+                self.repo.finish_prepared_decision_read_models(row["run_ref"], prepared.read_models)
+                written = record_run_terminal(
+                    self.conn,
                     row["run_ref"],
-                    prepared.read_models["run_model"],
-                    prepared.read_models["candidate_models"],
-                    side_batches=prepared.read_models["side_batches"],
-                    operation_catalog=prepared.read_models["operation_catalog"],
-                    side_operations=prepared.read_models["side_operations"],
-                    side_resources=prepared.read_models["side_resources"],
+                    result,
+                    prepared.result_body,
+                    self._now(),
+                    accepted_at=row["accepted_at"],
+                    started_at=row["started_at"],
+                    entry_digests=prepared.entry_digests,
                 )
-                written = record_run_terminal(self.conn, row["run_ref"], result, prepared.result_body, self._now())
             return written
         except WorkbenchCommandRejected as exc:
-            self._record_failure(row, exc, admission)
+            self._record_failure(row, exc)
             raise
-        except Exception as exc:
-            # A COMMIT acknowledgement can fail after persistence. Recovery decides.
-            raise WorkbenchCommandUncertain(row["request_key"]) from exc
 
     def _public_error(self, exc):
         """这次失败的确定原因，原样给用户；内部异常的原文（堆栈、SQL、英文校验）只进 diagnostic。"""
@@ -163,10 +185,10 @@ class WorkbenchRunWorker:
             return {"code": "candidate_input_invalid", "message": self.app_error_message(exc)}
         return {"code": "candidate_computation_failed", "message": COMPUTATION_FAILED}
 
-    def _record_failure(self, row, exc, admission):
+    def _record_failure(self, row, exc):
         result = FailedReceipt("failed", self._public_error(exc), failure_diagnostic(exc))
-        try:
-            with TransactionManager(self.conn).transaction(begin_immediate=True):
-                record_terminal_without_results(self.conn, row, admission, result, self._now())
-        except Exception as storage_exc:
-            raise WorkbenchCommandUncertain(row["request_key"]) from storage_exc
+        entry_digests = prepare_terminal_without_results_from_row(row, result)
+        with TransactionManager(self.conn).transaction(begin_immediate=True):
+            record_terminal_without_results(
+                self.conn, row, result, self._now(), entry_digests=entry_digests
+            )

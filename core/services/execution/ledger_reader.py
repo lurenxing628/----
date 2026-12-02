@@ -5,98 +5,137 @@ row caps, ref syntax) lives here; the repository only reads what is stored.
 """
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
-from sqlite3 import Connection
-from typing import Any, Callable, Dict, Optional
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, FrozenSet, Optional, Set, Tuple
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import MAX_FACT_ROWS, MAX_OPERATIONS, public_ref, reject
-from core.models.workbench_plan_reference import WorkbenchPlanLocator
+from core.services.common.plan_catalog import PlanCatalog
 from data.repositories.execution_ledger_scope_repo import ExecutionLedgerScopeRepository
 from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
-from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 
-from .projection import active_report_dto, project_execution, report_dto
+from .projection import active_report_dto, project_execution, report_dto, validate_history_chain
 
 
-def _capped(read, refs, message):
-    result, count = read(refs, MAX_FACT_ROWS)
-    if count > MAX_FACT_ROWS:
+@dataclass(frozen=True)
+class AdmittedExecutionProjections:
+    """One ledger snapshot's execution projections indexed by ``operation_ref``, sharing ``plan_identity``."""
+
+    by_ref: Dict[str, ExecutionProjection]
+    plan_identity: Optional[Dict[str, Any]]
+
+
+def _bounded_read(read, refs, event_limit, used, fact_message):
+    """One repository read ``read(refs, rows) -> (value, count)`` of a cohort chunk.
+
+    Every row read is at least one event of ``event_limit``, so when the cohort's remaining event budget is the
+    tighter bound the read stops just past it and is refused with that limit's message, before the chunk is merged
+    or the next one read; otherwise the per-read fact cap applies with ``fact_message``."""
+    if event_limit is not None and event_limit.limit - used <= MAX_FACT_ROWS:
+        rows, message = event_limit.limit - used, event_limit.message
+    else:
+        rows, message = MAX_FACT_ROWS, fact_message
+    value, count = read(refs, rows)
+    if count > rows:
         reject(message, "query_too_large", 413)
-    return result
+    return value
 
 
-def project_loaded_operation(facts, ref, *, include_history: bool = True):
-    op = facts["operations"][ref]
+def loaded_operation_task_refs(facts, ref) -> Tuple[Optional[str], Optional[str]]:
+    """``ref``'s task ref in the load's current plan and in its comparison plan, None where that plan does not
+    arrange it: the ``current_task_ref``/``comparison_task_ref`` of its projection, read without projecting reports."""
+    current, comparison = facts["current_tasks"].get(ref), facts["comparison_tasks"].get(ref)
+    return (current["task_ref"] if current else None, comparison["task_ref"] if comparison else None)
+
+
+def project_loaded_operation_with_task_refs(
+    facts, ref, current_task_ref: Optional[str], comparison_task_ref: Optional[str]
+):
+    """``ref``'s projection over its effective reports with pre-read ``(current_task_ref, comparison_task_ref)``:
+    net execution facts, no report history.
+
+    A fully read operation's every stored chain, voided reports' included, is checked here, but no voided report
+    is built; ``history_view`` adds histories to a detail's public form."""
     active_loaded = facts.get("active_loaded")
     if active_loaded is not None and ref in active_loaded:
-        if include_history:
-            raise RuntimeError("Full report history requires load(..., include_history=True).")
-        reports = [
-            active_report_dto(row)
-            for row in facts["active_reports"].get(ref, ())
-        ]
-        return project_execution(
-            op,
-            reports,
-            current_task=facts["current_tasks"].get(ref),
-            comparison_task=facts["comparison_tasks"].get(ref),
-            plan_identity=facts["plan"],
-        )
-    voids = facts["voids"]
-    histories = facts["reports"].get(ref, {})
-    if set(facts["report_heads"].get(ref, ())) - set(histories):
-        reject("报工来源或更正记录损坏，请核对报工数据；仍不行请联系维护人员。", "storage_failure", 500)
-    reports = sorted(
-        (report_dto(rows, operation_ref=ref, report_ref=report_ref, include_history=include_history)
-         for report_ref, rows in histories.items()),
-        key=lambda row: (row.recorded_at, row.report_no),
-    )
-    voided = []
-    if voids:
-        if include_history:
-            voided = [
-                {
-                    "report": report.to_dict(),
-                    "void_fact": {key: value for key, value in voids[report.report_ref].items() if key != "request_key"},
-                }
-                for report in reports
-                if report.report_ref in voids
-            ]
-        reports = [report for report in reports if report.report_ref not in voids]
-    projection = project_execution(
-        op,
+        reports = [active_report_dto(row) for row in facts["active_reports"].get(ref, ())]
+    else:
+        histories = facts["reports"].get(ref, {})
+        voids = facts["voids"]
+        reports = []
+        for report_ref, rows in histories.items():
+            if report_ref in voids:
+                validate_history_chain(rows)
+            else:
+                reports.append(report_dto(rows))
+        reports.sort(key=lambda row: (row.recorded_at, row.report_no))
+    return project_execution(
+        facts["operations"][ref],
         reports,
-        current_task=facts["current_tasks"].get(ref),
-        comparison_task=facts["comparison_tasks"].get(ref),
+        current_task_ref=current_task_ref,
+        comparison_task_ref=comparison_task_ref,
         plan_identity=facts["plan"],
     )
-    if voided:
-        projection = replace(projection, voided_reports=voided)
-    return projection
 
 
-def project_loaded_facts(facts, *, include_history: bool = True):
-    return [project_loaded_operation(facts, ref, include_history=include_history) for ref in facts["operations"]]
+def project_loaded_operation(facts, ref):
+    return project_loaded_operation_with_task_refs(facts, ref, *loaded_operation_task_refs(facts, ref))
+
+
+def project_loaded_fact_map(facts) -> AdmittedExecutionProjections:
+    return AdmittedExecutionProjections(
+        by_ref={ref: project_loaded_operation(facts, ref) for ref in facts["operations"]},
+        plan_identity=facts["plan"],
+    )
+
+
+@dataclass(frozen=True)
+class ReportEventLimit:
+    """Most report events one ledger load may hold. A cohort read in bounded chunks is charged chunk by chunk as it
+    loads, so an oversized window is refused before its remaining chunks are read or anything is projected.
+
+    With ``effective_reports`` each effective report counts once; only a load without history (the actual Gantt)
+    counts this way. Otherwise every stored revision of fully read reports (voided reports' included) and every
+    void fact counts, and an effective report read without its history counts its stored revisions."""
+
+    limit: int
+    message: str
+    effective_reports: bool
+
+    def charge(self, used: int, facts, *, include_history: bool) -> int:
+        """``used`` plus the events of ``facts`` (one chunk's load); refused once the total passes the limit."""
+        voids = facts["voids"]
+        if self.effective_reports:
+            events = (sum(report_ref not in voids for group in facts["reports"].values() for report_ref in group)
+                      + sum(len(rows) for rows in facts["active_reports"].values()))
+        else:
+            events = sum(len(history) for group in facts["reports"].values() for history in group.values()) + len(voids)
+            if not include_history:
+                events += sum(row["revision_count"] for rows in facts["active_reports"].values() for row in rows)
+        total = used + events
+        if total > self.limit:
+            reject(self.message, "query_too_large", 413)
+        return total
 
 
 @dataclass
 class ExecutionLedgerReadScope:
     reader: "ExecutionLedgerReader"
-    clock: Dict[str, Any]
+    plan_catalog: Optional[PlanCatalog] = None
     plan: Optional[dict] = None
     plan_read: bool = False
     operations: Dict[str, Any] = field(default_factory=dict)
     task_maps: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
     resources: Dict[str, Any] = field(default_factory=dict)
-    comparison_plans: Dict[str, WorkbenchPlanLocator] = field(default_factory=dict)
+    comparison_plans: Set[str] = field(default_factory=set)
+    fact_changes: Dict[Tuple[str, str, Any, Any], Optional[Dict[str, Any]]] = field(default_factory=dict)
     facts: Dict[str, Any] = field(
         default_factory=lambda: {
             "loaded": set(),
             "active_loaded": set(),
             "active_reports": {},
             "reports": {},
-            "report_heads": {},
             "voids": {},
             "scope_tasks": {},
         }
@@ -108,21 +147,12 @@ class ExecutionLedgerReadScope:
 
 
 class ExecutionLedgerReader:
-    def __init__(self, conn, *, current_plan_provider: Callable[[Connection], Optional[dict]]):
+    def __init__(self, conn, *, current_plan_provider: Optional[Callable[[PlanCatalog], Optional[dict]]]):
         self.conn = conn
         self.current_plan_provider = current_plan_provider
         self.repo = WorkbenchExecutionRepository(conn)
 
     # ---- judgement over repository facts ----
-
-    def read_clock(self):
-        clock = self.repo.clock()
-        if clock is None:
-            reject("报工或计划状态资料缺失，请联系维护人员核对。", "execution_ledger_unavailable", 409)
-        return clock
-
-    def revision_clock(self, scope: ExecutionLedgerReadScope):
-        return scope.clock
 
     def seed_operations(self, scope: ExecutionLedgerReadScope, rows):
         scope.operations.update((row["operation_ref"], row) for row in rows)
@@ -132,28 +162,32 @@ class ExecutionLedgerReader:
         return self._operation_rows(scope, values)
 
     def _operation_rows(self, scope: ExecutionLedgerReadScope, values):
-        if len(values) > MAX_OPERATIONS:
-            reject(f"执行工序超过单次{MAX_OPERATIONS}条读取上限。", "query_too_large", 413)
+        """``values``' identity rows from the snapshot cache; refs it has not read yet are read in
+        ``MAX_OPERATIONS`` chunks, the same per-read cap ``load`` uses."""
         stored = scope.operations
         missing = [ref for ref in values if ref not in stored]
-        if missing:
-            stored.update(self.repo.operation_rows(missing))
+        for start in range(0, len(missing), MAX_OPERATIONS):
+            stored.update(self.repo.operation_rows(missing[start:start + MAX_OPERATIONS]))
         result = {ref: stored[ref] for ref in values if ref in stored}
         if len(result) != len(values):
             reject("工序关联资料缺失，请刷新重选；仍无法打开时请联系维护人员。", "entity_not_found", 404)
         return result
 
-    def task_map(self, scope: ExecutionLedgerReadScope, operation_refs, plan_ref, *, cohort=False):
+    def task_map(self, scope: ExecutionLedgerReadScope, operation_refs, plan_ref):
         if plan_ref is None:
             return {}
         refs = list(operation_refs)
+        stored = self._fill_task_map(scope, refs, plan_ref)
+        return {ref: stored[ref] for ref in refs if stored[ref] is not None}
+
+    def _fill_task_map(self, scope: ExecutionLedgerReadScope, refs, plan_ref):
+        """Read the plan's tasks of ``refs`` this snapshot has not mapped yet; the request-local map is returned."""
         stored = scope.task_maps.setdefault(plan_ref, {})
         missing = [ref for ref in refs if ref not in stored]
         if missing:
-            rows = self.repo.cohort_task_rows(missing, plan_ref) if cohort else self.repo.task_rows(missing, plan_ref)
-            result = {row["operation_ref"]: row for row in rows}
+            result = {row["operation_ref"]: row for row in self.repo.task_rows(missing, plan_ref)}
             stored.update((ref, result.get(ref)) for ref in missing)
-        return {ref: stored[ref] for ref in refs if stored[ref] is not None}
+        return stored
 
     def resources(self, scope: ExecutionLedgerReadScope, refs):
         refs = sorted(set(refs))
@@ -174,8 +208,7 @@ class ExecutionLedgerReader:
             operations = scope.operations
             current_ref = scope.plan["plan_ref"] if scope.plan else None
             for plan_ref, tasks in scope.task_maps.items():
-                locator = bindings.get(plan_ref)
-                if plan_ref != current_ref and (locator is None or locator.plan_role != "adopted"):
+                if plan_ref != current_ref and plan_ref not in bindings:
                     continue
                 for operation_ref, task in tasks.items():
                     if task is None or task["schedule_id"] not in pending or task["schedule_id"] in stored:
@@ -217,31 +250,58 @@ class ExecutionLedgerReader:
                     tasks[row[4]] = task
         return [row for schedule_id in sorted(wanted) for row in stored[schedule_id]]
 
-    def reported_operation_without_schedule_row(self, scope: ExecutionLedgerReadScope):
-        stored = scope.facts
-        if "reported_scope" not in stored:
-            stored["reported_scope"] = ExecutionLedgerScopeRepository(self.conn).reported_operation_without_schedule_row()
-        return stored["reported_scope"]
+    def closed_out_operation_refs(self, facts) -> FrozenSet[str]:
+        """``facts`` 里已结案退出当前正式计划的工序编号集合。
 
-    def report_header(self, *, report_ref):
-        public_ref(report_ref)
-        return self.repo.report_header(report_ref=report_ref)
+        结案退出：工序有效、不在当前正式计划里，所属批次整批台账完工且当前正式计划里没有这批的工序，并曾排入此前的
+        正式计划。这类工序的原报工只能补齐或更正有效工时和备注。工序都在当前正式计划里或没有当前正式计划时不读库。"""
+        plan = facts["plan"]
+        outside = [ref for ref in facts["operations"] if ref not in facts["current_tasks"]]
+        if plan is None or not outside:
+            return frozenset()
+        return self.repo.closed_out_operation_refs(outside, plan["version"])
 
     # ---- snapshots and projections ----
 
     @contextmanager
-    def read_snapshot(self):
-        """One cached ledger view per read transaction; a caller's open transaction is joined, never nested."""
+    def read_snapshot(self, *, plan_catalog: Optional[PlanCatalog] = None):
+        """One cached ledger view per read transaction; a caller's open transaction is joined, never nested.
+        Opening it reads nothing: every fact is read on first use inside the transaction."""
         with ExitStack() as owned:
             if not self.conn.in_transaction:
                 owned.enter_context(TransactionManager(self.conn).transaction())
-            yield ExecutionLedgerReadScope(reader=self, clock=self.read_clock())
+            yield ExecutionLedgerReadScope(reader=self, plan_catalog=plan_catalog)
+
+    def _plan_catalog(self, scope: ExecutionLedgerReadScope) -> PlanCatalog:
+        if scope.plan_catalog is None:
+            scope.plan_catalog = PlanCatalog(self.conn)
+        return scope.plan_catalog
 
     def current_plan(self, scope: ExecutionLedgerReadScope):
         if not scope.plan_read:
-            scope.plan = self.current_plan_provider(self.conn)
+            scope.plan = (
+                None
+                if self.current_plan_provider is None
+                else self.current_plan_provider(self._plan_catalog(scope))
+            )
             scope.plan_read = True
         return scope.plan
+
+    def _bind_plan_tasks(self, scope: ExecutionLedgerReadScope, operations, *, comparison_plan_ref):
+        plan = self.current_plan(scope)
+        if comparison_plan_ref is not None and (plan is None or comparison_plan_ref != plan["plan_ref"]):
+            admitted = scope.comparison_plans
+            if comparison_plan_ref not in admitted:
+                self._plan_catalog(scope).bindings.resolve_plan(comparison_plan_ref)
+                admitted.add(comparison_plan_ref)
+        current_plan_ref = plan["plan_ref"] if plan else None
+        current_tasks = self.task_map(scope, operations, current_plan_ref)
+        comparison_tasks = (
+            current_tasks
+            if comparison_plan_ref is not None and comparison_plan_ref == current_plan_ref
+            else self.task_map(scope, operations, comparison_plan_ref)
+        )
+        return current_tasks, comparison_tasks, plan
 
     def load(
         self,
@@ -250,47 +310,68 @@ class ExecutionLedgerReader:
         *,
         comparison_plan_ref=None,
         include_history: bool = True,
-        _admitted_refs=False,
+        event_limit: Optional[ReportEventLimit] = None,
     ):
-        """Private stored facts, not a public response or a second ledger."""
-        operations = (
-            self._operation_rows(scope, operation_refs)
-            if _admitted_refs
-            else self.operation_rows(scope, operation_refs)
+        """Read a complete cohort in bounded batches under one ledger snapshot.
+
+        The operation/fact limits apply to each repository read, not to a
+        paginated consumer's complete cohort. Merge facts before projection so
+        reports, revisions, voids and task bindings keep the same semantics as
+        one admitted load. ``event_limit`` covers the whole cohort: each batch's
+        reads stop at the budget the earlier batches left, and the batch is
+        charged as soon as it loads, so an oversized cohort stops before the next
+        batch is read.
+        """
+        refs = list(dict.fromkeys(public_ref(ref) for ref in operation_refs))
+        if len(refs) > MAX_OPERATIONS:
+            # Fill each plan's request-local task map once for the whole cohort, so the
+            # chunked loads below reuse it instead of querying the plan again per chunk;
+            # operation and report facts still use their bounded loads.
+            plan = self.current_plan(scope)
+            current_ref = plan["plan_ref"] if plan else None
+            for plan_ref in dict.fromkeys(ref for ref in (current_ref, comparison_plan_ref) if ref is not None):
+                self._fill_task_map(scope, refs, plan_ref)
+        result = self._load(scope, refs[:MAX_OPERATIONS], comparison_plan_ref=comparison_plan_ref,
+                            include_history=include_history, event_limit=event_limit, used=0)
+        used = 0 if event_limit is None else event_limit.charge(0, result, include_history=include_history)
+        for start in range(MAX_OPERATIONS, len(refs), MAX_OPERATIONS):
+            batch = self._load(scope, refs[start:start + MAX_OPERATIONS], comparison_plan_ref=comparison_plan_ref,
+                               include_history=include_history, event_limit=event_limit, used=used)
+            if event_limit is not None:
+                used = event_limit.charge(used, batch, include_history=include_history)
+            for key in ("operations", "reports", "voids", "current_tasks", "comparison_tasks"):
+                result[key].update(batch[key])
+            if not include_history:
+                result["active_loaded"].update(batch["active_loaded"])
+                result["active_reports"].update(batch["active_reports"])
+        return result
+
+    def _load(self, scope: ExecutionLedgerReadScope, refs, *, comparison_plan_ref, include_history: bool,
+              event_limit: Optional[ReportEventLimit], used: int):
+        """One bounded chunk of admitted ``refs``; its repository reads stop at the cohort's remaining
+        ``event_limit`` budget after ``used`` events, and the caller charges the chunk."""
+        operations = self._operation_rows(scope, refs)
+        current_tasks, comparison_tasks, plan = self._bind_plan_tasks(
+            scope, operations, comparison_plan_ref=comparison_plan_ref
         )
-        plan = self.current_plan(scope)
-        if comparison_plan_ref is not None and (plan is None or comparison_plan_ref != plan["plan_ref"]):
-            admitted = scope.comparison_plans
-            if comparison_plan_ref not in admitted:
-                admitted[comparison_plan_ref] = WorkbenchPlanIdentityRepository(self.conn).resolve_plan(comparison_plan_ref)
         stored = scope.facts
-        current_plan_ref = plan["plan_ref"] if plan else None
-        current_tasks = self.task_map(scope, operations, current_plan_ref)
-        comparison_tasks = (
-            current_tasks
-            if comparison_plan_ref is not None and comparison_plan_ref == current_plan_ref
-            else self.task_map(scope, operations, comparison_plan_ref)
-        )
         if not include_history:
             missing_active = [
                 ref for ref in operations if ref not in stored["active_loaded"] and ref not in stored["loaded"]
             ]
             if missing_active:
-                active, active_count = self.repo.active_reports(missing_active, MAX_FACT_ROWS)
-                if active_count > MAX_FACT_ROWS:
-                    reject("报工及更正历史超过读取上限，请缩小范围。", "query_too_large", 413)
+                active = _bounded_read(self.repo.active_reports, missing_active, event_limit, used,
+                                       "报工及更正历史超过读取上限，请缩小范围。")
                 stored["active_reports"].update(active)
                 stored["active_loaded"].update(missing_active)
             active_loaded = {ref for ref in operations if ref in stored["active_loaded"] and ref not in stored["loaded"]}
             active_reports = {ref: stored["active_reports"][ref] for ref in active_loaded if ref in stored["active_reports"]}
             full_refs = [ref for ref in operations if ref not in active_loaded]
             reports = {ref: stored["reports"][ref] for ref in full_refs if ref in stored["reports"]}
-            report_heads = {ref: stored["report_heads"][ref] for ref in full_refs if ref in stored["report_heads"]}
             report_refs = {report_ref for group in reports.values() for report_ref in group}
             voids = {ref: stored["voids"][ref] for ref in report_refs if ref in stored["voids"]}
-            orphan_count = sum(len(refs) for refs in report_heads.values()) - len(report_refs)
             active_total = sum(len(rows) for rows in active_reports.values())
-            history_total = sum(len(rows) for group in reports.values() for rows in group.values()) + orphan_count
+            history_total = sum(len(rows) for group in reports.values() for rows in group.values())
             if active_total + history_total > MAX_FACT_ROWS or len(voids) > MAX_FACT_ROWS:
                 reject("报工及历史记录超过读取上限，请缩小范围。", "query_too_large", 413)
             return {
@@ -298,92 +379,32 @@ class ExecutionLedgerReader:
                 "active_loaded": active_loaded,
                 "active_reports": active_reports,
                 "reports": reports,
-                "report_heads": report_heads,
                 "voids": voids,
                 "current_tasks": current_tasks,
                 "comparison_tasks": comparison_tasks,
                 "plan": plan,
-                "clock": scope.clock,
             }
         missing = {ref: row for ref, row in operations.items() if ref not in stored["loaded"]}
         if missing:
-            reports, report_heads, report_count = self.repo.reports(missing, MAX_FACT_ROWS)
-            if report_count > MAX_FACT_ROWS:
-                reject("报工及更正历史超过读取上限，请缩小范围。", "query_too_large", 413)
-            voids = _capped(self.repo.report_voids, missing, "报工撤销历史超过读取上限，请缩小范围。")
+            reports = _bounded_read(self.repo.reports, missing, event_limit, used,
+                                    "报工及更正历史超过读取上限，请缩小范围。")
+            voids = _bounded_read(self.repo.report_voids, missing, event_limit, used,
+                                  "报工撤销历史超过读取上限，请缩小范围。")
             stored["reports"].update(reports)
-            stored["report_heads"].update(report_heads)
             stored["voids"].update(voids)
             stored["loaded"].update(missing)
         reports = {ref: stored["reports"][ref] for ref in operations if ref in stored["reports"]}
-        report_heads = {ref: stored["report_heads"][ref] for ref in operations if ref in stored["report_heads"]}
         report_refs = {report_ref for group in reports.values() for report_ref in group}
         voids = {ref: stored["voids"][ref] for ref in report_refs if ref in stored["voids"]}
-        orphan_count = sum(len(refs) for refs in report_heads.values()) - len(report_refs)
-        if (sum(len(rows) for group in reports.values() for rows in group.values()) + orphan_count > MAX_FACT_ROWS
+        if (sum(len(rows) for group in reports.values() for rows in group.values()) > MAX_FACT_ROWS
                 or len(voids) > MAX_FACT_ROWS):
             reject("报工及历史记录超过读取上限，请缩小范围。", "query_too_large", 413)
-        return {"operations": operations, "reports": reports, "report_heads": report_heads, "voids": voids,
-                "current_tasks": current_tasks, "comparison_tasks": comparison_tasks, "plan": plan,
-                "clock": scope.clock}
+        return {"operations": operations, "reports": reports, "voids": voids,
+                "current_tasks": current_tasks, "comparison_tasks": comparison_tasks, "plan": plan}
 
-    def load_many(
-        self,
-        scope: ExecutionLedgerReadScope,
-        operation_refs,
-        *,
-        comparison_plan_ref=None,
-        include_history: bool = True,
-    ):
-        """Read a complete cohort in bounded batches under one ledger snapshot.
-
-        The operation/fact limits apply to each repository read, not to a
-        paginated consumer's complete cohort. Merge facts before projection so
-        reports, revisions, voids and task bindings keep the same semantics as
-        one admitted load.
-        """
-        refs = list(dict.fromkeys(public_ref(ref) for ref in operation_refs))
-        if len(refs) <= MAX_OPERATIONS:
-            return self.load(
-                scope,
-                refs,
-                comparison_plan_ref=comparison_plan_ref,
-                include_history=include_history,
-                _admitted_refs=True,
-            )
-        # A SQL parameter chunk otherwise scans the same plan again.
-        # Keep only this cohort in the existing, request-local map;
-        # operation and report facts still use their bounded loads.
-        plan = self.current_plan(scope)
-        for plan_ref in dict.fromkeys([plan["plan_ref"] if plan else None, comparison_plan_ref]):
-            self.task_map(scope, refs, plan_ref, cohort=True)
-        result = self.load(
-            scope,
-            refs[:MAX_OPERATIONS],
-            comparison_plan_ref=comparison_plan_ref,
-            include_history=include_history,
-            _admitted_refs=True,
-        )
-        for start in range(MAX_OPERATIONS, len(refs), MAX_OPERATIONS):
-            batch = self.load(
-                scope,
-                refs[start:start + MAX_OPERATIONS],
-                comparison_plan_ref=comparison_plan_ref,
-                include_history=include_history,
-                _admitted_refs=True,
-            )
-            for key in ("operations", "reports", "report_heads", "voids", "current_tasks", "comparison_tasks"):
-                result[key].update(batch[key])
-            if not include_history:
-                result["active_loaded"].update(batch["active_loaded"])
-                result["active_reports"].update(batch["active_reports"])
-        return result
-
-    def project_operation(self, facts, ref, *, include_history: bool = True):
-        return project_loaded_operation(facts, ref, include_history=include_history)
-
-    def project_loaded(self, facts, *, include_history: bool = True):
-        return [self.project_operation(facts, ref, include_history=include_history) for ref in facts["operations"]]
-
-    def project_operations(self, scope: ExecutionLedgerReadScope, operation_refs):
-        return self.project_loaded(self.load_many(scope, operation_refs))
+    def project_operation_map(
+        self, scope: ExecutionLedgerReadScope, operation_refs
+    ) -> AdmittedExecutionProjections:
+        """The one projection map of preflight, run admission and the adoption check: effective reports only,
+        indexed by ``operation_ref`` with the snapshot's single ``plan_identity``."""
+        return project_loaded_fact_map(self.load(scope, operation_refs, include_history=False))

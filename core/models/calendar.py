@@ -5,7 +5,6 @@ from typing import Any, Dict, Optional
 
 from core.errors import ValidationError
 from core.shared.stored_dates import stored_date
-from core.shared.strict_parse import is_stored_number
 
 from ._helpers import RowLike
 
@@ -15,27 +14,20 @@ _SCOPE_LABELS = {"WorkCalendar": "工作日历", "OperatorCalendar": "个人日�
 def _parse_common_calendar_row(row: RowLike, scope: str) -> Dict[str, Any]:
     """Stored row -> model. Every column is required by the DDL; only periods own time, so no clock or hours here.
 
-    类型与两项许可由存储值域约束保证只有规范代号，这里直接取；日期与效率的格式和正数不在约束里，仍在这里核。
+    类型、两项许可与效率的正有限数范围由存储值域约束保证，这里直接取；日期格式不在约束里，仍在这里核。
     工作时段文本原样带出，由 ``calendar_periods.decode_periods`` 在用到时一处准入（损坏报存储失败）。
     """
-    day = str(row["date"])
-    if stored_date(day) is None:
+    day = stored_date(row["date"])
+    if day is None:
         raise ValidationError(
             f"{_SCOPE_LABELS[scope]}里有日期填得不对，请按 2026-09-13 这样改好。",
             field="date",
             details={"reason": "invalid_calendar_date", "table": scope},
         )
-    efficiency = row["efficiency"]
-    if not is_stored_number(efficiency, positive=True):
-        raise ValidationError(
-            f"{_SCOPE_LABELS[scope]}里 {day} 的效率读不出来或不大于 0，请到{_SCOPE_LABELS[scope]}重新设置这一天。",
-            field="efficiency",
-            details={"reason": "invalid_calendar_number", "table": scope, "field": "efficiency"},
-        )
     return {
         "date": day,
         "day_type": row["day_type"],
-        "efficiency": float(efficiency),
+        "efficiency": row["efficiency"],
         "allow_normal": row["allow_normal"],
         "allow_urgent": row["allow_urgent"],
         "remark": row["remark"],
@@ -97,7 +89,7 @@ class OperatorCalendar:
     @classmethod
     def from_row(cls, row: RowLike) -> OperatorCalendar:
         return cls(
-            operator_id=str(row["operator_id"]),
+            operator_id=row["operator_id"],
             **_parse_common_calendar_row(row, "OperatorCalendar"),
         )
 

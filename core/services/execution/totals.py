@@ -44,8 +44,13 @@ def report_totals(reports, source):
     return totals
 
 
+def quantity_exceeds(known, target):
+    """累计已知完工数量超过目标数量；目标数量未知时不算超报。"""
+    return target is not None and known > target
+
+
 def quantity_consistency(totals, target):
     gaps = []
-    if target is not None and totals.known > target:
+    if quantity_exceeds(totals.known, target):
         gaps.append(gap("quantity_exceeded", "已报的累计完工数量超过了这道工序的目标数量，旧完工记录仍然保留，请核对数量。"))
     return gaps

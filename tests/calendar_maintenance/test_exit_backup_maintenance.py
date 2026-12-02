@@ -31,8 +31,8 @@ def test_exit_backup_maintenance(db_path, tmp_path, monkeypatch) -> None:
 
     from flask import Flask
 
-    from core.infrastructure.backup import maintenance_window
     from core.infrastructure.database import get_connection
+    from core.infrastructure.maintenance_lock import maintenance_window
     from core.services.workbench.facts.system_journal import system_journal_directory
     from data.repositories.system_config_repo import SystemConfigRepository
     from web.bootstrap import factory as factory_mod
@@ -141,6 +141,238 @@ def test_unconfirmed_config_connection_close_skips_exit_backup_with_its_own_reas
     assert "维护状态或停止屏障未核实" not in caplog.text
 
 
+def test_corrupt_log_cleanup_blob_does_not_block_exit_backup_or_auto_backup_maintenance(
+    db_path, tmp_path, monkeypatch, caplog
+) -> None:
+    """auto_log_cleanup_enabled 存成 BLOB 时，退出备份读取仍返回 True，空闲维护仍正常执行自动备份判断且仅跳过日志清理。"""
+    from contextlib import nullcontext
+
+    from flask import Flask
+
+    from core.infrastructure.database import get_connection
+    from core.infrastructure.operation_logging import OperationLogger
+    from core.services.system import system_maintenance_service as maintenance_mod
+    from core.services.system.system_maintenance_service import SystemMaintenanceService
+    from core.services.workbench.facts.system_journal import system_journal_directory
+    from data.repositories.system_config_repo import SystemConfigRepository
+    from web.bootstrap.launcher_shutdown import RuntimeExitBackupManager, read_exit_backup_enabled
+
+    backup_dir = os.path.join(str(tmp_path), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            SystemConfigRepository(conn).set("auto_backup_enabled", "yes")
+            conn.execute(
+                "INSERT OR REPLACE INTO SystemConfig(config_key, config_value) VALUES (?, ?)",
+                ("auto_log_cleanup_enabled", b"no"),
+            )
+    finally:
+        conn.close()
+
+    app = Flask(__name__)
+    app.config.update(
+        DATABASE_PATH=db_path,
+        BACKUP_DIR=backup_dir,
+        BACKUP_KEEP_DAYS=7,
+        WORKBENCH_SYSTEM_JOURNAL_DIR=system_journal_directory(db_path),
+    )
+    manager = RuntimeExitBackupManager(app)
+    assert read_exit_backup_enabled(manager, get_connection) is True
+
+    backup_calls = []
+
+    def fake_run_auto_backup(_conn, **kwargs):
+        backup_calls.append(kwargs["job_key"])
+        return True
+
+    monkeypatch.setattr(maintenance_mod, "run_auto_backup", fake_run_auto_backup)
+    logger = logging.getLogger("tests.corrupt_log_cleanup_blob")
+    conn = get_connection(db_path)
+    try:
+        with caplog.at_level(logging.ERROR, logger=logger.name):
+            SystemMaintenanceService.run_if_due(
+                conn,
+                db_path=db_path,
+                backup_dir=backup_dir,
+                backup_keep_days_default=7,
+                logger=logger,
+                op_logger=OperationLogger(conn, logger=logger),
+                admission_window=nullcontext,
+            )
+    finally:
+        conn.close()
+
+    assert backup_calls == [SystemMaintenanceService.JOB_AUTO_BACKUP]
+    assert "自动清理操作日志配置无效，已跳过本轮自动清理操作日志" in caplog.text
+
+    # 当 auto_backup_enabled 本身存成 BLOB 时，read_exit_backup_enabled 仍严格拒绝并返回 None
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO SystemConfig(config_key, config_value) VALUES (?, ?)",
+                ("auto_backup_enabled", b"yes"),
+            )
+    finally:
+        conn.close()
+    assert read_exit_backup_enabled(manager, get_connection) is None
+
+
+@pytest.mark.parametrize(
+    ("config_key", "bad_value"),
+    [
+        ("auto_backup_enabled", b"yes"),
+        ("auto_backup_enabled", "yse"),
+        ("auto_backup_interval_minutes", "invalid"),
+        ("auto_backup_interval_minutes", "0"),
+    ],
+)
+def test_invalid_auto_backup_config_skips_backup_pauses_backup_cleanup_and_keeps_log_cleanup(
+    db_path, tmp_path, monkeypatch, caplog, config_key, bad_value
+) -> None:
+    """auto_backup 配置无效（BLOB / 非法 yes/no 文本 / 非法整数）时，跳过自动备份、B01(2) 暂停备份清理，日志清理照常执行。"""
+    from contextlib import nullcontext
+
+    from core.infrastructure.database import get_connection
+    from core.infrastructure.operation_logging import OperationLogger
+    from core.services.system import system_maintenance_service as maintenance_mod
+    from core.services.system.system_config_service import SystemConfigService
+    from core.services.system.system_maintenance_service import SystemMaintenanceService
+    from data.repositories.system_config_repo import SystemConfigRepository
+
+    backup_dir = os.path.join(str(tmp_path), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            repo = SystemConfigRepository(conn)
+            repo.set("auto_backup_enabled", "yes")
+            repo.set("auto_backup_cleanup_enabled", "yes")
+            repo.set("auto_log_cleanup_enabled", "yes")
+            conn.execute(
+                "INSERT OR REPLACE INTO SystemConfig(config_key, config_value) VALUES (?, ?)",
+                (config_key, bad_value),
+            )
+    finally:
+        conn.close()
+
+    backup_calls = []
+    backup_cleanup_calls = []
+    log_cleanup_calls = []
+
+    monkeypatch.setattr(
+        maintenance_mod,
+        "run_auto_backup",
+        lambda _conn, **kwargs: (backup_calls.append(kwargs) or True),
+    )
+    monkeypatch.setattr(
+        maintenance_mod,
+        "run_auto_backup_cleanup",
+        lambda _conn, **kwargs: (backup_cleanup_calls.append(kwargs) or True),
+    )
+    monkeypatch.setattr(
+        maintenance_mod,
+        "run_auto_log_cleanup",
+        lambda _conn, **kwargs: (log_cleanup_calls.append(kwargs) or True),
+    )
+
+    logger = logging.getLogger("tests.invalid_auto_backup_config_b01_2")
+    conn = get_connection(db_path)
+    try:
+        if config_key == "auto_backup_enabled":
+            with pytest.raises(ValueError, match="auto_backup_enabled"):
+                SystemConfigService(conn).is_auto_backup_enabled()
+        with caplog.at_level(logging.WARNING, logger=logger.name):
+            SystemMaintenanceService.run_if_due(
+                conn,
+                db_path=db_path,
+                backup_dir=backup_dir,
+                backup_keep_days_default=7,
+                logger=logger,
+                op_logger=OperationLogger(conn, logger=logger),
+                admission_window=nullcontext,
+            )
+    finally:
+        conn.close()
+
+    assert backup_calls == []
+    assert backup_cleanup_calls == []
+    assert len(log_cleanup_calls) == 1
+    assert "自动备份配置无效，已跳过本轮自动备份并暂停本轮自动清理备份" in caplog.text
+    assert "reason=auto_backup_failed_this_round" in caplog.text
+
+
+def test_out_of_range_auto_backup_keep_days_keeps_backup_and_log_cleanup_while_skipping_backup_cleanup(
+    db_path, tmp_path, monkeypatch, caplog
+) -> None:
+    """auto_backup_keep_days 越界（如 '0'）时，自动备份照常执行、自动清理备份因配置无效跳过、日志清理照常执行。"""
+    from contextlib import nullcontext
+
+    from core.infrastructure.database import get_connection
+    from core.infrastructure.operation_logging import OperationLogger
+    from core.services.system import system_maintenance_service as maintenance_mod
+    from core.services.system.system_maintenance_service import SystemMaintenanceService
+    from data.repositories.system_config_repo import SystemConfigRepository
+
+    backup_dir = os.path.join(str(tmp_path), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            repo = SystemConfigRepository(conn)
+            repo.set("auto_backup_enabled", "yes")
+            repo.set("auto_backup_cleanup_enabled", "yes")
+            repo.set("auto_log_cleanup_enabled", "yes")
+            conn.execute(
+                "INSERT OR REPLACE INTO SystemConfig(config_key, config_value) VALUES (?, ?)",
+                ("auto_backup_keep_days", "0"),
+            )
+    finally:
+        conn.close()
+
+    backup_calls = []
+    backup_cleanup_calls = []
+    log_cleanup_calls = []
+
+    monkeypatch.setattr(
+        maintenance_mod,
+        "run_auto_backup",
+        lambda _conn, **kwargs: (backup_calls.append(kwargs) or True),
+    )
+    monkeypatch.setattr(
+        maintenance_mod,
+        "run_auto_backup_cleanup",
+        lambda _conn, **kwargs: (backup_cleanup_calls.append(kwargs) or True),
+    )
+    monkeypatch.setattr(
+        maintenance_mod,
+        "run_auto_log_cleanup",
+        lambda _conn, **kwargs: (log_cleanup_calls.append(kwargs) or True),
+    )
+
+    logger = logging.getLogger("tests.invalid_auto_backup_keep_days")
+    conn = get_connection(db_path)
+    try:
+        with caplog.at_level(logging.ERROR, logger=logger.name):
+            SystemMaintenanceService.run_if_due(
+                conn,
+                db_path=db_path,
+                backup_dir=backup_dir,
+                backup_keep_days_default=7,
+                logger=logger,
+                op_logger=OperationLogger(conn, logger=logger),
+                admission_window=nullcontext,
+            )
+    finally:
+        conn.close()
+
+    assert len(backup_calls) == 1
+    assert backup_cleanup_calls == []
+    assert len(log_cleanup_calls) == 1
+    assert "自动清理备份配置无效，已跳过本轮自动清理备份：系统配置 auto_backup_keep_days 取值越界" in caplog.text
+
+
 def test_operation_log_cleanup_uses_utc_boundary_and_keeps_limits(schema_conn, tmp_path, monkeypatch):
     from datetime import datetime
 
@@ -198,15 +430,12 @@ def test_operation_log_detail_is_strict_json_and_rejects_non_finite_numbers(sche
 
 def test_unreadable_stale_maintenance_lock_fails_closed_without_deleting_lock(tmp_path, monkeypatch):
     import os
-    import time
 
     from core.infrastructure import maintenance_lock
 
     db_path = tmp_path / "aps.db"
     lock_path = tmp_path / "aps.db.maintenance.lock"
     lock_path.write_text(f"pid={os.getpid()} action=backup ts=2026-10-01T00:00:00", encoding="utf-8")
-    stale_time = time.time() - 600
-    os.utime(lock_path, (stale_time, stale_time))
 
     def deny_read(_path):
         raise PermissionError("permission denied reading lock file")
@@ -246,31 +475,27 @@ def test_maintenance_tasks_overview_and_records_share_one_result_classification(
     journal = SystemMaintenanceJournal(str(journal_dir), str(db_file))
 
     # 1) 备份目录不存在 + 日志条数未超保底：两项清理均为 skipped，overview 与 maintenance_records 一致
-    assert cleanup_task.maybe_run_auto_backup_cleanup(
+    assert cleanup_task.run_auto_backup_cleanup(
         schema_conn,
         job_repo=job_repo,
         now=now,
-        interval_minutes=60,
         backup_dir=str(backup_dir),
         keep_days=7,
         max_backup_delete_per_run=10,
         job_key="auto_backup_cleanup",
         logger=logger,
         op_logger=op_logger,
-        is_due_fn=lambda *_args: True,
     ) is True
-    assert cleanup_task.maybe_run_auto_log_cleanup(
+    assert cleanup_task.run_auto_log_cleanup(
         schema_conn,
         job_repo=job_repo,
         now=now,
-        interval_minutes=60,
         keep_days=7,
         min_keep_logs=50,
         max_log_delete_per_run=10,
         job_key="auto_log_cleanup",
         logger=logger,
         op_logger=op_logger,
-        is_due_fn=lambda *_args: True,
     ) is True
 
     overview = build_system_overview(
@@ -302,7 +527,7 @@ def test_maintenance_tasks_overview_and_records_share_one_result_classification(
     backup_dir.mkdir(parents=True, exist_ok=True)
     fake_backup = backup_dir / "aps_backup_20261016_080000_auto.db"
     fake_backup.write_bytes(b"backup-bytes")
-    monkeypatch.setattr(backup_task.BackupManager, "backup", lambda self, suffix="auto": str(fake_backup))
+    monkeypatch.setattr(backup_task.BackupManager, "backup", lambda self, suffix: str(fake_backup))
 
     orig_stat = backup_task.os.stat
 
@@ -312,19 +537,17 @@ def test_maintenance_tasks_overview_and_records_share_one_result_classification(
         return orig_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(backup_task.os, "stat", fail_stat)
-    due, ok = backup_task.maybe_run_auto_backup(
+    ok = backup_task.run_auto_backup(
         schema_conn,
         job_repo=job_repo,
         now=now,
-        interval_minutes=60,
         db_path=str(db_file),
         backup_dir=str(backup_dir),
         job_key="auto_backup",
         logger=logger,
         op_logger=op_logger,
-        is_due_fn=lambda *_args: True,
     )
-    assert (due, ok) == (True, True)
+    assert ok is True
 
     monkeypatch.setattr(
         cleanup_task,
@@ -346,18 +569,16 @@ def test_maintenance_tasks_overview_and_records_share_one_result_classification(
             },
         ),
     )
-    assert cleanup_task.maybe_run_auto_backup_cleanup(
+    assert cleanup_task.run_auto_backup_cleanup(
         schema_conn,
         job_repo=job_repo,
         now=now,
-        interval_minutes=60,
         backup_dir=str(backup_dir),
         keep_days=7,
         max_backup_delete_per_run=10,
         job_key="auto_backup_cleanup",
         logger=logger,
         op_logger=op_logger,
-        is_due_fn=lambda *_args: True,
     ) is True
 
     logged = schema_conn.execute(
@@ -530,3 +751,120 @@ def test_due_check_overview_and_records_read_job_time_with_one_three_state_rule(
         ("auto_backup_cleanup", expected_time)]
     flagged = [item["job_key"] for item in sources if item["code"] == "maintenance_last_time_invalid"]
     assert flagged == (["auto_backup_cleanup"] if state == "invalid" else [])
+
+
+def test_auto_maintenance_rereads_config_inside_admission_window_and_skips_disabled_cleanup(db_path, tmp_path) -> None:
+    """R3 MAJOR 1：锁外初筛时开启自动清理，进入维护窗前配置保存将其关闭后，锁内权威重读必须 0 删除。"""
+    from contextlib import contextmanager
+
+    from core.infrastructure.database import get_connection
+    from core.infrastructure.operation_logging import OperationLogger
+    from core.services.system.system_maintenance_service import SystemMaintenanceService
+    from data.repositories.system_config_repo import SystemConfigRepository
+
+    backup_dir = os.path.join(str(tmp_path), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            repo = SystemConfigRepository(conn)
+            repo.set("auto_backup_enabled", "no")
+            repo.set("auto_backup_cleanup_enabled", "no")
+            repo.set("auto_log_cleanup_enabled", "yes")
+            repo.set("auto_log_cleanup_keep_days", "1")
+            repo.set("auto_log_cleanup_interval_minutes", "60")
+            conn.executemany(
+                "INSERT INTO OperationLogs(log_time, log_level, module, action) VALUES (?, 'INFO', 'system', 'old')",
+                [("2020-01-01 00:00:00",) for _ in range(60)],
+            )
+    finally:
+        conn.close()
+
+    window_entered = []
+
+    @contextmanager
+    def window_after_config_save():
+        # 模拟并发 POST /system/config/save 在释放维护窗前已将 auto_log_cleanup_enabled 存为 no 并返回 200。
+        writer = get_connection(db_path)
+        try:
+            with writer:
+                SystemConfigRepository(writer).set("auto_log_cleanup_enabled", "no")
+        finally:
+            writer.close()
+        window_entered.append(True)
+        yield
+
+    logger = logging.getLogger("tests.major1_window_reread")
+    worker_conn = get_connection(db_path)
+    try:
+        SystemMaintenanceService.run_if_due(
+            worker_conn,
+            db_path=db_path,
+            backup_dir=backup_dir,
+            backup_keep_days_default=7,
+            logger=logger,
+            op_logger=OperationLogger(worker_conn, logger=logger),
+            admission_window=window_after_config_save,
+        )
+        remaining = worker_conn.execute("SELECT COUNT(*) FROM OperationLogs").fetchone()[0]
+    finally:
+        worker_conn.close()
+
+    assert window_entered == [True]
+    assert remaining == 60
+
+
+def test_backup_manager_init_error_is_caught_and_pauses_auto_backup_cleanup(db_path, tmp_path, monkeypatch, caplog) -> None:
+    """BackupManager 构造异常纳入 run_auto_backup 失败出口，触发 auto_backup_failed_this_round 暂停本轮备份清理。"""
+    from contextlib import nullcontext
+
+    from core.infrastructure.database import get_connection
+    from core.infrastructure.operation_logging import OperationLogger
+    from core.services.system import system_maintenance_service as maintenance_mod
+    from core.services.system.maintenance import backup_task
+    from core.services.system.system_maintenance_service import SystemMaintenanceService
+    from data.repositories.system_config_repo import SystemConfigRepository
+
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            repo = SystemConfigRepository(conn)
+            repo.set("auto_backup_enabled", "yes")
+            repo.set("auto_backup_cleanup_enabled", "yes")
+            repo.set("auto_log_cleanup_enabled", "no")
+    finally:
+        conn.close()
+
+    def broken_manager(*_args, **_kwargs):
+        raise OSError("backup directory permission denied")
+
+    cleanup_calls = []
+    monkeypatch.setattr(backup_task, "BackupManager", broken_manager)
+    monkeypatch.setattr(
+        maintenance_mod,
+        "run_auto_backup_cleanup",
+        lambda _conn, **kwargs: (cleanup_calls.append(kwargs) or True),
+    )
+
+    logger = logging.getLogger("tests.backup_manager_init_failure")
+    conn = get_connection(db_path)
+    try:
+        with caplog.at_level(logging.WARNING, logger=logger.name):
+            SystemMaintenanceService.run_if_due(
+                conn,
+                db_path=db_path,
+                backup_dir=str(tmp_path / "unwritable"),
+                backup_keep_days_default=7,
+                logger=logger,
+                op_logger=OperationLogger(conn, logger=logger),
+                admission_window=nullcontext,
+            )
+        err_logs = conn.execute(
+            "SELECT error_code, error_message FROM OperationLogs WHERE action = 'backup'"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert cleanup_calls == []
+    assert [(row[0], row[1]) for row in err_logs] == [("auto_backup_failed", "backup directory permission denied")]
+    assert "reason=auto_backup_failed_this_round" in caplog.text

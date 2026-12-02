@@ -2,23 +2,30 @@
 
 import logging
 import sqlite3
-from datetime import datetime
+from contextlib import nullcontext
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 from flask import Blueprint, Flask, g
 
 from core.infrastructure.database import ensure_schema
+from core.infrastructure.transaction import TransactionManager
 from core.infrastructure.workbench_trial_schema import TRIAL_TABLES
 from core.models.content import same
 from core.models.schedule_config_runtime_fields import default_snapshot_values
+from core.services.workbench.batch.facts import BatchFacts
+from core.services.workbench.batch.scope import BatchFactScope
+from core.services.workbench.batch.service import WorkbenchBatchService
+from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.system_journal import system_journal_directory
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from core.services.workbench.trial.facts import trial_source_state
 from core.services.workbench.trial.service import WorkbenchTrialService
 from tests._support.sqlite_connection import open_test_connection
-from tests.workbench.run_jobs_support import JobCase, data_context
+from tests.workbench.run_jobs_support import JobCase
 from web.routes.workbench.trial import register_trial_routes
-from web.routes.workbench.write_context import issue_write_context, validate_write_context
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import install_wall_clock
 
 NOW = datetime(2026, 9, 10, 12)
@@ -31,8 +38,26 @@ def connect(path, factory=sqlite3.Connection):
 
 def service(conn):
     return WorkbenchTrialService(conn, context_factory=issue_write_context,
-        context_validator=validate_write_context, data_context=data_context(conn), clock=lambda: NOW,
+        context_admitter=admit_write_context, clock=lambda: NOW,
         actor_provider=lambda: "trial-local-user")
+
+
+def read_draft(conn, draft_ref):
+    """One draft read as the draft route makes it: in one read transaction the draft header, the trial source state,
+    then the projection."""
+    trial = service(conn)
+    with candidate_read_snapshot(conn):
+        header = trial.require_draft_header(draft_ref)
+        return trial.get(draft_ref, header=header, source_state=trial_source_state(conn))
+
+
+def read_scenario(conn, scenario_ref):
+    """One saved scenario read as the scenario route makes it: in one read transaction the scalar header, then the
+    scenario projection."""
+    trial = service(conn)
+    with candidate_read_snapshot(conn):
+        header = trial.require_scenario_scalar_header(scenario_ref)
+        return trial.scenario(scenario_ref, header=header)
 
 
 @pytest.fixture
@@ -59,6 +84,7 @@ def trial_case(tmp_path):
     case.config(algo_mode="greedy", time_budget_seconds=60, freeze_window_enabled="no")
     case.app = Flask("trial-tests")
     install_wall_clock(case.app, datetime.now)
+    case.app.config["DATABASE_PATH"] = str(path)
     case.app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"] = system_journal_directory(str(path))
     with case.app.app_context():
         yield case
@@ -72,7 +98,7 @@ def official(case, *, ids=None, start="2026-09-09T08:00:00", end="2026-09-09T11:
 
 def candidate(case):
     accepted = case.accept()
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"])
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result["state"] == "complete", result
     return {"base": {"candidate_ref": result["candidates"][0]["candidate_ref"]}}
 
@@ -119,14 +145,11 @@ def api(case, factory=sqlite3.Connection):
     return case.app.test_client()
 
 
-class CommitFailureConnection(sqlite3.Connection):
-    fail_commit = False
-    acknowledge_only = False
-
-    def commit(self):
-        if self.fail_commit:
-            self.fail_commit = False
-            if self.acknowledge_only:
-                super().commit()
-            raise sqlite3.OperationalError("injected trial commit acknowledgement failure")
-        return super().commit()
+def batch_command(case, code, action, **fields):
+    """经公开批次服务（batch.update / batch.delete 的同一准备与写入）改一个批次：``fields`` 是已规范化的字段。"""
+    ref = case.ref("batch", code)
+    with TransactionManager(case.conn).transaction():
+        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
+                               mode="single_instance", target_ref=ref)
+        batch_service = WorkbenchBatchService(case.conn)
+        batch_service.apply_prepared(batch_service.preparation(scope).prepare(action, {"fields": fields}, ref))

@@ -19,19 +19,22 @@ def normalize_arrivals(value, path):
     return sorted(rows, key=lambda row: (row["arrival_date"], row["quantity"]))
 
 
-def numbered_material_requirements(requirements):
-    """Number one batch's requirements in their stable internal-id order."""
-    yield from enumerate(sorted(requirements, key=lambda row: row["id"]), start=1)
-
-
-def material_row_key(batch_ref, ordinal):
-    return f"{batch_ref}{ordinal:016x}"
+def material_row_key(batch_ref, requirement_id):
+    return f"{batch_ref}{int(requirement_id):016x}"
 
 
 def _key(value):
     if type(value) is not str or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
         raise ValidationError("物料需求已变化，请刷新批次后重新核对。", field="row_key")
     return value
+
+
+def _unit(value, path):
+    if value is None:
+        return None
+    if type(value) is not str or "\x00" in value:
+        raise ValidationError("物料计量单位必须是有效文字。", field=path)
+    return value.strip() or None
 
 
 def normalize_material_changes(payload):
@@ -43,7 +46,7 @@ def normalize_material_changes(payload):
     # New requirement rows have no row_key: the submitted position is the identity a quantity rejection points at.
     for index, row in enumerate(rows):
         path = "rows." + str(index)
-        object_fields(row, ("row_key", "material_ref", "required_quantity", "available_quantity", "operation_ref", "arrivals"),
+        object_fields(row, ("row_key", "material_ref", "required_quantity", "available_quantity", "operation_ref", "arrivals", "unit"),
                       ("row_key", "material_ref", "required_quantity", "available_quantity"))
         item = {"row_key": _key(row["row_key"]) if row["row_key"] is not None else None,
             "material_ref": public_ref(row["material_ref"]),
@@ -53,6 +56,8 @@ def normalize_material_changes(payload):
             item["operation_ref"] = public_ref(row["operation_ref"]) if row["operation_ref"] is not None else None
         if "arrivals" in row:
             item["arrivals"] = normalize_arrivals(row["arrivals"], path + ".arrivals")
+        if "unit" in row:
+            item["unit"] = _unit(row["unit"], path + ".unit")
         result.append(item)
     keys = [row["row_key"] for row in result if row["row_key"] is not None] + [_key(key) for key in removed]
     if len(keys) != len(set(keys)):

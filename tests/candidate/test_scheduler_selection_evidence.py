@@ -7,6 +7,7 @@ import pytest
 from core.algorithm_contracts.types import ScheduleSummary
 from core.algorithms.evaluation import ScheduleMetrics, objective_score
 from core.algorithms.evaluation_completion import BatchCompletion
+from core.models.enums import SortStrategy
 from core.models.objective import objective_metric_keys, target_objectives_for
 from core.models.workbench_run_job import durable_value
 from core.services.scheduler.run.schedule_candidate_plan import CandidatePlan
@@ -49,7 +50,17 @@ def _candidate(key, *, sequence, overdue=2, weighted=10.0, tardiness=10.0):
         first_found_elapsed_ms=0,
         search_evidence_ref={"source_event_id": None},
         used_params={"dispatch_rule": "slack"},
+        fallback_counts={},
+        results=[],
+        graph_analysis_public=None,
+        graph_analysis_diagnostics=None,
+        used_strategy=SortStrategy.PRIORITY_FIRST,
+        algo_mode="improve",
         objective_name="min_overdue",
+        time_budget_seconds=5,
+        dispatch_mode="sgs",
+        representative_objectives=[],
+        evaluations={},
     )
 
 

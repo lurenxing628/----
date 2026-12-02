@@ -6,7 +6,6 @@ from core.models.workbench_run_baseline import RunCandidateBaselineScope
 from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 
 from .api_responses import api_endpoint
-from .read_context import snapshot_binder
 from .request_json import single_value_arguments
 from .run_candidates import ARGUMENTS_REJECTED, WORKSPACE_ARGS, candidate_response
 
@@ -17,8 +16,10 @@ def run_candidate_baseline(candidate_ref):
     scope = RunCandidateBaselineScope(candidate_ref, request.args.get("range_start"), request.args.get("range_end"),
                                       request.args.get("batch_ref"), request.args.get("sort", "sequence"),
                                       request.args.get("order", "asc"))
-    return candidate_response(*WorkbenchRunCandidateBaselineQueryService(g.db).baseline(
-        scope, bind_snapshot=snapshot_binder(request.args.get("snapshot_ref"))))
+    return candidate_response(
+        request.args.get("snapshot_ref"),
+        lambda bind: WorkbenchRunCandidateBaselineQueryService(g.db).baseline(scope, bind_snapshot=bind),
+    )
 
 
 def register_run_candidate_baseline_routes(bp):

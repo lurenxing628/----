@@ -6,6 +6,7 @@ from typing import Dict, Optional, Union
 
 from core.models.enums import SOURCE_TYPE_VALUES
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
+from core.models.workbench_process_route import normalize_route_preview_input
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
 from core.shared.strict_parse import EXTERNAL_DAYS_RANGE_TEXT, JS_SAFE_INT_MAX, is_external_days, is_stored_number
@@ -141,4 +142,4 @@ def normalize_process_input(action, payload):
     discarded = process_unique(process_list(payload.get("discard_group_refs", [])), refs_only=True)
     if action == "source_confirm":
         return {field: _source_operations(payload[field]), "discard_group_refs": discarded}
-    return {field: payload[field], "discard_group_refs": discarded}
+    return {field: normalize_route_preview_input(payload[field]), "discard_group_refs": discarded}

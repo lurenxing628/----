@@ -18,7 +18,7 @@ from core.models.content import content_text
 from core.models.workbench_material_file import normalize_refs, wire_scope
 from core.models.workbench_material_query import MaterialPageRequest
 from core.models.workbench_table_descriptor import FILE_FORMATS
-from core.services.workbench.material.file_codec import write_material_file
+from core.services.workbench.material.file_codec import check_export_capacity, write_material_file
 from core.services.workbench.material.files import WorkbenchMaterialFileService
 from core.services.workbench.material.queries import WorkbenchMaterialQueryService
 from web.api_responses import query_success
@@ -31,7 +31,7 @@ from .material_actions_context import (
     read_endpoint,
     scope_input,
 )
-from .read_context import rebind_read_snapshot, resolve_read_snapshot
+from .read_context import fact_value, rebind_bound_facts, rebind_read_snapshot, resolve_read_snapshot
 from .request_json import opaque_ref
 from .resource_action_context import (
     admit_export_selection,
@@ -65,7 +65,7 @@ def material_export_preview():
         read_binding = resolve_read_snapshot(snapshot_ref)
         snapshot = rebind_read_snapshot(query_scope, fact_scope.state_fingerprint(), snapshot_ref, binding=read_binding)
         arguments, scope, count = _selection(body, fact_scope, page_request)
-        document = {"query_scope": query_scope, "snapshot_ref": snapshot_ref, "arguments": arguments}
+        document = {"snapshot_ref": snapshot_ref, "arguments": arguments, "row_count": count}
         identity = {"selected_refs": arguments["selected_refs"]} if scope is None else {"scope": scope}
         ref, expires_at = retain_context(
             EXPORT_SCOPE,
@@ -82,16 +82,13 @@ def material_export_preview():
 def material_export():
     file_format = download_args({"export_ref", "format"})
     ref = opaque_ref(request.args["export_ref"], STALE_REF_MESSAGE)
-    binding, read_binding = resolve_context(EXPORT_SCOPE, ref, "snapshot_stale", expired_message=EXPIRED_MESSAGE)
+    document, read_binding = resolve_context(EXPORT_SCOPE, ref, "snapshot_stale", expired_message=EXPIRED_MESSAGE)
     reader = WorkbenchMaterialQueryService(g.db, current_app.logger)
     with reader.read_snapshot() as scope:
-        snapshot = rebind_read_snapshot(
-            binding["query_scope"],
-            scope.state_fingerprint(),
-            binding["snapshot_ref"],
-            binding=read_binding,
-        )
-        rows = WorkbenchMaterialFileService(g.db, current_app.logger).export_rows(scope, file_format, **binding["arguments"])
+        # 读票的范围在预检时已核对并随凭据冻结，这里只核事实。
+        snapshot = rebind_bound_facts(fact_value(scope.state_fingerprint()), document["snapshot_ref"], read_binding)
+        check_export_capacity(document["row_count"], file_format)
+        rows = WorkbenchMaterialFileService(g.db, current_app.logger).export_rows(scope, **document["arguments"])
     # 读事务已结束：生成 CSV/XLSX 只用已读出的行，不再挡别人提交写入。
     response = file_response(write_material_file(rows, file_format))
     response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]

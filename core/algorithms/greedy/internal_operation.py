@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 def schedule_internal_operation(
     *,
     calendar: TimingCalendar,
-    algo_stats: Any,
+    fallback_counts: Dict[str, int],
     auto_assign_resources: Any,
     op: OpForScheduleAlgo,
     batch: Batch,
@@ -47,7 +47,7 @@ def schedule_internal_operation(
 ) -> Tuple[Optional[ScheduleResult], Optional[Dict[str, Any]]]:
     bid = op.batch_id
     machine_id, operator_id, estimate, failure = _resolve_internal_resources(
-        algo_stats=algo_stats,
+        fallback_counts=fallback_counts,
         auto_assign_resources=auto_assign_resources,
         op=op,
         batch=batch,
@@ -96,7 +96,7 @@ def schedule_internal_operation(
 
 def _resolve_internal_resources(
     *,
-    algo_stats: Any,
+    fallback_counts: Dict[str, int],
     auto_assign_resources: Any,
     op: OpForScheduleAlgo,
     batch: Batch,
@@ -117,18 +117,18 @@ def _resolve_internal_resources(
     if machine_id and operator_id:
         return machine_id, operator_id, (scored.estimate if scored is not None else None), None
     if not resource_pool.enabled:
-        increment_counter(algo_stats, "internal_missing_resource_without_auto_assign_count")
+        increment_counter(fallback_counts, "internal_missing_resource_without_auto_assign_count")
         return "", "", None, {"code": "missing_internal_resource", "source": INTERNAL}
 
-    increment_counter(algo_stats, "internal_auto_assign_attempt_count")
+    increment_counter(fallback_counts, "internal_auto_assign_attempt_count")
     if scored is not None:
         if scored.resources is not None:
             # The scoring probe of this very round already chose the pair and its slot against the unchanged state.
-            increment_counter(algo_stats, "internal_auto_assign_success_count")
+            increment_counter(fallback_counts, "internal_auto_assign_success_count")
             return scored.resources[0], scored.resources[1], scored.estimate, None
         if scored.auto_assign_reason == AUTO_ASSIGN_REASON_WINDOW_BLOCKED:
-            increment_counter(algo_stats, "auto_assign_window_blocked_count")
-            increment_counter(algo_stats, "internal_auto_assign_failed_count")
+            increment_counter(fallback_counts, "auto_assign_window_blocked_count")
+            increment_counter(fallback_counts, "internal_auto_assign_failed_count")
             return "", "", None, _auto_assign_failure_detail(reason=AUTO_ASSIGN_REASON_WINDOW_BLOCKED)
 
     attempt = auto_assign_resources(
@@ -146,9 +146,9 @@ def _resolve_internal_resources(
         operator_busy_hours=operator_busy_hours,
     )
     if attempt.machine_id and attempt.operator_id:
-        increment_counter(algo_stats, "internal_auto_assign_success_count")
+        increment_counter(fallback_counts, "internal_auto_assign_success_count")
         return attempt.machine_id, attempt.operator_id, attempt.estimate, None
-    increment_counter(algo_stats, "internal_auto_assign_failed_count")
+    increment_counter(fallback_counts, "internal_auto_assign_failed_count")
     return "", "", None, _auto_assign_failure_detail(reason=attempt.reason)
 
 

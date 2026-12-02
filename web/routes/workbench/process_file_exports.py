@@ -7,6 +7,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_process_actions import process_part_refs
 from core.models.workbench_process_file import check_format, file_columns, public_columns
 from core.models.workbench_process_table_query import ProcessTablePageRequest, wire_process_scope
+from core.services.workbench import messages
 from core.services.workbench.process import scope as process_scope
 from core.services.workbench.process.file_codec import encode_process_file
 from core.services.workbench.process.file_export import (
@@ -21,7 +22,7 @@ from web.api_responses import query_success
 from .process_action_context import EXPORT_SCOPE
 from .process_collections import collection_scope
 from .process_json import read_process_json
-from .read_context import rebind_read_snapshot, resolve_read_snapshot
+from .read_context import fact_value, rebind_bound_facts, resolve_read_snapshot
 from .request_json import opaque_ref
 from .resource_action_context import (
     admit_export_selection,
@@ -72,18 +73,22 @@ def process_file_export_preview(kind):
     token = opaque_ref(body["snapshot_ref"], _STALE_REF_MESSAGE)
     page_request, query_scope = _query_scope(body)
     target_ref = body.get("target_ref")
+    # 先认读票与选择参数再开读事务：坏票、过期票、跨范围旧票与非法选择均不读任何工艺资料。
+    scope_text = content_text(query_scope)
+    read_binding = resolve_read_snapshot(token)
+    if read_binding.scope != scope_text:
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+    refs, effective = _export_selection(body, page_request)
     reader = WorkbenchProcessQueryService(g.db, current_app.logger, part_ref=target_ref)
     with reader.read_snapshot() as fact_scope:
-        read_binding = resolve_read_snapshot(token)
-        snapshot = rebind_read_snapshot(query_scope, fact_scope.state_fingerprint(), token, binding=read_binding)
-        refs, effective = _export_selection(body, page_request)
-        parts = select_export_parts(fact_scope, refs, effective)
-        facts = fact_scope.raw_facts()
+        # 读票的范围在开读事务前已与请求核对过，这里只核事实。
+        snapshot = rebind_bound_facts(fact_value(fact_scope.state_fingerprint()), token, read_binding)
+        parts, facts = select_export_parts(fact_scope, body["selection"], refs, effective)
     # 读事务已结束：逐格试算导出只用读快照里的工艺资料。
     count = count_process_export_rows(kind, parts, facts, body["format"])
     scope = {} if target_ref is not None else wire_process_scope(effective)
-    document = {"kind": kind, "query_scope": query_scope, "snapshot_ref": token, "format": body["format"],
-                "target_ref": target_ref, "refs": refs, "request": effective}
+    document = {"kind": kind, "snapshot_ref": token, "format": body["format"],
+                "target_ref": target_ref, "selection": body["selection"], "refs": refs, "request": effective}
     ref, expiry = retain_context(EXPORT_SCOPE, document, read_binding,
                                  key=(kind, read_binding.scope, token, content_text(body)))
     return query_success({"kind": kind, "export_ref": ref, "expires_at": expiry, "selection": body["selection"],
@@ -100,14 +105,9 @@ def process_file_export(kind):
         raise WorkbenchCommandRejected("snapshot_stale", "预检结果属于另一类工艺文件，没有开始下载；系统没有替你换内容。请点「重新预检」。")
     reader = WorkbenchProcessQueryService(g.db, current_app.logger, part_ref=saved["target_ref"])
     with reader.read_snapshot() as fact_scope:
-        snapshot = rebind_read_snapshot(
-            saved["query_scope"],
-            fact_scope.state_fingerprint(),
-            saved["snapshot_ref"],
-            binding=read_binding,
-        )
-        parts = select_export_parts(fact_scope, saved["refs"], saved["request"])
-        facts = fact_scope.raw_facts()
+        # 读票的范围随预检一起保存，这里只核事实。
+        snapshot = rebind_bound_facts(fact_value(fact_scope.state_fingerprint()), saved["snapshot_ref"], read_binding)
+        parts, facts = select_export_parts(fact_scope, saved["selection"], saved["refs"], saved["request"])
     # 读事务已结束：文件只用读快照里的工艺资料生成，编码再久也不挡别人提交写入。
     download = encode_process_file(kind, process_export_rows(kind, parts, facts), saved["format"])
     response = file_response(download)

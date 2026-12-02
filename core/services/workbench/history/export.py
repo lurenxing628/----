@@ -1,17 +1,14 @@
 """Native files from the same archived history and condition projections."""
 
-from tempfile import SpooledTemporaryFile
-
 from core.models.workbench_action_values import FileDownload
-from core.models.workbench_run_candidate import reject
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
-from core.services.workbench.facts.file_writer import ILLEGAL, XLSX_MAX_CELL_CHARACTERS, check_capacity
+from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
+from core.services.workbench.facts.file_writer import check_capacity
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.shared.strict_json import canonical_json
 
 from ..run.decision_export import append_sheet_row as append_excel_row
 from ..run.decision_export import csv_bytes as csv_content
-from ..run.decision_export import csv_cell as csv_cell
 
 FILENAME = "排产历史趋势"
 HISTORY_EXPORT_VERSION = 2
@@ -23,7 +20,7 @@ ENTRY_FIELDS = (
     ("条目名称", "label"), ("条目状态", "state"), ("发生时间", "occurred_at"), ("时间依据", "time_basis"),
     ("运行编号", "identity.run_ref"), ("候选编号", "identity.candidate_ref"), ("试调编号", "identity.scenario_ref"),
     ("调整草案编号", "identity.draft_ref"), ("正式计划编号", "identity.plan_ref"), ("正式版本", "identity.plan_version"),
-    ("正式记录编号", "identity.history_id"), ("采用回执编号", "identity.receipt_ref"), ("原始请求编号", "identity.request_key"),
+    ("采用回执编号", "identity.receipt_ref"), ("原始请求编号", "identity.request_key"),
     ("运行受理时间", "times.accepted_at"), ("计算开始时间", "times.started_at"), ("计算结束时间", "times.finished_at"),
     ("正式采用时间", "times.adopted_at"), ("提交时间（UTC）", "times.committed_at_utc"), ("正式记录时间", "times.schedule_time"),
     ("原正式基准编号", "baseline.plan_ref"), ("原正式基准版本", "baseline.version"),
@@ -50,6 +47,7 @@ ENTRY_FIELDS = (
 )
 METRIC_FIELDS = (
     ("覆盖状态", "state"), ("指标范围", "scope"), ("指标版本", "metric_version"),
+    ("对照基准", "comparison_baseline"),
     ("指标来源类型", "source.kind"), ("指标来源编号", "source.ref"), ("指标来源字段", "source.path"),
     ("已知数量", "known_count"), ("未知数量", "unknown_count"), ("总数量", "total_count"),
     ("分子工时（小时）", "numerator_hours"), ("分母工时（小时）", "denominator_hours"),
@@ -67,6 +65,7 @@ METRIC_REFERENCE_FIELDS = (
     ("指标覆盖批次永久编号", "covered_batch_refs", "批次"),
     ("指标覆盖工序永久编号", "covered_operation_refs", "工序"),
     ("指标覆盖资源永久编号", "covered_resource_refs", "资源"),
+    ("指标结案批次永久编号", "closed_out_batch_refs", "批次"),
 )
 REFERENCE_HEADERS = ("引用字段", "引用名称", "引用对象类型", "引用原值类型", "引用数量", "引用顺序", "引用永久编号")
 COMMON_HEADERS = ("历史格式版本", "导出格式版本", "读取编号", "读取时间")
@@ -110,6 +109,12 @@ def _display_number(value, unit):
     return value * 100 if value is not None and unit == "%" else value
 
 
+def _metric_field(metric, path):
+    if path == "comparison_baseline":
+        return metric["comparison_baseline"] if "comparison_baseline" in metric else None
+    return _at(metric, path)
+
+
 def entry_rows(data, snapshot):
     definitions = {row["key"]: row for row in data["metric_definitions"]}
     common = _common(data, snapshot)
@@ -119,7 +124,7 @@ def entry_rows(data, snapshot):
             metric, definition = entry["metrics"][key], definitions[key]
             yield common + ["指标值"] + identity + [key, definition["label"], metric["unit"], _display_number(metric["value"], metric["unit"]),
                 _display_number(metric["known_subtotal"], metric["unit"])] \
-                + [_native_value(_at(metric, path)) for _label, path in METRIC_FIELDS] + [None] * len(REFERENCE_HEADERS)
+                + [_native_value(_metric_field(metric, path)) for _label, path in METRIC_FIELDS] + [None] * len(REFERENCE_HEADERS)
         yield from entry_reference_rows(entry, common, data["filters"]["metric_keys"])
 
 
@@ -168,61 +173,98 @@ def definition_rows(data):
         yield [definition[field] for _label, field in DEFINITION_FIELDS]
 
 
-def scope_rows(data, snapshot):
+def scope_rows(data, snapshot, sections):
     selection, comparison = data["selection"], data["comparison"]
     fields = [("历史格式版本", data["history_version"]), ("导出格式版本", HISTORY_EXPORT_VERSION),
               ("读取编号", snapshot["snapshot_ref"]), ("读取时间", snapshot["as_of"]),
               ("明细范围", "筛选结果全部页"), ("所选条目编号", _entry_ref(selection["entry"])),
               ("基准条目编号", _entry_ref(selection["reference"])), ("运行时间线条目数", data["totals"]["run"]),
-              ("正式采用时间线条目数", data["totals"]["official"]), ("当前筛选条目数", data["totals"]["filtered"]),
-              ("比较结论状态", comparison["conclusion"]["state"]), ("比较结论", comparison["conclusion"]["message"]),
-              ("比较原因编码", _at(comparison, "conclusion.reason.code")), ("比较原因说明", _at(comparison, "conclusion.reason.message")),
-              ("生产条件状态", comparison["conditions"]["state"]), ("算法配置状态", comparison["configurations"]["state"]),
-              ("生产条件和配置方向", "基准值 → 所选值"), ("百分比输出方式", "保存比例乘100；分子、分母工时仍按小时"),
-              ("计算耗时单位", "秒，保留保存数值"), ("目录版本说明", "指标口径表列出当前目录；每条历史指标的实际版本和来源保留在历史条目表"),
-              ("条目记录类型", "指标值、范围引用、指标覆盖引用；按历史条目编号和指标键关联"),
-              ("引用集合说明", "引用原值类型为null时数量与成员留空；array数量0为空集合；成员按引用顺序逐行保留"),
-              ("导出记录数说明", "响应记录数包含主分区的指标值、引用明细和空/null占位行；不含指标口径、比较范围、数据缺项三张附表")]
+              ("正式采用时间线条目数", data["totals"]["official"]), ("当前筛选条目数", data["totals"]["filtered"])]
+    conclusion = comparison["conclusion"] if comparison is not None else None
+    if conclusion is not None and ("entries" in sections or selection["entry"] is None or selection["reference"] is None):
+        fields += [
+            ("比较结论状态", conclusion["state"]),
+            ("比较结论", conclusion["message"]),
+            ("比较原因编码", _at(conclusion, "reason.code")),
+            ("比较原因说明", _at(conclusion, "reason.message")),
+        ]
+    if "conditions" in sections:
+        fields.append(("生产条件状态", comparison["conditions"]["state"]))
+    if "configurations" in sections:
+        fields.append(("算法配置状态", comparison["configurations"]["state"]))
+    if "conditions" in sections or "configurations" in sections:
+        fields.append(("生产条件和配置方向", "基准值 → 所选值"))
+    has_entries = "entries" in sections
+    if has_entries:
+        fields += [
+            ("百分比输出方式", "保存比例乘100；分子、分母工时仍按小时"),
+            ("计算耗时单位", "秒，保留保存数值"),
+            ("目录版本说明", "指标口径表列出当前目录；每条历史指标的实际版本和来源保留在历史条目表"),
+            ("条目记录类型", "指标值、范围引用、指标覆盖引用；按历史条目编号和指标键关联"),
+            ("引用集合说明", "引用原值类型为null时数量与成员留空；array数量0为空集合；成员按引用顺序逐行保留"),
+        ]
+    else:
+        fields.append(("目录版本说明", "指标口径表列出当前指标目录"))
+    fields.append(
+        (
+            "导出记录数说明",
+            "响应记录数包含主分区的指标值、引用明细、对照数据行（无对照对时每对照分区为1行说明行）和空/null占位行；不含指标口径、比较范围、数据缺项三张附表"
+            if has_entries and len(sections) > 1
+            else "响应记录数包含主分区的指标值、引用明细和空/null占位行；不含指标口径、比较范围、数据缺项三张附表"
+            if has_entries
+            else "响应记录数包含所选主分区的对照数据行（无对照对时为1行说明行）；不含指标口径、比较范围、数据缺项三张附表",
+        )
+    )
     for key, value in data["filters"].items():
         if key not in ("page", "size", "condition_page", "condition_size", "snapshot_ref"):
             fields.append(("筛选." + key, value))
     fields += [("资源窗口." + key, value) for key, value in data["resource_window"].items()]
-    fields += [("比较." + key, comparison[key]) for key in ("objective", "metric_deltas")]
+    if "configurations" in sections:
+        fields.append(("比较.objective", comparison["objective"]))
+    if "entries" in sections and ("conditions" in sections or "configurations" in sections):
+        fields.append(("比较.metric_deltas", comparison["metric_deltas"]))
     for label, value in fields:
         yield [label, _value_type(value), _native_value(value)]
 
 
-def issue_rows(data, snapshot):
+def issue_rows(data, snapshot, sections):
     common = _common(data, snapshot)
-    for entry in data["entries"]:
-        ref = entry["entry_ref"]
-        source = entry["source"]
-        for reason in entry["issues"]:
-            yield common + [ref, "entry", None, source["state"], reason["code"], reason["message"], source["kind"], source["ref"], None]
-        quantity = entry["scope"]["batch_quantity"]
-        for field, value, origin in (("scope", entry["scope"], source), ("batch_quantity", quantity, quantity["source"]),
-                                     ("resource_window", entry["reading_context"]["resource_window"], source)):
-            reason = value["reason"]
-            if reason is not None:
-                yield common + [ref, field, None, value["state"], reason["code"], reason["message"], origin["kind"], origin["ref"], origin.get("path")]
-        for key in data["filters"]["metric_keys"]:
-            metric = entry["metrics"][key]
-            if metric["reason"] is not None or metric["state"] in ("partial", "unavailable"):
-                reason, origin = metric["reason"], metric["source"]
-                yield common + [ref, "metric", key, metric["state"], _at(reason, "code"), _at(reason, "message"),
-                                origin["kind"], origin["ref"], origin["path"]]
-    for section in ("conditions", "configurations"):
-        for row in data["comparison"][section]["rows"]:
-            for name, entry in (("before", data["selection"]["reference"]), ("after", data["selection"]["entry"])):
-                side = row[name]
-                if side["reason"] is not None:
-                    reason, origin = side["reason"], side["source"]
-                    yield common + [_entry_ref(entry), section + "." + name, row["field"], side["state"], reason["code"],
-                                    reason["message"], origin["kind"], origin["ref"], origin["path"]]
-    conclusion = data["comparison"]["conclusion"]
-    if conclusion["reason"] is not None:
-        yield common + [_entry_ref(data["selection"]["entry"]), "comparison", None, conclusion["state"],
-                        conclusion["reason"]["code"], conclusion["reason"]["message"], None, None, None]
+    if "entries" in sections:
+        for entry in data["entries"]:
+            ref = entry["entry_ref"]
+            source = entry["source"]
+            for reason in entry["issues"]:
+                yield common + [ref, "entry", None, source["state"], reason["code"], reason["message"], source["kind"], source["ref"], None]
+            quantity = entry["scope"]["batch_quantity"]
+            for field, value, origin in (("scope", entry["scope"], source), ("batch_quantity", quantity, quantity["source"]),
+                                         ("resource_window", entry["reading_context"]["resource_window"], source)):
+                reason = value["reason"]
+                if reason is not None:
+                    yield common + [ref, field, None, value["state"], reason["code"], reason["message"], origin["kind"], origin["ref"], origin.get("path")]
+            for key in data["filters"]["metric_keys"]:
+                metric = entry["metrics"][key]
+                if metric["reason"] is not None or metric["state"] in ("partial", "unavailable"):
+                    reason, origin = metric["reason"], metric["source"]
+                    yield common + [ref, "metric", key, metric["state"], _at(reason, "code"), _at(reason, "message"),
+                                    origin["kind"], origin["ref"], origin["path"]]
+    comparison = data["comparison"]
+    if comparison is not None:
+        for comp_section in ("conditions", "configurations"):
+            if comp_section not in sections:
+                continue
+            for row in comparison[comp_section]["rows"]:
+                for name, entry in (("before", data["selection"]["reference"]), ("after", data["selection"]["entry"])):
+                    side = row[name]
+                    if side["reason"] is not None:
+                        reason, origin = side["reason"], side["source"]
+                        yield common + [_entry_ref(entry), comp_section + "." + name, row["field"], side["state"], reason["code"],
+                                        reason["message"], origin["kind"], origin["ref"], origin["path"]]
+        conclusion = comparison["conclusion"]
+        if conclusion is not None and conclusion["reason"] is not None and (
+            "entries" in sections or data["selection"]["entry"] is None or data["selection"]["reference"] is None
+        ):
+            yield common + [_entry_ref(data["selection"]["entry"]), "comparison", None, conclusion["state"],
+                            conclusion["reason"]["code"], conclusion["reason"]["message"], None, None, None]
 
 
 def write_history_export(data, snapshot, fmt, section):
@@ -243,23 +285,17 @@ def write_history_export(data, snapshot, fmt, section):
         tables[SECTION_TITLES[name]] = headers, counted(rows)
     if fmt == "csv":
         headers, rows = next(iter(tables.values()))
-        content = csv_content(headers, _csv_rows(rows))
+        content = csv_content(headers, rows)
     else:
         tables["指标口径"] = DEFINITION_HEADERS, definition_rows(data)
-        tables["比较范围"] = SCOPE_HEADERS, scope_rows(data, snapshot)
-        tables["数据缺项"] = ISSUE_HEADERS, issue_rows(data, snapshot)
+        tables["比较范围"] = SCOPE_HEADERS, scope_rows(data, snapshot, sections)
+        tables["数据缺项"] = ISSUE_HEADERS, issue_rows(data, snapshot, sections)
         content = _xlsx(tables)
     return FileDownload(FILENAME + "." + fmt, CSV_CONTENT_TYPE if fmt == "csv" else XLSX_CONTENT_TYPE, content, count)
 
 
 def _native_value(value):
     return canonical_json(value) if isinstance(value, (dict, list, tuple)) else value
-
-
-def _csv_rows(rows):
-    # 原值列还会包含编号形状的文字；保存为文字，数字和布尔值继续保留原类型。
-    for row in rows:
-        yield [csv_cell(value, identity=True) if isinstance(value, str) else value for value in row]
 
 
 def _value_type(value):
@@ -290,16 +326,9 @@ def _xlsx(tables):
             append_excel_row(sheet, headers)
             for number, row in enumerate(rows, 1):
                 check_capacity(number, "xlsx")
-                for column, value in enumerate(row):
-                    if isinstance(value, str) and (len(value) > XLSX_MAX_CELL_CHARACTERS or ILLEGAL.search(value)):
-                        reject("export_format_limit", "XLSX 第" + str(number + 1) + "行的“" + headers[column]
-                               + "”含超出单元格格式限制的文字，请选择 CSV 导出。", 422)
-                append_excel_row(sheet, row)
+                append_excel_row(sheet, row, headers=headers, row_number=number + 1)
             preserve_carriage_returns(sheet)
-        with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-            workbook.save(buffer)
-            buffer.seek(0)
-            return buffer.read()
+        return save_workbook_bytes(workbook)
     finally:
         close_write_only_sheets(workbook.worksheets)
         workbook.close()

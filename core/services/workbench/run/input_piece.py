@@ -1,19 +1,7 @@
-"""Bind one complete split scope before resource selection or computation."""
+"""Hold protected seeds to the split scope's precedence before resource selection or computation."""
 
-from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.services.scheduler.run.schedule_input_seed_metadata import protected_interval_problem
-from core.services.workbench.facts.piece_scope import build_piece_adoption_scope
 from core.services.workbench.facts.run_input_rows import fail
-
-
-def input_piece_scope(operations, batches):
-    if not any(op.piece_id is not None for op in operations):
-        return None
-    try:
-        scope = build_piece_adoption_scope(operations, {batch_id: batch.quantity for batch_id, batch in batches.items()})
-    except PieceAdoptionBlocked as exc:
-        fail(exc.code, str(exc), batch_id=exc.batch_id)
-    return scope
 
 
 def _reduce_seeded_ancestors(ancestors, seeds, groups):

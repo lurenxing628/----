@@ -7,25 +7,21 @@ from datetime import datetime
 from flask import Blueprint, g
 
 from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService
-from tests.workbench.run_jobs_support import data_context
 from tests.workbench.trial_support import change, connect, create
 from tests.workbench.trial_support import service as trial_service
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 from web.routes.workbench.trial_adoption import register_trial_adoption_routes
-from web.routes.workbench.write_context import issue_write_context, validate_write_context
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 INTENT = {"confirm": True, "reason": "Saved scenario approved", "declared_operator": "Declared planner"}
 KEY = "trial-adoption-request-0001"
 BASE = "/api/workbench/v1/trial/scenarios/"
-# Stored resource names readers do not show (``candidate_values.is_stored_text``): empty, a BLOB as a stored JSON
-# document holds it, or with NUL. The schema holds a resource name only as ``TEXT NOT NULL``.
-BAD_RESOURCE_NAMES = {"empty": "", "blob": {"$sqlite_blob": "TGF0aGU="}, "nul": "Lathe\x00 1"}
 
 
 def service(conn, enabled=True):
     return WorkbenchTrialAdoptionService(conn, integration_enabled=enabled,
-        context_factory=issue_write_context, context_validator=validate_write_context,
-        data_context=data_context(conn), clock=datetime.now)
+        context_factory=issue_write_context, context_admitter=admit_write_context,
+        clock=datetime.now)
 
 
 def saved_scenario(case, value=None, *, changed=True, suffix="0001"):
@@ -87,6 +83,12 @@ def assert_dashboard_task_appends(before, after):
 
 def external_operation(case):
     """An external heat treatment by supplier ``S1`` after the case's turning, on its own two-day cycle."""
+    from datetime import date
+
+    from core.infrastructure.transaction import TransactionManager
+    from core.services.scheduler.template_lineage import TemplateLineageWriter
+    from core.services.workbench.batch.facts import BatchFacts
+    from core.services.workbench.batch.scope import BatchFactScope
     from tests.workbench.identity_metadata_support import insert_row
 
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
@@ -97,9 +99,17 @@ def external_operation(case):
     insert_row(case.conn, "PartOperations", dict(part_no="P1", seq=2, op_type_id="EXT", op_type_name="Heat treatment",
                source="external", supplier_id="S1", ext_group_id="EG", ext_days=2, setup_hours=None, unit_hours=None,
                status="active"))
-    return case.operation(seq=2, op_type_id="EXT", op_type_name="Heat treatment", source="external",
-                          supplier_id="S1", machine_id=None, operator_id=None, setup_hours=None, unit_hours=None,
-                          ext_days=2)
+    tpl_id = case.conn.execute("SELECT id FROM PartOperations WHERE part_no='P1' AND seq=2").fetchone()[0]
+    with TransactionManager(case.conn).transaction():
+        writer = TemplateLineageWriter(case.conn)
+        facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
+        rows = [row for row in facts["PartOperations"] if row["id"] == tpl_id]
+        groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P1"}
+        prepared_tpl = writer.prepare_templates(rows, facts=facts, groups=groups)
+        writer.copy_prepared_templates("B1", prepared_tpl)
+    op_id = case.conn.execute("SELECT id FROM BatchOperations WHERE batch_id='B1' AND seq=2").fetchone()[0]
+    case.conn.commit()
+    return op_id
 
 
 def full_plan(case):

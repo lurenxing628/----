@@ -1,6 +1,7 @@
 import APSResourceAPI from './resource-api.js';
 import P from './ProcessContract.js';
-import { object, failure, ref48 } from './shared/contract/kit.js';
+import { readPagedPage } from './shared/session/paged-read.js';
+import { object, failure, ref48, token32 } from './shared/contract/kit.js';
 
 const base = APSResourceAPI.forNamespace('process');
 function part(kind, ref) {
@@ -22,14 +23,16 @@ function filePath(kind, action) {
   if (!['route', 'hours'].includes(kind)) throw failure('文件类型必须是工艺路线或工时定额。');
   return 'process-files/' + kind + '/' + action;
 }
-// 零件工艺的读写；待确认记录与命令会话走 'process' 命名空间。
 const APSProcessAPI = {
-  pendingKey: base.pendingKey,
-  lookup: base.lookup,
-  readPending: base.readPending,
-  savePending: base.savePending,
-  clearPending: base.clearPending,
   list(kind, scope, signal) { return base.query(part(kind), tableRequest(scope), signal); },
+  async listPage(kind, scope, signal) {
+    const { response } = await readPagedPage({
+      page: scope.page,
+      snapshotRef: scope.snapshot_ref,
+      load: (targetPage, snapshotRef) => APSProcessAPI.list(kind, { ...scope, page: targetPage, snapshot_ref: snapshotRef }, signal)
+    });
+    return response;
+  },
   facets(kind, request, signal) {
     const { column, scope, ...query } = request;
     return base.query(facetPath(kind, request, false), { ...query, scope: JSON.stringify(scope) }, signal);
@@ -64,10 +67,10 @@ const APSProcessAPI = {
   },
   command(kind, action, ref, body) {
     if (kind === 'process' && action === 'create' && ref === null) return base.execute('process/parts/create', body);
-    if (kind === 'process_bulk' && action === 'confirm' && typeof ref === 'string' && /^[A-Za-z0-9_-]{32}$/.test(ref)
-        && body.input && body.input.preview_ref === ref) return base.execute('process/parts/bulk-confirm', body);
-    if (['process_route_import', 'process_hours_import'].includes(kind) && action === 'confirm' && typeof ref === 'string' && /^[A-Za-z0-9_-]{32}$/.test(ref)
-        && body.input && body.input.preview_ref === ref) return base.execute(filePath(kind === 'process_route_import' ? 'route' : 'hours', 'confirm'), body);
+    if (kind === 'process_bulk' && action === 'confirm' && token32(ref))
+      return base.execute('process/parts/bulk-confirm', body);
+    if (['process_route_import', 'process_hours_import'].includes(kind) && action === 'confirm' && token32(ref))
+      return base.execute(filePath(kind === 'process_route_import' ? 'route' : 'hours', 'confirm'), body);
     part('part', ref);
     if (kind !== 'process' || ref == null || !['route_confirm', 'source_confirm', 'hours_confirm', 'groups_confirm'].includes(action))
       throw failure('工艺操作与所选零件不一致。');

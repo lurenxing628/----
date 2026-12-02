@@ -5,8 +5,10 @@ import re
 from flask import g, request
 
 from core.models.workbench_trial import reject
-from core.services.workbench.trial.adoption_history import WorkbenchTrialAdoptionHistoryService
-from core.services.workbench.trial.adoption_history_policy import MAX_DIRECTORY_BYTES
+from core.services.workbench.trial.adoption_history import (
+    MAX_DIRECTORY_BYTES,
+    WorkbenchTrialAdoptionHistoryService,
+)
 from web.api_responses import query_success
 
 from .api_responses import api_endpoint

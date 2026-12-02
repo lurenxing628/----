@@ -77,8 +77,7 @@ def policy_projection(engine, first_day, last_day, start, end, operator_id=None)
     windows = _overlay(windows)
     for day, exc in failures:
         low = max(start, datetime.combine(day, time.min))
-        high = min(end, datetime.combine(day, time.min) + timedelta(days=2)) if day.toordinal() <= (
-            datetime.max.date().toordinal() - 2) else end
+        high = min(end, datetime.combine(day, time.min) + timedelta(days=2))
         # A valid newer date policy owns its whole window even when yesterday's
         # profile is broken. Only uncovered, potentially affected time is unknown.
         overriding = IntervalIndex([(row["start"], row["end"]) for row in windows
@@ -136,18 +135,29 @@ def public_resource_projection(projection: Dict[str, Any], wired, *, include_win
 
 
 def public_archived_calendar(calendar: Dict[str, Any]) -> Dict[str, Any]:
+    raw_days = calendar["days"]
     wired = {}
     days = [
         {**public_resource_projection(day, wired, include_windows=True),
          "start": wire(day["start"]), "end": wire(day["end"])}
-        for day in calendar["days"]
+        for day in raw_days
     ]
     known_windows = [window for day in days if day["state"] == "available" for window in day["windows"]]
+    downtime_windows = [
+        {"start": wire(low), "end": wire(high)}
+        for low, high in union(
+            (row["start"], row["end"])
+            for day in raw_days
+            if day["state"] == "available"
+            for row in day["downtime_windows"]
+        )
+    ]
     return {
         **calendar,
         "days": days,
         "known_windows": known_windows,
         "windows": known_windows if calendar["windows"] is not None else None,
+        "downtime_windows": downtime_windows,
     }
 
 

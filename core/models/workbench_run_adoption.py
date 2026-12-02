@@ -1,11 +1,15 @@
 """Candidate adoption is a new official identity, never a candidate plan alias."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_run_receipt import PersistedReceipt
 from core.shared.filled_text import is_filled_text
 from core.shared.key_sets import keys_conform
+
+if TYPE_CHECKING:
+    from core.services.workbench.facts.candidate_facts import GenerationFacts
 
 ADOPT_ACTION = "scheduling.candidate.adopt"
 
@@ -17,6 +21,14 @@ class CandidateAdoptionBlocked(WorkbenchCommandRejected):
 
 @dataclass(frozen=True)
 class CandidateAdoptionEvidence:
+    """One candidate checked for adoption (``validate_adoption``).
+
+    ``capture``, ``generation_facts``, ``receipt``, ``candidate`` and ``tasks`` are the run archive that check read and
+    verified: the run's admitted capture and its generation facts, the run's receipt, the candidate record and its
+    saved arrangements. An adoption checks it in its own write transaction, and the adoption's history entry digests
+    it as it is, without reading the archive again.
+    """
+
     candidate_ref: str
     run_ref: str
     baseline: Dict[str, Any]
@@ -25,6 +37,11 @@ class CandidateAdoptionEvidence:
     outcome: Any
     provenance: Dict[str, Any]
     task_snapshots: Dict[int, Dict[str, Any]]
+    capture: Dict[str, Any]
+    generation_facts: "GenerationFacts"
+    receipt: PersistedReceipt
+    candidate: Dict[str, Any]
+    tasks: List[Dict[str, Any]]
 
 
 def adoption_input(value):

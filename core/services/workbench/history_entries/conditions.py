@@ -17,22 +17,30 @@ fails the read, never an unknown condition.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import MutableMapping
+from typing import MutableMapping, Optional, Union
 
+from core.algorithm_contracts.schedule_point_evidence import is_point_work
 from core.models.enums import SKILL_LEVEL_RANKS
-from core.models.resource_capabilities import machine_type_index, supports_source
-from core.services.capacity.plan_calendar_intervals import instant, wire
-from core.shared.local_datetime import row_interval
+from core.models.resource_capabilities import (
+    authorization_applies,
+    has_work_type_qualification,
+    machine_type_index,
+    supports_source,
+)
+from core.models.workbench_preflight import default_hold_window, window_text
+from core.services.capacity.plan_calendar_intervals import wire
+from core.services.personnel.operator_qualification import OperatorQualificationService
+from core.shared.local_datetime import LocalWindow, row_interval
+from core.shared.pagination import page_dict
 from core.shared.strict_json import canonical_json
 
 from .conditions_source import ConditionSource
-from .packets import RunPacket
+from .packets import EmptyComparisonPacket, RunPacket, TrialPacket
 
 _MISSING = object()
 _CATEGORIES = (("scope", "排产范围"), ("batch", "批次交期与数量"), ("requirements", "工序标准需求"), ("materials_outsource", "物料与外协"), ("calendar_downtime", "有效日历与停机"), ("resource_qualifications", "资源与人员资格"), ("execution_baseline", "报工与正式原安排"), ("freeze", "不重排窗口与成员"))
-_CONFIG_KEYS = ("sort_strategy", "priority_weight", "due_weight", "ready_weight", "dispatch_mode", "dispatch_rule", "algo_mode", "time_budget_seconds", "objective", "graph_analysis_mode", "graph_block_on_cycle", "graph_critical_weight", "graph_impact_weight", "graph_downstream_weight")
+_CONFIG_KEYS = ("sort_strategy", "priority_weight", "due_weight", "ready_weight", "dispatch_mode", "dispatch_rule", "algo_mode", "time_budget_seconds", "objective", "graph_analysis_mode")
 _SELECTION_OPTION_KEYS = ("primary_objective", "target_objectives")
 # The chosen candidate's own settings, as its artifact records them (candidate_artifact.PLAN_FIELDS).
 _CHOSEN_KEYS = ("algo_mode", "objective_name", "time_budget_seconds", "sort_strategy", "dispatch_mode")
@@ -127,7 +135,7 @@ def _analyze_comparison(before: _Projection, after: _Projection, categories):
                 extra_buckets[state].append(key)
     groups = [{"key": key, "label": label, "state": _state(category_counts[key]), "summary": category_counts[key]} for key, label in categories]
     return {"state": _state(summary), "summary": summary, "categories": groups, "buckets": buckets, "extra_buckets": extra_buckets, "category_order": category_order, "total": sum(summary.values())}
-def _materialize_comparison(before: _Projection, after: _Projection, analysis, *, page=1, size=None, all_rows=True):
+def _materialize_comparison(before: _Projection, after: _Projection, analysis, *, all_rows, page: int, size: int):
     buckets, extra_buckets, category_order, total = analysis["buckets"], analysis["extra_buckets"], analysis["category_order"], analysis["total"]
     rows = []
     if all_rows:
@@ -141,11 +149,9 @@ def _materialize_comparison(before: _Projection, after: _Projection, analysis, *
             extra_items.sort(key=lambda item: item[0][1:])
             for key, state in extra_items:
                 rows.append(_materialize_row(before, after, key, state))
-        page_size = len(rows) if size is None else size
         has_more = False
     else:
-        page_size = 20 if size is None else size
-        start, end = (page - 1) * page_size, page * page_size
+        start, end = (page - 1) * size, page * size
         offset = 0
         for state in ("different", "unknown", "equal"):
             state_buckets = buckets[state]
@@ -164,9 +170,11 @@ def _materialize_comparison(before: _Projection, after: _Projection, analysis, *
             if offset >= end:
                 break
         has_more = end < total
-    return {"state": analysis["state"], "summary": analysis["summary"], "categories": analysis["categories"], "rows": rows, "page": {"number": page, "size": page_size, "total": total, "has_more": has_more}}
+    return {"state": analysis["state"], "summary": analysis["summary"], "categories": analysis["categories"], "rows": rows, "page": page_dict(page, size, total, has_more=has_more)}
 def _compare(before, after, categories):
-    return _materialize_comparison(before, after, _analyze_comparison(before, after, categories), all_rows=True)
+    # A whole comparison is one page as long as its rows (at least one).
+    analysis = _analyze_comparison(before, after, categories)
+    return _materialize_comparison(before, after, analysis, all_rows=True, page=1, size=max(1, analysis["total"]))
 def _reference(source, kind, key, *, original=False):
     if key is None:
         return None
@@ -182,8 +190,8 @@ def _config(source: ConditionSource):
     return {row["config_key"]: (row["config_value"], "tables.ScheduleConfig[" + str(index) + "].config_value") for index, row in enumerate(rows)}
 def _scope(projection: _Projection):
     source = projection.source
-    inputs = source.input
-    selected = inputs["batch_refs"] if source.kind == "run" else list(source.batches)
+    inputs = source.input.settings
+    selected = inputs["batch_refs"] if "batch_refs" in inputs else list(source.batches)
     projection.declare("scope", "selected_batches", "batch_refs", True, origin="input")
     batches = {ref: source.batches[ref] for ref in selected if ref in source.batches}
     batch_ids = {batch["batch_id"] for batch in batches.values()}
@@ -206,11 +214,11 @@ def _work(projection: _Projection, batches, operations):
     projection.declare("batch", "batch_facts", "tables.Batches", True, origin="original")
     projection.declare("requirements", "operation_facts", "tables.BatchOperations", True, origin="original")
     for ref, row in batches.items():
-        projection.fields("batch", ref, row["batch_id"], row, ("quantity", "due_date", "priority", "ready_status", "ready_date", "status"), "batches." + ref, "batch_facts", origin="original", nullable=("due_date", "ready_date"))
+        projection.fields("batch", ref, row["batch_id"], row, ("quantity", "due_date", "priority", "ready_status", "ready_date"), "batches." + ref, "batch_facts", origin="original", nullable=("due_date", "ready_date"))
         _ref_field(projection, "batch", ref, row["batch_id"], row, "part_no", "part", "batches." + ref, "batch_facts", original=True)
     for ref, row in operations.items():
         label, path = row["op_code"], "operations." + ref
-        projection.fields("requirements", ref, label, row, ("piece_id", "seq", "source", "status"), path, "operation_facts", origin="original", nullable=("piece_id",))
+        projection.fields("requirements", ref, label, row, ("piece_id", "seq", "source"), path, "operation_facts", origin="original", nullable=("piece_id",))
         # External work has a saved cycle, rather than factory standard hours.
         external = row["source"] == "external"
         for field in ("setup_hours", "unit_hours"):
@@ -225,7 +233,6 @@ def _materials(projection: _Projection, batches, operations):
     projection.declare(category, "materials", "tables.BatchMaterials", True)
     by_batch = {row["batch_id"]: ref for ref, row in batches.items()}
     by_op = {row["id"]: ref for ref, row in operations.items()}
-    review_index = {row["requirement_id"]: (index, row) for index, row in enumerate(source.table("BatchMaterialReviews"))}
     stage_index = {row["requirement_id"]: (index, row) for index, row in enumerate(source.table("BatchMaterialStages"))}
     arrivals_by_requirement = defaultdict(list)
     for arrival in source.table("BatchMaterialArrivals"):
@@ -235,12 +242,13 @@ def _materials(projection: _Projection, batches, operations):
         if batch_ref is None:
             continue
         material = _reference(source, "material", row["material_id"])
-        entity = batch_ref + ":material:" + _ref_key(material, row["material_id"])
+        entity = batch_ref + ":material:" + _ref_key(material, row["material_id"]) + ":" + str(row["id"])
         label, path = row["material_id"], "tables.BatchMaterials[" + str(index) + "]"
         projection.add(category, entity, label, "material_ref", material, path + ".material_id", "materials")
         projection.fields(category, entity, label, row, ("required_qty", "available_qty", "ready_status"), path, "materials")
-        review = review_index.get(row["id"])
-        projection.add(category, entity, label, "reviewed_quantity", review[1]["batch_quantity"] if review else None, "tables.BatchMaterialReviews" + ("[" + str(review[0]) + "].batch_quantity" if review else ""), "materials", nullable=review is None)
+        reviewed_qty = row["reviewed_batch_quantity"]
+        projection.add(category, entity, label, "reviewed_quantity", reviewed_qty, path + ".reviewed_batch_quantity", "materials", nullable=reviewed_qty is None)
+        projection.add(category, entity, label, "quantity_review_required", bool(row["quantity_review_required"]), path + ".quantity_review_required", "materials")
         stage = stage_index.get(row["id"])
         # A stage bound to an operation outside the saved scope cannot be compared.
         projection.add(category, entity, label, "use_operation_ref", by_op.get(stage[1]["operation_id"], _MISSING) if stage else None, "tables.BatchMaterialStages" + ("[" + str(stage[0]) + "].operation_id" if stage else ""), "materials", nullable=True)
@@ -255,8 +263,7 @@ def _materials(projection: _Projection, batches, operations):
     context_path = "tables.BatchExternalContexts"
     if external:
         projection.declare(category, "external_contexts", context_path, True, origin="original")
-    # Creating an external operation, or turning one external, records its context (schema triggers), and an
-    # archive keeps every selected operation's context.
+    # 外协工序由 TemplateLineageWriter 直写其冻结上下文，归档随所选工序带上它。
     positions = {row["operation_id"]: index for index, row in enumerate(contexts)}
     for key, ref in external.items():
         index = positions[key]
@@ -298,22 +305,20 @@ def _resources(projection: _Projection, operations):
         projection.add(category, _ref_key(ref, key), row["name"] if row is not None else key, "internal_work_type_eligible", eligible, "tables.OpTypes", "OpTypes")
     machine_types = machine_type_index(machines, capabilities)
     relevant_machines = {row["machine_id"] for row in machines if row["machine_id"] in assigned_machines or (row["status"] == "active" and machine_types[row["machine_id"]] & supported)}
-    profile_index = {row["operator_id"]: row for row in profiles}
     operator_index = {row["operator_id"]: row for row in operators}
-    skill_index = defaultdict(set)
-    for row in skills:
-        skill_index[row["operator_id"]].add(row["op_type_id"])
-    qualifications = {}
-    for row in operators:
-        operator_id = row["operator_id"]
-        declared = operator_id in profile_index and profile_index[operator_id]["skills_declared"] == 1
-        qualifications[operator_id] = skill_index[operator_id] if skill_index[operator_id] or declared else None
-    relevant_links = []
-    for index, row in enumerate(links):
-        if row["machine_id"] in relevant_machines and operator_index[row["operator_id"]]["status"] == "active":
-            qualification = qualifications[row["operator_id"]]
-            if qualification is None or machine_types[row["machine_id"]] & supported & qualification:
-                relevant_links.append((index, row))
+    # An operator without a profile row has not declared skills.
+    declared = {row["operator_id"]: row["skills_declared"] for row in profiles}
+    qualifications = OperatorQualificationService.project_facts(
+        [{"operator_id": operator_id, "skills_declared": declared.get(operator_id)} for operator_id in operator_index],
+        skills,
+    )
+    # Whether a saved authorization counts is not which work types a machine supports: one on a machine whose work
+    # types were cleared still counts for an operator who declared no skills.
+    relevant_links = [
+        (index, row) for index, row in enumerate(links)
+        if row["machine_id"] in relevant_machines and operator_index[row["operator_id"]]["status"] == "active"
+        and authorization_applies(qualifications[row["operator_id"]], machine_types[row["machine_id"]] & supported)
+    ]
     relevant_operators = assigned_operators | {row["operator_id"] for _, row in relevant_links}
     # An internal operation without a saved work type leaves its eligible resources unknown.
     known = None not in needed and all(key in type_rows for key in needed)
@@ -338,7 +343,7 @@ def _resources(projection: _Projection, operations):
                 # Legacy authorization and declared skills can permit the same work. Compare that permission, rather than registration mode.
                 for key in sorted(supported):
                     type_ref = _reference(source, "op_type", key)
-                    eligible = qualifications[saved_id] is None or key in qualifications[saved_id]
+                    eligible = has_work_type_qualification(qualifications[saved_id], key)
                     projection.add(category, entity + ":skill:" + _ref_key(type_ref, key), label, "work_type_eligible", eligible, "tables", "resources")
     projection.declare(category, "authorizations", "tables.OperatorMachine", known)
     for index, row in relevant_links:
@@ -349,13 +354,13 @@ def _resources(projection: _Projection, operations):
         for field, value in (("is_primary", row["is_primary"]), ("skill_rank", SKILL_LEVEL_RANKS[row["skill_level"]])):
             projection.add(category, entity, row["operator_id"], field, value, path + "." + ("skill_level" if field == "skill_rank" else field), "authorizations")
     return result, known
-def _calendar(projection: _Projection, resources, known, window):
+def _calendar(projection: _Projection, resources, known, window: Optional[LocalWindow]):
     source, category = projection.source, "calendar_downtime"
-    missing_window = window["start"] is None or window["end"] is None
+    missing_window = window is None
     projection.declare(category, "calendar_resources", "tables.WorkCalendar", known and not missing_window, reason=_reason("history_window_start_missing", "统计时间尚未确定，请选择记录后核对资源日历。") if missing_window else None)
-    if missing_window:
+    if window is None:
         return
-    for resource, (_, calendar) in zip(resources, source.calendar.iter_resources(resources, window["start"], window["end"])):
+    for resource, (_, calendar) in zip(resources, source.calendar.iter_resources(resources, window.start, window.end)):
         ref, label = resource["ref"], resource["label"]
         for day in calendar["days"]:
             entity = ref + ":day:" + day["date"]
@@ -404,7 +409,8 @@ def _execution(projection: _Projection, operations, resources):
     projection.declare(category, "execution", "", True, origin="execution")
     refs = {resource["ref"] for resource in resources}
     # Admission saves the execution of every selected operation (run_execution_projections, trial live_context);
-    # outside the selection only work in progress on a selected resource is relevant.
+    # outside the selection, work in progress or completed actual occupancies extending past window_start on a
+    # selected resource are relevant.
     selected = {ref: execution[ref] for ref in operations}
     outside = {ref: row for ref, row in execution.items() if ref not in selected and row["execution_state"] in ("partial", "started")
                and any(report["actual_machine_ref"] in refs or report["actual_operator_ref"] in refs for report in row["reports"])}
@@ -415,6 +421,34 @@ def _execution(projection: _Projection, operations, resources):
         for kind in ("machine", "operator"):
             for resource_ref in sorted({report["actual_" + kind + "_ref"] for report in row["reports"] if report["actual_" + kind + "_ref"] is not None}):
                 projection.add(category, ref + ":actual:" + resource_ref, ref, "actual_" + kind + "_ref", resource_ref, path, "execution", origin="execution")
+    # Saved report times are canonical local ISO text, compared with the run start in the same form.
+    window_start = source.input.dates.start.isoformat()
+    outside_fields = ("actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref")
+    for ref, row in execution.items():
+        if ref in selected or row["execution_state"] != "complete":
+            continue
+        op = source.operations[ref]
+        if op["source"] == "external":
+            continue
+        point = is_point_work(op["source"], op["setup_hours"], op["unit_hours"], row["target_quantity"])
+        relevant = [
+            (index, report)
+            for index, report in enumerate(row["reports"])
+            if report["actual_end"] > window_start
+            and not (point and report["actual_start"] == report["actual_end"] and report["effective_processing_hours"] == 0)
+            and (report["actual_machine_ref"] in refs or report["actual_operator_ref"] in refs)
+        ]
+        if not relevant:
+            continue
+        path = "[" + str(positions[ref]) + "]" if source.kind == "run" else ref
+        ordered = sorted(relevant, key=lambda item: tuple(_report_sort_value(item[1], field) for field in outside_fields))
+        for ordinal, (index, report) in enumerate(ordered):
+            entity = ref + ":outside_actual:" + str(ordinal)
+            projection.fields(
+                category, entity, ref, report, outside_fields,
+                path + ".reports[" + str(index) + "]", "execution",
+                origin="execution", nullable=("actual_machine_ref", "actual_operator_ref"),
+            )
     # Actual report identity and journal times are bookkeeping. Their physical content is retained.
     fields = ("actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref", "completed_quantity", "effective_processing_hours")
     for ref, row in selected.items():
@@ -424,57 +458,41 @@ def _execution(projection: _Projection, operations, resources):
         for ordinal, (index, report) in enumerate(physical):
             entity = ref + ":reports:" + str(ordinal)
             projection.fields(category, entity, label, report, fields, path + ".reports[" + str(index) + "]", "execution", origin="execution", nullable=("actual_end", "actual_machine_ref", "actual_operator_ref", "effective_processing_hours"))
-    schedule = source.table("Schedule")
     projection.declare(category, "formal_arrangements", "tables.Schedule", True)
-    version, latest = source.baseline["version"], {}
-    # Work admitted before any official plan has no baseline version.
+    version = source.baseline["version"]
+    # Work admitted before any official plan has no baseline version; the official scope is that version's own rows
+    # (``ProductionFactsCapture.latest_plan_rows``), at most one Schedule row per operation.
     if version is not None:
-        for row in schedule:
-            if row["version"] <= version:
-                latest[row["op_id"]] = max(row["version"], latest.get(row["op_id"], 0))
-    if latest:
-        op_refs = dict(source.refs_by_op_id)
-        op_refs.update({row["id"]: ref for ref, row in source.operations.items()})
-        arranged = defaultdict(list)
-        for index, row in enumerate(schedule):
-            ref = op_refs.get(row["op_id"]) or row["operation_ref"]
-            if (ref in selected or ref in outside) and row["version"] == latest.get(row["op_id"]):
-                arranged[ref].append((index, row))
-        for ref, rows in arranged.items():
-            # The stored microseconds are a saved arrangement's only instants (its text columns only display them):
-            # order, reserved hours (zero for a point event) and the compared times all come from start_us/end_us.
-            for ordinal, (index, row) in enumerate(sorted(rows, key=lambda item: (item[1]["start_us"], item[1]["end_us"]))):
-                entity, path = ref + ":formal:" + str(ordinal), "tables.Schedule[" + str(index) + "]"
-                start, end = row_interval(row)
-                if ref in outside:
-                    duration = (end - start).total_seconds() / 3600
-                    projection.add(category, entity, ref, "reserved_wall_hours", duration, path, "formal_arrangements")
-                    continue
-                label = operations[ref]["op_code"]
-                for field, value in (("start_time", start), ("end_time", end)):
-                    projection.add(category, entity, label, field, value.isoformat(), path, "formal_arrangements", dot_field=True)
-                for field, kind in (("machine_id", "machine"), ("operator_id", "operator")):
-                    _ref_field(projection, category, entity, label, row, field, kind, path, "formal_arrangements")
+        for index, row in enumerate(source.baseline["rows"]):
+            ref = row["operation_ref"]
+            if ref not in selected and ref not in outside:
+                continue
+            entity, path = ref + ":formal:0", "tables.Schedule[" + str(index) + "]"
+            start, end = row_interval(row)
+            if ref in outside:
+                duration = (end - start).total_seconds() / 3600
+                projection.add(category, entity, ref, "reserved_wall_hours", duration, path, "formal_arrangements")
+                continue
+            label = operations[ref]["op_code"]
+            for field, value in (("start_time", start), ("end_time", end)):
+                projection.add(category, entity, label, field, value.isoformat(), path, "formal_arrangements", dot_field=True)
+            for field, kind in (("machine_id", "machine"), ("operator_id", "operator")):
+                _ref_field(projection, category, entity, label, row, field, kind, path, "formal_arrangements")
 def _freeze(projection: _Projection, operations):
     source, category = projection.source, "freeze"
-    inputs = source.input
-    if "hold_window" in inputs:
-        hold, path, origin = inputs["hold_window"], source.input_path("hold_window"), "input"
+    run_input = source.input
+    if run_input.hold_spec.mode != "default":
+        # The input recorded the window, or an explicit null for none.
+        hold, path, origin = window_text(run_input.hold_spec.bounds), "hold_window", "input"
     else:
-        # Without a hold window in the input, the run derived it from its delivery settings; either
-        # setting row may be absent from the saved ScheduleConfig.
+        # Without a hold window in the input, the run derived it from its delivery settings by the admission's
+        # rule; either setting row may be absent from the saved ScheduleConfig.
         cfg, hold, origin = _config(source), _MISSING, "environment"
         enabled, days = cfg.get("freeze_window_enabled"), cfg.get("freeze_window_days")
         if enabled and days and enabled[0] in ("yes", "no"):
-            if enabled[0] == "no" or int(days[0]) <= 0:
-                hold = None
-            else:
-                start = datetime.fromisoformat(inputs["start_date"])
-                hold = {"start": start.isoformat(), "end": (start + timedelta(days=int(days[0]))).isoformat()}
+            hold = window_text(default_hold_window(run_input.dates.start, enabled=enabled[0] == "yes", days=int(days[0])))
         path = enabled[1] if enabled else "tables.ScheduleConfig"
     # ``hold`` is a window, None (no window) or _MISSING (the settings deriving it were not saved).
-    if type(hold) is dict:
-        hold = {key: instant(hold[key]).isoformat() for key in ("start", "end")}
     projection.add(category, "planning", "本次不重排时段", "hold_window", hold, path, "freeze_policy", origin=origin, nullable=True)
     projection.declare(category, "freeze_policy", path, hold is not _MISSING, origin=origin)
     known, members = hold is None, set()
@@ -495,7 +513,7 @@ def production_conditions(source):
     projection = _Projection(source)
     if not source.available:
         for category, _ in _CATEGORIES:
-            projection.declare(category, category, "", False, reason=source.issue or _reason("production_conditions_not_saved", "该历史记录未保存可核对的原生产条件。"))
+            projection.declare(category, category, "", False, reason=source.issue)
         return projection, [], False
     batches, operations = _scope(projection)
     _work(projection, batches, operations)
@@ -504,33 +522,40 @@ def production_conditions(source):
     _execution(projection, operations, resources)
     _freeze(projection, operations)
     return projection, resources, known
-def saved_objective(source, packet):
-    """The objective the source's saved candidate was scored by.
+def _objective_not_recorded(location):
+    return _side(location, _MISSING, reason=_reason("objective_basis_not_recorded", "原记录缺少适用于该候选的目标名称或实际评分字段顺序。"))
+def unrecorded_objective(kind, ref):
+    """The objective of a saved source that scored no candidate: a trial, or a run without this entry's saved
+    candidate (a just-admitted run among them)."""
+    return _objective_not_recorded({"kind": kind, "ref": ref, "path": "candidate.artifact"})
+def saved_objective(packet):
+    """The objective the packet's saved candidate was scored by, located by the packet's own kind and ref.
 
     Only a run with saved results has candidates, and every one of them is scored by the run's primary objective
-    (schedule_candidate_runner); the receipt's selection records that objective and its score field order.
+    (schedule_candidate_runner); the receipt's selection records that objective and its score field order. The
+    empty comparison side scored nothing and points to no saved source.
     """
+    if isinstance(packet, EmptyComparisonPacket):
+        return _objective_not_recorded(packet.location())
     selection = packet.selection if isinstance(packet, RunPacket) and packet.candidate is not None else None
     if selection is None:
-        # A trial, a run without this entry's saved candidate and an unavailable source score no candidate.
-        return _side(source.source("candidate.artifact"), _MISSING, reason=_reason("objective_basis_not_recorded", "原记录缺少适用于该候选的目标名称或实际评分字段顺序。"))
+        return unrecorded_objective(packet.kind, packet.ref)
     name = selection["primary_objective"]
-    return _side(source.source("receipt.selection"), {"name": name, "field_order": selection["objective_field_order"][name]})
+    return _side({"kind": packet.kind, "ref": packet.ref, "path": "receipt.selection"}, {"name": name, "field_order": selection["objective_field_order"][name]})
 def _run_options(projection: _Projection, packet):
     source = projection.source
     # Only a run whose results were saved records its business selection; failed and pending runs have none.
     selection = packet.selection if isinstance(packet, RunPacket) else None
     for key in _SELECTION_OPTION_KEYS:
         if selection is None:
-            projection.add("algorithm", "run_options", "本次保存的优化策略和预算", key, None, source.source(key, "input")["path"], "algorithm", present=False)
+            projection.add("algorithm", "run_options", "本次保存的优化策略和预算", key, None, key, "algorithm", origin="input", present=False)
             continue
         value = selection[key]
         projection.add("algorithm", "run_options", "本次保存的优化策略和预算", key, value, "receipt.selection." + key, "algorithm")
     # Every run input records its budget; an official plan source's material policy records none.
-    if "time_budget_seconds" in source.input:
-        projection.add("algorithm", "run_options", "本次保存的优化策略和预算", "time_budget_seconds", source.input["time_budget_seconds"], source.input_path("time_budget_seconds"), "algorithm")
-    else:
-        projection.add("algorithm", "run_options", "本次保存的优化策略和预算", "time_budget_seconds", None, source.source("time_budget_seconds", "input")["path"], "algorithm", present=False)
+    settings = source.input.settings
+    recorded = "time_budget_seconds" in settings
+    projection.add("algorithm", "run_options", "本次保存的优化策略和预算", "time_budget_seconds", settings["time_budget_seconds"] if recorded else None, "time_budget_seconds", "algorithm", origin="input", present=recorded)
 def _experiments(source, packet):
     projection = _Projection(source)
     projection.declare("algorithm", "algorithm", "tables.ScheduleConfig", source.available)
@@ -550,13 +575,33 @@ def _experiments(source, packet):
             # Only scalar strategy parameters become comparison rows.
             if type(value) in (str, int, float, bool) or value is None:
                 projection.add("algorithm", "used_params", "实际策略参数", key, value, "candidate.artifact.used_params." + key, "algorithm", nullable=True)
-    return projection, saved_objective(source, packet)
+    return projection
 def prepare_history_condition_source(packet):
-    """Prepare the saved source, settings and objective independently of the window."""
-    source = ConditionSource(packet)
-    configurations, objective = _experiments(source, packet)
-    return {"source": source, "production": None, "configurations": configurations, "objective": objective}
-def prepare_history_condition_side(prepared, window):
+    """Prepare the saved source independently of the window; experimental settings and objective build on demand."""
+    return {
+        "source": ConditionSource(packet),
+        "packet": packet,
+        "production": None,
+        "configurations": None,
+        "objective": None,
+    }
+
+
+def ensure_history_objective(prepared):
+    """Compute and cache the saved objective once on demand without building configuration rows."""
+    if prepared["objective"] is None:
+        prepared["objective"] = saved_objective(prepared["packet"])
+    return prepared["objective"]
+
+
+def ensure_history_configurations(prepared):
+    """Compute and cache experimental settings and objective once on demand."""
+    if prepared["configurations"] is None:
+        prepared["configurations"] = _experiments(prepared["source"], prepared["packet"])
+    return prepared["configurations"], ensure_history_objective(prepared)
+
+
+def prepare_history_condition_side(prepared, window: Optional[LocalWindow]):
     """Project one saved source's production conditions for the actual window."""
     if prepared["production"] is None:
         prepared["production"] = production_conditions(prepared["source"])
@@ -566,7 +611,10 @@ def prepare_history_condition_side(prepared, window):
         _calendar(conditions, resources, known, window)
     conditions.rows = {**baseline.rows, **conditions.rows}
     conditions.families = {**baseline.families, **conditions.families}
-    return {"conditions": conditions, "configurations": prepared["configurations"], "objective": prepared["objective"]}
+    return {
+        "prepared": prepared,
+        "conditions": conditions,
+    }
 def objective_comparison_state(previous, current):
     if "unknown" in (previous["state"], current["state"]):
         return "unknown"
@@ -600,30 +648,30 @@ def projection_condition_digest(projection: _Projection):
             return None
         items.append([category, entity, field, present, _canonical_condition_value(clean_value)])
     return canonical_json(items)
-def calendar_condition_digest_from_source(source: ConditionSource, resources, known: bool, window):
-    if not source.available or not known or window["start"] is None or window["end"] is None:
+def calendar_condition_digest_from_source(source: ConditionSource, resources, known: bool, window: LocalWindow):
+    if not known:
         return None
     cal_projection = _Projection(source)
     _calendar(cal_projection, resources, known, window)
     return projection_condition_digest(cal_projection)
-def extract_entry_condition_digests(packet, window):
+def extract_entry_condition_digests(packet: Union[RunPacket, TrialPacket], window: LocalWindow):
     source = ConditionSource(packet)
-    objective = saved_objective(source, packet)
+    objective = saved_objective(packet)
     static_proj, resources, known = production_conditions(source)
     static_digest = projection_condition_digest(static_proj)
     cal_digest = calendar_condition_digest_from_source(source, resources, known, window)
     return objective, static_digest, cal_digest
 def compare_history_configurations(before, after):
-    configurations = _compare(before["configurations"], after["configurations"], (("algorithm", "算法实验设置"),))
-    previous, current = before["objective"], after["objective"]
+    before_configurations, previous = ensure_history_configurations(before)
+    after_configurations, current = ensure_history_configurations(after)
+    configurations = _compare(before_configurations, after_configurations, (("algorithm", "算法实验设置"),))
     objective_state = objective_comparison_state(previous, current)
     objective = {"category": "algorithm", "entity": {"key": "objective", "label": "优化目标"}, "state": objective_state, "field": "objective", "before": previous, "after": current}
     return configurations, objective
-def analyze_prepared_history_conditions(before, after, *, include_configurations=True):
+def analyze_prepared_history_conditions(before, after):
     """Analyze prepared sides without materializing full production condition rows."""
     cond_analysis = _analyze_comparison(before["conditions"], after["conditions"], _CATEGORIES)
-    configurations, objective = compare_history_configurations(before, after) if include_configurations else (None, None)
-    return before, after, cond_analysis, configurations, objective
-def materialize_history_conditions(before, after, cond_analysis, *, condition_page=1, condition_size=None, all_rows=True):
+    return before, after, cond_analysis
+def materialize_history_conditions(before, after, cond_analysis, *, condition_page, condition_size, all_rows):
     """Materialize the requested page or all rows of production conditions."""
     return _materialize_comparison(before["conditions"], after["conditions"], cond_analysis, page=condition_page, size=condition_size, all_rows=all_rows)

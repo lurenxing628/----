@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from core.services.workbench.facts.candidate_tasks import operation_labels
 from core.services.workbench.facts.decision_preparation import (
     admission_operation_standards,
-    project_decision_preparation,
     project_decision_preparation_row,
 )
 from core.services.workbench.facts.preparation_projection import (
@@ -51,13 +50,27 @@ class DecisionPreparation:
             source = self.source
             formal = key == "reference" and source.comparison_mode == "admission_official"
             available = source.arrangement_available(key)
-            requirements_available = available if formal else source.receipt.operation_effort is not None or available
-            projection = project_decision_preparation(source.facts, source.admitted_operation_refs,
-                {} if formal else source.operation_efforts, source.operation_arrangements(key), run_ref=source.run["run_ref"], available=available,
-                deferred_refs=self.reference_deferred if key == "reference" else source.deferred_refs,
-                requirements_available=requirements_available, official=source.official_details if formal else None,
-                standards=None if formal else self.current_standards)
-            rows = projection["rows"]
+            arrangements = source.operation_arrangements(key)
+            efforts = {} if formal else source.operation_efforts
+            deferred = set(self.reference_deferred if key == "reference" else source.deferred_refs)
+            official = source.official_details if formal else None
+            standards = None if formal else self.current_standards
+            closed_out = set(source.closed_out_operation_refs)
+            rows = [
+                project_decision_preparation_row(
+                    source.facts,
+                    ref,
+                    arrangements.get(ref),
+                    efforts,
+                    run_ref=source.run["run_ref"],
+                    available=available,
+                    deferred_refs=deferred,
+                    official=official,
+                    standards=standards,
+                    closed_out=ref in closed_out,
+                )
+                for ref in source.admitted_operation_refs
+            ]
             self._rows[key] = rows
             self._rows_by_ref[key] = {row["operation_ref"]: row for row in rows}
         return self._rows[key]
@@ -68,7 +81,8 @@ class DecisionPreparation:
         return project_decision_preparation_row(source.facts, ref, task, {} if formal else source.operation_efforts,
             run_ref=source.run["run_ref"], available=source.arrangement_available(key),
             deferred_refs=self.reference_deferred if key == "reference" else source.deferred_refs,
-            official=source.official_details if formal else None, standards=None if formal else self.current_standards)
+            official=source.official_details if formal else None, standards=None if formal else self.current_standards,
+            closed_out=ref in source.closed_out_operation_refs)
 
     def summary(self, key):
         key = self.source.computation_key(key)

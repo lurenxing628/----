@@ -41,9 +41,9 @@ from .material_actions_context import (
     scope_input,
 )
 from .material_actions_export import material_export, material_export_preview, material_template
-from .read_context import bind_read_snapshot, current_snapshot_time, rebind_read_snapshot
+from .read_context import current_snapshot_time, rebind_read_snapshot, unbound_snapshot
 from .request_json import preview_confirm_body, read_upload_file, read_upload_form
-from .write_context import resolve_action_preview
+from .write_context import admit_action_preview
 
 
 @read_endpoint
@@ -78,9 +78,7 @@ def material_import_preview():
     service = WorkbenchMaterialFileService(g.db, current_app.logger)
     preview = service.preview_import(content, file_format=file_format, mode=mode)
     data = issue_preview(preview)
-    snapshot = bind_read_snapshot({"kind": "material", "operation": "material.import",
-                                   "preview_ref": data["preview_ref"]}, data["preview_ref"], as_of=as_of)
-    return query_success(data, snapshot, preview.as_dict()["notices"])
+    return query_success(data, unbound_snapshot(as_of), preview.as_dict()["notices"])
 
 
 def _apply_preview(action, preview):
@@ -94,12 +92,17 @@ def material_action_confirm(action):
     body = preview_confirm_body(BODY, stale_ref=STALE_REF_MESSAGE, mismatch=CONFIRM_MISMATCH_MESSAGE)
     ref = body["input"]["preview_ref"]
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action=action, context_ref=ref,
+        request_key=body["request_key"],
+        action=action,
+        context_ref=ref,
         normalized_input={"preview_ref": ref},
-        guard=lambda: resolve_action_preview(
+        admit_ticket=lambda: admit_action_preview(
             PREVIEW_SCOPE, ref, action, body["write_token"], expired_message=EXPIRED_MESSAGE,
-            mismatch_message="预检结果不适用于这次操作，物料没有改动。请点「重新预检」。"),
-        mutate=lambda preview: _apply_preview(action, preview))
+            mismatch_message="预检结果不适用于这次操作，物料没有改动。请点「重新预检」。",
+        ),
+        guard=lambda ticket: ticket.confirm_live(),
+        mutate=lambda preview: _apply_preview(action, preview),
+    )
     return json_response(outcome)
 
 

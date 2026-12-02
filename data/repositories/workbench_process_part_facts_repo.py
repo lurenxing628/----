@@ -5,51 +5,52 @@ import json
 from .base_repo import BaseRepository
 from .sqlite_rows import raw_table_select_sql
 
+_IDENTITY_KEYS = ("ref", "kind", "entity_key", "revision", "active", "created_at_utc")
+_PART_KEYS = (
+    "part_no",
+    "part_name",
+    "route_raw",
+    "route_parsed",
+    "remark",
+    "route_confirmed_at",
+    "source_confirmed_at",
+    "hours_confirmed_at",
+    "created_at",
+    "updated_at",
+)
+
 
 class WorkbenchProcessPartFactsRepository(BaseRepository):
     def capture(self, refs):
         rows = self.fetchall(
-            "SELECT * FROM WorkbenchEntityRefs WHERE ref IN (SELECT value FROM json_each(?))",
+            "SELECT r.*, p.* "
+            "FROM json_each(?) AS j "
+            "CROSS JOIN WorkbenchEntityRefs AS r ON r.ref = j.value AND r.kind = 'part' AND r.active = 1 "
+            "JOIN Parts AS p ON p.part_no = r.entity_key",
             (json.dumps(list(refs)),),
         )
-        identities = {row["ref"]: row for row in rows}
-        codes = [row["entity_key"] for row in rows if row["kind"] == "part" and row["active"]]
-        if not codes:
-            return {"identities": identities, "parts": {}}
         snapshots = {}
-        encoded_codes = json.dumps(codes)
-        for row in self.fetchall(
-            "SELECT * FROM Parts WHERE part_no IN (SELECT value FROM json_each(?))",
-            (encoded_codes,),
-        ):
-            snapshots[row["part_no"]] = {"part": row, "operations": [], "groups": [], "batches": [],
-                "foreign_group_members": [], "template_identities": []}
+        by_ref = {}
+        for row in rows:
+            identity = {key: row[key] for key in _IDENTITY_KEYS}
+            part = {key: row[key] for key in _PART_KEYS}
+            entry = {
+                "identity": identity,
+                "part": part,
+                "operations": [],
+                "groups": [],
+                "batches": [],
+            }
+            snapshots[part["part_no"]] = entry
+            by_ref[row["ref"]] = entry
+        if not snapshots:
+            return by_ref
+        encoded_codes = json.dumps(list(snapshots))
         for field, table, order in (("operations", "PartOperations", "id"), ("groups", "ExternalGroups", "group_id"),
                                      ("batches", "Batches", "batch_id")):
             for row in self.fetchall(
                 raw_table_select_sql(table) + " WHERE part_no IN (SELECT value FROM json_each(?)) ORDER BY " + order,
                 (encoded_codes,),
             ):
-                if row["part_no"] in snapshots:
-                    snapshots[row["part_no"]][field].append(row)
-        for row in self.fetchall(
-            "SELECT g.part_no AS _owner,o.* FROM PartOperations o JOIN ExternalGroups g "
-            "ON g.group_id=o.ext_group_id WHERE g.part_no IN (SELECT value FROM json_each(?)) "
-            "AND o.part_no<>g.part_no ORDER BY o.id",
-            (encoded_codes,),
-        ):
-            owner = row.pop("_owner")
-            snapshots[owner]["foreign_group_members"].append(row)
-        owners = {("template_operation", str(row["id"])): code for code in codes if code in snapshots
-                  for row in snapshots[code]["operations"]}
-        owners.update({("template_external_group", row["group_id"]): code for code in codes if code in snapshots
-                       for row in snapshots[code]["groups"]})
-        templates = self.fetchall(
-            "SELECT * FROM WorkbenchEntityRefs WHERE active=1 AND "
-            "((kind='template_operation' AND entity_key IN (SELECT CAST(id AS TEXT) FROM PartOperations WHERE part_no IN (SELECT value FROM json_each(?)))) "
-            "OR (kind='template_external_group' AND entity_key IN (SELECT group_id FROM ExternalGroups WHERE part_no IN (SELECT value FROM json_each(?))))) ORDER BY ref",
-            (encoded_codes, encoded_codes),
-        )
-        for row in templates:
-            snapshots[owners[(row["kind"], row["entity_key"])]]["template_identities"].append(row)
-        return {"identities": identities, "parts": snapshots}
+                snapshots[row["part_no"]][field].append(row)
+        return by_ref

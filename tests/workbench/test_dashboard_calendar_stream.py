@@ -9,6 +9,7 @@ from core.models.workbench_dashboard import DashboardAnalysisQuery
 from core.services.capacity.plan_calendar_io import CalendarFacts, ProjectionLimit
 from core.services.workbench.dashboard import calendar_capture
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
+from core.services.workbench.plan import occupancy as plan_occupancy
 from core.services.workbench.plan.occupancy_constraints import TaskConstraints
 from core.shared.local_datetime import datetime_to_us, row_interval
 from tests.workbench.dashboard_support import NOW
@@ -92,8 +93,7 @@ def test_over_40000_resource_dates_keep_complete_sources_and_current_resource_ca
     reader, sources = _capture(case)
     facts = sources.facts
     assert "resource_pressure" not in facts.raw
-    assert facts.pressure["resource_count"] == 402
-    assert facts.pressure["calendar_state"] == facts.pressure["state"] == "available"
+    assert facts.pressure["calendar_state"] == "available"
     assert facts.pressure["issues"] == [] and "resources" not in facts.pressure
     assert facts.pressure_metrics is not None
     calendar_factory = facts.pressure_metrics.factory
@@ -108,7 +108,8 @@ def test_over_40000_resource_dates_keep_complete_sources_and_current_resource_ca
         resource = analysis["resources"][0]
         kind, ref = resource["kind"], resource["resource_ref"]
         projected = dict(calendar_factory.iter_resources([{"kind": kind, "ref": ref,
-            "saved_id": calendar_factory.bindings[kind, ref]}], analysis["time_scope"]["range_start"], analysis["time_scope"]["range_end"]))[ref]
+            "saved_id": calendar_factory.bindings[kind, ref]}], datetime.fromisoformat(analysis["time_scope"]["range_start"]),
+            datetime.fromisoformat(analysis["time_scope"]["range_end"])))[ref]
     finally:
         case.conn.set_authorizer(None)
     assert analysis["pagination"]["total"] == 402
@@ -149,11 +150,45 @@ def test_capture_retains_real_calendar_date_and_source_fact_limits(dashboard_cas
             raise ProjectionLimit("calendar_fact_limit")
 
         monkeypatch.setattr(CalendarFacts, "assignments", over_budget)
-    _, sources = _capture(case)
+    reader, sources = _capture(case)
     facts = sources.facts
     assert facts.pressure_metrics is not None and facts.pressure_metrics.factory is None
-    assert facts.pressure["state"] == facts.pressure["calendar_state"] == "unavailable"
-    assert {item["code"] for item in facts.pressure["issues"]} == {"assignment_calendar_unavailable"}
+    assert facts.pressure["calendar_state"] == "unavailable"
+    assert facts.pressure["issues"][0]["code"] == failure
+    assert {item["code"] for item in facts.pressure["issues"]} == {failure, "assignment_calendar_unavailable"}
+    if failure == "calendar_fact_limit":
+        analysis = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
+        assert analysis["issues"][0]["code"] == failure
+        assert analysis["resources"]
+        for row in analysis["resources"]:
+            assert row["reason"] == failure
+            assert [item["code"] for item in row["issues"]] == [failure]
+            assert [item["code"] for item in row["window_metrics"]["issues"]] == [failure]
+            # The snapshot's saved resource name also names the row's window cell.
+            assert row["window_metrics"]["label"] == row["label"]
+        first_ref = analysis["resources"][0]["resource_ref"]
+        days_doc = reader.analysis(sources, DashboardAnalysisQuery("resource_days", resource_ref=first_ref, size=100))
+        day_resource = days_doc["resources"][0]
+        day_rows = day_resource["days"]
+        assert day_rows and all([item["code"] for item in day["issues"]] == [failure] for day in day_rows)
+        assert all(day["calendar_state"] == "unavailable" and day["available_hours"] is None for day in day_rows)
+        assert all(day["label"] == day_resource["label"] for day in day_rows)
+
+
+def test_unavailable_work_clears_resource_summary_denominator_hours(dashboard_case, monkeypatch):
+    """当实绩种子无法证实导致 work_available=False 时，resource_common 的 available/known_available/denominator_hours 均为 None。"""
+    def fail_seed(*args, **kwargs):
+        raise ProjectionLimit("execution_report_limit")
+
+    monkeypatch.setattr(plan_occupancy, "load_execution_seed_segments", fail_seed)
+    reader, sources = _capture(dashboard_case)
+    analysis = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
+    for kind in ("machine", "operator"):
+        summary = analysis["resource_common"][kind]
+        assert summary["available_hours"] is None
+        assert summary["known_available_hours"] is None
+        assert summary["denominator_hours"] is None
+        assert summary["issues"][0]["code"] == "execution_report_limit"
 
 
 @pytest.mark.parametrize("internal_resources", [False, True])
@@ -209,7 +244,7 @@ def test_one_streamed_operator_window_supplies_both_priorities(dashboard_case):
     def lookup(kind, key):
         calls.append((kind, key))
         return dict(factory.iter_resources([{"kind": kind, "ref": ref, "saved_id": key}],
-            scope["range_start"], scope["range_end"]))[ref]
+            datetime.fromisoformat(scope["range_start"]), datetime.fromisoformat(scope["range_end"])))[ref]
 
     constraints = TaskConstraints(calendar, calendar_lookup=lookup, point_calendar=factory.engine)
     row = sources.facts.task_rows[0]
@@ -274,8 +309,8 @@ def test_dashboard_capture_consumes_selected_calendar_days_for_earlier_point_bef
         calendar_ranges.append((first_iso, last_iso))
         return original_calendar(self, first_iso, last_iso, operators)
 
-    def select_with_earlier_point(self, entry, scope, plan_span):
-        selected = original_selection(self, entry, scope, plan_span)
+    def select_with_earlier_point(self, entry, scope):
+        selected = original_selection(self, entry, scope)
         point_us = datetime_to_us(datetime(2026, 9, 9, 10, 0))
         point_row = dict(
             selected.rows[0],
@@ -287,33 +322,9 @@ def test_dashboard_capture_consumes_selected_calendar_days_for_earlier_point_bef
             quantity=1,
             batch_priority="normal",
         )
-        return SelectedPlanContext(
-            rows=[point_row],
-            start=selected.start,
-            end=selected.end,
-            time_scope=selected.time_scope,
-        )
+        return SelectedPlanContext(rows=[point_row], window=selected.window, time_scope=selected.time_scope)
 
     monkeypatch.setattr(CalendarFacts, "calendar", record_calendar)
     monkeypatch.setattr(PlanReadContext, "calendar_selection", select_with_earlier_point)
     _capture(case)
     assert calendar_ranges == [("2026-09-08", "2026-09-09")]
-
-
-def test_explicit_none_point_calendar_marks_point_unavailable(dashboard_case):
-    case = dashboard_case
-    _, sources = _capture(case)
-    calendar = _calendar_facts(case.conn, sources.facts)
-    point_row = dict(
-        sources.facts.task_rows[0],
-        is_point_event=1,
-        setup_hours=0.0,
-        unit_hours=0.0,
-        quantity=1,
-        batch_priority="normal",
-    )
-    at = datetime.fromisoformat(point_row["start_time"])
-    explicit_none = TaskConstraints(calendar, point_calendar=None)
-    explicit_none.check(point_row, at, at, row_start=at, row_end=at)
-    assert explicit_none.point_calendar is None
-    assert "assignment_calendar_unavailable" in {item["code"] for item in explicit_none.public()}

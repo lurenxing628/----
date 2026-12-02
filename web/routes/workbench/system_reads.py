@@ -6,33 +6,39 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import QUERY_FIELDS, RESTORE_DISABLED, filter_records, query_input
+from core.services.workbench.facts.system_journal import MAINTENANCE_UNFINISHED
 from core.services.workbench.facts.system_reads import log_records
 from core.services.workbench.facts.system_redaction import public_system_text
 from core.services.workbench.system.config import SystemConfigWorkspace
 from core.services.workbench.system.maintenance_records import maintenance_records
+from core.shared.pagination import page_count
 from web.api_responses import query_success
 from web.runtime_host import restore_host
 
 from .read_context import bind_read_snapshot, current_snapshot_time
 from .request_json import single_value_arguments
-from .system_context import issue_context, journal, query_payload, system_endpoint
+from .system_context import issue_context, journal, query_payload, read_journal, system_endpoint
 from .system_log_snapshots import resolve_log_snapshot, retain_log_snapshot
 
 
-def restore_available():
-    return callable(current_app.extensions.get("workbench_system_restore_guard"))
+def file_capabilities(blocked_reason, *, can_restore):
+    return {"create": not blocked_reason, "delete": not blocked_reason,
+            "restore": not blocked_reason and can_restore, "blocked_reason": blocked_reason,
+            "restore_reason": blocked_reason or ("" if can_restore else RESTORE_DISABLED)}
 
 
-def file_capabilities(journal_records, *, event_journal):
-    reason = ""
-    try:
-        event_journal.assert_ready(journal_records)
-    except WorkbenchCommandRejected as exc:
-        reason = str(exc)
-    can_restore = restore_available()
-    return {"create": not bool(reason), "delete": not bool(reason),
-            "restore": not bool(reason) and can_restore, "blocked_reason": reason,
-            "restore_reason": reason or ("" if can_restore else RESTORE_DISABLED)}
+def capture_backup_journal(event_journal):
+    """This list's maintenance records, their original database scope and the file actions they allow. The
+    restore host's capture has already admitted its records (an unfinished one rejects the list); without a host
+    the list still answers and names what blocks file maintenance."""
+    host = restore_host(current_app)
+    if host is not None:
+        records, readiness = host.capture_maintenance_records()
+        return records, readiness.database_scope, file_capabilities("", can_restore=True)
+    records = read_journal(event_journal.collection, purpose="read")
+    readiness = event_journal.readiness_of(records)
+    blocked_reason = "" if readiness.unfinished is None else MAINTENANCE_UNFINISHED
+    return records, readiness.database_scope, file_capabilities(blocked_reason, can_restore=False)
 
 
 def collection(kind, *, event_journal=None, journal_records=None):
@@ -57,30 +63,32 @@ def collection(kind, *, event_journal=None, journal_records=None):
 
 @system_endpoint
 def system_collection(kind):
-    event_journal = journal() if kind == "backups" else None
-    host = restore_host(current_app) if event_journal is not None else None
-    records = None
-    if event_journal is not None:
-        records = host.capture_maintenance_records() if host is not None else event_journal.collection()
-    database = event_journal.scope_from_records(records) if event_journal is not None else None
+    event_journal = records = capabilities = database = None
+    if kind == "backups":
+        event_journal = journal()
+        records, database, capabilities = capture_backup_journal(event_journal)
     with TransactionManager(g.db).transaction():
         rows, sources, query, snapshot = collection(kind, event_journal=event_journal, journal_records=records)
     count, size, page = len(rows), query["page_size"], query["page"]
-    pages = max(1, (count + size - 1) // size)
+    pages = page_count(count, size)
     if page > pages:
         raise WorkbenchCommandRejected("invalid_input", "翻页位置已失效，请回到第 1 页重新查询。", 400)
-    public = []
-    for row in rows[(page - 1) * size:page * size]:
-        item = {key: value for key, value in row.items() if not key.startswith("_")}
-        if kind == "backups" and row["record_kind"] == "backup_file":
-            reference = issue_context("backup", {"filename": row["filename"], "signature": row["_signature"]}, database=database)
-            item["backup_ref"] = reference
-            item["write_context"] = {"write_token": issue_context("file", reference, database=database)}
-        public.append(item)
-    data = {"rows": public, "page": {"number": page, "size": size, "total": count, "pages": pages},
-            "sources": sources, "scope": "backup-files-and-maintenance-events" if kind == "backups" else "bounded-log-windows"}
+    page_rows = rows[(page - 1) * size:page * size]
     if kind == "backups":
-        data.update({"capabilities": file_capabilities(records, event_journal=event_journal),
+        public = []
+        for row in page_rows:
+            item = {key: value for key, value in row.items() if not key.startswith("_")}
+            if row["record_kind"] == "backup_file":
+                reference = issue_context("backup", {"filename": row["filename"], "signature": row["_signature"]}, database=database)
+                item["backup_ref"] = reference
+                item["write_context"] = {"write_token": issue_context("file", reference, database=database)}
+            public.append(item)
+    else:
+        public = page_rows
+    data = {"rows": public, "page": {"number": page, "size": size, "total": count, "pages": pages},
+            "sources": sources}
+    if kind == "backups":
+        data.update({"capabilities": capabilities,
                      "create_context": {"write_token": issue_context("create", {}, database=database)}})
     return query_success(data, snapshot)
 
@@ -93,5 +101,6 @@ def system_config_read():
     with TransactionManager(g.db).transaction():
         data, fingerprint = SystemConfigWorkspace(g.db, current_app.logger, current_app.config["BACKUP_KEEP_DAYS"]).snapshot()
     data["stored_values"] = {key: public_system_text(value, 256) if value is not None else None for key, value in data["stored_values"].items()}
-    data["write_context"] = {"write_token": issue_context("config", fingerprint)}
+    database = read_journal(journal().readiness, purpose="read").database_scope
+    data["write_context"] = {"write_token": issue_context("config", fingerprint, database=database)}
     return query_payload(data, as_of)

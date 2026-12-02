@@ -2,12 +2,13 @@ import React from './shared/runtime/react.js';
 import B from './BatchContract.js';
 import S from './shared/session/command-session.js';
 import APSBatchAPI from './BatchAPI.js';
-import { useQuery } from './shared/session/query.js';
-import { Button, Modal, ErrorBox, Icon, Pager } from './ResourceControls.jsx';
-import { Field } from './BatchControls.jsx';
+import { useQuery, useSnapshotTicket } from './shared/session/query.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
+import { usePublishedPreview } from './shared/session/preview-session.js';
+import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
+import { Button, Modal, ErrorBox, Icon, Pager, Field } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import { Feedback } from './ResourceForms.jsx';
 import BatchDetail from './BatchDetail.jsx';
 import BatchTable from './BatchTable.jsx';
 import BatchForms from './BatchForms.jsx';
@@ -66,30 +67,70 @@ function readContext(context) {
 }
 function BatchWorkspace({ initialContext, onNav }) {
   const [initial] = React.useState(() => { try { return readContext(initialContext); } catch (error) { return { ...readContext({}), error }; } });
-  const command = S.useCommand(APSBatchAPI), alive = React.useRef(true), serial = React.useRef(0);
-  const [deferred, setDeferred] = React.useState(() => Object.keys(initialContext).length > 0 && command.phase !== 'idle');
+  const command = S.useCommand(APSBatchAPI);
   const [scope, setScope] = React.useState(initial.scope);
   const [query, setQuery] = React.useState(initial.scope.query), [selected, setSelected] = React.useState(initial.selected);
-  const [opened, setOpened] = React.useState(() => deferred ? null : initial.opened);
-  const [dialog, setDialog] = React.useState(null), [error, setError] = React.useState(null), [busy, setBusy] = React.useState(false);
+  const [opened, setOpened] = React.useState(initial.opened);
+  // 打开批次的主体生命周期，何时退役见 retireOpened。
+  const batch = useSubjectLifecycle(opened);
+  const [dialog, setDialog] = React.useState(null), [error, setError] = React.useState(null);
+  const bulkGuardId = React.useId();
+  // 批量修改、删除、复制与工序更新的预检都由这里发布，确认窗只展示这一份并按 confirmable 决定能否确认；
+  // 确认被明确拒绝时预检会话按票撤下它，窗内不再自存一份资格。窗内没有重新预检的入口，关窗后重新核对。
+  const previewSession = usePublishedPreview({ intent: command, guardOwner: bulkGuardId, getSubject: () => opened,
+    tokenOf: value => value.write_context.write_token });
+  const [selecting, setSelecting] = React.useState(false);
+  const busy = previewSession.loading || selecting;
   const [revision, setRevision] = React.useState(0), [sort, setSort] = React.useState(initial.sort), [bulk, setBulk] = React.useState(emptyBulk);
-  const bulkGuard = WorkbenchGuards.useDirtyGuard({ dirty: !!dialog && dialog.type === 'bulk' && Object.values(bulk).some(Boolean),
-    locked: !!dialog && dialog.type === 'bulk' && busy, message: '批量修改条件尚未确认，离开会放弃本次修改。' });
-  React.useEffect(() => { alive.current = true; return () => { alive.current = false; serial.current++; }; }, []);
-  const list = useQuery(async signal => {
-    return B.list(await APSBatchAPI.list('batch', scope, signal), scope);
-  }, [scope, revision], { enabled: !initial.error });
+  const bulkGuard = WorkbenchGuards.useDirtyGuard({ owner: bulkGuardId, dirty: (!!dialog && dialog.type === 'bulk' && Object.values(bulk).some(Boolean)) || previewSession.loading,
+    message: previewSession.loading ? '正在预检批次变更，离开会中断本次核对。' : '批量修改条件尚未确认，离开会放弃本次修改。' });
+  const list = useQuery(signal => APSBatchAPI.listPage(scope, signal), [scope, revision], { enabled: !initial.error });
+  // 打开的批次由这里按 batchRef 读取：详情页和各编辑弹窗都从同一份写入依据取资料，弹窗里刷新成功就把整份批次详情发布回来。
+  const detail = useQuery(signal => APSBatchAPI.detail(opened, signal), [opened, revision], { enabled: opened !== null });
+  // 新增依据归列表读取，批次详情归详情读取；两个持有者共用本会话的拒绝登记表。
+  const createBasis = useWriteBasis(command.ledger, list.result), detailBasis = useWriteBasis(command.ledger, detail.result);
+  // 打开批次的权威详情读到 404：立刻停供新写（各编辑器按 batch.retired 锁住保存）、移出勾选、丢掉旧快照重读列表。
+  // 没有弹窗就退出详情；有弹窗时先留着弹窗里的退役原因、回执与重放入口，关窗（close）时再退出，免得 reset 掉用户正在核对的界面。
+  function retireOpened(problem) {
+    batch.retire();
+    setSelected(current => current.filter(ref => ref !== opened));
+    setScope(current => ({ ...current, snapshot_ref: undefined }));
+    if (!dialog) { setOpened(null); setError(problem); }
+  }
+  // 重读打开批次的详情失败都交到这里（弹窗里刷新、工序更新预检前续详情票）：404 退役批次，其余失败记在详情写入依据上（编辑器据此锁住保存、提示再刷新）。
+  function onBatchDetailFailure(problem) {
+    if (isEntityNotFound(problem)) retireOpened(problem); else detailBasis.fail();
+  }
+  React.useLayoutEffect(() => { if (isEntityNotFound(detail.error)) retireOpened(detail.error); }, [detail.error]);
   const data = list.result && list.result.data, snapshot = list.result && list.result.meta.snapshot_ref;
+  // 预检要交的读快照票由这里按动作持有，子组件不交票：批量修改、复制、删除（含详情页发起的删除）与批次文件用列表票，
+  // 工序更新用打开批次的详情票。两张票各自只接收本范围的新读取，过期后各按本范围续票（refreshList / refreshDetail）。
+  // 分页、全选与列筛选仍用列表当前读到的 snapshot。
+  const listTicket = useSnapshotTicket(snapshot, refreshList);
+  const detailTicket = useSnapshotTicket(detailBasis.current && detailBasis.current.meta.snapshot_ref, refreshDetail);
+  // 确认被明确判过期，说明签出这份确认票所依据的读快照也过期了：给实际打开的确认窗签票所用的那张票记待续，
+  // 下一次预检（含关窗重开批次文件后的首次上传）先续票、只发一次。
+  React.useEffect(() => {
+    if (!command.stale || !dialog) return;
+    if (dialog.type === 'preview') dialog.ticket.markStale();
+    else if (dialog.type === 'files') listTicket.markStale();
+  }, [command.stale, dialog, listTicket]);
+  const effectiveScope = data ? { ...scope, page: data.page.number } : scope;
   const entityRefs = React.useMemo(() => data ? new Set(data.entities.map(row => row.ref)) : null, [data]);
-  const blocked = !!initial.error || command.locked || busy || !!dialog;
-  const rememberedScope = Object.fromEntries(scopeKeys.filter(key => scope[key] !== undefined).map(key => [key, scope[key]]));
+  const blocked = !!initial.error || command.busy || busy || !!dialog;
+  const rememberedScope = Object.fromEntries(scopeKeys.filter(key => effectiveScope[key] !== undefined).map(key => [key, effectiveScope[key]]));
   WorkbenchPageContext.useSnapshot({ read_view: { scope: rememberedScope, selected_refs: selected, entity_ref: opened, sort_state: sort },
     ...(initial.returnTarget ? { return_to: initial.returnTarget } : {}) },
-    !!data && !deferred && command.phase === 'idle' && !busy && !dialog
-    && list.result.meta.source === 'production' && (!opened || entityRefs.has(opened)));
+    !!data && command.phase === 'idle' && !busy && !dialog
+    && (!opened || entityRefs.has(opened)));
   function filter(patch) { setScope(current => ({ ...current, ...patch, page: 1, snapshot_ref: undefined })); }
   function clearFilters() { setQuery(''); filter({ query: '', status: undefined, ready_status: undefined, column_filters: {}, focus: undefined, batch_ids: undefined }); }
-  function close() { if (command.locked || !command.reset()) return; setDialog(null); setBulk(emptyBulk); setError(null); }
+  function close() {
+    if (command.busy) return;
+    if (!command.reset()) return;
+    previewSession.clear(); setDialog(null); setBulk(emptyBulk); setError(null);
+    if (batch.retired) setOpened(null);
+  }
   async function closeBulk() { if (!busy && await WorkbenchGuards.confirmLeave({ owner: bulkGuard })) close(); }
   function committed(receipt) {
     // 只有删除类回执（批量删除、文件导入）带 deleted_refs。
@@ -101,22 +142,38 @@ function BatchWorkspace({ initialContext, onNav }) {
     }
     setRevision(current => current + 1); filter({});
   }
-  async function preview(action, input, entity, token) {
-    if (command.locked || busy || !command.reset()) return;
-    setBusy(true); setError(null); const id = ++serial.current;
+  // 列表票续票：按当前列表的筛选、排序与每页条数另读第 1 页（列表签票范围不含页码），不翻动用户正在看的那一页。
+  async function refreshList(signal) {
+    return (await APSBatchAPI.list({ ...scope, page: 1, snapshot_ref: undefined }, signal)).meta.snapshot_ref;
+  }
+  // 详情票续票：重读打开的批次，整份详情发布给详情写入依据（详情页与各编辑窗随之换新，按钮按新的能力判断），再用它的读快照预检。
+  // 读取失败交给 onBatchDetailFailure；读取被取消不算失败。
+  async function refreshDetail(signal) {
     try {
-      const result = await APSBatchAPI.preview(action, entity ? entity.ref : null, input, scope, token || snapshot, new AbortController().signal);
-      const p = B.preview(result, action, entity ? entity.ref : null, input);
-      if (alive.current && id === serial.current) setDialog({ type: 'preview', preview: p });
-    } catch (error) { if (alive.current && id === serial.current) setError(error); }
-    finally { if (alive.current && id === serial.current) setBusy(false); }
+      const fresh = await APSBatchAPI.detail(opened, signal);
+      detailBasis.publish(fresh);
+      return fresh.meta.snapshot_ref;
+    } catch (problem) {
+      if (problem.name !== 'AbortError') onBatchDetailFailure(problem);
+      throw problem;
+    }
+  }
+  // 弹窗都经 close 复位命令后才关闭，没有弹窗时命令必为空闲，开窗与预检开始都不再清命令；确认窗记下签票所用的那张读票，确认被判过期时给它记待续。
+  function preview(action, input) {
+    if (command.busy || busy) return;
+    setError(null);
+    const ticket = action === 'sync' ? detailTicket : listTicket;
+    return previewSession.run(async (signal, { isCurrent }) => {
+      const raw = await ticket.withFresh(snap => APSBatchAPI.preview(action, action === 'sync' ? opened : null, input, scope, snap, signal), { isAlive: isCurrent, signal });
+      return raw ? raw.data : undefined;
+    }, { onCommit: value => setDialog({ type: 'preview', preview: value, ticket }), onError: setError });
   }
   async function selectFiltered() {
     if (blocked || !snapshot) return;
-    setBusy(true); setError(null);
-    try { const refs = B.selection(await APSBatchAPI.selection({ ...scope, snapshot_ref: snapshot }), snapshot);
+    setSelecting(true); setError(null);
+    try { const refs = (await APSBatchAPI.selection({ ...scope, snapshot_ref: snapshot })).data.refs;
       setSelected(current => Array.from(new Set(current.concat(refs))));
-    } catch (error) { setError(error); } finally { setBusy(false); }
+    } catch (error) { setError(error); } finally { setSelecting(false); }
   }
   function sortBy(key) {
     const next = !sort || sort.key !== key ? { key, direction: 'asc' } : sort.direction === 'asc' ? { key, direction: 'desc' } : null;
@@ -124,27 +181,21 @@ function BatchWorkspace({ initialContext, onNav }) {
   }
   // 没有返回入口时是从侧栏直接进来的，按钮是去下一步而不是返回。
   const returnTarget = initial.returnTarget;
-  // 打开任何对话框都先清掉上一条命令的终态，免得新对话框重放旧回执或被旧终态锁住。
-  const openDialog = next => { if (command.reset()) setDialog(next); };
-  const openEditor = entity => openDialog({ type: 'base', entity });
+  const openEditor = creating => setDialog({ type: 'base', creating });
   const deletion = entity => preview('bulk', { action: 'delete', refs: [entity.ref], patch: {} });
   const columnFilterCount = Object.keys(scope.column_filters).length;
   return <div className="plana batch-workspace wb-fill-viewport" data-batch-workspace>
     <ErrorBox error={initial.error || error} />{busy && <p role="status">正在核对批次资料…</p>}
-    {deferred && <div role="status"><p>上次操作还没处理完，暂时没有恢复上次的查看范围。</p><Button disabled={command.phase !== 'idle' || !!dialog || busy}
-      onClick={() => { setScope(initial.scope); setQuery(initial.scope.query); setSelected(initial.selected); setOpened(initial.opened); setSort(initial.sort); setDeferred(false); }}>继续上次范围</Button></div>}
-    {!dialog && (command.locked || command.phase === 'done' || command.phase === 'rejected' && command.intent) && <div className="batch-band"><Feedback command={command} />
-      {command.phase === 'done' && <Button onClick={() => { committed(command.result); command.reset(); }}>刷新列表</Button>}</div>}
-    {opened ? <BatchDetail batchRef={opened} revision={revision} onBack={() => setOpened(null)} onEdit={openEditor} onDelete={deletion} disabled={blocked}
-      onMaterials={entity => openDialog({ type: 'materials', entity })}
-      onOperation={(entity, operation) => openDialog({ type: 'operation', entity, operation })} onSync={(entity, snapshot) => preview('sync', {}, entity, snapshot)} /> : <>
+    {opened ? <BatchDetail read={detail} result={detailBasis.current} onBack={() => setOpened(null)} onEdit={() => openEditor(false)} onDelete={deletion} disabled={blocked}
+      onMaterials={() => setDialog({ type: 'materials' })}
+      onOperation={operationRef => setDialog({ type: 'operation', operationRef })} onSync={() => preview('sync', {})} /> : <>
       <div className="batch-list-controls"><form className="toolbar" onSubmit={event => { event.preventDefault(); if (!blocked) filter({ query }); }}><h2 className="wb-page-title">批次列表</h2>
         <label className="search"><Icon name="search" /><input type="search" aria-label="搜索批次号、图号、零件名" placeholder="搜索批次号、图号、零件名…" value={query} disabled={blocked} onChange={event => setQuery(event.target.value)} /></label>
-        <Button type="submit" icon="search" disabled={blocked}>搜索</Button><Button icon="filter" disabled={blocked} onClick={() => openDialog({ type: 'filters' })}>筛选</Button>
+        <Button type="submit" icon="search" disabled={blocked}>搜索</Button><Button icon="filter" disabled={blocked} onClick={() => setDialog({ type: 'filters' })}>筛选</Button>
         <Button icon="refresh-cw" aria-label="刷新批次列表" disabled={blocked} onClick={() => filter({})} /><span className="tb-spacer" />
-        <Button transfer="import" disabled={blocked || !snapshot} onClick={() => openDialog({ type: 'files', mode: 'import', scope, snapshot })}>批量导入</Button>
-        <Button transfer="export" disabled={blocked || !snapshot} onClick={() => openDialog({ type: 'files', mode: 'export', scope, snapshot })}>批量导出</Button>
-        <Button icon="plus" className="btn primary" disabled={blocked || !data} onClick={() => openEditor(null)}>新增批次</Button>
+        <Button transfer="import" disabled={blocked || !snapshot} onClick={() => setDialog({ type: 'files', mode: 'import', scope })}>批量导入</Button>
+        <Button transfer="export" disabled={blocked || !snapshot} onClick={() => setDialog({ type: 'files', mode: 'export', scope })}>批量导出</Button>
+        <Button icon="plus" className="btn primary" disabled={blocked || !data} onClick={() => openEditor(true)}>新增批次</Button>
       </form>
       <div className="toolbar">{[['status', B.statuses], ['ready_status', B.ready]].map(([key]) => scope[key] && <Button key={key} icon="x" disabled={blocked} onClick={() => filter({ [key]: undefined })}>{B.label(key, scope[key])}</Button>)}
         {columnFilterCount > 0 && <span>列筛选 {columnFilterCount} 项</span>}
@@ -154,20 +205,20 @@ function BatchWorkspace({ initialContext, onNav }) {
           ? onNav(returnTarget.view, returnTarget.context)
           : onNav('run', selected.length > 0 ? { scope: { source: 'production', batch_refs: selected } } : {})}>{!returnTarget ? '下一步 · 去排产' : returnTarget.view === 'dashboard' ? '返回值班台' : '返回排产'}</Button>}</div></div>
       <BatchTable rows={data ? data.entities : []} scope={scope} selected={selected} setSelected={setSelected} onOpen={setOpened} onDelete={deletion}
-        onSort={sortBy} onFilter={field => openDialog({ type: 'column', field, scope: { ...scope, snapshot_ref: snapshot } })} onClear={clearFilters} onRetry={() => filter({})} error={list.error} loading={list.loading} disabled={blocked || list.loading} />
+        onSort={sortBy} onFilter={field => setDialog({ type: 'column', field, scope: { ...scope, snapshot_ref: snapshot } })} onClear={clearFilters} onRetry={() => filter({})} error={list.error} loading={list.loading} disabled={blocked || list.loading} />
       <Pager page={data ? data.page : { number: scope.page, size: scope.size }} sizes={Array.from(new Set([20, 50, 100, data ? data.page.size : scope.size])).sort((a, b) => a - b)} unit="个批次" label="" sizeLabel="每页条数" showPageJump disabled={blocked || !data} busy={list.loading} onSize={size => filter({ size })} onPage={page => setScope(current => ({ ...current, page, snapshot_ref: snapshot }))} />
       <div className="toolbar batch-selection"><span>已选 {selected.length} 个批次{selected.some(ref => !entityRefs || !entityRefs.has(ref)) ? ' · 含非当前页记录' : ''}</span>
         <Button onClick={selectFiltered} disabled={blocked || !snapshot}>全选当前筛选</Button><Button icon="x" disabled={blocked || !selected.length} onClick={() => setSelected([])}>清除选择</Button>
-        <Button icon="square-pen" disabled={blocked || !selected.length} onClick={() => openDialog({ type: 'bulk' })}>批量修改</Button>
+        <Button icon="square-pen" disabled={blocked || !selected.length} onClick={() => setDialog({ type: 'bulk' })}>批量修改</Button>
         <Button icon="copy" disabled={blocked || !selected.length} onClick={() => preview('bulk', { action: 'copy', refs: selected, patch: {} })}>复制所选</Button>
         <Button icon="trash-2" className="btn danger" disabled={blocked || !selected.length} onClick={() => preview('bulk', { action: 'delete', refs: selected, patch: {} })}>删除所选</Button></div>
     </>}
-    {dialog && dialog.type === 'base' && <BatchForms.BaseEditor entity={dialog.entity} createContext={data && data.create_context} source={list.result && list.result.meta.source}
-      command={command} onClose={close} onCommitted={committed} />}
-    {dialog && dialog.type === 'operation' && <BatchOperationEditor entity={dialog.entity} operation={dialog.operation} source="production" command={command} onClose={close} onCommitted={committed} />}
-    {dialog && dialog.type === 'materials' && <BatchMaterialEditor entity={dialog.entity} command={command} onClose={close} onCommitted={committed} />}
-    {dialog && dialog.type === 'preview' && <BatchForms.Preview preview={dialog.preview} command={command} onClose={close} onCommitted={committed} />}
-    {dialog && dialog.type === 'files' && <BatchFiles mode={dialog.mode} scope={dialog.scope} selected={selected} snapshot={dialog.snapshot} command={command} onClose={close} onCommitted={committed} />}
+    {dialog && dialog.type === 'base' && <BatchForms.BaseEditor creating={dialog.creating} basis={dialog.creating ? createBasis : detailBasis} onReadFailure={dialog.creating ? createBasis.fail : onBatchDetailFailure}
+      subjectRetired={batch.retired} command={command} onClose={close} onCommitted={committed} />}
+    {dialog && dialog.type === 'operation' && <BatchOperationEditor operationRef={dialog.operationRef} basis={detailBasis} onReadFailure={onBatchDetailFailure} subjectRetired={batch.retired} command={command} onClose={close} onCommitted={committed} />}
+    {dialog && dialog.type === 'materials' && <BatchMaterialEditor basis={detailBasis} onReadFailure={onBatchDetailFailure} subjectRetired={batch.retired} command={command} onClose={close} onCommitted={committed} />}
+    {dialog && dialog.type === 'preview' && <BatchForms.Preview preview={dialog.preview} confirmable={previewSession.value === dialog.preview} command={command} onClose={close} onCommitted={committed} />}
+    {dialog && dialog.type === 'files' && <BatchFiles mode={dialog.mode} scope={dialog.scope} selected={selected} ticket={listTicket} command={command} onClose={close} onCommitted={committed} />}
     {dialog && dialog.type === 'column' && <BatchTable.ColumnFilter scope={dialog.scope} field={dialog.field} onClose={close} onApply={values => {
       const filters = { ...scope.column_filters }; if (values === undefined) delete filters[dialog.field]; else filters[dialog.field] = values; filter({ column_filters: filters }); close();
     }} />}
@@ -177,8 +228,8 @@ function BatchWorkspace({ initialContext, onNav }) {
     </div></Modal>}
     {dialog && dialog.type === 'bulk' && <Modal title="批量修改批次" icon="square-pen" guardOwner={bulkGuard} locked={busy} onClose={close} footer={<><Button onClick={closeBulk} disabled={busy}>取消</Button>
       <Button icon="check" disabled={busy} onClick={() => preview('bulk', { action: 'update', refs: selected, patch: Object.fromEntries(Object.entries(bulk).filter(([, value]) => value !== '')) })}>预览变更</Button></>}>
-      <div className="modal-b form batch-fields"><Field label="批量优先级"><select value={bulk.priority} onChange={event => setBulk({ ...bulk, priority: event.target.value })}><option value="">不修改</option>{B.priority.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
-        <Field label="批量交期"><input type="date" value={bulk.due_date} onChange={event => setBulk({ ...bulk, due_date: event.target.value })} /></Field><Field label="批量备注"><input value={bulk.remark} onChange={event => setBulk({ ...bulk, remark: event.target.value })} /></Field><ErrorBox error={error} /></div>
+      <div className="modal-b form batch-fields"><Field label="批量优先级"><select value={bulk.priority} disabled={busy} onChange={event => setBulk({ ...bulk, priority: event.target.value })}><option value="">不修改</option>{B.priority.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
+        <Field label="批量交期"><input type="date" value={bulk.due_date} disabled={busy} onChange={event => setBulk({ ...bulk, due_date: event.target.value })} /></Field><Field label="批量备注"><input value={bulk.remark} disabled={busy} onChange={event => setBulk({ ...bulk, remark: event.target.value })} /></Field><ErrorBox error={error} /></div>
     </Modal>}
   </div>;
 }

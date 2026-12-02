@@ -16,11 +16,8 @@ from core.algorithm_contracts.sort_strategies import WeightedParams
 from core.algorithms.greedy.scheduler import GreedyScheduler
 from core.models.enums import SortStrategy
 from tests._support.algo_operations import make_algo_op, make_batch
+from tests._support.optimizer_graph_ready_benchmark import ContinuousCalendar
 from tests._support.schedule_decode import config_snapshot, production_decode
-
-
-class _DummyCalendar:
-    pass
 
 
 class _SpySorter:
@@ -45,7 +42,7 @@ def test_greedy_scheduler_passes_start_dt_date_to_sorter(monkeypatch):
 
     monkeypatch.setattr(greedy_scheduler_module.StrategyFactory, "create", classmethod(_fake_create))
 
-    scheduler = GreedyScheduler(calendar_service=_DummyCalendar(), config_service=config_snapshot())
+    scheduler = GreedyScheduler(calendar_service=ContinuousCalendar(), config_service=config_snapshot())
     start_dt = datetime(2032, 1, 2, 8, 30, 0)
 
     production_decode(
@@ -70,7 +67,7 @@ def test_greedy_scheduler_weighted_order_uses_start_dt_base_date(monkeypatch):
 
     monkeypatch.setattr(greedy_route_module, "dispatch_batch_order", _fake_dispatch_batch_order)
 
-    scheduler = GreedyScheduler(calendar_service=_DummyCalendar(), config_service=config_snapshot())
+    scheduler = GreedyScheduler(calendar_service=ContinuousCalendar(), config_service=config_snapshot())
     start_dt = datetime(2032, 1, 4, 8, 0, 0)
 
     batches = {

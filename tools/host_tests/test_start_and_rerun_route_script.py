@@ -58,7 +58,6 @@ def _install_workbench_stub(
                         "plan_ref": plan_ref,
                         "version": version,
                         "kind": "official",
-                        "capabilities": {"view": True},
                     }
                 ]
             }
@@ -269,8 +268,6 @@ def test_verify_live_repo_instance_cross_checks_health_and_contract_identity(
         "probe_runtime_health_result",
         lambda base_url, timeout_s=2.0: HealthProbeResult(
             ok=True,
-            url=base_url + "/system/health",
-            status=200,
             payload=dict(health_payload),
         ),
     )
@@ -338,8 +335,6 @@ def test_verify_live_repo_instance_recovers_from_startup_publication_window_and_
             )
         return HealthProbeResult(
             ok=True,
-            url=base_url + "/system/health",
-            status=200,
             payload={
                 "app": "aps",
                 "status": "ok",
@@ -401,8 +396,8 @@ def test_assert_isolated_empty_demo_db_accepts_empty_and_rejects_business_rows(t
         conn.executescript(schema_sql)
         conn.execute("INSERT INTO Parts (part_no, part_name, route_parsed) VALUES ('P1', 'Part 1', 'no')")
         conn.execute(
-            "INSERT INTO Batches (batch_id, part_no, quantity, due_date, priority, ready_status, status) "
-            "VALUES ('B1', 'P1', 5, '2026-12-01', 'normal', 'yes', 'pending')"
+            "INSERT INTO Batches (batch_id, part_no, quantity, due_date, priority, ready_status) "
+            "VALUES ('B1', 'P1', 5, '2026-12-01', 'normal', 'yes')"
         )
     with pytest.raises(RuntimeError, match=r"Refusing rerun on non-empty database .* table '(Batches|Parts)'"):
         module._assert_isolated_empty_demo_db(batches_db, before_server_start=True)
@@ -419,10 +414,19 @@ def test_assert_isolated_empty_demo_db_accepts_empty_and_rejects_business_rows(t
     reports_db = tmp_path / "has_reports.db"
     with sqlite3.connect(str(reports_db)) as conn:
         conn.executescript(schema_sql)
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("INSERT INTO Parts (part_no, part_name, route_parsed) VALUES ('P1', 'Part 1', 'no')")
         conn.execute(
-            "INSERT INTO WorkbenchPlanSourceRefs (ref, kind, source_key) VALUES (?, 'operation', 'op-1')",
-            ("b" * 48,),
+            "INSERT INTO Batches (batch_id, part_no, quantity, due_date, priority, ready_status) "
+            "VALUES ('B1', 'P1', 5, '2026-12-01', 'normal', 'yes')"
         )
+        conn.execute(
+            "INSERT INTO BatchOperations (op_code, batch_id, seq, op_type_name, source, setup_hours, unit_hours) "
+            "VALUES ('B1_10', 'B1', 10, '车削', 'internal', 0.5, 1.0)"
+        )
+        conn.execute("DELETE FROM Batches")
+        conn.execute("DELETE FROM Parts")
+        assert conn.execute("SELECT active FROM WorkbenchPlanSourceRefs").fetchall() == [(0,)]
     with pytest.raises(RuntimeError, match=r"Refusing rerun on non-empty database .* table 'Workbench.*' already contains data"):
         module._assert_isolated_empty_demo_db(reports_db, before_server_start=False)
 
@@ -462,17 +466,9 @@ def test_start_server_if_needed_preserves_live_locked_contracts_and_cleans_dead_
 
     def fake_probe(base_url: str, timeout_s: float = 2.0) -> HealthProbeResult:
         if not health_ready["ok"]:
-            return HealthProbeResult(
-                ok=False,
-                url=base_url + "/system/health",
-                status=None,
-                payload=None,
-                error="timed out",
-            )
+            return HealthProbeResult(ok=False, payload=None)
         return HealthProbeResult(
             ok=True,
-            url=base_url + "/system/health",
-            status=200,
             payload={
                 "app": "aps",
                 "status": "ok",
@@ -543,3 +539,108 @@ def test_start_server_if_needed_preserves_live_locked_contracts_and_cleans_dead_
         "instance_id": "inst-fresh",
         "started_now": True,
     }
+
+
+def test_read_json_bypasses_system_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    module = _load_route_script_module()
+    proxy_hits = []
+
+    class ProxyTrapHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            proxy_hits.append(self.path)
+            self.send_response(502)
+            self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    class LocalApiHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"ok": True, "data": {"plans": []}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyTrapHandler)
+    local_server = ThreadingHTTPServer(("127.0.0.1", 0), LocalApiHandler)
+    threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+    threading.Thread(target=local_server.serve_forever, daemon=True).start()
+    try:
+        trap = f"http://127.0.0.1:{proxy_server.server_port}"
+        monkeypatch.setenv("HTTP_PROXY", trap)
+        monkeypatch.setenv("http_proxy", trap)
+        monkeypatch.setenv("ALL_PROXY", trap)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": trap, "all": trap})
+        data = module._read_json(f"http://127.0.0.1:{local_server.server_port}/api/workbench/v1/plans")
+        assert data == {"plans": []}
+        assert proxy_hits == []
+    finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
+        local_server.shutdown()
+        local_server.server_close()
+
+
+def test_seed_and_schedule_checks_validation_can_adopt_without_removed_scope_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_route_script_module()
+
+    class FakeClient:
+        def __init__(self, base_url: str, request_prefix: str = "") -> None:
+            self.base_url = base_url
+            self.request_prefix = request_prefix
+
+        def post(self, path: str, body: Dict[str, Any], status: int = 200) -> Dict[str, Any]:
+            if path.endswith("/scheduling/preflight"):
+                return {"data": {"blockers": [], "input_ref": "inp-1"}}
+            if path.endswith("/scheduling/runs/preview"):
+                return {"data": {"write_context": {"capabilities": {"scheduling.run": True}, "write_token": "tok-1"}}}
+            if path.endswith("/scheduling/runs"):
+                assert status == 202
+                return {"run_ref": "run-1"}
+            if path.endswith("/adopt-preview"):
+                # v52 contract: no `scope_complete` field, only `validation.can_adopt`.
+                return {"data": {"validation": {"can_adopt": True}, "write_context": {"write_token": "tok-2"}}}
+            raise AssertionError(f"Unexpected POST {path}")
+
+        def get(self, path: str) -> Dict[str, Any]:
+            if path.endswith("/scheduling/runs/run-1"):
+                return {"state": "complete"}
+            if path.endswith("/candidates?size=50"):
+                return {"candidates": [{"candidate_ref": "cand-1", "status": "completed", "completeness": "complete"}]}
+            raise AssertionError(f"Unexpected GET {path}")
+
+        def command(self, path: str, write_context: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+            assert path.endswith("/scheduling/candidates/cand-1/adopt")
+            assert write_context == {"write_token": "tok-2"}
+            assert payload["confirm"] is True
+            return {"data": {"official_plan": {"version": 3, "plan_ref": "plan-3"}}}
+
+    class FakeInjector:
+        def __init__(self, _client: Any, _progress: Any, _blueprint: Any) -> None:
+            pass
+
+        def inject(self) -> Dict[str, Any]:
+            return {
+                "schedule_window": {"start_date": "2026-12-01", "end_date": "2026-12-20"},
+                "refs": {"batch": {"B1": "bref-1"}},
+            }
+
+    monkeypatch.setattr(module, "SampleClient", FakeClient)
+    monkeypatch.setattr(module, "SampleInjector", FakeInjector)
+    monkeypatch.setattr(module, "SampleProgress", lambda *_args: object())
+
+    result = module._seed_and_schedule("http://127.0.0.1:5000", wait_seconds=10)
+    assert result == {"version": 3, "plan_ref": "plan-3"}

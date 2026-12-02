@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-from typing import Any, Dict, Iterator, Optional, Tuple, Union, cast
+from typing import Any, Dict, Iterator, Tuple, cast
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
-from core.models.workbench_plan_reference import WorkbenchPlanLocator, WorkbenchPlanReferenceError
-from core.services.common.plan_query import SchedulePlanResolution
-from core.services.scheduler.workbench_plan_catalog import PlanCatalogEntry, plan_catalog_entry
-from core.services.workbench.facts.candidate_tasks import task_span
+from core.models.workbench_plan_reference import WorkbenchPlanReferenceError
+from core.shared.pagination import page_count
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 
-from .baseline import build_plan_baseline
+from .baseline import build_plan_baseline_page, resolve_plan_baseline
 from .calendar import project_plan_calendar
-from .delivery import read_plan_delivery
-from .occupancy import project_plan_occupancy
-from .projection import project_plan, resource_directory, row_resource_entries
+from .delivery import admit_plan_delivery
+from .occupancy import project_plan_occupancy, read_execution_seed_segments
+from .projection import (
+    project_official_plan,
+    project_plan,
+    project_tasks,
+    resource_directory,
+    row_resource_entries,
+    seed_resource_entries,
+)
 from .read_context import PlanReadContext
 from .workspace_dto import plan_gantt_graph, plan_process_order, workspace_projections
 
@@ -62,15 +67,16 @@ class WorkbenchPlanQueryService:
                 404 if missing else 409,
             ) from exc
 
-    def latest_official_plan_ref(self, context: PlanReadContext) -> Optional[str]:
-        version = context.repo.latest_version()
-        if not version:
-            return None
-        return context.plan_ref(WorkbenchPlanLocator(version))
-
     def catalog_page(self, context: PlanReadContext, scope, seek=None):
         heads, has_more = context.repo.history_page(page_size=scope.size, before_version=seek)
-        plans = [self.catalog_role(context, head) for head in heads]
+        plans = [
+            project_official_plan(
+                head["plan_ref"],
+                head["version"],
+                is_current_official=seek is None and index == 0,
+            )
+            for index, head in enumerate(heads)
+        ]
         next_seek = heads[-1]["version"] if has_more else None
         data = {
             "plans": plans,
@@ -83,38 +89,32 @@ class WorkbenchPlanQueryService:
         }
         return data, next_seek
 
-    @staticmethod
-    def catalog_role(context: PlanReadContext, history):
-        """某个版本正式计划目录投影；采用历史也用它核对正式计划身份。``history`` 是本快照读出的计划头行。"""
-        return project_plan(plan_catalog_entry(context.plan_query, history), history["plan_ref"])
-
-    def selected_metadata(
-        self, context: PlanReadContext, plan_ref,
-    ) -> Tuple[SchedulePlanResolution, PlanCatalogEntry, Dict[str, Union[str, bool]]]:
-        entry, span = context.selected(plan_ref)
-        return cast(SchedulePlanResolution, entry.resolution), entry, span
-
-    def prebind_scope(
-        self, context: PlanReadContext, scope,
-    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        context.resolve(scope.plan_ref)
-        return scope.scope(), context.state
-
     def workspace(self, context: PlanReadContext, scope):
         entry, span = context.selected(scope.plan_ref)
-        context.detail_rows(entry)
+        baseline_resolution = resolve_plan_baseline(entry, context)
         rows = context.scoped_rows(entry, scope)
         total = len(rows)
         _bound_window(total)
         span_of_tasks = context.rows_span(rows)
         resources = context.resource_identities(rows)
-        sliced_tasks = context.projected_tasks(scope.plan_ref, rows[:TASK_PAGE_SIZE], resources=resources)
+        # One seed read serves the tasks, the calendar and the occupancy of these rows.
+        seed_read = read_execution_seed_segments(self.conn, rows)
+        sliced_tasks = project_tasks(scope.plan_ref, rows[:TASK_PAGE_SIZE], resources, seed_read.segments)
+        in_scope_entries = row_resource_entries(rows, resources)
+        seed_entries = seed_resource_entries(seed_read.segments)
+        registered_resource_keys = {
+            (item["kind"], item["ref"]) for item in in_scope_entries
+        } | {
+            (item["kind"], item["ref"]) for item in seed_entries
+        }
         projections, baseline_facts, gantt_graph = workspace_projections(
             self.conn,
             entry=entry,
             scope=scope,
             resources=resources,
-            plan_span=span,
+            seed_read=seed_read,
+            baseline_resolution=baseline_resolution,
+            registered_resource_keys=registered_resource_keys,
             logger=self.logger,
             context=context,
         )
@@ -127,7 +127,7 @@ class WorkbenchPlanQueryService:
             "tasks": sliced_tasks,
             "task_count": total,
             "tasks_complete": len(sliced_tasks) == total,
-            "resources": resource_directory(row_resource_entries(rows, resources) + baseline_facts.resource_entries),
+            "resources": resource_directory(in_scope_entries + seed_entries + baseline_facts.resource_entries),
             "projections": projections,
             "gantt_graph": gantt_graph,
             "provenance": baseline_facts.provenance,
@@ -138,53 +138,38 @@ class WorkbenchPlanQueryService:
         self, context: PlanReadContext, scope, *, page=1, size=5000,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
         entry, _ = context.selected(scope.plan_ref)
-        baseline_data, _ = build_plan_baseline(
-            self.conn,
-            entry=entry,
-            scope=scope,
-            context=context,
-            include_items=True,
-            page=page,
-            size=size,
-        )
-        total = baseline_data["item_count"]
-        pages = max(1, (total + size - 1) // size) if total > 0 else 1
-        if page > pages:
-            raise WorkbenchCommandRejected("invalid_input", "原安排对比页码超出范围，请刷新后重试。", 400)
-        sliced = baseline_data["items"]
-        result: Dict[str, Any] = dict(
-            baseline_data,
-            items=sliced,
-            items_complete=(baseline_data["state"] == "available" and len(sliced) == total),
-            page={"number": page, "size": size, "total": total, "pages": pages, "has_more": page < pages},
-        )
-        return result, scope.scope(), context.state
+        data = build_plan_baseline_page(entry=entry, scope=scope, context=context, page=page, size=size)
+        return data, scope.scope(), context.state
 
     def tasks_page(
         self, context: PlanReadContext, scope, *, page=1, size=TASK_PAGE_SIZE,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
         entry, span = context.selected(scope.plan_ref)
-        count_info = context.count_and_span(entry, scope)
-        total = count_info["total"]
+        window_rows = context.scoped_window_seed_rows(entry, scope)
+        total = len(window_rows)
         _bound_window(total)
-        pages = max(1, (total + size - 1) // size) if total > 0 else 1
+        pages = page_count(total, size)
         if page > pages:
             raise WorkbenchCommandRejected("invalid_input", "工序安排页码超出范围，请刷新后重试。", 400)
-        offset = (page - 1) * size
-        page_rows = context.schedule_page(entry, scope, limit=size, offset=offset) if total > 0 else []
-        sliced = context.projected_tasks(scope.plan_ref, page_rows, resources=context.resource_identities(page_rows))
-        task_span_dto = (
-            {"start": count_info["start_time"], "end": count_info["end_time"]}
-            if total > 0
-            else None
-        )
+        if total:
+            anchor = window_rows[(page - 1) * size]
+            page_rows = context.scoped_page_rows(
+                entry, scope, from_key=(anchor["start_us"], anchor["id"]), limit=size
+            )
+        else:
+            page_rows = []
+        resources = context.resource_identities(page_rows)
+        # 和工作区首屏一样按整个范围的行读一次执行种子分段：同一快照下各页同一任务的实占段与首屏同源，
+        # 整个范围超出报工上限或种子报工残缺时，首屏和每一页一同回退。
+        seed_read = read_execution_seed_segments(self.conn, window_rows)
+        sliced = project_tasks(scope.plan_ref, page_rows, resources, seed_read.segments)
         scope_dict = scope.scope()
         result: Dict[str, Any] = {
             "plan": project_plan(entry, scope.plan_ref),
             "scope": scope_dict,
             "time_scope": scope.time_scope(span),
             "plan_span": span,
-            "task_span": task_span_dto,
+            "task_span": context.rows_span(window_rows),
             "tasks": sliced,
             "task_count": total,
             "tasks_complete": len(sliced) == total,
@@ -196,15 +181,16 @@ class WorkbenchPlanQueryService:
         self, context: PlanReadContext, scope,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
         entry, _ = context.selected(scope.plan_ref)
-        version = entry.locator.version
+        version = entry.version
         history = cast(Dict[str, Any], context.history(version))
-        if scope.range_start is None:
+        if scope.window is None:
             _bound_window(history["op_count"])
             scoped_batch_ids = None
         else:
-            scoped_rows = context.scoped_rows(entry, scope)
-            _bound_window(len(scoped_rows))
-            scoped_batch_ids = {row["batch_id"] for row in scoped_rows}
+            window_count, scoped_batch_ids = context.repo.window_count_and_batch_ids(
+                version=version, window=scope.window
+            )
+            _bound_window(window_count)
         scope_dict = scope.scope()
         result: Dict[str, Any] = {
             "plan_ref": scope.plan_ref,
@@ -221,13 +207,13 @@ class WorkbenchPlanQueryService:
         rows = context.scoped_rows(entry, scope)
         _bound_window(len(rows))
         resources = context.resource_identities(rows)
-        selected = context.calendar_selection(entry, scope, span)
+        selected = context.calendar_selection(entry, scope)
         calendar, calendar_facts = project_plan_calendar(
-            self.conn, scope=scope, resources=resources, selected=selected, include_windows=True
+            self.conn, scope=scope, resources=resources, selected=selected,
+            seed_read=read_execution_seed_segments(self.conn, selected.rows), include_windows=True
         )
         occupancy = project_plan_occupancy(
             scope=scope,
-            resources=resources,
             calendar_facts=calendar_facts,
             selected=selected,
             include_segments=True,
@@ -244,24 +230,28 @@ class WorkbenchPlanQueryService:
 
     def export_workspace(self, context: PlanReadContext, scope):
         entry, span = context.selected(scope.plan_ref)
-        context.detail_rows(entry)
         rows = context.scoped_rows(entry, scope)
         _bound_window(len(rows))
         resources = context.resource_identities(rows)
-        all_tasks = context.projected_tasks(scope.plan_ref, rows, resources=resources)
-        delivery = read_plan_delivery(self.conn, scope=scope, logger=self.logger, context=context)
-        delivery_state = delivery["summary"]["state"]
-        delivery = dict(delivery, state="available" if delivery_state == "complete" else delivery_state)
+        seed_read = read_execution_seed_segments(self.conn, rows)
+        if seed_read.reason is not None:
+            raise WorkbenchCommandRejected(
+                "plan_unavailable",
+                "本次范围的执行报工超过可读取上限，无法完整导出多段实占资源，请缩小时间范围后重试。"
+                if seed_read.reason == "execution_report_limit"
+                else "本次范围的执行种子报工或实际资源不可用，无法完整导出，请到现场记录与基础资料核对。",
+            )
+        all_tasks = project_tasks(scope.plan_ref, rows, resources, seed_read.segments)
+        delivery = {"items": admit_plan_delivery(context, entry, scope, scoped_rows=rows, logger=self.logger).require_items()}
         data = {
             "plan": project_plan(entry, scope.plan_ref),
             "scope": scope.scope(),
             "time_scope": scope.time_scope(span),
             "plan_span": span,
-            "task_span": task_span(all_tasks),
             "tasks": all_tasks,
-            "task_count": len(all_tasks),
-            "tasks_complete": True,
-            "resources": resource_directory(row_resource_entries(rows, resources)),
+            "resources": resource_directory(
+                row_resource_entries(rows, resources) + seed_resource_entries(seed_read.segments)
+            ),
             "projections": {"delivery_risks": delivery},
         }
         return data, context.state

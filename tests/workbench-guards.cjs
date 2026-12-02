@@ -16,11 +16,12 @@ const context = vm.createContext({
   },
   React: { useId: () => ':r0:', useRef: () => ({ current: null }), useLayoutEffect: () => {} },
 });
+const guardsPath = path.join(root, 'frontend/workbench/app/WorkbenchGuards.js');
 const guardsCode = compile({
-  sources: [{ path: 'WorkbenchGuards.js', code: fs.readFileSync(path.join(root, 'frontend/workbench/app/WorkbenchGuards.js'), 'utf8') }],
+  sources: [{ path: 'WorkbenchGuards.js', code: fs.readFileSync(guardsPath, 'utf8') }],
   check_combined: false,
 }).outputs[0].code;
-vm.runInContext(guardsCode, context);
+vm.runInContext(guardsCode, context, { filename: guardsPath });
 const G = context.__wbRuntime.getModule('WorkbenchGuards.js');
 const settled = promise => Promise.race([promise.then(value => ({ settled: true, value })),
   new Promise(resolve => setTimeout(() => resolve({ settled: false }), 20))]);
@@ -46,16 +47,7 @@ const settled = promise => Promise.race([promise.then(value => ({ settled: true,
   assert.deepEqual(await settled(leaveB), { settled: true, value: true });
   assert.equal(G.getPrompt(), null);
   assert.equal(prompts[prompts.length - 1], null, 'host must be told the prompt is gone');
-  // A locked entry (a pending command) keeps blocking even when clean and cannot be abandoned.
-  const offC = G.register({ owner: 'C', dirty: false, locked: true, message: 'C 请求待核实' });
-  const leaveC = G.confirmLeave({ owner: 'C' });
-  assert.equal(G.getPrompt().locked, true);
-  G.resolvePrompt(G.getPrompt().id, true);
-  assert.deepEqual(await settled(leaveC), { settled: false }, 'locked prompt must refuse to leave');
-  G.resolvePrompt(G.getPrompt().id, false);
-  assert.equal(await leaveC, false);
-  offC();
-  // A clean, unlocked entry never prompts: busy UI state must be expressed through dirty/locked only.
+  // A clean entry never prompts: unsaved draft state is expressed through dirty only.
   const offD = G.register({ owner: 'D', dirty: false, message: 'D' });
   assert.equal(await G.confirmLeave(), true);
   assert.equal(G.hasDirty(), false);

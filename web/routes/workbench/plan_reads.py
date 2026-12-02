@@ -14,25 +14,56 @@ The scope is exact; unknown parameters (including unsupported filters) are refus
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from io import BytesIO
+from typing import Any, Callable, Dict, Hashable, List, Mapping, Optional, Tuple
 
 from flask import current_app, g, request, send_file
 
 from core.errors import ValidationError
+from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.models.workbench_plan_scope import PLAN_READ_TTL_SECONDS, PlanCatalogScope, PlanReadScope
+from core.services.workbench.facts.source_revisions import (
+    PLAN_CATALOG_SOURCE_KEYS,
+    PLAN_SOURCE_KEYS,
+    read_source_revisions,
+)
 from core.services.workbench.plan.export import write_plan_export
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
-from web.api_responses import query_success
+from core.services.workbench.plan.read_context import PlanReadContext
+from web.api_responses import (
+    encode_json_bytes,
+    query_success,
+    query_success_bytes,
+    query_success_issued_bytes,
+)
 from web.public_token_registry import issue_public_token, resolve_public_token
+from web.read_cache import CachedValue, PrivateRequestAbort, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
-from .read_context import bind_read_snapshot, read_snapshot_time, rebind_read_snapshot
+from .read_context import (
+    bind_read_snapshot,
+    current_snapshot_time,
+    fact_value,
+    issue_read_facts_text,
+    read_snapshot_time,
+    rebind_read_facts_text,
+    rebind_read_snapshot,
+)
 from .request_json import single_value_arguments
 
 _CURSOR_SCOPE = "workbench-plan-catalog-cursor-v1"
+_TOO_LARGE_MESSAGE = "这次要读的计划数据太多，系统没有给出不完整结果。请缩小日期范围后点「刷新」。"
+
+
+@dataclass(frozen=True)
+class _CachedPlanEntry:
+    data_bytes: bytes
+    scope_text: str
+    state_fingerprint: Tuple[str, bytes]
 
 
 def _arguments(allowed):
@@ -41,7 +72,112 @@ def _arguments(allowed):
 
 def _response(data, snapshot):
     return query_success(data, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES,
-        too_large_message="这次要读的计划数据太多，系统没有给出不完整结果。请缩小日期范围后点「刷新」。")
+        too_large_message=_TOO_LARGE_MESSAGE)
+
+
+def _response_bytes(data_bytes: bytes, snapshot):
+    return query_success_bytes(data_bytes, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES,
+        too_large_message=_TOO_LARGE_MESSAGE)
+
+
+def _plan_version_key(state: Mapping[str, int]) -> Tuple[int, ...]:
+    return tuple(state[key] for key in PLAN_SOURCE_KEYS)
+
+
+def _plan_cache_key(projection_id: str, state: Mapping[str, int], params_key: Hashable) -> Tuple[Any, ...]:
+    return ("plan", projection_id, _plan_version_key(state), params_key)
+
+
+def _cached_plan_read(
+    projection_id: str,
+    scope: PlanReadScope,
+    params_key: Hashable,
+    *,
+    token: Optional[str],
+    compute_fn: Callable[[WorkbenchPlanQueryService, PlanReadContext], Dict[str, Any]],
+):
+    as_of_text = current_snapshot_time().isoformat(timespec="seconds") if token is None else ""
+    cache = get_read_cache(current_app)
+    probe_state = read_source_revisions(g.db, PLAN_SOURCE_KEYS)
+    probe_key = _plan_cache_key(projection_id, probe_state, params_key)
+    admitted: Optional[Tuple[Tuple[str, Tuple[str, bytes]], Dict[str, Any]]] = None
+    reader = WorkbenchPlanQueryService(g.db, current_app.logger)
+    actual_key_box: List[Hashable] = [probe_key]
+
+    def read_actual_key(ctx: PlanReadContext) -> Hashable:
+        key = _plan_cache_key(projection_id, ctx.state, params_key)
+        actual_key_box[0] = key
+        return key
+
+    admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], None]] = None
+    if token is not None:
+        req_token = token
+
+        def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> None:
+            nonlocal admitted
+            fact_scope_text, fact_fp = binding_fact
+            admitted = (binding_fact, rebind_read_facts_text(fact_scope_text, fact_fp, req_token))
+
+        admit_binding = _admit_binding
+
+    def compute(
+        ctx: PlanReadContext,
+        publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], None],
+    ) -> Tuple[Dict[str, Any], str, Tuple[str, bytes]]:
+        nonlocal admitted
+        scope_text = content_text(scope.scope())
+        state_fp = fact_value(ctx.state)
+        binding_fact = (scope_text, state_fp)
+        if token is not None:
+            ctx.resolve(scope.plan_ref)
+            publish_binding(binding_fact)
+            try:
+                admitted = (binding_fact, rebind_read_facts_text(scope_text, state_fp, token))
+            except WorkbenchCommandRejected as exc:
+                raise PrivateRequestAbort(exc, binding_fact=binding_fact, actual_key=actual_key_box[0]) from None
+            return compute_fn(reader, ctx), scope_text, state_fp
+        data = compute_fn(reader, ctx)
+        publish_binding(binding_fact)
+        return data, scope_text, state_fp
+
+    def encode(raw: Tuple[Dict[str, Any], str, Tuple[str, bytes]]) -> CachedValue[_CachedPlanEntry]:
+        data, scope_text, state_fp = raw
+        data_bytes = encode_json_bytes(data)
+        cached_entry = _CachedPlanEntry(
+            data_bytes=data_bytes,
+            scope_text=scope_text,
+            state_fingerprint=state_fp,
+        )
+        return CachedValue(
+            payload=cached_entry,
+            size_bytes=len(data_bytes) + len(scope_text.encode("utf-8")),
+        )
+
+    entry: _CachedPlanEntry = cache.get_or_compute(
+        probe_key,
+        slot_budget=PLAN_READ_SLOTS,
+        open_snapshot=reader.read_snapshot,
+        read_actual_key=read_actual_key,
+        compute=compute,
+        encode=encode,
+        admit_binding=admit_binding,
+    )
+    if token is not None:
+        if admitted is not None and admitted[0] == (entry.scope_text, entry.state_fingerprint):
+            snapshot = admitted[1]
+        else:
+            snapshot = rebind_read_facts_text(entry.scope_text, entry.state_fingerprint, token)
+        return _response_bytes(entry.data_bytes, snapshot)
+    return query_success_issued_bytes(
+        entry.data_bytes,
+        snapshot=None,
+        as_of_text=as_of_text,
+        issue_snapshot=lambda: issue_read_facts_text(
+            entry.scope_text, entry.state_fingerprint, as_of=as_of_text
+        ),
+        byte_limit=MAX_WINDOW_RESPONSE_BYTES,
+        too_large_message=_TOO_LARGE_MESSAGE,
+    )
 
 
 def _cursor(scope_dict):
@@ -53,11 +189,9 @@ def _cursor(scope_dict):
         payload = resolve_public_token(_CURSOR_SCOPE, token, message="翻页位置已失效，请回到第 1 页重新查询。", field="cursor")
     except ValidationError as exc:
         raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。") from exc
-    seek = payload["seek"]
-    valid_seek = type(seek) is int and 1 <= seek <= (1 << 63) - 1
-    if payload["scope"] != scope_dict or (snapshot is not None and snapshot != payload["snapshot_ref"]) or not valid_seek:
+    if payload["scope"] != scope_dict or (snapshot is not None and snapshot != payload["snapshot_ref"]):
         raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
-    return seek, payload["snapshot_ref"]
+    return payload["seek"], payload["snapshot_ref"]
 
 
 @api_endpoint
@@ -72,7 +206,13 @@ def plan_list():
     as_of, binding = read_snapshot_time(token)
     reader = WorkbenchPlanQueryService(g.db, current_app.logger)
     with reader.read_snapshot() as context:
-        snapshot = bind_read_snapshot(scope_dict, context.plan_revision, token, as_of=as_of, binding=binding)
+        snapshot = bind_read_snapshot(
+            scope_dict,
+            read_source_revisions(context.conn, PLAN_CATALOG_SOURCE_KEYS),
+            token,
+            as_of=as_of,
+            binding=binding,
+        )
         data, next_seek = reader.catalog_page(context, scope, seek)
         data["page"]["next_cursor"] = None
         if next_seek is not None:
@@ -86,17 +226,13 @@ def plan_workspace(plan_ref):
     _arguments(("range_start", "range_end", "snapshot_ref"))
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
     token = request.args.get("snapshot_ref")
-    as_of, binding = read_snapshot_time(token)
-    reader = WorkbenchPlanQueryService(g.db, current_app.logger)
-    with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot() as context:
-            if token is not None:
-                scope_dict, state = reader.prebind_scope(context, scope)
-                snapshot = rebind_read_snapshot(scope_dict, state, token, binding=binding)
-            data, state = reader.workspace(context, scope)
-    if token is None:
-        snapshot = bind_read_snapshot(data["scope"], state, as_of=as_of)
-    return _response(data, snapshot)
+    return _cached_plan_read(
+        "plan_workspace",
+        scope,
+        (scope.plan_ref, scope.range_start, scope.range_end),
+        token=token,
+        compute_fn=lambda reader, context: reader.workspace(context, scope)[0],
+    )
 
 
 @api_endpoint
@@ -112,13 +248,13 @@ def plan_baseline(plan_ref):
     if size > 5000:
         raise WorkbenchCommandRejected("invalid_input", "原安排对比每页最多读取 5000 条，请缩小每页数量后重试。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
-    reader = WorkbenchPlanQueryService(g.db, current_app.logger)
-    with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot() as context:
-            scope_dict, state = reader.prebind_scope(context, scope)
-            snapshot = rebind_read_snapshot(scope_dict, state, token)
-            data, _, _ = reader.baseline_comparison(context, scope, page=page, size=size)
-    return _response(data, snapshot)
+    return _cached_plan_read(
+        "plan_baseline",
+        scope,
+        (scope.plan_ref, scope.range_start, scope.range_end, page, size),
+        token=token,
+        compute_fn=lambda reader, context: reader.baseline_comparison(context, scope, page=page, size=size)[0],
+    )
 
 
 @api_endpoint
@@ -134,13 +270,13 @@ def plan_tasks(plan_ref):
     if size > 5000:
         raise WorkbenchCommandRejected("invalid_input", "工序安排每页最多读取 5000 条，请缩小每页数量后重试。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
-    reader = WorkbenchPlanQueryService(g.db, current_app.logger)
-    with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot() as context:
-            scope_dict, state = reader.prebind_scope(context, scope)
-            snapshot = rebind_read_snapshot(scope_dict, state, token)
-            data, _, _ = reader.tasks_page(context, scope, page=page, size=size)
-    return _response(data, snapshot)
+    return _cached_plan_read(
+        "plan_tasks",
+        scope,
+        (scope.plan_ref, scope.range_start, scope.range_end, page, size),
+        token=token,
+        compute_fn=lambda reader, context: reader.tasks_page(context, scope, page=page, size=size)[0],
+    )
 
 
 @api_endpoint
@@ -150,13 +286,13 @@ def plan_gantt_graph(plan_ref):
     if not token:
         raise WorkbenchCommandRejected("invalid_input", "缺少当前计划的数据版本编号，请刷新页面后重试。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
-    reader = WorkbenchPlanQueryService(g.db, current_app.logger)
-    with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot() as context:
-            scope_dict, state = reader.prebind_scope(context, scope)
-            snapshot = rebind_read_snapshot(scope_dict, state, token)
-            data, _, _ = reader.gantt_graph(context, scope)
-    return _response(data, snapshot)
+    return _cached_plan_read(
+        "plan_gantt_graph",
+        scope,
+        (scope.plan_ref, scope.range_start, scope.range_end),
+        token=token,
+        compute_fn=lambda reader, context: reader.gantt_graph(context, scope)[0],
+    )
 
 
 @api_endpoint
@@ -166,13 +302,13 @@ def plan_capacity(plan_ref):
     if not token:
         raise WorkbenchCommandRejected("invalid_input", "缺少当前计划的数据版本编号，请刷新页面后重试。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
-    reader = WorkbenchPlanQueryService(g.db, current_app.logger)
-    with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot() as context:
-            scope_dict, state = reader.prebind_scope(context, scope)
-            snapshot = rebind_read_snapshot(scope_dict, state, token)
-            data, _, _ = reader.capacity_projections(context, scope)
-    return _response(data, snapshot)
+    return _cached_plan_read(
+        "plan_capacity",
+        scope,
+        (scope.plan_ref, scope.range_start, scope.range_end),
+        token=token,
+        compute_fn=lambda reader, context: reader.capacity_projections(context, scope)[0],
+    )
 
 
 @api_endpoint
@@ -185,15 +321,11 @@ def plan_export(plan_ref):
     reader = WorkbenchPlanQueryService(g.db, current_app.logger)
     with PLAN_READ_SLOTS.slot():
         with reader.read_snapshot() as context:
-            scope_dict, state = reader.prebind_scope(context, scope)
-            snapshot = rebind_read_snapshot(scope_dict, state, token)
+            context.resolve(scope.plan_ref)
+            snapshot = rebind_read_snapshot(scope.scope(), context.state, token)
             data, _ = reader.export_workspace(context, scope)
-    # 读事务和读额度都已释放：大小检查和生成文件只用已读出的计划，不再占着读锁。
+    # 读事务和读额度都已释放：流式预算和生成文件只用已读出的计划，不再占着读锁。
     download = write_plan_export(data, snapshot, fmt)
-    if len(download.content) > MAX_WINDOW_RESPONSE_BYTES:
-        raise WorkbenchCommandRejected(
-            "query_too_large", f"导出文件超过 {MAX_WINDOW_RESPONSE_BYTES // (1024 * 1024)} MB，请缩小范围后重新导出。", 413
-        )
     response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
                          download_name=download.filename, max_age=0)
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)

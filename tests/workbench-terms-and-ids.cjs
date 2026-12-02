@@ -11,6 +11,7 @@ const compiledMap = new Map(
     sources: [
       'WorkbenchTerms.js',
       'WorkbenchReferences.jsx',
+      'WorkbenchDatePickerModel.js',
       'PreflightContract.js',
       'PreflightControls.jsx',
       'PreflightWorkspace.jsx',
@@ -55,6 +56,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(T)), {
   material_strategies: { strict: '等整批物料齐套', stage: '按工序物料齐套' },
   material_descriptions: { strict: '这批全部用料到齐后，再安排工序开工。', stage: '每道工序只等本序和前序用料，不等后续用料。' },
   execution_states: { unreported: '待报工', started: '已开工', partial: '部分完成', complete: '已完工' },
+  downtime_reasons: { maintenance: '计划维护', breakdown: '故障停机', power: '停电/能耗', tooling: '换刀/工装', other: '其他' },
   data_quality: { complete: '完整', incomplete: '不完整', invalid: '需复核' },
   delivery_risks: { overdue: '预计超期', on_time: '预计按期', unknown: '交付待确认', not_applicable: '未指定交期' },
   arrangement_labels: { status: '工序安排', planned_finish: '预计完工', partial_finish: '已安排工序预计结束',
@@ -65,9 +67,8 @@ assert.deepEqual(JSON.parse(JSON.stringify(T)), {
   skill_levels: { beginner: '初级', normal: '普通', expert: '熟练' }, primary_machine: { no: '否', yes: '是' },
   yes_no: { yes: '是', no: '否' }, op_type_categories: { internal: '自制', external: '外协', both: '自制和外协都可' },
   merge_modes: { separate: '分别设置', merged: '合并设置' },
-  operation_statuses: { pending: '待排', scheduled: '已排', processing: '加工中', completed: '已完工', skipped: '已跳过' },
   batch_priorities: { normal: '普通', urgent: '急件', critical: '特急' },
-  batch_statuses: { pending: '待排', scheduled: '已排', processing: '加工中', completed: '已完成', cancelled: '已取消' },
+  batch_statuses: { pending: '未开工', processing: '加工中', completed: '已完成' },
   ready_statuses: { yes: '齐套', partial: '部分齐套', no: '未齐套' }, operation_sources: { internal: '自制', external: '外协' },
   resource_statuses: { active: '启用', inactive: '停用', maintain: '停机' },
   missing_resource_policies: { auto_assign: '自动分配', exclude: '暂不排' }, completed_policies: { preserve_actuals: '保留开工和完工记录' },
@@ -77,6 +78,14 @@ assert.deepEqual(JSON.parse(JSON.stringify(T)), {
     span_occupied_hours: '全部已占时间', span_summed_hours: '逐工序占用合计', span_overlap_hours: '重复计入时长',
     peak_utilization: '单日最高占用比例', balance_cv: '资源占用差异', unknown_days: '班表待确认天数' },
   resource_states: { complete: '资料齐全', partial: '部分资料缺失', unavailable: '资料待确认', not_applicable: '不适用' },
+  effort_states: { complete: '完整', partial: '部分', unavailable: '缺少资料', not_applicable: '外协按周期' },
+  metric_scopes: { full_admission: '本次选中的全部批次和工序', full_candidate: '整份候选安排', completed_batches_only: '工序已排齐的批次',
+    saved_algorithm_batches: '计算时比较的批次', candidate_search: '本次候选搜索', saved_schedule_resources: '计算时保存的时间范围和资源',
+    fixed_resource_window: '当前时间范围和设备、人员', fixed_changeover_window: '后一段实占开始时间在当前范围内的设备工种切换',
+    common_completed_batches: '两份安排都已排齐工序的批次' },
+  delta_states: { comparable: '可比较', different_coverage: '比较范围不同', unavailable: '资料待确认', not_applicable: '本范围不适用' },
+  delta_directions: { better: '改善', worse: '增加代价', equal: '持平', neutral: '变化' },
+  arrangement_states: { deferred: '待料未排', closed_out: '已结案退出', missing: '未安排', unavailable: '比较基准缺失' },
   changeover_count: '工种切换次数', algorithm_changeover_count: '算法工种切换',
   operation_effort_labels: { setup_standard_hours: '准备标准工时', processing_standard_hours: '加工标准工时', required_standard_hours: '所需标准工时',
     unit_standard_hours: '保存的单件加工定额', standard_total_hours: '保存的总标准工时', target_quantity: '排产目标量', execution_target_quantity: '报工目标量', remaining_quantity: '报工剩余量',
@@ -90,10 +99,10 @@ assert.deepEqual(JSON.parse(JSON.stringify(T)), {
   due_states: { specified: '明确交期', unspecified: '未指定交期', invalid: '交期无效' },
   due_issues: { due_date_missing: '交期缺失', due_date_invalid: '交期无效' },
   report_actions: { create: '新增', supplement: '补齐', correct: '更正' },
+  report_sources: { manual: '手工填写', excel: 'Excel 导入' },
   actions: { add: '新增', save: '保存', confirm: '确认', cancel: '取消', clear: '清除', import: '导入', export: '导出', download: '下载',
-    refresh: '刷新', query_result: '查询结果', adopt: '采用' },
-  outcomes: { stale: '数据已更新，请刷新后重试。刚才的选择已保留。', unavailable: '此功能尚未开通。',
-    failure: '操作没有完成。请刷新重试；仍不行请联系维护人员，并告知下方编号。' }
+    refresh: '刷新', adopt: '采用' },
+  outcomes: { stale: '数据已更新，请刷新后重试。刚才的选择已保留。', unavailable: '此功能尚未开通。' }
 });
 assert(Object.isFrozen(T.outcomes));
 // 取值词表：已知字段显示中文，派工规则令牌带参数也能读，不认识的码不显示原文。
@@ -105,20 +114,21 @@ assert.equal(T.condition_value('freeze_window_enabled', 'yes'), '是');
 assert.equal(T.condition_value('time_budget_seconds', 10), '10');
 assert.equal(T.condition_value('algo_mode', null), '未记录');
 // 是/否只给登记过的开关字段；图号、分件编号这类自由文本恰好写成 yes/no 也照原值显示。
-assert.equal(T.condition_value('graph_block_on_cycle', 'no'), '否');
+assert.equal(T.condition_value('freeze_window_enabled', 'no'), '否');
 assert.equal(T.condition_value('auto_assign_enabled', 'yes'), '是');
 assert.equal(T.condition_value('part_no', 'yes'), 'yes');
 assert.equal(T.condition_value('piece_id', 'no'), 'no');
-// 历史条件的受控枚举按业务概念显示中文；同名 status 按条件分类取批次、工序或资料的词表。
+assert.equal(T.condition_value('due_date', '9999-12-31'), '未指定交期');
+assert.equal(T.condition_value('due_date', '2026-10-15'), '2026-10-15');
+// 历史条件的受控枚举按业务概念显示中文；status 只在供应商、设备、人员资料行上，取启停状态词表。
 assert.deepEqual([['material_strategy', 'strict'], ['missing_resource_policy', 'auto_assign'], ['completed_policy', 'preserve_actuals'],
   ['priority', 'urgent'], ['ready_status', 'partial'], ['source', 'internal'], ['merge_mode', 'merged'], ['is_primary', 'yes'],
   ['execution_state', 'started'], ['target_basis', 'piece'], ['objective', 'min_overdue'], ['objective_name', 'min_tardiness']]
   .map(([field, value]) => T.condition_value(field, value)),
   ['等整批物料齐套', '自动分配', '保留开工和完工记录', '急件', '部分齐套', '自制', '合并设置', '是', '已开工', '分件工序数量', '交期优先', '拖期更轻']);
-assert.deepEqual([['batch', 'pending'], ['batch', 'cancelled'], ['requirements', 'completed'], ['materials_outsource', 'inactive'], ['resource_qualifications', 'maintain']]
-  .map(([category, value]) => T.condition_value('status', value, category)), ['待排', '已取消', '已完工', '停用', '停机']);
+assert.deepEqual(['active', 'inactive', 'maintain'].map(value => T.condition_value('status', value)), ['启用', '停用', '停机']);
 assert.equal(T.condition_value('priority', 'new_priority'), '其他取值');
-assert.equal(T.condition_value('status', 'archived', 'batch'), '其他取值');
+assert.equal(T.condition_value('status', 'archived'), '其他取值');
 assert.equal(T.condition_value('objective', 'new_objective'), '其他优化目标');
 assert.equal(T.search_stage('graph_ready_v2_repaired'), '修整优化排法');
 assert.equal(T.search_stage('new_stage'), '其他搜索阶段');
@@ -126,30 +136,28 @@ assert.equal(T.execution_kind('decision_reused'), '沿用已算结果');
 assert.equal(T.process_flag('final'), '最终记录');
 assert.equal(T.process_flag('new_flag'), '其他标记');
 assert.equal(T.run_status('interrupted'), '已中断');
-assert.equal(T.run_status('new_state'), '其他状态');
-// 试调草稿状态与约束检查结果是两张表；保存的试调方案读回的保存值不准入，词表外的码也显示中文。
-assert.deepEqual(['editing', 'discarded', 'valid'].map(T.trial_draft_status), ['可继续试调', '已放弃', '其他状态']);
-assert.deepEqual(['valid', 'blocked', 'saved'].map(T.trial_constraint_status), ['通过', '有冲突，不能采用', '其他状态']);
+assert.equal(T.run_status('new_state'), undefined);
+// 试调草稿状态与约束检查结果是两张表，各自三个码就是全部取值。
+assert.deepEqual(['editing', 'saved', 'discarded'].map(T.trial_draft_status), ['可继续试调', '已保存', '已放弃']);
+assert.deepEqual(['valid', 'warning', 'blocked'].map(T.trial_constraint_status), ['通过', '有提示', '有冲突，不能采用']);
 assert.equal(T.delivery_issue('no_admission_baseline'), '排产时没有正式计划可供对比');
 assert.equal(T.delivery_issue('new_reason'), '原因说明缺失');
 // 计划的范围原因与试调的约束原因也在同一张表里。
 assert.equal(T.delivery_issue('deferred_operation_source_missing'), '待料工序的来源批次未知');
 assert.equal(T.delivery_issue('trial_constraints_blocked'), '试调安排有约束冲突');
-// 执行状态、数据完整性、交付判断各只留一套叫法：现场记录、排产候选、试调、值班台都从这里取。
-assert(Object.isFrozen(T.execution_states) && Object.isFrozen(T.data_quality) && Object.isFrozen(T.delivery_risks));
-assert.equal(T.outcomes.pending('保存'), '上次保存的结果还没查到，可能已经生效。请点「查询结果」，不要重复提交。');
-assert.equal(T.outcomes.rejected('采用', '批次号重复'), '上次采用没有生效：批次号重复。填写内容已保留，改好后重新提交。');
-assert.equal(T.outcomes.rejected('采用', '批次号重复。'), '上次采用没有生效：批次号重复。填写内容已保留，改好后重新提交。');
+// 执行状态、停机原因、数据完整性、交付判断各只留一套叫法：现场记录、排产候选、试调、值班台都从这里取。
+assert(Object.isFrozen(T.execution_states) && Object.isFrozen(T.downtime_reasons) && Object.isFrozen(T.data_quality) && Object.isFrozen(T.delivery_risks));
+assert.equal('rejected' in T.outcomes, false);
+assert.equal('failure' in T.outcomes, false);
 assert.equal(T.outcomes.done('导入'), '导入已完成。');
 assert.equal(T.outcomes.done('导入', '请到批次管理查看'), '导入已完成。请到批次管理查看。');
-assert.equal(T.outcomes.unknown('提交'), '提交结果不确定，可能已经生效。请刷新后核对，不要重复提交。');
 assert.equal(T.plan_version(3), '正式 v3');
 assert.equal(T.download_started('批次.xlsx'), '已交给浏览器下载：批次.xlsx');
 assert.equal(T.data_as_of('2026-09-21 16:00'), '本次刷新 2026-09-21 16:00');
 assert(Object.isFrozen(T));
 assert(Object.isFrozen(T.actions));
-assert.equal(Ref({}), null);
-assert.equal(Ref({ entries: { '资源编号': null, '操作编号': '' } }), null);
+assert(!Ref({}), '没有编号时不渲染编号块');
+assert(!Ref({ entries: { '资源编号': null, '操作编号': '' } }), '编号全空时不渲染编号块');
 const hash = '0123456789abcdef'.repeat(3);
 const refs = Ref({ entries: { '排产编号': hash, '操作编号': 'request-123' } });
 assert.equal(refs.type, 'details');
@@ -160,9 +168,9 @@ assert.equal(text(refs, true), '');
 assert(text(Ref({ value: 0 })).includes('0'));
 assert(text(Ref({ value: '<script>bad()</script>' })).includes('<script>bad()</script>'));
 assert.equal(Ref({ value: 'r1' }).props.dangerouslySetInnerHTML, undefined);
-assert.equal(ErrorBox({ error: null }), null);
+assert(!ErrorBox({ error: null }), '没有错误时不渲染错误框');
 const { failure } = context.__wbRuntime.getModule('shared/contract/kit.js');
-const original = failure('请先填写批次数量。', { code: 'quantity.required', requestKey: hash });
+const original = failure('请先填写批次数量。', { code: 'quantity.required', requestRef: hash });
 const business = ErrorBox({ error: original, fields: [{ path: 'quantity', message: original.message }] });
 assert.equal(text(business, true).match(/请先填写批次数量。/g).length, 1);
 assert(!text(business, true).includes(hash));
@@ -226,14 +234,16 @@ context.__wbRuntime.setStub('ResourceControls.jsx', {
   Field: props => React.createElement('label', props, ...props.children),
   FieldCell: props => props.children,
 });
-load('PreflightContract.js'); load('PreflightControls.jsx');
+load('WorkbenchFormat.js'); load('WorkbenchDatePickerModel.js'); load('PreflightContract.js'); load('PreflightControls.jsx');
 const C = context.__wbRuntime.getModule('PreflightContract.js'), refA = 'a'.repeat(48), refB = 'b'.repeat(48);
-const input = { ...C.defaults(), batch_refs: [refA], start_date: '2026-10-08', end_date: '2026-10-14', material_strategy: 'stage' };
+const input = { ...C.initialState(undefined).draft, batch_refs: [refA], start_date: '2026-10-08', end_date: '2026-10-14', material_strategy: 'stage' };
 const removed = Object.freeze({ ...input, material_strategy: 'split' });
-assert.throws(() => C.initial(removed), /请核对已选批次/, 'A split entry is rejected, never rewritten to strict');
-assert.throws(() => C.input(removed), /请核对已选批次/, 'Saved input outside strict/stage is rejected');
-const patches = [], props = { value: input, onChange: value => patches.push(JSON.parse(JSON.stringify(value))), onInspectMaterials() {}, disabled: false };
+assert.throws(() => C.initialState(removed), /请核对已选批次/, 'A split entry is rejected, never rewritten to strict');
+assert.match(C.admitDraft(removed).error.message, /请核对已选批次/, 'Draft input outside strict/stage is rejected');
+const patches = [], props = { value: input, bounds: C.admitDraft(input).bounds, onChange: value => patches.push(JSON.parse(JSON.stringify(value))), onInspectMaterials() {}, disabled: false };
 const ruleTree = context.__wbRuntime.getModule('PreflightControls.jsx').Rules(props);
+const holdInputs = nodes(ruleTree, node => node.type === 'input' && node.props['data-picker-type'] === 'factory-local');
+assert.equal(holdInputs.length, 2, 'HoldWindow inputs use factory-local text picker');
 const materialGroup = nodes(ruleTree, node => node.type === 'fieldset')[0];
 const materialRadios = nodes(materialGroup, node => node.type === 'input' && node.props.type === 'radio');
 assert.equal(materialRadios.length, 2, 'Quantity splitting is not a third material rule');
@@ -249,7 +259,7 @@ assert(nodes(uncheckedTree, node => node.type === 'button' && text(node) === '�
 let stateCursor = 0; const states = [], remembered = [];
 React.useState = initial => { const slot = stateCursor++; if (!(slot in states)) states[slot] = typeof initial === 'function' ? initial() : initial;
   return [states[slot], value => { states[slot] = typeof value === 'function' ? value(states[slot]) : value; }]; };
-React.useMemo = fn => fn(); React.useCallback = fn => fn; React.useRef = value => ({ current: value }); React.useEffect = () => {};
+React.useMemo = fn => fn(); React.useCallback = fn => fn; React.useRef = value => ({ current: value }); React.useEffect = () => {}; React.useLayoutEffect = () => {}; React.useId = () => ':tid:';
 context.__wbRuntime.setStubs({
   'PreflightAPI.js': { create: () => ({}) },
   'WorkbenchPageContext.jsx': { useSnapshot: value => remembered.push(value) },
@@ -264,7 +274,7 @@ workspace = render();
 let panel = nodes(workspace, node => node.type === 'SplitPanelFixture')[0];
 const ruleRows = nodes(workspace, node => node.props.className === 'pf-rows')[0], actionRow = ruleRows.props.children.findIndex(node => node && node.props && node.props.className === 'pf-split-action');
 assert.equal(ruleRows.props.children[actionRow + 1], panel, 'Quantity inputs appear directly beside the action, inside the rule column');
-panel.props.onCommitted(refB, refA); workspace = render();
+panel.props.onCommitted({ entity_ref: refA, child_ref: refB, business_code: 'B-002', quantity: 1, remaining_quantity: 1 }); workspace = render();
 assert.deepEqual(Array.from(remembered.at(-1).batch_refs), [refB]);
 assert.equal(remembered.at(-1).material_strategy, 'stage'); assert.equal(remembered.at(-1).ready_check, true);
 panel = nodes(workspace, node => node.type === 'SplitPanelFixture')[0]; panel.props.onActivityChange(true); workspace = render();
@@ -277,8 +287,7 @@ context.__wbRuntime.setStubs({
   'BatchSplitPanel.jsx': undefined,
   'BatchAPI.js': { create: () => ({ detail() { reads++; throw new Error('Disabled panel must not read'); } }) },
   'BatchContract.js': {},
-  'shared/session/query.js': { useCommand: () => ({ locked: false }) },
-  'WorkbenchGuards.js': { useDirtyGuard: () => ({}) },
+  'shared/session/command-session.js': { useCommand: () => ({ busy: false, phase: 'idle', reset: () => true, clearRejection: () => false }) },
   'ResourceForms.jsx': { Feedback: () => null },
 });
 load('BatchSplitPanel.jsx'); stateCursor = 0; states.length = 0;
@@ -288,7 +297,7 @@ nodes(disabledPanel, node => node.type === 'button' && text(node) === '查看可
 assert.equal(reads, 0);
 
 // Report rejections, withdrawal preview and import rows share complete, readable conflict facts.
-load('WorkbenchFormat.js'); load('FieldContract.js'); load('FieldControls.jsx');
+load('FieldContract.js'); load('FieldControls.jsx');
 const conflicts = [
   { code: 'downstream_requires_completion', operation_ref: 'c'.repeat(48), operation_code: 'STRESS-B-001_20',
     batch_id: 'STRESS-B-001', operation_label: '20 热处理', piece_id: null,
@@ -300,7 +309,7 @@ const conflicts = [
     plan: { plan_ref: 'd'.repeat(48), task_ref: '1'.repeat(48), version: 5, start: '2026-10-26T10:44:00', end: '2026-10-26T13:44:00' } }
 ];
 // The transport's unified error is the kit failure: conflicts sit beside message and code.
-const rejected = { phase: 'idle', locked: false, error: failure('请先处理下面列出的影响。', { code: 'constraint_conflict', conflicts, status: 409 }) };
+const rejected = { phase: 'idle', busy: false, error: failure('请先处理下面列出的影响。', { code: 'constraint_conflict', conflicts, status: 409 }) };
 const failureTree = context.__wbRuntime.getModule('FieldControls.jsx').Feedback({ command: rejected }), visibleFailure = text(failureTree, true);
 for (const label of ['20 热处理', '30 检验', '分件 A']) assert(visibleFailure.includes(label));
 assert.equal((visibleFailure.match(/后道工序的执行或正式安排依赖本工序完工/g) || []).length, 2);
@@ -310,5 +319,5 @@ for (const conflict of conflicts) {
   assert(text(failureTree).includes(conflict.operation_ref) && text(failureTree).includes(conflict.plan.task_ref));
   assert(!visibleFailure.includes(conflict.operation_ref) && !visibleFailure.includes(conflict.code));
 }
-assert.equal(context.__wbRuntime.getModule('FieldControls.jsx').Conflicts({ rows: [] }), null);
+assert(!context.__wbRuntime.getModule('FieldControls.jsx').Conflicts({ rows: [] }), '没有冲突时不渲染冲突列表');
 process.stdout.write('WorkbenchTerms, references and material rule contracts passed (isolated React element fixture).\n');

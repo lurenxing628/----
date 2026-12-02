@@ -1,8 +1,11 @@
 """One metric catalog and coverage-aware values for the run decision overview."""
 
-from typing import Any, Dict, List, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Tuple
 
-from .candidate_projection import metrics as saved_metrics
+from core.algorithm_contracts.changeover_events import CHANGEOVER_METRIC_VERSION
+from core.models.workbench_run_baseline import baseline_reason
+
 from .delivery_projection import delivery_summary, known_delivery_batch_refs
 from .preflight_dependencies import material_deferred_ids
 from .preparation_projection import (
@@ -13,7 +16,12 @@ from .preparation_projection import (
 from .resource_projection import RESOURCE_METRIC_VERSION
 
 METRIC_VERSION = PREPARATION_METRIC_VERSION
-COVERAGE_MEMBER_FIELDS = ("covered_batch_refs", "covered_operation_refs", "covered_resource_refs")
+COVERAGE_MEMBER_FIELDS = (
+    "covered_batch_refs",
+    "covered_operation_refs",
+    "covered_resource_refs",
+    "closed_out_batch_refs",
+)
 
 # The saved resource statistics use the optimizer's schedule span. Calendar-window
 # capacity statistics belong to the resource-impact stage and have their own scope.
@@ -42,7 +50,7 @@ RESOURCE_METRICS = (
     ("occupied_hours", "班内已占", "小时", 2, "neutral", False),
     ("summed_load_hours", "班内工序区间累加", "小时", 2, "neutral", False),
     ("outside_calendar_hours", "安排跨度跨非工作时段", "小时", 2, "neutral", False),
-    ("overlap_hours", "班内重复计时", "小时", 2, "lower", False),
+    ("overlap_hours", "班内排程冲突", "小时", 2, "lower", False),
     ("utilization_ratio", "占用比例", "%", 1, "neutral", False),
     ("high_pressure_count", "高负荷资源", "项", 0, "lower", True),
     ("zero_capacity_task_count", "零容量工作证据", "项", 0, "neutral", False),
@@ -65,12 +73,27 @@ def _build_metric_definitions() -> Tuple[Dict[str, Any], ...]:
     events = (("type_changeover_count", "工种切换次数", "preparation", "次", 0, "lower", "fixed_changeover_window", "archived_changeover_events", True),
               ("changed_machine_count", "有切换设备数", "preparation", "台", 0, "lower", "fixed_changeover_window", "archived_changeover_events", False))
     return tuple(
-        {**dict(zip(names, row)), "metric_version": RESOURCE_METRIC_VERSION if row[7] == "archived_resource_calendar" else METRIC_VERSION}
+        {
+            **dict(zip(names, row)),
+            "metric_version": (
+                RESOURCE_METRIC_VERSION
+                if row[7] == "archived_resource_calendar"
+                else CHANGEOVER_METRIC_VERSION
+                if row[7] == "archived_changeover_events"
+                else METRIC_VERSION
+            ),
+        }
         for row in _CATALOG + tuple(resources) + tuple(preparation) + events
     )
 
 
 _METRIC_DEFINITIONS = _build_metric_definitions()
+READONLY_METRIC_DEFINITIONS: Tuple[Mapping[str, Any], ...] = tuple(
+    MappingProxyType(row) for row in _METRIC_DEFINITIONS
+)
+METRIC_DEFINITIONS_BY_KEY: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {row["key"]: row for row in READONLY_METRIC_DEFINITIONS}
+)
 
 
 def metric_definitions() -> List[Dict[str, Any]]:
@@ -99,14 +122,22 @@ def admission_deferred_refs(facts, settings, refs, disposition: Dict[str, Dict[s
     return {ref for ref in refs if facts.operations[ref] in deferred_ids}
 
 
+def closed_out_delivery_batch_refs(items) -> List[str]:
+    return sorted(row["batch_ref"] for row in items if row["delivery_source"] == "closed_out_actual")
+
+
 def delivery_coverage(items):
     summary = delivery_summary(items)
-    coverage = {**summary, "state": "complete" if summary["complete_batch_count"] == summary["batch_count"] else "partial",
+    coverage = {**summary, "state": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
                 "delivery_state": summary["state"]}
-    return coverage, delivery_metric_values(summary, covered_refs=known_delivery_batch_refs(items))
+    return coverage, delivery_metric_values(
+        summary,
+        covered_refs=known_delivery_batch_refs(items),
+        closed_out_refs=closed_out_delivery_batch_refs(items),
+    )
 
 
-def delivery_metric_values(summary, covered_refs=None):
+def delivery_metric_values(summary, covered_refs=None, closed_out_refs=None):
     unknown = summary["unknown_due_count"]
     reason = {"code": "delivery_evidence_incomplete", "message": "部分批次的工序安排或交期资料缺失，已列出资料齐全批次的结果。"} if unknown else None
     result = {}
@@ -115,19 +146,22 @@ def delivery_metric_values(summary, covered_refs=None):
         result[key] = metric_value(summary[key], total=summary["due_evaluation_count"], unknown=unknown, subtotal=subtotal,
                                    state=summary["state"], reason=reason, covered_refs=covered_refs, member_unit="batch")
         result[key].update({name: summary[name] for name in ("due_eligible_count", "excluded_due_count", "invalid_due_count", "due_evaluation_count")})
+        result[key]["closed_out_batch_refs"] = list(closed_out_refs or ())
     return result
 
 
-def candidate_metrics(candidate, tasks, facts, batch_refs, *, delivery_items, operation_scope):
-    refs, deferred, skipped = operation_scope
-    expected = refs - deferred
+def candidate_metrics(candidate, tasks, facts, batch_refs, *, saved, delivery_items, operation_scope):
+    """``saved`` is the catalog card's ``metrics`` of the same archive (``candidate_projection.metrics``)."""
+    refs, deferred, skipped, closed_out = operation_scope
+    active_refs = refs - closed_out
+    deferred_active = deferred & active_refs
+    expected = active_refs - deferred_active
     scheduled = {row["operation_ref"] for row in tasks} & expected
     missing = expected - scheduled
     state = "partial" if missing or skipped else "complete"
     schedulable = {"state": state, "expected_count": len(expected), "scheduled_count": len(scheduled),
-                   "missing_count": len(missing), "skipped_count": len(skipped), "deferred_count": len(deferred)}
+                   "missing_count": len(missing), "skipped_count": len(skipped), "deferred_count": len(deferred_active)}
     coverage, values = delivery_coverage(delivery_items)
-    saved = saved_metrics(candidate["artifact"])
     for definition in _METRIC_DEFINITIONS:
         key = definition["key"]
         if key in values or key not in saved:
@@ -138,44 +172,67 @@ def candidate_metrics(candidate, tasks, facts, batch_refs, *, delivery_items, op
                                        reason=item["reason"], member_unit="record")
             continue
         value = item["value"]
-        values[key] = metric_value(value, unknown=int(value is None), scope=definition["scope"],
-                                   reason=item["reason"] if value is None else None, member_unit="record")
         if key == "weighted_tardiness_hours":
             incomplete = candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"]
             # The decode reports incomplete only batches it scheduled, every one an archived batch with its ref.
-            known = set(batch_refs) - {facts.entity_ref("batch", key) for key in incomplete}
-            values[key] = metric_value(value, subtotal=value, total=len(batch_refs), unknown=len(batch_refs) - len(known),
-                                       scope=definition["scope"], covered_refs=known, state="unavailable" if value is None else None,
-                                       member_unit="batch")
+            closed_out_batch_refs = {facts.operation_batch_ref(ref) for ref in closed_out}
+            solver_batches = set(batch_refs) - closed_out_batch_refs
+            if not solver_batches:
+                values[key] = metric_value(
+                    None, total=0, unknown=0, state="not_applicable", scope=definition["scope"],
+                    covered_refs=(), member_unit="batch",
+                )
+            else:
+                known = solver_batches - {facts.entity_ref("batch", batch_id) for batch_id in incomplete}
+                values[key] = metric_value(
+                    value, subtotal=value, total=len(solver_batches), unknown=len(solver_batches) - len(known),
+                    scope=definition["scope"], covered_refs=known, state="unavailable" if value is None else None,
+                    member_unit="batch",
+                )
+            continue
+        values[key] = metric_value(value, unknown=int(value is None), scope=definition["scope"],
+                                   reason=item["reason"] if value is None else None, member_unit="record")
     for key, value in (("expected_operation_count", len(expected)), ("scheduled_operation_count", len(scheduled)),
-                       ("unplanned_operation_count", len(missing)), ("deferred_operation_count", len(deferred))):
-        values[key] = metric_value(value, total=len(refs), unknown=0, state="complete", member_unit="operation")
+                       ("unplanned_operation_count", len(missing)), ("deferred_operation_count", len(deferred_active))):
+        values[key] = metric_value(value, total=len(active_refs), unknown=0, state="complete", member_unit="operation")
     return {"schedulable": schedulable, "delivery": coverage}, values
 
 
-def project_official_core_metrics(tasks, operation_refs, deferred_refs, available, delivery_items, *, task_intervals):
-    """Project the saved official arrangement without reading its source archive."""
-    refs = set(operation_refs)
+def project_official_core_metrics(tasks, operation_refs, deferred_refs, available, delivery_items, *, task_intervals,
+                                  closed_out_refs):
+    """Project the saved official arrangement without reading its source archive.
+
+    Both the coverage metrics and the operation-change metrics count the admission's active operations
+    (``closed_out_refs`` left the plan whole), matching the candidates' operation coverage scope."""
+    refs = frozenset(operation_refs)
     tasks = [task for task in tasks if task["operation_ref"] in refs]
     summary = delivery_summary(delivery_items)
-    coverage = {**summary, "state": "complete" if summary["complete_batch_count"] == summary["batch_count"] else "partial",
+    coverage = {**summary, "state": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
                 "delivery_state": summary["state"]}
     reason = {"code": "official_algorithm_metric_missing", "message": "排产时的正式计划未保存这项计算指标。"}
     values = {definition["key"]: metric_value(None, state="unavailable", unknown=1, scope=definition["scope"],
-              reason=reason, member_unit="record")
+              reason=reason, metric_version=definition["metric_version"], member_unit="record")
               for definition in _METRIC_DEFINITIONS}
-    values.update(delivery_metric_values(summary, covered_refs=known_delivery_batch_refs(delivery_items)))
-    deferred = set(deferred_refs) & refs
-    expected = refs - deferred
+    values.update(delivery_metric_values(
+        summary,
+        covered_refs=known_delivery_batch_refs(delivery_items),
+        closed_out_refs=closed_out_delivery_batch_refs(delivery_items),
+    ))
+    active_refs = refs - closed_out_refs
+    deferred = set(deferred_refs) & active_refs
+    expected = active_refs - deferred
     scheduled = {task["operation_ref"] for task in tasks} & expected
     missing = expected - scheduled
     state = "unavailable" if not available else "partial" if missing else "complete"
     counts = {"state": state, "expected_count": len(expected), "scheduled_count": len(scheduled) if available else None,
               "missing_count": len(missing) if available else None, "skipped_count": 0, "deferred_count": len(deferred)}
-    for key, value in (("expected_operation_count", len(expected)), ("scheduled_operation_count", len(scheduled)),
-                       ("unplanned_operation_count", len(missing)), ("deferred_operation_count", len(deferred)),
+    active = len(active_refs)
+    for key, value in (("expected_operation_count", len(expected)),
+                       ("scheduled_operation_count", len(scheduled)),
+                       ("unplanned_operation_count", len(missing)),
+                       ("deferred_operation_count", len(deferred)),
                        ("changed_operation_count", 0), ("machine_change_count", 0)):
-        values[key] = metric_value(value if available else None, total=len(refs), unknown=0 if available else len(refs),
+        values[key] = metric_value(value if available else None, total=active, unknown=0 if available else active,
                                    state="complete" if available else "unavailable", member_unit="operation")
     spans = [task_intervals[task["row_ref"]] for task in tasks] if available and tasks else []
     span = (max(end for _, end in spans) - min(start for start, _ in spans)).total_seconds() / 3600.0 if spans else None
@@ -184,28 +241,44 @@ def project_official_core_metrics(tasks, operation_refs, deferred_refs, availabl
 
 
 def unavailable_operation_change_metrics(operation_refs):
-    """Operation-change metrics while the reference has no arrangement to compare (every saved candidate has one);
-    the SQL comparison counts the rest."""
-    reason = {"code": "reference_required", "message": "选择一个已产出候选作为比较基准。"}
-    return {key: metric_value(None, unknown=len(operation_refs), total=len(operation_refs), reason=reason, member_unit="operation")
+    """Operation-change metrics while the admission captured no official plan to compare against: each of
+    ``operation_refs`` is unknown."""
+    item = baseline_reason("no_admission_baseline")
+    return {key: metric_value(None, unknown=len(operation_refs), total=len(operation_refs), reason=item, member_unit="operation")
             for key in ("changed_operation_count", "machine_change_count")}
 
 
-def metric_delta(definition, selected, previous, *, work_scope_comparable=True):
+def metric_delta(definition, selected, previous, *, work_scope_comparable=True, delivery_comparable=True):
     if definition["source"] == "runtime_operation_effort":
         return preparation_delta(selected, previous)
     value, reference = selected["value"], previous.get("value")
     if definition["source"] == "archived_changeover_events":
-        same_coverage = selected.get("covered_operation_refs") == previous.get("covered_operation_refs")
+        same_base_coverage = selected.get("covered_operation_refs") == previous.get("covered_operation_refs")
     else:
-        same_coverage = (selected["total_count"] == previous.get("total_count")
-                         and selected.get("covered_batch_refs") == previous.get("covered_batch_refs")
-                         and selected.get("covered_resource_refs") == previous.get("covered_resource_refs"))
+        same_base_coverage = (selected["total_count"] == previous.get("total_count")
+                              and selected.get("covered_batch_refs") == previous.get("covered_batch_refs")
+                              and selected.get("closed_out_batch_refs", []) == previous.get("closed_out_batch_refs", [])
+                              and selected.get("covered_resource_refs") == previous.get("covered_resource_refs"))
+    same_coverage = same_base_coverage
     if definition["key"] in ("makespan_hours", "changeover_count"):
         same_coverage = same_coverage and work_scope_comparable
+    if definition["group"] == "delivery":
+        same_coverage = same_coverage and delivery_comparable
     state = "unavailable" if value is None or reference is None else "comparable" if same_coverage else "different_coverage"
     difference = value - reference if state == "comparable" else None
     improvement = definition["improvement"]
     direction = "neutral" if difference is None else "equal" if difference == 0 else "neutral" if improvement == "neutral" else (
         "better" if (difference < 0) == (improvement == "lower") else "worse")
-    return {"value": difference, "state": state, "direction": direction, "reference_value": reference, "selected_value": value}
+    result: Dict[str, Any] = {
+        "value": difference,
+        "state": state,
+        "direction": direction,
+        "reference_value": reference,
+        "selected_value": value,
+    }
+    if state == "different_coverage" and same_base_coverage:
+        if definition["group"] == "delivery" and not delivery_comparable:
+            result["reason"] = {"code": "delivery_basis_changed", "message": "交付依据或实绩时间不同"}
+        elif definition["key"] in ("makespan_hours", "changeover_count") and not work_scope_comparable:
+            result["reason"] = {"code": "work_scope_changed", "message": "比较的工序范围不同"}
+    return result

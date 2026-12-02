@@ -1,3 +1,6 @@
+// Factory-local wall-clock coordinates, deliberately independent of browser DST.
+// Date truncates below milliseconds; add the factory-local fractional seconds separately.
+const instant = value => value ? Date.parse(value.slice(0, 19) + 'Z') + Number(value.slice(19) || 0) * 1000 : NaN;
 const hitSize = 24, gap = 28;
 const itemRef = item => item.task ? item.task.task_ref || item.task.row_ref : item.segment.row_ref;
 function bounds(start, end, hasPoints) {
@@ -49,6 +52,6 @@ function paint(ctx, x, y, fill, edge, selected, lineWidth = selected ? 2 : 1) {
   ctx.moveTo(x, y - 7); ctx.lineTo(x + 7, y); ctx.lineTo(x, y + 7); ctx.lineTo(x - 7, y); ctx.closePath();
   ctx.fillStyle = fill; ctx.fill(); ctx.strokeStyle = edge; ctx.lineWidth = lineWidth; ctx.stroke(); ctx.restore();
 }
-const PointGanttModel = { bounds, prepareTracks, layoutTracks, visible, hit, paint };
-export { PointGanttModel, bounds, prepareTracks, layoutTracks, visible, hit, paint };
+const PointGanttModel = { instant, bounds, prepareTracks, layoutTracks, visible, hit, paint };
+export { PointGanttModel, instant, bounds, prepareTracks, layoutTracks, visible, hit, paint };
 export default PointGanttModel;

@@ -4,18 +4,24 @@ from core.models.enums import BATCH_STATUS_VALUES, READY_STATUS_VALUES
 from core.models.workbench_batch import SORTS, object_fields
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES, too_many_batches
+from core.shared.stored_dates import stored_date
 from core.shared.strict_parse import JS_SAFE_INT_MAX, is_exact_finite_number
 
+#: ``active_for_start_date`` 是排产开始日期（YYYY-MM-DD）：状态列筛选不含已完成时，已完工但完工晚于当天 0 点、
+#: 仍在当前正式计划里的批次还没结案，照常列入（见 workbench_batch_facts_repo 的阶段一筛选）。
 SCOPE_FIELDS = ("query", "status", "ready_status", "page", "size", "sort", "direction", "snapshot_ref", "column_filters",
-                "focus", "batch_ids")
+                "focus", "batch_ids", "active_for_start_date")
 
 
 def batch_scope(values):
     object_fields(values, SCOPE_FIELDS)
     scope = {"query": "", "status": None, "ready_status": None, "sort": "business_code", "direction": "asc",
-             "page": 1, "size": 20, "column_filters": {}, "focus": None, "batch_ids": None, **values}
+             "page": 1, "size": 20, "column_filters": {}, "focus": None, "batch_ids": None,
+             "active_for_start_date": None, **values}
     _validate_pagination(scope)
     _validate_selection(scope)
+    if scope["active_for_start_date"] is not None and stored_date(scope["active_for_start_date"]) is None:
+        raise WorkbenchCommandRejected("invalid_input", "排产开始日期不正确，批次范围没有读取。请重新选择计划开始日期。", 400)
     filters = object_fields(scope["column_filters"], SORTS)
     for items in filters.values():
         _validate_filter_values(items)

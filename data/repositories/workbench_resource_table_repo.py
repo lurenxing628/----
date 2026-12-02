@@ -2,12 +2,39 @@
 
 import json
 from collections import defaultdict
+from typing import Dict, Mapping, Optional, Tuple
 
 from .base_repo import BaseRepository
-from .workbench_resource_dependencies import DEPENDENCIES, report_reference_counts
+from .workbench_resource_dependencies import DEPENDENCIES, Dependency, report_reference_counts
 from .workbench_resource_state_repo import RESOURCE_KEYS
 
 _RESOURCE_TABLES = dict(RESOURCE_KEYS, supplier=("Suppliers", "supplier_id"))
+
+
+def _dependency(kind: str, table: str) -> Dependency:
+    return next(dependency for dependency in DEPENDENCIES[kind] if dependency.table == table)
+
+
+#: 资源读快照逐台、逐人数过的一类引用：修订里的键前缀和它在删除依赖里的那一类。
+#: 快照修订按它数全表，同一快照里的页面依赖计数直接取这份数。
+_SNAPSHOT_COUNTED: Dict[str, Tuple[str, Dependency]] = {
+    "machine": ("downtime:", _dependency("machine", "MachineDowntimes")),
+    "operator": ("calendar:", _dependency("operator", "OperatorCalendar")),
+}
+
+
+def select_resource_source_revisions(conn, keys: Tuple[str, ...], kind: str) -> Dict[str, int]:
+    prefix, counted = _SNAPSHOT_COUNTED[kind]
+    placeholders = ",".join("?" for _ in keys)
+    rows = conn.execute(
+        "SELECT source_key, revision FROM WorkbenchSourceRevisions WHERE source_key IN ("
+        + placeholders
+        + f") UNION ALL SELECT '{prefix}' || {counted.column}, COUNT(*) FROM {counted.table} GROUP BY {counted.column}",
+        keys,
+    ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
 _RELATION_TABLES = {
     "groups": ("WorkbenchMachineGroupMembers", ("machine_id",)),
     "operator_profiles": ("WorkbenchOperatorProfiles", ("operator_id",)),
@@ -25,11 +52,6 @@ _MEMBER_TABLES = {
 
 
 class WorkbenchResourceTableRepository(BaseRepository):
-    def identities(self, kinds=("op_type", "machine", "operator", "supplier", "machine_group", "shift_profile")):
-        marks = ",".join("?" for _ in kinds)
-        return self.fetchall("SELECT ref,kind,entity_key,revision,active FROM WorkbenchEntityRefs "
-                             f"WHERE active=1 AND kind IN ({marks}) ORDER BY kind,entity_key,ref", kinds)
-
     def identities_by_refs(self, refs):
         if not refs:
             return []
@@ -77,11 +99,21 @@ class WorkbenchResourceTableRepository(BaseRepository):
             result[row["name"]] = row["business_code"]
         return result
 
-    def assigned_counts(self, kind, codes):
-        """删除前的引用计数，唯一入口：按 ``DEPENDENCIES`` 的公开计数名，每条资源每类引用各一个数。"""
+    def assigned_counts(self, kind, codes, *, revisions: Optional[Mapping[str, int]] = None):
+        """删除前的引用计数，唯一入口：按 ``DEPENDENCIES`` 的公开计数名，每条资源每类引用各一个数。
+
+        ``revisions`` 是同一资源读快照已取的修订（``select_resource_source_revisions``）：快照已逐台、逐人数过的那类
+        引用直接取它，没有键就是 0 条。写命令不传，当次取数。"""
         result = {code: {dependency.name: 0 for dependency in DEPENDENCIES[kind]} for code in codes}
+        known = None
+        if revisions is not None and kind in _SNAPSHOT_COUNTED:
+            prefix, known = _SNAPSHOT_COUNTED[kind]
+            for code in result:
+                result[code][known.name] = revisions.get(prefix + code, 0)
         encoded = json.dumps(list(result))
         for dependency in DEPENDENCIES[kind]:
+            if dependency == known:
+                continue
             if dependency.table == "WorkbenchProductionReportRevisions":
                 for code, amount in report_reference_counts(self.conn, kind, dependency.column, encoded).items():
                     result[code][dependency.name] = amount

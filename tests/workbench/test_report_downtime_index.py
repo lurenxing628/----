@@ -1,7 +1,7 @@
 """Downtime reports keep touching windows, task multiplicity and source diagnostics."""
 
 import itertools
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -10,16 +10,20 @@ from core.models.workbench_report_catalog import ReportCatalogScope
 from core.services.capacity.plan_calendar_intervals import IntervalIndex
 from core.services.common.plan_query import SchedulePlanQueryService
 from core.services.report.downtime_impact import compute_downtime_impact
-from core.services.report.report_engine import ReportEngine
+from core.services.report.report_engine import ReportEngine, utilization_report
 from core.services.report.utilization import group_utilization_rows, utilization_from_groups
 from core.services.report.utilization_calendars import (
     _project_resources,
-    resource_calendars_for_ids,
     resource_ids_from_groups,
 )
-from core.services.workbench.report.catalog import catalog_workspace
+from core.services.workbench.report.catalog import (
+    CATALOG_COLUMNS,
+    catalog_export_cohort,
+    catalog_workspace,
+)
 from core.shared.degradation import DegradationCollector
 from core.shared.local_datetime import datetime_to_us
+from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests.workbench.execution_ledger_support import publish_official_plan
 
 
@@ -59,8 +63,9 @@ def test_interval_overlap_keeps_touching_windows_and_subsecond_boundaries():
 def test_downtime_report_keeps_raw_count_merge_diagnostics_and_overlapping_tasks():
     downtime = _downtime
 
-    def task(machine, start, end, source="internal"):
-        return {"machine_id": machine, "source": source, **_times(start, end)}
+    def task(machine, start, end):
+        """A positive-duration plan span as the downtime machine-span query returns it."""
+        return {"machine_id": machine, "start_us": _us(start), "end_us": _us(end)}
 
     day = "2026-10-17T"
     result = compute_downtime_impact(
@@ -73,7 +78,6 @@ def test_downtime_report_keeps_raw_count_merge_diagnostics_and_overlapping_tasks
                        task("M1", day + "08:00:00", day + "10:00:00"),
                        task("M1", day + "08:30:00", day + "09:30:00"),
                        task("M1", day + "10:00:00", day + "11:00:00"),
-                       task("M1", day + "08:00:00", day + "10:00:00", source="external"),
                        task("M2", day + "08:30:00", day + "09:30:00")],
         start_dt=datetime(2026, 10, 17, 7), end_dt_excl=datetime(2026, 10, 17, 12),
     )
@@ -99,19 +103,20 @@ def test_utilization_report_is_degraded_exactly_when_resource_capacity_cannot_be
         conn.execute("INSERT INTO Machines(machine_id,name) VALUES (?,?)", (machine, machine))
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)", (operator, operator))
         op_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source) "
-            "VALUES (?,'B1',?,'T1','turning','internal')", (f"OP{index:03d}", index + 1)).lastrowid
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "VALUES (?,'B1',?,'T1','turning','internal',0,0)", (f"OP{index:03d}", index + 1)).lastrowid
         rows.append({"op_id": op_id, "machine_id": machine, "operator_id": operator,
                      "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:00:00"})
     publish_official_plan(conn, 1, rows)
     engine = ReportEngine(conn)
-    resolution = SchedulePlanQueryService(conn).resolve_existing_plan(1)
+    repo = SchedulePlanQueryRepository(conn)
+    resolution = SchedulePlanQueryService(repo).resolve_existing_plan(repo.get_history_row(1))
 
-    day = engine.utilization(resolution, "2026-09-09", "2026-09-09")
+    day = utilization_report(engine.utilization_facts(resolution, date(2026, 9, 9), date(2026, 9, 9)))
     assert day["report_degraded"] is False
     assert all(row["capacity_hours"] is not None for row in day["machines"] + day["operators"])
 
-    window = engine.utilization(resolution, "2026-09-01", "2026-11-01")
+    window = utilization_report(engine.utilization_facts(resolution, date(2026, 9, 1), date(2026, 11, 1)))
     assert window["report_degraded"] is True
     assert len(window["machines"]) == len(window["operators"]) == 320
     assert all(row["capacity_hours"] is None for row in window["machines"] + window["operators"])
@@ -123,6 +128,7 @@ def test_downtime_overlap_clips_to_query_window_and_zero_duration_point_events_d
     end_dt_excl = datetime(2026, 10, 18, 0, 0)
 
     downtime_rows = [_downtime("M1", "2026-10-16T20:00:00", "2026-10-17T04:00:00")]
+    # 停机对照与利用率查询都在 SQL 层排除了外协与零时长点事件，这里只收到正时长本厂工序。
     schedule_rows = [
         {
             "op_id": 1,
@@ -131,16 +137,6 @@ def test_downtime_overlap_clips_to_query_window_and_zero_duration_point_events_d
             "operator_id": "OP1",
             "operator_name": "OP1",
             **_times("2026-10-16T22:00:00", "2026-10-17T02:00:00"),
-            "source": "internal",
-        },
-        {
-            "op_id": 2,
-            "machine_id": "M1",
-            "machine_name": "M1",
-            "operator_id": "OP1",
-            "operator_name": "OP1",
-            **_times("2026-10-17T01:00:00", "2026-10-17T01:00:00"),
-            "source": "internal",
         },
     ]
 
@@ -197,18 +193,17 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
     schedule_rows = [
         {
             "op_id": 1,
-            "machine_id": " M1 ",
+            "machine_id": "M 1",
             "machine_name": "设备一",
-            "operator_id": " OP1 ",
+            "operator_id": "OP 1",
             "operator_name": "人员一",
             **_times("2026-10-17T08:00:00", "2026-10-17T10:00:00"),
-            "source": "internal",
         },
     ]
-    downtime_rows = [_downtime(" M1 ", "2026-10-17T09:00:00", "2026-10-17T11:00:00", "设备一")]
+    downtime_rows = [_downtime("M 1", "2026-10-17T09:00:00", "2026-10-17T11:00:00", "设备一")]
     groups = group_utilization_rows(schedule_rows, start_dt, end_dt_excl)
     ids = resource_ids_from_groups(groups)
-    assert ids == {"machine": [" M1 "], "operator": [" OP1 "]}
+    assert ids == {"machine": ["M 1"], "operator": ["OP 1"]}
 
     facts = {
         "defaults": (),
@@ -225,7 +220,7 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
         ],
         "personal": [
             {
-                "operator_id": " OP1 ",
+                "operator_id": "OP 1",
                 "date": "2026-10-17",
                 "day_type": "workday",
                 "periods_json": '[{"start":"08:00","end":"14:00","day_offset":0}]',
@@ -238,8 +233,8 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
         "profiles": [],
         "shift_profiles": [],
         "patterns": [],
-        "machines": [{"machine_id": " M1 ", "status": "active"}],
-        "operators": [{"operator_id": " OP1 ", "status": "active"}],
+        "machines": [{"machine_id": "M 1", "status": "active"}],
+        "operators": [{"operator_id": "OP 1", "status": "active"}],
         "downtimes": [],
     }
     calendars = _project_resources(
@@ -257,9 +252,9 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
         calendars=calendars,
         degradation_collector=collector,
     )
-    assert [row["machine_id"] for row in machines] == [" M1 "]
+    assert [row["machine_id"] for row in machines] == ["M 1"]
     assert machines[0]["capacity_hours"] == 8.0
-    assert [row["operator_id"] for row in operators] == [" OP1 "]
+    assert [row["operator_id"] for row in operators] == ["OP 1"]
     assert operators[0]["capacity_hours"] == 6.0
 
     impact = compute_downtime_impact(
@@ -270,7 +265,7 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
     )
     assert impact == [
         {
-            "machine_id": " M1 ",
+            "machine_id": "M 1",
             "machine_name": "设备一",
             "downtime_hours": 2.0,
             "downtime_count": 1,
@@ -284,50 +279,72 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
 def test_resource_calendars_only_project_resources_occupying_the_report_window(schema_conn):
     conn = schema_conn
     conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','turning')")
-    conn.execute("INSERT INTO Machines(machine_id,name,status) VALUES ('M1','lathe','active')")
-    conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T1')")
-    conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES ('OP1','operator','active')")
-    conn.commit()
-    start_dt, end_dt_excl = datetime(2026, 10, 1), datetime(2026, 11, 1)
+    conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','part')")
+    conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B1','P1',1)")
+    rows, sequence = [], itertools.count(1)
 
-    op_ids = itertools.count(1)
+    def row(machine, start, end):
+        operator = machine.replace("M", "OP", 1)
+        conn.execute("INSERT INTO Machines(machine_id,name) VALUES (?,?)", (machine, machine))
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)", (operator, operator))
+        seq = next(sequence)
+        op_id = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "VALUES (?,'B1',?,'T1','turning','internal',0,0)", (f"OP{seq:04d}", seq)).lastrowid
+        rows.append({"op_id": op_id, "machine_id": machine, "operator_id": operator,
+                     "start_time": start, "end_time": end})
 
-    def row(key, start, end, source="internal"):
-        return {"op_id": next(op_ids), "machine_id": key, "machine_name": key, "operator_id": key.replace("M", "OP"), "operator_name": key,
-                "source": source, **_times(start, end)}
-
-    schedule_rows = [row("M1", "2026-10-17T08:00:00", "2026-10-17T10:00:00"),
-                     row("M-OUTSIDE", "2026-11-03T08:00:00", "2026-11-03T10:00:00"),
-                     row("M-EXTERNAL", "2026-10-17T08:00:00", "2026-10-17T10:00:00", source="external")]
-    # 700 个点事件各带一台设备一个人：若也投影日历，32 天 ×(1+1400) 个单元格会超过 40000 的预算。
-    schedule_rows += [row(f"M-POINT-{index}", "2026-10-17T08:00:00", "2026-10-17T08:00:00") for index in range(700)]
-    # 与报表引擎同一条链路：一次分组同时决定日历投影范围和占用率。
-    collector = DegradationCollector()
-    groups = group_utilization_rows(schedule_rows, start_dt, end_dt_excl)
-    calendars = resource_calendars_for_ids(conn, resource_ids_from_groups(groups), start_dt, end_dt_excl)
+    row("M1", "2026-10-17T08:00:00", "2026-10-17T10:00:00")
+    row("M-OUTSIDE", "2026-11-03T08:00:00", "2026-11-03T10:00:00")
+    # 700 个点事件各带一台设备一个人，另加一道窗口内正时长外协工序：均在 SQL 层被排除，不读出也不投影日历。
+    for index in range(700):
+        row(f"M-POINT-{index}", "2026-10-17T08:00:00", "2026-10-17T08:00:00")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','Supplier 1',2)")
+    ext_seq = next(sequence)
+    ext_op_id = conn.execute(
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
+        "VALUES (?,'B1',?,'T1','turning','external','S1',2)",
+        (f"OP{ext_seq:04d}", ext_seq),
+    ).lastrowid
+    rows.append({"op_id": ext_op_id, "machine_id": None, "operator_id": None, "supplier_id": "S1",
+                 "start_time": "2026-10-17T08:00:00", "end_time": "2026-10-19T08:00:00"})
+    publish_official_plan(conn, 1, rows)
+    # 走报表引擎的真实入口：读事务内按统计窗口里真正占用时间的资源读日历，读事务外再分组算占用率。
+    repo = SchedulePlanQueryRepository(conn)
+    resolution = SchedulePlanQueryService(repo).resolve_existing_plan(repo.get_history_row(1))
+    facts = ReportEngine(conn).utilization_facts(resolution, date(2026, 10, 1), date(2026, 10, 31))
+    assert len(facts["schedule_rows"]) == 1
+    assert facts["schedule_rows"][0]["machine_id"] == "M1"
+    calendars = facts["calendar_facts"].project()
     assert set(calendars) == {("machine", "M1"), ("operator", "OP1")}
     assert all(item["state"] == "available" for item in calendars.values())
-    machines, operators = utilization_from_groups(groups, start_dt=start_dt, end_dt_excl=end_dt_excl,
-                                                  calendars=calendars, degradation_collector=collector)
-    assert [item["machine_id"] for item in machines] == ["M1"] and [item["operator_id"] for item in operators] == ["OP1"]
-    assert machines[0]["capacity_hours"] is not None and operators[0]["capacity_hours"] is not None
+    report = utilization_report(facts)
+    assert report["report_degraded"] is False
+    assert [item["machine_id"] for item in report["machines"]] == ["M1"]
+    assert [item["operator_id"] for item in report["operators"]] == ["OP1"]
+    assert report["machines"][0]["capacity_hours"] is not None and report["operators"][0]["capacity_hours"] is not None
 
 
 def test_catalog_search_matches_rows_only_reachable_through_zero_values():
-    def machine(key, name, hours, count):
-        return {"machine_id": key, "machine_name": name, "downtime_hours": hours, "downtime_count": count,
-                "schedule_overlap_hours": hours, "schedule_overlap_count": count}
-
-    facts = {"scope": ReportCatalogScope("downtime", query="0"), "plan": {}, "identities": {
-                 "machine": {"M-IDLE": {"ref": "a" * 48}, "M-BUSY": {"ref": "b" * 48}}},
-             "report": {"machines": [machine("M-IDLE", "idle", 0.0, 0), machine("M-BUSY", "busy", 1.5, 2)], "operators": []}}
-    data, ordered, selected = catalog_workspace(facts, ReportPage(sort="resource_label"), as_of=datetime(2026, 10, 17))
+    day = "2026-10-17T"
+    # M-IDLE 停机 1.5 小时、没有计划工序：只有“计划重叠 0.0 小时 / 0 次”里带 0；M-BUSY 每一格都不带 0。
+    raw = {"downtime_rows": [_downtime("M-IDLE", day + "08:00:00", day + "09:30:00", "idle"),
+                             _downtime("M-BUSY", day + "08:00:00", day + "09:00:00", "busy"),
+                             _downtime("M-BUSY", day + "09:00:00", day + "09:30:00", "busy")],
+           "schedule_rows": [{"machine_id": "M-BUSY", **_times(day + "08:00:00", day + "09:30:00")}],
+           "start_dt": datetime(2026, 10, 17), "end_dt_excl": datetime(2026, 10, 18)}
+    facts = {"scope": ReportCatalogScope("downtime", query="0"), "plan": {}, "raw": raw,
+             "identities": {"machine": {"M-IDLE": "a" * 48, "M-BUSY": "b" * 48}}}
+    page = ReportPage(1, 20, "resource_label", "asc", tuple(key for key, _ in CATALOG_COLUMNS["downtime"]))
+    data = catalog_workspace(facts, page, as_of=datetime(2026, 10, 17))
     assert [row["resource_label"] for row in data["rows"]] == ["idle"]
-    assert selected == []
-    _, _, selected = catalog_workspace(
-        facts, ReportPage(sort="resource_label"), as_of=datetime(2026, 10, 17), include_sources=True
+    export_meta, ordered, selected, decision = catalog_export_cohort(
+        facts, page, as_of=datetime(2026, 10, 17), include_sources=True
     )
+    assert "rows" not in export_meta and "page" not in export_meta
+    assert [row["resource_label"] for row in ordered] == ["idle"]
     assert [row["machine_id"] for row in selected] == ["M-IDLE"]
+    assert decision is not None and decision.estimated_rows == 1
 
 
 def test_global_calendar_is_built_lazily_zero_times_for_overridden_operators_and_once_when_shared(monkeypatch):
@@ -486,8 +503,8 @@ def test_global_calendar_is_built_lazily_zero_times_for_overridden_operators_and
                 {"kind": "machine", "ref": m_missing_ref, "saved_id": "M-GONE"},
                 {"kind": "operator", "ref": o_missing_ref, "saved_id": "OP-GONE"},
             ],
-            "2026-10-17T00:00:00",
-            "2026-10-18T00:00:00",
+            datetime(2026, 10, 17),
+            datetime(2026, 10, 18),
         )
     )
     assert calls == []

@@ -1,12 +1,16 @@
 """Real Flask resource creation, update, stale-context rejection, replay and deletion."""
 
+import sqlite3
+from contextlib import closing
+from datetime import datetime
+
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.services.workbench.facts.table_columns import sql_order
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
-from core.services.workbench.resource.table_states import resource_table_states
+from core.shared.local_datetime import datetime_to_us
 from core.shared.strict_json import canonical_json
 from data.repositories.workbench_resource_metrics_repo import WorkbenchResourceMetricsRepository
 from data.repositories.workbench_resource_query_repo import WorkbenchResourceQueryRepository
@@ -53,14 +57,29 @@ def _command(client, kind, ref, action, payload, *, context=None, key="resource-
                        json={"request_key": key, "write_token": context["write_token"], "input": payload})
 
 
+#: 只给编号和名称新增的工种、设备、人员，其余列落库为表结构声明的默认值。
+_CREATED_ROWS = {
+    "op_type": ("SELECT name, category, default_hours, remark FROM OpTypes WHERE op_type_id='ROW'",
+                ("Name-ROW", "internal", None, None)),
+    "machine": ("SELECT name, category, status, remark, team_id FROM Machines WHERE machine_id='ROW'",
+                ("Name-ROW", None, "active", None, None)),
+    "operator": ("SELECT name, status, remark, team_id FROM Operators WHERE operator_id='ROW'",
+                 ("Name-ROW", "active", None, None)),
+}
+
+
 @pytest.mark.parametrize('kind', ['op_type', 'machine', 'operator', 'supplier', 'machine_group', 'shift_profile'])
-def test_update_delete_and_replay_are_real_for_each_kind(app_client, kind):
+def test_update_delete_and_replay_are_real_for_each_kind(app_client, db_path, kind):
     fields = {"default_days": 3} if kind == "supplier" else {}
     if kind == "shift_profile":
         fields = {"anchor_date": "2026-09-09", "cycle_days": 1,
                   "pattern": [{"day_offset": 0, "is_rest": False,
                                "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}]}]}
     ref, create = _create(app_client, kind, "ROW", fields=fields)
+    if kind in _CREATED_ROWS:
+        sql, expected = _CREATED_ROWS[kind]
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute(sql).fetchone() == expected
     before = _detail(app_client, kind, ref)
     changed = _command(app_client, kind, ref, "update", {"label": "Changed"}, context=before["write_context"], key="resource-update-000001")
     assert changed.status_code == 200 and changed.get_json()["result"] == "committed"
@@ -75,6 +94,20 @@ def test_update_delete_and_replay_are_real_for_each_kind(app_client, kind):
     malformed = app_client.get(BASE + kind + "/" + "z" * 48)
     assert malformed.status_code == 404 and malformed.get_json()["error"]["code"] == "entity_not_found"
     assert "已失效" in malformed.get_json()["error"]["message"]
+
+
+def test_operator_calendar_month_offers_single_day_actions_and_range_preview_offers_range_clear(app_client):
+    # 范围清除只认范围预检签发的令牌：月读不再声称有这项能力。
+    ref, _ = _create(app_client, "operator", "CAL-OP")
+    month = app_client.get(BASE + "operator/" + ref + "/calendar/month", query_string={"year": 2026, "month": 10})
+    assert month.status_code == 200, month.get_json()
+    assert month.get_json()["data"]["write_context"]["capabilities"] == {
+        "operator.calendar_delete": True, "operator.calendar_upsert": True}
+    preview = app_client.post(BASE + "operator/" + ref + "/calendar/range-preview",
+                              json={"input": {"start_date": "2026-10-01", "end_date": "2026-10-07"}})
+    assert preview.status_code == 200, preview.get_json()
+    context = preview.get_json()["data"]["write_context"]
+    assert context["capabilities"] == {"operator.calendar_range_clear": True} and context["write_token"]
 
 
 def test_supplier_default_days_writes_admit_the_external_days_range(app_client):
@@ -159,6 +192,19 @@ def test_shift_profile_pattern_stores_only_periods_and_adjacent_rest_breaks_over
     ref, _ = _create(app_client, "shift_profile", "ROT", fields={"anchor_date": "2026-09-09", "cycle_days": 3, "pattern": pattern})
     assert _detail(app_client, "shift_profile", ref)["fields"]["pattern"] == pattern
 
+    # 相邻两日多段交错但半开区间无交集（第 0 日 22:00-23:00 + 次日 03:00-04:00，第 1 日 00:00-02:00）必须放行，不按首尾包络误拒
+    interleaved = [
+        {"day_offset": 0, "is_rest": False, "periods": [
+            {"start": "22:00", "end": "23:00", "day_offset": 0},
+            {"start": "03:00", "end": "04:00", "day_offset": 1},
+        ]},
+        {"day_offset": 1, "is_rest": False, "periods": [
+            {"start": "00:00", "end": "02:00", "day_offset": 0},
+        ]},
+    ]
+    ref2, _ = _create(app_client, "shift_profile", "ROT2", fields={"anchor_date": "2026-09-09", "cycle_days": 2, "pattern": interleaved})
+    assert _detail(app_client, "shift_profile", ref2)["fields"]["pattern"] == interleaved
+
 
 def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_states(resource_conn, monkeypatch):
     conn = resource_conn
@@ -169,6 +215,12 @@ def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_stat
     insert_row(conn, "Suppliers", {"supplier_id": "S2", "name": "second supplier", "default_days": 2.0})
     conn.executemany("INSERT INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES (?, 'EXT')", [("S1",), ("S2",)])
     conn.execute("UPDATE Machines SET name='车床AlPhA' WHERE machine_id IN ('M1','M2')")
+    # 每类首页那一条（M3、O2）各有一条停机和个人日历，页面依赖计数不是 0。
+    conn.execute("INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail) "
+                 "VALUES ('M3','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','Maintenance')",
+                 (datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))))
+    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
+                 "VALUES ('O2','2026-09-09','holiday',1,'no','no',NULL,'[]')")
     conn.commit()
     group, shift = create_catalog(conn, "machine_group"), create_catalog(conn, "shift_profile")
     op_type = identity_for(conn, "op_type")
@@ -186,9 +238,9 @@ def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_stat
     page_relations = WorkbenchResourceTableRepository.page_relations
     member_counts = WorkbenchResourceTableRepository.member_counts
 
-    def read_counts(repo, kind, codes):
+    def read_counts(repo, kind, codes, **options):
         counts.append((kind, tuple(codes)))
-        return assigned_counts(repo, kind, codes)
+        return assigned_counts(repo, kind, codes, **options)
 
     def read_relations(repo, kind, codes):
         relations.append((kind, tuple(codes)))
@@ -215,15 +267,25 @@ def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_stat
                 scoped.setattr(WorkbenchResourceTableRepository, "assigned_counts", read_counts)
                 scoped.setattr(WorkbenchResourceTableRepository, "page_relations", read_relations)
                 scoped.setattr(WorkbenchResourceTableRepository, "member_counts", read_members)
-                records, page = scope.page(query)
+                statements = []
+                conn.set_trace_callback(statements.append)
+                try:
+                    records, page = scope.page(query)
+                finally:
+                    conn.set_trace_callback(None)
                 codes = tuple(row["business_code"] for row in rows)
                 assert len(codes) == 1
                 assert records == expected
+                # 停机、个人日历条数在读快照修订里已逐台、逐人数过，页面状态直接复用，不按页再数。
+                assert not any("FROM MachineDowntimes" in sql or "FROM OperatorCalendar" in sql for sql in statements)
+                if kind in ("machine", "operator"):
+                    counted = "MachineDowntimes.machine_id" if kind == "machine" else "OperatorCalendar.operator_id"
+                    assert records[0].state["dependencies"][counted] == 1
                 assert page["total"] == total
                 assert page["number"] == query.number and page["size"] == query.size
                 assert page["sort"] == [{"field": query.sort, "direction": query.direction}]
                 assert scope.state_fingerprint() == fingerprint
-                assert scope.table_identities is None
+                assert not hasattr(scope, "table_identities")
                 # 依赖计数只有 assigned_counts 一个入口，工种也走它。
                 if kind in ("machine", "operator", "supplier", "op_type"):
                     assert counts == [(kind, codes)]
@@ -239,9 +301,6 @@ def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_stat
                     assert set(records[0].state["supplier"]["counts"]) == {
                         "part_operations", "batch_operations", "external_groups"
                     }
-                if kind != "op_type":
-                    states = resource_table_states(scope.table_facts(), kind, codes)
-                    assert {record.identity.entity_key: record.state for record in records} == states
                 if kind == "machine":
                     advanced, _ = scope.page(ResourcePageRequest(kind, query="车床alpha", sort="group_ref", direction="desc"))
                     assert [record.identity.entity_key for record in advanced] == ["M1", "M2"]
@@ -337,44 +396,135 @@ def test_resource_bulk_delete_prepares_one_current_set_and_keeps_rejected_select
     assert conn.execute("SELECT COUNT(*) FROM Machines WHERE machine_id IN ('DELETE-ONE','DELETE-TWO')").fetchone()[0] == 0
 
 
-def test_downtime_writes_reject_reversed_windows_and_check_overlap_only_when_the_window_changes(resource_conn):
-    from core.infrastructure.transaction import TransactionManager
-    from core.models.workbench_downtime import normalize_downtime
-    from core.services.workbench.resource.downtimes import WorkbenchDowntimeService
+def test_downtime_writes_reject_reversed_windows_and_check_overlap_only_when_the_window_changes(app_client, db_path):
+    from datetime import datetime
 
-    conn = resource_conn
-    service = WorkbenchDowntimeService(conn)
-    machine = identity_for(conn, "machine", "M1")
-    assert machine is not None
+    from core.shared.local_datetime import datetime_to_us
 
-    def window(start, end, reason="maintenance", detail=None, **ref):
-        action = "update" if ref else "create"
-        return normalize_downtime(action, {**ref, "start_time": start, "end_time": end, "reason_code": reason, "reason_detail": detail})
+    ref, _ = _create(app_client, "machine", "M-DT")
+    dt_base = BASE + "machine/" + ref + "/downtimes"
 
-    def apply(action, payload):
-        with TransactionManager(conn).transaction():
-            return service.apply_normalized(machine.ref, action, payload, service.snapshot(machine.ref))
+    def read_downtimes():
+        res = app_client.get(dt_base)
+        assert res.status_code == 200, res.get_json()
+        return res.get_json()["data"]
 
-    with pytest.raises(WorkbenchCommandRejected, match="停机结束必须晚于开始"):
-        window("2026-10-01 16:00", "2026-10-01 15:00")
-    stored = {"machine_id": "M1", "scope_type": "machine", "scope_value": "M1", "status": "active"}
-    target_id = service.repo.create({**window("2026-10-14 08:00", "2026-10-14 10:00", detail="原说明"), **stored})
-    # 两条有效停机历史上重叠（并发写入），只改说明时不受这条已有重叠影响。
-    service.repo.create({**window("2026-10-14 09:00:00", "2026-10-14 11:00:00", "breakdown", "历史重叠"), **stored})
-    conn.commit()
-    target_ref = service.facts.ref_for_id(target_id)
-    # 展示文本由微秒生成；同设备的停机按起止排序（夹具里还有一条 2026-09-12 已取消的旧记录）。
-    assert [(row["start_time"], row["end_time"], row["status"]) for row in service.snapshot(machine.ref)["rows"]] == [
-        ("2026-09-12 22:00:00", "2026-09-13 07:00:00", "cancelled"),
-        ("2026-10-14 08:00:00", "2026-10-14 10:00:00", "active"), ("2026-10-14 09:00:00", "2026-10-14 11:00:00", "active")]
-    unchanged_window = window("2026-10-14 08:00:00", "2026-10-14 10:00:00", detail="仅改说明", downtime_ref=target_ref)
-    assert apply("update", unchanged_window).result == "committed"
-    with pytest.raises(WorkbenchCommandRejected, match="重叠"):
-        apply("update", window("2026-10-14 07:00", "2026-10-14 09:30", downtime_ref=target_ref))
-    created = window("2026-10-14 11:00", "2026-10-14 12:00")
-    assert apply("create", created).result == "committed"
-    assert tuple(conn.execute("SELECT start_time, end_time, start_us, end_us FROM MachineDowntimes ORDER BY id DESC LIMIT 1").fetchone()) == (
-        "2026-10-14 11:00:00", "2026-10-14 12:00:00", created["start_us"], created["end_us"])
+    def post_downtime(action, payload, *, key):
+        token = read_downtimes()["write_context"]["write_token"]
+        return app_client.post(
+            dt_base + "/" + action,
+            json={"request_key": key, "write_token": token, "input": payload},
+        )
+
+    reversed_res = post_downtime(
+        "create",
+        {
+            "start_time": "2026-10-01T16:00:00",
+            "end_time": "2026-10-01T15:00:00",
+            "reason_code": "maintenance",
+            "reason_detail": None,
+        },
+        key="downtime-cmd-reversed-001",
+    )
+    assert reversed_res.status_code == 422
+    assert "停机结束必须晚于开始" in reversed_res.get_json()["error"]["message"]
+
+    for idx, bad_time in enumerate(
+        ("2026-10-01 16:00:00", "2026-10-01T16:00", "2026-10-01T16:00:00.000000", "2026-10-01T16:00:00.5"), 1
+    ):
+        bad_res = post_downtime(
+            "create",
+            {
+                "start_time": bad_time,
+                "end_time": "2026-10-01T17:00:00",
+                "reason_code": "maintenance",
+                "reason_detail": None,
+            },
+            key=f"downtime-cmd-badtime-{idx:03d}",
+        )
+        assert bad_res.status_code == 422 and bad_res.get_json()["error"]["code"] == "invalid_input"
+
+    first_res = post_downtime(
+        "create",
+        {
+            "start_time": "2026-10-14T08:00:00",
+            "end_time": "2026-10-14T10:00:00",
+            "reason_code": "maintenance",
+            "reason_detail": "原说明",
+        },
+        key="downtime-cmd-create-0001",
+    )
+    assert first_res.status_code == 200 and first_res.get_json()["result"] == "committed"
+    target_ref = read_downtimes()["rows"][0]["ref"]
+
+    # 公开写入口拒绝与活跃停机重叠的新增请求。
+    overlap_create = post_downtime(
+        "create",
+        {
+            "start_time": "2026-10-14T09:00:00",
+            "end_time": "2026-10-14T11:00:00",
+            "reason_code": "breakdown",
+            "reason_detail": "重叠停机",
+        },
+        key="downtime-cmd-overlap-001",
+    )
+    assert overlap_create.status_code == 409
+    assert "重叠" in overlap_create.get_json()["error"]["message"]
+
+    # 新增合法非重叠亚秒停机，验证原值与微秒落库及展示排序。
+    subsec_res = post_downtime(
+        "create",
+        {
+            "start_time": "2026-10-14T11:00:00.123456",
+            "end_time": "2026-10-14T12:00:00.654321",
+            "reason_code": "maintenance",
+            "reason_detail": "亚秒停机",
+        },
+        key="downtime-cmd-subsec-0001",
+    )
+    assert subsec_res.status_code == 200 and subsec_res.get_json()["result"] == "committed"
+
+    # 合法状态下保持窗口不变、仅修改备注正常提交；把窗口改到与另一条活跃停机重叠则拒绝。
+    remark_only = post_downtime(
+        "update",
+        {
+            "downtime_ref": target_ref,
+            "start_time": "2026-10-14T08:00:00",
+            "end_time": "2026-10-14T10:00:00",
+            "reason_code": "maintenance",
+            "reason_detail": "仅改说明",
+        },
+        key="downtime-cmd-remark-0001",
+    )
+    assert remark_only.status_code == 200 and remark_only.get_json()["result"] == "committed"
+    rows = read_downtimes()["rows"]
+    assert [(row["start_time"], row["end_time"], row["reason_detail"]) for row in rows] == [
+        ("2026-10-14 08:00:00", "2026-10-14 10:00:00", "仅改说明"),
+        ("2026-10-14 11:00:00.123456", "2026-10-14 12:00:00.654321", "亚秒停机"),
+    ]
+
+    overlap_update = post_downtime(
+        "update",
+        {
+            "downtime_ref": target_ref,
+            "start_time": "2026-10-14T08:00:00",
+            "end_time": "2026-10-14T11:30:00",
+            "reason_code": "maintenance",
+            "reason_detail": "扩窗重叠",
+        },
+        key="downtime-cmd-updovl-0001",
+    )
+    assert overlap_update.status_code == 409
+    assert "重叠" in overlap_update.get_json()["error"]["message"]
+
+    expected_start_us = datetime_to_us(datetime(2026, 10, 14, 11, 0, 0, 123456))
+    expected_end_us = datetime_to_us(datetime(2026, 10, 14, 12, 0, 0, 654321))
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert tuple(
+            conn.execute(
+                "SELECT start_time, end_time, start_us, end_us FROM MachineDowntimes WHERE machine_id='M-DT' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        ) == ("2026-10-14 11:00:00.123456", "2026-10-14 12:00:00.654321", expected_start_us, expected_end_us)
 
 
 @pytest.mark.parametrize(
@@ -393,7 +543,7 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
     target = identity_for(conn, kind, code)
     assert target is not None
 
-    op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' LIMIT 1").fetchone()[0]
+    op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs LIMIT 1").fetchone()[0]
     task_row = conn.execute(
         "SELECT s.task_ref, h.plan_ref FROM Schedule s JOIN ScheduleHistory h ON h.version = s.version LIMIT 1"
     ).fetchone()
@@ -422,10 +572,11 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
             VALUES (?, ?, 'execution.report_create', ?, '{}', '{}')""",
             (req_create, ("1" if kind == "machine" else "2") * 32, op_ref),
         )
-        report_repo.append(
-            {
+        report_repo.append_many(
+            [{
                 "report_ref": report_ref,
                 "report_no": f"BG-{kind.upper()}-001",
+                "report_no_generated": False,
                 "operation_ref": op_ref,
                 "recorded_against_task_ref": task_row["task_ref"],
                 "recorded_against_plan_ref": task_row["plan_ref"],
@@ -440,7 +591,7 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
                 "local_operator": "admin",
                 "declared_operator": "admin",
                 "revision_at": "2026-10-01T10:00:00",
-            },
+            }],
             request_key=req_create,
         )
 
@@ -486,6 +637,7 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
                 "declared_operator": "admin",
                 "recorded_at": "2026-10-01T11:00:00",
             },
+            operation_ref=op_ref,
             request_key=req_void,
         )
 
@@ -634,7 +786,7 @@ def test_plain_non_op_type_pages_push_down_scalar_counts_without_facts_or_toolba
             with reader.read_snapshot() as scope:
                 records, page = scope.page(req)
         assert len(records) <= 1
-        assert page["metrics"]["scope"] == "filtered" and page["metrics"]["issues"] == []
+        assert page["metrics"]["scope"] == "filtered" and "issues" not in page["metrics"]
         assert page["metrics"]["counts"] == expected_counts and page["total"] == expected_counts["total"]
         if req == ResourcePageRequest(kind, size=1):
             unfiltered_counts[kind] = page["metrics"]["counts"]
@@ -749,3 +901,54 @@ def test_number_cells_sort_by_value_but_filter_and_count_by_unit(app_client):
     assert data["row_count"] == 4
     assert [(option["label"], option["count"]) for option in data["options"]] == [
         ("0 kg", 1), ("7 kg", 1), ("240 kg", 1), ("240 件", 1)]
+
+
+def test_column_filtered_operator_page_and_multi_skill_machine_metrics_stay_bounded_and_exact(resource_conn):
+    """R3-OD-8 & R3-OD-17b：列筛选人员分页直接复用强关联身份且不拉全表身份/全表 OperatorMachine；单技能人员在多工种设备上仅计入本人具备的工种。"""
+    from core.services.workbench.facts.table_cells import text_cell
+    from core.services.workbench.resource.metrics import WorkbenchResourceMetricsService
+
+    conn = resource_conn
+    insert_row(conn, "OpTypes", {"op_type_id": "OT-MILL", "name": "铣削", "category": "internal"})
+    insert_row(conn, "MachineOpTypes", {"machine_id": "M1", "op_type_id": "OT-MILL"})
+    insert_row(conn, "Operators", {"operator_id": "O-TURN-ONLY", "name": "仅车削工", "status": "active"})
+    conn.execute(
+        "INSERT INTO WorkbenchOperatorProfiles(operator_id, shift_profile_id, skills_declared, inactive_reason) "
+        "VALUES ('O-TURN-ONLY', NULL, 1, NULL)"
+    )
+    insert_row(conn, "OperatorSkill", {"operator_id": "O-TURN-ONLY", "op_type_id": "OT1"})
+    insert_row(conn, "OperatorMachine", {"operator_id": "O-TURN-ONLY", "machine_id": "M1", "skill_level": "normal", "is_primary": "no"})
+    conn.execute("UPDATE Machines SET status='active' WHERE machine_id='M1'")
+    conn.commit()
+
+    metrics = WorkbenchResourceMetricsService(conn)
+    assert metrics.availability("OT1")["operators"] >= 1
+    assert "O-TURN-ONLY" in metrics.available_operators["OT1"]
+    assert "O-TURN-ONLY" not in metrics.available_operators["OT-MILL"]
+    # 未声明技能（skills_declared=0）的在岗人员被授权在 M1 上时，两个工种均计入可用人员。
+    insert_row(conn, "Operators", {"operator_id": "O-UNDECL", "name": "未声明全能工", "status": "active"})
+    insert_row(conn, "OperatorMachine", {"operator_id": "O-UNDECL", "machine_id": "M1", "skill_level": "normal", "is_primary": "no"})
+    conn.commit()
+    metrics_with_undeclared = WorkbenchResourceMetricsService(conn)
+    metrics_with_undeclared.availability("OT1")
+    assert "O-UNDECL" in metrics_with_undeclared.available_operators["OT1"]
+    assert "O-UNDECL" in metrics_with_undeclared.available_operators["OT-MILL"]
+    assert "O-TURN-ONLY" not in metrics_with_undeclared.available_operators["OT-MILL"]
+
+    reader = WorkbenchResourceQueryService(conn, "operator")
+    traced_sql = []
+    conn.set_trace_callback(traced_sql.append)
+    try:
+        with reader.read_snapshot() as scope:
+            col_query = ResourcePageRequest(
+                "operator",
+                column_filters={"label": {"mode": "include", "values": [text_cell("仅车削工").key]}},
+            )
+            records, page = scope.page(col_query)
+    finally:
+        conn.set_trace_callback(None)
+    assert page["total"] == 1 and [r.identity.entity_key for r in records] == ["O-TURN-ONLY"]
+    assert not any("WHERE active=1 AND kind IN (" in sql for sql in traced_sql), traced_sql
+    om_queries = [sql for sql in traced_sql if "OperatorMachine" in sql]
+    assert om_queries and all("WHERE" in sql.upper() for sql in om_queries), om_queries
+

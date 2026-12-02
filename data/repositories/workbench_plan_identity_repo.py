@@ -1,100 +1,59 @@
-"""SELECT-only permanent refs. Caller owns the connection and read snapshot.
+"""SELECT-only permanent plan and operation ref lookups in the caller's read snapshot.
 
-These locators identify stored objects, not complete/executable plans. Continue
-using the existing plan catalog/identity service for completeness and capability.
-No missing mapping is repaired, no stale ref is rebound, and no latest fallback
-exists. Bulk methods are all-or-error via single json_each(?) queries.
+``fetch_plan_version`` and ``fetch_plan_history_row`` resolve one ``ScheduleHistory`` plan ref
+(raising ``reference_not_found`` when absent); ``fetch_plan_versions`` maps non-empty FK-backed
+plan refs to versions in one ``json_each(?)`` query; ``operation_refs_by_ids`` resolves active
+``WorkbenchPlanSourceRefs`` for ``BatchOperations`` ids in one ``json_each(?)`` query.
+No missing mapping is repaired, no stale ref is rebound, and no latest fallback exists.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Iterable, NoReturn
+from typing import Any, Dict, Iterable, NoReturn, Sequence
 
-from core.models.schedule_plan_role import ROLE_ADOPTED, VALID_PLAN_ROLES
-from core.models.workbench_plan_reference import (
-    WorkbenchPlanLocator,
-    WorkbenchPlanReferenceError,
-)
-from core.shared.refs import is_ref
-from core.shared.strict_parse import is_exact_positive_int
+from core.models.workbench_plan_reference import WorkbenchPlanReferenceError
 
 from .base_repo import BaseRepository
+from .schedule_plan_query_repo import HISTORY_HEADER_COLUMNS
 
 
-def fail_plan_reference(code: str) -> NoReturn:
-    messages = {
-        "reference_not_found": "所选计划引用不存在或已失效。",
-        "identity_missing": "永久身份缺失，不能读取或自动补建。",
-        "plan_binding_invalid": "计划身份绑定不完整或已经改变。",
-        "task_binding_invalid": "任务不属于所选计划或原工序实例已经改变。",
-    }
-    raise WorkbenchPlanReferenceError(code, messages[code])
-
-
-def require_plan_ref_format(plan_ref: object) -> str:
-    if not is_ref(plan_ref):
-        fail_plan_reference("reference_not_found")
-    return plan_ref
-
-
-def validate_plan_locator(value: Any) -> WorkbenchPlanLocator:
-    version, role = value.version, value.plan_role
-    if not is_exact_positive_int(version) or role not in VALID_PLAN_ROLES:
-        fail_plan_reference("plan_binding_invalid")
-    return WorkbenchPlanLocator(version, role)
+def fail_plan_reference() -> NoReturn:
+    raise WorkbenchPlanReferenceError("reference_not_found", "所选计划引用不存在或已失效。")
 
 
 class WorkbenchPlanIdentityRepository(BaseRepository):
-    def read_revision(self) -> int:
-        """The clock of the identity source tables only; its DDL admits only a positive integer."""
-        revision = self.fetchvalue("SELECT revision FROM WorkbenchPlanIdentityClock WHERE singleton = 1")
-        if revision is None:
-            fail_plan_reference("identity_missing")
-        return revision
-
-    def fetch_plan_locator(self, ref: str) -> WorkbenchPlanLocator:
+    def fetch_plan_version(self, ref: str) -> int:
         row = self.fetchone("SELECT version FROM ScheduleHistory WHERE plan_ref = ?", (ref,))
         if row is None:
-            fail_plan_reference("reference_not_found")
-        return WorkbenchPlanLocator(row["version"], ROLE_ADOPTED)
+            fail_plan_reference()
+        return row["version"]
 
-    def resolve_plan(self, plan_ref: object) -> WorkbenchPlanLocator:
-        ref = require_plan_ref_format(plan_ref)
-        self.read_revision()
-        return self.fetch_plan_locator(ref)
-
-    def fetch_plan_ref(self, normalized: WorkbenchPlanLocator) -> str:
-        row = self.fetchone("SELECT plan_ref FROM ScheduleHistory WHERE version = ?", (normalized.version,))
-        if row is None:
-            fail_plan_reference("identity_missing")
-        return row["plan_ref"]
-
-    def get_plan_ref(self, locator: Any) -> str:
-        normalized = validate_plan_locator(locator)
-        self.read_revision()
-        return self.fetch_plan_ref(normalized)
-
-    def get_operation_refs(self, ids: Iterable[int]) -> Dict[int, str]:
-        values = list(ids)
-        if not values:
-            return {}
-        self.read_revision()
-        if any(not is_exact_positive_int(key) for key in values):
-            fail_plan_reference("task_binding_invalid")
-        rows = self.fetchall(
-            """
-            SELECT bo.id, m.ref
-            FROM BatchOperations bo
-            JOIN WorkbenchPlanSourceRefs m
-              ON m.kind = 'operation'
-             AND m.active = 1
-             AND m.source_key = CAST(bo.id AS TEXT)
-            WHERE bo.id IN (SELECT value FROM json_each(?))
-            """,
-            (json.dumps(values),),
+    def fetch_plan_history_row(self, ref: str) -> Dict[str, Any]:
+        row = self.fetchone(
+            f"SELECT {HISTORY_HEADER_COLUMNS} FROM ScheduleHistory WHERE plan_ref = ?",
+            (ref,),
         )
-        output = {row["id"]: row["ref"] for row in rows}
-        if any(key not in output for key in values):
-            fail_plan_reference("identity_missing")
-        return output
+        if row is None:
+            fail_plan_reference()
+        return row
+
+    def fetch_plan_versions(self, refs: Sequence[str]) -> Dict[str, int]:
+        """Caller passes non-empty, deduplicated plan refs backed by ScheduleHistory FK."""
+        rows = self.fetchall(
+            "SELECT plan_ref, version FROM ScheduleHistory WHERE plan_ref IN (SELECT value FROM json_each(?))",
+            (json.dumps(refs),),
+        )
+        return {row["plan_ref"]: row["version"] for row in rows}
+
+    def operation_refs_by_ids(self, ids: Iterable[int]) -> Dict[int, str]:
+        keys = [str(op_id) for op_id in ids]
+        if not keys:
+            return {}
+        rows = self.fetchall(
+            "SELECT CAST(source_key AS INTEGER) AS op_id, ref "
+            "FROM WorkbenchPlanSourceRefs "
+            "WHERE active = 1 AND source_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(keys),),
+        )
+        return {row["op_id"]: row["ref"] for row in rows}

@@ -1,20 +1,19 @@
 import React from './shared/runtime/react.js';
 import K from './CalendarContract.js';
-import APSResourceAPI, { useSummary } from './resource-api.js';
+import C from './resource-contract.js';
+import APSResourceAPI from './resource-api.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
 import { Button, ErrorBox, Issues, Modal, EmptyState } from './ResourceControls.jsx';
-import { RefreshResult, Policy } from './CalendarFields.jsx';
+import { Policy } from './CalendarFields.jsx';
 import APSWorkPeriods from './WorkPeriods.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { navigation as workspaceNavigation } from './ResourceWorkspace.jsx';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import CalendarDefaultsDialog from './CalendarDefaultsDialog.jsx';
 import CalendarDayDialog from './CalendarDayDialog.jsx';
 import CalendarRangeDialog from './CalendarRangeDialog.jsx';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
-import { Feedback } from './ResourceForms.jsx';
 import { failure, thisMonth } from './shared/contract/kit.js';
 
 const statusLabels = { not_configured: '未填写', unknown: '未知', unavailable: '暂无数据' };
@@ -25,44 +24,39 @@ function DefaultRules({ value }) {
   const holidayText = holiday.status === 'known' ? WorkbenchFormat.number(holiday.value * 100, { digits: 1, trim: true }) + '%' : statusLabels[holiday.status] || '暂无数据';
   return <><p>未单独设置的日期按默认规则排产。标准工时 / 日：{standardText}；假期录入默认效率：{holidayText}。</p><p className="muted">{value.basis}</p></>;
 }
-function ResourceCalendar({ onCommitted, externalRevision = 0, initialContext, onNavigationReady, onOpenFile, rememberEnabled = true, summaryState }) {
-  const [target] = React.useState(() => {
-    if (initialContext == null) return { context: null };
-    const parsed = workspaceNavigation(initialContext);
-    return parsed.context && parsed.context.kind !== 'calendar' ? { error: failure('工作日历定位类型不正确。') } : parsed;
-  });
-  const [month, setMonth] = React.useState(() => target.context
-    ? { year: Number(target.context.month.slice(0, 4)), month: Number(target.context.month.slice(5, 7)) } : thisMonth());
+function ResourceCalendar({ onCommitted, externalRevision = 0, admittedContext, onOpenFile, rememberEnabled = true, summaryState }) {
+  const [month, setMonth] = React.useState(() => admittedContext
+    ? { year: Number(admittedContext.month.slice(0, 4)), month: Number(admittedContext.month.slice(5, 7)) } : thisMonth());
   const [dialog, setDialog] = React.useState(null), [refreshState, setRefreshState] = React.useState({});
   const api = APSResourceAPI.forNamespace('calendar'), command = S.useCommand(api), handled = React.useRef(null), awaitingRefresh = React.useRef(false);
-  const [deferred, setDeferred] = React.useState(() => !!target.context && command.phase !== 'idle');
-  const [navigationError, setNavigationError] = React.useState(target.error || null), located = React.useRef(false), root = React.useRef(null);
+  const [navigationError, setNavigationError] = React.useState(null), located = React.useRef(false), root = React.useRef(null);
   // 刷新本月时继续显示同月数据并标 aria-busy；翻月时不把旧月网格放到新标题下：保留键是年月。
-  const request = useQuery(async signal => K.month(await api.query(K.path + '/month', month, signal), month.year, month.month), [month.year, month.month, externalRevision],
+  const request = useQuery(signal => api.query(K.path + '/month', month, signal), [month.year, month.month, externalRevision],
     { keep: month.year + '-' + month.month });
-  const result = request.result, data = result && result.data, source = result && result.meta.source;
-  const view = request.shown && request.shown.data;
-  const localSummary = useSummary(0, !summaryState);
-  const summary = summaryState || localSummary, rules = summary.result && summary.result.data;
+  // 整月读取的写入依据归本页持有：单日窗重读整月成功即发布到这里，失败也记在这里，关窗重开仍然作数；
+  // 月读换身份（翻月、刷新、保存后重读）就以新读取为准，之前的发布与失败一并失效。写入只认 basis.current。
+  const basis = useWriteBasis(command.ledger, request.result);
+  const result = basis.current, data = result && result.data;
+  // 网格与统计画当前读取；同月重读期间 current 为空，用过渡展示值继续画（此时格子禁点）。
+  const shownMonth = result || request.shown, view = shownMonth && shownMonth.data;
+  const summary = summaryState, rules = summary.result && summary.result.data;
   WorkbenchPageContext.useSnapshot({ source: 'production', kind: 'calendar', month: String(month.year).padStart(4, '0') + '-' + String(month.month).padStart(2, '0'),
     ...(dialog && dialog.mode === 'view' ? { date: dialog.day.date } : {}) },
-    rememberEnabled && !!data && !navigationError && !deferred && command.phase === 'idle'
-    && source === 'production' && (!dialog || dialog.mode === 'view'));
-  React.useEffect(() => { onNavigationReady(!dialog && command.phase === 'idle'); }, [dialog, command.phase, onNavigationReady]);
+    rememberEnabled && !!data && !navigationError && command.phase === 'idle'
+    && (!dialog || dialog.mode === 'view'));
   React.useEffect(() => {
-    if (!target.context || deferred || located.current || !data || command.phase !== 'idle') return;
+    if (!admittedContext || located.current || !data || command.phase !== 'idle') return;
     located.current = true;
-    if (source !== 'production') { setNavigationError(failure('本月日历读取失败，请重新打开工作日历。')); return; }
-    if (target.context.date) {
-      const day = data.days.find(row => row.date === target.context.date);
+    if (admittedContext.date) {
+      const day = data.days.find(row => row.date === admittedContext.date);
       if (!day || !day.explicit) { setNavigationError(failure('这一天的单独设置已经不存在了，没有新增，也没有用默认规则代替。')); return; }
-      setDialog({ mode: 'view', day, source });
+      setDialog({ mode: 'view', day });
     }
-  }, [data, source, command.phase, deferred, target]);
+  }, [data, command.phase, admittedContext]);
   function refresh(refreshSummary = true) { awaitingRefresh.current = { previous: request.result }; setRefreshState({ loading: true }); request.reload(); if (refreshSummary) summary.reload(); }
   React.useEffect(() => {
     if (command.phase !== 'done' || handled.current === command.result.receipt_ref) return;
-    handled.current = command.result.receipt_ref; refresh(!summaryState);
+    handled.current = command.result.receipt_ref; refresh(false);
     onCommitted(command.result);
   }, [command.phase, command.result]);
   React.useEffect(() => {
@@ -70,13 +64,13 @@ function ResourceCalendar({ onCommitted, externalRevision = 0, initialContext, o
     if (request.error) { awaitingRefresh.current = false; setRefreshState({ error: request.error }); }
     else if (request.result && request.result !== awaitingRefresh.current.previous) { awaitingRefresh.current = false; setRefreshState({ done: true }); }
   }, [request.loading, request.result, request.error]);
-  const orphan = !dialog && (command.locked || command.phase === 'done' || command.phase === 'rejected');
-  const blocked = command.locked || command.phase === 'done';
-  function open(next) { if (blocked || !command.reset()) return; setRefreshState({}); setDialog(next); }
-  function close() { if (!command.reset()) return; setDialog(null); }
-  function continueNavigation() {
-    if (dialog || command.phase !== 'idle') { setNavigationError(failure('请先确认并关闭上次工作日历操作的结果，再继续跳转。')); return; }
-    setDeferred(false); setNavigationError(null);
+  const blocked = command.busy || command.phase === 'done';
+  function open(next) { if (blocked) return; setRefreshState({}); setDialog(next); }
+  function close() {
+    if (command.busy) return;
+    if (command.unconfirmed) command.abandon();
+    else if (!command.reset()) return;
+    setDialog(null);
   }
   const stats = [['work_days', '本月工作日', 'primary'], ['configured', '已单独设置', 'ok'], ['overrides', '调休 / 加班', 'warn'], ['weekend_rest', '周末休息', 'neutral']];
   return <section className="resource-calendar" aria-label="工作日历" ref={root}>
@@ -85,7 +79,7 @@ function ResourceCalendar({ onCommitted, externalRevision = 0, initialContext, o
     <div className="statline wb-metrics" style={{ '--wb-columns': 4 }}>{stats.map(([key, label, tone]) => <div key={key} className="stat wb-metric" data-tone={tone}>
       <span className="sl wb-metric-label">{label}</span><span className="sv wb-metric-value">{view ? WorkbenchFormat.number(view.stats[key], { digits: 0 }) : '未读取'}</span></div>)}</div>
     <ErrorBox error={request.error} /><Issues issues={result ? result.warnings : undefined} />
-    <ErrorBox error={navigationError} />{deferred && <div role="status"><p>上次工作日历操作还没处理完，暂时没有跳转。</p><Button icon="arrow-right" onClick={continueNavigation}>继续跳转</Button></div>}
+    <ErrorBox error={navigationError} />
     <div className="cal-wrap" style={{ marginTop: 18 }}>
       <div className="cal-panel" style={{ minWidth: 0 }}>
         <div className="cal-top" style={{ flexWrap: 'wrap' }}>
@@ -97,24 +91,23 @@ function ResourceCalendar({ onCommitted, externalRevision = 0, initialContext, o
           <Button icon="refresh-cw" aria-label="刷新本月" busy={request.loading} disabled={blocked} onClick={request.reload} />
           <span className="tb-spacer" style={{ flex: 1 }} />
           <Button icon="file-input" transfer="import" disabled={blocked || !data || request.loading}
-            reason={source && source !== 'production' ? '当前不是生产数据，不能导入。' : ''}
-            onClick={() => onOpenFile('import', { source, month })}>导入日历</Button>
+            onClick={() => onOpenFile('import', { month })}>导入日历</Button>
           <Button icon="file-output" transfer="export" disabled={blocked || !data || request.loading}
-            onClick={() => onOpenFile('export', { source, month })}>导出日历</Button>
+            onClick={() => onOpenFile('export', { month })}>导出日历</Button>
           <Button icon="calendar-days" className="btn cal-batch" disabled={blocked || !data || request.loading}
-            reason={source && source !== 'production' ? '当前不是生产数据，不能维护。' : ''} onClick={() => open({ mode: 'range' })}>批量维护</Button>
+            onClick={() => open({ mode: 'range' })}>批量维护</Button>
         </div>
         {request.loading && !view && <EmptyState kind="loading" title="正在读取工作日历…" />}
         {request.loading && view && <p role="status" className="muted">正在刷新工作日历…</p>}
         {view && <div className="cal-grid" aria-busy={request.loading}>{['一', '二', '三', '四', '五', '六', '日'].map(day => <div className="cal-wd" key={day}>{day}</div>)}
-          {view.cells.map((cell, index) => {
-            if (!cell) return <div key={'empty-' + index} className="cal-cell empty" />;
-            const row = view.days[Number(cell.date.slice(8)) - 1], meta = K.tag(row);
+          {C.monthGrid(view.days).map((row, index) => {
+            if (!row) return <div key={'empty-' + index} className="cal-cell empty" />;
+            const meta = K.tag(row);
             return <button key={row.date} type="button" className={'cal-cell ' + meta.tone + (row.is_today ? ' today' : '')}
               style={{ minWidth: 0, textAlign: 'left', color: 'inherit', fontFamily: 'inherit' }} disabled={blocked || request.loading}
-              data-calendar-date={row.date} aria-current={target.context && target.context.date === row.date ? 'date' : undefined}
+              data-calendar-date={row.date} aria-current={admittedContext && admittedContext.date === row.date ? 'date' : undefined}
               aria-label={row.date + ' ' + (row.explicit ? '单独设置' : '默认规则') + ' ' + meta.text} title={row.date + ' · ' + (row.explicit ? '单独设置' : '默认规则')}
-              onClick={() => open({ mode: 'day', day: row, source })}><span className="d">{row.day}</span>
+              onClick={() => open({ mode: 'day', day: row })}><span className="d">{row.day}</span>
               <span className="tag" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{meta.text}</span></button>;
           })}</div>}
       </div>
@@ -122,7 +115,7 @@ function ResourceCalendar({ onCommitted, externalRevision = 0, initialContext, o
         <div><span className="sw rest" />调休 / 加班</div><div><span className="sw we" />周末（默认非工作）</div></div>
         <h3>默认规则</h3>
         {data && data.default_periods && <p>{APSWorkPeriods.describe(data.default_periods)} · {APSWorkPeriods.duration(APSWorkPeriods.hours(data.default_periods))}</p>}
-        <Button icon="square-pen" disabled={blocked || !data || request.loading} reason={source && source !== 'production' ? '当前不是生产数据，不能修改。' : ''}
+        <Button icon="square-pen" disabled={blocked || !data || request.loading}
           onClick={() => open({ mode: 'defaults' })}>修改默认工作时间</Button>
         {rules && rules.calendar ? <DefaultRules value={rules.calendar} /> : summary.loading ? <p role="status">正在读取默认规则…</p>
           : <p>默认规则暂无数据</p>}
@@ -130,16 +123,15 @@ function ResourceCalendar({ onCommitted, externalRevision = 0, initialContext, o
         <h3>规则来源</h3><p>本页维护全局工作日历；{WorkbenchTerms.personal_calendar}和班次单独设置。</p>
         {view && <p>{WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(view.as_of))}</p>}</div>
     </div>
-    {dialog && dialog.mode === 'view' && <Modal title={dialog.day.date + ' · 日历详情'} icon="calendar-days" onClose={close}
-      footer={<><Button onClick={close}>关闭</Button><Button icon="square-pen" onClick={() => open({ ...dialog, mode: 'day' })}>维护此日</Button></>}>
-      <div className="modal-b form scroll"><Policy value={dialog.day} /></div></Modal>}
+    {dialog && dialog.mode === 'view' && (() => {
+      const liveDay = (data && data.days.find(row => row.date === dialog.day.date)) || dialog.day;
+      return <Modal title={liveDay.date + ' · 日历详情'} icon="calendar-days" onClose={close}
+        footer={<><Button onClick={close}>关闭</Button><Button icon="square-pen" onClick={() => open({ mode: 'day', day: liveDay })}>维护此日</Button></>}>
+        <div className="modal-b form scroll"><Policy value={liveDay} /></div></Modal>;
+    })()}
     {dialog && dialog.mode === 'defaults' && <CalendarDefaultsDialog command={command} onClose={close} refreshState={refreshState} onRefresh={refresh} />}
-    {dialog && dialog.mode === 'day' && <CalendarDayDialog day={dialog.day} source={dialog.source} command={command} onClose={close} refreshState={refreshState} onRefresh={refresh} />}
-    {dialog && dialog.mode === 'range' && <CalendarRangeDialog month={month} defaultPeriods={data && data.default_periods} source={source} command={command} onClose={close} refreshState={refreshState} onRefresh={refresh} />}
-    {orphan && <Modal title="工作日历操作结果" icon="history" locked={command.locked} onClose={close} footer={<Button disabled={command.locked} onClick={close}>关闭</Button>}>
-      <div className="modal-b form scroll">{command.intent ? <><p>{command.intent.action === 'confirm' ? '批量维护工作日历' : '维护单日设置'}</p>
-        <WorkbenchReference entries={{ '操作编号': command.intent.request_key, '日期编号': command.intent.ref }} /></> : <p>读不到上次操作记录</p>}
-        <Feedback command={command} />{command.phase === 'done' && <RefreshResult state={refreshState} onRefresh={refresh} />}</div></Modal>}
+    {dialog && dialog.mode === 'day' && <CalendarDayDialog day={dialog.day} basis={basis} command={command} onClose={close} refreshState={refreshState} onRefresh={refresh} />}
+    {dialog && dialog.mode === 'range' && <CalendarRangeDialog month={month} defaultPeriods={data && data.default_periods} command={command} onClose={close} refreshState={refreshState} onRefresh={refresh} />}
   </section>;
 }
 

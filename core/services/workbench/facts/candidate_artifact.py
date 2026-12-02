@@ -21,7 +21,7 @@ from core.services.scheduler.config.config_field_spec import choices_for
 from core.services.scheduler.run.schedule_candidate_plan import BUSINESS_FIELDS, origin_fields
 from core.shared.strict_parse import is_exact_positive_int, is_stored_number
 
-from .candidate_values import corrupt, is_stored_text
+from .candidate_values import corrupt
 
 if TYPE_CHECKING:
     from core.algorithm_contracts.types import ScheduleResult, ScheduleSummary
@@ -29,8 +29,8 @@ if TYPE_CHECKING:
     from core.services.scheduler.run.schedule_payload_contract import ValidatedSchedulePayload
 
 # CandidatePlan attributes stored as they are, besides its business fields.
-PLAN_FIELDS = ("sequence", "candidate_key", "label", "used_params", "graph_analysis_public", "graph_analysis_diagnostics",
-               "best_order", "algo_mode", "objective_name", "algo_stats", "time_budget_seconds", "dispatch_mode")
+PLAN_FIELDS = ("candidate_key", "label", "used_params", "algo_mode", "objective_name", "time_budget_seconds",
+               "dispatch_mode")
 # Top level: the plan attributes above, its business fields, then the values the writer derives from the plan and its
 # run (``sort_strategy`` is the strategy the plan decoded with, as its choice value).
 ARTIFACT_FIELDS = PLAN_FIELDS + BUSINESS_FIELDS + ("sort_strategy", "score", "target_objectives", "summary", "metrics",
@@ -47,7 +47,7 @@ SUMMARY_FIELDS = ("success", "total_ops", "scheduled_ops", "failed_ops", "warnin
 METRICS_FIELDS = ("overdue_count", "total_tardiness_hours", "makespan_hours", "changeover_count",
                   "weighted_tardiness_hours", "makespan_internal_hours", "machine_used_count", "operator_used_count",
                   "machine_busy_hours_total", "operator_busy_hours_total", "machine_util_avg", "operator_util_avg",
-                  "machine_load_cv", "operator_load_cv", "internal_horizon_hours", "util_defined", "invalid_due_count",
+                  "machine_load_cv", "operator_load_cv", "util_defined", "invalid_due_count",
                   "unscheduled_batch_count", "invalid_due_batch_ids_sample", "unscheduled_batch_ids_sample")
 # BatchCompletion, with the objective scope it derives.
 COMPLETION_FIELDS = ("expected_operation_count", "missing_operation_count", "unexpected_result_count",
@@ -131,12 +131,10 @@ def _scoring_scope_is_admitted(scope: Any) -> bool:
 
 
 def _settings_are_admitted(artifact: Dict[str, Any]) -> bool:
-    """The chosen plan's settings as readers show and compare them: its sequence (bound to the candidate row),
-    the label, the algorithm mode, strategy and dispatch mode as their choice values, the budget and the strategy
-    parameters it ran with."""
-    return (is_stored_number(artifact["sequence"], integer=True)
-            and is_stored_text(artifact["label"])
-            and artifact["algo_mode"] in _ALGO_MODES and artifact["sort_strategy"] in _SORT_STRATEGIES
+    """The chosen plan's settings as readers show and compare them: the algorithm mode, strategy and dispatch mode
+    as their choice values, the budget and the strategy parameters it ran with. The label is the scheduler's fixed
+    Chinese title (``schedule_candidate_runner``), shown as it is."""
+    return (artifact["algo_mode"] in _ALGO_MODES and artifact["sort_strategy"] in _SORT_STRATEGIES
             and artifact["dispatch_mode"] in _DISPATCH_MODES
             and is_stored_number(artifact["time_budget_seconds"], positive=True)
             and type(artifact["used_params"]) is dict)
@@ -184,7 +182,7 @@ def _outcome_is_admitted(artifact: Dict[str, Any]) -> bool:
 
 def admit_artifact(artifact: Dict[str, Any]) -> Dict[str, Any]:
     """Admit a stored artifact once: its exact nested key sets and the values its readers use; anything else is
-    a corrupt archive. The facts it repeats from its candidate row are bound by ``CandidateStore``."""
+    a corrupt archive."""
     if not (_keys_are(artifact, _ARTIFACT_KEYS) and _keys_are(artifact["summary"], _SUMMARY_KEYS)
             and _keys_are(artifact["metrics"], _METRICS_KEYS)
             and _keys_are(artifact["metrics"]["completion"], _COMPLETION_KEYS)

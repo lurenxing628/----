@@ -23,15 +23,15 @@ function Filters({ query, busy, onApply }) {
   function set(patch) { setDraft(old => ({ ...old, ...patch })); setError(null); }
   function apply(event) {
     event.preventDefault();
-    try { onApply(A.scope({ ...query, ...draft, page: 1, condition_page: 1, snapshot_ref: null, date_from: draft.date_from === '' ? null : draft.date_from, date_to: draft.date_to === '' ? null : draft.date_to })); setError(null); }
+    try { onApply({ ...query, ...draft, page: 1, condition_page: 1, snapshot_ref: null, date_from: draft.date_from === '' ? null : draft.date_from, date_to: draft.date_to === '' ? null : draft.date_to }); setError(null); }
     catch (problem) { setError(problem); }
   }
   return <form className="dh-event-filter" aria-label="历史走势筛选" onSubmit={apply} noValidate><div className="dh-filters">
-    <label>来源<select aria-label="历史时间线" value={query.timeline} aria-disabled={busy || undefined} onChange={event => { if (busy) return; onApply(A.scope({ ...query, timeline: event.target.value, selected_entry_ref: null, page: 1, condition_page: 1, snapshot_ref: null })); }}><option value="run">历次排产</option><option value="official">已采用方案</option></select></label>
+    <label>来源<select aria-label="历史时间线" value={query.timeline} aria-disabled={busy || undefined} onChange={event => { if (busy) return; onApply({ ...query, timeline: event.target.value, selected_entry_ref: null, page: 1, condition_page: 1, snapshot_ref: null }); }}><option value="run">历次排产</option><option value="official">已采用方案</option></select></label>
     <label>起日<input type="date" aria-label="历史发生起日" value={draft.date_from === null ? '' : draft.date_from} disabled={busy} onChange={event => set({ date_from: event.target.value })} /></label>
     <label>止日<input type="date" aria-label="历史发生止日" value={draft.date_to === null ? '' : draft.date_to} disabled={busy} onChange={event => set({ date_to: event.target.value })} /></label>
     <label>状态<select aria-label="历史条目状态" value={draft.state} disabled={busy} onChange={event => set({ state: event.target.value })}>{A.states.map(state => <option key={state} value={state}>{A.stateLabel(state)}</option>)}</select></label>
-    <div className="dh-actions"><C.Button type="submit" icon="search" busy={busy}>查询</C.Button><C.Button icon="x" aria-label="清除历史日期与状态筛选" disabled={busy} onClick={() => onApply(A.scope({ ...query, ...clearEventFilters, snapshot_ref: null }))} /><details className="dh-more-filter"><summary>{query.order === 'asc' ? '更多 · 从旧到新' : '更多'}</summary><label>顺序<select aria-label="历史时间顺序" value={draft.order} disabled={busy} onChange={event => set({ order: event.target.value })}><option value="desc">从新到旧</option><option value="asc">从旧到新</option></select></label></details></div>
+    <div className="dh-actions"><C.Button type="submit" icon="search" busy={busy}>查询</C.Button><C.Button icon="x" aria-label="清除历史日期与状态筛选" disabled={busy} onClick={() => onApply({ ...query, ...clearEventFilters, snapshot_ref: null })} /><details className="dh-more-filter"><summary>{query.order === 'asc' ? '更多 · 从旧到新' : '更多'}</summary><label>顺序<select aria-label="历史时间顺序" value={draft.order} disabled={busy} onChange={event => set({ order: event.target.value })}><option value="desc">从新到旧</option><option value="asc">从旧到新</option></select></label></details></div>
   </div><ErrorBox error={error} /></form>;
 }
 function MetricControls({ query, definitions, metricKey, page, busy, onMetric, onQuery }) {
@@ -73,24 +73,31 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
       <td className="wb-col-actions">{entry.identity.run_ref ? <><C.Button disabled={busy} aria-label={'将 ' + entry.label + ' 用作对照'} title={entry.source_kind === 'candidate_adoption' ? '对照其来源排产：' + entry.label : undefined} onClick={() => onReference(entry)}>{data.selection.reference && data.selection.reference.identity.run_ref === entry.identity.run_ref ? '当前对照' : '用作对照'}</C.Button>{entry.source_kind === 'candidate_adoption' && <small>对照其来源排产{data.selection.reference && data.selection.reference.identity.run_ref === entry.identity.run_ref ? '：' + data.selection.reference.label : ''}</small>}</> : <span className="dh-muted">试调来源</span>}</td>
     </tr>)}</tbody></table></div>;
 }
-function Export({ result, query, busy: reading }) {
+function Export({ result, query, busy: reading, onRefresh }) {
   const [format, setFormat] = React.useState(null), [section, setSection] = React.useState('entries'), [busy, setBusy] = React.useState(false), [error, setError] = React.useState(null), [done, setDone] = React.useState(''), active = React.useRef(null);
+  const stale = Boolean(error && error.code === 'snapshot_stale');
   React.useEffect(() => () => { if (active.current) active.current.abort(); }, []);
   function cancel() { if (active.current) active.current.abort(); active.current = null; setBusy(false); setFormat(null); }
   async function save() {
-    if (active.current || !format) return;
+    if (active.current || !format || stale) return;
     const controller = new AbortController(); active.current = controller; setBusy(true); setError(null);
     try {
       const file = await A.historyExport(query, result.meta.snapshot_ref, format, controller.signal, section);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || active.current !== controller) return;
       APSWorkbenchTransport.saveBlob(file.filename, file.blob); setDone(WorkbenchTerms.download_started(file.filename) + ' · ' + file.row_count + ' 条记录'); setFormat(null);
-    } catch (problem) { if (!controller.signal.aborted) setError(problem); }
-    finally { if (!controller.signal.aborted) { active.current = null; setBusy(false); } }
+    } catch (problem) {
+      if (!controller.signal.aborted && active.current === controller && problem.name !== 'AbortError') {
+        setError(problem);
+      }
+    }
+    finally { if (active.current === controller) { active.current = null; setBusy(false); } }
   }
-  return <><C.Button icon="download" disabled={reading || busy} onClick={() => { setFormat('xlsx'); setSection('entries'); setError(null); setDone(''); }}>导出历史</C.Button>{done && <span role="status">{done}</span>}
-    {format && <C.Modal title="导出历史走势" icon="download" onClose={cancel} footer={<><C.Button onClick={cancel}>{busy ? '取消导出' : '取消'}</C.Button><C.Button transfer="export" className="btn primary" busy={busy} onClick={save}>下载 {format.toUpperCase()}</C.Button></>}><div className="modal-b dh-export-fields">
-      <label>文件格式<select aria-label="历史导出文件格式" value={format} disabled={busy} onChange={event => { setFormat(event.target.value); if (event.target.value === 'csv' && section === 'all') setSection('entries'); }}><option value="xlsx">XLSX</option><option value="csv">CSV</option></select></label>
-      <label>导出内容<select aria-label="历史导出内容" value={section} disabled={busy} onChange={event => setSection(event.target.value)}><option value="entries">当前筛选的全部历史条目</option><option value="conditions">选中条目与基准的生产条件</option><option value="configurations">选中条目与基准的算法配置</option>{format === 'xlsx' && <option value="all">全部分区及指标口径、范围和缺项</option>}</select></label>
+  return <><C.Button icon="download" disabled={reading || busy} onClick={() => { setFormat('xlsx'); setSection('entries'); if (!stale) setError(null); setDone(''); }}>导出历史</C.Button>{done && <span role="status">{done}</span>}
+    {format && <C.Modal title="导出历史走势" icon="download" onClose={cancel} footer={<><C.Button onClick={cancel}>{busy ? '取消导出' : '取消'}</C.Button>
+      {stale && <C.Button icon="refresh-cw" onClick={() => { cancel(); onRefresh(); }}>刷新后重新核对</C.Button>}
+      <C.Button transfer="export" className="btn primary" busy={busy} disabled={stale} reason={stale ? '历史数据已更新，请先刷新后重新核对导出条数。' : ''} onClick={save}>下载 {format.toUpperCase()}</C.Button></>}><div className="modal-b dh-export-fields">
+      <label>文件格式<select aria-label="历史导出文件格式" value={format} disabled={busy || stale} onChange={event => { setFormat(event.target.value); if (event.target.value === 'csv' && section === 'all') setSection('entries'); }}><option value="xlsx">XLSX</option><option value="csv">CSV</option></select></label>
+      <label>导出内容<select aria-label="历史导出内容" value={section} disabled={busy || stale} onChange={event => setSection(event.target.value)}><option value="entries">当前筛选的全部历史条目</option><option value="conditions">选中条目与基准的生产条件</option><option value="configurations">选中条目与基准的算法配置</option>{format === 'xlsx' && <option value="all">全部分区及指标口径、范围和缺项</option>}</select></label>
       <p>条目文件包含当前筛选的全部页面；记录含指标值、范围引用和指标覆盖引用，永久编号按明细行完整保留。生产条件与算法配置对应当前选中条目和明确基准。</p><ErrorBox error={error} /></div></C.Modal>}</>;
 }
 function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
@@ -125,10 +132,10 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
   function reload() { setPaused(false); setQuery(old => ({ ...old, snapshot_ref: null })); refresh(); }
   function select(entry, source, reveal = false) { pendingFocus.current = { source, entryRef: entry.entry_ref, reveal, ...(source === 'chart' ? { scrolls: workspace.current ? Array.from(workspace.current.querySelectorAll('.dh-chart-series[data-metric-unit]'), series => ({ unit: series.getAttribute('data-metric-unit'), left: series.querySelector('.dh-chart-scroll').scrollLeft })) : [] } : {}) }; change({ selected_entry_ref: entry.entry_ref, condition_page: 1 }, false, !reveal); }
   function reference(entry) { pendingFocus.current = { source: 'detail', reveal: true }; change({ reference_run_ref: entry.identity.run_ref, selected_entry_ref: query.selected_entry_ref === 'run:' + entry.identity.run_ref ? null : query.selected_entry_ref, comparison: 'same_conditions', condition_page: 1 }); }
-  function endComparison() { setConditionsOpen(false); pendingFocus.current = { source: 'detail', reveal: false }; change({ reference_run_ref: null, comparison: 'observed' }); }
+  function endComparison() { pendingFocus.current = { source: 'detail', reveal: false }; change({ reference_run_ref: null, comparison: 'observed' }); }
   function open(target) { if (target.enabled) onNavigate(target.view, { ...target.context, return_to: { view: 'analysis', context: historyContext } }); }
   return <div ref={workspace} className="plana run-history-workspace decision-history-workspace" data-decision-history-workspace aria-busy={read.loading} style={read.loading && readingHeight.current !== null ? { minHeight: readingHeight.current } : undefined}><h2 className="wb-page-title">排产记录</h2><header className="dh-heading scheduling-page-tools">{navigation}<div className="dh-actions">
-    {result && <Export key={result.meta.snapshot_ref} result={result} query={query} busy={read.loading} />}<C.Button icon="refresh-cw" busy={read.loading} aria-label="刷新历史走势" onClick={reload} />{read.loading && <C.Button onClick={() => { readingHeight.current = null; setPaused(true); }}>取消读取</C.Button>}</div></header>
+    {result && <Export key={result.meta.snapshot_ref} result={result} query={query} busy={read.loading} onRefresh={reload} />}<C.Button icon="refresh-cw" busy={read.loading} aria-label="刷新历史走势" onClick={reload} />{read.loading && <C.Button onClick={() => { readingHeight.current = null; setPaused(true); }}>取消读取</C.Button>}</div></header>
     {renderTopics(historyContext)}<div id="dh-history-content" role="tabpanel" aria-labelledby="dh-topic-decision_history">
     <Filters query={query} busy={read.loading} onApply={apply} />
     <ErrorBox error={read.error} />{read.error && <C.Button icon="refresh-cw" onClick={reload}>刷新当前条件</C.Button>}{paused && <div className="dh-notice" role="status">读取已取消。<C.Button onClick={reload}>继续读取</C.Button></div>}
@@ -148,6 +155,5 @@ function Workspace({ initialContext, pageContext, navigation, onNavigate, render
   return <Session key={JSON.stringify(start)} start={start} pageContext={pageContext} navigation={navigation} onNavigate={onNavigate} renderTopics={renderTopics} />;
 }
 const DecisionHistoryWorkspace = Workspace;
-const DecisionHistoryViews = { ErrorBox, Filters, MetricControls, Table, Export, Session };
-export { DecisionHistoryWorkspace, DecisionHistoryViews };
+export { DecisionHistoryWorkspace };
 export default DecisionHistoryWorkspace;

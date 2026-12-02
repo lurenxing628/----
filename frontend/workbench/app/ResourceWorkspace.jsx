@@ -3,7 +3,7 @@ import C from './resource-contract.js';
 import APSResourceAPI, { useCounts } from './resource-api.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
-import { Button, Icon, ErrorBox, Issues, Modal } from './ResourceControls.jsx';
+import { Button, Icon, ErrorBox, Issues } from './ResourceControls.jsx';
 import Forms from './ResourceForms.jsx';
 import Tables from './ResourceTables.jsx';
 import ResourceTableFilterModel from './ResourceTableFilterModel.js';
@@ -14,10 +14,9 @@ import ResourceMetrics from './ResourceMetrics.jsx';
 import OperatorMachinePermissions from './OperatorMachinePermissions.jsx';
 import MachineDowntimePanel from './MachineDowntimePanel.jsx';
 import OperatorCalendarPanel from './OperatorCalendarPanel.jsx';
+import { useWriteBasis } from './shared/session/write-basis.js';
 import { failure, object, ref48, isDate } from './shared/contract/kit.js';
 
-// 命令发出之后发现回执对不上：结果未知，本机待确认记录不能清。
-const UNKNOWN = { committed: 'unknown' };
 const readScopeKeys = ['query', 'status', 'page', 'size', 'sort', 'direction', 'category', 'column_filters'];
 function readColumns(config) {
   const fields = config.kind === 'op_type' ? config.category === 'internal' ? ['available_machines', 'available_operators', 'remark']
@@ -103,11 +102,9 @@ function Toolbar({ config, scope, onFilter, loading, disabled, onRefresh, onCrea
   </form>;
 }
 // host：宿主（ResourceLive）给的维护向导入口，见 ResourceLive.hostEntries。
-function ResourceWorkspace({ host, onNavigate, initialNode = 'material', initialContext, renderPart, renderCalendar, externalRevision = 0, onNavigationReady, rememberEnabled = true }) {
-  const [target] = React.useState(() => navigation(initialContext));
+function ResourceWorkspace({ host, onNavigate, initialNode = 'material', admittedTarget, renderPart, renderCalendar, externalRevision = 0, rememberEnabled = true }) {
+  const target = admittedTarget;
   const api = APSResourceAPI.forNamespace('resources'), command = S.useCommand(api);
-  const [deferred, setDeferred] = React.useState(() => !!target.context && command.phase !== 'idle');
-  const [navigationError, setNavigationError] = React.useState(target.error === undefined ? null : target.error);
   const startNode = target.node || initialNode;
   const readView = target.context && !['part', 'calendar'].includes(target.context.kind) && target.context.read_view;
   const [node, setNode] = React.useState(startNode), [request, setRequest] = React.useState(() => ({
@@ -115,17 +112,12 @@ function ResourceWorkspace({ host, onNavigate, initialNode = 'material', initial
   }));
   const [sortActive, setSortActive] = React.useState(!!readView && readView.sort_active);
   const [selected, setSelected] = React.useState(() => readView ? readView.selected_refs : []), [revision, setRevision] = React.useState(0);
-  const [dialog, setDialog] = React.useState(() => !deferred && target.context && !['part', 'calendar'].includes(target.context.kind)
-    ? readView ? readView.detail ? navigationDialog(readView.detail) : null : navigationDialog(target.context) : null), [external, setExternal] = React.useState({ busy: false, error: null });
+  const [dialog, setDialog] = React.useState(() => target.context && !['part', 'calendar'].includes(target.context.kind)
+    ? readView ? readView.detail ? navigationDialog(readView.detail) : null : navigationDialog(target.context) : null), [external, setExternal] = React.useState({ error: null });
   const [refreshState, setRefreshState] = React.useState({});
-  const [editContext, setEditContext] = React.useState(null), [contextError, setContextError] = React.useState(null);
-  const [contextReview, setContextReview] = React.useState(null), [contextBusy, setContextBusy] = React.useState(false);
   const counts = useCounts(revision + ':' + externalRevision);
   const config = C.nodes[node], basic = !!config && !['part', 'calendar'].includes(config.kind);
-  const blocked = command.locked || external.busy;
-  React.useEffect(() => {
-    if (basic) onNavigationReady(!dialog && command.phase === 'idle' && !external.busy);
-  }, [basic, dialog, command.phase, external.busy, onNavigationReady]);
+  const blocked = command.busy;
   // External writes restart from the latest committed view of this request.
   const lastScope = React.useRef(null);
   const requestScope = React.useMemo(() => request.externalRevision === externalRevision ? request.scope
@@ -136,27 +128,30 @@ function ResourceWorkspace({ host, onNavigate, initialNode = 'material', initial
   React.useLayoutEffect(() => {
     if (list.result) lastScope.current = { request, scope: effectiveScope };
   }, [request, effectiveScope, list.result]);
+  // 写入依据的两个持有者共用本页命令会话的登记表：新增依据归列表读取，既有记录（含人员设备授权）归按记录编号的详情读取。
+  // 表单和子窗重读到的新资料都发布给对应的持有者，各入口都从持有者的现值取票。
+  const listBasis = useWriteBasis(command.ledger, list.result);
   const detail = useQuery(async signal => {
     const result = await api.detail(dialog.kind, dialog.ref, signal);
-    if (dialog.navigation && (result.meta.source !== 'production' || C.own(result.data, 'kind') && result.data.kind !== dialog.kind
-        || dialog.kind === 'op_type' && ![dialog.category, 'both'].includes(result.data.fields.category)))
+    if (dialog.navigation && dialog.kind === 'op_type' && ![dialog.category, 'both'].includes(result.data.fields.category))
       throw failure('这条记录的来源、类型或工种类别和定位不一致，没有打开别的记录。');
     return result;
   }, [dialog && dialog.ref, dialog && dialog.kind], { enabled: !!(dialog && dialog.ref) });
+  const detailBasis = useWriteBasis(command.ledger, detail.result);
   const data = list.result && list.result.data;
   const savedDetail = dialog && dialog.action === 'view' ? { kind: dialog.kind, entity_ref: dialog.ref, ...(dialog.kind === 'op_type' ? { category: dialog.category } : {}) } : null;
   const savedScope = Object.fromEntries(readScopeKeys.filter(key => effectiveScope[key] !== undefined).map(key => [key, effectiveScope[key]]));
   WorkbenchPageContext.useSnapshot({ source: 'production', kind: config && config.kind, ...(config && config.category ? { category: config.category } : {}),
     read_view: { scope: savedScope, selected_refs: selected, sort_active: sortActive, detail: savedDetail } },
-    rememberEnabled && basic && !!data && !list.loading && !list.error && !navigationError && !deferred && command.phase === 'idle' && !external.busy
-    && list.result.meta.source === 'production' && (!dialog || dialog.action === 'view' && !!detail.result && !detail.loading && !detail.error));
+    rememberEnabled && basic && !!data && !list.loading && !list.error && command.phase === 'idle'
+    && (!dialog || dialog.action === 'view' && !!detail.result && !detail.loading && !detail.error));
   const refreshGeneration = React.useRef(0), mounted = React.useRef(true);
   React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; refreshGeneration.current++; }; }, []);
   function setRequestScope(scope) { setRequest({ scope, externalRevision }); }
   function refresh() { setRequestScope({ ...effectiveScope, snapshot_ref: undefined }); setRevision(value => value + 1); }
   function navigate(next) {
     if (blocked || dialog) return;
-    setNode(next); setRequestScope(scopeFor(next)); setSortActive(false); setSelected([]); setContextError(null); setExternal({ busy: false, error: null });
+    setNode(next); setRequestScope(scopeFor(next)); setSortActive(false); setSelected([]); setExternal({ error: null });
   }
   function filter(patch) { if (!blocked) setRequestScope({ ...effectiveScope, ...patch, page: 1, snapshot_ref: undefined }); }
   function columnFilter(key, rule) {
@@ -177,45 +172,30 @@ function ResourceWorkspace({ host, onNavigate, initialNode = 'material', initial
   }
   function open(action, ref = null, related = null) {
     if (blocked) return;
-    if (!command.reset()) return;
-    setRefreshState({}); setContextError(null); setEditContext(null); setContextReview(null);
+    setRefreshState({});
     setDialog({ kind: related ? related.kind : config.kind, action, ref, category: related ? related.category : config.category,
-      history: related && dialog ? dialog.history.concat({ ...dialog, action: 'view', history: undefined }) : [],
-      createContext: related ? null : data && data.create_context, source: related ? null : list.result && list.result.meta.source });
+      history: related && dialog ? dialog.history.concat({ ...dialog, action: 'view', history: undefined }) : [] });
   }
   function back() {
-    if (blocked || !dialog || !dialog.history.length || !command.reset()) return;
+    if (blocked || !dialog || !dialog.history.length) return;
     const history = dialog.history.slice();
-    setDialog({ ...history.pop(), history }); setContextError(null); setEditContext(null); setContextReview(null);
+    setDialog({ ...history.pop(), history });
   }
   function edit(action, stockOnly = false) {
-    if (command.reset()) setDialog(current => ({ ...current, action, stockOnly }));
+    setDialog(current => ({ ...current, action, stockOnly }));
   }
-  function close() { if (!command.locked && !contextBusy && command.reset()) { setDialog(null); setEditContext(null); setContextReview(null); refreshGeneration.current++; } }
-  function continueNavigation() {
-    if (command.phase !== 'idle' || dialog || external.busy) { setNavigationError(failure('请先确认上次操作的结果并关闭，再继续跳转。')); return; }
-    setNavigationError(null); setDeferred(false); setNode(target.node); setRequestScope(readView ? readView.scope : scopeFor(target.node));
-    if (readView) { setSelected(readView.selected_refs); setSortActive(readView.sort_active); setDialog(readView.detail ? navigationDialog(readView.detail) : null); }
-    else if (!['part', 'calendar'].includes(target.context.kind)) setDialog(navigationDialog(target.context));
+  function close() {
+    if (command.busy) return;
+    if (!command.reset()) return;
+    setDialog(null); refreshGeneration.current++;
   }
-  async function reloadContext() {
-    if (command.locked || contextBusy) return;
-    setContextError(null); setContextReview(null); setContextBusy(true);
-    try {
-      let result;
-      if (dialog.ref) result = await api.detail(dialog.kind, dialog.ref, new AbortController().signal);
-      else result = await api.list(dialog.kind, { ...effectiveScope, page: 1, snapshot_ref: undefined }, new AbortController().signal);
-      if (!command.reset()) return;
-      setEditContext({ context: dialog.ref ? result.data.write_context : result.data.create_context,
-        source: result.meta.source, entity: dialog.ref ? result.data : null });
-      setContextReview(result);
-    } catch (error) { setContextError(error); }
-    finally { setContextBusy(false); }
+  // 表单的“刷新最新资料”：既有记录重读详情，新增按当前范围重读第 1 页拿新的新增依据。
+  function readLatest(signal) {
+    return dialog.ref ? api.detail(dialog.kind, dialog.ref, signal) : api.list(dialog.kind, { ...effectiveScope, page: 1, snapshot_ref: undefined }, signal);
   }
   async function readAfterCommand() {
     if (command.phase !== 'done') return;
     const intent = command.intent;
-    if (intent && /^downtime_/.test(intent.action)) return;
     const generation = ++refreshGeneration.current;
     if (intent.action === 'delete') setSelected(current => current.filter(ref => ref !== intent.ref));
     setRefreshState({ loading: true }); counts.summary.reload();
@@ -228,59 +208,56 @@ function ResourceWorkspace({ host, onNavigate, initialNode = 'material', initial
         setRequestScope(readScope);
         refreshedList = await list.reloadAndWait(signal => api.listPage(intent.kind, readScope, signal));
       } else {
-        refresh();
-        refreshedList = await api.listPage(intent.kind, readScope, new AbortController().signal);
+        const currentScope = { ...effectiveScope, snapshot_ref: undefined };
+        setRequestScope(currentScope);
+        const [, targetList] = await Promise.all([
+          list.reloadAndWait(signal => api.listPage(config.kind, currentScope, signal)),
+          api.listPage(intent.kind, readScope)
+        ]);
+        refreshedList = targetList;
       }
       let fresh = null;
       if (intent.action !== 'delete') {
         const ref = C.resultRef(command.result, intent.ref);
-        if (typeof ref !== 'string' || !ref) throw failure('保存结果里没有记录编号，暂时读不到详情。请点「刷新」后核对。', UNKNOWN);
-        if (intent.ref && ref !== intent.ref) throw failure('保存结果对应的记录和上次提交的不一致，请点「查询结果」核对。', UNKNOWN);
-        fresh = await api.detail(intent.kind, ref, new AbortController().signal);
+        if (typeof ref !== 'string' || !ref) throw failure('保存结果里没有记录编号，暂时读不到详情。请点「刷新」后核对。');
+        if (intent.ref && ref !== intent.ref) throw failure('保存结果对应的记录和上次提交的不一致，请刷新后核对。');
+        fresh = await api.detail(intent.kind, ref);
       }
       if (mounted.current && generation === refreshGeneration.current) setRefreshState({ done: true, detail: fresh, list: refreshedList });
     } catch (error) { if (mounted.current && generation === refreshGeneration.current) setRefreshState({ error }); }
   }
   React.useEffect(() => { if (command.phase === 'done') readAfterCommand(); }, [command.phase, command.result && command.result.receipt_ref]);
-  async function openExternal(name, extra = {}) {
+  function openExternal(name, extra = {}) {
     if (blocked) return;
-    setExternal({ busy: true, error: null });
-    let callbackCalled = false;
+    setExternal({ error: null });
     const onCommitted = result => {
-      callbackCalled = true;
-      if (C.receipt(result) !== 'terminal') { setExternal({ busy: false, error: failure('向导没有返回完成结果。请点「查询结果」，不要重复提交。', UNKNOWN) }); return; }
       const removed = new Set(C.removedRefs(result));
       if (removed.size) setSelected(current => current.filter(ref => !removed.has(ref)));
-      refresh(); setExternal({ busy: false, error: null, result, action: name === 'openBulk' ? 'delete' : /Import$/.test(name) ? 'import' : 'save' });
+      refresh(); setExternal({ error: null, result, action: name === 'openBulk' ? 'delete' : /Import$/.test(name) ? 'import' : 'save' });
     };
     try {
-      const result = await host[name](config.kind, { refs: selected, scope: { ...effectiveScope, source: list.result && list.result.meta.source }, ...extra, onCommitted }, new AbortController().signal);
-      if (callbackCalled) return;
-      if (result && ['opened', 'cancelled'].includes(result.state)) { setExternal({ busy: false, error: null }); return; }
-      if (C.receipt(result) === 'terminal') { onCommitted(result); return; }
-      throw failure('向导没有返回明确结果，没有当成功处理。请刷新后核对。', UNKNOWN);
-    } catch (error) { setExternal({ busy: false, error }); }
+      const { snapshot_ref, ...cleanScope } = effectiveScope;
+      host[name](config.kind, { refs: selected, scope: cleanScope, snapshot_ref, ...extra, onCommitted });
+    } catch (error) { setExternal({ error }); }
   }
-  const editorEntity = detail.result && detail.result.data;
+  const editorEntity = detailBasis.current && detailBasis.current.data;
   const editorReady = dialog && (dialog.action === 'create' || editorEntity);
   const entityRefs = React.useMemo(() => data ? new Set(data.entities.map(row => row.ref)) : null, [data]);
   return <div className="plana resource-workspace" data-resource-workspace="true">
     <Rail node={node} counts={counts} onNode={navigate} onNavigate={onNavigate} disabled={blocked || !!dialog} />
     <section className="content">
-      <ErrorBox error={navigationError} />
-      {deferred && <div role="status"><p>上次操作还没处理完，暂时没有跳转到指定记录。刚才的提交没有被覆盖。</p><Button icon="arrow-right" onClick={continueNavigation}>继续跳转</Button></div>}
       {!config ? <ErrorBox error={failure('未知的基础资料入口，请在上方产能链里选一项。')} /> : <>
         {node !== 'calendar' && <><div className="crumb"><span>产能链</span><span className="sep">/</span><span>{({ input: '输入', internal: '自制链', external: '外协链', global: '全局' })[config.chain]}</span><span className="sep">/</span><span className="cur">{config.label}</span></div>
         <div className="chead wb-page-heading"><h2>{config.label}{node === 'material' ? ' · 基础资料' : ''}</h2></div></>}
-        <ErrorBox error={external.error} />{external.busy && <p role="status">正在打开维护向导…</p>}
+        <ErrorBox error={external.error} />
         {external.result && <Forms.Feedback command={{ phase: 'done', result: external.result }} action={external.action} />}
-        {node === 'process' ? renderPart({ onNavigate, onRefresh: refresh, rememberEnabled: rememberEnabled && !navigationError && !deferred, initialContext: !deferred && target.context && target.context.kind === 'part' ? target.context : undefined }) : node === 'calendar' ? renderCalendar({ onCommitted: refresh, externalRevision, summaryState: counts.summary, rememberEnabled: rememberEnabled && !navigationError && !deferred, initialContext: !deferred && target.context && target.context.kind === 'calendar' ? target.context : undefined }) : <>
+        {node === 'process' ? renderPart({ onRefresh: refresh, rememberEnabled, admittedContext: target.context && target.context.kind === 'part' ? target.context : null }) : node === 'calendar' ? renderCalendar({ onCommitted: refresh, externalRevision, summaryState: counts.summary, rememberEnabled, admittedContext: target.context && target.context.kind === 'calendar' ? target.context : null }) : <>
           <ResourceMetrics node={node} data={data} />
           {selected.length > 0 && <p className="muted" aria-live="polite">已选择 <b data-resource-selection-count>{selected.length}</b> 条{entityRefs && selected.some(ref => !entityRefs.has(ref)) && <> · <span>含非当前页记录</span></>}</p>}
           <Toolbar config={config} scope={effectiveScope} onFilter={filter} loading={list.loading} disabled={blocked} onRefresh={refresh} onCreate={() => open('create')}
-            createReason={C.blocked(data && data.create_context, config.kind, 'create', list.result && list.result.meta.source)} onExternal={openExternal} host={host} selected={selected} ready={!!data} onClearSelection={() => setSelected([])} />
+            createReason={C.missingContext(listBasis.current && listBasis.current.data.create_context)} onExternal={openExternal} host={host} selected={selected} ready={!!data} onClearSelection={() => setSelected([])} />
           {data && <Issues issues={list.result.warnings} />}
-          <Tables key={node} kind={config.kind} category={config.category} entities={data ? data.entities : []} source={list.result && list.result.meta.source} selected={selected} onSelect={setSelected}
+          <Tables key={node} kind={config.kind} category={config.category} entities={data ? data.entities : []} selected={selected} onSelect={setSelected}
             disabled={blocked || list.loading} headerDisabled={blocked} loading={list.loading} error={list.error} scope={effectiveScope} matchingCount={data && data.page.total}
             onRetry={refresh} onClear={() => filter({ query: '', column_filters: {}, ...(config.kind === 'op_type' ? {} : { status: '' }) })}
             onOpen={ref => open('view', ref)} onDelete={ref => open('delete', ref)} sort={effectiveScope.sort} direction={effectiveScope.direction} sortActive={sortActive} onSort={sortColumn} onColumnFilter={columnFilter} />
@@ -288,26 +265,21 @@ function ResourceWorkspace({ host, onNavigate, initialNode = 'material', initial
         </>}
       </>}
     </section>
-    {dialog && (dialog.action === 'view' || !editorReady) && <Forms.Detail key={dialog.kind + ':' + dialog.ref} kind={dialog.kind} result={detail.result} busy={detail.loading} error={detail.error} onRetry={detail.reload} onClose={close}
+    {dialog && (dialog.action === 'view' || !editorReady) && <Forms.Detail key={dialog.kind + ':' + dialog.ref} kind={dialog.kind} result={detailBasis.current} busy={detail.loading} error={detail.error} onRetry={detail.reload} onClose={close}
       onRelated={(kind, ref, category) => open('view', ref, { kind, category })} onBack={dialog.history.length ? back : null}
       onEdit={() => edit('update')} onAdjustStock={() => edit('update', true)} onMachinePermissions={() => edit('machine_permissions')}
       onDowntimes={() => edit('downtimes')} onOperatorCalendar={() => edit('operator_calendar')} onDelete={() => edit('delete')} />}
-    {editorReady && dialog.action === 'machine_permissions' && <OperatorMachinePermissions entity={editorEntity} source={detail.result.meta.source}
+    {editorReady && dialog.action === 'machine_permissions' && <OperatorMachinePermissions basis={detailBasis}
       command={command} onClose={close} refreshState={refreshState} onRefresh={readAfterCommand} Feedback={Forms.Feedback} />}
-    {editorReady && dialog.action === 'downtimes' && <MachineDowntimePanel entity={editorEntity} source={detail.result.meta.source} onClose={close} onCommitted={refresh} />}
-    {editorReady && dialog.action === 'operator_calendar' && <OperatorCalendarPanel entity={editorEntity} source={detail.result.meta.source}
+    {editorReady && dialog.action === 'downtimes' && <MachineDowntimePanel entity={editorEntity} onClose={close} onCommitted={refresh} />}
+    {editorReady && dialog.action === 'operator_calendar' && <OperatorCalendarPanel entity={editorEntity}
       command={command} onClose={close} refreshState={refreshState} onRefresh={readAfterCommand} externalRevision={externalRevision} Feedback={Forms.Feedback} />}
-    {editorReady && !['view', 'machine_permissions', 'operator_calendar', 'downtimes'].includes(dialog.action) && <><Forms key={dialog.kind + ':' + (dialog.ref || 'create') + ':' + dialog.action} openCatalog={host.openCatalog} kind={dialog.kind} action={dialog.action} entity={editorEntity} category={dialog.category} stockOnly={!!dialog.stockOnly}
-      acceptedEntity={editContext && editContext.entity}
-      writeContext={editContext ? editContext.context : editorEntity ? editorEntity.write_context : dialog.createContext} source={editContext ? editContext.source : editorEntity ? detail.result.meta.source : dialog.source}
-      command={command} onClose={close} onReloadContext={reloadContext} refreshState={refreshState} onRefresh={readAfterCommand}
-      contextError={contextError} contextBusy={contextBusy} contextReview={contextReview} /></>}
-    {!dialog && (command.locked || command.phase === 'done' || command.phase === 'rejected') && <Modal title="上次操作结果" icon="history" onClose={close} locked={command.locked} footer={<Button onClick={close} reason={command.locked ? '上次操作的结果还没确认。' : ''}>关闭</Button>}>
-      <div className="modal-b"><Forms.Feedback command={command} /><ErrorBox error={refreshState.error} /></div></Modal>}
+    {editorReady && !['view', 'machine_permissions', 'operator_calendar', 'downtimes'].includes(dialog.action) && <Forms key={dialog.kind + ':' + (dialog.ref || 'create') + ':' + dialog.action} openCatalog={host.openCatalog} kind={dialog.kind} action={dialog.action} category={dialog.category} stockOnly={!!dialog.stockOnly}
+      basis={dialog.ref ? detailBasis : listBasis} readLatest={readLatest}
+      command={command} onClose={close} refreshState={refreshState} onRefresh={readAfterCommand} />}
   </div>;
 }
 ResourceWorkspace.navigation = navigation;
-ResourceWorkspace.readView = resourceReadView;
 
-export { ResourceWorkspace, navigation, resourceReadView as readView };
+export { ResourceWorkspace, navigation };
 export default ResourceWorkspace;

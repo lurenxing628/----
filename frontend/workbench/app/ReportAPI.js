@@ -2,7 +2,15 @@ import T from './shared/network/transport.js';
 import { ref48, failure } from './shared/contract/kit.js';
 
 const ROOT = '/api/workbench/v1/';
-const topics = ['delivery', 'records', 'machines', 'people', 'quality'];
+const topicDefs = Object.freeze([
+  Object.freeze({ key: 'delivery', label: '工序完成情况' }),
+  Object.freeze({ key: 'records', label: '报工记录' }),
+  Object.freeze({ key: 'machines', label: '设备工时' }),
+  Object.freeze({ key: 'people', label: '人员工时' }),
+  Object.freeze({ key: 'quality', label: '数据完整性' })
+]);
+const topics = topicDefs.map(item => item.key);
+const topicLabels = Object.freeze(Object.fromEntries(topicDefs.map(item => [item.key, item.label])));
 const scopeKeys = ['source', 'plan_ref', 'plan_finish_date_from', 'plan_finish_date_to', 'batch_ref', 'resource_type', 'resource_ref', 'query', 'focus'];
 const sorts = {
   delivery: ['batch_label', 'planned_end', 'finish_deviation_minutes', 'effective_processing_hours'],
@@ -12,13 +20,18 @@ const sorts = {
   quality: ['batch_label', 'production_report_count', 'data_quality']
 };
 
-function scope(value = {}) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !scopeKeys.includes(key) && key !== 'kind')
-    || value.kind !== undefined && value.kind !== 'execution_analysis')
-    throw failure('传入范围里有本页不支持的条件，没有忽略日期或批次筛选。');
+function requestScope(value) {
   const result = { source: 'production' };
   scopeKeys.forEach(key => { if (value[key] !== undefined && value[key] !== null && value[key] !== '') result[key] = value[key]; });
   return result;
+}
+
+function scope(value = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).some(key => key !== 'kind' && !scopeKeys.includes(key))
+    || ('kind' in value && value.kind !== undefined && value.kind !== 'execution_analysis'))
+    throw failure('传入范围里有本页不支持的条件，没有忽略日期或批次筛选。');
+  return requestScope(value);
 }
 
 function table(value = {}, topic = 'delivery') {
@@ -33,49 +46,33 @@ function table(value = {}, topic = 'delivery') {
   return result;
 }
 
-async function readView(input, signal) {
-  const result = await read(input, signal);
-  if (input.snapshot_ref && result.meta.snapshot_ref !== input.snapshot_ref)
-    throw failure('数据已更新，请刷新后重试。');
-  if (input.plan_ref && result.data.plan.plan_ref !== input.plan_ref)
-    throw failure('刷新后的计划与原查看状态不一致，没有改用其他来源。');
-  return result;
-}
-
-// 信封已由 transport.js 的 envelope() 校验；报表的翻页、详情与导出都绑定快照，这里断言快照非空。
-function validate(result) {
-  if (!result.meta.snapshot_ref)
-    throw failure('读到的报表数据不完整，请刷新重试。');
-  return result;
-}
-
-async function read(input, signal) { return validate(await T.read(ROOT + 'analytics', input, { signal, timeout: 20000 })); }
+function read(input, signal) { return T.read(ROOT + 'analytics', input, { signal, timeout: 20000 }); }
 
 async function detail(ref, input, signal) {
   if (!ref48(ref)) throw failure('工序编号无效，没有定位其他工序。');
-  const result = validate(await T.read(ROOT + 'analytics/operations/' + ref, input, { signal, timeout: 20000 }));
-  if (result.data.detail.operation.operation_ref !== ref
-    || result.meta.snapshot_ref !== input.snapshot_ref
-    || input.plan_ref && result.data.plan.plan_ref !== input.plan_ref)
-    throw failure('工序详情与原工序、计划或当前数据版本不一致，没有改指其他工序。');
-  return result;
+  return T.read(ROOT + 'analytics/operations/' + ref, input, { signal, timeout: 20000 });
 }
 
 // kind 来自报表下拉框的四个固定选项。
-async function catalog(kind, input, signal) {
-  return validate(await T.read(ROOT + 'reports/' + kind, input, { signal, timeout: 20000 }));
+function catalog(kind, input, signal) {
+  return T.read(ROOT + 'reports/' + kind, input, { signal, timeout: 20000 });
 }
 
-// 数据版本取自 validate 核过非空的读取结果；导出地址可能来自后端的 exports.url，这里核对它属于报表导出。
+// 导出地址可能来自后端的 exports.url，这里核对它属于报表导出。
 async function download(path, input, signal) {
   if (!/^\/api\/workbench\/v1\/(analytics|reports\/(overdue|utilization|downtime|official-review))\/export$/.test(path))
     throw failure('导出地址无效，请刷新后重试。');
   const file = await T.download(path, input, { signal, timeout: 20000, types: [T.types[input.format]] });
+  if (signal && signal.aborted) {
+    const aborted = new Error('导出已取消');
+    aborted.name = 'AbortError';
+    throw aborted;
+  }
   T.saveBlob(file.filename, file.blob);
-  return { filename: file.filename, bytes: file.blob.size };
+  return { filename: file.filename };
 }
 
-const ReportAPI = { read, detail, catalog, download, scope, table, readView, validate, topics, sorts };
+const ReportAPI = { read, detail, catalog, download, scope, requestScope, table, topicDefs, topics, topicLabels, sorts };
 
-export { ReportAPI, read, detail, catalog, download, scope, table, readView, validate, topics, sorts };
+export { ReportAPI, read, detail, catalog, download, scope, requestScope, table, topicDefs, topics, topicLabels, sorts };
 export default ReportAPI;

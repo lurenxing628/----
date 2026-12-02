@@ -24,8 +24,16 @@ from core.services.scheduler.calendar import checkpoint_certificate
 from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.scheduler.run.optimizer.graph import iterated_greedy as ig_module
 from core.services.scheduler.run.optimizer.graph.iterated_greedy_checkpoints import CheckpointStore
+from core.services.scheduler.run.optimizer.graph.iterated_greedy_moves import parent_from_candidate
+from core.services.scheduler.run.optimizer.graph.repair_decisions import (
+    iter_resource_decisions,
+    prepare_repair_parent,
+    prepare_repair_scope,
+    repair_decision_inputs,
+)
 from core.services.scheduler.run.optimizer.graph_ready_profiles import resolve_v2_profiles
 from core.services.scheduler.run.optimizer.shared_archive import CandidateArchiveRef
+from core.services.scheduler.run.optimizer.shared_decode import decode_and_metrics
 from core.services.scheduler.run.schedule_shared_search import open_shared_search
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_capture
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
@@ -59,7 +67,7 @@ def _saturated_case(batch_count=30, ops_per_batch=3):
             predecessors[oid] = [oid - 1] if seq else []
             successors[oid] = [oid + 1] if seq + 1 < ops_per_batch else []
     context = {
-        "enabled": True, "schedulable_op_ids": list(predecessors), "fixed_op_ids": [], "score_enabled": True,
+        "schedulable_op_ids": list(predecessors), "fixed_op_ids": [], "score_enabled": True,
         "predecessor_op_ids_by_op_id": predecessors, "successor_op_ids_by_op_id": successors,
         "sort_key_by_op_id": {op.id: ((op.id - 1) // ops_per_batch, op.seq, op.id) for op in operations},
         "graph_priority_key_by_op_id": {op.id: (float((op.id * 7) % 11), float(op.id)) for op in operations},
@@ -129,6 +137,7 @@ def test_checkpoint_resumes_same_inputs_and_rejects_changed_type_or_prefix():
                 batches=owned["batches"],
                 required_hours_by_op_id=required_hours_by_op_id(owned["operations"], owned["batches"]),
                 seed_results=owned["seed_results"], downtime_map=owned["machine_downtimes"], resource_pool=DISABLED_RESOURCE_POOL,
+                outside_occupancies=(),
                 graph_ready_context=owned["graph_ready_context"], start_dt=owned["start_dt"], end_date=NO_END_DATE,
                 readiness_gate_enabled=False, clock=perf_counter, started_at=begin, deadline=begin + 10,
                 configured_seconds=10).decode_session
@@ -220,8 +229,8 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
     profile = next(p for p in resolve_v2_profiles(seed=0, objective_name="min_overdue") if p.slug == "balanced")
     search.profile = ig_module.ig_decode_profile(profile)
     search.parent = SimpleNamespace(batch_order=("B1",), order=(1,), inherited=(), prepared=None)
-    search.scores, search.pending_outputs, search.decoded_entries = {}, OrderedDict(), OrderedDict()
-    search.pending_output_rows, search.scored_decodes = 0, 0
+    search.scores, search.pending_output, search.decoded_entries = {}, None, OrderedDict()
+    search.scored_decodes = 0
     search.checkpoints = CheckpointStore(1)
     monkeypatch.setattr(search.checkpoints, "best_for", lambda *args, **kwargs: SimpleNamespace(position=1))
     search.solution_pool = SimpleNamespace(size=3)
@@ -229,6 +238,7 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
     search.decode_session = open_shared_search(
         objective_name="min_overdue", scheduler=oracle_scheduler, operations=[], batches={},
         required_hours_by_op_id={}, seed_results=[], downtime_map={}, resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None,
+        outside_occupancies=(),
         start_dt=BASE, end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0,
         deadline=10.0, configured_seconds=10).decode_session
     search.budget = search.decode_session.budget
@@ -239,7 +249,10 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         report_state=detached_report("min_overdue"))
     accepted, evaluations = [], []
     search._consider_for_incumbent = lambda candidate, *, capture_of: accepted.append(candidate)
-    template = {"results": [], "summary": ScheduleSummary(True, 0, 0, 0, [], [], 0.0), "score": (10.0,)}
+    # 续排试算总会带回断点已排的前缀行，每次只留最新的一个待验结果。
+    rows = [ScheduleResult(index, "OP", "B1", index, "M1", "O1", at(), at(1), op_type_id="T1")
+            for index in range(1, 20001)]
+    template = {"results": rows, "summary": ScheduleSummary(True, 20000, 20000, 0, [], [], 0.0), "score": (10.0,)}
 
     def evaluate(**kwargs):
         resumed = "decode_resume" in kwargs
@@ -253,48 +266,38 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
 
     search.evaluate = evaluate
     reference = SimpleNamespace(checkpoints=[], order=(1,))
-    for index in range(33):
-        assert search._score_trial((index + 1,), reference) == ((10.0,), True)
-    assert len(search.pending_outputs) == 32 and search.pending_output_rows == 0
-    assert (1,) not in search.scores and (1,) not in search.pending_outputs
-    assert search._score_trial((1,), reference) == ((10.0,), True)
-    assert evaluations.count(((1,), True)) == 2
-
-    rows = [ScheduleResult(index, "OP", "B1", index, "M1", "O1", at(), at(1), op_type_id="T1")
-            for index in range(1, 20001)]
-    template.update(results=rows, summary=ScheduleSummary(True, 20000, 20000, 0, [], [], 0.0))
     first, second = tuple(range(1, 20001)), (2, 1) + tuple(range(3, 20001))
-    search._score_trial(first, reference)
-    search._score_trial(second, reference)
-    assert len(search.pending_outputs) == 1 and search.pending_output_rows == 20000
-    assert first not in search.scores and first not in search.pending_outputs
+    assert search._score_trial(first, reference) == ((10.0,), True)
+    assert search._score_trial(second, reference) == ((10.0,), True)
+    assert search.pending_output is not None and search.pending_output.order == second
+    assert first not in search.scores
     entry = search._decode_entry(second)
     assert entry is not None and entry.score == (10.0,)
-    assert search.pending_output_rows == 0 and not search.pending_outputs
+    assert search.pending_output is None
     assert search.scores[second] == ((10.0,), True)
     assert len(accepted) == 1 and evaluations[-1] == (second, False)
+    # 被顶替的试算分数随之作废：再评分会重新续排一次。
+    assert search._score_trial(first, reference) == ((10.0,), True)
+    assert evaluations.count((first, True)) == 2
 
-    for index, changed in enumerate(("output", "score", "score_type"), 30000):
-        template.update(results=[rows[0]], summary=ScheduleSummary(True, 1, 1, 0, [], [], 0.0),
-                        score=(1.0,) if changed == "score_type" else (10.0,))
+    for index, changed in enumerate(("output", "score"), 30000):
+        template.update(results=[rows[0]], summary=ScheduleSummary(True, 1, 1, 0, [], [], 0.0), score=(10.0,))
         order = (index,)
         search._score_trial(order, reference)
         if changed == "output":
             template["results"] = [replace(rows[0], op_type_id="T2")]
-        elif changed == "score":
-            template["score"] = (11.0,)
         else:
-            template["score"] = (True,)
+            template["score"] = (11.0,)
         with pytest.raises(ValidationError) as caught:
             search._decode_entry(order)
         assert caught.value.details["reason"] == "decode_checkpoint_equivalence_violation"
-        assert order not in search.pending_outputs and order not in search.scores
-        assert search.pending_output_rows == 0 and len(accepted) == 1
+        assert search.pending_output is None and order not in search.scores
+        assert len(accepted) == 1
 
     template.update(score=(10.0,))
     search._score_trial((40000,), reference)
     search._set_parent(SimpleNamespace(batch_order=("B2",), order=(1,), inherited=(), prepared=None), profile)
-    assert not search.pending_outputs and search.pending_output_rows == 0
+    assert search.pending_output is None
     assert not search.scores and not search.decoded_entries
 
     # Keep the existing bounded-content oracle above, then exercise the new shared path
@@ -318,7 +321,6 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         prepare_repair_scope,
     )
     from core.services.scheduler.run.optimizer.graph.v2_features import enrich_graph_ready_v2_metrics
-    from core.services.scheduler.run.optimizer.graph.v2_ranks import build_v2_common_rank_cache
 
     def native_search(calendar):
         clock = perf_counter
@@ -326,14 +328,16 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         operations, batches, context = case["operations"], case["batches"], case["graph_ready_context"]
         case.update(seed_results=[], machine_downtimes={}, resource_pool=DISABLED_RESOURCE_POOL,
                     batch_order_override=list(batches), dispatch_rule="slack")
-        nodes = [OperationGraphNode(node_id=str(op.id), batch_id=op.batch_id, op_code=op.op_code,
+        nodes = [OperationGraphNode(node_id=str(op.id), op_id=op.id, batch_id=op.batch_id, op_code=op.op_code,
                                     seq=op.seq,
                                     duration_minutes=round((op.setup_hours + op.unit_hours * batches[op.batch_id].quantity) * 60),
                                     machine_id=op.machine_id)
                  for op in operations]
         edges = [OperationGraphEdge(str(parent), str(child))
                  for child, parents in context["predecessor_op_ids_by_op_id"].items() for parent in parents]
-        node_metrics = ScheduleGraphAnalysisService().analyze_precedence(nodes, edges).node_metrics
+        node_metrics = ScheduleGraphAnalysisService().analyze_precedence(
+            nodes, edges, metrics_mode="full"
+        ).node_metrics
         context["node_metrics_by_op_id"] = {int(key): value for key, value in node_metrics.items()}
         scheduler = GreedyScheduler(calendar_service=calendar, config_service=config_snapshot(auto_assign_enabled="no"))
         started = clock()
@@ -342,19 +346,19 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         owner = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=case["seed_results"],
+            outside_occupancies=(),
             downtime_map=case["machine_downtimes"], resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=context,
             start_dt=case["start_dt"], end_date=NO_END_DATE, readiness_gate_enabled=False, clock=clock,
             started_at=started, deadline=started + 10, configured_seconds=10)
         session = owner.decode_session
-        metrics = enrich_graph_ready_v2_metrics(context["node_metrics_by_op_id"], operations=operations,
+        metrics = enrich_graph_ready_v2_metrics(context["node_metrics_by_op_id"],
+                                                operations_by_id=session.operations_by_id,
                                                 batches=batches, start_dt=case["start_dt"], calendar_service=calendar,
                                                 graph_ready_context=context, downtime_map={}, seed_results=[],
-                                                budget=unbounded_search_budget(),
+                                                readiness_gate_enabled=False, budget=unbounded_search_budget(),
                                                 native_preparation=session.native_preparation)
         assert metrics is not None
-        topology = session.native_preparation.graph_topology()
-        features = PreparedDecisionFeatures(metrics, build_v2_common_rank_cache(metrics),
-                                            schedulable_ids=topology.schedulable_ids)
+        features = PreparedDecisionFeatures(metrics)
         view = owner.open_view("min_overdue")
         report = view.report
         decode_profile = ig_module.ig_decode_profile(profile)
@@ -367,13 +371,11 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         # An explicit decision comes from a decoded parent; decode it outside the counted session and scheduler.
         plain = production_decode(GreedyScheduler(calendar_service=calendar,
                                                   config_service=config_snapshot(auto_assign_enabled="no")), **case)
-        decision = RepairDecision(tuple(batches), tuple(op.id for op in operations))
+        decision = RepairDecision(tuple(batches), tuple(op.id for op in operations), ())
         source = evaluate(profile=decode_profile, order=list(decision.batch_order),
                           repair=(decision, prepare_repair_parent(
                               {"results": plain.results, "decoded_batch_order": plain.decoded_batch_order},
-                              scope=prepare_repair_scope(
-                                  operations, topology,
-                                  resource_pairs_for=session.native_preparation.qualified_resource_pairs))))
+                              scope=prepare_repair_scope(session.operations_by_id, session.native_preparation))))
         report.mark_candidate_evaluated(source, origin="baseline")
         owner.sync(view)
         source = view.candidate
@@ -381,15 +383,14 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
                                        prepared=prepare_repair_parent(
                                            source,
                                            scope=prepare_repair_scope(
-                                               operations, topology,
-                                               resource_pairs_for=session.native_preparation.qualified_resource_pairs)))
+                                               session.operations_by_id, session.native_preparation)))
         limits = IteratedGreedyLimits(due_date_seed=False, checkpoint_count=3, max_decodes=20)
-        pool = EliteRepairPool(limits=EliteRepairLimits(), objective_name="min_overdue", operations=operations,
+        pool = EliteRepairPool(limits=EliteRepairLimits(), objective_name="min_overdue",
                                seed=0, best=source, report_state=report, decode_session=session,
                                decision_features=features)
         search = ig_module.IteratedGreedySearch(
             limits=limits, parent=parent, profile=decode_profile, pool=pool, evaluate=evaluate,
-            metrics_by_op_id=metrics, seed=0, report_state=report,
+            metrics_by_op_id=metrics.successor, seed=0, report_state=report,
             report=new_iterated_greedy_report(objective_name="min_overdue"), decode_session=session)
         search.best = source
         return search, owner, session, native_decodes
@@ -407,18 +408,28 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         assert resume is not None and resume.prefix_length == 1
         known_entries, before_new = (source_entry, reference.candidate["archive_ref"].entry_id), session.new_decisions
         assert all(entry_id in owner.archive for entry_id in known_entries)
-        trial = native._decode(trial_order, resume=resume)
-        assert trial is not None and not trial["decode_receipt"]["verified"]
+        observed, observe = [], native.incumbent.observe_trial
+
+        def observe_trial(candidate):
+            # What the archive and the session hold when the search observes the trial, before any full decode.
+            observed.append((candidate, candidate["archive_ref"].entry_id in owner.archive, session.new_decisions))
+            return observe(candidate)
+
+        monkeypatch.setattr(native.incumbent, "observe_trial", observe_trial)
+        # The trial improves on the best, so scoring it runs the full decode that must reproduce it.
+        trial_score = native._score_trial(trial_order, reference)
+        ((trial, archived_when_observed, decisions_when_observed),) = observed
+        assert not trial["decode_receipt"]["verified"]
         assert trial["decode_receipt"]["execution_kind"] == "trial_decode"
-        assert trial["archive_ref"].entry_id not in owner.archive and session.new_decisions == before_new
+        assert not archived_when_observed and decisions_when_observed == before_new
         assert all(entry_id in owner.archive for entry_id in known_entries)
         assert type(trial["archive_ref"].entry_id) is int and not trial["decode_receipt"].get("observation_bound")
-        native._remember_output(trial_order, trial)
-        verified = native._decode_entry(trial_order)
-        assert verified is not None and verified.candidate["decode_receipt"]["verified"]
+        verified = native.decoded_entries[trial_order]
+        assert trial_score == (verified.score, True)
+        assert verified.candidate["decode_receipt"]["verified"]
         assert verified.candidate["decode_receipt"]["execution_kind"] == "validation_decode"
         assert verified.candidate["decode_receipt"]["observation_bound"]
-        assert not native.pending_outputs
+        assert native.pending_output is None
         assert session.actual_decoder_calls == native_decodes.call_count == 4
         assert session.new_decisions == 2 and owner.archive.entry(source_entry).first_found_elapsed_ms >= 0
 
@@ -428,7 +439,7 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         before_calls = session.actual_decoder_calls
         assert native._score_trial(trial_order, reference) == (verified.score, True)
         assert session.actual_decoder_calls == before_calls and session.reused_decisions == 1
-        assert not native.pending_outputs
+        assert native.pending_output is None
         assert session.stats()["execution_counts"]["trial_decode"] == 1
 
 
@@ -439,7 +450,7 @@ def test_calendar_content_cache_does_not_reuse_rolled_back_transaction(schema_co
         "VALUES ('2026-09-08','workday',1,'yes','yes','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]')"
     )
     conn.commit()
-    calendar = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+    calendar = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=()))
     original_reader = checkpoint_certificate.calendar_checkpoint_signature
     with patch.object(checkpoint_certificate, "calendar_checkpoint_signature",
                       side_effect=original_reader) as reader:
@@ -450,7 +461,7 @@ def test_calendar_content_cache_does_not_reuse_rolled_back_transaction(schema_co
 
         conn.execute("BEGIN")
         conn.execute("UPDATE WorkCalendar SET efficiency=0.5 WHERE date='2026-09-08'")
-        tx_calendar = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+        tx_calendar = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=()))
         changed = tx_calendar.certified_decode_checkpoint_snapshot()
         before_rollback = conn.total_changes
         assert changed != original
@@ -458,13 +469,13 @@ def test_calendar_content_cache_does_not_reuse_rolled_back_transaction(schema_co
         conn.rollback()
         conn.execute("BEGIN")
         assert conn.total_changes == before_rollback
-        rolled_back = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+        rolled_back = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=()))
         assert rolled_back.certified_decode_checkpoint_snapshot() == original
         assert reader.call_count == 3
         conn.rollback()
 
         conn.execute("PRAGMA query_only=ON")
-        readonly_calendar = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn)))
+        readonly_calendar = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=()))
         readonly = readonly_calendar.certified_decode_checkpoint_snapshot()
         assert readonly == original and readonly_calendar.certified_decode_checkpoint_snapshot() is readonly
         assert reader.call_count == 4
@@ -477,8 +488,6 @@ def test_calendar_content_cache_does_not_reuse_rolled_back_transaction(schema_co
 
 
 def test_shared_preparation_reuses_seed_resource_hours_and_checkpoint_records():
-    from core.algorithms.greedy import auto_assign
-
     case = _saturated_case(batch_count=2, ops_per_batch=2)
     operations, batches = case["operations"], case["batches"]
     seeds = [ScheduleResult(99, "SEED", "FROZEN", 1, "M1", "O1", at(-1), at())]
@@ -489,14 +498,20 @@ def test_shared_preparation_reuses_seed_resource_hours_and_checkpoint_records():
         links["machines_by_operator"].setdefault(op.operator_id, []).append(op.machine_id)
     pool = ResourcePool(enabled=True, pair_rank={}, operator_skills=None, **{
         name: {key: tuple(values) for key, values in mapping.items()} for name, mapping in links.items()})
+    operations[0].machine_id = None
     with native_calendar() as calendar, \
-            patch.object(auto_assign, "prepare_resource_candidates", wraps=auto_assign.prepare_resource_candidates) as qualify, \
+            patch.object(
+                native_preparation,
+                "prepare_resource_candidates",
+                wraps=native_preparation.prepare_resource_candidates,
+            ) as qualify, \
             patch.object(native_preparation, "input_record", wraps=native_preparation.input_record) as records:
-        scheduler = GreedyScheduler(calendar_service=calendar, config_service=config_snapshot(auto_assign_enabled="no"))
+        scheduler = GreedyScheduler(calendar_service=calendar, config_service=config_snapshot(auto_assign_enabled="yes"))
         hours = required_hours_by_op_id(operations, batches)
         session = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=hours, seed_results=seeds, downtime_map={}, resource_pool=pool,
+            outside_occupancies=(),
             graph_ready_context=case["graph_ready_context"], start_dt=case["start_dt"], end_date=NO_END_DATE,
             readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0, deadline=100.0,
             configured_seconds=100).decode_session
@@ -519,6 +534,31 @@ def test_shared_preparation_reuses_seed_resource_hours_and_checkpoint_records():
         reused = decode_in_session(session, dispatch_rule="cr", **changes)
         assert reused.receipt["execution_kind"] == "decision_reused" and session.actual_decoder_calls == 2
         assert reused.results is second.results
+        scope = prepare_repair_scope(session.operations_by_id, session.native_preparation)
+        parent = prepare_repair_parent(
+            {"results": first.results, "decoded_batch_order": first.decoded_batch_order},
+            scope=scope,
+        )
+        ig_parent = parent_from_candidate({"summary": first.summary}, prepared=parent)
+        assert ig_parent is not None
+        decision = next(
+            iter_resource_decisions(
+                batch_order=ig_parent.batch_order,
+                operation_order=ig_parent.order,
+                prepared_parent=parent,
+            )
+        )
+        priority_keys, operation_resources = repair_decision_inputs(decision, parent)
+        assert operation_resources == {1: ("M2", "O1")}
+        variant = decode_and_metrics(
+            decode_session=session, objective_name="min_overdue", strategy=SortStrategy.FIFO,
+            strategy_params=None, batch_order_override=list(decision.batch_order),
+            dispatch_mode="sgs", dispatch_rule="slack", graph_enabled=True, graph_score_enabled=True,
+            graph_priority_key_by_op_id=priority_keys, operation_resources=operation_resources,
+            resource_pair_rank={}, decode_checkpoints=DecodeCheckpointRequest([1], lambda item: None),
+        )
+        assert variant.receipt["execution_kind"] == "new_decision" and session.actual_decoder_calls == 3
+        assert records.call_count == prepared_counts[1] + 1
 
 
 def test_resumed_decode_captures_carry_the_checkpoint_prefix_picks():

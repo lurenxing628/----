@@ -5,7 +5,9 @@ import time
 import uuid
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from .launcher_network import urlopen_local
 
 BASE = "/api/workbench/v1"
 
@@ -28,7 +30,7 @@ class SampleClient:
                           headers={"Content-Type": "application/json"} if data is not None else {})
         self.request_count += 1
         try:
-            response = urlopen(request, timeout=self.timeout)
+            response = urlopen_local(request, timeout=self.timeout)
         except HTTPError as exc:
             response = exc
         with response:

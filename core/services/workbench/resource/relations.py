@@ -2,34 +2,23 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.resource_capabilities import supports_source
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_resource_query import ResourcePageRequest
-from core.services.personnel.operator_qualification import OperatorQualificationError, OperatorQualificationService
-from core.services.workbench.facts.source_revisions import RESOURCE_SOURCE_KEYS, read_source_revisions
-from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
+from core.services.personnel.operator_qualification import OperatorQualificationService
+from core.services.workbench.facts.source_revisions import (
+    RESOURCE_RELATION_SOURCE_KEYS_BY_RELATION,
+    read_source_revisions,
+)
+from core.shared.pagination import page_count
+from core.shared.refs import is_ref
 from data.repositories.workbench_resource_relation_repo import WorkbenchResourceRelationRepository
 
 from .relations_projection import RELATION_BASIS, RELATION_KINDS, relation_entity
-
-_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-_ASCII_LOWER_BYTES = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
-
-
-def _matches_query(value, needle, needle_bytes):
-    if value is None:
-        return False
-    if isinstance(value, bytes):
-        return needle_bytes in value.translate(_ASCII_LOWER_BYTES)
-    return needle in value.translate(_ASCII_LOWER)
-
-
-def _invalid_facts(message):
-    raise WorkbenchCommandRejected("storage_failure", message + "，列表没有打开，资料也没有被改动。请到资料总览核对后重试。", 500)
 
 
 @dataclass(frozen=True)
@@ -53,102 +42,60 @@ class WorkbenchResourceRelationService:
     def __init__(self, conn, logger=None):
         self.conn, self.logger = conn, logger
         self.repo = WorkbenchResourceRelationRepository(conn, logger=logger)
-        self.identities = WorkbenchIdentityRepository(conn, logger=logger)
 
     def _parent(self, kind, ref, relation):
         if kind != "op_type":
             raise WorkbenchCommandRejected("entity_not_found", "这个工种记录已失效，列表没有打开。请从工种列表重新选择。", 404)
-        identity = self.identities.get(ref)
-        if identity is None or identity.kind != kind or not identity.active:
-            raise WorkbenchCommandRejected("entity_not_found", "这个工种已经删除了。请从工种列表重新选择。", 404)
-        parent = self.repo.parent(identity.entity_key)
+        parent = self.repo.parent(ref) if is_ref(ref) else None
         if parent is None:
-            raise WorkbenchCommandRejected("entity_not_found", "这个工种记录已经不存在，列表没有打开。请从工种列表重新选择。", 404)
+            raise WorkbenchCommandRejected("entity_not_found", "这个工种已经删除了。请从工种列表重新选择。", 404)
         allowed = (("machines", "operators") if supports_source(parent["category"], "internal") else ()) + (("suppliers",) if supports_source(parent["category"], "external") else ())
         if relation not in allowed:
             raise WorkbenchCommandRejected("invalid_input", "这个工种的归属看不了这一类关联，查询范围没有变。请换一个关联类型。", 400)
+        identity = WorkbenchEntityIdentity(parent["ref"], "op_type", parent["entity_key"], parent["revision"], True)
         return identity, parent
 
     @contextmanager
-    def read_snapshot(self, kind, ref, query, *, bind_snapshot=None):
+    def read_snapshot(self, kind, ref, query, *, bind_snapshot):
         with TransactionManager(self.conn).transaction():
-            identity, _parent = self._parent(kind, ref, query.relation)
-            revisions = read_source_revisions(self.conn, RESOURCE_SOURCE_KEYS)
-            fingerprint = {"parent_identity": asdict(identity), "revisions": revisions}
-            snapshot = bind_snapshot(fingerprint) if bind_snapshot is not None else None
-            rows = self.repo.rows(identity.entity_key, query.relation)
-            records = self._records(rows)
-            data = self._page(identity, query, rows, records)
-            yield (fingerprint if bind_snapshot is None else snapshot), data
+            identity, parent = self._parent(kind, ref, query.relation)
+            revisions = read_source_revisions(self.conn, RESOURCE_RELATION_SOURCE_KEYS_BY_RELATION[query.relation])
+            fingerprint = {
+                "parent": {"ref": identity.ref, "entity_key": identity.entity_key, "category": parent["category"]},
+                "revisions": revisions,
+            }
+            snapshot = bind_snapshot(fingerprint)
+            data = self._page(identity, query)
+            yield snapshot, data
 
-    def _records(self, rows):
-        records = {}
-        for row in rows:
-            code = row["business_code"]
-            if not isinstance(code, str) or not code.strip() or "\x00" in code or code in records:
-                _invalid_facts("关联的资源编号不合法或者有重复")
-            if row["name"] is None:
-                _invalid_facts("关联指向的资源已经不存在")
-            if row["ref"] is None:
-                _invalid_facts("关联的资源在资料里查不到编号")
-            records[code] = row
-        return records
+    @staticmethod
+    def _qualifications(records, skills):
+        profiles = [{"operator_id": code, "skills_declared": row["skills_declared"]}
+                    for code, row in records.items()]
+        return OperatorQualificationService.project_facts(profiles, skills)
 
-    def _validate_facts(self, relation, facts):
-        if relation == "suppliers":
-            if any(not supports_source(row["category"], "external") for row in facts["capabilities"]):
-                _invalid_facts("供应商单独设置的能力工种不存在，或者不是外协工种")
-        elif relation == "operators":
-            if any(not supports_source(row["category"], "internal") for row in facts["machine_capabilities"]):
-                _invalid_facts("设备加工能力关联的工种不存在或不能自制")
-            seen = set()
-            for row in facts["authorizations"]:
-                key = (row["operator_id"], row["machine_id"])
-                if key in seen or row["machine_name"] is None:
-                    _invalid_facts("设备授权有重复，或者指向的设备已经不存在")
-                seen.add(key)
-
-    def _qualifications(self, relation, records, facts):
-        if relation != "operators":
-            return {}
-        profiles = [{"operator_id": code, "profile_operator_id": row["profile_operator_id"],
-                     "skills_declared": row["skills_declared"]} for code, row in records.items()]
-        try:
-            return OperatorQualificationService.project_facts(list(records), profiles, facts["skills"])
-        except OperatorQualificationError as exc:
-            raise WorkbenchCommandRejected("storage_failure", "人员资格资料读不出来。请到资料总览核对后重试。", 500) from exc
-
-    def _page(self, parent, query, rows, records):
-        # rows already use SQLite's business_code ASC order; preserve its ASCII-only lower rule.
-        needle = query.query.translate(_ASCII_LOWER)
-        needle_bytes = needle.encode("utf-8")
-        matching = [row for row in rows if not needle
-                    or _matches_query(row["business_code"], needle, needle_bytes)
-                    or _matches_query(row["name"], needle, needle_bytes)]
-        total = len(matching)
-        pages = max(1, (total + query.size - 1) // query.size)
+    def _page(self, parent, query):
+        start = (query.number - 1) * query.size
+        page_rows, total = self.repo.page(
+            parent.entity_key, query.relation, query.query, offset=start, limit=query.size
+        )
+        pages = page_count(total, query.size)
         if query.number > pages:
             raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
-        start = (query.number - 1) * query.size
-        page_rows = matching[start:start + query.size]
-        page_codes = [row["business_code"] for row in page_rows]
-        page_records = {code: records[code] for code in page_codes}
-        facts = self.repo.facts(query.relation, page_codes)
-        self._validate_facts(query.relation, facts)
-        qualifications = self._qualifications(query.relation, page_records, facts)
+        qualifications = {}
+        authorizations = {}
         if query.relation == "operators" and page_rows:
-            machine_types = defaultdict(set)
-            for row in facts["machine_capabilities"]:
-                machine_types[row["machine_id"]].add(row["op_type_id"])
+            page_records = {row["business_code"]: row for row in page_rows}
+            facts = self.repo.operator_facts(list(page_records), parent.entity_key)
+            qualifications = self._qualifications(page_records, facts["skills"])
             authorizations = defaultdict(list)
             for row in facts["authorizations"]:
-                authorizations[row["operator_id"]].append(dict(row, op_type_ids=machine_types[row["machine_id"]]))
-        entities = []
-        for row in page_rows:
-            code = row["business_code"]
-            identity = WorkbenchEntityIdentity(row["ref"], RELATION_KINDS[query.relation], code, row["revision"], True)
-            entities.append(relation_entity(identity, row, query.relation, parent.entity_key, qualifications,
-                                            authorizations[code] if query.relation == "operators" else ()))
+                authorizations[row["operator_id"]].append(row)
+        entities = [
+            relation_entity(row, query.relation, parent.entity_key, qualifications,
+                            authorizations[row["business_code"]] if query.relation == "operators" else ())
+            for row in page_rows
+        ]
         return {"parent_ref": parent.ref, "parent_kind": "op_type", "relation": query.relation,
                 "basis": dict(RELATION_BASIS[query.relation]), "entities": entities,
                 "page": {"number": query.number, "size": query.size, "total": total, "pages": pages,

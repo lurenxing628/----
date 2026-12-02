@@ -2,15 +2,15 @@
 
 写入照「编辑可操作设备」那条已跑通的链路：先用月份或范围的写令牌确认人员及日历事实没有变化，再进命令服务。
 范围清除是两段式（先只读预览命中哪些天，再确认），单日保存和清除是一段式，与全局日历页一致。
+写令牌只绑人员和原始日历事实（``month_facts`` / ``range_facts``）：签发的读取和写锁内的核对算同一份，核对不重建展示。
 """
 
-import re
 from dataclasses import asdict
 
 from flask import current_app, g, request
 
 from core.infrastructure.transaction import TransactionManager
-from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_calendar import calendar_command_json, calendar_month_query
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.source_revisions import (
     OPERATOR_CALENDAR_SOURCE_KEYS,
@@ -18,14 +18,13 @@ from core.services.workbench.facts.source_revisions import (
 )
 from core.services.workbench.resource.operator_calendars import WorkbenchOperatorCalendarService
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
-from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
 from web.api_responses import json_response, query_success
 
 from .api_responses import api_endpoint
-from .read_context import bind_read_snapshot, current_snapshot_time, read_snapshot_time
+from .read_context import bind_read_snapshot, current_snapshot_time, read_snapshot_time, unbound_snapshot
 from .request_json import command_body, single_value_arguments
 from .resource_action_context import BODY, PAGE_STALE_MESSAGE, json_body, read_endpoint
-from .write_context import issue_write_context, validate_write_context
+from .write_context import admit_write_context, issue_write_context
 
 ACTIONS = {"upsert": "operator.calendar_upsert", "delete": "operator.calendar_delete",
            "range_clear": "operator.calendar_range_clear"}
@@ -40,30 +39,23 @@ def _service(operator_code):
 
 
 def _operator_state(reader, ref):
-    identity = reader.resolve(ref)
-    rows = WorkbenchResourceTableRepository(g.db, current_app.logger).raw_rows("operator", [identity.entity_key])
-    if not rows:
-        raise WorkbenchCommandRejected("storage_failure", "这条资源的编号和实际记录对不上，操作没有执行。请联系维护人员核对数据。", 500)
-    return identity, {"identity": asdict(identity), "record": rows[0]}
+    identity, record = reader.resolve_record(ref)
+    return identity, {"identity": asdict(identity), "record": record}
 
 
 def _month_input():
-    single_value_arguments({"year", "month", "snapshot_ref"}, message="个人日历的查询条件有重复或不支持的项，当前月份没有变化。请刷新页面后重新选择月份。")
-    values = {}
-    for key in ("year", "month"):
-        text = request.args.get(key, "")
-        if re.fullmatch(r"[1-9][0-9]{0,3}", text) is None:
-            raise WorkbenchCommandRejected("invalid_input", "请填写有效的年份和 1 至 12 的月份，当前月份没有变化。", 400)
-        values[key] = int(text)
-    if not 1 <= values["month"] <= 12:
-        raise WorkbenchCommandRejected("invalid_input", "请填写有效的年份和 1 至 12 的月份，当前月份没有变化。", 400)
-    return values
+    return calendar_month_query(single_value_arguments(
+        {"year", "month", "snapshot_ref"}, message="个人日历的查询条件有重复或不支持的项，当前月份没有变化。请刷新页面后重新选择月份。"))
 
 
-def _month_binding(resource_state, month):
-    return {"resource": resource_state, "year": month["year"], "month": month["month"],
-            "default_periods": month["default_periods"],
-            "days": [{key: day[key] for key in ("date", "row", "identity", "history")} for day in month["days"]]}
+def _write_binding(resource_state, facts):
+    """范围写令牌绑定的事实：人员和原始日历事实（``range_facts``）。"""
+    return {"resource": resource_state, **facts}
+
+
+def _month_write_binding(resource_state, facts, default_revision: int):
+    """月度单日写令牌绑定的事实：人员、默认工作时段修订号和当月原始日历事实（``month_facts``）。"""
+    return {"resource": resource_state, "workbench_calendar_defaults": default_revision, **facts}
 
 
 @read_endpoint
@@ -75,7 +67,7 @@ def operator_calendar_month(ref):
         identity, resource_state = _operator_state(reader, ref)
         revisions = read_source_revisions(g.db, OPERATOR_CALENDAR_SOURCE_KEYS)
         snapshot = bind_read_snapshot({"kind": "operator_calendar", "ref": ref, **values},
-                                      {"operator": asdict(identity), "revisions": revisions},
+                                      {"operator": resource_state, "revisions": revisions},
                                       token, as_of=as_of, binding=read_binding)
         service = _service(identity.entity_key)
         month = service.month(**values, as_of=as_of)
@@ -84,32 +76,34 @@ def operator_calendar_month(ref):
             public = {**WorkbenchOperatorCalendarService.public_day(day), "default_periods": month["default_periods"],
                       **{key: day[key] for key in ("day", "weekday", "is_weekend", "is_today")}}
             days.append(public)
-        by_date = {day["date"]: day for day in days}
         data = {key: month[key] for key in ("year", "month", "as_of", "time_basis", "previous_month", "next_month", "stats")}
-        data.update(operator_ref=ref, days=days,
-                    cells=[by_date[cell["date"]] if cell is not None else None for cell in month["cells"]])
-        binding = _month_binding(resource_state, month)
-        data["write_context"] = issue_write_context(ref, [ACTIONS["upsert"], ACTIONS["delete"], ACTIONS["range_clear"]], binding)
+        data.update(operator_ref=ref, days=days)
+        # 月读只签单日保存与清除；范围清除的能力和令牌只由范围预检签发，确认端也只认那一份。
+        data["write_context"] = issue_write_context(
+            ref,
+            [ACTIONS["upsert"], ACTIONS["delete"]],
+            _month_write_binding(resource_state, month["facts"], revisions["workbench_calendar_defaults"]),
+        )
     return query_success(data, snapshot)
 
 
-def _guarded_day(ref, action, write_token, day):
-    """Bind the original month, including calendar revisions and absence history."""
+def _guarded_day(ref, ticket, day):
+    """Confirm the Step 0 admitted month ticket against current facts under the write lock."""
     identity, resource_state = _operator_state(_reader(), ref)
     service = _service(identity.entity_key)
-    month = service.month(int(day[:4]), int(day[5:7]), as_of=current_snapshot_time())
-    validate_write_context(write_token, ref, ACTIONS[action], _month_binding(resource_state, month))
-    state = next(item for item in month["days"] if item["date"] == day)
-    checked_state = {key: state[key] for key in ("date", "explicit", "calendar_ref", "revision", "row", "identity", "history")}
-    return service, checked_state
+    facts = service.month_facts(int(day[:4]), int(day[5:7]))
+    default_revision = read_source_revisions(g.db, ("workbench_calendar_defaults",))["workbench_calendar_defaults"]
+    ticket.confirm(_month_write_binding(resource_state, facts, default_revision))
+    return service, service.checked_day(facts, day)
 
 
-def _guarded_range(ref, write_token, payload):
+def _guarded_range(ref, ticket, payload):
+    """Confirm the Step 0 admitted range ticket against the range's current calendar facts under the write lock."""
     identity, resource_state = _operator_state(_reader(), ref)
     service = _service(identity.entity_key)
-    preview = service.preview_range_clear(payload)
-    validate_write_context(write_token, ref, ACTIONS["range_clear"], {"resource": resource_state, "preview": preview})
-    return service, preview
+    facts = service.range_facts(payload)
+    ticket.confirm(_write_binding(resource_state, facts))
+    return service, facts
 
 
 @api_endpoint
@@ -122,30 +116,33 @@ def operator_calendar_command(ref, action):
         return service.apply_checked(action, payload, checked_state)
 
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action=ACTIONS[action], context_ref=ref,
-        normalized_input={"operator_ref": ref, **payload},
-        guard=lambda: _guarded_day(ref, action, body["write_token"], payload["date"]),
-        mutate=mutate)
+        request_key=body["request_key"],
+        action=ACTIONS[action],
+        context_ref=ref,
+        normalized_input={"operator_ref": ref, **calendar_command_json(payload)},
+        admit_ticket=lambda: admit_write_context(body["write_token"], ref, ACTIONS[action]),
+        guard=lambda ticket: _guarded_day(ref, ticket, payload["date"]),
+        mutate=mutate,
+    )
     return json_response(outcome)
 
 
 @read_endpoint
 def operator_calendar_range_preview(ref):
     body = json_body({"input"})
+    request_range = WorkbenchOperatorCalendarService.normalize("range_clear", body["input"])
     as_of = current_snapshot_time()
     reader = _reader()
-    # 在同一读事务内核对人员并绑定这段日期的个人日历快照。
+    # 在同一读事务内核对人员并预检这段日期；预检结果不续读，确认时由写令牌核对人员和命中的日期都没变。
     with TransactionManager(g.db).transaction():
         identity, resource_state = _operator_state(reader, ref)
-        revisions = read_source_revisions(g.db, OPERATOR_CALENDAR_SOURCE_KEYS)
         service = _service(identity.entity_key)
-        preview = service.preview_range_clear(body["input"])
+        preview = service.preview_range_clear(request_range)
         data = {"operator_ref": ref, "range": preview["request"], "count": preview["count"],
                 "days": [WorkbenchOperatorCalendarService.public_day(day) for day in preview["days"]],
-                "write_context": issue_write_context(ref, [ACTIONS["range_clear"]], {"resource": resource_state, "preview": preview})}
-        snapshot = bind_read_snapshot({"kind": "operator_calendar_range", "ref": ref, **preview["request"]},
-                                      {"operator": asdict(identity), "revisions": revisions}, as_of=as_of)
-    return query_success(data, snapshot)
+                "write_context": issue_write_context(ref, [ACTIONS["range_clear"]],
+                                                     _write_binding(resource_state, preview["facts"]))}
+    return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
@@ -158,10 +155,14 @@ def operator_calendar_range_clear(ref):
         return service.apply_checked("range_clear", payload, checked_state)
 
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"], action=ACTIONS["range_clear"], context_ref=ref,
+        request_key=body["request_key"],
+        action=ACTIONS["range_clear"],
+        context_ref=ref,
         normalized_input={"operator_ref": ref, **payload},
-        guard=lambda: _guarded_range(ref, body["write_token"], payload),
-        mutate=mutate)
+        admit_ticket=lambda: admit_write_context(body["write_token"], ref, ACTIONS["range_clear"]),
+        guard=lambda ticket: _guarded_range(ref, ticket, payload),
+        mutate=mutate,
+    )
     return json_response(outcome)
 
 

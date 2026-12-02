@@ -6,40 +6,36 @@ import APSResourceAPI from './resource-api.js';
 import APSProcessAPI from './ProcessAPI.js';
 import CalibrationAPI from './CalibrationAPI.js';
 
-function initialRule(value) {
-  try { return { value: M.rule(value), error: null }; }
-  catch (error) { return { value: M.rule(null), error }; }
-}
 // 列筛选取值的唯一数据源入口：按表格所属的领域选——零件工艺表、校准明细表，其余是基础资料列表。
 function facetSource(kind) {
   return kind === 'part' ? APSProcessAPI : kind === 'calibration' ? CalibrationAPI : APSResourceAPI.forNamespace('resources');
 }
-function ResourceTableFilter({ column, kind, scope, filter, matchingCount, owner, onFilter, onClose, scopeTransform = M.toolbarScope, pageSize = 100 }) {
-  const current = React.useMemo(() => initialRule(filter), [filter]), panel = React.useRef(null), search = React.useRef(null);
+function ResourceTableFilter({ column, kind, baseScope, scopeKey, preparedRule, matchingCount, owner, onFilter, onClose, pageSize = 100 }) {
+  const panel = React.useRef(null), search = React.useRef(null);
   const close = React.useRef(onClose); close.current = onClose;
   const [draftQuery, setDraftQuery] = React.useState('');
   const [request, setRequest] = React.useState({ query: '', page: 1, size: pageSize });
   const [version, setVersion] = React.useState(0);
   const [changeError, setChangeError] = React.useState(null);
   const [position, setPosition] = React.useState({ visibility: 'hidden' });
-  const baseScope = scopeTransform(scope, column.key), scopeKey = M.signature(baseScope), id = React.useId(), portal = owner.closest('[role="dialog"]') || document.body;
+  const id = React.useId(), portal = owner.closest('[role="dialog"]') || document.body;
   const queryText = request.query.trim();
   const facetQuery = { scope: baseScope, column: column.key, ...request, query: queryText };
-  const facetRead = useQuery(signal => facetSource(kind).facets(kind, facetQuery, signal).then(raw => M.facets(raw, facetQuery)),
-    [M.signature({ kind, column: column.key, scope: baseScope, request: { ...request, query: queryText }, version })]);
+  const facetRead = useQuery(signal => facetSource(kind).facets(kind, facetQuery, signal),
+    [M.signature({ kind, column: column.key, scopeKey, request: { ...request, query: queryText }, version })]);
   const result = facetRead.result, data = result && result.data, loading = facetRead.loading, readError = facetRead.error;
-  const normalized = current.value, selectedKeys = React.useMemo(() => new Set(normalized.values), [normalized]);
-  const needed = !!queryText || normalized.values.length > 0;
+  const prepared = preparedRule.rule, ruleError = preparedRule.error;
+  const selectedKeys = prepared.keys;
+  const needed = !!queryText || selectedKeys.size > 0;
   const snapshot = request.snapshot_ref || result && result.meta.snapshot_ref;
   // List filtering and paging cannot invalidate the menu's own facet snapshot or complete key set.
   // 全部匹配值只在用得上（needed）时读；同一个 keysKey 下改勾选让它暂时用不上再用上，是同一读取身份，沿用已读到的结果不重读。
   const keysKey = snapshot ? M.signature({ kind, column: column.key, scopeKey, query: queryText, snapshot, version }) : '';
   const keysQuery = { scope: baseScope, column: column.key, query: queryText, size: pageSize, snapshot_ref: snapshot };
-  const keyRead = useQuery(signal => facetSource(kind).facetSelection(kind, keysQuery, signal)
-    .then(raw => M.selection(raw, { ...keysQuery, expected_total: data ? data.page.total : undefined })), [keysKey], { enabled: !!keysKey && needed });
+  const keyRead = useQuery(signal => facetSource(kind).facetSelection(kind, keysQuery, signal), [keysKey], { enabled: !!keysKey && needed });
   const keyResult = keyRead.result, keyError = needed && keyRead.error, keyLoading = needed && keyRead.loading && !readError;
-  const group = React.useMemo(() => keyResult ? M.groupState(normalized, keyResult.data.keys) : { all: !needed && normalized.mode === 'exclude' && !!data && data.page.total > 0, mixed: false }, [keyResult, normalized, needed, data && data.page.total]);
-  const blocked = loading || !!readError || !!current.error || keyLoading;
+  const group = React.useMemo(() => keyResult ? M.groupState(prepared, keyResult.data.keys) : { all: !needed && prepared.mode === 'exclude' && !!data && data.page.total > 0, mixed: false }, [keyResult, prepared, needed, data && data.page.total]);
+  const blocked = loading || !!readError || !!ruleError || keyLoading;
   React.useLayoutEffect(() => {
     const scrollPositions = new Map();
     for (let node = owner; node; node = node.parentElement) scrollPositions.set(node, [node.scrollLeft, node.scrollTop]);
@@ -111,7 +107,7 @@ function ResourceTableFilter({ column, kind, scope, filter, matchingCount, owner
   function selectAll(enabled) {
     if (blocked || keyError || !data || !data.page.total) return;
     if (!queryText) commitChange(() => ({ mode: enabled ? 'exclude' : 'include', values: [] }));
-    else if (keyResult) commitChange(() => M.toggleKeys(filter, keyResult.data.keys, enabled));
+    else if (keyResult) commitChange(() => M.toggleKeys(prepared, keyResult.data.keys, enabled));
   }
   return createPortal(<section ref={panel} className="wb-resource-table-filter wb-control-popup wb-filter-pop" data-wb-table-filter="true"
     role="dialog" aria-modal="true" aria-labelledby={id} style={{ position: 'fixed', zIndex: 'var(--wb-z-popup)', ...position }}>
@@ -130,15 +126,15 @@ function ResourceTableFilter({ column, kind, scope, filter, matchingCount, owner
         ref={node => { if (node) node.indeterminate = group.mixed; }}
         onChange={event => selectAll(event.target.checked)} />（全选）</label>
       <span className="muted">{data ? data.page.total + ' 个值' : ''}</span></div>
-    <ErrorBox error={current.error} /><ErrorBox error={readError} /><ErrorBox error={keyError} /><ErrorBox error={changeError} />
+    <ErrorBox error={ruleError} /><ErrorBox error={readError} /><ErrorBox error={keyError} /><ErrorBox error={changeError} />
     {(readError || keyError) && <Button className="mini" icon="refresh-cw" onClick={readFirst}>回到第 1 页重新查询</Button>}
     {keyLoading && <span role="status" className="muted">正在读取全部匹配值…</span>}
     <div className="wb-table-facet-options wb-filter-pop-options" role="group" aria-label={column.title + '列值'} aria-busy={loading || keyLoading}>
       {loading && <p role="status">正在读取列值…</p>}
       {data && !data.options.length && <p role="status">{queryText ? '没有匹配的列值' : '当前范围没有列值'}</p>}
       {data && data.options.map(option => <label key={option.key} data-facet-key={option.key} className="wb-table-facet-option wb-filter-pop-option">
-        <input type="checkbox" aria-label={option.label === '' ? '（空白）' : option.label} checked={(normalized.mode === 'include') === selectedKeys.has(option.key)} disabled={blocked}
-          onChange={event => { const checked = event.target.checked; commitChange(() => M.toggle(filter, option.key, checked)); }} />
+        <input type="checkbox" aria-label={option.label === '' ? '（空白）' : option.label} checked={(prepared.mode === 'include') === selectedKeys.has(option.key)} disabled={blocked}
+          onChange={event => { const checked = event.target.checked; commitChange(() => M.toggle(prepared, option.key, checked)); }} />
         <span className="wb-filter-pop-option-label">{option.label === '' ? '（空白）' : option.label}</span>
         <span className="muted wb-filter-pop-option-count">{option.count}</span></label>)}
     </div>

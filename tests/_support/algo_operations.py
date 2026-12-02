@@ -40,7 +40,7 @@ def make_batch_operation(**overrides: Any) -> BatchOperation:
     defaults = dict(
         id=op_id, op_code=f"OP{op_id}", batch_id="B1", piece_id=None, seq=1, op_type_id="T1", op_type_name="T1",
         source="internal", machine_id=None, operator_id=None, supplier_id=None, setup_hours=0.0, unit_hours=1.0,
-        ext_days=None, status="pending", created_at=None,
+        ext_days=None, created_at=None,
     )
     return _build(BatchOperation, defaults, overrides)
 
@@ -49,7 +49,7 @@ def make_batch(**overrides: Any) -> Batch:
     """批次；默认数量 1、普通优先级、已齐套、无交期。"""
     defaults = dict(
         batch_id="B1", part_no="P1", part_name=None, quantity=1, due_date=None, priority="normal",
-        ready_status="yes", ready_date=None, status="pending", remark=None, created_at=None, updated_at=None,
+        ready_status="yes", ready_date=None, remark=None, created_at=None, updated_at=None,
     )
     return _build(Batch, defaults, overrides)
 

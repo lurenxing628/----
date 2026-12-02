@@ -1,4 +1,4 @@
-"""回归测试：交期判定的“排他下界”口径在三处统计中一致——共享的 due_exclusive() 把交期次日 0 点作为边界，使得完工时间正好落在该边界时，evaluation.compute_metrics、schedule_summary.build_result_summary 与 common.compute_overdue_bucket_groups 都判为逾期 1 单且边界拖期为 0。"""
+"""回归测试：交期判定的“排他下界”口径在三处统计中一致——共享的 due_exclusive() 把交期次日 0 点作为边界，使得完工时间正好落在该边界时，evaluation.compute_metrics、schedule_summary.build_result_summary 与 common.compute_overdue_items 都判为逾期 1 单且边界拖期为 0。"""
 
 import time
 from datetime import date, datetime
@@ -6,6 +6,12 @@ from datetime import date, datetime
 from core.algorithm_contracts.resource_pool import DISABLED_RESOURCE_POOL
 from tests._support.algo_operations import make_algo_op, make_batch
 from tests._support.schedule_decode import NO_END_DATE, required_hours_by_op_id
+
+
+def overdue_base_row(batch_id, due_date, finish_dt):
+    """``list_overdue_base_rows`` 产出的批次行形状；有完工时刻的按计划完工。"""
+    return {"batch_id": batch_id, "part_no": "P1", "part_name": "零件", "quantity": 1,
+            "due_date": due_date, "finish_dt": finish_dt, "finish_basis": None if finish_dt is None else "planned"}
 
 
 def test_due_exclusive_consistency() -> None:
@@ -18,8 +24,9 @@ def test_due_exclusive_consistency() -> None:
     from core.models.enums import SortStrategy
     from core.models.schedule_config_runtime_fields import default_snapshot_values
     from core.models.schedule_config_runtime_snapshot import snapshot_from_values
-    from core.services.common.overdue_calculations import compute_overdue_bucket_groups
+    from core.services.common.overdue_calculations import compute_overdue_items
     from core.services.scheduler.contracts.schedule_summary_types import SummaryBuildContext
+    from core.services.scheduler.run.freeze_window import FreezeWindowOutcome
     from core.services.scheduler.summary.schedule_summary import build_result_summary
 
     due_d = date(2026, 2, 1)
@@ -44,7 +51,9 @@ def test_due_exclusive_consistency() -> None:
 
     operations = [make_algo_op(id=1, batch_id="B001")]
     prepared = prepare_evaluation_context(batches={"B001": batch}, expected_operations=operations, seed_results=())
-    metrics = compute_metrics([result], prepared=prepared, seed_occupancies_by_op_id={}, failure_details=[])
+    metrics = compute_metrics(
+        [result], prepared=prepared, seed_occupancies_by_op_id={}, outside_occupancies=(), failure_details=[]
+    )
     assert metrics.overdue_count == 1, f"evaluation overdue_count 应为 1，实际={metrics.overdue_count}"
     assert abs(metrics.total_tardiness_hours - 0.0) < 1e-9, f"边界拖期应为 0，实际={metrics.total_tardiness_hours}"
 
@@ -81,24 +90,19 @@ def test_due_exclusive_consistency() -> None:
         algo_mode="greedy",
         objective_name="min_overdue",
         time_budget_seconds=5,
-        best_score=(0.0,),
         best_metrics=metrics,
-        frozen_op_ids=set(),
         scheduled_op_ids={1},
-        freeze_meta={
-            "freeze_enabled": False,
-            "freeze_days": 0,
-            "freeze_state": "disabled",
-            "freeze_applied": False,
-            "freeze_disabled_reason": "config_disabled",
-        },
+        freeze=FreezeWindowOutcome(disabled_reason="config_disabled"),
         missing_internal_resource_op_ids=set(),
         readiness_gate_enabled=False,
-        algo_stats={},
+        fallback_counts={},
         graph_analysis_public=None,
         graph_analysis_diagnostics=None,
-        candidate_comparison_public=None,
-        execution_snapshot_revision=None,
+        candidate_comparison_public={
+            "primary_objective": "min_overdue",
+            "target_objectives": ["min_overdue"],
+            "selection": {"selected_score": [0.0]},
+        },
         execution_snapshot_op_ids=[],
         execution_snapshot_op_count=0,
         t0=time.monotonic(),
@@ -109,20 +113,19 @@ def test_due_exclusive_consistency() -> None:
     overdue_batches = result_summary_obj.get("overdue_batches") or {}
     assert int(overdue_batches.get("count") or 0) == 1, f"schedule_summary overdue_count 应为 1，实际={overdue_batches}"
 
-    scheduled, unscheduled, invalid_time = compute_overdue_bucket_groups(
+    items = compute_overdue_items(
         [
-            {"batch_id": "B001", "due_date": "2026-02-01", "finish_time": "2026-02-02 00:00:00"},
-            {"batch_id": "B_NONE", "due_date": None, "finish_time": "2026-02-02 00:00:00"},
-            {"batch_id": "B_SPACE", "due_date": " 2026-02-01 ", "finish_time": "2026-02-02 00:00:00"},
-            {"batch_id": "B_TS", "due_date": "2026-02-01 08:00:00", "finish_time": "2026-02-02 00:00:00"},
+            overdue_base_row("B001", "2026-02-01", finish_dt),
+            overdue_base_row("B_SPACE", " 2026-02-01 ", finish_dt),
+            overdue_base_row("B_TS", "2026-02-01 08:00:00", finish_dt),
         ],
         now_dt=finish_dt,
     )
-    assert [row["batch_id"] for row in scheduled] == ["B001"], f"report scheduled overdue 应只含 B001，实际={scheduled}"
-    assert len(unscheduled) == 0, f"report unscheduled overdue 应为 0，实际={unscheduled}"
-    assert [(row["batch_id"], row["bucket"]) for row in invalid_time] == [
-        ("B_SPACE", "due_date_invalid"),
-        ("B_TS", "due_date_invalid"),
+    # 完工正好落在交期次日 0 点：预计超期 1 单、边界拖期为 0；交期写法不对的两批单列。
+    assert [(row["batch_id"], row["bucket_label"], row["delay_hours"]) for row in items] == [
+        ("B001", "预计超期", 0.0),
+        ("B_SPACE", "交期写法异常", None),
+        ("B_TS", "交期写法异常", None),
     ]
 
 
@@ -133,7 +136,7 @@ def test_due_exclusive_max_due_sentinel_end_to_end_not_overdue() -> None:
     from core.algorithm_contracts.types import ScheduleResult
     from core.algorithms.evaluation import compute_metrics
     from core.algorithms.evaluation_completion import prepare_evaluation_context
-    from core.services.common.overdue_calculations import compute_overdue_bucket_groups
+    from core.services.common.overdue_calculations import compute_overdue_items
 
     finish_dt = datetime(2026, 2, 2, 0, 0, 0)
     batch = make_batch(batch_id="B900", due_date="9999-12-31")
@@ -152,20 +155,17 @@ def test_due_exclusive_max_due_sentinel_end_to_end_not_overdue() -> None:
 
     operations = [make_algo_op(id=1, batch_id="B900")]
     prepared = prepare_evaluation_context(batches={"B900": batch}, expected_operations=operations, seed_results=())
-    metrics = compute_metrics([result], prepared=prepared, seed_occupancies_by_op_id={}, failure_details=[])
+    metrics = compute_metrics(
+        [result], prepared=prepared, seed_occupancies_by_op_id={}, outside_occupancies=(), failure_details=[]
+    )
     assert metrics.overdue_count == 0, f"9999-12-31 哨兵交期不应判逾期，实际 overdue_count={metrics.overdue_count}"
     assert abs(metrics.total_tardiness_hours - 0.0) < 1e-9, f"9999-12-31 哨兵交期拖期应为 0，实际={metrics.total_tardiness_hours}"
 
-    scheduled, unscheduled, invalid_time = compute_overdue_bucket_groups(
-        [
-            {"batch_id": "B900", "due_date": "9999-12-31", "finish_time": "2026-02-02 00:00:00"},
-            {"batch_id": "B901", "due_date": "9999-12-31", "finish_time": None},
-        ],
+    items = compute_overdue_items(
+        [overdue_base_row("B900", "9999-12-31", finish_dt), overdue_base_row("B901", "9999-12-31", None)],
         now_dt=finish_dt,
     )
-    assert scheduled == [], f"9999-12-31 哨兵交期不应进已排程逾期桶，实际={scheduled}"
-    assert unscheduled == [], f"9999-12-31 哨兵交期不应进未排程逾期桶，实际={unscheduled}"
-    assert invalid_time == [], f"9999-12-31 是合法哨兵交期，不应进异常桶，实际={invalid_time}"
+    assert items == [], f"9999-12-31 是合法哨兵交期，有无完工时刻都不进超期清单，实际={items}"
 
     from unittest.mock import patch
 
@@ -214,7 +214,7 @@ def test_due_exclusive_max_due_sentinel_end_to_end_not_overdue() -> None:
             start_dt=START_DT,
             end_date=NO_END_DATE,
             downtime_map={},
-            seed_results=[],
+            outside_occupancies=(), seed_results=[],
             resource_pool=DISABLED_RESOURCE_POOL,
             version=0,
             readiness_gate_enabled=False,
@@ -245,23 +245,27 @@ def test_prepared_due_sources_keep_order_and_a_new_preparation_reads_current_inp
     result = ScheduleResult(op_id=1, op_code="OP1", batch_id="B1", seq=1, machine_id="M1", operator_id="O1",
                             start_time=datetime(2026, 1, 1, 8), end_time=datetime(2026, 1, 3, 1), source="internal")
     prepared = prepare_evaluation_context(batches=batches, expected_operations=[operation], seed_results=())
-    metrics = compute_metrics([result], prepared=prepared, seed_occupancies_by_op_id={}, failure_details=[])
+    metrics = compute_metrics(
+        [result], prepared=prepared, seed_occupancies_by_op_id={}, outside_occupancies=(), failure_details=[]
+    )
     assert (metrics.overdue_count, metrics.total_tardiness_hours, metrics.weighted_tardiness_hours) == (1, 25.0, 75.0)
     assert metrics.unscheduled_batch_ids_sample == ["B3(bad-due)", "B2"]
     assert metrics.invalid_due_batch_ids_sample == ["B3"]
     absent = collect_batch_completion([], failure_details=[{"op_id": 1, "batch_id": "B1"}], prepared=prepared)
     assert absent.incomplete_work_weight == 6.0  # critical 3 + urgent 2 + normal 1.
-    empty = compute_metrics([], prepared=prepared, seed_occupancies_by_op_id={}, failure_details=[])
+    empty = compute_metrics(
+        [], prepared=prepared, seed_occupancies_by_op_id={}, outside_occupancies=(), failure_details=[]
+    )
     assert empty.unscheduled_batch_ids_sample == ["B1(2026-01-01)", "B3(bad-due)", "B2"]
 
     batches["B1"].priority = "normal"
     batches["B1"].due_date = "2026-01-02"
     reprepared = compute_metrics(
         [result], prepared=prepare_evaluation_context(batches=batches, expected_operations=[operation], seed_results=()),
-        seed_occupancies_by_op_id={}, failure_details=[])
+        seed_occupancies_by_op_id={}, outside_occupancies=(), failure_details=[])
     assert (reprepared.overdue_count, reprepared.total_tardiness_hours, reprepared.weighted_tardiness_hours) == (1, 1.0, 1.0)
     operation.id = 2
     current = compute_metrics(
         [result], prepared=prepare_evaluation_context(batches=batches, expected_operations=[operation], seed_results=()),
-        seed_occupancies_by_op_id={}, failure_details=[])
+        seed_occupancies_by_op_id={}, outside_occupancies=(), failure_details=[])
     assert current.completion.missing_operation_count == current.completion.unexpected_result_count == 1

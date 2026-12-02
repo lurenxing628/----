@@ -6,7 +6,6 @@ import { Button as BaseButton, Modal } from './ResourceControls.jsx';
 import { SMIcon } from './shared/ui/icons.jsx';
 import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
 
 function Button({ children, icon, className = 'btn', ...props }) {
   const label = typeof children === 'string' ? children : props['aria-label'];
@@ -24,38 +23,46 @@ function Confirm({ action, row, reason, onClose, onConfirm }) {
     footer={<><Button onClick={onClose}>取消</Button><Button icon={action === 'delete' ? 'trash-2' : 'check'} className={'btn ' + (action === 'delete' ? 'danger' : 'primary')} reason={reason} disabled={!ready} onClick={onConfirm}>确认{action === 'create' ? '新增' : action === 'delete' ? '删除' : '恢复'}</Button></>}>
     <div className="modal-b form scroll sm-wrap-anywhere">
       {row && <p><strong>{row.filename}</strong><br />文件修改时间 {WorkbenchFormat.dateTime(row.time)} · {row.size_bytes} 字节<br />文件存在，本次还没有做完整性检查。</p>}
-      <p>{action === 'create' ? '备份当前数据库。' : action === 'delete' ? '仅删除此备份文件，删除后不能撤销。' : '将用所选备份替换当前数据库。系统会先生成保护副本；完整性检查不通过时自动还原。'}</p>
-      {action === 'restore' && <p className="sm-notice">一旦提交恢复，业务操作会停用。无论恢复成功还是已还原，都要关闭整个软件再启动；只刷新浏览器不算重启。</p>}
+      <p>{action === 'create' ? '备份当前数据库。' : action === 'delete' ? '仅删除此备份文件，删除后不能撤销。' : '将用所选备份替换当前数据库。系统先检查所选备份的完整性和版本，不通过就不动当前数据库；通过后先生成保护副本再替换，替换失败时自动还原。'}</p>
+      {action === 'restore' && <p className="sm-notice">所选备份通过检查后，业务操作会停用；无论恢复成功还是已还原，都要关闭整个软件再启动，只刷新浏览器不算重启。备份没通过检查时软件照常可用，不用重启。</p>}
       {destructive && <label className="sm-inline-label"><input type="checkbox" checked={checked} onChange={event => setChecked(event.target.checked)} />我已核对所选文件与操作影响</label>}
       {action === 'restore' && <label className="field sm-field-gap"><span>输入「恢复」确认</span><input value={typed} onChange={event => setTyped(event.target.value)} /></label>}
     </div>
   </Modal>;
 }
-// 系统拒绝提交时，按这次要做的事说清楚什么没有发生。
-const rejectedText = { create: '系统拒绝了这次提交，没有新增备份。', delete: '系统拒绝了这次提交，没有删除备份。',
-  restore: '系统拒绝了这次提交，没有开始恢复。', config: '系统拒绝了这次提交，配置没有改动。' };
 function Outcome({ command }) {
-  const { result, error, busy, storageError } = command;
-  const intent = command.intent || result && result.intent;
-  if (!intent && !storageError) return null;
+  const { intent, result, error, busy, unconfirmedFile } = command;
+  if (!intent && !result && !error && !unconfirmedFile) return null;
   const op = result && result.kind === 'file_operation' && result.operation;
+  const canAcknowledgeUnconfirmed = Boolean(unconfirmedFile && command.unconfirmedVerified && !command.unconfirmedVerifying && !command.unconfirmedVerifyError);
+  const candidateEvents = unconfirmedFile ? command.unconfirmedEvents.slice(0, 5) : [];
   return <section className="sm-section sm-maintenance-outcome" aria-label="上次维护操作的结果">
-    <div className="sm-section-head"><h3>{intent ? intent.summary : '上次操作记录不可用'}</h3><div className="sm-actions">
-      {storageError && (!intent || (result && result.kind === 'rejected')) && <Button icon="refresh-cw" busy={busy} onClick={command.rereadStorage}>{WorkbenchTerms.actions.refresh}</Button>}
-      {intent && !(result && result.kind === 'rejected') && <Button icon="refresh-cw" busy={busy} onClick={command.lookup}>{WorkbenchTerms.actions.query_result}</Button>}
-      {command.intent && result && result.terminal && !command.suspended && <Button icon="check" disabled={busy} onClick={command.acknowledge}>确认结果</Button>}
+    <div className="sm-section-head"><h3>{intent ? intent.summary : unconfirmedFile ? unconfirmedFile.summary : '维护操作结果'}</h3><div className="sm-actions">
+      {!busy && !command.suspended && !unconfirmedFile && <Button icon="check" disabled={command.configRefreshing} onClick={command.acknowledgeOutcome}>确认结果</Button>}
     </div></div>
-    {intent && <WorkbenchReference label="操作编号" value={intent.request_key} />}
-    <ErrorBox error={storageError || error} />
-    {busy && <p role="status">正在等待维护结果，没有重新提交。</p>}
+    <ErrorBox error={error} />
+    {command.configUnconfirmed && !busy && !command.maintenanceRequired && <div className="sm-actions"><Button icon="refresh-cw" className="btn primary" disabled={command.configReplayLocked || command.configRefreshing} reason={command.configReplayReason} onClick={command.replayConfig}>重试核对上次结果</Button></div>}
+    {busy && <p role="status">正在执行维护操作，请稍候…</p>}
+    {unconfirmedFile && !busy && !command.suspended && <div className="sm-notice" data-unconfirmed-file-verification>
+      <p>上次「{unconfirmedFile.summary}」{unconfirmedFile.filename ? '（' + unconfirmedFile.filename + '）' : ''}结果待确认，已独立无筛选读取维护记录用于核对。</p>
+      {command.unconfirmedVerifying && <p role="status">正在无筛选读取维护记录…</p>}
+      <ErrorBox error={command.unconfirmedVerifyError} />
+      {command.unconfirmedVerified && (candidateEvents.length > 0 ? <div role="status">
+        <p>最近外部维护记录（若同期有同类操作，请对照维护记录详情中的时间与事件编号核实）：</p>
+        <ul>{candidateEvents.map(item => <li key={item.key}>{item.summary} · {labels[item.status] || item.status}{item.time ? ' · ' + WorkbenchFormat.dateTime(item.time) : ''}</li>)}</ul>
+      </div> : <p role="status">已无筛选读取维护记录，暂未查到外部维护事件；请对照备份清单与事件详情核实。</p>)}
+      <div className="sm-actions">
+        <Button icon="refresh-cw" busy={command.unconfirmedVerifying} onClick={command.verifyUnconfirmedFile}>重新读取维护记录</Button>
+        <Button icon="check" disabled={!canAcknowledgeUnconfirmed} reason={canAcknowledgeUnconfirmed ? '' : '请先成功读取最新备份与维护记录后再确认。'} onClick={command.acknowledgeUnconfirmedFile}>已核对维护记录</Button>
+      </div>
+    </div>}
     {op ? <div role="status"><p><strong className={op.state === 'succeeded' ? 'sm-tone-success' : 'sm-tone-warning'}>{labels[op.state]}</strong> · {op.message}</p>
       <WorkbenchReference label="维护记录与结果代码" entries={{ '维护编号': op.job_ref, '结果代码': op.code }} />
-      <p>更新时间：{WorkbenchFormat.dateTime(op.updated_at)}<br />操作记录：{op.audit_persisted ? '已留存' : '未确认留存'}{op.replayed ? ' · 查询上次结果' : ''}</p>
+      <p>更新时间：{WorkbenchFormat.dateTime(op.updated_at)}<br />操作记录：{op.audit_persisted ? '已留存' : '未确认留存'}</p>
       {op.filename && <p>目标文件：{op.filename}</p>}{op.protection_filename && <p>保护副本：{op.protection_filename}</p>}
       <details className="sm-rules"><summary>维护阶段</summary>{op.history.map((step, index) => <p key={index}>{WorkbenchFormat.dateTime(step.time)} · {labels[step.state]}</p>)}</details>
     </div> : result && result.kind === 'config' ? <div role="status"><p>{result.command.result === 'committed' ? '八项维护配置已保存，操作记录已留存。' : '配置没有变化，没有写入新的操作记录。'}</p>
-      <WorkbenchReference label="保存结果编号" value={result.command.receipt_ref} />{result.command.replayed && <p>查询上次结果</p>}</div> : result && result.kind === 'rejected' ? <p role="status">{rejectedText[intent.action]}请按上面的提示改好后重新提交。</p> : null}
-    {intent && !(result && result.terminal) && <p className="sm-note">{result && result.kind === 'not_recorded' ? result.message : '上次操作还没有确认结果。'}请点「查询结果」，勿重复提交。{intent.action === 'restore' ? '确认恢复结果前，业务操作暂停。' : ''}</p>}
+      <WorkbenchReference label="保存结果编号" value={result.command.receipt_ref} /></div> : null}
   </section>;
 }
 // 叫法与顶栏一致：顶栏是「切换深色 / 切换浅色」和「紧凑表格」。

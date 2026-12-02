@@ -6,7 +6,6 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import DashboardEvidence from './DashboardEvidence.jsx';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
-import DashboardAnalysisPanels from './DashboardAnalysisPanels.jsx';
 import OutsourcingWorkspace from './OutsourcingWorkspace.jsx';
 import { object } from './shared/contract/kit.js';
 
@@ -21,9 +20,8 @@ function navigationTarget(n) {
 }
 
 const value = v => v === null || v === undefined || v === '' ? '未填写' : typeof v === 'boolean' ? v ? '是' : '否' : String(v);
-// Hour columns carry the unit in their header; cells show the number only.
-const hoursValue = v => WorkbenchFormat.number(v, 2);
 const dateOnly = v => v === null || v === undefined || v === '' ? '未填写' : WorkbenchFormat.date(v);
+const isCalendarLimitIssue = issue => issue.code === 'calendar_range_limit' || issue.code === 'calendar_fact_limit';
 
 function Risk({ risk }) { return <span className={'dy-badge ' + (risk.code === 'due_not_applicable' ? 'neutral' : risk.active === true ? 'danger' : risk.active === false ? 'success' : 'warning')}>{risk.code === 'due_not_applicable' ? '交期风险不适用' : risk.active === true ? '风险仍在' : risk.active === false ? '当前无风险' : '风险未知'}</span>; }
 function Status({ handling }) { return <span className={'dy-badge ' + ({ new: 'neutral', following: 'info', awaiting_verification: 'warning', closed: 'success' }[handling.status])}>{C.statuses[handling.status]}</span>; }
@@ -41,10 +39,11 @@ function Overview({ data, analysis, loading = false, error = null, analysisLoadi
       if (k === 'pressure' || k === 'pending') {
         const p = analysis && analysis[k === 'pressure' ? 'pressure' : 'pending'];
         const pending = !p && (loading || analysisLoading), failure = !p && (error || analysisError);
+        const pressureUnavailable = k === 'pressure' && p && p.state === 'unavailable';
         return <button type="button" className="dy-metric" key={k} aria-busy={pending && !failure} onClick={() => onAnalysis(k === 'pressure' ? 'delivery' : 'material')}>
           <span>{k === 'pressure' ? '资源压力' : '待排批次'}</span><strong><MetricValue pending={pending} error={failure}>{!p ? '未读取' : p.count === null ? '未知' : p.count}</MetricValue></strong>
-          <small>{k === 'pressure' ? '日峰值占用率 ≥ 90%' : '全部待排批次'}</small>
-          {p && k === 'pressure' && (p.unknown_resources > 0 || p.zero_capacity_resources > 0) && <small>{[p.unknown_resources > 0 && '可排时间未记录 ' + p.unknown_resources + ' 项', p.zero_capacity_resources > 0 && '没有可排时间 ' + p.zero_capacity_resources + ' 项'].filter(Boolean).join(' · ')}</small>}
+          <small>{k === 'pressure' ? (pressureUnavailable ? '暂无法计算' : '日峰值占用率 ≥ 90%') : '全部待排批次'}</small>
+          {p && k === 'pressure' && !pressureUnavailable && (p.unknown_resources > 0 || p.zero_capacity_resources > 0) && <small>{[p.unknown_resources > 0 && (analysis.issues.some(isCalendarLimitIssue) ? '班表未读取 ' : '可排时间未记录 ') + p.unknown_resources + ' 项', p.zero_capacity_resources > 0 && '没有可排时间 ' + p.zero_capacity_resources + ' 项'].filter(Boolean).join(' · ')}</small>}
         </button>;
       }
       const s = data && data.categories[k], pending = !s && loading, failure = !s && error;
@@ -149,29 +148,6 @@ function NavigationConfirmation({ entry, error, onClose, onConfirm }) {
   </Modal>;
 }
 
-function PressureDetails({ resource, planRef }) {
-  const [open, setOpen] = React.useState(false), w = resource.window_metrics;
-  return <details onToggle={event => setOpen(event.currentTarget.open)}><summary>计算与资料</summary><dl className="dy-facts">
-    <div><dt>班内工序累计（小时）</dt><dd>{hoursValue(w.summed_load_hours)}</dd></div><div><dt>班内重复计时（小时）</dt><dd>{hoursValue(w.overlap_hours)}</dd></div>
-    <div><dt>班内工序累计 / 可排时间</dt><dd>{WorkbenchFormat.percent(w.demand_ratio)}</dd></div><div><dt>资料状态</dt><dd>{T.resource_states[w.state]}{w.unknown_days > 0 && ' · ' + w.unknown_days + ' 天班表未记录'}</dd></div>
-  </dl><Issues issues={w.issues} /><DashboardAnalysisPanels.ResourceDays planRef={planRef} resourceRef={resource.resource_ref} enabled={open} /></details>;
-}
-
-function Pressure({ data, navigate }) {
-  const p = data.resource_pressure, common = data.analysis && data.analysis.resource_common, rows = data.analysis && data.analysis.resources;
-  return <section aria-label="资源压力"><div className="dy-heading"><h3>正式计划资源压力</h3>{data.plan && <Button reasonDisplay="inline" icon="arrow-right" onClick={() => navigate({ view: 'gantt', context: { plan_ref: data.plan.plan_ref }, enabled: true })}>计划甘特</Button>}</div>
-    {!rows || !rows.length ? <EmptyState kind="empty" title={!rows ? '资源压力暂时无法计算。' : '当前正式计划没有资源占用数据。'} /> : <div className="dy-scroll"><table className="dy-resource"><caption className="wb-sr-only">正式计划资源压力</caption><thead><tr><th scope="col">资源</th><th scope="col">可排总时长（小时）</th><th scope="col">班内已占（小时）</th><th scope="col">占用比例</th><th scope="col">重叠时长（小时）</th><th scope="col">班外占用（小时）</th><th scope="col">详情</th></tr></thead><tbody>{rows.map(r => {
-      const w = r.window_metrics;
-      return <tr key={r.kind + r.resource_ref} data-resource-ref={r.resource_ref}><td><b>{r.label || '名称未填写'}</b><div className="dy-muted">{T.resource_kinds[r.kind]} · {value(w.operation_count)} 道工序</div></td>
-        <td>{hoursValue(w.available_hours)}</td><td>{hoursValue(w.occupied_hours)}</td><td>{WorkbenchFormat.percent(w.utilization_ratio)}</td>
-        <td>{hoursValue(w.overlap_span_hours)}</td><td>{hoursValue(w.outside_calendar_hours)}</td><td><PressureDetails resource={r} planRef={data.plan.plan_ref} /></td></tr>;
-    })}</tbody></table></div>}
-    <details className="dy-evidence"><summary>统计范围与计算说明</summary>{p.time_scope && <p>从 {WorkbenchFormat.dateTime(p.time_scope.range_start, { seconds: true, fractions: true })} 至 {WorkbenchFormat.dateTime(p.time_scope.range_end, { seconds: true, fractions: true })}，结束时刻不计入。</p>}
-      {common && <p>使用本次读取的正式计划班表，包含 {common.cohort.length} 项设备、人员。</p>}<p>班内已占时间按班表内有工序安排的时段计一次。重叠时长按同时安排多道工序的时段计时，班内重复计时按多占的份数累计。班外占用包括跨休息和夜间的安排。</p>
-    </details>
-  </section>;
-}
-
 function Candidates({ data, navigate }) {
   const c = data.candidate_catalog;
   return <section aria-label="候选方案列表"><div className="dy-heading"><h3>候选方案列表</h3><div className="dy-tools"><Button reasonDisplay="inline" icon="history" onClick={() => navigate({ view: 'analysis', context: { source: 'run_history' }, enabled: true })}>排产记录</Button>
@@ -197,11 +173,11 @@ function ExternalHandlingState({ summary }) {
 
 const DashboardPanels = {
   Overview, Rail, Filters, Pager, List, Gaps, Facts, Evidence, Detail, NavigationConfirmation,
-  navigationTarget, Pressure, Candidates, Risk, Status, CategoryState, value, ExternalRegistration, ExternalHandlingState
+  navigationTarget, Candidates, Risk, Status, CategoryState, value, isCalendarLimitIssue, ExternalRegistration, ExternalHandlingState
 };
 
 export {
   DashboardPanels, Overview, Rail, Filters, Pager, List, Gaps, Facts, Evidence, Detail, NavigationConfirmation,
-  navigationTarget, Pressure, Candidates, Risk, Status, CategoryState, value, ExternalRegistration, ExternalHandlingState
+  navigationTarget, Candidates, Risk, Status, CategoryState, value, isCalendarLimitIssue, ExternalRegistration, ExternalHandlingState
 };
 export default DashboardPanels;

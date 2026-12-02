@@ -4,22 +4,25 @@ from io import BytesIO
 
 from flask import current_app, g, request, send_file
 
+from core.models.content import content_text
 from core.models.workbench_batch import object_fields, public_ref
 from core.models.workbench_batch_file import MAX_BYTES, MAX_ROWS, MIME
 from core.models.workbench_batch_query import batch_scope, snapshot_scope
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.workbench import messages
 from core.services.workbench.batch.file_codec import write_batch_file
 from core.services.workbench.batch.files import WorkbenchBatchFileService
 from core.services.workbench.batch.queries import WorkbenchBatchQueryService
+from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.commands import WorkbenchCommandService
 from core.shared.strict_json import load_strict_json
 from web.api_responses import json_response, query_success
 
-from .api_responses import api_endpoint, read_endpoint
-from .batch_context import BODY, STALE, load_preview, retry_message, save_preview
-from .read_context import bind_read_snapshot, current_snapshot_time
+from .api_responses import api_endpoint
+from .batch_context import BODY, STALE, admit_preview, load_preview, retry_message, save_preview
+from .read_context import bind_read_snapshot, current_snapshot_time, fact_value, resolve_read_snapshot, unbound_snapshot
 from .request_json import command_body, read_json_body, rejecter, single_value_arguments
-from .write_context import preview_write_context, validate_preview_confirmation
+from .write_context import preview_write_context
 
 
 def download(content, name, count):
@@ -36,7 +39,7 @@ def batch_template():
     return download(write_batch_file([]), "批次导入模板.xlsx", 0)
 
 
-@read_endpoint
+@api_endpoint
 def batch_import_preview():
     if request.args or set(request.files) != {"file"} or len(request.files.getlist("file")) != 1:
         raise WorkbenchCommandRejected("invalid_input", "请先选择一个批次 XLSX 文件，再点「开始预检」。", 400)
@@ -53,30 +56,33 @@ def batch_import_preview():
     upload = request.files["file"]
     if not upload.filename or not upload.filename.lower().endswith(".xlsx") or not request.form["snapshot_ref"]:
         raise WorkbenchCommandRejected("invalid_input", "批次文件必须是 XLSX，并且要在当前页面数据下导入；文件还没有导入。请刷新页面后重新选择文件。", 400)
+    # 读票先于读文件：过期、改过或别的列表范围签的票当场按数据已更新拒绝，上传的文件一字不读；指纹等读到当前来源修订再核对。
+    read_binding = resolve_read_snapshot(request.form["snapshot_ref"])
+    if read_binding.scope != content_text(snapshot_scope(query)):
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
     content = upload.stream.read(MAX_BYTES + 1)
     mode = request.form["mode"]
     parsed = WorkbenchBatchFileService.read(content, mode)
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
     if mode in ("append", "overwrite"):
-        batch_codes, part_nos = WorkbenchBatchFileService.import_targets(parsed)
         snap_mode = "import_preview"
-        snap_filter = {"batch_codes": batch_codes, "part_nos": part_nos}
+        snap_filter = WorkbenchBatchFileService.import_preview_filter(parsed, mode)
     else:
         snap_mode = "collection"
         snap_filter = None
-    with reader.facts.detached_read_snapshot(
-        bind=lambda fingerprint: bind_read_snapshot(snapshot_scope(query), fingerprint, request.form["snapshot_ref"], as_of=reader.as_of),
-        mode=snap_mode,
-        query_filter=snap_filter,
-    ) as scope:
+
+    def verify_snapshot(fingerprint):
+        if read_binding.fingerprint != fact_value(fingerprint):
+            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+    with reader.facts.detached_read_snapshot(bind=verify_snapshot, mode=snap_mode, query_filter=snap_filter) as scope:
         document = WorkbenchBatchFileService(g.db, current_app.logger).preview(scope, mode, parsed)
         fingerprint = scope.fingerprint()
     token, expires_at = save_preview("import_confirm", None, document, fingerprint, with_expiry=True)
     data = {**document, "preview_ref": token, "expires_at": expires_at, "write_context": None}
     if document["can_confirm"]:
         data["write_context"] = preview_write_context(token, expires_at, ["batch.import_confirm"])
-    snapshot = bind_read_snapshot({"kind": "batch_import_preview", "preview_ref": token}, fingerprint, as_of=reader.as_of)
-    return query_success(data, snapshot)
+    return query_success(data, unbound_snapshot(reader.as_of))
 
 
 @api_endpoint
@@ -87,25 +93,37 @@ def batch_import_confirm():
     if not isinstance(token, str) or not token:
         raise WorkbenchCommandRejected("invalid_input", retry_message("import_confirm", "预检结果编号缺失"), 400)
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
-    with reader.facts.command_snapshot(mode="import_apply") as scope:
-        def guard():
-            binding = load_preview(token, "import_confirm", None)
+
+    def guard(ticket):
+        binding = ticket.confirm_live()
+        scope = BatchFactScope(reader.facts, command=True, mode="import_apply")
+        try:
             if binding["fingerprint"] != scope.fingerprint():
                 raise WorkbenchCommandRejected("stale_write", retry_message("import_confirm", "预检之后批次资料有变化"))
-            validate_preview_confirmation(body["write_token"], token)
-            return binding["input"]
+            return scope, binding["input"]
+        except BaseException:
+            scope.clear()
+            raise
 
-        return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
-            request_key=body["request_key"],
-            action="batch.import_confirm",
-            context_ref=token,
-            normalized_input=normalized,
-            guard=guard,
-            mutate=lambda document: WorkbenchBatchFileService(g.db, current_app.logger).apply(scope, document),
-        ))
+    def mutate(checked):
+        scope, document = checked
+        try:
+            return WorkbenchBatchFileService(g.db, current_app.logger).apply(scope, document)
+        finally:
+            scope.clear()
+
+    return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
+        request_key=body["request_key"],
+        action="batch.import_confirm",
+        context_ref=token,
+        normalized_input=normalized,
+        admit_ticket=lambda: admit_preview(token, "import_confirm", None, body["write_token"]),
+        guard=guard,
+        mutate=mutate,
+    ))
 
 
-@read_endpoint
+@api_endpoint
 def batch_export_preview():
     body = object_fields(read_json_body(BODY), ("selection", "scope", "refs"), ("selection", "scope"))
     query = batch_scope(body["scope"])
@@ -134,11 +152,10 @@ def batch_export_preview():
                 scope.resolve(ref)
             fingerprint = scope.fingerprint()
     else:
-        selection_data, fingerprint = reader.read_selection(query, bind=bind)
-        refs = selection_data["refs"]
+        # 当前筛选可以一批都没有（下载只有表头的清单）；超过一次导出的行数上限在读取/排序前当场拒绝，不签这张票。
+        refs, fingerprint = reader.read_export_selection(query, max_rows=MAX_ROWS, bind=bind)
     token = save_preview("export", None, {"refs": refs}, fingerprint)
-    snapshot = bind_read_snapshot({"kind": "batch_export", "export_ref": token}, fingerprint, as_of=reader.as_of)
-    return query_success({"export_ref": token, "count": len(refs), "selection": body["selection"]}, snapshot)
+    return query_success({"export_ref": token, "count": len(refs), "selection": body["selection"]}, unbound_snapshot(reader.as_of))
 
 
 @api_endpoint
@@ -155,10 +172,10 @@ def batch_export():
     target_refs = tuple(binding["input"]["refs"])
     with reader.facts.detached_read_snapshot(
         bind=verify_export_snapshot,
-        mode="batch_closure",
+        mode="batch_export",
         target_refs=target_refs,
     ) as scope:
-        entities = reader.summaries(scope, binding["input"]["refs"])
+        entities = reader.export_entities(scope, binding["input"]["refs"])
     content = WorkbenchBatchFileService.export(entities)
     return download(content, "批次清单.xlsx", len(entities))
 

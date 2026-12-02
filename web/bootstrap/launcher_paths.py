@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import getpass
-import ntpath
 import os
 import sys
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 from .launcher_observability import RUNTIME_ERROR_FILE, launcher_log_warning
@@ -15,8 +15,17 @@ RUNTIME_DB_LOCK_SUFFIX = ".lock"
 PORTABLE_MARKER_FILE = "aps-portable.txt"
 
 
+@dataclass(frozen=True)
+class RuntimePaths:
+    data_root: str
+    database_path: str
+    log_dir: str
+    backup_dir: str
+    excel_template_dir: str
+
+
 def is_portable_runtime(base_dir: str) -> bool:
-    """随交付目录携带的标记优先于旧安装记录和账户环境变量。"""
+    """随交付目录携带的标记优先于外部账户环境变量。"""
     return os.path.isfile(os.path.join(base_dir, PORTABLE_MARKER_FILE))
 
 
@@ -45,71 +54,42 @@ def current_runtime_owner() -> str:
     return _compose_runtime_owner(user, domain)
 
 
-def read_shared_data_root_from_registry() -> str:
-    try:
-        import winreg  # type: ignore
-    except ImportError:
-        return ""
-    key_read = int(winreg.KEY_READ)
-    wow64_64 = int(winreg.KEY_WOW64_64KEY)
-    for access in (key_read | wow64_64, key_read):
-        try:
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\APS", 0, access)
-        except OSError as exc:
-            launcher_log_warning(None, "读取 APS 共享数据目录注册表失败，尝试下一个访问模式：access=%s error=%s", access, exc)
-            continue
-        with key:
-            try:
-                value = winreg.QueryValueEx(key, "SharedDataRoot")[0]
-            except OSError as exc:
-                launcher_log_warning(None, "读取 APS SharedDataRoot 注册表值失败，将继续使用后续回退路径：%s", exc)
-                value = ""
-        shared_root = _normalize_abs_dir(value)
-        if shared_root:
-            return shared_root
-    return ""
-
-
-def resolve_shared_data_root(base_dir: str, *, frozen: Optional[bool] = None) -> str:
+def resolve_runtime_paths(base_dir: str) -> RuntimePaths:
+    """单次判定便携态与数据根目录，返回应用运行所需的一组一致路径。"""
     if is_portable_runtime(base_dir):
-        return os.path.abspath(os.path.join(base_dir, "user-data"))
-    explicit_root = _normalize_abs_dir(os.environ.get("APS_SHARED_DATA_ROOT"))
-    if explicit_root:
-        return explicit_root
-    base_dir_abs = _normalize_abs_dir(base_dir) or os.path.abspath(str(base_dir or "."))
-    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
-    if not is_frozen:
-        return base_dir_abs
-    registry_root = read_shared_data_root_from_registry()
-    if registry_root:
-        return registry_root
-    program_data = _normalize_abs_dir(os.environ.get("ProgramData"))
-    if program_data:
-        candidate = os.path.join(program_data, "APS", "shared-data")
-        if os.path.isdir(candidate):
-            return candidate
-    return base_dir_abs
+        data_root = os.path.abspath(os.path.join(base_dir, "user-data"))
+        return RuntimePaths(
+            data_root=data_root,
+            database_path=os.path.join(data_root, "db", "aps.db"),
+            log_dir=os.path.join(data_root, "logs"),
+            backup_dir=os.path.join(data_root, "backups"),
+            excel_template_dir=os.path.join(data_root, "templates_excel"),
+        )
+    data_root = _normalize_abs_dir(os.environ.get("APS_SHARED_DATA_ROOT")) or os.path.abspath(base_dir)
+    explicit_db_path = os.environ.get("APS_DB_PATH")
+    explicit_log_dir = _normalize_abs_dir(os.environ.get("APS_LOG_DIR"))
+    return RuntimePaths(
+        data_root=data_root,
+        database_path=explicit_db_path or os.path.join(data_root, "db", "aps.db"),
+        log_dir=explicit_log_dir or os.path.join(data_root, "logs"),
+        backup_dir=os.environ.get("APS_BACKUP_DIR") or os.path.join(data_root, "backups"),
+        excel_template_dir=os.environ.get("APS_EXCEL_TEMPLATE_DIR") or os.path.join(data_root, "templates_excel"),
+    )
 
 
-def resolve_prelaunch_log_dir(runtime_dir: str, *, frozen: Optional[bool] = None) -> str:
-    explicit_log_dir = "" if is_portable_runtime(runtime_dir) else _normalize_abs_dir(os.environ.get("APS_LOG_DIR"))
-    if explicit_log_dir:
-        return explicit_log_dir
-    return os.path.join(resolve_shared_data_root(runtime_dir, frozen=frozen), "logs")
+def resolve_prelaunch_log_dir(runtime_dir: str) -> str:
+    return resolve_runtime_paths(runtime_dir).log_dir
 
 
-def resolve_runtime_db_path(base_dir: str, *, frozen: Optional[bool] = None) -> str:
+def resolve_runtime_db_path(base_dir: str) -> str:
     """解析本次启动将要使用的数据库路径（APS_DB_PATH 优先，否则 shared-data root 下 db/aps.db）。
 
-    合同：必须与 web/bootstrap/factory.py `_apply_runtime_config` 的 DATABASE_PATH 解析逐字同源——
+    合同：与 web/bootstrap/factory.py `_runtime_path_config` 共用 resolve_runtime_paths 同一实现——
     运行时锁的 db-scope 命名空间（B03）依赖这里的结果与 create_app 实际打开的库一致；
-    两处一旦分叉就回到"锁锚定 A、库锚定 B"的同库双开缺口
+    两处共享唯一原语，消除"锁锚定 A、库锚定 B"的同库双开缺口
     （tests/app_runtime/test_runtime_db_scope_lock.py 以合同测试锁定同源性）。
     """
-    explicit_db_path = "" if is_portable_runtime(base_dir) else os.environ.get("APS_DB_PATH")
-    return explicit_db_path or os.path.join(
-        resolve_shared_data_root(base_dir, frozen=frozen), "db", "aps.db"
-    )
+    return resolve_runtime_paths(base_dir).database_path
 
 
 def db_scope_lock_path(db_path: str) -> str:
@@ -141,7 +121,7 @@ def resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir: str) -> str:
         return runtime_log_dir(base)
     if os.path.basename(base).strip().lower() == "logs":
         return base
-    direct_files = [
+    direct_files = (
         "aps_host.txt",
         "aps_port.txt",
         "aps_db_path.txt",
@@ -149,9 +129,11 @@ def resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir: str) -> str:
         RUNTIME_LOCK_FILE,
         RUNTIME_LOCK_FILE + ".guard",
         RUNTIME_ERROR_FILE,
-    ]
+    )
     if any(os.path.lexists(os.path.join(base, name)) for name in direct_files):
         return base
+    if getattr(sys, "frozen", False):
+        return resolve_prelaunch_log_dir(base)
     return os.path.join(base, "logs")
 
 
@@ -159,11 +141,10 @@ def runtime_dir_from_state_dir(state_dir: str) -> str:
     state_dir_abs = os.path.abspath(state_dir)
     if os.path.basename(state_dir_abs).strip().lower() == "logs":
         parent_dir = os.path.dirname(state_dir_abs)
-        if parent_dir:
-            portable_dir = os.path.dirname(parent_dir)
-            if os.path.basename(parent_dir) == "user-data" and is_portable_runtime(portable_dir):
-                return portable_dir
-            return parent_dir
+        portable_dir = os.path.dirname(parent_dir)
+        if os.path.basename(parent_dir).lower() == "user-data" and is_portable_runtime(portable_dir):
+            return portable_dir
+        return parent_dir
     return state_dir_abs
 
 
@@ -204,14 +185,11 @@ def launch_error_path(state_dir: str) -> str:
     return os.path.join(state_dir, RUNTIME_ERROR_FILE)
 
 
-def resolve_runtime_state_paths(runtime_dir_or_state_dir: str) -> Dict[str, str]:
-    """返回运行态状态文件的规范路径集合。"""
+def state_dir_paths(state_dir: str) -> Dict[str, str]:
+    """根据已定型的运行态目录返回状态文件的规范路径集合。"""
 
-    state_dir = resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir)
-    runtime_dir = runtime_dir_from_state_dir(state_dir)
     host_path, port_path, db_path, contract_path = state_contract_paths(state_dir)
     return {
-        "runtime_dir": runtime_dir,
         "state_dir": state_dir,
         "host_path": host_path,
         "port_path": port_path,
@@ -222,12 +200,13 @@ def resolve_runtime_state_paths(runtime_dir_or_state_dir: str) -> Dict[str, str]
     }
 
 
+def resolve_runtime_state_paths(runtime_dir_or_state_dir: str) -> Dict[str, str]:
+    """返回运行态状态文件的规范路径集合。"""
+
+    return state_dir_paths(resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir))
+
+
 def default_chrome_profile_dir(runtime_dir: str) -> str:
     if is_portable_runtime(runtime_dir):
         return os.path.abspath(os.path.join(runtime_dir, "user-data", "chrome109_profile"))
-    local_appdata = str(os.environ.get("LOCALAPPDATA") or "").strip()
-    if local_appdata:
-        if "\\" in local_appdata and "/" not in local_appdata:
-            return os.path.abspath(ntpath.join(local_appdata, "APS", "Chrome109Profile"))
-        return os.path.abspath(os.path.join(local_appdata, "APS", "Chrome109Profile"))
     return os.path.abspath(os.path.join(str(runtime_dir), "chrome109_profile"))

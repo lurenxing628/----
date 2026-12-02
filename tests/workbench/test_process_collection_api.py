@@ -6,7 +6,6 @@ from tests.workbench.process_collection_api_support import (
     COLLECTION,
     LIST,
     TABLE,
-    browser_contract,
     collection_api_fixture,
     conditions,
     enforce_readonly,
@@ -118,13 +117,11 @@ def test_delete_cross_page_explicit_refs_survive_sorted_filtered_scope_and_match
     assert [row["entity_ref"] for row in preview["rows"]] == refs
     assert preview["summary"]["delete"] == 3 and preview["summary"]["rejected"] == 0
     assert all("expected" not in row and "input" not in row for row in preview["rows"])
-    browser_contract("delete", raw, body)
     command = {"request_key": "api-cross-page-delete", "write_token": preview["write_context"]["write_token"],
                "input": {"preview_ref": preview["preview_ref"]}}
     captured.clear()
     result = success(api.send("bulk-confirm", command))
     assert captured == [tuple(refs)]
-    browser_contract("receipt", result, intent={"kind": "process_bulk", "action": "confirm", "ref": preview["preview_ref"]}, refs=refs)
     assert [row["entity_ref"] for row in result["data"]["rows"]] == refs
     assert result["data"]["deleted_count"] == 3
     remaining = {row["part_no"] for row in api.rows("Parts")}
@@ -203,46 +200,57 @@ def test_single_part_detail_prebinds_before_projection_and_tracks_shared_identit
     assert not any('FROM "WorkbenchSupplierProfiles"' in sql for sql in queries)
     assert not any('FROM "WorkbenchSupplierOpTypes"' in sql for sql in queries)
 
-    # Missing part ref still returns 404 before snapshot binding.
-    missing_res = api.client.get(f"/api/workbench/v1/entities/part/{'f' * 48}", query_string={"snapshot_ref": token})
-    assert rejected(missing_res, "entity_not_found", 404)
+    # Another part's read is stale for this ref; only an unbound read of a missing part is not found.
+    foreign_res = api.client.get(f"/api/workbench/v1/entities/part/{'f' * 48}", query_string={"snapshot_ref": token})
+    assert rejected(foreign_res, "snapshot_stale", 409)
+    assert rejected(api.client.get(f"/api/workbench/v1/entities/part/{'f' * 48}"), "entity_not_found", 404)
 
-    # Updating op_type or supplier identity in WorkbenchEntityRefs bumps op_types / suppliers revision and invalidates snapshot.
-    for kind, key in (("op_type", "PROC-IN"), ("supplier", "PROC-S")):
+    # An op type's or supplier's identity changes with its own row (a rename moves the identity's alternate key):
+    # op_types / suppliers advance and the read is stale.
+    for statement in ("UPDATE OpTypes SET name='车削改名' WHERE op_type_id='PROC-IN'",
+                      "UPDATE Suppliers SET name='热处理厂改名' WHERE supplier_id='PROC-S'"):
         fresh_token = success(api.client.get(f"/api/workbench/v1/entities/part/{ref}"))["meta"]["snapshot_ref"]
         with api.database() as conn:
-            conn.execute(
-                "UPDATE WorkbenchEntityRefs SET revision = revision + 1 WHERE kind = ? AND entity_key = ?",
-                (kind, key),
-            )
+            conn.execute(statement)
             conn.commit()
         after_identity_change = api.client.get(
             f"/api/workbench/v1/entities/part/{ref}", query_string={"snapshot_ref": fresh_token}
         )
         assert rejected(after_identity_change, "snapshot_stale", 409)
+    # A machine capability advances only machine_op_types and the op type identity's revision, neither of which the
+    # process read uses: the read stays fresh.
+    fresh_token = success(api.client.get(f"/api/workbench/v1/entities/part/{ref}"))["meta"]["snapshot_ref"]
+    with api.database() as conn:
+        conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('PROC-M','车床')")
+        conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('PROC-M','PROC-IN')")
+        conn.commit()
+    success(api.client.get(f"/api/workbench/v1/entities/part/{ref}", query_string={"snapshot_ref": fresh_token}))
 
 
 def test_raw_facts_skip_catalog_enrichment_and_part_list_uses_true_sql_pagination(collection_api, monkeypatch):
     from core.infrastructure.transaction import TransactionManager
     from core.models.workbench_process_table_query import ProcessTablePageRequest
-    from core.services.process.workflow_state import record_confirmation
+    from core.services.process.workflow_state import stamp_stage_confirmation
     from core.services.workbench.process import template_facts
     from core.services.workbench.process.file_export import select_export_parts
     from core.services.workbench.process.queries import WorkbenchProcessQueryService
     from core.services.workbench.process.scope import ProcessFactScope
+    from data.repositories.part_repo import PartRepository
+    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
 
     api = collection_api
-    # Explicit export uses raw_facts without loading shared supplier/op_type catalogs.
+    # Explicit export reads its parts' template rows without loading shared supplier/op_type catalogs.
     with api.database() as conn:
         reader = WorkbenchProcessQueryService(conn)
         with monkeypatch.context() as patch:
-            patch.setattr(
-                ProcessFactScope,
-                "load_catalog",
-                lambda *a, **kw: pytest.fail("Explicit export must use raw_facts without loading shared catalogs"),
-            )
+            for name in ("op_type_catalog", "outsourcing_catalog"):
+                patch.setattr(
+                    WorkbenchProcessQueryRepository,
+                    name,
+                    lambda *a, **kw: pytest.fail("Explicit export must read template rows without loading shared catalogs"),
+                )
             with reader.read_snapshot() as scope:
-                parts = select_export_parts(scope, [api.ref(code="PROC-001")], ProcessTablePageRequest())
+                parts, _ = select_export_parts(scope, "explicit", [api.ref(code="PROC-001")], ProcessTablePageRequest())
                 assert len(parts) == 1
 
         # Single-part resolved_detail constructs TemplateSourceFacts only once.
@@ -253,10 +261,12 @@ def test_raw_facts_skip_catalog_enrichment_and_part_list_uses_true_sql_paginatio
             source_calls.append(True)
             return orig_build(*args, **kwargs)
 
+        detail_ref = api.ref(code="PROC-001")
         with monkeypatch.context() as patch:
             patch.setattr(template_facts, "TemplateSourceFacts", counted_build)
-            with reader.read_snapshot() as scope:
-                scope.detail(api.ref(code="PROC-001"))
+            with WorkbenchProcessQueryService(conn, part_ref=detail_ref).read_snapshot() as scope:
+                scope.resolve(detail_ref)
+                scope.resolved_detail()
         assert len(source_calls) == 1
 
         # SQL true pagination: seed 65 parts and verify /entities/part uses LIMIT/OFFSET and json_each
@@ -272,8 +282,9 @@ def test_raw_facts_skip_catalog_enrichment_and_part_list_uses_true_sql_paginatio
         )
         conn.commit()
         with TransactionManager(conn).transaction(begin_immediate=True):
-            for stage in ("route", "source", "hours"):
-                record_confirmation(conn, "PG-005", stage, confirmed_at=CONFIRMED_AT)
+            PartRepository(conn).set_stage_confirmed_at("PG-005", "route", CONFIRMED_AT)
+            for stage in ("source", "hours"):
+                stamp_stage_confirmation(conn, "PG-005", stage, confirmed_at=CONFIRMED_AT)
 
         page_queries = []
         req = ProcessTablePageRequest(
@@ -283,7 +294,7 @@ def test_raw_facts_skip_catalog_enrichment_and_part_list_uses_true_sql_paginatio
             sort=[{"field": "stage", "direction": "desc"}, {"field": "business_code", "direction": "asc"}],
         )
         with reader.read_snapshot() as scope:
-            expected_page = scope.table().page(req)
+            expected_page = scope.table(req).page(req)
         fresh_reader = WorkbenchProcessQueryService(conn)
         conn.set_trace_callback(page_queries.append)
         try:
@@ -356,34 +367,57 @@ def test_raw_facts_skip_catalog_enrichment_and_part_list_uses_true_sql_paginatio
         assert not any("ExternalGroups" in sql for sql in create_queries)
 
 
-def test_route_file_import_preserves_legacy_spaced_part_without_touching_sibling_and_rejects_spaced_new_code(collection_api):
+def test_route_file_import_preserves_internal_spaced_part_without_touching_sibling_and_rejects_spaced_new_code(collection_api):
     from core.infrastructure.transaction import TransactionManager
     from core.services.workbench.process.files import WorkbenchProcessFileService
 
     api = collection_api
-    with api.database() as conn:
-        conn.execute(
-            "INSERT INTO Parts(part_no,part_name,route_raw,route_parsed,remark) "
-            "VALUES (' PROC-001 ','Spaced Part','','no','spaced-orig')"
+    created = api.send(
+        "create",
+        api.create_body(
+            {"business_code": "PROC 001", "label": "Spaced Part", "route_raw": None, "remark": "spaced-orig"}
+        ),
+    )
+    assert success(created)["result"] == "committed"
+
+    for padded_code in (" NEW-SPACED ", "\u00a0NEW-SPACED", "\u3000NEW-SPACED\u3000", "\x85NEW-SPACED"):
+        bad_create = api.send(
+            "create",
+            api.create_body(
+                {"business_code": padded_code, "label": "Bad Padded", "route_raw": None, "remark": None}
+            ),
         )
-        conn.commit()
+        err = rejected(bad_create, "invalid_input", 422)["error"]
+        assert "首尾空格" in err["message"]
+
+    with api.database() as conn:
         service = WorkbenchProcessFileService(conn)
 
-        bad_csv = "图号,名称,备注\r\n' PROC-001 ,'Spaced Renamed,'spaced-updated\r\n' NEW-SPACED ,'New Spaced,'\r\n".encode(
-            "utf-8-sig"
-        )
+        bad_csv = (
+            "图号,名称,备注\r\n"
+            "'PROC 001,'Spaced Renamed,'spaced-updated\r\n"
+            "' NEW-SPACED ,'New Spaced,'\r\n"
+            "'\u3000WIDE-SPACED\u3000,'Wide Spaced,'\r\n"
+        ).encode("utf-8-sig")
         bad_preview, _ = service.preview_import("route", bad_csv, file_format="csv", mode="upsert", target_ref=None)
         bad_doc = bad_preview.as_dict()
-        assert bad_doc["summary"]["rejected"] == 1
-        assert bad_doc["rows"][0]["business_code"] == " PROC-001 "
+        assert bad_doc["summary"]["rejected"] == 2
+        assert bad_doc["rows"][0]["business_code"] == "PROC 001"
         assert bad_doc["rows"][0]["action"] == "update"
         assert bad_doc["rows"][0]["errors"] == []
-        assert bad_doc["rows"][1]["business_code"] == " NEW-SPACED "
-        assert bad_doc["rows"][1]["errors"] == [
-            {"row": 3, "field": "business_code", "code": "invalid_input", "message": "图号不能有首尾空格，请修正后重新导入。"}
-        ]
+        for idx, expected_code, row_no in ((1, " NEW-SPACED ", 3), (2, "\u3000WIDE-SPACED\u3000", 4)):
+            assert bad_doc["rows"][idx]["business_code"] == expected_code
+            assert bad_doc["rows"][idx]["errors"] == [
+                {
+                    "row": row_no,
+                    "field": "business_code",
+                    "code": "invalid_input",
+                    "message": "图号不能有首尾空格，请重新输入。",
+                }
+            ]
 
-        good_csv = "图号,名称,备注\r\n' PROC-001 ,'Spaced Renamed,'\r\n".encode("utf-8-sig")
+        # 顺带验证 CSV 行尾多一个逗号产生的空列按 has_extra_columns 忽略，不误报多余列
+        good_csv = "图号,名称,备注\r\n'PROC 001,'Spaced Renamed,,\r\n".encode("utf-8-sig")
         good_preview, _ = service.preview_import("route", good_csv, file_format="csv", mode="upsert", target_ref=None)
         good_doc = good_preview.as_dict()
         assert good_doc["summary"]["rejected"] == 0
@@ -392,7 +426,7 @@ def test_route_file_import_preserves_legacy_spaced_part_without_touching_sibling
                                              confirmed_at=CONFIRMED_AT)
         assert outcome.result == "committed"
         spaced_row = conn.execute(
-            "SELECT part_name, remark FROM Parts WHERE part_no=' PROC-001 '"
+            "SELECT part_name, remark FROM Parts WHERE part_no='PROC 001'"
         ).fetchone()
         sibling_row = conn.execute(
             "SELECT part_name, remark FROM Parts WHERE part_no='PROC-001'"
@@ -401,8 +435,9 @@ def test_route_file_import_preserves_legacy_spaced_part_without_touching_sibling
         assert sibling_row["part_name"] != "Spaced Renamed"
 
 
-def test_single_part_detail_handles_34000_soft_deleted_supplier_operations_without_sql_variable_limit(collection_api):
+def test_single_part_detail_handles_34000_soft_deleted_supplier_operations_without_sql_variable_limit(collection_api, monkeypatch):
     from core.services.workbench.process.queries import WorkbenchProcessQueryService
+    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
 
     api = collection_api
     count = 34000
@@ -425,11 +460,22 @@ def test_single_part_detail_handles_34000_soft_deleted_supplier_operations_witho
 
         ref = api.ref(code="PROC-001")
         reader = WorkbenchProcessQueryService(conn, part_ref=ref)
-        scoped_suppliers = reader.repo.supplier_references()
+        read_references, captured = WorkbenchProcessQueryRepository.references_by_ids, []
+
+        def observed(repo, op_type_ids, supplier_ids):
+            captured.append(read_references(repo, op_type_ids, supplier_ids))
+            return captured[-1]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(WorkbenchProcessQueryRepository, "references_by_ids", observed)
+            with reader.read_snapshot() as scope:
+                scope.resolve(ref)
+                detail = scope.resolved_detail()
+        # The detail reads the closure's suppliers by id once, past SQLite's variable limit.
+        [(scoped_suppliers, identities)] = captured
         assert len(scoped_suppliers["Suppliers"]) == 1 + count
         assert all(row["supplier_id"] != "UNRELATED-SUP" for row in scoped_suppliers["Suppliers"])
-        with reader.read_snapshot() as scope:
-            detail = scope.detail(ref)
+        assert sum(row["kind"] == "supplier" for row in identities) == 1 + count
 
     assert detail["business_code"] == "PROC-001"
     assert len(detail["operations"]) == 3 + count
@@ -442,3 +488,321 @@ def test_single_part_detail_handles_34000_soft_deleted_supplier_operations_witho
 
     http_detail = success(api.client.get(f"/api/workbench/v1/entities/part/{ref}"))["data"]
     assert len(http_detail["operations"]) == 3 + count
+
+
+def test_old_detail_read_of_a_deleted_part_is_stale_and_only_unbound_reads_are_not_found(collection_api, monkeypatch):
+    from core.services.workbench.process.queries import WorkbenchProcessQueryService
+    from tests.workbench.process_stage_api_support import BASE
+
+    api = collection_api
+    ref, other = api.ref(code="PROC-003"), api.ref(code="PROC-001")
+    detail, process = LIST + "/" + ref, BASE + "/process/" + ref + "/"
+    token = success(api.client.get(detail))["meta"]["snapshot_ref"]
+    foreign = success(api.client.get(LIST + "/" + other))["meta"]["snapshot_ref"]
+    route = {"mode": "text", "route_raw": "10待归类"}
+
+    def stage(snapshot_ref):
+        return api.client.post(process + "stage-preview", json={
+            "action": "source_confirm", "input": {"operations": [], "discard_group_refs": []}, "snapshot_ref": snapshot_ref})
+
+    # 显式 null、别的零件的读票，在打开读事务之前就按过期拒绝。
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkbenchProcessQueryService, "read_snapshot", lambda *a, **kw: pytest.fail("坏读票要在读库之前拒绝"))
+        rejected(api.client.post(process + "route-preview", json={**route, "snapshot_ref": None}), "snapshot_stale")
+        rejected(api.client.post(process + "route-preview", json={**route, "snapshot_ref": foreign}), "snapshot_stale")
+        rejected(api.client.get(detail, query_string={"snapshot_ref": foreign}), "snapshot_stale")
+        rejected(stage(foreign), "snapshot_stale")
+
+    success(api.send("bulk-confirm", api.delete_body([ref])))
+    assert api.rows("Parts", "part_no='PROC-003'") == []
+    # 零件删掉后，原详情的读票处处按过期拒绝；只有不带读票的读取才报零件不存在。
+    rejected(api.client.get(detail, query_string={"snapshot_ref": token}), "snapshot_stale")
+    rejected(api.client.post(process + "route-preview", json={**route, "snapshot_ref": token}), "snapshot_stale")
+    rejected(stage(token), "snapshot_stale")
+    rejected(api.client.get(detail), "entity_not_found", 404)
+    rejected(api.client.post(process + "route-preview", json=route), "entity_not_found", 404)
+
+
+def test_hours_confirm_ignores_deleted_operation_supplier_and_process_scope_drops_dead_detail(
+    collection_api, monkeypatch
+):
+    """R4-OD-11a + R4-OD-12b：移除最后一道外协工序后确认剩余自制工时不再因历史 deleted 工序全读供应商目录；
+    ProcessFactScope.detail 死转发已移除。"""
+    from core.services.workbench.process.scope import ProcessFactScope
+    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
+    from tests.workbench.process_stage_api_support import StageAPI
+
+    assert "detail" not in ProcessFactScope.__dict__
+
+    stage_api = StageAPI(collection_api.client)
+    # PROC-001 初始含 20/21 外协工序（SUP-A）；将路线改为纯自制 10车削（保留历史 deleted 外协工序及其 supplier_id）。
+    preview = success(stage_api.preview("route_confirm", {"route": {"mode": "text", "route_raw": "10车削"}}, code="PROC-001"))
+    discard_refs = [row["ref"] for row in preview["data"]["affected_groups"]]
+    route_res = stage_api.confirm(
+        "route_confirm",
+        {"route": {"mode": "text", "route_raw": "10车削"}, "discard_group_refs": discard_refs},
+        code="PROC-001",
+    )
+    assert route_res["data"]["stage"] == "route", route_res
+    src_payload = stage_api.source(code="PROC-001")
+    src_res = stage_api.confirm("source_confirm", src_payload, code="PROC-001")
+    assert src_res["data"]["stage"] == "source", src_res
+
+    hours_payload = stage_api.hours(code="PROC-001")
+    hours_body = stage_api.body("hours_confirm", hours_payload, "PROC-001")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            WorkbenchProcessQueryRepository,
+            "outsourcing_catalog",
+            lambda *_a, **_kw: pytest.fail("仅剩自制有效工序时确认工时不应读取 outsourcing_catalog"),
+        )
+        hours_res = success(stage_api.post("hours_confirm", hours_body, "PROC-001"))
+    assert hours_res["data"]["stage"] == "hours", hours_res
+
+    # R5-MIN-4 ③ + R5-OD-8b + R5-OD-8c + R7-OD-14：超页 409 零签读票与写票；列筛选下推工具栏搜索；批删单条强关联 JOIN Parts 查询。
+    from core.services.workbench.facts.table_cells import text_cell
+    from web.public_token_registry import _EXTENSION_KEY
+
+    ext = collection_api.client.application.extensions[_EXTENSION_KEY]
+    before_reads = set(ext.get("workbench-read-v1", {}).get("tokens", ()))
+    before_writes = set(ext.get("workbench-write-v1", {}).get("tokens", ()))
+    over_resp = collection_api.client.get("/api/workbench/v1/entities/part", query_string={"page": 99, "size": 20})
+    assert over_resp.status_code == 409
+    assert set(ext.get("workbench-read-v1", {}).get("tokens", ())) == before_reads
+    assert set(ext.get("workbench-write-v1", {}).get("tokens", ())) == before_writes
+
+    seeded_codes = seed_table_rows(collection_api, 40)
+    target_code = seeded_codes[20]
+    summary_counts = []
+    orig_summaries = WorkbenchProcessQueryRepository.part_table_summaries
+    with monkeypatch.context() as mp_sum:
+        mp_sum.setattr(
+            WorkbenchProcessQueryRepository,
+            "part_table_summaries",
+            lambda repo, q: (
+                lambda rows: (summary_counts.append(len(rows)), rows)[1]
+            )(orig_summaries(repo, q)),
+        )
+        filtered_resp = collection_api.listing(
+            {
+                "query": target_code,
+                "column_filters": {"business_code": {"mode": "include", "values": [text_cell(target_code).key]}},
+            }
+        )
+    assert filtered_resp["data"]["page"]["total"] == 1
+    assert summary_counts == [1]
+
+    del_sql = []
+    with collection_api.database() as raw_conn:
+        raw_conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('DEL-GONE','Gone'),('DEL-KEEP','Keep')")
+        sup_ref = raw_conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind != 'part' AND active = 1 LIMIT 1"
+        ).fetchone()[0]
+        raw_conn.commit()
+    gone_ref = collection_api.ref(code="DEL-GONE")
+    keep_ref = collection_api.ref(code="DEL-KEEP")
+    with collection_api.database() as raw_conn:
+        raw_conn.execute("DELETE FROM Parts WHERE part_no='DEL-GONE'")
+        raw_conn.commit()
+    orig_fetchall = WorkbenchProcessQueryRepository.fetchall
+    from data.repositories.workbench_process_part_facts_repo import WorkbenchProcessPartFactsRepository
+
+    with monkeypatch.context() as mp_del:
+        mp_del.setattr(
+            WorkbenchProcessPartFactsRepository,
+            "fetchall",
+            lambda repo, sql, params=(): (del_sql.append(sql), orig_fetchall(repo, sql, params))[1],
+        )
+        del_prev = collection_api.send(
+            "bulk-preview",
+            collection_api.bound([gone_ref, sup_ref, "f" * 48, keep_ref], {}),
+        )
+    del_body = success(del_prev)["data"]
+    assert [row["result"] for row in del_body["rows"]] == ["rejected", "rejected", "rejected", "delete"]
+    assert sum(
+        "CROSS JOIN WorkbenchEntityRefs AS r ON r.ref = j.value AND r.kind = 'part' AND r.active = 1 "
+        "JOIN Parts AS p ON p.part_no = r.entity_key" in s
+        for s in del_sql
+    ) == 1
+    assert not any("LEFT JOIN Parts" in s for s in del_sql)
+    assert not any("SELECT * FROM Parts WHERE" in s for s in del_sql)
+
+
+def test_process_all_export_and_unfiltered_business_code_facets_skip_table_summaries_and_part_row_is_direct(
+    collection_api, monkeypatch
+):
+    """R6-OD-16 + R6-OD-17：selection='all' 工艺导出不再调 scope.table 重复跑 Parts 汇总；无其他列筛选的图号分面走轻量 part_codes；
+    单零件 ProcessFactScope.part_row 直接返回唯一零件事实行。"""
+    from core.services.workbench.process.queries import WorkbenchProcessQueryService
+    from core.services.workbench.process.scope import ProcessFactScope
+    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
+
+    part_ref = collection_api.ref(code="PROC-001")
+    with collection_api.database() as raw_conn:
+        reader = WorkbenchProcessQueryService(raw_conn, part_ref=part_ref)
+        with reader.read_snapshot() as single_scope:
+            assert single_scope.part_row()["part_no"] == "PROC-001"
+
+    # 1) selection="all" 导出预检与下载均直接消费一次 scope.raw_facts()，不调用 ProcessFactScope.table（0 次 part_table_summaries）。
+    list_snap = collection_api.listing({}, size=20)["meta"]["snapshot_ref"]
+    with monkeypatch.context() as mp_exp:
+        mp_exp.setattr(
+            ProcessFactScope,
+            "table",
+            lambda *_a, **_kw: pytest.fail("selection='all' 工艺导出不应计算表格汇总"),
+        )
+        mp_exp.setattr(
+            WorkbenchProcessQueryRepository,
+            "part_table_summaries",
+            lambda *_a, **_kw: pytest.fail("selection='all' 工艺导出不应执行 part_table_summaries"),
+        )
+        exp_prev = success(
+            collection_api.client.post(
+                "/api/workbench/v1/process-files/route/export-preview",
+                json={"format": "csv", "selection": "all", "scope": {}, "page_size": 20, "snapshot_ref": list_snap},
+            )
+        )["data"]
+        assert exp_prev["part_count"] >= 1
+        dl_resp = collection_api.client.get(
+            "/api/workbench/v1/process-files/route/export",
+            query_string={"export_ref": exp_prev["export_ref"]},
+        )
+        assert dl_resp.status_code == 200
+
+    # 2) 无其他列筛选时，business_code 的 facets 与 facet-selection 走轻量 part_codes，不触发 part_table_summaries。
+    with monkeypatch.context() as mp_facet:
+        mp_facet.setattr(
+            WorkbenchProcessQueryRepository,
+            "part_table_summaries",
+            lambda *_a, **_kw: pytest.fail("无其他列筛选的图号分面不应聚合 Batches 与 PartOperations"),
+        )
+        facets_json = success(
+            collection_api.client.get(
+                TABLE + "facets/business_code",
+                query_string={"scope": '{"query": "PROC-"}'},
+            )
+        )
+        facets_body = facets_json["data"]
+        assert any(opt["label"] == "PROC-001" for opt in facets_body["options"])
+        sel_body = success(
+            collection_api.client.get(
+                TABLE + "facet-selection/business_code",
+                query_string={"scope": '{"query": "PROC-"}', "snapshot_ref": facets_json["meta"]["snapshot_ref"]},
+            )
+        )["data"]
+        assert sel_body["total"] == len(facets_body["options"])
+
+    # 3) R7-MIN-6：export-preview 在开读快照前完成跨范围票 409 与非法 selection/refs 400/422 校验（零业务 SQL）。
+    detail_snap = success(collection_api.client.get(f"/api/workbench/v1/entities/part/{part_ref}"))["meta"]["snapshot_ref"]
+    export_sql = []
+    orig_q_init = WorkbenchProcessQueryService.__init__
+
+    def traced_q_init(svc, conn, *args, **kwargs):
+        conn.set_trace_callback(export_sql.append)
+        orig_q_init(svc, conn, *args, **kwargs)
+
+    with monkeypatch.context() as mp_pre_snap:
+        mp_pre_snap.setattr(WorkbenchProcessQueryService, "__init__", traced_q_init)
+        mp_pre_snap.setattr(
+            WorkbenchProcessQueryService,
+            "read_snapshot",
+            lambda *_a, **_kw: pytest.fail("非法导出范围或跨范围旧票不应打开读快照"),
+        )
+        for kind_name in ("route", "hours"):
+            # 跨范围票（即使同时提交非法 selection）优先返 409 snapshot_stale，零 SQL
+            rejected(
+                collection_api.client.post(
+                    f"/api/workbench/v1/process-files/{kind_name}/export-preview",
+                    json={
+                        "format": "csv",
+                        "selection": "bogus",
+                        "scope": {"query": "OTHER"},
+                        "page_size": 20,
+                        "snapshot_ref": list_snap,
+                    },
+                ),
+                "snapshot_stale",
+                409,
+            )
+            rejected(
+                collection_api.client.post(
+                    f"/api/workbench/v1/process-files/{kind_name}/export-preview",
+                    json={
+                        "format": "csv",
+                        "selection": "all",
+                        "scope": {},
+                        "page_size": 20,
+                        "target_ref": part_ref,
+                        "snapshot_ref": list_snap,
+                    },
+                ),
+                "snapshot_stale",
+                409,
+            )
+            # 同范围有效票但非法 selection / refs 直返 400 / 422，零 SQL
+            for bad_body, expected_status in (
+                ({"format": "csv", "selection": "bogus", "scope": {}, "page_size": 20, "snapshot_ref": list_snap}, 400),
+                ({"format": "csv", "selection": "all", "scope": {}, "page_size": 20, "refs": [], "snapshot_ref": list_snap}, 400),
+                ({"format": "csv", "selection": "explicit", "scope": {}, "page_size": 20, "snapshot_ref": list_snap}, 400),
+                (
+                    {
+                        "format": "csv",
+                        "selection": "all",
+                        "scope": {},
+                        "page_size": 20,
+                        "target_ref": part_ref,
+                        "snapshot_ref": detail_snap,
+                    },
+                    400,
+                ),
+                (
+                    {
+                        "format": "csv",
+                        "selection": "explicit",
+                        "scope": {},
+                        "page_size": 20,
+                        "refs": ["not-a-valid-ref"],
+                        "snapshot_ref": list_snap,
+                    },
+                    422,
+                ),
+            ):
+                rejected(
+                    collection_api.client.post(
+                        f"/api/workbench/v1/process-files/{kind_name}/export-preview",
+                        json=bad_body,
+                    ),
+                    "invalid_input",
+                    expected_status,
+                )
+    assert export_sql == []
+
+    # 4) R7-OD-15：无工序零件打开详情跳过全部 5 条 references_by_ids SQL；纯自制零件打开详情跳过 3 条供应商 SQL。
+    empty_ref = collection_api.ref(code="PROC-002")
+    detail_sql = []
+    with monkeypatch.context() as mp_empty_detail:
+        mp_empty_detail.setattr(WorkbenchProcessQueryService, "__init__", traced_q_init)
+        export_sql.clear()
+        empty_detail = success(collection_api.client.get(f"/api/workbench/v1/entities/part/{empty_ref}"))["data"]
+        detail_sql.extend(export_sql)
+    assert empty_detail["operations"] == [] and empty_detail["external_groups"] == []
+    assert not any('FROM "OpTypes"' in s for s in detail_sql)
+    assert not any('FROM "Suppliers"' in s for s in detail_sql)
+    assert not any('FROM "WorkbenchSupplierProfiles"' in s for s in detail_sql)
+    assert not any('FROM "WorkbenchSupplierOpTypes"' in s for s in detail_sql)
+    assert not any("WITH requested" in s for s in detail_sql)
+
+    inhouse_ref = collection_api.ref(code="PROC-004")
+    inhouse_sql = []
+    with monkeypatch.context() as mp_inhouse_detail:
+        mp_inhouse_detail.setattr(WorkbenchProcessQueryService, "__init__", traced_q_init)
+        export_sql.clear()
+        inhouse_detail = success(collection_api.client.get(f"/api/workbench/v1/entities/part/{inhouse_ref}"))["data"]
+        inhouse_sql.extend(export_sql)
+    assert len(inhouse_detail["operations"]) == 1
+    assert any('FROM "OpTypes"' in s for s in inhouse_sql)
+    assert any("WITH requested" in s for s in inhouse_sql)
+    assert not any('FROM "Suppliers"' in s for s in inhouse_sql)
+    assert not any('FROM "WorkbenchSupplierProfiles"' in s for s in inhouse_sql)
+    assert not any('FROM "WorkbenchSupplierOpTypes"' in s for s in inhouse_sql)
+

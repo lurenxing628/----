@@ -2,28 +2,20 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Optional
 
 from core.infrastructure.sqlite_udf import DETECT_TYPES, configure_connection, ensure_sqlite_runtime
 
-from .database_bootstrap import build_schema_exec_script
-from .migration_state import (
-    CURRENT_SCHEMA_VERSION,
-    MigrationContractError,
-    ensure_current_schema_contract,
-    ensure_schema_version_not_newer,
-    ensure_schema_version_not_older,
-    get_schema_version,
-    has_no_user_tables,
-)
+from .migration_state import require_current_database
 from .safe_files import (
     create_fixed_file_exclusive,
     guard_fixed_file_open_target,
 )
-from .schema_declaration import load_schema_sql, resolve_schema_path
-from .schema_probe import table_exists
+from .schema_declaration import load_schema_sql
+from .schema_probe import user_table_count
 
 __all__ = [
     "get_connection",
@@ -74,44 +66,23 @@ def _rollback_failed_schema_initialization(
         raise RuntimeError("数据库结构初始化失败，且回滚失败；数据库状态不可信") from rollback_exc
 
 
-def _ensure_no_user_tables_db_can_bootstrap(
-    conn: sqlite3.Connection, initial_version: int, *, full_data: bool
-) -> None:
-    if not full_data and initial_version == 0 and not table_exists(conn, "SchemaVersion"):
-        return
-    raise MigrationContractError(
-        " ".join(
-            [
-                f"检测到数据库没有任何业务表（SchemaVersion={initial_version}）。",
-                "只有普通首次启动允许初始化全新空库；恢复校验不会用当前 schema.sql 静默补齐成新库。",
-                "请恢复完整备份，或重建与当前程序版本匹配的数据库后再重试。",
-            ]
-        )
-    )
+def _build_schema_exec_script(sql: str) -> str:
+    # PRAGMA foreign_keys cannot be changed inside a transaction.
+    clean_sql = re.sub(r"(?im)^\s*PRAGMA\s+foreign_keys\s*=\s*\w+;?", "", sql)
+    return "BEGIN;\n" + clean_sql + "\nCOMMIT;\n"
 
 
-def ensure_schema_on_connection(
-    conn: sqlite3.Connection, logger: logging.Logger, schema_path: Optional[str] = None, *, full_data: bool = False
-) -> None:
-    """在已打开的连接上确保数据库表结构存在且符合当前版本契约。"""
+def ensure_schema_on_connection(conn: sqlite3.Connection, logger: logging.Logger, schema_path: Optional[str] = None) -> None:
+    """空库（还没有任何表的新库文件）按 schema.sql 建成当前版本；非空库按当前库准入 require_current_database
+    核对版本与结构，旧版本、新版本或结构走样的库以 MigrationContractError 阻断启动，不迁移、不补齐。"""
     try:
-        initial_version = get_schema_version(conn)
-        ensure_schema_version_not_newer(initial_version)
-        if initial_version == CURRENT_SCHEMA_VERSION:
-            # One unchanged current-schema validation owns one transaction.
-            conn.execute("BEGIN")
-            ensure_current_schema_contract(conn, schema_version=initial_version, full_data=full_data)
-            current_version = initial_version
-        elif has_no_user_tables(conn):
-            _ensure_no_user_tables_db_can_bootstrap(conn, initial_version, full_data=full_data)
-            conn.executescript(build_schema_exec_script(load_schema_sql(schema_path)))
-            current_version = get_schema_version(conn)
-            ensure_schema_version_not_newer(current_version)
+        if user_table_count(conn) == 0:
+            conn.executescript(_build_schema_exec_script(load_schema_sql(schema_path)))
         else:
-            current_version = initial_version
-        ensure_schema_version_not_older(current_version)
-
-        conn.commit()
+            # One current-database admission owns one read transaction.
+            conn.execute("BEGIN")
+            require_current_database(conn)
+            conn.commit()
         logger.info("数据库结构检查完成（已确保所有表存在）。")
     except Exception as init_exc:
         # 失败尽最大努力回滚，避免半初始化状态
@@ -119,27 +90,10 @@ def ensure_schema_on_connection(
         raise
 
 
-def ensure_schema(
-    db_path: str, logger: logging.Logger, schema_path: Optional[str] = None, *, full_data: bool = False
-) -> None:
-    """
-    确保数据库表结构存在且符合当前版本契约。
-
-    新库按声明建表并直接提升至 CURRENT_SCHEMA_VERSION；当前版本验证结构（full_data=True 时验证完整数据合同）；
-    低版本非空库直接抛 MigrationContractError 阻断启动，不执行历史增量迁移。
-    """
-    schema_path = resolve_schema_path(schema_path)
-
+def ensure_schema(db_path: str, logger: logging.Logger, schema_path: Optional[str] = None) -> None:
+    """确保数据库表结构存在且符合当前版本契约（规则见 ``ensure_schema_on_connection``）。"""
     conn = get_connection(db_path)
     try:
-        ensure_schema_on_connection(
-            conn,
-            logger,
-            schema_path=schema_path,
-            full_data=full_data,
-        )
+        ensure_schema_on_connection(conn, logger, schema_path=schema_path)
     finally:
-        try:
-            conn.close()
-        except Exception as e:
-            logger.warning(f"数据库连接关闭失败：{e}")
+        conn.close()

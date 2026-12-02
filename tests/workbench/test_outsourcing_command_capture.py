@@ -30,7 +30,7 @@ def test_member_growth_keeps_preview_and_confirmation_reads_bounded(outsourcing_
         row[0]
         for row in conn.execute(
             "SELECT r.ref FROM WorkbenchPlanSourceRefs r JOIN BatchOperations o "
-            "ON r.source_key=CAST(o.id AS TEXT) WHERE r.kind='operation' AND r.active=1 ORDER BY o.seq,o.id"
+            "ON r.source_key=CAST(o.id AS TEXT) WHERE r.active=1 ORDER BY o.seq,o.id"
         )
     ]
     payload = case.payload(merged=True)
@@ -79,11 +79,6 @@ def test_new_registration_keeps_shared_piece_continuity_rule(outsourcing_case, c
 def test_registered_members_do_not_reapply_new_shipment_continuity(outsourcing_case):
     case = outsourcing_case
     first = case.confirm(case.preview(case.payload(merged=True)))
-    case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source) "
-        "VALUES ('ADDED-BETWEEN','XB1',1.5,'XT1','Added route step','internal')"
-    )
-    case.conn.commit()
     payload = {
         "outsourcing_ref": first["data"]["outsourcing_ref"],
         "declared_operator": "Inspector",

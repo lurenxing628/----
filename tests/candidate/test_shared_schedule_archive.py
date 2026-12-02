@@ -2,13 +2,17 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
 from core.algorithms.evaluation import objective_score
 from core.algorithms.evaluation_completion import UNKNOWN_OBJECTIVE_VALUE
+from core.algorithms.greedy.scheduler import GreedyScheduler
 from core.models.objective import target_objectives_for
+from tests._support.algo_operations import make_algo_op, make_batch
+from tests._support.optimizer_graph_ready_benchmark import ContinuousCalendar
+from tests._support.schedule_decode import config_snapshot, decode_in_session, production_decode_in_session
 from tests._support.shared_schedule_archive import BATCHES, _archive, _candidate, _failure, _result
 
 FIELD_ORDERS = {
@@ -75,18 +79,19 @@ def test_content_identity_owns_every_mutable_payload():
     assert not hasattr(entry, "results")
 
     original = deepcopy(candidate)
-    stage = archive.materialize(first.entry_id, objective="min_changeover")
+    stage = archive.materialize(first.entry_id)
     assert stage["results"] == original["results"]
     assert stage["summary"] == original["summary"] and stage["metrics"] == original["metrics"]
-    assert stage["score"] == archive.entry(first.entry_id).evaluations["min_changeover"].score
+    # 公开候选带上解码所用的参数；普通候选没有图档。
+    assert (stage["strategy"], stage["params"], stage["graph_ready_profile"], stage["dispatch_mode"],
+            stage["dispatch_rule"]) == (original["strategy"], None, None, "sgs", "cr")
     assert archive.entry(first.entry_id).evidence_origin["profile"]["weights"] == [1]
     stage["results"][1].end_time += timedelta(hours=100)
     stage["summary"].warnings.append("stage warning")
     stage["metrics"].total_tardiness_hours = 500.0
-    stage["order"].reverse()
-    stage["algo_stats"]["visited"].clear()
+    stage["fallback_counts"]["seed_external_group_cache_rebuilt_count"] = 99
     restored_stage = archive.materialize(first.entry_id)
-    for key in ("results", "summary", "metrics", "order", "algo_stats"):
+    for key in ("results", "summary", "metrics", "fallback_counts"):
         assert restored_stage[key] == original[key]
         assert restored_stage[key] is not stage[key]
 
@@ -377,3 +382,52 @@ def test_decode_registration_owns_one_payload_and_trials_keep_only_temporary_num
     public["summary"].warnings.append("published caller change")
     assert archive.view(observed.entry_id)["results"][0].machine_id == "M1"
     assert archive.view(observed.entry_id)["summary"].warnings == ["original warning"]
+
+
+def test_reused_decode_requests_keep_request_own_fallback_counts_across_same_archive_entry():
+    batches = {"B1": make_batch(batch_id="B1", due_date="2026-01-10")}
+    operations = [
+        make_algo_op(
+            id=1,
+            op_code="B1_01",
+            batch_id="B1",
+            seq=1,
+            source="external",
+            supplier_id="S1",
+            setup_hours=0.0,
+            unit_hours=0.0,
+            ext_days=1.0,
+            ext_merge_mode="separate",
+        )
+    ]
+    scheduler = GreedyScheduler(
+        ContinuousCalendar(),
+        config_snapshot(auto_assign_enabled="no", dispatch_mode="batch_order"),
+    )
+    session, batch_first = production_decode_in_session(
+        scheduler,
+        operations=operations,
+        batches=batches,
+        start_dt=datetime(2026, 1, 2, 8, 0, 0),
+        dispatch_mode="batch_order",
+    )
+    assert session.native_preparation.average_internal_proc_hours is None
+    assert batch_first.receipt["execution_kind"] == "new_decision"
+    assert batch_first.fallback_counts == {}
+
+    sgs_first = decode_in_session(session, dispatch_mode="sgs", dispatch_rule="slack")
+    assert sgs_first.receipt["execution_kind"] == "new_decision"
+    assert sgs_first.entry_id == batch_first.entry_id
+    assert sgs_first.archive_observation.reused is True
+    assert sgs_first.fallback_counts == {"dispatch_key_avg_proc_hours_fallback_count": 1}
+
+    sgs_reused = decode_in_session(session, dispatch_mode="sgs", dispatch_rule="slack")
+    assert sgs_reused.receipt["execution_kind"] == "decision_reused"
+    assert sgs_reused.entry_id == batch_first.entry_id
+    assert sgs_reused.fallback_counts == {"dispatch_key_avg_proc_hours_fallback_count": 1}
+
+    batch_reused = decode_in_session(session, dispatch_mode="batch_order")
+    assert batch_reused.receipt["execution_kind"] == "decision_reused"
+    assert batch_reused.entry_id == batch_first.entry_id
+    assert batch_reused.fallback_counts == {}
+    assert session.archive.view(batch_first.entry_id)["fallback_counts"] == {}

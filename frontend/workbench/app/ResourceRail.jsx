@@ -8,7 +8,6 @@ import { errorText } from './WorkbenchReferences.jsx';
 // 班表配置项只在非 known 时查这张表（known 各自格式化），后端只产出这两种（calendar_summary.py 的 _holiday_efficiency）。
 const labels = { not_configured: '未填写', unavailable: '暂无数据' };
 const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
-const number = value => Number.isFinite(value) && value >= 0;
 const amount = value => WorkbenchFormat.number(value, { digits: 1 });
 const integer = value => WorkbenchFormat.number(value, { digits: 0 });
 const hoursOrNone = value => value == null ? '暂无数据' : WorkbenchFormat.hours(value);
@@ -26,29 +25,26 @@ function readCollapsedChoice() {
     return { collapsed: null, error: '无法读取产能链显示设置，当前已展开，仍可手动收起。' };
   }
 }
-function processText(item, total, loading) {
-  const unavailable = { lead: '工艺阶段暂无数据', pending: '', lines: [] };
-  if (loading || !item || item.status === 'unavailable' || !item.counts) return unavailable;
+function processText(item) {
+  if (!item || item.status === 'unavailable') return { lead: '工艺阶段暂无数据', pending: '', lines: [] };
+  if (item.status === 'zero') return { lead: '暂无零件', pending: '', lines: [] };
   const counts = item.counts;
-  if (total === 0) return { lead: '暂无零件', pending: '', lines: [] };
-  return { lead: '已确认 ' + counts.ready + ' / ' + total + ' 项',
+  return { lead: '已确认 ' + counts.ready + ' / ' + counts.total + ' 项',
     pending: [['route', '待路线'], ['source', '待归属'], ['hours', '待工时']]
       .filter(([key]) => counts[key] > 0).map(([key, label]) => label + ' ' + counts[key]).join(' · '), lines: [
     '待路线 ' + counts.route + ' / 待归属 ' + counts.source + ' / 待工时 ' + counts.hours,
-    '已确认：路线 ' + counts.route_confirmed + ' / 归属 ' + counts.source_confirmed + ' / 工时 ' + counts.hours_confirmed,
-    ...(counts.legacy ? [counts.legacy + ' 项暂无确认记录，其中 ' + counts.legacy_route_present + ' 项已有路线资料'] : [])] };
+    '已确认：路线 ' + counts.route_confirmed + ' / 归属 ' + counts.source_confirmed + ' / 工时 ' + counts.hours_confirmed] };
 }
-function itemLines(item, key) {
-  if (!item) return [];
-  if (item.status === 'unavailable') return ['关联数量暂无数据'];
-  const states = Object.keys(countLabels).filter(key => number(item.counts[key]) && item.counts[key] > 0)
-    .map(key => countLabels[key] + ' ' + integer(item.counts[key]));
+function itemLines(items, key) {
+  if (!items || key === 'process' || key === 'material' || key === 'calendar') return [];
+  const counts = items[key].counts;
+  const states = Object.keys(countLabels).filter(state => counts[state] > 0)
+    .map(state => countLabels[state] + ' ' + integer(counts[state]));
   const facts = key === 'op_int' ? [['without_machines', '未关联设备'], ['available_operators', '匹配人员']] :
     key === 'op_ext' ? [['merge_mode_unset', '周期规则未设'], ['available_suppliers', '匹配供应商']] : [];
-  facts.forEach(([field, label]) => states.push(label + ' ' + (number(item.counts[field]) ? integer(item.counts[field]) : '未知')));
+  facts.forEach(([field, label]) => states.push(label + ' ' + integer(counts[field])));
   return states;
 }
-const itemText = (item, key) => itemLines(item, key).join(' / ');
 function dayText(day) {
   const origin = day.explicit ? '单独设置' : '按默认（未单独设置）';
   if (!day.effective) return day.date + ' · ' + origin + ' · 暂无数据：' + day.issues.map(issue => issue.message).join('；');
@@ -95,11 +91,10 @@ function CalendarSummary({ value, error, loading, node, disabled, onNode }) {
   </button>;
 }
 function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
-  const summary = counts.summary, value = summary.data || {}, readiness = value.readiness;
-  const items = readiness && readiness.items || {};
-  const process = processText(items.process, counts.process && counts.process.total, summary.loading);
+  const summary = counts.summary, data = summary.result && summary.result.data, items = data ? data.readiness.items : null, calendar = data ? data.calendar : null;
   const [choice, setChoice] = React.useState(readCollapsedChoice);
   const compact = choice.collapsed === true;
+  const process = compact ? null : processText(items && items.process);
   function toggle() {
     const next = !compact;
     let error = '';
@@ -108,21 +103,21 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
     setChoice({ collapsed: next, error });
   }
   const readError = summary.error && errorText(summary.error, READ_FALLBACK);
-  const countText = key => { const item = counts[key]; return item && number(item.total) ? integer(item.total) + ' ' + C.nodes[key].unit : summary.loading ? '未读取' : '暂无数据'; };
+  const countText = key => { const item = counts[key]; return item.total !== null ? integer(item.total) + ' ' + C.nodes[key].unit : summary.loading ? '未读取' : '暂无数据'; };
   const notices = [...new Set([
     readError,
-    ...chipOrder.flatMap(key => (items[key] && items[key].issues || []).map(issue => C.nodes[key].label + '：' + issue.message)),
-    ...(value.calendar ? [
-      ...value.calendar.stats.issues.map(issue => '工作日历：' + issue.message),
-      ...value.calendar.days.flatMap(day => day.issues.map(issue => day.date + '：' + issue.message)),
-      ...value.calendar.holiday_default_efficiency.issues.map(issue => '假期默认效率：' + issue.message)
+    ...(data ? [
+      ...items.process.issues.map(issue => C.nodes.process.label + '：' + issue.message),
+      ...calendar.stats.issues.map(issue => '工作日历：' + issue.message),
+      ...calendar.days.flatMap(day => day.issues.map(issue => day.date + '：' + issue.message)),
+      ...calendar.holiday_default_efficiency.issues.map(issue => '假期默认效率：' + issue.message)
     ] : [])
   ].filter(Boolean))];
   const tile = (key, tone) => {
-    const item = items[key], text = countText(key);
-    const lines = itemLines(item, key), issues = item && item.issues || [];
+    const text = countText(key);
+    const lines = itemLines(items, key), issues = key === 'process' && items ? items.process.issues.map(issue => issue.message) : [];
     return <button type="button" className={'hb-tile ' + tone + (node === key ? ' on' : '')} key={key} disabled={disabled}
-      data-rail-node={key} title={[C.nodes[key].label, ...lines, ...issues.map(issue => issue.message), readError].filter(Boolean).join('；')}
+      data-rail-node={key} title={[C.nodes[key].label, ...lines, ...issues, readError].filter(Boolean).join('；')}
       aria-pressed={node === key} onClick={() => onNode(key)}>
       <span className={'hb-tico ' + tone}><Icon name={C.nodes[key].icon} /></span><span className="hb-tbody">
         <span className="rail-tile-title"><span className="hb-tname">{C.nodes[key].label}</span><span className="hb-tmeta"><MetricValue pending={summary.loading}>{text}</MetricValue></span></span>
@@ -137,30 +132,30 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
       <span className={'rail-branch-link' + (keys.length > 2 ? ' fork' : '')} aria-hidden="true"><Icon name="arrow-right" /></span>
       <div className="rail-branch-targets">{keys.slice(1).map(key => tile(key, tone))}</div>
     </div></div>;
-  const chip = (key, label, icon) => <button type="button" key={key} className={node === key ? 'on' : ''} data-rail-node={key} aria-pressed={node === key}
-    disabled={disabled} title={C.nodes[key] ? [C.nodes[key].label, itemText(items[key], key)].filter(Boolean).join('；') : label} onClick={() => onNode(key)}>
-    <Icon name={icon} /><span>{label}</span>{key !== 'calendar' && <b><MetricValue pending={summary.loading}>{countText(key)}</MetricValue></b>}</button>;
+  const chip = key => <button type="button" key={key} className={node === key ? 'on' : ''} data-rail-node={key} aria-pressed={node === key}
+    disabled={disabled} title={[C.nodes[key].label, itemLines(items, key).join(' / ')].filter(Boolean).join('；')} onClick={() => onNode(key)}>
+    <Icon name={C.nodes[key].icon} /><span>{C.nodes[key].label}</span>{key !== 'calendar' && <b><MetricValue pending={summary.loading}>{countText(key)}</MetricValue></b>}</button>;
   return <section className={'rail' + (compact ? ' rail-collapsed' : '')} data-collapsed={compact ? 'true' : 'false'} aria-label="产能链" aria-busy={!!summary.loading}>
     <div className="rail-bar"><span className="rail-cap">产能链</span>{summary.loading && <span className="rail-read-state" role="status">正在读取…</span>}
       <Button className="btn link rail-toggle" icon={compact ? 'chevron-down' : 'chevron-up'} aria-expanded={!compact} onClick={toggle}>{compact ? '展开产能链' : '收起产能链'}</Button></div>
     {choice.error && <p className="muted" role="alert">{choice.error}</p>}
     {notices.length > 0 && <ul className="rail-notices" role="alert">{notices.map(text => <li key={text}>{text}</li>)}</ul>}
     {compact && <div className="seg rail-compact" role="group" aria-label="产能链快捷切换">
-      {chipOrder.map(key => chip(key, C.nodes[key].label, C.nodes[key].icon))}{chip('calendar', '工作日历', 'calendar-days')}</div>}
+      {chipOrder.concat('calendar').map(chip)}</div>}
     {!compact && <><div className="flow"><div className="hb-hub" style={{ width: '100%' }}>
       <div className="hb-block hero rail-input"><div className="hb-bhead"><span className="hb-bdot io" /><span className="hb-bname">工艺与物料</span></div><div className="hb-bbody">{tile('process', 'io')}{tile('material', 'io')}</div></div>
       <div className="hb-flowarr" aria-hidden="true"><Icon name="arrow-right" /></div>
       <div className="hb-block hero hb-ops"><div className="hb-bhead"><span className="hb-bdot fk" /><span className="hb-bname">加工资源</span></div>
         <div className="hb-bbody">{lane('自制链', 'int', ['op_int', 'machine', 'operator'])}{lane('外协链', 'ext', ['op_ext', 'supplier'])}</div></div>
       <div className="hb-flowarr" aria-hidden="true"><Icon name="arrow-right" /></div>
-      <CalendarSummary value={value.calendar} loading={summary.loading} error={readError} node={node} disabled={disabled} onNode={onNode} />
+      <CalendarSummary value={calendar} loading={summary.loading} error={readError} node={node} disabled={disabled} onNode={onNode} />
     </div></div>
     <div className="rail-foot"><div className="hb-r-top">
-      {(process.lines.length > 0 || value.calendar) && <details className="rail-details"><summary>确认记录与日历规则</summary><div className="rail-detail-content">
+      {(process.lines.length > 0 || calendar) && <details className="rail-details"><summary>确认记录与日历规则</summary><div className="rail-detail-content">
         {process.lines.length > 0 && <div><strong>工艺确认记录</strong>{process.lines.map(line => <p key={line}>{line}</p>)}</div>}
-        {value.calendar && <div><strong>工作日历规则</strong><p>{value.calendar.basis}</p><p>工厂日期 {value.calendar.factory_today} · 按班次起始日统计</p>
+        {calendar && <div><strong>工作日历规则</strong><p>{calendar.basis}</p><p>工厂日期 {calendar.factory_today} · 按班次起始日统计</p>
           <p>折算标准工时按许可时段乘以效率计算。普通件和急件可共用同一时段，两项不能相加。</p>
-          <p>假期录入默认效率：{value.calendar.holiday_default_efficiency.status === 'known' ? amount(value.calendar.holiday_default_efficiency.value * 100) + '%' : labels[value.calendar.holiday_default_efficiency.status]}。{value.calendar.holiday_default_efficiency.basis}</p></div>}
+          <p>假期录入默认效率：{calendar.holiday_default_efficiency.status === 'known' ? amount(calendar.holiday_default_efficiency.value * 100) + '%' : labels[calendar.holiday_default_efficiency.status]}。{calendar.holiday_default_efficiency.basis}</p></div>}
       </div></details>}
       <span className="hb-r-spacer" />
       <Button className="hb-r-next" icon="arrow-right" disabled={disabled} onClick={() => onNavigate('batches')}>下一步 · 批次管理</Button>

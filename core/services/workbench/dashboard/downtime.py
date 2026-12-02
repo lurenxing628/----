@@ -1,13 +1,31 @@
 """Actual registered downtime versus the exact current formal task intervals."""
 
+import hashlib
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from typing import Mapping
 
 from core.models.workbench_dashboard import MAX_FACT_ROWS, bounded
 from core.services.capacity.plan_calendar_intervals import IntervalIndex, union_sorted
+from core.services.workbench import messages
 from core.shared.local_datetime import row_interval
 
 from .projection import category, observation
+
+_EMPTY_DOWNTIME_REVISION = hashlib.blake2b(digest_size=16).hexdigest()
+
+
+def stored_time(value):
+    """数据库 created_at 由 SQLite 按 UTC 写入；发给界面前统一走 messages.stored_utc_text 换算，外发格式仍是接口约定的 ISO。"""
+    return messages.stored_utc_text(value).replace(" ", "T")
+
+
+def recorded_time(index, row):
+    cache = index["recorded_at"]
+    key = row["id"]
+    if key not in cache:
+        cache[key] = stored_time(row["created_at"])
+    return cache[key]
 
 
 def _build_interval_tree(ordered_items):
@@ -36,70 +54,29 @@ def _build_interval_tree(ordered_items):
     )
 
 
-def downtime_index(raw, refs):
-    """Read each active downtime's stored window once.
-
-    ``windows`` keeps every active row in rowid order for analysis records; a machine with an active row
-    lacking its permanent identity is ``invalid``; the interval indexes cover the other machines' rows.
-    """
-    identities = {row["source_id"]: row for row in refs if row["active"] == 1}
-    by_machine, all_rows, identity_rows, invalid, windows = (
-        defaultdict(list),
-        defaultdict(list),
-        defaultdict(list),
-        set(),
-        [],
-    )
-    for row in refs:
-        identity_rows[row["source_id"]].append(row)
+def downtime_index(raw, machine_revisions: Mapping[str, str]):
+    """Read each active downtime's stored window once."""
+    by_machine, recorded_at = defaultdict(list), {}
     for row in raw:
-        all_rows[row["machine_id"]].append(row)
-        if row["status"] != "active":
-            continue
         low, high = row_interval(row)
-        windows.append((row, low, high))
-        if row["id"] not in identities:
-            invalid.add(row["machine_id"])
-        else:
-            by_machine[row["machine_id"]].append((low, high, row))
+        by_machine[row["machine_id"]].append((low, high, row))
     indexes = {}
     search = {}
     for key, values in by_machine.items():
-        ordered = sorted((low, high, idx, row) for idx, (low, high, row) in enumerate(values))
+        ordered = sorted((low, high, row["id"], row) for low, high, row in values)
         indexes[key] = IntervalIndex.from_normalized(union_sorted((low, high) for low, high, _, _ in ordered))
         starts = [low for low, _, _, _ in ordered]
         sorted_ends = sorted(high for _, high, _, _ in ordered)
         search[key] = (starts, sorted_ends, _build_interval_tree(ordered))
-    machine_revisions = defaultdict(
-        list,
-        {
-            key: [
-                [
-                    row["id"],
-                    row["status"],
-                    row["start_us"],
-                    row["end_us"],
-                    [
-                        [item["ref"], item["active"], item["revision"]]
-                        for item in identity_rows[row["id"]]
-                    ],
-                ]
-                for row in values
-            ]
-            for key, values in all_rows.items()
-        },
-    )
     return {
-        "identities": identities,
-        "windows": windows,
-        "invalid": invalid,
+        "recorded_at": recorded_at,
         "indexes": indexes,
         "search": search,
         "machine_revisions": machine_revisions,
     }
 
 
-def _overlaps(search_entry, identities, low, high):
+def _overlaps(search_entry, index, low, high):
     _, _, tree = search_entry
     matched = []
     stack = [tree]
@@ -124,12 +101,14 @@ def _overlaps(search_entry, identities, low, high):
     matched.sort(key=lambda item: item[2])
     return [
         {
-            "downtime_ref": identities[row["id"]]["ref"],
+            "downtime_ref": row["ref"],
             "start": start.isoformat(),
             "end": end.isoformat(),
             "overlap_start": max(start, low).isoformat(),
             "overlap_end": min(end, high).isoformat(),
+            "reason_code": row["reason_code"],
             "reason": row["reason_detail"],
+            "recorded_at": recorded_time(index, row),
         }
         for start, end, _, row in matched
     ]
@@ -139,9 +118,9 @@ def _task(task, raw_task, resource_rows, index, *, interval):
     key = raw_task["machine_id"]
     low, high = interval
     resource = resource_rows.get(key)
-    bad = key in index["invalid"] or resource is None
+    bad = resource is None
     amount = index["indexes"][key].hours_between(low, high) if key in index["indexes"] else 0.0
-    details = _overlaps(index["search"][key], index["identities"], low, high) if amount else []
+    details = _overlaps(index["search"][key], index, low, high) if amount else []
     source = {
         "kind": "registered_downtime_overlap",
         "plan_ref": task["plan_ref"],
@@ -166,7 +145,7 @@ def _task(task, raw_task, resource_rows, index, *, interval):
         "machine_id": key,
         "has_resource": resource is not None,
         "task_source": raw_task["source"],
-        "downtime_revisions": index["machine_revisions"][key],
+        "downtime_revisions": index["machine_revisions"].get(key, _EMPTY_DOWNTIME_REVISION),
     }
     result = observation(
         "downtime",
@@ -187,7 +166,7 @@ def downtime_overlap_count(facts):
     index = facts.downtime_index()
     overlaps, intersections = 0, 0
     for raw_task in facts.task_rows:
-        if raw_task["source"] == "external":
+        if raw_task["source"] != "internal" or raw_task["basis_kind"] != "planned":
             continue
         key = raw_task["machine_id"]
         if key not in index["indexes"]:
@@ -206,7 +185,7 @@ def downtime(facts):
     if facts.tasks:
         index, resource_rows = facts.downtime_index(), {row["machine_id"]: row for row in facts.raw["Machines"]}
         for task, raw_task in zip(facts.tasks, facts.task_rows):
-            if raw_task["source"] == "external":
+            if raw_task["source"] != "internal" or raw_task["basis_kind"] != "planned":
                 continue
             item, bad, count = _task(
                 task,

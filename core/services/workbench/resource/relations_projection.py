@@ -1,5 +1,6 @@
 """Small read-only relation DTOs, with provenance distinct from eligibility."""
 
+from core.models.resource_capabilities import has_work_type_qualification
 from core.models.workbench_resource_status import public_resource_status
 
 RELATION_KINDS = {"machines": "machine", "operators": "operator", "suppliers": "supplier"}
@@ -11,10 +12,10 @@ RELATION_BASIS = {
 _PERSON_SOURCES = {"skill": "工种技能记录", "machine_authorization": "匹配设备的操作授权", "mixed": "工种技能记录及匹配设备授权"}
 
 
-def _base_entity(kind, identity, row):
-    profile = {"inactive_reason": row.get("inactive_reason")}
+def _base_entity(kind, row):
+    profile = {"inactive_reason": row["inactive_reason"]} if kind in ("operator", "supplier") else None
     status = public_resource_status(kind, row["status"], profile)
-    entity = {"kind": kind, "ref": identity.ref, "business_code": identity.entity_key,
+    entity = {"kind": kind, "ref": row["ref"], "business_code": row["business_code"],
               "label": row["name"], "status": status, "fields": {"remark": row["remark"]},
               "issues": [], "write_context": None}
     if kind == "machine":
@@ -24,8 +25,8 @@ def _base_entity(kind, identity, row):
     return entity
 
 
-def relation_entity(identity, row, relation, parent_code, qualifications, authorizations):
-    entity = _base_entity(RELATION_KINDS[relation], identity, row)
+def relation_entity(row, relation, parent_code, qualifications, authorizations):
+    entity = _base_entity(RELATION_KINDS[relation], row)
     if relation == "operators":
         _person_fields(entity, row, parent_code, qualifications[row["business_code"]], authorizations)
     elif relation == "machines":
@@ -36,10 +37,19 @@ def relation_entity(identity, row, relation, parent_code, qualifications, author
 
 
 def _person_fields(entity, row, parent_code, skills, authorizations):
-    matching = [item for item in authorizations if parent_code in item["op_type_ids"]]
+    matching = [item for item in authorizations if item["supports_op_type"]]
     registered = row["skill_type"] is not None
     source = "mixed" if registered and matching else "skill" if registered else "machine_authorization"
-    qualification = "legacy_fallback" if skills is None else "explicit_match" if parent_code in skills else "explicit_empty" if not skills else "explicit_mismatch"
+    qualified = has_work_type_qualification(skills, parent_code)
+    qualification = (
+        "legacy_fallback"
+        if skills is None
+        else "explicit_match"
+        if qualified
+        else "explicit_empty"
+        if not skills
+        else "explicit_mismatch"
+    )
     enabled = sum(item["machine_status"] == "active" for item in matching)
     fields = entity["fields"]
     fields.update({"relation_source": source, "relation_source_label": _PERSON_SOURCES[source],
@@ -50,7 +60,7 @@ def _person_fields(entity, row, parent_code, skills, authorizations):
                    "matching_machine_authorization_count": len(matching),
                    "enabled_matching_machine_authorization_count": enabled,
                    "qualification_basis": qualification,
-                   "qualification_matches": skills is None or parent_code in skills})
+                   "qualification_matches": qualified})
     issues = entity["issues"]
     issues.append({"code": "qualification_scope", "message": "匹配授权数包含停机和停用的设备。"})
     if qualification in ("explicit_empty", "explicit_mismatch"):

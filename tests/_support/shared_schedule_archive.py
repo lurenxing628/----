@@ -59,7 +59,8 @@ def _candidate(results, *, objective="min_tardiness", failures=(), fixed_seed=()
         "results": rows, "summary": summary, "metrics": metrics,
         "score": (float(missing),) + objective_score(objective, metrics),
         "objective": objective, "order": ["B1", "B2", "B3"],
-        "params": None, "graph_ready_profile": None, "repair_decision": None, "algo_stats": {"visited": [1]},
+        "params": None, "graph_ready_profile": None, "repair_decision": None,
+        "fallback_counts": {"seed_external_group_cache_rebuilt_count": 1},
         "dispatch_mode": "sgs", "dispatch_rule": "cr", "strategy": SortStrategy.PRIORITY_FIRST,
     }
 
@@ -89,12 +90,13 @@ class ArrangementScheduler(GreedyScheduler):
         super().__init__(calendar_service=ContinuousCalendar(), config_service=config_snapshot())
         self.arranged = {}
 
-    def schedule_prepared(self, prepared_inputs, *, batch_order, **_changes):
+    def schedule_prepared(self, prepared_inputs, *, batch_order, operations, **_changes):
         rows, failures = self.arranged[tuple(sorted(batch_order, key=batch_order.__getitem__))]
-        missing = len(prepared_inputs.operations) - len({row.op_id for row in rows})
+        missing = len(operations) - len({row.op_id for row in rows})
         return rows, ScheduleSummary(
-            success=missing == 0, total_ops=len(prepared_inputs.operations), scheduled_ops=len(rows),
-            failed_ops=missing, warnings=[], errors=[], duration_seconds=0.0, failure_details=list(failures))
+            success=missing == 0, total_ops=len(operations), scheduled_ops=len(rows),
+            failed_ops=missing, warnings=[], errors=[], duration_seconds=0.0, failure_details=list(failures),
+        ), dict(prepared_inputs.fallback_counts)
 
 
 def arrangement_search(primary="min_tardiness", *, batches=BATCHES, clock=lambda: 0.0, deadline=1.0):
@@ -102,6 +104,7 @@ def arrangement_search(primary="min_tardiness", *, batches=BATCHES, clock=lambda
     return open_shared_search(
         objective_name=primary, scheduler=ArrangementScheduler(), operations=list(OPERATIONS), batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(OPERATIONS, batches), seed_results=[], downtime_map={},
+        outside_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None, start_dt=START, end_date=NO_END_DATE,
         readiness_gate_enabled=False, clock=clock, started_at=0.0, deadline=deadline, configured_seconds=deadline)
 
@@ -126,7 +129,7 @@ def observe_arrangement(search, objective, rows, *, order, origin, elapsed_ms, f
     else:
         candidate = _evaluate_multi_start_candidate(
             strategy=SortStrategy.PRIORITY_FIRST, params=None, order=list(order), dispatch_mode="batch_order",
-            dispatch_rule="slack", objective_name=objective, graph_ready_context=None, decode_session=session)
+            dispatch_rule="slack", objective_name=objective, graph_enabled=False, decode_session=session)
     search.observe(objective, candidate=candidate, origin=origin, verified=not trial, elapsed_ms=elapsed_ms)
     return candidate
 

@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence, Tuple, cast
+
+from core.infrastructure.workbench_metadata_schema import entity_key
 
 from .base_repo import BaseRepository
 
+_PAIR_CHUNK_SIZE = 400
+
 
 class WorkbenchCalendarQueryRepository(BaseRepository):
+    def calendar_row_count(self, start_date: str, end_date: str) -> int:
+        """只读导出预检用的全局日历行数计数，不触碰永久编号与退役历史表。"""
+        row = cast(
+            Dict[str, Any],
+            self.fetchone(
+                "SELECT COUNT(*) AS cnt FROM WorkCalendar WHERE date >= ? AND date <= ?",
+                (start_date, end_date),
+            ),
+        )
+        return int(row["cnt"])
+
     def calendar_rows(self, start_date: str, end_date: str) -> List[Dict[str, Any]]:
         """Private SQL projection; caller owns one read/write transaction for both reads.
 
@@ -35,14 +50,26 @@ class WorkbenchCalendarQueryRepository(BaseRepository):
 
     def operator_identity_rows(self, operator_id: str, start_date: str, end_date: str) -> List[Dict[str, Any]]:
         """个人日历的身份记录含墓碑。复合键是"工号:日期"，工号一致时按日期排序等价于按键排序。"""
-        from core.infrastructure.workbench_metadata_schema import entity_key
-
         low, high = entity_key(operator_id, start_date), entity_key(operator_id, end_date)
         return self.fetchall(
             "SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs "
             "WHERE kind = 'operator_calendar' AND entity_key >= ? AND entity_key <= ? ORDER BY entity_key, ref",
             (low, high),
         )
+
+    def operator_calendar_row_count(self, operator_ids: Sequence[str], start_date: str, end_date: str) -> int:
+        """只读导出预检用的个人日历行数计数，直接消费已唯一工号序列，不触碰永久编号与退役历史表。"""
+        if not operator_ids:
+            return 0
+        row = cast(
+            Dict[str, Any],
+            self.fetchone(
+                "SELECT COUNT(*) AS cnt FROM OperatorCalendar "
+                "WHERE operator_id IN (SELECT value FROM json_each(?)) AND date >= ? AND date <= ?",
+                (json.dumps(operator_ids), start_date, end_date),
+            ),
+        )
+        return int(row["cnt"])
 
     def operator_calendar_rows_many(self, operator_ids, start_date, end_date):
         result = {code: [] for code in operator_ids}
@@ -56,25 +83,38 @@ class WorkbenchCalendarQueryRepository(BaseRepository):
             result[row["operator_id"]].append(row)
         return result
 
-    def operator_identity_rows_many(self, operator_ids, start_date, end_date):
-        """Keep each encoded operator's exact range, including all retired references."""
-        from core.infrastructure.workbench_metadata_schema import entity_key
+    def operator_calendar_rows_for_pairs(
+        self, ordered_pairs: Sequence[Tuple[str, str]]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        result: Dict[str, List[Dict[str, Any]]] = {code: [] for code, _day in ordered_pairs}
+        for start in range(0, len(ordered_pairs), _PAIR_CHUNK_SIZE):
+            chunk = ordered_pairs[start : start + _PAIR_CHUNK_SIZE]
+            for row in self.fetchall(
+                "SELECT c.* FROM json_each(?) AS p "
+                "CROSS JOIN OperatorCalendar AS c "
+                "ON c.operator_id = json_extract(p.value, '$[0]') "
+                "AND c.date = json_extract(p.value, '$[1]')",
+                (json.dumps(chunk),),
+            ):
+                result[row["operator_id"]].append(row)
+        return result
 
-        codes = list(dict.fromkeys(operator_ids))
-        result = {code: [] for code in codes}
-        if not codes:
-            return result
-        prefixes = {entity_key(code, "")[:-1]: code for code in codes}
-        ranges = [[entity_key(code, start_date), entity_key(code, end_date)] for code in codes]
-        for row in self.fetchall(
-            "SELECT ref, kind, entity_key, revision, active FROM json_each(?) AS r "
-            "JOIN WorkbenchEntityRefs ON kind='operator_calendar' "
-            "AND entity_key >= json_extract(r.value, '$[0]') "
-            "AND entity_key <= json_extract(r.value, '$[1]') "
-            "ORDER BY entity_key, ref",
-            (json.dumps(ranges),),
-        ):
-            result[prefixes[row["entity_key"].split(":", 1)[0]]].append(row)
+    def operator_identity_rows_for_pairs(
+        self, ordered_pairs: Sequence[Tuple[str, str]]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Exact (operator_code, date) identity histories, retaining all active and retired refs per day."""
+        result: Dict[str, List[Dict[str, Any]]] = {code: [] for code, _day in ordered_pairs}
+        owner_by_key = {entity_key(code, day): code for code, day in ordered_pairs}
+        keys = list(owner_by_key)
+        for start in range(0, len(keys), _PAIR_CHUNK_SIZE):
+            chunk = keys[start : start + _PAIR_CHUNK_SIZE]
+            for row in self.fetchall(
+                "SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs "
+                "WHERE kind = 'operator_calendar' AND entity_key IN (SELECT value FROM json_each(?)) "
+                "ORDER BY entity_key, ref",
+                (json.dumps(chunk),),
+            ):
+                result[owner_by_key[row["entity_key"]]].append(row)
         return result
 
     def created_refs(self, kind: str, keys) -> Dict[str, str]:

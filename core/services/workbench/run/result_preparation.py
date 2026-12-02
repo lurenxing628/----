@@ -16,6 +16,7 @@ from core.services.workbench.facts.candidate_artifact import (
     validated_payload_record,
 )
 from core.services.workbench.facts.decision_read_model import build_decision_read_models
+from core.services.workbench.history_entries.writer import prepare_run_entry_digests
 from core.shared.refs import new_ref
 from data.repositories.workbench_run_repo import encode_decision_read_models, encode_result
 from data.repositories.workbench_run_result_repo import encode_candidate_rows
@@ -43,10 +44,10 @@ def _business_record(candidate, run_ref):
     return record
 
 
-def _candidate_artifact(candidate, payload, *, target_objectives, run_ref):
+def _candidate_artifact(candidate, payload, *, target_objectives, business_record):
     """The stored artifact, built from the facts/candidate_artifact key table; task rows own the arrangement."""
     artifact = {name: durable_value(getattr(candidate, name)) for name in PLAN_FIELDS}
-    artifact.update(_business_record(candidate, run_ref))
+    artifact.update(business_record)
     scope = candidate.evaluations[candidate.objective_name]["scoring_scope"]
     artifact.update(
         sort_strategy=candidate.used_strategy.value,
@@ -60,9 +61,9 @@ def _candidate_artifact(candidate, payload, *, target_objectives, run_ref):
     return artifact
 
 
-def _prepare_candidate(candidate, computation, identities, *, run_ref):
+def _prepare_candidate(candidate, computation, identities, *, business_record):
     payload = computation.candidate_outcomes[candidate.candidate_key].validated_payload
-    artifact = _candidate_artifact(candidate, payload, run_ref=run_ref,
+    artifact = _candidate_artifact(candidate, payload, business_record=business_record,
                                    target_objectives=computation.candidate_comparison.target_objectives)
     return {"candidate_ref": new_ref(), "key": candidate.candidate_key, "sequence": candidate.sequence,
             "label": candidate.label, "artifact": artifact, "tasks": _candidate_tasks(payload, identities, computation)}
@@ -70,34 +71,43 @@ def _prepare_candidate(candidate, computation, identities, *, run_ref):
 
 def _prepare_result_artifacts(computation, identities, *, run_ref, batch_refs):
     comparison = computation.candidate_comparison
-    candidates = [_prepare_candidate(candidate, computation, identities, run_ref=run_ref)
-                  for candidate in comparison.candidates]
+    business_records = [_business_record(candidate, run_ref) for candidate in comparison.candidates]
+    candidates = [_prepare_candidate(candidate, computation, identities, business_record=record)
+                  for candidate, record in zip(comparison.candidates, business_records)]
     selected = comparison.selection.selected_candidate_key
     selection = _selection_references(comparison.selection, candidates)
     summary = durable_value(computation.result_summary_obj)
     process = comparison.unified_process
     comparison_summary = summary["algo"]["candidate_comparison"]
     comparison_summary["selection"] = selection
-    for candidate_summary, candidate in zip(comparison_summary["candidates"], comparison.candidates):
-        candidate_summary.update(_business_record(candidate, run_ref))
+    for candidate_summary, record in zip(comparison_summary["candidates"], business_records):
+        candidate_summary.update(record)
     items, seen = [], set()
     for effort in computation.schedule_input.operation_efforts:
         if effort.op_id not in identities or effort.op_id in seen:
             raise ValueError("Runtime effort operation identity is missing or duplicated")
         seen.add(effort.op_id)
         items.append({**durable_value(effort.to_dict()), "operation_ref": identities[effort.op_id]})
+    receipt_candidates = [
+        {
+            "candidate_ref": row["candidate_ref"],
+            "label": row["label"],
+            "task_count": len(row["tasks"]),
+            "selected": row["key"] == selected,
+        }
+        for row in candidates
+    ]
     receipt = PersistedReceipt(
         state=computation.state,
-        candidates=[{"candidate_ref": row["candidate_ref"], "label": row["label"],
-                     "task_count": len(row["tasks"]), "selected": row["key"] == selected} for row in candidates],
+        candidates=receipt_candidates,
         selection=selection,
-        dispositions=durable_value(computation.dispositions),
         summary=summary,
-        unified_process={**process, "scopes": {key: _scope_references(scope, identities, batch_refs)
-                                               for key, scope in process["scopes"].items()}},
         operation_effort={"effort_basis": RUNTIME_REQUIREMENT_BASIS, "items": items},
+        candidates_by_ref={row["candidate_ref"]: row for row in receipt_candidates},
     )
-    return candidates, receipt
+    saved_process = {**process, "scopes": {key: _scope_references(scope, identities, batch_refs)
+                                           for key, scope in process["scopes"].items()}}
+    return candidates, receipt, saved_process
 
 
 def _selection_references(selection, candidates):
@@ -121,20 +131,26 @@ def _scope_references(scope, identities, batch_refs):
             "complete_batch_refs": [batch_refs[batch_id] for batch_id in scope["complete_batch_ids"]]}
 
 
-def prepare_run_result(computation, identities, *, run, capture, admission, facts):
-    """Build the final bundle once before the parent completion transaction."""
+def prepare_run_result(computation, *, run, capture, admission, facts, disposition):
+    """Build the final bundle once before the parent completion transaction; operation ids name their permanent refs
+    through the run's admitted generation facts (``GenerationFacts.operation_refs``)."""
     batch_refs = {key: ref for (kind, key), ref in facts.entity_refs.items() if kind == "batch"}
-    candidates, receipt = _prepare_result_artifacts(computation, identities, run_ref=run["run_ref"], batch_refs=batch_refs)
+    candidates, receipt, process = _prepare_result_artifacts(computation, facts.operation_refs, run_ref=run["run_ref"],
+                                                             batch_refs=batch_refs)
     packets = {}
     for candidate in candidates:
         candidate.update(run_ref=run["run_ref"], task_count=len(candidate["tasks"]))
         outcome = computation.candidate_outcomes[candidate["key"]]
         payload = outcome.validated_payload
-        intervals = {task["row_ref"]: outcome.resolved_intervals[row.op_id]
-                     for task, row in zip(candidate["tasks"], payload.schedule_rows)}
+        intervals = {task["row_ref"]: (task["start_time"], task["end_time"]) for task in candidate["tasks"]}
         packets[candidate["candidate_ref"]] = {"raw_tasks": candidate["tasks"], "intervals": intervals,
             "scheduled_op_ids": payload.scheduled_op_ids}
     models = build_decision_read_models(run, capture, receipt, candidates, packets,
-        facts=facts, admission=admission, process=receipt.unified_process)
+        facts=facts, admission=admission, process=process, disposition=disposition)
+    selected_ref = receipt.selection["selected_candidate_ref"]
+    selected_cand = next(row for row in candidates if row["candidate_ref"] == selected_ref)
+    entry_digests = prepare_run_entry_digests(
+        run["run_ref"], capture, facts, receipt, selected_cand, selected_cand["tasks"]
+    )
     return PreparedRunResult(encode_candidate_rows(candidates), encode_result(receipt.document()), receipt,
-                             encode_decision_read_models(models), models["run_model"]["header"])
+                             encode_decision_read_models(models), entry_digests)

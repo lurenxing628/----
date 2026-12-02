@@ -2,6 +2,7 @@
 
 import csv
 import json
+from contextlib import nullcontext
 from datetime import date, datetime
 from io import BytesIO, StringIO
 from typing import Any, Optional
@@ -21,6 +22,7 @@ from core.services.workbench.facts.delivery_projection import (
     DeliveryBatch,
     DeliveryTask,
     delivery_batch_delta,
+    delivery_pair_comparable,
     delivery_summary,
     known_delivery_batch_refs,
     project_delivery_batch,
@@ -128,7 +130,9 @@ def test_unspecified_candidate_analysis_and_adopted_plan_share_projection(candid
     _, refs = compute(case)
     candidate = refs[0]
     saved = case.conn.execute("SELECT artifact_json FROM WorkbenchRunCandidates WHERE candidate_ref=?", (candidate,)).fetchone()[0]
-    workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(RunCandidateReadScope(candidate), bind_snapshot=lambda scope, state: state)
+    workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
+        RunCandidateReadScope(candidate), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     assert workspace["delivery_risks"]["items"][0]["risk"] == "not_applicable"
     assert workspace["delivery_risks"]["summary"]["state"] == "not_applicable"
     analysis, _ = read_candidate_analysis(case.conn, candidate, bind_snapshot=lambda scope, state: state)
@@ -155,8 +159,8 @@ def test_unspecified_candidate_analysis_and_adopted_plan_share_projection(candid
     assert len(rows) == exported.row_count == plan["task_count"]
     assert tuple(rows[0]) == HEADERS
     for row in rows:
-        assert row["交付风险"] == "'未设置交期"
-        assert row["预计完工"] == "'" + item["planned_finish"]
+        assert row["交付风险"] == "'未指定交期"
+        assert row["预计完工"] == "'" + item["planned_finish"].replace("T", " ")
         assert row["交期"] == "'9999-12-31"
         assert all(row[key] == r"'\N" for key in ("交期截止（不含）", "超期小时", "超期天数"))
     workbook = load_workbook(BytesIO(write_plan_export(plan, snapshot, "xlsx").content), read_only=True)
@@ -165,8 +169,8 @@ def test_unspecified_candidate_analysis_and_adopted_plan_share_projection(candid
         assert values[0] == HEADERS and len(values) == plan["task_count"] + 1
         for value in values[1:]:
             row = dict(zip(HEADERS, value))
-            assert row["交付风险"] == "未设置交期"
-            assert row["预计完工"] == item["planned_finish"]
+            assert row["交付风险"] == "未指定交期"
+            assert row["预计完工"] == item["planned_finish"].replace("T", " ")
             assert row["交期"] == "9999-12-31"
             assert all(row[key] == r"\N" for key in ("交期截止（不含）", "超期小时", "超期天数"))
     finally:
@@ -182,7 +186,7 @@ def test_stage_adoption_keeps_deferred_operation_evidence(candidate_case):
     case.conn.commit()
     with TransactionManager(case.conn).transaction():
         for batch_id, operation_id in (("B1", second), ("B2", third)):
-            operation_ref = case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE kind='operation' AND source_key=? AND active=1", (str(operation_id),)).fetchone()[0]
+            operation_ref = case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1", (str(operation_id),)).fetchone()[0]
             batch_ref = case.ref("batch", batch_id)
             scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True, mode="single_instance", target_ref=batch_ref)
             WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, batch_ref, normalize_material_changes({"removed_keys": [], "rows": [{
@@ -190,7 +194,9 @@ def test_stage_adoption_keeps_deferred_operation_evidence(candidate_case):
                 "available_quantity": 0, "operation_ref": operation_ref, "arrivals": []}]}))
     _, refs = compute(case, case.settings(material_strategy="stage", batch_refs=[case.ref("batch", "B1"), case.ref("batch", "B2")]))
     assert refs
-    workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(RunCandidateReadScope(refs[0]), bind_snapshot=lambda scope, state: state)
+    workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
+        RunCandidateReadScope(refs[0]), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     assert len(workspace["delivery_risks"]["items"]) == 2
     assert all(batch["completion_state"] == "deferred" and batch["ordinary_unscheduled_operation_count"] == 0
                for batch in workspace["delivery_risks"]["items"])
@@ -211,9 +217,14 @@ def test_stage_adoption_keeps_deferred_operation_evidence(candidate_case):
     assert all(batch["completion_state"] == "deferred" and batch["risk"] == "unknown" for batch in items)
     assert all(batch["planned_finish"] is batch["delay_hours"] is None for batch in items)
     assert next(batch for batch in items if batch["batch_id"] == "B2")["task_count"] == 0
+    # 导出的交付风险、工序安排与计划详情同一格同词：待料批次写“因缺料暂未安排”，不并成“有工序未安排”。
+    snapshot = {"snapshot_ref": "stage-plan-export", "as_of": "2026-09-10T12:00:00"}
+    rows = list(csv.DictReader(StringIO(write_plan_export(data, snapshot, "csv").content.decode("utf-8-sig"))))
+    assert {(row["批次编号"], row["交付风险"], row["工序安排"]) for row in rows} == {("'B1", "'交付待确认", "'因缺料暂未安排")}
     dashboard = WorkbenchDashboardService(case.conn)
     with dashboard.read_snapshot():
-        data = dashboard.read(datetime(2026, 9, 10, 12))
+        sources = dashboard.load(datetime(2026, 9, 10, 12))
+    data = dashboard.project(sources)
     assert data["categories"]["delivery"]["unknown_count"] == 2
     assert {row["source_ref"] for row in data["categories"]["delivery"]["evaluation_gaps"]} == {
         batch["batch_ref"] for batch in items}
@@ -243,3 +254,94 @@ def test_plan_workspace_delivery_marks_blob_and_non_utf8_due_dates_invalid(candi
         assert "due_date_invalid" in item["issues"]
         assert projection["state"] == projection["summary"]["state"] == "unavailable"
         assert projection["summary"]["invalid_due_count"] == 1
+
+
+def test_delivery_source_tri_state_comparability_and_scope_issues_preservation():
+    batch = {"batch_id": "B1", "part_no": "P1", "part_name": "零件", "due_date": "2026-10-13",
+             "quantity": 3, "priority": "normal"}
+    t1 = (DeliveryTask(1, datetime(2026, 10, 14, 10, 0)),)
+    t2 = (DeliveryTask(1, datetime(2026, 10, 14, 12, 0)),)
+    planned = project_delivery_batch(DeliveryBatch(batch, "b1", frozenset({1}), t1, False, ()),
+                                     deferred_operation_ids=frozenset(), scope_issues=())
+    completed = project_delivery_batch(
+        DeliveryBatch(batch, "b1", frozenset({1}), t1, False, (), actual_operation_ids=frozenset({1})),
+        deferred_operation_ids=frozenset(), scope_issues=(),
+    )
+    completed_changed = project_delivery_batch(
+        DeliveryBatch(batch, "b1", frozenset({1}), t2, False, (), actual_operation_ids=frozenset({1})),
+        deferred_operation_ids=frozenset(), scope_issues=(),
+    )
+    closed_under_scope_issue = project_delivery_batch(
+        DeliveryBatch(batch, "b2", frozenset({1}), t1, False, (), closed_out_operation_ids=frozenset({1})),
+        deferred_operation_ids=frozenset(), scope_issues=("deferred_operation_source_missing",),
+    )
+    assert planned["delivery_source"] == "planned"
+    assert completed["delivery_source"] == "completed_actual"
+    assert closed_under_scope_issue["delivery_source"] == "closed_out_actual"
+    summary = delivery_summary([planned, completed, closed_under_scope_issue])
+    assert summary["complete_batch_count"] == 2
+    assert summary["completed_actual_batch_count"] == 1
+    assert summary["closed_out_batch_count"] == 1
+    assert delivery_pair_comparable(planned, completed) is False
+    assert delivery_batch_delta(planned, completed) == {
+        "finish_delta_hours": None, "delay_delta_hours": None, "change_kinds": ["unknown"],
+    }
+    assert delivery_pair_comparable(completed, completed) is True
+    assert delivery_pair_comparable(completed, completed_changed) is False
+
+
+def test_official_plan_delivery_and_export_mark_completed_actual_execution_seed(candidate_case):
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_candidate_adoption_support import preview
+
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET due_date='2026-09-08',part_name='零件' WHERE batch_id='B1'")
+    case.batch("B2", due_date="2026-09-20", part_name="零件二")
+    case.operation("B2", unit_hours=1.0)
+    case.conn.commit()
+    adopter = service(case.conn)
+    _, v1_cands = compute(case, case.settings("B1", "B2", start_date="2026-09-09"))
+    v1 = adopter.adopt(v1_cands[0], preview(case, v1_cands[0]), "plan-actual-adopt-v1", INTENT)["data"]["official_plan"]
+    # B1 在窗口内（09-09 14:00）完工，重排仍留在计划内作为 execution_seed（非结案退出）。
+    case.command(
+        "create",
+        case.task(v1["version"], case.op_id),
+        case.values(3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T14:00:00", effective_processing_hours=6.0),
+    )
+    accepted = case.accept(key="plan-actual-run-02", settings=case.settings("B1", "B2", start_date="2026-09-09"))
+    cands = [row["candidate_ref"] for row in WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))["candidates"]]
+    v2 = adopter.adopt(cands[0], preview(case, cands[0]), "plan-actual-adopt-v2", INTENT)["data"]["official_plan"]
+
+    reader = WorkbenchPlanQueryService(case.conn)
+    with reader.read_snapshot() as context:
+        plan, _ = reader.workspace(context, PlanReadScope(v2["plan_ref"]))
+    delivery = plan["projections"]["delivery_risks"]
+    assert delivery["summary"]["completed_actual_batch_count"] == 1
+    assert delivery["summary"]["closed_out_batch_count"] == 0
+    assert delivery["summary"]["complete_batch_count"] == 2
+    assert delivery["basis"]["actual_completion"] == "completed_actual_batches"
+    assert delivery["basis"]["actual_delivery"] == "completed_actual_batches"
+    by_batch = {row["batch_id"]: row for row in delivery["items"]}
+    assert by_batch["B1"]["delivery_source"] == "completed_actual"
+    assert by_batch["B2"]["delivery_source"] == "planned"
+
+    snapshot = {"snapshot_ref": "completed-actual-plan-export", "as_of": "2026-09-09T15:00:00"}
+    csv_rows = {
+        row["批次编号"]: row
+        for row in csv.DictReader(StringIO(write_plan_export(plan, snapshot, "csv").content.decode("utf-8-sig")))
+    }
+    assert csv_rows["'B1"]["交付风险"] == "'实际超期"
+    assert csv_rows["'B1"]["预计完工"] == "'报工确认完工：2026-09-09 14:00:00"
+    assert csv_rows["'B1"]["工序安排"] == "'已完工固定"
+    assert csv_rows["'B2"]["交付风险"] == "'预计按期"
+    assert csv_rows["'B2"]["工序安排"] == "'工序已排齐"
+    workbook = load_workbook(BytesIO(write_plan_export(plan, snapshot, "xlsx").content), read_only=True)
+    try:
+        values = list(workbook.worksheets[0].iter_rows(values_only=True))
+        xlsx_rows = {dict(zip(HEADERS, row))["批次编号"]: dict(zip(HEADERS, row)) for row in values[1:]}
+        assert xlsx_rows["B1"]["交付风险"] == "实际超期"
+        assert xlsx_rows["B1"]["预计完工"] == "报工确认完工：2026-09-09 14:00:00"
+        assert xlsx_rows["B1"]["工序安排"] == "已完工固定"
+        assert xlsx_rows["B2"]["交付风险"] == "预计按期"
+    finally:
+        workbook.close()

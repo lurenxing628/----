@@ -15,6 +15,8 @@ MAX_SAMPLES = 20
 MAX_TEMPLATES = 10000
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
+# 完整导出超过 MAX_EXPORT_BYTES 时，读取上限和编码上限给出同一句拒绝。
+EXPORT_TOO_LARGE_MESSAGE = "完整导出超过 16 MB，请缩小范围后重试；系统没有截断内容。"
 TABLE_COLUMNS = ("part_no", "operation_label", "old_unit_hours", "suggested_unit_hours", "sample_count", "absolute_deviation_percent", "status")
 # The list and facet routes decode their JSON arguments strictly and share this duplicate-key text.
 DUPLICATE_FILTER_MESSAGE = "筛选条件里有重复的列，请重新选择。"
@@ -28,14 +30,6 @@ def normalize_calibration_filters(value):
 
 def issue(code, message):
     return {"code": code, "message": message}
-
-
-def closed_capabilities():
-    return {"view": True, "export": True, "adopt": False, "lock": False}
-
-
-def write_blockers():
-    return [issue("adoption_preflight_required", "请先预检所选模板；通过后可采用建议定额并锁定。")]
 
 
 @dataclass(frozen=True)
@@ -81,7 +75,7 @@ class CalibrationTemplate:
     part_name: str
     sequence: int
     operation_label: str
-    source: Optional[str]
+    source: str
     old_unit_hours: Optional[float]
 
 
@@ -92,13 +86,14 @@ class CalibrationLineage:
     template_operation_ref: str
     template_revision: int
     evidence_ref: str
+    source_eligible: bool
+    instance_modified: bool
 
 
 @dataclass(frozen=True)
 class CalibrationCandidate:
     execution: ExecutionProjection
-    part_no: str
     batch_code: str
     operation_code: str
-    operation_source: Optional[str]
-    lineage: Optional[CalibrationLineage] = None
+    operation_source: str
+    lineage: Optional[CalibrationLineage]

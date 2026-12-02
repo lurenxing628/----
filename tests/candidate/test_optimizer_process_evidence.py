@@ -31,7 +31,6 @@ from core.services.scheduler.run.optimizer.graph.repair_decisions import (
 )
 from core.services.scheduler.run.optimizer.graph.stages import _candidate_should_replace_best
 from core.services.scheduler.run.optimizer.graph.v2_features import enrich_graph_ready_v2_metrics
-from core.services.scheduler.run.optimizer.graph.v2_ranks import build_v2_common_rank_cache
 from core.services.scheduler.run.optimizer.graph_ready_profiles import resolve_v2_profiles
 from core.services.scheduler.run.optimizer.multi_start import _evaluate_multi_start_candidate
 from core.services.scheduler.run.optimizer.process_evidence import sample_elapsed_points
@@ -75,7 +74,7 @@ def _candidate(primary, *, complete=True, objective="min_tardiness"):
                                                       scheduled_ops=3 - failed, warnings=[], errors=[], duration_seconds=0.0),
             "score": (float(failed),) + objective_score(objective, metrics), "metrics": metrics,
             "strategy": SortStrategy.PRIORITY_FIRST, "params": None, "graph_ready_profile": None,
-            "repair_decision": None, "algo_stats": {},
+            "repair_decision": None, "fallback_counts": {},
             "dispatch_mode": "sgs", "dispatch_rule": "cr", "order": ["B1", "B2"]}
     archive = SharedScheduleArchive(objective, target_objectives_for(objective), (1, 2, 3), ("B1", "B2"))
     return _register_decode(archive, candidate)
@@ -159,12 +158,12 @@ def test_equal_elapsed_buckets_retain_late_best_and_all_three_milestones():
     assert [point["elapsed_ms"] for point in points] == sorted(point["elapsed_ms"] for point in points)
     assert raw_points == original
 
-    immediate = [{"elapsed_ms": 0, "flags": ["first_valid", "first_expected_complete", "final"]}]
-    merged, zero_sampling = sample_elapsed_points(immediate, elapsed_ms=0)
-    assert len(merged) == 1
-    assert merged[0]["elapsed_ms"] == 0
-    assert {"first_valid", "first_expected_complete", "final"} <= set(merged[0]["flags"])
-    assert zero_sampling["bucket_width_ms"] == 0.0
+    # A run whose recorded elapsed time is 0 ms: the writer's first complete observation and its separate final point
+    # both land in bucket 0, which has width 0.
+    immediate = [{"elapsed_ms": 0, "flags": ["first_valid", "first_expected_complete"]}, {"elapsed_ms": 0, "flags": ["final"]}]
+    retained_now, zero_sampling = sample_elapsed_points(immediate, elapsed_ms=0)
+    assert retained_now == immediate
+    assert zero_sampling["bucket_count"] == 198 and zero_sampling["bucket_width_ms"] == 0.0
 
 
 def test_adoption_is_separate_from_strict_improvement_and_revisited_stages_do_not_connect():
@@ -268,32 +267,30 @@ def test_unknown_and_unverified_results_do_not_claim_valid_or_complete_milestone
     session = open_shared_search(
         objective_name="min_tardiness", scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], downtime_map={},
+        outside_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=context, start_dt=START_DT, end_date=NO_END_DATE,
         readiness_gate_enabled=False, clock=clock, started_at=0.0, deadline=2.0, configured_seconds=2).decode_session
     baseline = _evaluate_multi_start_candidate(
         strategy=SortStrategy.PRIORITY_FIRST, params=None, order=list(batches), dispatch_mode="sgs",
-        dispatch_rule="slack", objective_name="min_tardiness", graph_ready_context=None, decode_session=session)
+        dispatch_rule="slack", objective_name="min_tardiness", graph_enabled=False, decode_session=session)
     parent = parent_from_candidate(baseline,
                                    prepared=prepare_repair_parent(
                                        baseline,
-                                       scope=prepare_repair_scope(
-                                           operations, session.native_preparation.graph_topology(),
-                                           resource_pairs_for=session.native_preparation.qualified_resource_pairs)))
+                                       scope=prepare_repair_scope(session.operations_by_id, session.native_preparation)))
     assert parent is not None
-    graph_metrics = enrich_graph_ready_v2_metrics(context["node_metrics_by_op_id"], operations=operations,
+    graph_metrics = enrich_graph_ready_v2_metrics(context["node_metrics_by_op_id"],
+                                                  operations_by_id=session.operations_by_id,
                                                   batches=batches, start_dt=START_DT, graph_ready_context=context,
                                                   calendar_service=scheduler.calendar, downtime_map={}, seed_results=[],
-                                                  budget=unbounded_search_budget(),
+                                                  readiness_gate_enabled=False, budget=unbounded_search_budget(),
                                                   native_preparation=session.native_preparation)
     assert graph_metrics is not None
-    decision_features = PreparedDecisionFeatures(
-        graph_metrics, build_v2_common_rank_cache(graph_metrics),
-        schedulable_ids=session.native_preparation.graph_topology().schedulable_ids)
+    decision_features = PreparedDecisionFeatures(graph_metrics)
     evaluate = partial(evaluate_graph_ready_candidate,
         prepared_decision_features=decision_features, strategy=SortStrategy.PRIORITY_FIRST, params=None,
         dispatch_rule="slack", objective_name="min_tardiness", version=0, decode_session=session)
     search = IteratedGreedySearch(limits=limits, parent=parent, profile=profile, pool=pool, evaluate=evaluate,
-        metrics_by_op_id=graph_metrics, seed=0, report_state=recorder, report=report, decode_session=session)
+        metrics_by_op_id=graph_metrics.successor, seed=0, report_state=recorder, report=report, decode_session=session)
     tracker = search.incumbent
     original, capture, improved = _candidate(20.0), _candidate(20.0), _candidate(8.0)
     identity_by_id.update({id(original): _identity("original"), id(capture): _identity("original"),

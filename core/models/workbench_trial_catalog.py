@@ -11,22 +11,24 @@ MAX_CATALOG_ROWS = 100000
 
 @dataclass(frozen=True)
 class TrialCatalogScope:
+    """One directory query's admitted scope. ``collection`` is the constant of one of the two directory routes
+    (``drafts``, ``scenarios``). ``page`` and ``size`` arrive as positive integers: the catalog route parses their
+    query text (no sign, no leading zero) and this scope admits only their upper bounds."""
+
     collection: str
-    status: str = "all"
-    base_kind: Optional[str] = None
-    base_ref: Optional[str] = None
-    page: int = 1
-    size: int = 20
+    status: str
+    base_kind: Optional[str]
+    base_ref: Optional[str]
+    page: int
+    size: int
 
     def __post_init__(self):
-        if self.collection not in ("drafts", "scenarios"):
-            reject("invalid_input", "试调列表类型无效。", 400)
         allowed = ("all",) + (TRIAL_DRAFT_STATUS_VALUES if self.collection == "drafts" else (TrialDraftStatus.SAVED.value,))
         if self.status not in allowed:
             reject("invalid_input", "列表的状态筛选不对，请重新选择。", 400)
-        if type(self.page) is not int or not 1 <= self.page <= MAX_CATALOG_ROWS:
+        if self.page > MAX_CATALOG_ROWS:
             reject("invalid_input", "页码必须是 1 至 100000 的整数。", 400)
-        if type(self.size) is not int or not 1 <= self.size <= 50:
+        if self.size > 50:
             reject("invalid_input", "每页条数必须是 1 至 50 的整数。", 400)
         if (self.base_kind is None) != (self.base_ref is None):
             reject("invalid_input", "按来源筛选时，来源类型和来源编号要一起选。", 400)

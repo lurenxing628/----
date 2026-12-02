@@ -1,9 +1,10 @@
 """Calendar business contents for SGS checkpoints, computed from immutable CalendarInputs."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Tuple
+from typing import TYPE_CHECKING, Any, Mapping, Tuple
 
 from core.errors import ValidationError
+from core.models.calendar import WorkCalendar
 
 if TYPE_CHECKING:
     from .engine import CalendarInputs
@@ -18,6 +19,10 @@ def _storage_order(value: Any) -> Tuple[Any, ...]:
     if isinstance(value, bytes):
         return 3, value
     return 2, str(value)
+
+
+def _row_mapping(row: Any) -> Mapping[str, Any]:
+    return row.to_dict() if isinstance(row, WorkCalendar) else row
 
 
 def calendar_checkpoint_signature(inputs: CalendarInputs) -> Tuple[str, Tuple[Tuple[Tuple[Any, ...], ...], ...]]:
@@ -46,8 +51,9 @@ def calendar_checkpoint_signature(inputs: CalendarInputs) -> Tuple[str, Tuple[Tu
                 field="decode_checkpoint",
                 details={"reason": "decode_checkpoint_calendar_unavailable"},
             )
+        normalized_rows = [_row_mapping(row) for row in rows]
         originals = sorted(
-            rows,
+            normalized_rows,
             key=lambda row: tuple(_storage_order(row[field]) for field in order),
         )
         result.append(tuple(tuple(row[field] for field in fields) for row in originals))

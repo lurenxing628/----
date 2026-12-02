@@ -1,17 +1,18 @@
 """Saved calendar facts projected through the existing factory-local rules.
 
 ``tables`` names the rows of each of ``CALENDAR_TABLES``: a run or trial archive's own copy
-(``archived_calendar_tables``) or this transaction's current reads. A caller with a bounded
-calendar declares its evaluable ``coverage`` instead. Nothing is read from a connection or
+(``archived_calendar_tables``) or this transaction's current reads, whose public source metadata
+names the window they were read for (``coverage``). Nothing is read from a connection or
 filled from a current resource/calendar directory.
 """
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import datetime, timedelta
+from typing import Optional, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.capacity.plan_calendar_intervals import instant, union
+from core.services.capacity.plan_calendar_intervals import union
 from core.services.capacity.plan_calendar_limits import MAX_CALENDAR_DATES
 from core.services.capacity.plan_calendar_windows import (
     apply_resource,
@@ -21,7 +22,6 @@ from core.services.capacity.plan_calendar_windows import (
 )
 from core.services.scheduler.calendar.engine import CalendarEngine
 from core.shared.local_datetime import row_interval
-from core.shared.strict_parse import is_exact_positive_int
 
 from .calendar_inputs import calendar_inputs_from_archive_tables
 from .production_capture import table_rows
@@ -39,8 +39,8 @@ def archived_calendar_tables(archive):
     return {name: table_rows(archive, name) for name in CALENDAR_TABLES}
 
 
-def _bounds(start, end):
-    low, high = instant(start), instant(end)
+def _bounds(low: datetime, high: datetime):
+    """The window ``[low, high]`` a calendar is projected over; a point window (``low == high``) keeps its day."""
     if low > high:
         raise WorkbenchCommandRejected("invalid_input", "资源比较窗口的结束不能早于开始。", 422)
     last = (high - timedelta(microseconds=1)).date() if low < high else low.date()
@@ -96,27 +96,29 @@ class ArchivedCalendar:
     window retains its known days/windows; its total capacity remains unknown.
     """
 
-    def __init__(self, tables, *, source_ref=None, coverage=None, metadata_basis="saved_archive"):
-        self.tables = tables
-        self.coverage = _bounds(coverage["start"], coverage["end"]) if coverage is not None else None
-        versions = [row for row in tables["SchemaVersion"] if row["id"] == 1]
-        self.version = (versions[0]["version"]
-                        if len(versions) == 1 and is_exact_positive_int(versions[0]["version"]) else None)
-        self.source = {"source_ref": source_ref, "schema_version": self.version,
-                       "time_basis": "factory_local", "metadata_basis": metadata_basis,
-                       "coverage": {"start": self.coverage[0].isoformat(), "end": self.coverage[1].isoformat()}
-                       if self.coverage is not None else None}
-        self.bindings = {(row["kind"], row["ref"]): row["entity_key"]
-                         for row in tables["WorkbenchEntityRefs"] if row["active"] == 1}
+    def __init__(self, tables, *, source_ref=None, coverage: Optional[Tuple[datetime, datetime]] = None,
+                 metadata_basis="saved_archive"):
+        coverage = _bounds(*coverage) if coverage is not None else None
+        self.source = {
+            "source_ref": source_ref,
+            "schema_version": tables["SchemaVersion"][0]["version"],
+            "time_basis": "factory_local",
+            "metadata_basis": metadata_basis,
+            "coverage": {"start": coverage[0].isoformat(), "end": coverage[1].isoformat()}
+            if coverage is not None
+            else None,
+        }
+        # 身份表只有有效身份：归档与当前事务读取都出自已绑定活跃闭包的捕获（``bind_scope``），看板适配器只列它读到的有效身份。
+        self.bindings = {(row["kind"], row["ref"]): row["entity_key"] for row in tables["WorkbenchEntityRefs"]}
         self.records = {kind: {row[kind + "_id"]: row for row in tables[name]}
                         for kind, name in (("machine", "Machines"), ("operator", "Operators"))}
         self.downtimes = defaultdict(list)
         for row in tables["MachineDowntimes"]:
             self.downtimes[row["machine_id"]].append(row)
         self._downtime_indexes = {}
-        # 坏日期等日历内容错误由引擎留到读取那天再报，逐日投影为 calendar_invalid。建引擎要用的表、列与班次轮换日
-        # 偏移，归档在准入处已核过（production_capture.validate_production_archive），本事务读的是库里的行；
-        # 决策读模型存的日历是自派生副本，坏了照原样报错。
+        # 坏日期等日历内容错误由引擎留到读取那天再报，逐日投影为 calendar_invalid。归档准入
+        # （production_capture.validate_production_archive）负责结构、列集、行宽与修订，班次轮换日偏移等字段值域由表 CHECK
+        # 约束在写侧保证、原值在读快照捕获；决策读模型存的日历是自派生副本，坏了照原样报错。
         self.engine = CalendarEngine(calendar_inputs_from_archive_tables(tables))
         self._global_days = {}
         self._shift_days = {}
@@ -125,23 +127,20 @@ class ArchivedCalendar:
         engine, key = self.engine, (low, high)
         if operator_id is None and key in self._global_days:
             return self._global_days[key]
-        first = low.date() - timedelta(days=1) if low.date() > date.min else low.date()
+        first = low.date() - timedelta(days=1)
         shift_key = None
         if operator_id is not None:
-            op_id = engine._normalize_text(operator_id)
-            profile = engine.shift_profiles.get(op_id)
-            if (op_id == operator_id
-                    and engine.inputs.personal_days is not None
-                    and engine.inputs.operator_profiles is not None
-                    and all((op_id, day) not in engine.personal_rows
-                            for day in (first.isoformat(), low.date().isoformat()))):
+            profile = engine.shift_profiles.get(operator_id)
+            if all(
+                (operator_id, day) not in engine.personal_rows
+                for day in (first.isoformat(), low.date().isoformat())
+            ):
                 profile_id = profile["shift_profile_id"] if profile is not None else None
                 if profile_id is None:
                     return self._policy_day(low, high)
-                else:
-                    shift_key = (low, high, profile_id)
-                    if shift_key in self._shift_days:
-                        return self._shift_days[shift_key]
+                shift_key = (low, high, profile_id)
+                if shift_key in self._shift_days:
+                    return self._shift_days[shift_key]
         base = policy_projection(engine, first, low.date(), low, high, operator_id)
         if operator_id is None:
             self._global_days[key] = base
@@ -150,14 +149,11 @@ class ArchivedCalendar:
         return base
 
     def _resource_day(self, resource, low, high):
-        kind, ref, saved_id = resource["kind"], resource["ref"], resource.get("saved_id")
+        kind, ref, saved_id = resource["kind"], resource["ref"], resource["saved_id"]
         basis = "global_calendar_machine_availability" if kind == "machine" else "personal_or_operator_shift_calendar"
         if saved_id is None or self.bindings.get((kind, ref)) != saved_id:
             result = unavailable(basis, "resource_missing")
             result["issues"][0].update(missing_fact="WorkbenchEntityRefs." + kind, resource_ref=ref)
-        elif self.coverage is not None and not (self.coverage[0] <= low and high <= self.coverage[1]):
-            result = unavailable(basis, "calendar_unavailable")
-            result["issues"][0]["missing_fact"] = "calendar_coverage"
         else:
             raw_record = self.records[kind].get(saved_id)
             rejected = resource_record_unavailable(raw_record, basis)
@@ -203,4 +199,4 @@ class ArchivedCalendar:
             # Global policies remain reusable; personnel policy cells do not
             # accumulate across a complete streaming cohort.
             if resource["kind"] == "operator":
-                self.engine.discard_operator_policy(resource.get("saved_id"))
+                self.engine.discard_operator_policy(resource["saved_id"])

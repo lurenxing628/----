@@ -14,28 +14,24 @@ class AtomicActionPreview:
     document: str
     source: object = field(default=None, repr=False, compare=False)
     _parsed: Dict[str, Any] = field(init=False, repr=False, compare=False)
-    storage_failure_message: ClassVar[str] = "这批数据算不出完整预检结果，没有写入任何数据。请刷新后重新预检。"
     stale_message: ClassVar[str] = "预检结果、文件或相关数据已更新，没有写入数据。请重新预检并核对整批内容。"
     rejected_message: ClassVar[str] = "预检里有不通过的行，这一批没有写入任何数据。请改好后重新预检。"
 
     @classmethod
     def build(cls, operation, request, rows, notices=(), *, source=None):
-        # Notices belong to the confirmed document, just like the selected rows.
+        """``request``, ``rows`` and ``notices`` are already JSON scalars and containers: file cells are typed by
+        their codec and admitted by the domain before they reach a row, and stored values are projected as text and
+        numbers. Notices belong to the confirmed document, just like the selected rows."""
         summary = {key: sum(row["result"] == key for row in rows)
                    for key in ("new", "update", "unchanged", "delete", "rejected")}
         body = {
-            "version": 1,
             "operation": operation,
             "request": request,
-            "commit_policy": "atomic",
             "rows": rows,
             "summary": summary,
             "notices": list(notices),
         }
-        try:
-            instance = cls(canonical_json(body), source)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise WorkbenchCommandRejected("storage_failure", cls.storage_failure_message, 500) from exc
+        instance = cls(canonical_json(body), source)
         object.__setattr__(instance, "_parsed", body)
         return instance
 

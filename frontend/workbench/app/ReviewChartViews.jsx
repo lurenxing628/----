@@ -6,7 +6,7 @@ import { EmptyState } from './ResourceControls.jsx';
 const tick = value => WorkbenchFormat.number(value, { digits: 1, trim: true });
 const UNIT = '道';
 
-function DistributionChart({ items, label, loading = false }) {
+function DistributionChart({ items, label, loading, hasResult }) {
   const id = React.useId(), maximum = Math.max(1, ...items.map(row => row.count || 0));
   // 各档都是 0 时没有可比较的分布，不画 0 / 0.5 / 1 这种假刻度，直接说暂无数据。
   const hasData = items.some(row => row.count > 0);
@@ -16,10 +16,10 @@ function DistributionChart({ items, label, loading = false }) {
         <span className="aw-bar-track" aria-hidden="true"><i data-tone={row.tone} style={{ width: row.count / maximum * 100 + '%' }} /></span><strong>{row.count} {UNIT}</strong></div></li>)}</ul>
       <div className="aw-bar-row aw-scale" aria-hidden="true"><span /><span className="aw-scale-ticks">
         {[0, maximum / 2, maximum].map((value, index) => <span key={value}>{tick(value)}{index === 2 ? ' ' + UNIT : ''}</span>)}</span><strong className="aw-scale-gutter">{maximum} {UNIT}</strong></div>
-    </> : <EmptyState kind={loading ? 'loading' : 'empty'} title={loading ? '正在加载...' : '当前范围暂无数据'} />}</figure>;
+    </> : (loading || hasResult) && <EmptyState kind={loading ? 'loading' : 'empty'} title={loading ? '正在加载...' : '当前范围暂无数据'} />}</figure>;
 }
 
-function TrendChart({ points, label, loading = false }) {
+function TrendChart({ points, label, loading, hasResult }) {
   const id = React.useId();
   const max = points.length ? Math.max(1, ...points.flatMap(row => [row.planned, row.actual || 0])) : 1;
   const start = points.length ? points[0].time : 0, span = points.length ? points[points.length - 1].time - start || 1 : 1;
@@ -44,8 +44,8 @@ function TrendChart({ points, label, loading = false }) {
           })}
         </svg></div></div>
       <div className="aw-x-axis"><span>{points[0].label}</span><span>{points[points.length - 1].label}</span></div>
-    </> : <EmptyState kind={loading ? 'loading' : 'empty'} title={loading ? '正在加载...' : '当前范围无可比较趋势'} />}
-    <details className="aw-data"><summary>图表数据</summary><div className="aw-data-scroll wb-table-frame" tabIndex={0} role="region" aria-label="累计完工趋势数据"><table><caption className="wb-visually-hidden">{label}</caption><thead><tr><th scope="col">日期</th><th scope="col">计划累计完工（道）</th><th scope="col">已确认整道完工（道）</th></tr></thead><tbody>{points.map(row => <tr key={row.time}><th scope="row">{WorkbenchFormat.date(row.label)}</th><td>{row.planned}</td><td>{row.actual == null ? '未知' : row.actual}</td></tr>)}</tbody></table></div></details>
+    </> : (loading || hasResult) && <EmptyState kind={loading ? 'loading' : 'empty'} title={loading ? '正在加载...' : '当前范围无可比较趋势'} />}
+    {hasResult && <details className="aw-data"><summary>图表数据</summary><div className="aw-data-scroll wb-table-frame" tabIndex={0} role="region" aria-label="累计完工趋势数据"><table><caption className="wb-visually-hidden">{label}</caption><thead><tr><th scope="col">日期</th><th scope="col">计划累计完工（道）</th><th scope="col">已确认整道完工（道）</th></tr></thead><tbody>{points.map(row => <tr key={row.time}><th scope="row">{WorkbenchFormat.date(row.label)}</th><td>{row.planned}</td><td>{row.actual == null ? '未知' : row.actual}</td></tr>)}</tbody></table></div></details>}
   </figure>;
 }
 

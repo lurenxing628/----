@@ -14,6 +14,7 @@ from core.services.scheduler.calendar.admin import CalendarAdmin
 from core.services.scheduler.config.config_field_spec import list_config_fields
 from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
 from data.repositories.config_repo import ConfigRepository
+from tests._support.calendar_normalization import work_calendar_normalization_context
 from tests._support.paths import REPO_ROOT
 from web.bootstrap.schedule_config import bootstrap_schedule_config
 
@@ -43,14 +44,13 @@ def test_config_snapshot_matches_registered_fields_and_defaults(config_store) ->
     conn, repo, _database = config_store
     snap = _stored_snapshot(conn)
     assert snap.graph_analysis_mode == "on"
-    assert snap.graph_block_on_cycle is False
-    assert snap.graph_critical_weight == 500
-    assert snap.graph_impact_weight == 10
     assert snap.time_budget_seconds == 10
     assert repo.get_value("objective") == "min_overdue"
     runtime_keys = {spec.key for spec in list_runtime_config_fields()}
     page_keys = {spec.key for spec in list_config_fields()}
-    assert runtime_keys == page_keys
+    assert runtime_keys == page_keys and len(runtime_keys) == 14
+    # 工序图只登记分析方式：普通链与分件准入边在构造上无环，没有环处置开关；精细计算的图派工权重是固定网格，不从配置读。
+    assert {key for key in runtime_keys if key.startswith("graph_")} == {"graph_analysis_mode"}
     # The two admitted fields scheduling never reads stay out of the run snapshot.
     assert set(asdict(snap)) == runtime_keys - {"ready_weight", "holiday_default_efficiency"}
 
@@ -91,7 +91,7 @@ def test_calendar_reads_only_its_holiday_efficiency(config_store) -> None:
                 "day_type": "holiday",
                 "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}],
             },
-            context=admin.normalization_context(),
+            context=work_calendar_normalization_context(conn),
         )
         admin.repo.upsert_many([calendar])
         conn.commit()
@@ -119,7 +119,7 @@ def test_calendar_rejects_missing_or_invalid_holiday_efficiency(config_store, ra
                 "day_type": "holiday",
                 "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}],
             },
-            context=admin.normalization_context(),
+            context=work_calendar_normalization_context(conn),
         )
     assert rejected.value.field == "holiday_default_efficiency"
     assert conn.execute("SELECT COUNT(*) FROM WorkCalendar").fetchone()[0] == 0

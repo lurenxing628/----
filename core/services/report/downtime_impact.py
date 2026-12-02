@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 from core.services.capacity.plan_calendar_intervals import IntervalIndex
 from core.shared.local_datetime import row_interval
 
-from .calculation_helpers import is_internal_source, overlap_seconds
+from .calculation_helpers import overlap_seconds
 
 DowntimeSegment = Tuple[datetime, datetime]
 ScheduleSegment = Tuple[datetime, datetime]
@@ -50,13 +50,11 @@ def _index_downtime_rows(
 
 
 def _index_schedule_rows(schedule_rows: Sequence[Mapping[str, Any]]) -> Dict[str, List[ScheduleSegment]]:
-    """本厂工序按设备分组；点事件不占设备时长，起止只读已保存的微秒。"""
+    """停机设备上的本厂计划工序按设备分组（调用方已限定当前版本 ``basis_kind = 'planned'``、停机设备与正时长，
+    点事件与无设备外协不会进来）；起止只读已保存的微秒。"""
     by_machine_sch: Dict[str, List[ScheduleSegment]] = {}
     for r in schedule_rows:
-        mc = r["machine_id"]
-        if not is_internal_source(r["source"]) or mc is None or r["is_point_event"]:
-            continue
-        by_machine_sch.setdefault(mc, []).append(row_interval(r))
+        by_machine_sch.setdefault(r["machine_id"], []).append(row_interval(r))
     return by_machine_sch
 
 
@@ -80,7 +78,8 @@ def _merge_downtime_intervals(
 
 
 def _schedule_overlap(downtime_intervals: Sequence[TimeInterval], schedule_segments: Sequence[ScheduleSegment]) -> Tuple[float, int]:
-    if not downtime_intervals or not schedule_segments:
+    """``downtime_intervals`` 是这台设备归并并裁到统计窗口后的停机段，至少一段且都是正区间。"""
+    if not schedule_segments:
         return 0.0, 0
     if len(downtime_intervals) == 1:
         # One window already needs only one pass; an index adds no useful work.
@@ -115,7 +114,6 @@ def _build_downtime_impact_row(
     window_intervals = [
         (max(ds, start_dt), min(de, end_dt_excl))
         for ds, de in merged_intervals
-        if max(ds, start_dt) < min(de, end_dt_excl)
     ]
     downtime_sec = sum((de - ds).total_seconds() for ds, de in window_intervals)
     overlap_sec, impact_count = _schedule_overlap(window_intervals, schedule_segments)

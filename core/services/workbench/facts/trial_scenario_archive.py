@@ -1,6 +1,7 @@
 """Verify saved scenario lineage; source draft supplies only immutable raw work."""
 
 from dataclasses import dataclass
+from typing import Tuple
 
 from core.models.workbench_trial import reference, reject
 from core.models.workbench_trial_adoption import TrialAdoptionBlocked
@@ -8,7 +9,14 @@ from core.services.scheduler.run.schedule_payload_contract import ValidatedSched
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
 from .trial_origin import TrialOrigin
-from .trial_policy import load_draft, load_scenario_with_resources
+from .trial_policy import (
+    admit_draft_header,
+    load_draft_admission_head,
+    load_draft_rows,
+    load_scenario_with_resources,
+    require_scenario_header,
+    require_scenario_scalar_header,
+)
 
 
 @dataclass(frozen=True)
@@ -22,18 +30,43 @@ class SavedTrialScenario:
     origin: TrialOrigin
 
 
-def load_verified_scenario(conn, scenario_ref):
+def load_scenario_scalar_header(conn, scenario_ref) -> Tuple[WorkbenchTrialRepository, dict]:
+    """(repository, scalar head row) of one saved scenario: one point read, no JSON archive columns.
+
+    Caller has already admitted ``scenario_ref`` (``reference``)."""
+    repo = WorkbenchTrialRepository(conn)
+    return repo, require_scenario_scalar_header(repo, scenario_ref)
+
+
+def load_scenario_header(conn, scenario_ref) -> Tuple[WorkbenchTrialRepository, dict]:
+    """(repository, head row) of one saved scenario: one point read, its JSON columns undecoded."""
     reference(scenario_ref)
     repo = WorkbenchTrialRepository(conn)
-    header, saved, resources = load_scenario_with_resources(repo, scenario_ref)
-    head, originals, source = load_draft(repo, header["draft_ref"])
+    return repo, require_scenario_header(repo, scenario_ref)
+
+
+def load_verified_scenario(conn, scenario_ref):
+    """A saved scenario bound to its draft; one that does not cover the draft's whole scope cannot be adopted."""
+    scenario = bind_verified_scenario(*load_scenario_header(conn, scenario_ref))
+    if not saved_scenario_scope_complete(scenario):
+        raise TrialAdoptionBlocked("scenario_scope_incomplete", "试调方案没有覆盖原来的全部范围，不能正式采用。")
+    return scenario
+
+
+def bind_verified_scenario(repo, header, *, draft_header=None):
+    """The scenario ``header`` names, its draft head admitted and its own rows bound back to the draft's."""
+    head = (
+        load_draft_admission_head(repo, header["draft_ref"])
+        if draft_header is None
+        else admit_draft_header(draft_header)
+    )
+    _, saved, resources = load_scenario_with_resources(repo, header["scenario_ref"], header=header)
+    originals, source = load_draft_rows(repo, head)
     scenario_head = dict(head, scenario_revision=header["revision"])
     _require_head(saved, header, head)
     rows = bind_scenario_rows(saved, originals)
     origin = TrialOrigin.saved(scenario_head["admission"], rows, source)
-    scenario = SavedTrialScenario(saved, scenario_head, rows, resources, origin)
-    _require_saved_scope(scenario, originals)
-    return scenario
+    return SavedTrialScenario(saved, scenario_head, rows, resources, origin)
 
 
 def _require_head(saved, header, head):
@@ -44,34 +77,28 @@ def _require_head(saved, header, head):
         or head["status"] != "saved"
         or saved["name"] != header["name"]
         or saved["saved_at"] != header["saved_at"]
-        or type(head["revision"]) is not int
         or type(header["revision"]) is not int
         or head["revision"] != header["revision"] + 1
     ):
         reject("trial_snapshot_invalid", "试调方案和它的草稿编号或版本对不上。请刷新后重试。")
 
 
-def _require_saved_scope(scenario, originals):
+def saved_scenario_scope_complete(scenario) -> bool:
     saved = scenario.saved
     full = saved["scope_complete"] is True and not saved["unplanned_operations"]
-    if (
-        saved["tasks_complete"] is not True
-        or (not full and not _material_stage_scope(scenario))
-        or type(saved["task_count"]) is not int
-        or saved["task_count"] != len(originals)
-    ):
-        raise TrialAdoptionBlocked("scenario_scope_incomplete", "试调方案没有覆盖原来的全部范围，不能正式采用。")
+    return full or _material_stage_scope(scenario)
 
 
 def _material_stage_scope(scenario):
-    """Only the source's pending stage work stays unplanned; the scenario arranges every other member."""
-    pending = {ref for ref, member in scenario.origin.unarranged.items() if member["deferred"]}
+    """Only the source's pending stage work stays unplanned; the scenario arranges every other active member."""
+    unarranged = {ref: member for ref, member in scenario.origin.unarranged.items() if not member["closed_out"]}
+    pending = {ref for ref, member in unarranged.items() if member["deferred"]}
     unplanned = scenario.saved["unplanned_operations"]
     return bool(pending) and (
         scenario.saved["scope_complete"] is False
         and len(unplanned) == len(pending)
         and {row["operation_ref"] for row in unplanned} == pending
-        and len(scenario.origin.unarranged) == len(pending)
+        and len(unarranged) == len(pending)
     )
 
 
@@ -104,7 +131,7 @@ def _saved_row(task, source):
     for key in ("row_ref", "task_ref"):
         if task[key] == source[key]:
             reject("trial_snapshot_invalid", "试调方案里的工序编号不能和草稿里的编号相同。请刷新后重试。")
-    # 安排就是来源草稿行的 current，起止和草稿行一样只在试调行的唯一读边界（trial.constraints._admitted_interval）准入。
+    # 安排就是来源草稿行的 current，起止和草稿行一样只在试调行的唯一读边界（trial.constraints.admitted_times）准入。
     return {**source, "row_ref": task["row_ref"], "task_ref": task["task_ref"],
             "draft_row_ref": source["row_ref"], "draft_task_ref": source["task_ref"]}
 

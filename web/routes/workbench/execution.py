@@ -5,12 +5,18 @@ from flask import current_app, g
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.services.workbench.execution.field_workspace import FieldWorkspaceService
 from core.services.workbench.execution.field_workspace_scope import normalize_scope, page_input
+from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
-from web.routes.workbench.api_responses import api_endpoint, read_endpoint
+from web.routes.workbench.api_responses import api_endpoint
 from web.routes.workbench.read_budget import PLAN_READ_SLOTS
-from web.routes.workbench.read_context import bind_read_snapshot, current_snapshot_time, read_snapshot_time
-from web.routes.workbench.write_context import issue_write_context, validate_write_context
+from web.routes.workbench.read_context import (
+    bind_read_snapshot,
+    current_snapshot_time,
+    read_snapshot_time,
+    unbound_snapshot,
+)
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import wall_clock
 
 from .execution_files import register_execution_file_routes
@@ -24,23 +30,26 @@ _VOID_PREVIEW = BodyTexts(transport=_VOID_PREVIEW_REJECTED, malformed=_VOID_PREV
 
 def field_query(task_ref=None):
     args = field_read()
-    scope = normalize_scope(args)
+    scope = normalize_scope(args, allow_check_task_ref=task_ref is None)
     number, size = page_input(args)
     locate_task_ref = args.get('task_ref')
     locate_operation_ref = args.get('operation_ref')
+    check_task_ref = args.get('check_task_ref')
     token = args.get('snapshot_ref')
     as_of, binding = read_snapshot_time(token)
-    reader = FieldWorkspaceService(g.db, context_factory=issue_write_context)
+    reader = FieldWorkspaceService(g.db)
     with PLAN_READ_SLOTS.slot():
         with reader.read_snapshot() as ws_scope:
             read_state = reader.prepare_read(ws_scope, scope)
-            snapshot = bind_read_snapshot({'kind': 'field', **read_state.effective_scope}, read_state.state, token,
+            snapshot = bind_read_snapshot({'kind': 'field', **read_state.scope.filters}, read_state.state, token,
                                           as_of=as_of, binding=binding)
+            # Only a task's detail issues write contexts; the list carries none.
             data = (
                 reader.detail(
                     ws_scope,
                     read_state,
                     task_ref,
+                    context_factory=issue_write_context,
                     locate_task_ref=locate_task_ref,
                     locate_operation_ref=locate_operation_ref,
                 )
@@ -52,28 +61,28 @@ def field_query(task_ref=None):
                     size,
                     locate_task_ref=locate_task_ref,
                     locate_operation_ref=locate_operation_ref,
+                    check_task_ref=check_task_ref,
+                    clamp_page=token is None,
                 )
             )
     return query_success(data, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES)
 
 
-@read_endpoint
+@api_endpoint
 def field_tasks():
     return field_query()
 
 
-@read_endpoint
+@api_endpoint
 def field_task(task_ref):
     return field_query(task_ref)
 
 
 def save_report(action, ref):
-    from core.services.workbench.execution.production_report import WorkbenchProductionReportService
-
     body = field_command()
     service = WorkbenchProductionReportService(g.db, clock=wall_clock(current_app))
     result = service.execute(action, ref, body['input'], request_key=body['request_key'],
-                             validate_context=lambda subject, operation, snapshot: validate_write_context(body['write_token'], subject, operation, snapshot))
+                             admit_context=lambda subject, operation: admit_write_context(body['write_token'], subject, operation))
     return json_response(result)
 
 
@@ -97,18 +106,16 @@ def field_report_void(report_ref):
     return save_report('report_void', report_ref)
 
 
-@read_endpoint
+@api_endpoint
 def field_report_void_preview(report_ref):
-    from core.services.workbench.execution.production_report import WorkbenchProductionReportService
-
     body = read_json_body(_VOID_PREVIEW)
     if not keys_conform(body, ('input',)) or type(body['input']) is not dict:
         rejecter(_VOID_PREVIEW_REJECTED)()
     now = current_snapshot_time()
-    service = WorkbenchProductionReportService(g.db, clock=wall_clock(current_app), context_factory=issue_write_context)
-    preview = service.preview_void(report_ref, body['input'], now=now)
-    snapshot = bind_read_snapshot({'kind': 'report_void', 'report_ref': report_ref}, preview.pop('snapshot'), as_of=now)
-    return query_success(preview, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES)
+    service = WorkbenchProductionReportService(g.db, clock=wall_clock(current_app))
+    preview = service.preview_void(report_ref, body['input'], now=now, context_factory=issue_write_context)
+    # 撤销预检是一次性结果，不绑数据版本；确认时由写令牌核对预检时的报工事实。
+    return query_success(preview, unbound_snapshot(now), byte_limit=MAX_WINDOW_RESPONSE_BYTES)
 
 
 def register_execution_routes(bp):

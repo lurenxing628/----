@@ -1,14 +1,12 @@
 import React from './shared/runtime/react.js';
-import { Button, ErrorBox, Page, text, amount, hours, unitHours } from './CalibrationControls.jsx';
-import WorkbenchFormat from './WorkbenchFormat.js';
+import { Button, ErrorBox, Page, text, hours, unitHours } from './CalibrationControls.jsx';
+import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { EmptyState } from './ResourceControls.jsx';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
 
 const fields = [['actual_start', '实际开工'], ['actual_end', '本次结束'], ['completed_quantity', '完成数量'], ['effective_processing_hours', '有效加工工时（小时）'], ['remark', '备注']];
-// 工时列已在表头写明单位，格子里只放整形后的数字；其余项照原值显示。
-const cell = (key, value) => key === 'effective_processing_hours' ? amount(value) : text(value);
 
 function Refs({ rows }) {
   // 编号、版本号一律进折叠的「编号」区，正文只留人看得懂的内容。
@@ -17,22 +15,22 @@ function Refs({ rows }) {
     if (/(编号|版本)$/.test(row[0])) refs[row[0]] = row[1];
     else visible.push(row);
   }
-  return <><dl className="ca-refs">{visible.map(([label, value]) => <React.Fragment key={label}><dt>{label}</dt><dd>{['实际开工', '本次结束', '登记时间', '生成时间', '数据截至'].includes(label) && value ? WorkbenchFormat.dateTime(value, { seconds: true }) : text(value)}</dd></React.Fragment>)}</dl>
+  return <><dl className="ca-refs">{visible.map(([label, value]) => <React.Fragment key={label}><dt>{label}</dt><dd>{['登记时间', '生成时间', '数据截至'].includes(label) && value ? WorkbenchFormat.dateTime(value, { seconds: true }) : text(value)}</dd></React.Fragment>)}</dl>
     {!!Object.keys(refs).length && <WorkbenchReference entries={refs} />}</>;
 }
 
 function Report({ report }) {
-  return <details><summary>报工 · {report.actual_end ? WorkbenchFormat.dateTime(report.actual_end) : '结束时间未知'} · 数量 {text(report.completed_quantity)} · {hours(report.effective_processing_hours, '工时未知')}</summary>
+  return <details><summary>报工 · 结束 {currentReportValue(report.actual_end, WorkbenchFormat.dateTime)} · 数量 {currentReportValue(report.completed_quantity)} · 工时 {currentReportValue(report.effective_processing_hours, hours)}</summary>
     <Refs rows={[
       ['单号', report.report_no], ['记录编号', report.report_ref], ['记录人', report.local_operator], ['经办人', report.declared_operator],
       ['登记时间', report.recorded_at], ['原计划记录编号', report.recorded_against_plan_ref], ['原任务记录编号', report.recorded_against_task_ref], ['当前版本编号', report.revision_ref]
     ]} />
-    <Refs rows={fields.map(([key, label]) => [label, cell(key, report[key])])} /><WorkbenchReference entries={{ '设备编号': report.actual_machine_ref, '人员编号': report.actual_operator_ref, '报工来源': report.source }} />
+    <Refs rows={fields.map(([key, label]) => [label, currentReportValue(report[key], value => WorkbenchFormat.reportRevisionValue(key, value))])} /><WorkbenchReference entries={{ '设备编号': report.actual_machine_ref, '人员编号': report.actual_operator_ref, '报工来源': WorkbenchTerms.report_sources[report.source] }} />
     <h4>登记与更正记录（{report.correction_history.length} 条）</h4>
     {report.correction_history.map(revision => <details key={revision.revision_ref}><summary>{WorkbenchTerms.report_actions[revision.action]} · {WorkbenchFormat.dateTime(revision.recorded_at)}</summary>
       <Refs rows={[['更正原因', revision.reason || '无'], ['记录人', revision.local_operator], ['经办人', revision.declared_operator], ['版本编号', revision.revision_ref], ['结果编号', revision.receipt_ref]]} />
       <div className="ca-table-scroll wb-table-frame"><table className="ca-table" aria-label="更正前后值"><caption className="wb-visually-hidden">逐次报工更正前后的值</caption><thead><tr><th scope="col">项目</th><th scope="col">更正前</th><th scope="col">更正后</th></tr></thead><tbody>{fields.map(([key, label]) =>
-        <tr key={key}><th scope="row">{label}</th><td>{revision.before === null ? '新增，无原值' : cell(key, revision.before[key])}</td><td>{cell(key, revision.after[key])}</td></tr>)}</tbody></table></div>
+        <tr key={key}><th scope="row">{label}</th><td>{revision.before === null ? '新增，无原值' : WorkbenchFormat.reportRevisionValue(key, revision.before[key])}</td><td>{WorkbenchFormat.reportRevisionValue(key, revision.after[key])}</td></tr>)}</tbody></table></div>
       <WorkbenchReference entries={{
         '原设备编号': revision.before && revision.before.actual_machine_ref, '新设备编号': revision.after.actual_machine_ref,
         '原人员编号': revision.before && revision.before.actual_operator_ref, '新人员编号': revision.after.actual_operator_ref
@@ -59,21 +57,20 @@ function Sample({ sample, opened, onOpen }) {
   </details>;
 }
 
-function SampleGroup({ label, kind, samples, selected, sampleRef, onSample, busy = false }) {
+function SampleGroup({ label, kind, samples, hasData, sampleRef, onSample, busy }) {
   const [paging, setPaging] = React.useState({ page: 1, size: 10 });
-  const lastCountRef = React.useRef({ selected, count: samples.length });
-  if (lastCountRef.current.selected !== selected) lastCountRef.current = { selected, count: samples.length };
-  else if (samples.length > 0 || !busy) lastCountRef.current = { selected, count: samples.length };
-  const totalCount = busy && !samples.length && lastCountRef.current.selected === selected ? lastCountRef.current.count : samples.length;
+  const lastCountRef = React.useRef(hasData ? samples.length : null);
+  if (hasData) lastCountRef.current = samples.length;
+  const totalCount = hasData ? samples.length : lastCountRef.current;
   React.useEffect(() => {
     if (!samples.length) return;
     const index = samples.findIndex(sample => sample.sample_ref === sampleRef);
     setPaging(old => ({ ...old, page: index >= 0 ? Math.floor(index / old.size) + 1 : Math.min(old.page, Math.max(1, Math.ceil(samples.length / old.size))) }));
   }, [samples, sampleRef]);
-  return <section className="ca-sample-group" aria-label={label} data-sample-group={kind}><h4>{label}（{totalCount}）</h4>
-    {!samples.length && <EmptyState kind={busy ? 'loading' : 'empty'} title={busy ? '正在加载...' : '暂无记录'} />}
+  return <section className="ca-sample-group" aria-label={label} data-sample-group={kind}><h4>{label}{totalCount !== null ? '（' + totalCount + '）' : ''}</h4>
+    {!samples.length && (busy || hasData) && <EmptyState kind={busy ? 'loading' : 'empty'} title={busy ? '正在加载...' : '暂无记录'} />}
     {samples.slice((paging.page - 1) * paging.size, paging.page * paging.size).map(sample => <Sample key={sample.sample_ref} sample={sample} opened={sampleRef === sample.sample_ref} onOpen={onSample} />)}
-    {totalCount > 10 && <Page label={label} disabled={busy} page={{ number: paging.page, size: paging.size, total: totalCount, total_pages: Math.ceil(totalCount / paging.size) }} onChange={patch => setPaging(old => ({ ...old, ...patch }))} />}
+    {totalCount !== null && totalCount > 10 && <Page label={label} disabled={busy || !hasData} page={{ number: paging.page, size: paging.size, total: totalCount, pages: Math.ceil(totalCount / paging.size) }} onChange={patch => setPaging(old => ({ ...old, ...patch }))} />}
   </section>;
 }
 
@@ -115,7 +112,7 @@ function Detail({ result, busy, error, selected, sampleRef, onSample, onClose, o
     </> : null}</details>
     <h3>完工记录与来源核对</h3>
     {row && sampleRef && !byRef.has(sampleRef) && <><p className="ca-note">所选完工记录已不在当前结果中。</p><WorkbenchReference value={sampleRef} label="原选完工记录编号" /></>}
-    {groups.map(([label, kind, samples]) => <SampleGroup key={selected + kind} label={label} kind={kind} samples={samples} selected={selected} sampleRef={sampleRef} onSample={onSample} busy={busy} />)}
+    {groups.map(([label, kind, samples]) => <SampleGroup key={selected + kind} label={label} kind={kind} samples={samples} hasData={Boolean(data)} sampleRef={sampleRef} onSample={onSample} busy={busy} />)}
   </WorkbenchDetailPanel>;
 }
 

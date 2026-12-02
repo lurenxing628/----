@@ -31,5 +31,5 @@ def adopted_quota_impacts(conn, report_ref, operation_ref):
         if any(report_ref in sample["report_refs"] for sample in samples):
             impacts.append({"code": "adopted_quota_report_required", "operation_ref": operation_ref,
                             "adoption_ref": row["adoption_ref"], "template_operation_ref": row["template_operation_ref"],
-                            "operation_label": "已采用的工时定额", "message": "这次报工已用于采用并锁定的工时定额，需先处理该定额的采用记录"})
+                            "operation_label": "已采用的工时定额", "message": "这次报工已作为工时定额采用依据记入历史，不能撤销"})
     return impacts

@@ -26,7 +26,8 @@ from core.services.capacity.plan_calendar_windows import (
 from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_facts
 
-from .calendar_context import public_resource, resource_ids
+from .calendar_context import public_resource
+from .occupancy import SeedSegmentsRead, merge_seed_resources, occupancy_resource_ids
 
 
 def _resource_projections(engine, facts, ids, bounds, global_calendar, resources):
@@ -41,32 +42,67 @@ def _resource_projections(engine, facts, ids, bounds, global_calendar, resources
     return public, private
 
 
-def _unavailable_result(scope, time_scope, code):
+def _unavailable_result(scope, time_scope, code, *, execution_segments, merged_resources):
     global_cal = unavailable("global_calendar", code)
     dto = {"state": "unavailable", "plan_ref": scope.plan_ref, "time_scope": time_scope,
            "global": global_cal, "resources": None,
            "issues": global_cal["issues"], "windows_complete": False}
-    return dto, {"state": "unavailable", "reason": code, "sources": None, "resources": None, "engine": None}
+    return dto, {
+        "reason": code,
+        "sources": None,
+        "resources": None,
+        "engine": None,
+        "execution_segments": execution_segments,
+        "merged_resources": merged_resources,
+    }
 
 
-def project_plan_calendar(conn, *, scope, resources, selected, include_windows: bool = True):
-    """selected/resources must already belong to the plan, selected in this transaction."""
-    rows, start, end, time_scope = selected.rows, selected.start, selected.end, selected.time_scope
+def project_plan_calendar(
+    conn,
+    *,
+    scope,
+    resources,
+    selected,
+    seed_read: SeedSegmentsRead,
+    include_windows: bool,
+):
+    """selected/resources must already belong to the plan, selected in this transaction; ``seed_read`` is this read's
+    execution-seed segments of ``selected.rows`` (``read_execution_seed_segments``)."""
+    rows, time_scope = selected.rows, selected.time_scope
+    start, end = selected.window.start, selected.window.end
     first, last, dates = selected.calendar_days
-    ids = {kind: resource_ids(rows, kind) for kind in ("machine", "operator")}
+    seed_segments = seed_read.segments
+    if seed_segments is None:
+        return _unavailable_result(
+            scope, time_scope, seed_read.reason,
+            execution_segments=None, merged_resources=resources,
+        )
+    merged_resources = merge_seed_resources(resources, seed_segments)
+    ids = occupancy_resource_ids(rows, start, end, seed_segments)
     if dates > MAX_CALENDAR_DATES:
-        return _unavailable_result(scope, time_scope, "calendar_range_limit")
+        return _unavailable_result(
+            scope, time_scope, "calendar_range_limit",
+            execution_segments=seed_segments, merged_resources=merged_resources,
+        )
     if dates * (1 + sum(len(value) for value in ids.values())) > MAX_POLICY_CELLS:
-        return _unavailable_result(scope, time_scope, "calendar_cell_limit")
+        return _unavailable_result(
+            scope, time_scope, "calendar_cell_limit",
+            execution_segments=seed_segments, merged_resources=merged_resources,
+        )
     reader = CalendarFacts(conn)
     try:
         reader.calendar(first.isoformat(), last.isoformat(), ids["operator"])
         reader.resources(ids["machine"], ids["operator"], [row["op_id"] for row in rows], start, end)
     except ProjectionLimit as exc:
-        return _unavailable_result(scope, time_scope, str(exc))
+        return _unavailable_result(
+            scope, time_scope, str(exc),
+            execution_segments=seed_segments, merged_resources=merged_resources,
+        )
     engine = CalendarEngine(calendar_inputs_from_facts(reader.rows))
     global_calendar = policy_projection(engine, first, last, start, end)
-    public, private = _resource_projections(engine, reader.rows, ids, (first, last, start, end), global_calendar, resources)
+    public, private = _resource_projections(
+        engine, reader.rows, ids, (first, last, start, end), global_calendar, merged_resources
+    )
     states = [global_calendar["state"]] + [item["state"] for item in public]
     state = "available" if all(item == "available" for item in states) else "unavailable" if all(
         item == "unavailable" for item in states) else "partial"
@@ -83,5 +119,12 @@ def project_plan_calendar(conn, *, scope, resources, selected, include_windows: 
     dto = {"state": state, "plan_ref": scope.plan_ref, "time_scope": time_scope,
            "global": global_dto, "resources": public_dto, "issues": [],
            "windows_complete": windows_complete}
-    facts = {"state": state, "sources": reader.rows, "resources": private, "engine": engine}
+    facts = {
+        "reason": None,
+        "sources": reader.rows,
+        "resources": private,
+        "engine": engine,
+        "execution_segments": seed_segments,
+        "merged_resources": merged_resources,
+    }
     return dto, facts

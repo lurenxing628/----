@@ -8,7 +8,7 @@ from __future__ import annotations
 import heapq
 from datetime import datetime
 from itertools import chain, zip_longest
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from core.algorithm_contracts.changeover_events import type_transition
 
@@ -26,8 +26,8 @@ def operation_repair_decisions(
         return
     # A non-empty decoded order has decoded rows, so the parent's latest end time is known.
     moves = _operation_moves(
-        prepared_parent.resource_timelines, prepared_parent.decoded_rows, metrics_by_op_id, start_dt, objective_name,
-        latest=prepared_parent.latest_end_time)
+        prepared_parent.resource_timeline_groups.values(), prepared_parent.decoded_rows, metrics_by_op_id, start_dt,
+        objective_name, latest=prepared_parent.latest_end_time)
     for kind, decision_order in _bounded_operation_orders(
             prepared_parent.operation_order, prepared_parent.operation_ranks, prepared_parent.predecessors, moves,
             _OPERATION_DECISION_LIMIT):
@@ -54,8 +54,6 @@ def _bounded_operation_orders(
         if (source, target) in considered_moves:
             continue
         considered_moves.add((source, target))
-        if target not in ranks:
-            continue
         src_idx, tgt_idx = ranks[source], ranks[target]
         insert_idx = tgt_idx - int(src_idx < tgt_idx)
         if insert_idx == src_idx:
@@ -75,7 +73,7 @@ def _bounded_operation_orders(
         yield kind, decision_order
 
 
-def _operation_moves(timelines: List[List[Any]], rows: Dict[int, Any], metrics: Dict[int, Dict[str, Any]],
+def _operation_moves(timelines: Iterable[List[Any]], rows: Dict[int, Any], metrics: Dict[int, Dict[str, Any]],
                      start_dt: datetime, objective_name: str, *, latest: Optional[datetime]
                      ) -> Iterator[Tuple[str, int, int]]:
     critical = chain.from_iterable(_critical_block_moves(timeline, rows, metrics, latest, objective_name)
@@ -101,14 +99,14 @@ def _critical_block_moves(timeline: List[Any], rows: Dict[int, Any], metrics: Di
 
 def _is_critical_block_pair(left: Any, right: Any, ids: Tuple[int, int], metrics: Dict[int, Dict[str, Any]],
                             latest: Optional[datetime], objective_name: str) -> bool:
+    """``left`` and ``right`` are adjacent rows of one resource timeline (``resource_timeline_groups``): both last a
+    positive time, and a point event between two operations never separates them."""
     touches = left.end_time == right.start_time
     critical_signal = any(bool(metrics[op_id]["is_on_critical_path"]) for op_id in ids)
     same_machine = left.machine_id is not None and left.machine_id == right.machine_id
-    nonzero_duration = left.start_time < left.end_time and right.start_time < right.end_time
     changeover_signal = (
         objective_name == "min_changeover"
         and same_machine
-        and nonzero_duration
         and type_transition(left.op_type_id, right.op_type_id, ids[0], ids[1]) == 1
     )
     return touches and (critical_signal or right.end_time == latest or changeover_signal)
@@ -123,7 +121,7 @@ def _time_insert_moves(timeline: List[Any], rows: Dict[int, Any], metrics: Dict[
         for anchor in timeline:
             if anchor.start_time >= target.start_time:
                 break
-            if previous_end < anchor.start_time:
+            if previous_end < anchor.start_time and anchor.op_id in rows:
                 yield "operation_time_insert", target.op_id, anchor.op_id
             previous_end = max(previous_end, anchor.end_time)
 

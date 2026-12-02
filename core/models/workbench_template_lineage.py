@@ -2,22 +2,8 @@
 
 import json
 
-COPY_COLUMNS = (
-    "op_code",
-    "batch_id",
-    "piece_id",
-    "seq",
-    "op_type_id",
-    "op_type_name",
-    "source",
-    "machine_id",
-    "operator_id",
-    "supplier_id",
-    "setup_hours",
-    "unit_hours",
-    "ext_days",
-    "status",
-)
+#: 模板工序（PartOperations）与批次工序（BatchOperations）共有、复制时照抄原值的列。
+_SHARED_COLUMNS = ("seq", "op_type_id", "op_type_name", "source", "supplier_id", "setup_hours", "unit_hours", "ext_days")
 
 
 def typed_value(value):
@@ -49,10 +35,14 @@ def operation_code(batch_id, sequence, piece):
 
 
 def copy_payload(row, batch_id, *, from_template):
+    """新批次工序要写入的全部列。模板没有分件和设备人员，按模板复制出的工序不分件、设备人员待指定；
+    复制批次工序则保留原工序的分件和设备人员。"""
     piece = None if from_template else row["piece_id"]
-    code = operation_code(batch_id, row["seq"], piece)
-    payload = {key: row.get(key) for key in COPY_COLUMNS}
-    payload.update(batch_id=batch_id, piece_id=piece, op_code=code, status="pending")
-    if from_template:
-        payload.update(machine_id=None, operator_id=None)
-    return payload
+    return {
+        **{key: row[key] for key in _SHARED_COLUMNS},
+        "op_code": operation_code(batch_id, row["seq"], piece),
+        "batch_id": batch_id,
+        "piece_id": piece,
+        "machine_id": None if from_template else row["machine_id"],
+        "operator_id": None if from_template else row["operator_id"],
+    }

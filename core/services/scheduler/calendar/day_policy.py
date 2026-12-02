@@ -24,16 +24,15 @@ def priority_class(priority: str) -> str:
 
 
 @lru_cache(maxsize=4096)
-def _dated_period_windows(date_str, offsets, hours):
+def _dated_period_windows(date_str: str, offsets: Tuple[Tuple[int, int], ...], work_minutes: int):
     base = datetime.combine(date.fromisoformat(date_str), time.min)
-    remaining, result = hours, []
+    remaining, result = work_minutes, []
     for low, high in offsets:
         if remaining <= 0:
             break
-        start, end = base + timedelta(minutes=low), base + timedelta(minutes=high)
-        end = min(end, start + timedelta(hours=remaining))
-        result.append((start, end))
-        remaining -= (end - start).total_seconds() / 3600
+        capped_high = min(high, low + remaining)
+        result.append((base + timedelta(minutes=low), base + timedelta(minutes=capped_high)))
+        remaining -= capped_high - low
     return tuple(result)
 
 
@@ -43,7 +42,8 @@ class DayPolicy:
     某天的排产策略（从 WorkCalendar/OperatorCalendar 的工作时段推导）。
 
     说明：
-    - hours 是这一天可排的小时数：由工作时段算出，人员班次再按全局日封顶；0 视为不可排产日
+    - work_minutes 是这一天可排的精确整数分钟数：由工作时段算出，人员班次再按全局日封顶；0 视为不可排产日
+    - hours 是只读派生小时数（work_minutes / 60），供展示与汇总口径消费
     - 没有工作时段的日子，包络窗口固定为当天零点的空窗，不携带任何写入路径留下的开工时刻
     - allow_normal/allow_urgent 控制普通/急件是否允许排在该日
       - critical 视作 urgent（更严格时可单独扩展字段）
@@ -51,12 +51,12 @@ class DayPolicy:
 
     date_str: str  # YYYY-MM-DD
     day_type: str
-    hours: float
+    work_minutes: int
     efficiency: float
     allow_normal: str
     allow_urgent: str
     periods_json: str
-    _period_offsets: tuple  # periods_json 预先算好的分钟偏移（period_offsets），构造方必传
+    _period_offsets: Tuple[Tuple[int, int], ...]  # periods_json 预先算好的整数分钟偏移（period_minute_bounds），构造方必传
     _window_start: datetime = field(init=False, repr=False)
     _window_end: datetime = field(init=False, repr=False)
 
@@ -67,8 +67,12 @@ class DayPolicy:
         else:
             self._window_start = self._window_end = datetime.combine(date.fromisoformat(self.date_str), time.min)
 
+    @property
+    def hours(self) -> float:
+        return self.work_minutes / 60
+
     def work_windows(self) -> tuple:
-        return _dated_period_windows(self.date_str, self._period_offsets, self.hours)
+        return _dated_period_windows(self.date_str, self._period_offsets, self.work_minutes)
 
     def is_priority_allowed(self, priority: str) -> bool:
         flag = self.allow_urgent if priority_class(priority) == "urgent" else self.allow_normal
@@ -78,4 +82,4 @@ class DayPolicy:
         return self._window_start, self._window_end
 
     def is_working(self) -> bool:
-        return self.hours > 0 and (self.is_priority_allowed(_NORMAL_PRIORITY) or self.is_priority_allowed("urgent"))
+        return self.work_minutes > 0 and (self.is_priority_allowed(_NORMAL_PRIORITY) or self.is_priority_allowed("urgent"))

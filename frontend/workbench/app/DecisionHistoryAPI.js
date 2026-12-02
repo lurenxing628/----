@@ -2,12 +2,12 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import WorkbenchNavigation from './WorkbenchNavigation.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { object, ref48, isDate, localTime, checker, failure } from './shared/contract/kit.js';
+import { object, ref48, isDate, localTime, checker } from './shared/contract/kit.js';
 
 const check = checker('历史资料读取不完整，请刷新后重试。', { code: 'invalid_response' });
 // 返回位置与条件明细只读，并随 onNavigate 经 history.pushState 结构化克隆，不另做深拷贝。
 // 历史条目状态：排产运行条目沿用排产记录状态（后端 RunState），采用条目恒为 committed（workbench_history_catalog_repo.py 写入），
-// 两组取值不重叠。状态筛选的取值、条目列表与详情的状态文字都从这里取，词表外的码显示“其他状态”。
+// 两组取值不重叠。状态筛选的取值、条目列表与详情的状态文字都从这里取。
 const ADOPTED = 'committed';
 const states = ['all', ...Object.keys(WorkbenchTerms.run_statuses), ADOPTED];
 const stateLabel = state => state === 'all' ? '全部状态' : state === ADOPTED ? '已正式采用' : WorkbenchTerms.run_status(state);
@@ -16,8 +16,27 @@ const queryKeys = ['timeline', 'date_from', 'date_to', 'metric_keys', 'compariso
 const defaultMetrics = Object.freeze(['overdue_count', 'total_tardiness_hours', 'makespan_hours', 'elapsed_seconds']);
 const sourceLabels = { run: '排产运行', candidate_adoption: '候选方案采用', trial_adoption: '试调方案采用' };
 const sourceLabel = value => sourceLabels[typeof value === 'string' ? value : value.source_kind];
+const own = (item, key) => Object.prototype.hasOwnProperty.call(item, key);
 const windowMetric = definition => ['fixed_resource_window', 'fixed_changeover_window'].includes(definition.scope);
-const sameMetricDefinition = (a, b) => a.unit === b.unit && a.metric_version === b.metric_version && a.scope === b.scope;
+function sameMetricDefinition(a, b) {
+  if (a.unit !== b.unit || a.metric_version !== b.metric_version || a.scope !== b.scope) return false;
+  const hasA = own(a, 'comparison_baseline'), hasB = own(b, 'comparison_baseline');
+  if (!hasA && !hasB) return true;
+  return hasA && hasB && a.comparison_baseline === b.comparison_baseline;
+}
+function comparisonBaselineLabel(metric, sourceKind) {
+  if (!own(metric, 'comparison_baseline')) return null;
+  const baseline = metric.comparison_baseline;
+  if (baseline.startsWith('candidate:')) {
+    const ref = baseline.slice('candidate:'.length, 'candidate:'.length + 8);
+    return (sourceKind === 'trial_adoption' ? '试调来源候选' : '本运行推荐候选') + '（' + ref + '）';
+  }
+  if (baseline.startsWith('plan:')) {
+    const ref = baseline.slice('plan:'.length, 'plan:'.length + 8);
+    return (sourceKind === 'trial_adoption' ? '试调来源正式计划' : '受理时正式计划') + '（' + ref + '）';
+  }
+  return baseline;
+}
 const entryRef = value => typeof value === 'string' && /^(?:run:[a-f0-9]{48}|adoption:[a-f0-9]{32})$/.test(value);
 
 function scope(value = {}) {
@@ -45,18 +64,9 @@ function context(value = {}) {
   check(selected === null || entryRef(selected), '选中历史条目的编号无效。');
   check(reference === null || typeof reference === 'string' && /^run:[a-f0-9]{48}$/.test(reference), '历史对照的基准运行无效。');
   check(selected === query.selected_entry_ref && reference === (query.reference_run_ref && 'run:' + query.reference_run_ref), '历史选择与查询条件不一致，请重新打开历史。');
-  const metric = value.metric_key || query.metric_keys[0]; check(query.metric_keys.includes(metric), '趋势指标不在当前指标列表中。');
+  const metric = value.metric_key === undefined || value.metric_key === null ? query.metric_keys[0] : value.metric_key; check(query.metric_keys.includes(metric), '趋势指标不在当前指标列表中。');
   check(value.detail_queries === undefined || object(value.detail_queries), '条件明细的返回位置无效。');
   return { query, selected_entry_ref: selected, reference_entry_ref: reference, metric_key: metric, detail_queries: value.detail_queries === undefined ? {} : value.detail_queries };
-}
-function serialized(query) {
-  return new URLSearchParams(Object.fromEntries(Object.entries(query).filter(([, value]) => value !== null && value !== undefined).map(([key, value]) => [key, key === 'metric_keys' ? value.join(',') : value])));
-}
-function _history(payload, q) {
-  // 成功信封（meta 五键、warnings 形状、as_of）已由 transport.read 校验；历史分页与导出要钉住同一份快照。
-  check(payload.meta.snapshot_ref !== null);
-  if (q.snapshot_ref && payload.meta.snapshot_ref !== q.snapshot_ref) throw failure('历史资料已更新，请刷新当前条件后继续查看。', { code: 'snapshot_stale' });
-  return payload.data;
 }
 function numberText(value, unit, precision = 3) {
   if (value === null) return '未知';
@@ -65,9 +75,8 @@ function numberText(value, unit, precision = 3) {
 function metricText(value, definition) {
   return value.value === null ? value.state === 'not_applicable' ? '不适用' : '未知' : numberText(value.value, value.unit, definition.precision);
 }
-async function read(query = {}, signal) {
-  const q = scope(query), result = await APSWorkbenchTransport.read('/api/workbench/v1/scheduling/decision-history', Object.fromEntries(serialized(q)), { signal, timeout: 60000 });
-  _history(result, q); return result;
+function read(query = {}, signal) {
+  return APSWorkbenchTransport.read('/api/workbench/v1/scheduling/decision-history', scope(query), { signal, timeout: 60000 });
 }
 // 附件、文件类型与魔数、文件名及其后缀由 transport.download 核对；这里只核对快照与行数两个业务头。
 async function historyExport(query, snapshotRef, format, signal, section = 'entries') {
@@ -75,12 +84,12 @@ async function historyExport(query, snapshotRef, format, signal, section = 'entr
   const q = scope({ ...query, snapshot_ref: snapshotRef }); check(typeof q.snapshot_ref === 'string', '请读取历史资料后再导出。');
   const params = { ...q, format, section };
   ['page', 'size', 'condition_page', 'condition_size'].forEach(key => delete params[key]);
-  const T = APSWorkbenchTransport, file = await T.download('/api/workbench/v1/scheduling/decision-history/export', Object.fromEntries(serialized(params)), { signal, timeout: 60000, types: [T.types[format]] });
+  const T = APSWorkbenchTransport, file = await T.download('/api/workbench/v1/scheduling/decision-history/export', params, { signal, timeout: 60000, types: [T.types[format]] });
   check(file.header('X-Workbench-Snapshot-Ref') === q.snapshot_ref, '历史快照已变化，请刷新后重新导出。');
   const rows = file.header('X-Workbench-Row-Count');
   check(rows !== null && /^[0-9]+$/.test(rows) && Number.isSafeInteger(Number(rows)), '历史导出文件内容不完整，请重新下载。');
   return { filename: file.filename, blob: file.blob, row_count: Number(rows) };
 }
-const DecisionHistoryAPI = { check, historyOrigin, scope, context, serialized, states, stateLabel, sourceLabel, windowMetric, sameMetricDefinition, read, historyExport, numberText, metricText };
-export { DecisionHistoryAPI, check, historyOrigin, scope, context, serialized, states, stateLabel, sourceLabel, windowMetric, sameMetricDefinition, read, historyExport, numberText, metricText };
+const DecisionHistoryAPI = { check, historyOrigin, scope, context, states, stateLabel, sourceLabel, windowMetric, sameMetricDefinition, comparisonBaselineLabel, read, historyExport, numberText, metricText };
+export { DecisionHistoryAPI, check, historyOrigin, scope, context, states, stateLabel, sourceLabel, windowMetric, sameMetricDefinition, comparisonBaselineLabel, read, historyExport, numberText, metricText };
 export default DecisionHistoryAPI;

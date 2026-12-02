@@ -41,7 +41,7 @@ class PriorityReadyQueue:
 
 
 def make_priority_queue(graph, pruning):
-    if graph is None or pruning is None or not pruning.supported or len(graph["op_by_id"]) < 128:
+    if graph is None or not pruning.supported or len(graph["op_by_id"]) < 128:
         return None
     keys = graph["graph_priority_key_by_op_id"]
     if len(set(keys.values())) != len(keys):

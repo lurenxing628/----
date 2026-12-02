@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
-import { validate, hours, duration } from './WorkPeriods.js';
+import { inspect, duration } from './WorkPeriods.js';
 import ResourceControls from './ResourceControls.jsx';
 
 // path 是这组时段在请求里的位置（日历 fields.periods / periods，班次档 fields.pattern.<i>.periods），时段错误整组认领。
@@ -9,9 +9,10 @@ function WorkPeriodFields({ value, onChange, disabled, label = '工作时段', p
   const errorId = React.useId() + '-error';
   const change = (index, key, next) => onChange(value.map((row, i) => i === index ? { ...row, [key]: next } : row));
   const messages = C.fieldMessages(C.fieldErrors(error), path);
-  const invalid = messages.length > 0, liveError = validate(value);
+  const { error: liveError, hours } = inspect(value);
+  const invalid = messages.length > 0;
   const hint = liveError ? (messages.includes(liveError) ? null : liveError)
-    : '实际工作 ' + duration(hours(value)) + '；时段之间不排产。';
+    : '实际工作 ' + duration(hours) + '；时段之间不排产。';
   return <div className={'field wb-field full' + (invalid ? ' err' : '')} data-field-path={path} role="group" aria-label={label}>
     <b>{label}</b>
     {value.map((row, index) => {

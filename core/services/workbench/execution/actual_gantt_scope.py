@@ -1,33 +1,26 @@
 """Exact actual-Gantt cohort and independent local-view export filters."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NoReturn, Optional, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES, too_many_batches
-from core.models.workbench_plan_scope import PlanReadScope, local_time, plan_reference
+from core.models.workbench_plan_scope import plan_reference, request_window
+from core.models.workbench_report import validate_date_range
+from core.shared.local_datetime import LocalWindow, plan_finish_bounds_us
 
 COHORT_KEYS = ("plan_ref", "source", "range_start", "range_end", "plan_finish_date_from",
-               "plan_finish_date_to", "resource_type", "resource_ref", "batch_ids")
+               "plan_finish_date_to", "resource_type", "resource_ref", "batch_ids", "task_ref")
 VIEW_KEYS = ("local_query", "late_filter", "selected_task_ref")
-LATE_FILTERS = ("all", "finishLate", "unclosed", "forecastLate")
-_LATE_KEYS = {"finishLate": "finish_late", "unclosed": "unclosed", "forecastLate": "forecast_late"}
+LATE_FILTERS = ("all", "finishLate", "unclosed")
+_LATE_KEYS = {"finishLate": "finish_late", "unclosed": "unclosed"}
 
 
 def invalid(message: str) -> NoReturn:
     raise WorkbenchCommandRejected("invalid_input", message, 400)
 
 
-def _date(value):
-    if value is not None:
-        local_time(value + "T00:00:00" if type(value) is str else value)
-    return value
-
-
-def _validate_finish_dates(first, last):
-    start, end = _date(first), _date(last)
-    if (start is None) != (end is None) or start is not None and end is not None and start > end:
-        invalid("计划完工日期必须同时提供，开始日不得晚于结束日。")
+_FINISH_DATES_MESSAGE = "计划完工日期必须同时提供，开始日不得晚于结束日。"
 
 
 def _validate_resource(kind, ref):
@@ -43,7 +36,8 @@ def _validate_batches(values):
     if type(values) is tuple and len(values) > MAX_WINDOW_BATCHES:
         invalid(too_many_batches(MAX_WINDOW_BATCHES))
     if (type(values) is not tuple
-            or any(type(value) is not str or not value.strip() or len(value) > 200 for value in values)
+            or any(type(value) is not str or not value.strip() or len(value) > 200 or "\x00" in value
+                   for value in values)
             or len(set(values)) != len(values)):
         invalid("批次范围必须是明确且不重复的批次编号集合。")
 
@@ -58,15 +52,28 @@ class ActualGanttScope:
     plan_finish_date_to: Optional[str] = None
     resource_type: Optional[str] = None
     resource_ref: Optional[str] = None
+    # 准入后按编号排好序：缓存键、读取条件和公开范围都直接用这一份。
     batch_ids: Tuple[str, ...] = ()
+    task_ref: Optional[str] = None
+    # 准入时解析好的请求时间窗，计划基准行读取直接按它下推，不再二次解析字符串。
+    window: Optional[LocalWindow] = field(init=False, repr=False, compare=False)
+    # 准入时算好的计划完工日闭区间（含两端的微秒上下界），SQL 条件和已读整版行的就地筛选都直接用它。
+    finish_bounds_us: Optional[Tuple[int, int]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        PlanReadScope(self.plan_ref, self.range_start, self.range_end)
+        plan_reference(self.plan_ref)
+        object.__setattr__(self, "window", request_window(self.range_start, self.range_end))
         if self.source != "production":
             invalid("数据来源无效，请重新打开现场实际甘特。")
-        _validate_finish_dates(self.plan_finish_date_from, self.plan_finish_date_to)
+        days = validate_date_range(self.plan_finish_date_from, self.plan_finish_date_to,
+                                   missing=_FINISH_DATES_MESSAGE, invalid=_FINISH_DATES_MESSAGE,
+                                   order=_FINISH_DATES_MESSAGE)
+        object.__setattr__(self, "finish_bounds_us", None if days is None else plan_finish_bounds_us(*days))
         _validate_resource(self.resource_type, self.resource_ref)
         _validate_batches(self.batch_ids)
+        if self.task_ref is not None:
+            plan_reference(self.task_ref)
+        object.__setattr__(self, "batch_ids", tuple(sorted(self.batch_ids)))
 
     def scope(self):
         return dict(source=self.source, kind="actual_gantt", plan_ref=self.plan_ref,
@@ -74,7 +81,7 @@ class ActualGanttScope:
                     plan_finish_date_from=self.plan_finish_date_from,
                     plan_finish_date_to=self.plan_finish_date_to,
                     resource_type=self.resource_type, resource_ref=self.resource_ref,
-                    batch_ids=sorted(self.batch_ids))
+                    batch_ids=list(self.batch_ids), task_ref=self.task_ref)
 
     @classmethod
     def parse(cls, values):
@@ -89,26 +96,25 @@ class ActualGanttScope:
         return cls(**args)
 
 
-def matches_execution_resource(task, execution, kind, ref):
-    field = kind + "_ref"
-    if task[field] == ref:
-        return True
-    actual_field = "actual_" + field
-    return any(report[actual_field] == ref for report in execution["reports"])
-
-
 def search_text(item, names):
     task, execution = item["task"], item["execution"]
     terms = [task["batch_id"], str(task["sequence"]), task["process_label"], task["piece_id"] or "",
              names.get(task["machine_ref"], ""), names.get(task["operator_ref"], "")]
-    if execution:
-        for report in execution["reports"]:
-            terms.extend([report["report_no"], names.get(report["actual_machine_ref"], ""),
-                          names.get(report["actual_operator_ref"], "")])
+    for report in execution["reports"]:
+        terms.extend([report["report_no"], names.get(report["actual_machine_ref"], ""),
+                      names.get(report["actual_operator_ref"], "")])
     return " ".join(terms).lower()
 
 
-def _view_arguments(data, values):
+@dataclass(frozen=True)
+class AdmittedActualGanttView:
+    #: 去掉首尾空白的搜索词原文（保留大小写，导出照原文写）；匹配时不分大小写。
+    query: str
+    late: str
+    selected_task_ref: Optional[str]
+
+
+def admit_actual_gantt_view(values) -> AdmittedActualGanttView:
     query = values.get("local_query", "")
     late = values.get("late_filter", "all")
     selected = values.get("selected_task_ref")
@@ -116,14 +122,14 @@ def _view_arguments(data, values):
         invalid("本地搜索或晚期筛选无效。")
     if selected is not None:
         plan_reference(selected)
-        if not any(item["task"]["task_ref"] == selected for item in data["items"]):
-            invalid("所选工序不在当前范围，请刷新后重选。")
-    return query.strip().lower(), late, selected
+    return AdmittedActualGanttView(query=query.strip(), late=late, selected_task_ref=selected)
 
 
-def view_items(data, values):
-    query, late, selected = _view_arguments(data, values)
-    names = {row["ref"]: row["label"] or row["business_code"] for row in data["resources"]}
+def view_items(data, view: AdmittedActualGanttView, *, names):
+    selected = view.selected_task_ref
+    if selected is not None and not any(item["task"]["task_ref"] == selected for item in data["items"]):
+        invalid("所选工序不在当前范围，请刷新后重选。")
+    query, late = view.query.lower(), view.late
     return [item for item in data["items"] if (not query or query in search_text(item, names))
             and (late == "all" or item["deviation"][_LATE_KEYS[late]])
             and (selected is None or item["task"]["task_ref"] == selected)]

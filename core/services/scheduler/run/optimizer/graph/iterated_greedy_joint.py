@@ -10,56 +10,65 @@ from __future__ import annotations
 from collections import defaultdict
 
 from core.algorithm_contracts.changeover_events import type_transition
-from core.errors import ValidationError
+
+from .repair_decisions import resource_timeline_groups
 
 _MAX_JOINT_SIZE = 3
 _INDEX_KEY = "joint_window_index"
 
 
 class _WindowIndex:
-    """Build resource adjacency once per decoded reference, O(n log n)."""
+    """Resource adjacency and machine switch pressure of one decoded reference, built once, O(n log n).
+
+    The queues are the reference's real machine and operator timelines (``resource_timeline_groups``) under the
+    run's seed and outside occupancies (its native preparation's): fixed work holds its resources too, and a point
+    event holds none, though it keeps its row and DAG edges. Two mutable operations are resource neighbours only when
+    they are adjacent on a real queue. A type switch between adjacent machine rows counts for each mutable side, so
+    fixed work of another type between two mutable operations separates them and charges each with one switch.
+    """
 
     def __init__(self, search, reference):
         self.positions = {op_id: rank for rank, op_id in enumerate(reference.order)}
-        self.rows = {row.op_id: row for row in reference.candidate["results"] if row.op_id in self.positions}
-        self.resources, self.adjacent, self.switches = {}, defaultdict(set), defaultdict(int)
-        queues = defaultdict(list)
-        for op_id, row in self.rows.items():
-            resources = frozenset((kind, value) for kind, value in (
-                ("machine_id", row.machine_id), ("operator_id", row.operator_id)) if value)
-            self.resources[op_id] = resources
-            for resource in resources:
-                queues[resource].append(op_id)
-        for resource, queue in queues.items():
+        self.resources = {op_id: set() for op_id in self.positions}
+        self.adjacent, self.switches = defaultdict(set), defaultdict(int)
+        known = search.pool.prepared_parent_or_none(reference.candidate)
+        if known is not None:
+            timelines = known.resource_timeline_groups
+        else:
+            preparation = search.decode_session.native_preparation
+            timelines = resource_timeline_groups(
+                reference.candidate["results"],
+                seed_occupancies_by_op_id=preparation.seed_occupancies_by_op_id,
+                outside_occupancies=preparation.outside_occupancies,
+            )
+        for resource, queue in timelines.items():
             search._require_budget()
-            queue.sort(key=lambda op_id: (self.rows[op_id].start_time, self.rows[op_id].end_time,
-                                          self.positions[op_id]))
             self._link_queue(resource, queue)
 
     def _link_queue(self, resource, queue):
+        """A switch needs two known type identities (``type_transition``)."""
+        positions = self.positions
+        for row in queue:
+            if row.op_id in positions:
+                self.resources[row.op_id].add(resource)
+        machine = resource[0] == "machine_id"
         for left, right in zip(queue, queue[1:]):
-            self.adjacent[left].add(right)
-            self.adjacent[right].add(left)
-        if resource[0] == "machine_id":
-            self._count_switches(queue)
-
-    def _count_switches(self, queue):
-        """Adjacent timed rows switch only between two known type identities; point events are skipped."""
-        rows = self.rows
-        timed = [op_id for op_id in queue if rows[op_id].start_time != rows[op_id].end_time]
-        for left, right in zip(timed, timed[1:]):
-            if type_transition(rows[left].op_type_id, rows[right].op_type_id, left, right) == 1:
-                self.switches[left] += 1
-                self.switches[right] += 1
+            left_id, right_id = left.op_id, right.op_id
+            if left_id in positions and right_id in positions:
+                self.adjacent[left_id].add(right_id)
+                self.adjacent[right_id].add(left_id)
+            if machine and type_transition(left.op_type_id, right.op_type_id, left_id, right_id) == 1:
+                for op_id in (left_id, right_id):
+                    if op_id in positions:
+                        self.switches[op_id] += 1
 
 
-def _index_for(search, reference):
-    features = search._features(reference)
+def _index_for(search, reference, features):
     index = features.get(_INDEX_KEY)
     if index is None:
         index = _WindowIndex(search, reference)
         features[_INDEX_KEY] = index
-    return index, features
+    return index
 
 
 def _pressure(search, index, features, op_id):
@@ -77,26 +86,25 @@ def _pressure(search, index, features, op_id):
 
 
 def _related(search, index, op_id):
+    positions = index.positions
     related = set(index.adjacent[op_id])
-    related.update(search.parent.predecessors[op_id])
-    related.update(search.parent.successors[op_id])
-    return related.intersection(index.rows)
+    related.update(other for other in search.parent.predecessors[op_id] if other in positions)
+    related.update(other for other in search.parent.successors[op_id] if other in positions)
+    return related
 
 
 def _next_member(search, index, features, frontier, selected, related_by_op):
     resources = set().union(*(index.resources[op_id] for op_id in selected))
-    anchor = index.rows[selected[0]].start_time
 
     def rank(op_id):
         novelty = len(index.resources[op_id] - resources)
         coupling = sum(op_id in neighbours for neighbours in related_by_op.values())
-        distance = abs((index.rows[op_id].start_time - anchor).total_seconds())
-        return (-novelty, -coupling, _pressure(search, index, features, op_id), distance, index.positions[op_id])
+        return (-novelty, -coupling, _pressure(search, index, features, op_id))
 
     return min(frontier, key=rank)
 
 
-def joint_removed(search, reference, removed, size):
+def joint_removed(search, reference, removed, size, *, features):
     """Return at most ``size`` (and three) mutable, related operation ids.
 
     Call only for the large-instance resource-window generator with its bounded
@@ -105,11 +113,8 @@ def joint_removed(search, reference, removed, size):
     count = min(size, _MAX_JOINT_SIZE, len(reference.order) - 1)
     if count <= 0 or not removed:
         return ()
-    index, features = _index_for(search, reference)
-    seeds = set(removed).intersection(index.rows)
-    if not seeds:
-        return ()
-    seed = min(seeds, key=lambda op_id: (_pressure(search, index, features, op_id), index.positions[op_id]))
+    index = _index_for(search, reference, features)
+    seed = min(removed, key=lambda op_id: _pressure(search, index, features, op_id))
     selected, frontier = [seed], set()
     related_by_op = {}
     while len(selected) < count:
@@ -129,10 +134,7 @@ def _selected_order(search, index, features, selected):
     pending, result = set(selected), []
     while pending:
         ready = [op_id for op_id in pending if not pending.intersection(search.parent.predecessors[op_id])]
-        if not ready:
-            raise ValidationError("GraphReady 联合资源窗遇到循环前后置关系。", field="graph_ready_iterated_greedy",
-                                  details={"reason": "graph_ready_ig_cyclic_order"})
-        picked = min(ready, key=lambda op_id: (_pressure(search, index, features, op_id), index.positions[op_id]))
+        picked = min(ready, key=lambda op_id: _pressure(search, index, features, op_id))
         result.append(picked)
         pending.remove(picked)
     return tuple(result)
@@ -149,7 +151,7 @@ def _block_bounds(parent, selected, kept):
     return low, high
 
 
-def joint_orders(search, reference, removed):
+def joint_orders(search, reference, removed, *, features):
     """Propose up to two joint block moves; the kept order is never rearranged.
 
     The common insertion interval enforces every external DAG edge, while the
@@ -159,10 +161,8 @@ def joint_orders(search, reference, removed):
     """
     if len(removed) < 2:
         return ()
-    index, features = _index_for(search, reference)
+    index = _index_for(search, reference, features)
     selected = set(removed)
-    if not 2 <= len(selected) <= _MAX_JOINT_SIZE:
-        return ()
     kept = tuple(op_id for op_id in reference.order if op_id not in selected)
     low, high = _block_bounds(search.parent, selected, kept)
     if low > high:
@@ -178,8 +178,6 @@ def joint_orders(search, reference, removed):
         if order not in seen and _jointly_moved(order, selected, index.positions):
             result.append(order)
             seen.add(order)
-        if len(result) >= 2:
-            break
     return tuple(result)
 
 

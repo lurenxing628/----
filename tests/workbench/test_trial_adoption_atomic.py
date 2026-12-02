@@ -1,34 +1,29 @@
 """Real SQLite rollback and concurrent same-key receipt replay for trial adoption."""
 
-import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 
-from core.models.workbench_command import WorkbenchCommandRejected, WorkbenchCommandUncertain
-from core.services.workbench.facts.candidate_facts import TABLE_KEYS
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.strict_json import canonical_json
-from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.trial_adoption_support import (
-    BAD_RESOURCE_NAMES,
     INTENT,
     KEY,
-    external_operation,
     full_plan,
     preview,
     saved_scenario,
     service,
 )
 from tests.workbench.trial_adoption_support import trial_case as trial_case
-from tests.workbench.trial_support import candidate, connect, official, snapshot
+from tests.workbench.trial_support import connect, official, snapshot
 
 
 def test_receipt_insert_failure_rolls_back_trial_adoption(trial_case, monkeypatch):
-    from core.services.scheduler.config import config_snapshot
     from core.services.scheduler.execution import execution_ledger_adapter
+    from core.services.workbench.run import preflight_facts
 
     case = trial_case
     value, _ = full_plan(case)
@@ -42,18 +37,19 @@ def test_receipt_insert_failure_rolls_back_trial_adoption(trial_case, monkeypatc
     token = preview(case, saved)
     before = snapshot(case.conn)
     reads = []
-    for module, name in ((execution_ledger_adapter, "current_execution_plan"), (config_snapshot, "build_schedule_config_snapshot")):
+    for module, name in ((execution_ledger_adapter, "current_execution_plan"), (preflight_facts, "build_schedule_config_snapshot")):
         original = getattr(module, name)
         def read_once(*args, _original=original, _name=name, **kwargs):
             reads.append(_name)
             return _original(*args, **kwargs)
         monkeypatch.setattr(module, name, read_once)
-    with pytest.raises(WorkbenchCommandUncertain):
+    with pytest.raises(WorkbenchCommandRejected) as not_saved:
         service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT)
+    assert not_saved.value.code == "storage_failure"
     assert sorted(reads) == ["build_schedule_config_snapshot", "current_execution_plan"]
     assert not case.conn.in_transaction and snapshot(case.conn) == before
     svc = service(case.conn)
-    assert svc.commands.lookup(KEY, action=svc._action, context_ref=saved["scenario_ref"]) is None
+    assert svc.commands.repo.get(KEY) is None
 
 
 def test_two_connections_concurrently_replay_one_trial_adoption(trial_case):
@@ -80,7 +76,86 @@ def test_two_connections_concurrently_replay_one_trial_adoption(trial_case):
     assert case.conn.execute("SELECT COUNT(*) FROM OperationLogs WHERE action='adopt_trial_scenario'").fetchone()[0] == 1
 
 
+def test_same_key_trial_adoption_replays_when_scheduler_lock_is_taken_after_concurrent_commit(trial_case, monkeypatch):
+    """试调采用同 request_key 在错过首次重放且 RUN_SCHEDULE_LOCK 被 worker 抢占后，仍返回已提交重放回执。"""
+    from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
+
+    case = trial_case
+    saved = saved_scenario(case)
+    token = preview(case, saved)
+    second_svc = service(case.conn)
+    real_replay = second_svc.commands.replay_prepared
+    committed = []
+
+    def racing_replay(**kwargs):
+        if not committed:
+            other = connect(case.path)
+            try:
+                with case.app.app_context():
+                    committed.append(service(other).adopt(saved["scenario_ref"], token, KEY, INTENT))
+            finally:
+                other.close()
+            assert RUN_SCHEDULE_LOCK.acquire(blocking=False)
+            return None
+        return real_replay(**kwargs)
+
+    monkeypatch.setattr(second_svc.commands, "replay_prepared", racing_replay)
+    try:
+        replayed = second_svc.adopt(saved["scenario_ref"], token, KEY, INTENT)
+        assert replayed == {**committed[0], "replayed": True}
+        with pytest.raises(WorkbenchCommandRejected) as busy:
+            service(case.conn).adopt(saved["scenario_ref"], token, KEY + "-other", INTENT)
+        assert busy.value.code == "scheduling_busy"
+    finally:
+        if RUN_SCHEDULE_LOCK.locked():
+            RUN_SCHEDULE_LOCK.release()
+
+
+def test_adoption_history_entry_digests_the_checked_scenario_with_one_archive_read(trial_case, monkeypatch):
+    from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+    from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
+    from core.services.workbench.history_entries.conditions import extract_entry_condition_digests
+    from core.services.workbench.history_entries.metric_window import history_window_bounds
+    from core.services.workbench.history_entries.packets import TrialPacket
+
+    case = trial_case
+    saved = saved_scenario(case)
+    token = preview(case, saved)
+    reads = []
+    with monkeypatch.context() as patch:
+        for name in ("scenario_scalar_header", "scenario_archives", "iter_scenario_rows"):
+            def counted(repo, ref, _read=getattr(WorkbenchTrialRepository, name), _name=name):
+                reads.append(_name)
+                return _read(repo, ref)
+            patch.setattr(WorkbenchTrialRepository, name, counted)
+        adopted = service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT)
+    assert adopted["ok"] and not adopted["replayed"], adopted
+    # 核对与写历史条目在同一个写事务里：方案标量头、正文归档与各行各只读一次，条目直接用核对读出的方案。
+    assert sorted(reads) == ["iter_scenario_rows", "scenario_archives", "scenario_scalar_header"]
+    entry = case.conn.execute(
+        "SELECT entry_ref, objective_json, static_condition_digest, default_7d_calendar_digest"
+        " FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,),
+    ).fetchone()
+    case.conn.execute("BEGIN")
+    with candidate_read_snapshot(case.conn):
+        scenario = load_verified_scenario(case.conn, saved["scenario_ref"])
+    case.conn.rollback()
+    packet = TrialPacket(saved["scenario_ref"], entry["entry_ref"], scenario.saved, scenario.head, scenario.rows,
+                         scenario.origin)
+    objective, static_digest, calendar_digest = extract_entry_condition_digests(
+        packet, history_window_bounds(packet)
+    )
+    # 核对没有改动它读出的方案：条目与重新读出的存档算出同一份目标与条件摘要（日历摘要随各行起止与资源变化）。
+    assert calendar_digest is not None
+    assert (entry["objective_json"], entry["static_condition_digest"], entry["default_7d_calendar_digest"]) == (
+        canonical_json(objective), static_digest, calendar_digest
+    )
+
+
 def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(trial_case):
+    from tests.workbench.trial_support import change, create
+    from tests.workbench.trial_support import service as trial_service
+
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     saved = saved_scenario(case, changed=False, suffix="frozen-01")
@@ -98,124 +173,45 @@ def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(t
     violated_preview = service(case.conn).preview(frozen_invalid["scenario_ref"])
     assert violated_preview["validation"]["can_adopt"] is False
     blocked_codes = {row["code"] for row in violated_preview["write_context"]["blocked_reasons"]}
-    assert blocked_codes == {"operator_missing", "operator_qualification_invalid"}
+    assert blocked_codes == {"operator_missing"}
     assert all("不重排时段" in row["message"] for row in violated_preview["validation"]["issues"])
 
-    with pytest.raises(WorkbenchCommandRejected) as rejected:
+    with pytest.raises(WorkbenchCommandRejected) as bad_token:
         service(case.conn).adopt(
-            frozen_invalid["scenario_ref"], "unused-token", "trial-adopt-frozen-violation-01", INTENT
+            frozen_invalid["scenario_ref"], "unused-token", "trial-adopt-frozen-bad-token-01", INTENT
         )
-    assert rejected.value.code == "scenario_constraint_unproven"
+    assert bad_token.value.code == "stale_write"
 
-
-def _external_plan(case):
-    external = external_operation(case)
-    publish_official_plan(case.conn, 1, [
+    # 真实签发写票场景：在 O1 停用前对含冻结窗内 B1 与冻结窗外 B2 的正式计划微调 B2 并通过 preview() 拿合法写票，
+    # 随后停用 O1，再提交该合法写票，验证事务内按 scenario_constraint_unproven 拦下冻结窗内资源失效。
+    case.conn.execute("UPDATE Operators SET status='active' WHERE operator_id='O1'")
+    case.batch("B2", due_date="2026-09-25")
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    publish_official_plan(case.conn, 2, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
-        {"op_id": external, "machine_id": None, "operator_id": None,
-         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-11T11:00:00"}])
+        {"op_id": b2_op, "machine_id": "M2", "operator_id": "O2",
+         "start_time": "2026-09-15T08:00:00", "end_time": "2026-09-15T11:00:00"},
+    ])
     case.conn.commit()
-    return {"base": {"plan_ref": case.plan_ref(1)}}
-
-
-def _external_candidate(case):
-    external_operation(case)
+    mixed_draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="cq-trial-create-mixed-01")
+    b2_index = next(idx for idx, row in enumerate(mixed_draft["tasks"]) if row["batch_id"] == "B2")
+    mixed_changed = change(
+        case, mixed_draft, start="2026-09-15T13:00:00", machine="M3", operator="O3",
+        task=b2_index, key="cq-trial-change-mixed-01",
+    )["data"]
+    mixed_saved = trial_service(case.conn).save(
+        mixed_changed["draft_ref"], {"name": "Mixed frozen and live"},
+        mixed_changed["write_context"]["write_token"], "cq-trial-save-mixed-01",
+    )["data"]
+    live_token = preview(case, mixed_saved)
+    case.conn.execute("UPDATE Operators SET status='inactive' WHERE operator_id='O1'")
     case.conn.commit()
-    return candidate(case)
-
-
-def _rename(archive, table, key, value):
-    columns = archive["columns"][table]
-    (row,) = [row for row in archive["tables"][table] if row[columns.index(TABLE_KEYS[table])] == key]
-    row[columns.index("name")] = value
-
-
-def _saved_machine_label(resources, value):
-    (row,) = [row for row in resources["machines"] if row["business_code"] == "M2"]
-    row["label"] = value
-
-
-def _recorded_supplier_label(admission, value):
-    (row,) = [row for row in admission["source"]["suppliers"].values() if row["supplier_id"] == "S1"]
-    row["label"] = value
-
-
-def _recorded_type_label(admission, value):
-    for row in admission["source"]["operation_types"].values():
-        row["label"] = value
-
-
-def _saved_type_name(resources, value):
-    (row,) = [row for row in resources["op_types"] if row["op_type_id"] == "T1"]
-    row["name"] = value
-
-
-def _trial_document(column, damage):
-    """A trial repository row whose stored ``column`` document holds the damaged name."""
-    def rewrite(row, value):
-        document = json.loads(row[column])
-        damage(document, value)
-        return dict(row, **{column: canonical_json(document)})
-    return rewrite
-
-
-def _run_archive(damage):
-    """A run's capture row whose generation archive holds the damaged name, with that archive's stored size."""
-    def rewrite(row, value):
-        archive = json.loads(row["conditions_archive_json"])
-        damage(archive, value)
-        text = canonical_json(archive)
-        return dict(row, conditions_archive_json=text, conditions_archive_bytes=len(text.encode("utf-8")))
-    return rewrite
-
-
-# Each archive an adopted task's resource or operation type name is read from, damaged where its repository reads
-# it: the source draft's archive (a kept arrangement's machine), the scenario's saved resources (a new slot's
-# machine), the supplier an official source recorded, a candidate source's generation archive (its supplier), the
-# type the source recorded for a kept arrangement, and the scenario's saved type a new slot holds.
-_NAME_SOURCES = {
-    "draft_archive": (official, False, WorkbenchTrialRepository, "draft_header", _trial_document(
-        "admission_json", lambda admission, value: _rename(admission["facts"], "Machines", "M1", value))),
-    "saved_scenario": (official, True, WorkbenchTrialRepository, "scenario_header",
-                       _trial_document("resources_json", _saved_machine_label)),
-    "official_supplier": (_external_plan, False, WorkbenchTrialRepository, "draft_header",
-                          _trial_document("admission_json", _recorded_supplier_label)),
-    "candidate_supplier": (_external_candidate, False, WorkbenchRunCandidateRepository, "job_capture",
-                           _run_archive(lambda archive, value: _rename(archive, "Suppliers", "S1", value))),
-    "draft_type": (official, False, WorkbenchTrialRepository, "draft_header",
-                   _trial_document("admission_json", _recorded_type_label)),
-    "saved_type": (official, True, WorkbenchTrialRepository, "scenario_header",
-                   _trial_document("resources_json", _saved_type_name)),
-}
-
-
-@pytest.mark.parametrize("name", sorted(BAD_RESOURCE_NAMES))
-@pytest.mark.parametrize("source", sorted(_NAME_SOURCES))
-def test_adoption_rejects_a_stored_resource_name_readers_do_not_show(trial_case, monkeypatch, source, name):
-    # 采用写进正式计划的资源名与读取同一准入；不合法就按所在存档损坏拒绝，正式计划不变：试调存档是可操作的
-    # trial_snapshot_invalid（预览阻断、采用 409），候选生成期归档是 candidate_artifact_invalid 500。
-    case = trial_case
-    base, changed, repository, method, rewrite = _NAME_SOURCES[source]
-    saved = saved_scenario(case, base(case), changed=changed)
-    token = preview(case, saved)
-    read = getattr(repository, method)
-    monkeypatch.setattr(repository, method, lambda repo, ref: rewrite(read(repo, ref), BAD_RESOURCE_NAMES[name]))
-    before = snapshot(case.conn)
-    if source == "candidate_supplier":
-        for adoption in (lambda: service(case.conn).preview(saved["scenario_ref"]),
-                         lambda: service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT)):
-            with pytest.raises(WorkbenchCommandRejected) as rejected:
-                adoption()
-            assert (rejected.value.code, rejected.value.status) == ("candidate_artifact_invalid", 500)
-    else:
-        checked = service(case.conn).preview(saved["scenario_ref"])
-        assert checked["validation"]["can_adopt"] is False
-        assert [row["code"] for row in checked["validation"]["issues"]] == ["trial_snapshot_invalid"]
-        with pytest.raises(WorkbenchCommandRejected) as rejected:
-            service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT)
-        assert (rejected.value.code, rejected.value.status) == ("trial_snapshot_invalid", 409)
-    assert snapshot(case.conn) == before
+    with pytest.raises(WorkbenchCommandRejected) as rejected:
+        service(case.conn).adopt(
+            mixed_saved["scenario_ref"], live_token, "trial-adopt-frozen-violation-01", INTENT
+        )
+    assert rejected.value.code == "scenario_constraint_unproven"
 
 
 def test_adoption_records_a_new_slot_type_name_as_the_scenario_saved_it(trial_case):
@@ -227,3 +223,65 @@ def test_adoption_records_a_new_slot_type_name_as_the_scenario_saved_it(trial_ca
     service(case.conn).adopt(saved["scenario_ref"], preview(case, saved), KEY, INTENT)
     assert [row[0] for row in case.conn.execute(
         "SELECT op_type_label FROM Schedule WHERE version=(SELECT MAX(version) FROM Schedule)")] == [" Turning "]
+
+
+def test_adoption_preview_omits_scope_complete_and_in_lock_expiry_skips_heavy_validate(trial_case, monkeypatch):
+    """采用预检不再输出恒真死字段 scope_complete；等待锁期间写票过期时先 confirm_live 拒 stale_write，不跑重型 validate。"""
+    from core.services.workbench.commands import WorkbenchCommandService
+    from core.services.workbench.trial import adoption as trial_adoption_mod
+    from web.public_token_registry import drop_public_token
+    from web.routes.workbench.write_context import _SCOPE as WRITE_SCOPE
+
+    case = trial_case
+    saved = saved_scenario(case, official(case))
+    svc = service(case.conn)
+    preview_data = svc.preview(saved["scenario_ref"])
+    assert "scope_complete" not in preview_data
+    write_token = preview_data["write_context"]["write_token"]
+
+    orig_execute_prepared = WorkbenchCommandService.execute_prepared
+
+    def expire_before_lock(cmd_svc, *args, **kwargs):
+        # 模拟第 0 步验票通过、拿锁前写票过期。
+        drop_public_token(WRITE_SCOPE, write_token)
+        return orig_execute_prepared(cmd_svc, *args, **kwargs)
+
+    monkeypatch.setattr(WorkbenchCommandService, "execute_prepared", expire_before_lock)
+    monkeypatch.setattr(
+        trial_adoption_mod,
+        "validate_trial_adoption",
+        lambda *_args, **_kwargs: pytest.fail("锁内写票已过期时绝不应跑重型 validate_trial_adoption"),
+    )
+    with pytest.raises(WorkbenchCommandRejected) as rejected:
+        svc.adopt(saved["scenario_ref"], write_token, "adopt-expired-in-lock-01", INTENT)
+    assert rejected.value.code == "stale_write"
+
+
+def test_trial_adoption_bm5_token_order_and_aod3_single_in_lock_token_resolve(trial_case, monkeypatch):
+    """BM-5 + AOD-3：未开通时坏票先返 stale_write、合法票返 503；锁内 confirm_live + confirm_snapshot 仅解析一次令牌。"""
+    from web.routes.workbench import write_context
+
+    case = trial_case
+    saved = saved_scenario(case, official(case))
+    valid_token = preview(case, saved)
+
+    disabled_svc = service(case.conn, enabled=False)
+    with pytest.raises(WorkbenchCommandRejected) as bad:
+        disabled_svc.adopt(saved["scenario_ref"], "bad-token", "bm5-trial-bad-token-01", INTENT)
+    assert (bad.value.code, bad.value.status) == ("stale_write", 409)
+    with pytest.raises(WorkbenchCommandRejected) as disabled:
+        disabled_svc.adopt(saved["scenario_ref"], valid_token, "bm5-trial-valid-token-01", INTENT)
+    assert (disabled.value.code, disabled.value.status) == ("scenario_adoption_not_connected", 409)
+
+    resolve_calls = []
+    real_resolve = write_context.resolve_public_token
+
+    def counted_resolve(*args, **kwargs):
+        resolve_calls.append(args[0])
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(write_context, "resolve_public_token", counted_resolve)
+    adopted = service(case.conn).adopt(saved["scenario_ref"], valid_token, "aod3-trial-once-01", INTENT)
+    assert adopted["ok"] and not adopted["replayed"]
+    # Step-0 admit_write_context 解析 1 次 + 锁内 confirm_live 解析 1 次；confirm_snapshot 不再二次解析。
+    assert len(resolve_calls) == 2

@@ -7,11 +7,17 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from flask import Blueprint, Flask, g
+from flask import Blueprint, Flask, current_app, g, request
 
 from core.infrastructure.backup import BackupManager
 from core.infrastructure.database import ensure_schema
 from core.services.workbench.facts.system_journal import SystemMaintenanceJournal
+from web.bootstrap.factory import (
+    _DEFERRED_DB_ENDPOINTS,
+    _MEMORY_ONLY_ENDPOINTS,
+    _SELF_GATED_ENDPOINTS,
+    check_request_maintenance_gate,
+)
 from web.routes.workbench.system_routes import register_system_maintenance_routes
 from web.runtime_host import install_wall_clock
 
@@ -34,15 +40,36 @@ class SystemTestAPI:
         bp = Blueprint("system_test", __name__)
         register_system_maintenance_routes(bp)
         self.app.register_blueprint(bp)
+        self.app.extensions["aps.ensure_request_db"] = self._ensure_db
+        self.app.extensions["aps.check_maintenance_gate"] = (
+            lambda *, force_active=False: check_request_maintenance_gate(self.app, force_active=force_active)
+        )
+
         @self.app.before_request
         def database():
-            g.db = self.connect()
+            endpoint = (request.method, request.path)
+            if endpoint in _MEMORY_ONLY_ENDPOINTS or endpoint in _SELF_GATED_ENDPOINTS:
+                g.app_logger = current_app.logger
+                return
+            blocked = check_request_maintenance_gate(self.app)
+            if blocked is not None:
+                return blocked
+            g.app_logger = current_app.logger
+            if endpoint in _DEFERRED_DB_ENDPOINTS:
+                return
+            self._ensure_db()
+
         @self.app.teardown_request
         def close(error):
             conn = g.pop("db", None)
             if conn is not None:
                 conn.close()
         self.client = self.app.test_client()
+
+    def _ensure_db(self):
+        if "db" not in g:
+            g.db = self.connect()
+        return g.db
 
     def connect(self):
         conn = sqlite3.connect(str(self.database))
@@ -61,20 +88,23 @@ class SystemTestAPI:
     def post(self, path, input_value, token, key="system-test-request-0001"):
         return self.client.post(BASE + path, json={"request_key": key, "write_token": token, "input": input_value})
 
+    def post_file(self, path, input_value, token):
+        return self.client.post(BASE + path, json={"write_token": token, "input": input_value})
+
     def backup(self):
         return BackupManager(str(self.database), str(self.backups), logger=logging.getLogger("system-tests")).backup(suffix="test")
 
     def selected(self):
         return self.read("/backups")["data"]["rows"][0]
 
-    def file_action(self, action, row=None, key="system-test-request-0001"):
+    def file_action(self, action, row=None):
         if action == "create":
             token = self.read("/backups")["data"]["create_context"]["write_token"]
             data = {}
         else:
             row = row or self.selected()
             token, data = row["write_context"]["write_token"], {"backup_ref": row["backup_ref"]}
-        return self.post("/backups/" + action, data, token, key)
+        return self.post_file("/backups/" + action, data, token)
 
     def journal(self):
         return SystemMaintenanceJournal(str(self.journal_dir), str(self.database))

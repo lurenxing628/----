@@ -10,9 +10,6 @@ from data.repositories.part_repo import PartRepository
 _STAGES = ("route", "source", "hours")
 _PROCESS_COUNTS = _STAGES + (
     "ready",
-    "legacy",
-    "managed",
-    "legacy_route_present",
     "route_confirmed",
     "source_confirmed",
     "hours_confirmed",
@@ -22,39 +19,45 @@ _PROCESS_BASIS = "零件工艺确认进度。"
 
 def process_readiness(conn, total, logger=None):
     """Aggregate inline process confirmation columns in a single SQL query."""
-    counts: Dict[str, Optional[int]] = dict.fromkeys(_PROCESS_COUNTS, None)
-    counts["total"] = total if type(total) is int and total >= 0 else None
     try:
-        values = PartRepository(conn, logger=logger).process_readiness_counts()
+        route, source, hours, route_confirmed, source_confirmed, hours_confirmed = (
+            PartRepository(conn, logger=logger).process_readiness_counts()
+        )
     except (sqlite3.DatabaseError, AppError) as exc:
         if isinstance(exc, AppError) and exc.code is not ErrorCode.DB_QUERY_ERROR:
             raise
         (logger or logging.getLogger(__name__)).exception(
             "Process readiness could not aggregate part confirmations; no records were repaired."
         )
+        counts: Dict[str, Optional[int]] = dict.fromkeys(_PROCESS_COUNTS, None)
+        counts["total"] = total
         return {
             "status": "unavailable",
             "counts": counts,
             "basis": _PROCESS_BASIS,
             "issues": [{"code": "process_workflow_unavailable", "message": "工艺确认记录读取失败，请联系维护人员核对。"}],
         }
-    for index, key in enumerate(_PROCESS_COUNTS):
-        counts[key] = values[index]
     return {
-        "status": "zero" if total == 0 else "ready" if counts["ready"] == total else "pending",
-        "counts": counts,
+        "status": "zero" if total == 0 else "ready" if hours_confirmed == total else "pending",
+        "counts": {
+            "route": route,
+            "source": source,
+            "hours": hours,
+            "ready": hours_confirmed,
+            "route_confirmed": route_confirmed,
+            "source_confirmed": source_confirmed,
+            "hours_confirmed": hours_confirmed,
+            "total": total,
+        },
         "issues": [],
         "basis": _PROCESS_BASIS,
     }
 
 
 def _metric_item(group):
-    counts, issues = group["counts"], group["issues"]
-    unavailable = any(
-        issue["code"] in ("resource_metrics_unavailable", "resource_availability_unavailable") for issue in issues
-    )
-    status = "unavailable" if unavailable else "zero" if counts.get("total") == 0 else "recorded"
-    return {"status": status, "counts": counts, "issues": issues, "basis": group["basis"]}
+    counts = group["counts"]
+    status = "zero" if counts["total"] == 0 else "recorded"
+    return {"status": status, "counts": counts, "basis": group["basis"]}
 
 
 def resource_readiness(counts, metrics, calendar, process):
@@ -72,7 +75,6 @@ def resource_readiness(counts, metrics, calendar, process):
     items["material"] = {
         "status": "zero" if counts["material"] == 0 else "recorded",
         "counts": {"total": counts["material"]},
-        "issues": [],
         "basis": "这里只数物料资料有多少条，没有按批次需求核对齐套。",
     }
     items["calendar"] = {

@@ -35,14 +35,6 @@ class ScheduleConfigSnapshot:
     freeze_window_enabled: bool
     freeze_window_days: int
     graph_analysis_mode: GraphAnalysisModeName
-    graph_block_on_cycle: bool
-    graph_critical_weight: int
-    graph_impact_weight: int
-
-    @property
-    def graph_downstream_weight(self) -> int:
-        """沿用旧口径：重点工序与后续影响权重都为 0 时不按后续工时加分，否则固定为 1。"""
-        return 0 if self.graph_critical_weight == 0 and self.graph_impact_weight == 0 else 1
 
     def public_config_snapshot(self) -> Dict[str, Any]:
         return {

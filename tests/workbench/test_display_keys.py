@@ -36,10 +36,8 @@ const context=vm.createContext({window,React});
 const plain=value=>JSON.parse(JSON.stringify(value)), app='frontend/workbench/app/';
 const files=['shared/network/transport.js','resource-contract.js','ResourceTableFilterModel.js','ProcessContract.js','ProcessReadView.js',
   'CalibrationAPI.js','MasterOverviewContract.js','SystemMaintenanceAPI.js','ResourceWorkspace.jsx','MasterOverviewWorkspace.jsx'];
-for(const file of compile({sources:files.map(name=>({path:name,code:fs.readFileSync(app+name,'utf8')}))}).outputs)
-  vm.runInContext(file.code,context,{filename:file.path});
-const raw=data=>({ok:true,schema_version:1,meta:{source:'production',time_basis:'factory_local',snapshot_ref:'snapshot',
-  request_ref:'request',as_of:'2026-10-13T08:00:00'},warnings:[],data});
+    for(const file of compile({sources:files.map(name=>({path:name,code:fs.readFileSync(app+name,'utf8')}))}).outputs)
+      vm.runInContext(file.code,context,{filename:file.path});
 """
     run_node(["-e", bootstrap + "{\n" + program + "\n}"], input=json.dumps(data), cwd=ROOT)
 
@@ -53,8 +51,8 @@ def test_exact_issue_and_cell_keys_filter_and_restore_the_same_business_values()
     graph.issue(entity, "hours.missing", "相关项", "关联不同", operation_ref=operation, related_ref="d" * 48)
     assert json.loads(issue["issue_ref"]) == [entity["key"], "hours.missing", operation, None, None]
     assert len(graph._issue_index) == 2 and all(isinstance(key, tuple) for key in graph._issue_index)
-    scope_view = MasterOverviewReadScope.from_graph(SimpleNamespace(gaps=[]), graph)
-    master = scope_view.page(MasterOverviewScope())
+    scope_view = MasterOverviewReadScope.from_graph(SimpleNamespace(), graph)
+    master = scope_view.page(MasterOverviewScope(), 1)
 
     cell = text_cell("  e\u0301 \t A  ")
     assert cell.key == text_cell("é A").key == canonical_json({"type": "text", "value": "é A"})
@@ -71,14 +69,10 @@ def test_exact_issue_and_cell_keys_filter_and_restore_the_same_business_values()
     query.column_filters = normalize_process_column_filters({"label": {"mode": "exclude", "values": [cell.key]}})
     assert index.matching_keys(query) == ["second"]
     assert normalize_calibration_filters({"part_no": condition["label"]})["part_no"]["values"] == [cell.key]
-    browser({"master": master, "facets": index.facets("label", size=2),
-             "selection": index.facet_selection("label"), "key": cell.key, "ref": ref}, r"""
+    browser({"master": master, "key": cell.key, "ref": ref}, r"""
 const C=context.__wbRuntime.getModule('MasterOverviewContract.js'), M=context.__wbRuntime.getModule('ResourceTableFilterModel.js'),
   ResourceWorkspace=context.__wbRuntime.getModule('ResourceWorkspace.jsx'), CalibrationAPI=context.__wbRuntime.getModule('CalibrationAPI.js'),
-  MasterOverviewWorkspace=context.__wbRuntime.getModule('MasterOverviewWorkspace.jsx'), ref=data.ref, fresh=data.key;
-C.list(raw(data.master), data.master.scope);
-M.facets(raw(data.facets),{column:'label',page:1,size:2});
-M.selection(raw(data.selection),{column:'label',expected_total:data.selection.total});
+  {readContext:readMasterOverviewContext}=context.__wbRuntime.getModule('MasterOverviewWorkspace.jsx'), ref=data.ref, fresh=data.key;
 const filters={spec:{mode:'exclude',values:[fresh]}}, label={mode:'include',values:[fresh]};
 assert.deepEqual(plain(M.rules({spec:{mode:'exclude',values:[fresh,fresh]},label})),{label,spec:filters.spec});
 assert.throws(()=>M.rule({mode:'include',values:['']}));
@@ -98,12 +92,12 @@ assert.equal(calibration.page,4); assert.equal(calibration.part_ref,ref);
 assert.deepEqual(plain(calibration.column_filters),{part_no:label});
 const saved={scope:plain(C.scope({view:'issues',domain:'part',query:'保留资料'})),page:6,detail_page:3,section:'relations',
   selected:{domain:'part',entity_ref:ref,issue_ref:'e'.repeat(48)}};
-const restored=MasterOverviewWorkspace.readContext({read_view:saved});
+const restored=readMasterOverviewContext({read_view:saved});
 assert.deepEqual(plain(restored.selected),saved.selected); assert.equal(restored.page,6);
 assert.equal(restored.detailPage,3); assert.deepEqual(plain(restored.scope),saved.scope);
-const current=MasterOverviewWorkspace.readContext({read_view:{...saved,selected:{...saved.selected,issue_ref:data.master.rows[0].issue_ref}}});
+const current=readMasterOverviewContext({read_view:{...saved,selected:{...saved.selected,issue_ref:data.master.rows[0].issue_ref}}});
 assert.equal(current.selected.entity_ref,ref); assert.equal(current.selected.issue_ref,data.master.rows[0].issue_ref);
-const empty=MasterOverviewWorkspace.readContext({read_view:{...saved,selected:null}});
+const empty=readMasterOverviewContext({read_view:{...saved,selected:null}});
 assert.equal(empty.selected,null);
 """)
 
@@ -120,22 +114,27 @@ def test_process_and_calibration_facets_count_rows_passing_every_other_column_fi
                                                     "stage": {"mode": "include", "values": [cells["p1"]["stage"].key]}})
     table = ProcessTable(entities)
     # 本列的筛选不算：数“名称”时只套“阶段”筛选（p1、p3），数“阶段”时只套“名称”筛选（p1、p2）。
-    labels = table.facets(query, "label", "", 1, 100)
+    labels = table.facet_index(query, "label").facets("label", "", 1, 100)
     assert labels["row_count"] == 2 and [(row["label"], row["count"]) for row in labels["options"]] == [("乙", 1), ("甲", 1)]
-    stages = table.facets(query, "stage", "", 1, 100)
+    stages = table.facet_index(query, "stage").facets("stage", "", 1, 100)
     assert stages["row_count"] == 2 and [row["count"] for row in stages["options"]] == [1, 1]
-    assert table.facet_selection(query, "label", "")["keys"] == [cells["p3"]["label"].key, cells["p1"]["label"].key]
+    assert table.facet_index(query, "label").facet_selection("label", "")["keys"] == [cells["p3"]["label"].key, cells["p1"]["label"].key]
     # 四张表共用一份筛选值信封：翻过头、全选超上限，文案和状态都一样。
     with pytest.raises(WorkbenchCommandRejected) as stale:
-        table.facets(query, "label", "", 2, 100)
+        table.facet_index(query, "label").facets("label", "", 2, 100)
     assert (stale.value.code, str(stale.value)) == ("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
     monkeypatch.setattr(table_index, "MAX_FACET_KEYS", 1)
+    # 全选超上限在排序命中值之前就拒绝。
+    monkeypatch.setattr(table_index, "_ordered", lambda _options: pytest.fail("全选超上限要在排序之前拒绝"))
     rows = [{"suggestion_ref": ref, "part_no": "P", "part_name": name, "sequence": 1, "operation_label": "车", "source": "unknown",
              "old_unit_hours": None, "suggested_unit_hours": None, "sample_count": 0, "deviation_percent": None,
              "status": "insufficient_data"} for ref, name in (("s1", "甲"), ("s2", "乙"))]
-    for selection in (table.facet_selection, lambda *_: facet_data(rows, "part_no", "", 1, 100, selection=True, cell_cache={})):
+    for selection in (
+        lambda: table.facet_index(query, "label").facet_selection("label", ""),
+        lambda: facet_data(rows, "part_no", "", 1, 100, selection=True, cell_cache={}),
+    ):
         with pytest.raises(WorkbenchCommandRejected) as capped:
-            selection(query, "label", "")
+            selection()
         assert (capped.value.code, capped.value.status) == ("capacity_exceeded", 413)
 
 
@@ -188,10 +187,9 @@ def test_system_display_keys_use_file_metadata_and_event_identity_and_restore_sa
     assert _event("cleanup", "latest_job_state_only", 7, None, "unknown", "最近状态", {})["key"] != event["key"]
     file = {name: value for name, value in before[0].items() if not name.startswith("_")}
     file.update(record_kind="backup_file", backup_ref="fixture-backup", write_context={"write_token": "fixture-write"})
-    browser({"file": file, "event": event}, r"""
-const A=context.__wbRuntime.getModule('SystemMaintenanceAPI.js'), rows=[data.file,data.event], filters={query:'保留',file:'aps.log'};
-A.collection(raw({rows,page:{number:1,size:10,total:2,pages:1},sources:[],scope:'backup-files-and-maintenance-events',
-  capabilities:{create:true,delete:true,restore:false,blocked_reason:'',restore_reason:'预检'},create_context:{write_token:'create'}}),'backups');
+    browser({"file": file}, r"""
+const A=context.__wbRuntime.getModule('SystemMaintenanceAPI.js'), filters={query:'保留',file:'aps.log'};
+assert.strictEqual('collection' in A, false);
 for(const kind of ['logs','backups']) {
   const saved={filters,page:3,selection:{key:data.file.key,...(kind==='backups'?{record_kind:'backup_file'}:{})}};
   const result=A.pageContext({tab:kind,records:{[kind]:saved}}).records[kind];
@@ -199,7 +197,8 @@ for(const kind of ['logs','backups']) {
   assert.equal(result.filters.query,'保留'); assert.equal(result.filters.file,'aps.log');
 }
 // The only writer (SystemMaintenanceRecords) saves { key, record_kind }; a selection carrying anything else is refused.
-assert.throws(()=>A.recordContext({filters,page:3,selection:{key:data.file.key,record_kind:'backup_file',backup_ref:'old-token'}},'backups'),/失效/);
-const selected=A.recordContext({filters,page:3,selection:{key:data.file.key,record_kind:'backup_file'}},'backups');
+assert.strictEqual('recordContext' in A, false);
+assert.throws(()=>A.pageContext({records:{backups:{filters,page:3,selection:{key:data.file.key,record_kind:'backup_file',backup_ref:'old-token'}}}}),/失效/);
+const selected=A.pageContext({records:{backups:{filters,page:3,selection:{key:data.file.key,record_kind:'backup_file'}}}}).records.backups;
 assert.equal(selected.selection.key,data.file.key);
 """)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Iterable, List, Optional, Tuple, Union
+from typing import Any, Iterable, List, Optional, Tuple
 
 from .priority_constants import PRIORITY_RANK, PRIORITY_WEIGHT
 
@@ -81,17 +81,6 @@ def parse_dispatch_rule_token(text: Any) -> DispatchRuleSpec:
     if k is None:
         raise ValueError(f"ATC k must be a finite positive number: {raw!r}")
     return DispatchRuleSpec(rule, k)
-
-
-def as_dispatch_rule_spec(value: Union[DispatchRule, DispatchRuleSpec, str]) -> DispatchRuleSpec:
-    """Normalize the three explicit contract forms; unknown text or other types fail loudly."""
-    if isinstance(value, DispatchRuleSpec):
-        return value
-    if isinstance(value, DispatchRule):
-        return DispatchRuleSpec(value)
-    if isinstance(value, str):
-        return parse_dispatch_rule_token(value)
-    raise TypeError(f"unsupported dispatch rule value: {type(value).__name__}")
 
 
 def dispatch_rule_search_pool(valid_rules: Iterable[Any]) -> Tuple[str, ...]:

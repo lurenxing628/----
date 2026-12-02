@@ -10,7 +10,6 @@ from flask import Blueprint, Flask, g, request
 
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.execution_ledger_support import ledger_case as _ledger_fixture  # noqa: F401
-from web.routes.workbench.commands import register_command_routes
 from web.routes.workbench.execution import register_execution_routes
 from web.routes.workbench.resources import register_resource_routes
 from web.runtime_host import install_wall_clock
@@ -35,7 +34,6 @@ def make_app(path):
     bp = Blueprint('workbench', __name__)
     register_execution_routes(bp)
     register_resource_routes(bp)
-    register_command_routes(bp)
     app.register_blueprint(bp)
 
     @app.before_request
@@ -63,14 +61,19 @@ class FieldAPI:
     def read(self, suffix='/tasks', **scope):
         return success(self.client.post(BASE + suffix, json=scope))
 
+    def detail(self, task):
+        """A task as its detail shows it, with the write contexts and history the task list does not carry."""
+        return self.read('/tasks/' + task['task_ref'], plan_ref=task['plan_ref'])['data']['task']
+
     def task(self, **scope):
-        return self.read(**scope)['data']['tasks'][0]
+        return self.detail(self.read(**scope)['data']['tasks'][0])
 
     def body(self, context, payload):
         return {'request_key': 'field-' + uuid.uuid4().hex, 'write_token': context['write_token'], 'input': payload}
 
     def create(self, values=None, task=None):
-        task = task or self.task()
+        """Record a report on ``task`` (the first listed task by default) with the write context of its detail."""
+        task = self.task() if task is None else self.detail(task)
         body = self.body(task['execution']['write_context'], values or self.case.values(2))
         return success(self.client.post(BASE + '/tasks/' + task['task_ref'] + '/reports', json=body))
 
