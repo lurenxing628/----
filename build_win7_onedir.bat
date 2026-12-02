@@ -65,11 +65,6 @@ echo [build] include vendor\wheels directory.
   app.py
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" goto :report
-copy /y "assets\启动_排产系统_Chrome.bat" "dist\排产系统\启动_排产系统_Chrome.bat" >nul
-if errorlevel 1 set "RC=8"
-copy /y "assets\aps-launcher.ps1" "dist\排产系统\aps-launcher.ps1" >nul
-if errorlevel 1 set "RC=8"
-if not "%RC%"=="0" goto :report
 "%APS_BUILD_PYTHON%" scripts\portable_release.py check-sqlite "dist\排产系统"
 if not "%ERRORLEVEL%"=="0" set "RC=9"
 
@@ -77,7 +72,7 @@ if not "%ERRORLEVEL%"=="0" set "RC=9"
 echo.
 if %RC%==0 (
   echo [build] PASS. dist folder created.
-  echo [build] Next: "%APS_BUILD_PYTHON%" validate_dist_exe.py
+  echo [build] Next: "%APS_BUILD_PYTHON%" validate_dist_exe.py "dist\排产系统\排产系统.exe"
 ) else (
   echo [build] FAIL ^(exit=%RC%^)
 )

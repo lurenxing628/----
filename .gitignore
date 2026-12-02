@@ -59,10 +59,9 @@ vendor/**
 !vendor/wheels/
 !vendor/wheels/*.whl
 
-# Local tools / installer outputs (large binaries)
+# Local browser tools (large binaries)
 tools/Chrome.109.0.5414.120.x64/
 tools/Chrome.109.0.5414.120.x64_Portable.7z
-installer/output/
 
 # 复杂 Excel 用例验收证据:保留可读报告和汇总 JSON,忽略每次运行产生的大量明细。
 evidence/ComplexExcelCases/**

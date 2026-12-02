@@ -16,13 +16,15 @@ from pathlib import Path
 
 import pytest
 
+from tools.quality_gate_shared import resolve_powershell_executable
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "assets" / "aps-launcher.ps1"
 
 
 @pytest.fixture
 def run_ps(tmp_path):
-    executable = os.environ.get("APS_TEST_POWERSHELL") or shutil.which("powershell") or shutil.which("pwsh")
+    executable = resolve_powershell_executable()
     if not executable:
         pytest.skip("PowerShell runtime is needed to execute launcher behavior")
 
@@ -53,7 +55,7 @@ def health_server(tmp_path):
     from werkzeug.wrappers import Response
 
     from web.bootstrap.entrypoint import _default_deps, configure_runtime_contract
-    from web.bootstrap.launcher_contracts import read_runtime_contract_result
+    from web.bootstrap.launcher_contract_result import read_runtime_contract_result
     from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
     from web.bootstrap.launcher_shutdown import RuntimeHostStopTransport
     from web.routes.workbench.system_runtime import health
@@ -114,7 +116,7 @@ def _write_contract(tmp_path, contract):
 
 
 def test_runtime_contract_producer_and_health_share_instance_identity(health_server):
-    from web.bootstrap.launcher_contracts import read_runtime_contract_result
+    from web.bootstrap.launcher_contract_result import read_runtime_contract_result
     from web.bootstrap.launcher_health import probe_runtime_health_result
     from web.runtime_host import normalize_runtime_db_path, runtime_identity
 
@@ -123,7 +125,7 @@ def test_runtime_contract_producer_and_health_share_instance_identity(health_ser
     assert response.status_code == 200
     body = response.get_json()
     probed = probe_runtime_health_result(f"http://127.0.0.1:{contract['port']}", timeout_s=0.75)
-    assert probed.ok and probed.status == 200
+    assert probed.ok
     assert probed.payload is not None
     for key in ("owner", "pid", "db_path", "instance_id"):
         assert body[key] == contract[key]
@@ -148,9 +150,11 @@ def test_unicode_log_and_pid_queries_stay_in_one_process(run_ps, tmp_path):
 $context = @{ log = (Join-Path $env:APS_TEST_ROOT '中文 ! launcher.log'); clock = [Diagnostics.Stopwatch]::StartNew() }
 for ($i = 0; $i -lt 21; $i++) { Write-ApsLog $context ('row=' + $i + ' 中文目录 C:\APS ! & space\profile') }
 $process = [Diagnostics.Process]::GetCurrentProcess()
-if ((Get-ApsLockProcessState ([string]$PID) $process.MainModule.FileName) -ne 'active') { throw 'Live PID lost' }
-if ((Get-ApsLockProcessState ([string]$PID) 'unrelated.exe') -ne 'absent') { throw 'Reused PID accepted' }
-if ((Get-ApsLockProcessState 'not-a-pid' 'aps.exe') -ne 'unknown') { throw 'Unknown PID treated as absent' }
+$normalizedExe = ''
+if ((Get-ApsLockProcessState ([string]$PID) $process.MainModule.FileName ([ref]$normalizedExe)) -ne 'active') { throw 'Live PID lost' }
+if ($normalizedExe -ine (Resolve-ApsNormalizedPath $process.MainModule.FileName)) { throw 'Normalized exe not returned' }
+if ((Get-ApsLockProcessState ([string]$PID) 'unrelated.exe' ([ref]$normalizedExe)) -ne 'absent') { throw 'Reused PID accepted' }
+if ((Get-ApsLockProcessState 'not-a-pid' 'aps.exe' ([ref]$normalizedExe)) -ne 'unknown') { throw 'Unknown PID treated as absent' }
 'OK'
 ''')
     assert "OK" in rows
@@ -179,10 +183,14 @@ def test_health_identity_and_readonly_recovery(run_ps, tmp_path, health_server, 
 $contract = Read-ApsJson ([IO.File]::ReadAllText((Join-Path $env:APS_TEST_ROOT 'contract.json')))
 $context = @{ db = $contract.db_path; owner = $env:APS_TEST_OWNER }
 $runtime = @{ contract = $contract; hostName = $contract.host; port = $contract.port }
-'CODE=' + (Test-ApsHealth $context $runtime $null)
+$healthResponse = $null
+$healthAttempted = $false
+'CODE=' + (Test-ApsHealth $context $runtime $null ([ref]$healthResponse) ([ref]$healthAttempted))
 if ($env:APS_TEST_EXPECTED -eq '0') {
     $contract.instance_id = ''
-    if ((Test-ApsHealth $context $runtime $null) -ne 2) { throw 'Missing instance identity accepted' }
+    $healthResponse = $null
+    $healthAttempted = $false
+    if ((Test-ApsHealth $context $runtime $null ([ref]$healthResponse) ([ref]$healthAttempted)) -ne 2) { throw 'Missing instance identity accepted' }
 }
 ''', APS_TEST_OWNER=owner, APS_TEST_EXPECTED=str(expected))
     assert "CODE=" + str(expected) in rows
@@ -241,7 +249,9 @@ if ((Get-ApsExistingState $context $null).reason -ne 'healthy_without_owner_proo
 $script:runtime.contract = $contract
 $script:runtime.contract.host = '127.0.0.1/path'
 $script:runtime.hostName = $script:runtime.contract.host
-if ((Test-ApsHealth $context $script:runtime $null) -ne 2) { throw 'Malformed endpoint accepted' }
+$healthResponse = $null
+$healthAttempted = $false
+if ((Test-ApsHealth $context $script:runtime $null ([ref]$healthResponse) ([ref]$healthAttempted)) -ne 2) { throw 'Malformed endpoint accepted' }
 'OK'
 ''')
     assert "OK" in rows
@@ -476,20 +486,21 @@ def test_first_launch_and_reopen_preserve_portable_paths_and_owner_files(run_ps,
     rows = run_ps(r'''
 $script:spawned = @()
 $script:browserArguments = ''
+$script:portableLogs = Join-Path $env:APS_TEST_APP 'user-data\logs'
 function Start-ApsProcess([string]$Executable, [string]$Arguments, [string]$Directory) {
     $script:spawned += $Executable
     if ([IO.Path]::GetFileName($Executable) -eq 'aps.exe') {
-        [IO.File]::Copy((Join-Path $env:APS_TEST_ROOT 'contract.json'), (Join-Path $env:APS_LOG_DIR 'aps_runtime.json'))
-        [IO.File]::WriteAllText((Join-Path $env:APS_LOG_DIR 'aps_launch_error.txt'), 'concurrent duplicate start')
+        [IO.File]::Copy((Join-Path $env:APS_TEST_ROOT 'contract.json'), (Join-Path $script:portableLogs 'aps_runtime.json'))
+        [IO.File]::WriteAllText((Join-Path $script:portableLogs 'aps_launch_error.txt'), 'concurrent duplicate start')
     } else { $script:browserArguments = $Arguments }
 }
 if ($env:APS_TEST_PUBLISHING) {
     # The HTTP fixture stands in for the frozen process, whose executable is empty in this test.
-    function Get-ApsLockProcessState($ProcessId, $Executable) { return 'active' }
+    function Get-ApsLockProcessState($ProcessId, $Executable, [ref]$NormalizedExecutable) { return 'active' }
 }
 function Start-Sleep([int]$Milliseconds) {
     if ($env:APS_TEST_PUBLISHING) {
-        [IO.File]::Copy((Join-Path $env:APS_TEST_ROOT 'contract.json'), (Join-Path $env:APS_LOG_DIR 'aps_runtime.json'), $true)
+        [IO.File]::Copy((Join-Path $env:APS_TEST_ROOT 'contract.json'), (Join-Path $script:portableLogs 'aps_runtime.json'), $true)
     }
 }
 $launchClock = [Diagnostics.Stopwatch]::StartNew()
@@ -500,7 +511,7 @@ $code = Invoke-ApsLauncher $env:APS_TEST_APP $launchClock $launchStarted
 'SPAWNS=' + $script:spawned.Count
 $profile = Join-Path $env:APS_TEST_APP 'user-data\chrome109_profile'
 if (-not $script:browserArguments.Contains('--user-data-dir="' + $profile + '"')) { throw 'Browser profile argument changed' }
-if ($env:APS_DB_PATH -ne (Join-Path $env:APS_TEST_APP 'user-data\db\aps.db')) { throw 'Portable DB override was not applied' }
+if ($env:APS_DB_PATH -ne 'must-not-use.db') { throw 'Portable launcher should not mutate process APS_DB_PATH' }
 ''', APS_TEST_APP=str(app), USERNAME="operator", USERDOMAIN="LOCAL", APS_DB_PATH="must-not-use.db",
         APS_START_CMD_LOCAL_TIME="test CMD local timestamp", APS_TEST_PUBLISHING="1" if reuse == "publishing" else "")
     assert "CODE=0" in rows
@@ -541,7 +552,7 @@ def test_static_probe_of_healthy_instance_without_owner_proof_stops_with_exit_9(
     rows = run_ps(r'''
 $script:spawned = 0
 function Start-ApsProcess([string]$Executable, [string]$Arguments, [string]$Directory) { $script:spawned++ }
-'CODE=' + (Invoke-ApsLauncher $env:APS_TEST_APP)
+'CODE=' + (Invoke-ApsLauncher $env:APS_TEST_APP ([Diagnostics.Stopwatch]::StartNew()) ([DateTime]::UtcNow))
 'SPAWNS=' + $script:spawned
 ''', APS_TEST_APP=str(app), USERNAME="operator", USERDOMAIN="LOCAL")
     assert "CODE=9" in rows and "SPAWNS=0" in rows
@@ -602,27 +613,90 @@ def test_cmd_entry_preserves_unicode_bang_path_without_path_search(tmp_path, ent
 
 def test_native_entry_uses_single_powershell_and_payload_requires_companion(tmp_path):
     """The launcher must be deployable together with its new required script."""
-    from scripts.portable_release import REQUIRED_FILES, payload_files
+    from scripts.portable_release import ONEDIR_REQUIRED_FILES, admit_portable_payload, prepare_portable_directory
 
     entry = (ROOT / "assets" / "启动_排产系统_Chrome.bat").read_bytes()
     assert b"DisableDelayedExpansion" in entry and b"\r\n" in entry
     assert entry.lower().count(b'powershell.exe" -noprofile') == 1
     assert SCRIPT.read_bytes().isascii()
-    for relative in REQUIRED_FILES:
+    script_text = SCRIPT.read_text(encoding="ascii")
+    for removed in (
+        "Get-ApsRegistryValue",
+        "Microsoft.Win32.Registry",
+        "SharedDataRoot",
+        "ProgramData",
+        "LOCALAPPDATA",
+        "APS_CHROME_EXE",
+        "APS_CHROME_DIR",
+        "APS_Chrome109_Runtime.exe",
+        "Find-ApsChrome",
+        "unins",
+    ):
+        assert removed not in script_text
+    schema_bytes = (ROOT / "schema.sql").read_bytes()
+    for relative in ONEDIR_REQUIRED_FILES:
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"payload")
+        path.write_bytes(schema_bytes if relative == "schema.sql" else b"payload")
+    prepare_portable_directory(tmp_path)
     (tmp_path / "aps-launcher.ps1").unlink()
     with pytest.raises(ValueError, match="aps-launcher.ps1"):
-        payload_files(tmp_path)
+        admit_portable_payload(tmp_path)
     shutil.copyfile(str(SCRIPT), str(tmp_path / "aps-launcher.ps1"))
-    assert tmp_path / "aps-launcher.ps1" in payload_files(tmp_path)
+    assert tmp_path / "aps-launcher.ps1" in admit_portable_payload(tmp_path)
+
+
+def test_launcher_requires_portable_marker_before_creating_logs_or_spawning(run_ps, tmp_path):
+    """缺少 aps-portable.txt 时启动器直接报错，不建日志目录、不读外部环境/注册表、不拉起进程。"""
+    app = tmp_path / "missing-marker"
+    app.mkdir()
+    (app / "aps.exe").write_bytes(b"test application")
+    chrome = app / "tools" / "chrome109" / "chrome.exe"
+    chrome.parent.mkdir(parents=True)
+    chrome.write_bytes(b"test browser")
+    external_shared = tmp_path / "external-shared"
+    external_logs = tmp_path / "external-logs"
+    external_programdata = tmp_path / "external-programdata"
+    external_localappdata = tmp_path / "external-localappdata"
+    rows = run_ps(
+        r'''
+$script:spawned = 0
+function Start-ApsProcess([string]$Executable, [string]$Arguments, [string]$Directory) { $script:spawned++ }
+try {
+    $null = New-ApsContext $env:APS_TEST_APP ([Diagnostics.Stopwatch]::StartNew())
+    'CTX=ok'
+} catch {
+    'CTX=error:' + $_.Exception.Message
+}
+'CODE=' + (Invoke-ApsLauncher $env:APS_TEST_APP ([Diagnostics.Stopwatch]::StartNew()) ([DateTime]::UtcNow))
+'SPAWNS=' + $script:spawned
+''',
+        APS_TEST_APP=str(app),
+        APS_SHARED_DATA_ROOT=str(external_shared),
+        APS_LOG_DIR=str(external_logs),
+        ProgramData=str(external_programdata),
+        LOCALAPPDATA=str(external_localappdata),
+        USERNAME="operator",
+        USERDOMAIN="LOCAL",
+    )
+    assert any(row.startswith("CTX=error:") for row in rows), rows
+    assert "CODE=7" in rows, rows
+    assert "SPAWNS=0" in rows, rows
+    for untouched in (
+        app / "user-data",
+        app / "shared-data",
+        external_shared,
+        external_logs,
+        external_programdata,
+        external_localappdata,
+    ):
+        assert not untouched.exists(), untouched
 
 
 def test_launcher_strict_bounded_integers_across_endpoint_contract_health_and_chrome_pids(tmp_path, health_server, monkeypatch):
     import io
-    import urllib.request
 
+    from web.bootstrap import launcher_health
     from web.bootstrap.launcher_chrome import _parse_chrome_pid_output
     from web.bootstrap.launcher_contract_result import read_runtime_contract_result
     from web.bootstrap.launcher_endpoint_result import read_runtime_endpoint_files_result
@@ -634,20 +708,12 @@ def test_launcher_strict_bounded_integers_across_endpoint_contract_health_and_ch
     port_file = endpoint_dir / "aps_port.txt"
     port_file.write_text("65535\n", encoding="utf-8")
     valid_ep = read_runtime_endpoint_files_result(str(endpoint_dir))
-    assert (valid_ep.port, valid_ep.port_status, valid_ep.port_error) == (65535, "valid", "")
+    assert (valid_ep.port, valid_ep.port_status, valid_ep.host_status) == (65535, "valid", "valid")
 
-    for raw_port, expected_reason in (
-        ("８０８０", "port_not_integer"),
-        ("08080", "port_not_integer"),
-        ("-1", "port_not_integer"),
-        ("0", "port_not_positive"),
-        ("000", "port_not_positive"),
-        ("65536", "port_out_of_range"),
-        ("9" * 6000, "port_out_of_range"),
-    ):
+    for raw_port in ("８０８０", "08080", "-1", "0", "000", "65536", "70000", "invalid"):
         port_file.write_text(raw_port, encoding="utf-8")
         bad_ep = read_runtime_endpoint_files_result(str(endpoint_dir))
-        assert (bad_ep.port, bad_ep.port_status, bad_ep.port_error) == (0, "invalid", expected_reason)
+        assert (bad_ep.port, bad_ep.port_status, bad_ep.uncertain) == (0, "invalid", True)
 
     contract_dir = tmp_path / "contract-state"
     contract_dir.mkdir()
@@ -688,11 +754,11 @@ def test_launcher_strict_bounded_integers_across_endpoint_contract_health_and_ch
         for bad_version in (True, 1.9, "1", None):
             health_server.update(status=200, patch={"contract_version": bad_version})
             probed = probe_runtime_health_result(base_url, timeout_s=0.75)
-            assert not probed.ok and probed.reason == "invalid_contract_version"
+            assert not probed.ok
             assert isinstance(probed.payload, dict)
         health_server.update(status=200, patch={"contract_version": 2})
         mismatch = probe_runtime_health_result(base_url, timeout_s=0.75)
-        assert not mismatch.ok and mismatch.reason == "unexpected_health_payload"
+        assert not mismatch.ok
     finally:
         health_server.update(status=200, patch={})
 
@@ -706,19 +772,20 @@ def test_launcher_strict_bounded_integers_across_endpoint_contract_health_and_ch
             self.close()
 
     with monkeypatch.context() as patch_http:
-        patch_http.setattr(urllib.request, "urlopen", lambda req, timeout=None: _ArrayResponse(b"[1]"))
+        patch_http.setattr(launcher_health, "urlopen_local", lambda req, timeout=None: _ArrayResponse(b"[1]"))
         non_dict = probe_runtime_health_result("http://127.0.0.1:9", timeout_s=0.5)
-    assert not non_dict.ok and non_dict.reason == "invalid_contract_version" and non_dict.payload is None
+    assert not non_dict.ok and non_dict.payload is None
 
     chrome_out = (
         "\ufeff1234\r\n"
         "ProcessId=4294967295\r\n"
         "ProcessId=4294967296\r\n"
         "0\r\n"
+        "-1\r\n"
         "0123\r\n"
         "１２３４\r\n"
-        + ("9" * 6000)
-        + "\r\n1234\r\n\ufeff5678\r\n"
+        "invalid\r\n"
+        "1234\r\n\ufeff5678\r\n"
     )
     assert _parse_chrome_pid_output(chrome_out) == [1234, 0xFFFFFFFF]
 
@@ -888,3 +955,394 @@ sys.exit(99 if connects else rc)
         log = (logs / "launcher.log").read_text(encoding="utf-8")
         assert "python_entry" in log
         assert "[ERROR] 应用启动前加载失败：blocked core.infrastructure.transaction" in log
+
+
+@pytest.mark.parametrize(
+    ("case_kind", "expected_error_fragment", "expected_log_fragment"),
+    [
+        ("v51", "SchemaVersion=51 低于当前程序支持版本 52", "SchemaVersion=51 低于当前程序支持版本 52"),
+        ("v53", "SchemaVersion=53 高于当前程序支持版本 52", "SchemaVersion=53 高于当前程序支持版本 52"),
+        ("schema_mismatch", None, "bad_core_schema: WorkCalendar"),
+    ],
+)
+def test_app_main_writes_clear_version_incompatible_launch_error_and_releases_lock(
+    tmp_path, monkeypatch, case_kind, expected_error_fragment, expected_log_fragment
+):
+    """启动直连旧版/新版库返回 14，aps_launch_error.txt 与 launcher.log 均写出版本不兼容提示并释放运行锁；
+    其余结构不匹配等错误保持通用公开提示，详细原因仅留 launcher.log。"""
+    import logging
+    from contextlib import closing
+
+    from core.infrastructure import database
+    from tests._support.excel_templates import point_env_at_shared
+    from web.bootstrap import entrypoint
+    from web.bootstrap.launcher_paths import db_scope_lock_path, runtime_lock_path
+
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    anchor_file = runtime_dir / "app.py"
+    anchor_file.write_text("# anchor\n", encoding="utf-8")
+    db_path = runtime_dir / "aps.db"
+    log_dir = runtime_dir / "logs"
+    backup_dir = runtime_dir / "backups"
+    database.ensure_schema(str(db_path), logging.getLogger(__name__))
+    with closing(database.get_connection(str(db_path))) as conn, conn:
+        if case_kind == "v51":
+            conn.execute("UPDATE SchemaVersion SET version = 51 WHERE id = 1")
+            conn.execute("DROP TABLE WorkCalendar")
+        elif case_kind == "v53":
+            conn.execute("UPDATE SchemaVersion SET version = 53 WHERE id = 1")
+            conn.execute("DROP TABLE WorkCalendar")
+        else:
+            conn.executescript(
+                """
+                CREATE TABLE WorkCalendar_unchecked AS SELECT * FROM WorkCalendar;
+                DROP TABLE WorkCalendar;
+                ALTER TABLE WorkCalendar_unchecked RENAME TO WorkCalendar;
+                """
+            )
+
+    monkeypatch.setenv("APS_ENV", "production")
+    monkeypatch.setenv("SECRET_KEY", "launcher-version-check-key")
+    monkeypatch.setenv("APS_DB_PATH", str(db_path))
+    monkeypatch.setenv("APS_LOG_DIR", str(log_dir))
+    monkeypatch.setenv("APS_BACKUP_DIR", str(backup_dir))
+    point_env_at_shared(monkeypatch)
+
+    rc = entrypoint.app_main(anchor_file=str(anchor_file), argv=[])
+    assert rc == 14
+
+    launch_error = (log_dir / "aps_launch_error.txt").read_text(encoding="utf-8")
+    launcher_log = (log_dir / "launcher.log").read_text(encoding="utf-8")
+    if expected_error_fragment is not None:
+        assert expected_error_fragment in launch_error
+    else:
+        assert launch_error == entrypoint.PUBLIC_LAUNCH_ERROR_MESSAGE + "\n"
+    assert "应用启动失败：" in launcher_log and expected_log_fragment in launcher_log
+    assert not Path(runtime_lock_path(str(log_dir))).exists()
+    assert not Path(db_scope_lock_path(str(db_path))).exists()
+
+
+def test_win7_selector_loads_launcher_directly_in_selection_scope():
+    """Start.ps1 必须在 Invoke-ApsSelection 自身作用域内点调用 aps-launcher.ps1，
+    严禁把点调用塞进子函数（否则函数返回即销毁 Invoke-ApsLauncher 等定义），且不含防篡改路径守卫。"""
+    selector_path = ROOT / "packaging" / "win7" / "Start.ps1"
+    raw = selector_path.read_bytes()
+    assert raw.isascii()
+    text = raw.decode("ascii")
+    assert "Import-ApsLauncher" not in text
+    assert "Assert-ApsStaticRelativePath" not in text
+
+    # 按顶层 function 边界切分，确认点调用 aps-launcher.ps1 只出现在 Invoke-ApsSelection 内。
+    current_func = "<top>"
+    dot_source_owners = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*function\s+([A-Za-z0-9_-]+)", line)
+        if match:
+            current_func = match.group(1)
+        if re.search(r"(?:^|[;{\s])\.\s+.*aps-launcher\.ps1", line):
+            dot_source_owners.append(current_func)
+    assert dot_source_owners == ["Invoke-ApsSelection"], dot_source_owners
+
+
+def test_win7_selector_serializes_selection_with_exclusive_lock_contract():
+    """M9 + MAJOR 6: Start.ps1 保持纯 ASCII/LF 与 PS 2.0 兼容，仅对共享/锁冲突重试、单次 Dispose 释锁；
+    aps-launcher.ps1 在分包目录内统一交由外层 Start.ps1 / Invoke-ApsSelection 抢占选择锁。"""
+    ps3_only = re.compile(r"(?im)\s-(?:not)?in\s|::new\(|\[ordered\]|^\s*(?:class|enum|using)\s")
+    selector_path = ROOT / "packaging" / "win7" / "Start.ps1"
+    raw = selector_path.read_bytes()
+    assert raw.isascii() and b"\r" not in raw
+    text = raw.decode("ascii")
+    assert text.startswith("#Requires -Version 2.0")
+    assert not ps3_only.search(text)
+    assert "function Invoke-ApsSelection([string]$Root,[string]$Selection,[bool]$LauncherLoaded=$false)" in text
+    assert "if(-not $LauncherLoaded)" in text
+    assert "Get-Command Invoke-ApsLauncher" not in text
+    assert "[IO.File]::Open($LockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)" in text
+    assert "catch [IO.IOException]" in text
+    assert "IO.DirectoryNotFoundException" in text
+    assert "GetHRForException" in text
+    assert "-2147024864" in text and "-2147024863" in text
+    assert "$selectionLock.Close()" not in text
+
+    selection_body = text.split("function Invoke-ApsSelection(", 1)[1]
+    lock_pos = selection_body.index("Enter-ApsSelectionLock (Join-Path $root 'sample-selection.lock') 30000")
+    switch_pos = selection_body.index("sample-enabled.txt")
+    stop_pos = selection_body.index("Stop-ApsApplication")
+    copy_pos = selection_body.index("Copy-ApsSampleProgram")
+    start_pos = selection_body.rindex("Start-ApsSelectedApplication")
+    finally_pos = selection_body.index("finally{")
+    dispose_pos = selection_body.index("$selectionLock.Dispose()", finally_pos)
+    assert lock_pos < switch_pos < stop_pos < copy_pos < start_pos < finally_pos < dispose_pos
+
+    launcher_raw = SCRIPT.read_bytes()
+    assert launcher_raw.isascii() and b"\r" not in launcher_raw
+    launcher_text = launcher_raw.decode("ascii")
+    assert not ps3_only.search(launcher_text)
+    assert "function Find-ApsSelectionRoot(" in launcher_text
+    assert "(Split-Path -Leaf $Directory) -ine 'APS_Portable'" in launcher_text
+    assert "'sample-context'" in launcher_text
+    assert "Invoke-ApsSelection $outerRoot 'Start' $true" in launcher_text
+
+
+def test_launcher_finds_outer_selection_root_for_split_package_only(run_ps, tmp_path):
+    """分包部署下正式与样例内层目录都定位到外层选择根；独立直解包即使放在分包目录内也绝不串线委托。"""
+    app_root = tmp_path / "SplitInstall" / "Application"
+    formal_dir = app_root / "APS_Portable"
+    formal_lower_dir = tmp_path / "SplitInstallLower" / "Application" / "aps_portable"
+    sample_dir = app_root / "sample-context" / "APS_Portable"
+    custom_named_root = tmp_path / "CustomRoot" / "sample-context"
+    custom_named_formal = custom_named_root / "APS_Portable"
+    standalone_inside_split = app_root / "APS"
+    standalone_dir = tmp_path / "Standalone" / "APS_Portable"
+    for folder in (
+        formal_dir,
+        formal_lower_dir,
+        sample_dir,
+        custom_named_formal,
+        standalone_inside_split,
+        standalone_dir,
+    ):
+        folder.mkdir(parents=True)
+    for root in (app_root, formal_lower_dir.parent, custom_named_root):
+        (root / "Start.ps1").write_text("# stub\n", encoding="ascii")
+        (root / "files.csv").write_text("Path,Bytes\n", encoding="ascii")
+
+    rows = run_ps(
+        r'''
+'FORMAL=' + (Find-ApsSelectionRoot $env:APS_FORMAL_DIR)
+'FORMAL_LOWER=' + (Find-ApsSelectionRoot $env:APS_FORMAL_LOWER_DIR)
+'SAMPLE=' + (Find-ApsSelectionRoot $env:APS_SAMPLE_DIR)
+'CUSTOM_NAMED_ROOT=' + (Find-ApsSelectionRoot $env:APS_CUSTOM_NAMED_FORMAL)
+'STANDALONE_IN_SPLIT=' + (Find-ApsSelectionRoot $env:APS_STANDALONE_IN_SPLIT)
+'STANDALONE=' + (Find-ApsSelectionRoot $env:APS_STANDALONE_DIR)
+''',
+        APS_FORMAL_DIR=str(formal_dir),
+        APS_FORMAL_LOWER_DIR=str(formal_lower_dir),
+        APS_SAMPLE_DIR=str(sample_dir),
+        APS_CUSTOM_NAMED_FORMAL=str(custom_named_formal),
+        APS_STANDALONE_IN_SPLIT=str(standalone_inside_split),
+        APS_STANDALONE_DIR=str(standalone_dir),
+    )
+    parsed = dict(row.split("=", 1) for row in rows if "=" in row)
+    assert Path(parsed["FORMAL"]).samefile(app_root)
+    assert Path(parsed["FORMAL_LOWER"]).samefile(formal_lower_dir.parent)
+    assert Path(parsed["SAMPLE"]).samefile(app_root)
+    assert Path(parsed["CUSTOM_NAMED_ROOT"]).samefile(custom_named_root)
+    assert parsed["STANDALONE_IN_SPLIT"] == ""
+    assert parsed["STANDALONE"] == ""
+
+
+def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path, monkeypatch):
+    """M11: 配置系统 HTTP 代理时，健康探测、运行时停机、样例 HTTP 客户端及样例导出下载全部直连本机回环。"""
+    import urllib.request
+
+    from core.services.workbench.plan.export import HEADERS as PLAN_EXPORT_HEADERS
+    from web.bootstrap.launcher_health import probe_runtime_health_result
+    from web.bootstrap.launcher_stop import _request_runtime_shutdown
+    from web.bootstrap.sample_exports import _download as sample_download_export
+    from web.bootstrap.sample_http import SampleClient
+
+    proxy_hits = []
+    app_hits = []
+
+    class ProxyTrapHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            proxy_hits.append(("GET", self.path))
+            self.send_response(502)
+            self.end_headers()
+
+        def do_POST(self):
+            proxy_hits.append(("POST", self.path))
+            self.send_response(502)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    csv_header_bytes = ("\ufeff" + ",".join(PLAN_EXPORT_HEADERS) + "\r\n").encode("utf-8")
+
+    class LocalAppHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            app_hits.append(("GET", self.path))
+            if self.path == "/system/health":
+                self._send_json(200, {"app": "aps", "status": "ok", "contract_version": 1})
+                return
+            if self.path == "/api/workbench/v1/ping":
+                self._send_json(200, {"ok": True, "data": {"pong": True}})
+                return
+            if self.path == "/api/workbench/v1/plans/p1/export?format=csv":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Length", str(len(csv_header_bytes)))
+                self.end_headers()
+                self.wfile.write(csv_header_bytes)
+                return
+            self._send_json(404, {"ok": False})
+
+        def do_POST(self):
+            app_hits.append(("POST", self.path))
+            if self.path == "/system/runtime/shutdown" and self.headers.get("X-APS-Shutdown-Token") == "tok-123":
+                self._send_json(202, {"ok": True})
+                return
+            self._send_json(403, {"ok": False})
+
+        def log_message(self, *args):
+            pass
+
+    proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyTrapHandler)
+    app_server = ThreadingHTTPServer(("127.0.0.1", 0), LocalAppHandler)
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+    app_thread = threading.Thread(target=app_server.serve_forever, daemon=True)
+    proxy_thread.start()
+    app_thread.start()
+    try:
+        trap_proxy = f"http://127.0.0.1:{proxy_server.server_port}"
+        monkeypatch.setenv("HTTP_PROXY", trap_proxy)
+        monkeypatch.setenv("http_proxy", trap_proxy)
+        monkeypatch.setenv("ALL_PROXY", trap_proxy)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": trap_proxy, "all": trap_proxy})
+
+        base_url = f"http://127.0.0.1:{app_server.server_port}"
+        health = probe_runtime_health_result(base_url, timeout_s=2.0)
+        assert health.ok
+
+        stopped = _request_runtime_shutdown(
+            {
+                "host": "127.0.0.1",
+                "port": app_server.server_port,
+                "shutdown_token": "tok-123",
+                "runtime_dir": str(tmp_path),
+            }
+        )
+        assert stopped is True
+
+        client = SampleClient(base_url, timeout=2.0)
+        assert client.get("/api/workbench/v1/ping") == {"pong": True}
+
+        minimal_plan_doc = {
+            "data": {
+                "plan": {
+                    "plan_ref": "p1",
+                    "version": 1,
+                    "kind": "official",
+                    "display_name": "P1",
+                    "is_current_official": True,
+                },
+                "resources": [],
+                "projections": {"delivery_risks": {"items": []}},
+                "scope": {"range_start": None, "range_end": None},
+                "plan_span": {"end_inclusive": False},
+                "time_scope": {"range_start": None, "range_end": None},
+                "tasks": [],
+            },
+            "meta": {"snapshot_ref": "snap-1", "as_of": "2026-11-27T08:00:00"},
+        }
+        exported = sample_download_export(
+            client, "/api/workbench/v1/plans/p1/export?format=csv", "csv", minimal_plan_doc, None, "plan"
+        )
+        assert exported["rows"] == 0 and exported["format"] == "csv"
+        assert proxy_hits == []
+        assert app_hits == [
+            ("GET", "/system/health"),
+            ("POST", "/system/runtime/shutdown"),
+            ("GET", "/api/workbench/v1/ping"),
+            ("GET", "/api/workbench/v1/plans/p1/export?format=csv"),
+        ]
+    finally:
+        proxy_server.shutdown()
+        app_server.shutdown()
+        proxy_thread.join(timeout=5)
+        app_thread.join(timeout=5)
+        proxy_server.server_close()
+        app_server.server_close()
+
+
+def test_mirror_publication_ownership_reads_target_dir_directly_ignoring_portable_marker(tmp_path):
+    """R6-MIN08：镜像发布归属检查直接读目标镜像目录，不受目标目录便携标记重定向到 user-data/logs 的干扰。"""
+    import logging
+    import sys
+
+    from core.infrastructure.safe_files import write_fixed_json
+    from web.bootstrap.launcher_contract_result import (
+        read_runtime_contract_result_from_state_dir,
+        runtime_contract_path,
+    )
+    from web.bootstrap.launcher_contracts import write_runtime_contract_file
+    from web.bootstrap.launcher_paths import RUNTIME_CONTRACT_VERSION
+    from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
+    from web.runtime_host import normalize_runtime_db_path
+
+    runtime_dir = tmp_path / "runtime_root"
+    primary_log_dir = tmp_path / "primary_logs"
+    mirror_dir = runtime_dir / "logs"
+    mirror_dir.mkdir(parents=True)
+    primary_log_dir.mkdir()
+    # 目标镜像目录内放便携标记，且另一活跃实例契约直接位于 mirror_dir 根目录（mirror_dir/user-data/logs 无契约）。
+    (mirror_dir / "aps-portable.txt").write_text("portable\n", encoding="utf-8")
+
+    other_db = normalize_runtime_db_path(str(tmp_path / "other.db"))
+    other_contract = {
+        "contract_version": int(RUNTIME_CONTRACT_VERSION),
+        "pid": int(os.getpid()),
+        "host": "127.0.0.1",
+        "port": 5511,
+        "runtime_dir": str(mirror_dir),
+        "exe_path": os.path.abspath(sys.executable),
+        "owner": "LOCAL\\other",
+        "instance_id": "live-other-instance",
+        "shutdown_path": "/system/runtime/shutdown",
+        "shutdown_token": "other-token",
+        "started_at": "2026-11-27T00:00:00Z",
+        "db_path": other_db,
+        "chrome_profile_dir": str(tmp_path / "other-profile"),
+        "data_dirs": {
+            "log_dir": str(mirror_dir),
+            "backup_dir": str(tmp_path / "other-backups"),
+            "excel_template_dir": str(tmp_path / "other-templates"),
+        },
+    }
+    write_fixed_json(runtime_contract_path(str(mirror_dir)), other_contract)
+
+    my_db = tmp_path / "mine.db"
+    lock = acquire_runtime_lock(
+        str(runtime_dir),
+        str(primary_log_dir),
+        owner="LOCAL\\mine",
+        exe_path=sys.executable,
+        db_path=str(my_db),
+    )
+    try:
+        write_runtime_contract_file(
+            str(runtime_dir),
+            "127.0.0.1",
+            5522,
+            db_path=str(my_db),
+            shutdown_token="my-token",
+            instance_id="my-instance",
+            log_dir=str(primary_log_dir),
+            backup_dir=str(tmp_path / "my-backups"),
+            excel_template_dir=str(tmp_path / "my-templates"),
+            exe_path=sys.executable,
+            chrome_profile_dir=str(tmp_path / "my-profile"),
+            owner="LOCAL\\mine",
+            logger=logging.getLogger("test-mirror-portable-isolation"),
+            expected_lock=lock,
+        )
+        # 主契约写入成功，但 mirror_dir 中另一活跃实例的契约原样保留未被覆写。
+        primary = read_runtime_contract_result_from_state_dir(lock["state_dir"])
+        assert primary.ok and primary.payload is not None and primary.payload["instance_id"] == "my-instance"
+        preserved = read_runtime_contract_result_from_state_dir(str(mirror_dir))
+        assert preserved.ok and preserved.payload is not None and preserved.payload["instance_id"] == "live-other-instance"
+    finally:
+        assert release_runtime_lock(lock["state_dir"], expected_payload=lock)

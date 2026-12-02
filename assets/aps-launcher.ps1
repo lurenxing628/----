@@ -40,88 +40,46 @@ function Write-ApsLog($Context, [string]$Message) {
     }
 }
 
-function Get-ApsRegistryValue([string]$Key, [string]$Name) {
-    $value = [Microsoft.Win32.Registry]::GetValue($Key, $Name, $null)
-    if ($null -eq $value) { return '' }
-    return ([string]$value).Replace('"', '')
-}
-
 function Resolve-ApsNormalizedPath([string]$Path) {
     # Lock, contract, health and context paths are compared case-insensitively in this one form.
     return [IO.Path]::GetFullPath($Path.Trim())
 }
 
+function Find-ApsExecutable([string]$Directory) {
+    $executables = @([IO.Directory]::GetFiles($Directory, '*.exe') | Where-Object {
+        [IO.Path]::GetExtension($_) -ieq '.exe' -and [IO.Path]::GetFileName($_) -ine 'chrome.exe'
+    })
+    if ($executables.Count -gt 1) {
+        throw ('Multiple APS executables found: ' + $Directory)
+    }
+    if ($executables.Count -eq 1) { return (Resolve-ApsNormalizedPath $executables[0]) }
+    return ''
+}
+
 function New-ApsContext([string]$Directory, [Diagnostics.Stopwatch]$Clock) {
-    if ($null -eq $Clock) { $Clock = [Diagnostics.Stopwatch]::StartNew() }
     $directory = [IO.Path]::GetFullPath($Directory)
     [IO.Directory]::SetCurrentDirectory($directory)
-    $portable = [IO.File]::Exists((Join-Path $directory 'aps-portable.txt'))
-    $data = $env:APS_SHARED_DATA_ROOT
-    if ($data) { $data = $data.Replace('"', '') }
-    if ($portable) { $data = Join-Path $directory 'user-data' }
-    elseif (-not $data) { $data = Get-ApsRegistryValue 'HKEY_LOCAL_MACHINE\SOFTWARE\APS' 'SharedDataRoot' }
-    if (-not $data) {
-        if ($env:ProgramData) { $data = Join-Path $env:ProgramData 'APS\shared-data' }
-        else { $data = Join-Path $directory 'shared-data' }
+    if (-not [IO.File]::Exists((Join-Path $directory 'aps-portable.txt'))) {
+        throw 'Portable marker aps-portable.txt is missing. Extract the complete portable package.'
     }
-    $paths = @{ APS_SHARED_DATA_ROOT = $data; APS_DB_PATH = (Join-Path $data 'db\aps.db');
-        APS_LOG_DIR = (Join-Path $data 'logs'); APS_BACKUP_DIR = (Join-Path $data 'backups');
-        APS_EXCEL_TEMPLATE_DIR = (Join-Path $data 'templates_excel') }
-    foreach ($name in $paths.Keys) {
-        if ($portable -or -not [Environment]::GetEnvironmentVariable($name)) {
-            [Environment]::SetEnvironmentVariable($name, $paths[$name])
-        }
-    }
-    [void][IO.Directory]::CreateDirectory($env:APS_LOG_DIR)
+    $exe = Find-ApsExecutable $directory
+    $data = Join-Path $directory 'user-data'
+    $db = Resolve-ApsNormalizedPath (Join-Path $data 'db\aps.db')
+    $logDir = Join-Path $data 'logs'
+    [void][IO.Directory]::CreateDirectory($logDir)
     $owner = $env:USERNAME
     $domain = $env:USERDOMAIN
     if (-not $domain) { $domain = $env:COMPUTERNAME }
     if ($domain -and $domain -ine $owner) { $owner = $domain + '\' + $owner }
-    $executables = @([IO.Directory]::GetFiles($directory, '*.exe') | Sort-Object | Where-Object {
-        [IO.Path]::GetFileName($_) -notmatch '^(unins.*|chrome)\.exe$'
-    })
-    $exe = ''
-    if ($executables.Count) { $exe = Resolve-ApsNormalizedPath $executables[0] }
-    $profile = Join-Path $directory 'chrome109_profile'
-    if ($env:LOCALAPPDATA) { $profile = Join-Path $env:LOCALAPPDATA 'APS\Chrome109Profile' }
-    if ($portable) { $profile = Join-Path $data 'chrome109_profile' }
-    return @{ directory = $directory; portable = $portable; exe = $exe; owner = $owner;
-        db = (Resolve-ApsNormalizedPath $env:APS_DB_PATH); profile = $profile;
-        log = (Join-Path $env:APS_LOG_DIR 'launcher.log'); clock = $Clock;
-        lock = (Join-Path $env:APS_LOG_DIR 'aps_runtime.lock');
-        contract = (Join-Path $env:APS_LOG_DIR 'aps_runtime.json');
-        hostFile = (Join-Path $env:APS_LOG_DIR 'aps_host.txt');
-        portFile = (Join-Path $env:APS_LOG_DIR 'aps_port.txt');
-        errorFile = (Join-Path $env:APS_LOG_DIR 'aps_launch_error.txt') }
-}
-
-function Find-ApsChrome($Context) {
-    if ($Context.portable) {
-        $path = Join-Path $Context.directory 'tools\chrome109\chrome.exe'
-        if (-not [IO.File]::Exists($path)) { throw 'Portable browser is missing. Extract the complete portable ZIP again.' }
-        return $path
-    }
-    if ($env:APS_CHROME_EXE) {
-        $path = $env:APS_CHROME_EXE.Replace('"', '')
-        if (-not [IO.File]::Exists($path)) { throw 'APS_CHROME_EXE is invalid.' }
-        return $path
-    }
-    $directories = @($env:APS_CHROME_DIR,
-        (Get-ApsRegistryValue 'HKEY_LOCAL_MACHINE\SOFTWARE\APS' 'ChromeDir'),
-        (Get-ApsRegistryValue 'HKEY_CURRENT_USER\Environment' 'APS_CHROME_DIR'))
-    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
-        if ($base) { $directories += Join-Path $base 'APS\Chrome109' }
-    }
-    if (-not $env:LOCALAPPDATA) { $directories += Join-Path $Context.directory 'chrome109_runtime' }
-    $directories += Join-Path $Context.directory 'tools\chrome109'
-    foreach ($directory in $directories) {
-        if (-not $directory) { continue }
-        foreach ($relative in @('chrome.exe', 'App\chrome.exe')) {
-            $path = Join-Path $directory.Replace('"', '') $relative
-            if ([IO.File]::Exists($path)) { return $path }
-        }
-    }
-    throw 'Chrome runtime not found. Install APS_Chrome109_Runtime.exe or set APS_CHROME_EXE.'
+    $profile = Join-Path $data 'chrome109_profile'
+    return @{ directory = $directory; exe = $exe; owner = $owner;
+        db = $db; profile = $profile;
+        log = (Join-Path $logDir 'launcher.log'); clock = $Clock;
+        lock = (Join-Path $logDir 'aps_runtime.lock');
+        contract = (Join-Path $logDir 'aps_runtime.json');
+        hostFile = (Join-Path $logDir 'aps_host.txt');
+        portFile = (Join-Path $logDir 'aps_port.txt');
+        errorFile = (Join-Path $logDir 'aps_launch_error.txt') }
 }
 
 function Read-ApsStateText([string]$Path) {
@@ -192,8 +150,13 @@ function Test-ApsActiveLock($Context, $Runtime) {
     return $null
 }
 
-function Get-ApsLockProcessState([string]$ProcessId, [string]$Executable, [ref]$NormalizedExecutable) {
-    # An active verdict hands back the normalized executable path; [ref] stays without a default.
+function Get-ApsLockProcessState {
+    param(
+        [string]$ProcessId,
+        [string]$Executable,
+        [Parameter(Mandatory = $true)][ref]$NormalizedExecutable
+    )
+    # An active verdict hands back the normalized executable path.
     $number = 0
     if (-not [int]::TryParse($ProcessId, [ref]$number) -or $number -le 0) { return 'unknown' }
     try { $process = [Diagnostics.Process]::GetProcessById($number) }
@@ -206,7 +169,7 @@ function Get-ApsLockProcessState([string]$ProcessId, [string]$Executable, [ref]$
         if (-not $actual) { return 'unknown' }
         $normalized = Resolve-ApsNormalizedPath $Executable
         if ((Resolve-ApsNormalizedPath $actual) -ine $normalized) { return 'absent' }
-        if ($null -ne $NormalizedExecutable) { $NormalizedExecutable.Value = $normalized }
+        $NormalizedExecutable.Value = $normalized
         return 'active'
     } catch { return 'unknown' }
     finally { $process.Dispose() }
@@ -267,7 +230,6 @@ function Test-ApsHealthPayload($Response) {
 
 function Test-ApsHealth($Context, $Runtime, $Budget, [ref]$HealthResponse, [ref]$HealthAttempted) {
     # Codes match the former launcher: 0 ready, 1 pending, 2 invalid, 3 recovery, 4 other owner.
-    # [ref] parameters stay without defaults: PowerShell rejects a $null default when the caller omits them.
     $contract = $Runtime.contract
     if ($null -eq $contract) { return 1 }
     $contractPid = 0L; $port = 0; $version = 0
@@ -282,12 +244,12 @@ function Test-ApsHealth($Context, $Runtime, $Budget, [ref]$HealthResponse, [ref]
         $Runtime.hostName -ine $hostName -or $Runtime.port -ne $port) { return 2 }
     try { $database = Resolve-ApsNormalizedPath $database } catch { return 2 }
     if ($database -ine $Context.db) { return 2 }
-    $response = if ($null -ne $HealthResponse) { $HealthResponse.Value } else { $null }
+    $response = $HealthResponse.Value
     if ($null -eq $response) {
-        if ($null -ne $HealthAttempted) { $HealthAttempted.Value = $true }
+        $HealthAttempted.Value = $true
         try {
             $response = Read-ApsHealth $Runtime $Budget
-            if ($null -ne $HealthResponse) { $HealthResponse.Value = $response }
+            $HealthResponse.Value = $response
         }
         catch [ArgumentException] { return 2 }
         catch { return 1 }
@@ -352,7 +314,7 @@ function Get-ApsExistingState($Context, $Budget) {
     $lockState = Test-ApsActiveLock $Context $refreshed
     if ($null -ne $lockState) { return $lockState }
     if ($refreshed.hostName -ine $runtime.hostName -or $refreshed.port -ne $runtime.port) { return $state }
-    $code = Test-ApsHealth $Context $refreshed $Budget ([ref]$healthResponse)
+    $code = Test-ApsHealth $Context $refreshed $Budget ([ref]$healthResponse) ([ref]$healthAttempted)
     return Get-ApsSnapshotState $refreshed $code $healthResponse
 }
 
@@ -396,10 +358,9 @@ function Wait-ApsReady($Context, $IgnoredErrorTime, [int]$TimeoutMs = 45000, $Sp
 
 function Start-ApsProcess([string]$Executable, [string]$Arguments, [string]$Directory, [ref]$ProcessOut) {
     $info = New-Object Diagnostics.ProcessStartInfo
-    $info.FileName = [IO.Path]::GetFullPath($Executable)
+    $info.FileName = $Executable
     $info.Arguments = $Arguments
-    if ($Directory) { $info.WorkingDirectory = [IO.Path]::GetFullPath($Directory) }
-    else { $info.WorkingDirectory = [IO.Directory]::GetCurrentDirectory() }
+    $info.WorkingDirectory = $Directory
     $info.UseShellExecute = $false
     $process = [Diagnostics.Process]::Start($info)
     # The caller that asks for the handle owns its disposal; nothing is written to the pipeline.
@@ -408,9 +369,7 @@ function Start-ApsProcess([string]$Executable, [string]$Arguments, [string]$Dire
 }
 
 function Invoke-ApsLauncher([string]$Directory, [Diagnostics.Stopwatch]$LaunchClock,
-    [DateTime]$PowerShellStartedUtc = [DateTime]::MinValue) {
-    if ($null -eq $LaunchClock) { $LaunchClock = [Diagnostics.Stopwatch]::StartNew() }
-    if ($PowerShellStartedUtc -eq [DateTime]::MinValue) { $PowerShellStartedUtc = [DateTime]::UtcNow }
+    [DateTime]$PowerShellStartedUtc) {
     $invokedMs = $LaunchClock.ElapsedMilliseconds
     $context = $null
     try {
@@ -426,11 +385,11 @@ function Invoke-ApsLauncher([string]$Directory, [Diagnostics.Stopwatch]$LaunchCl
         }
         Write-ApsLog $context 'chrome_find_begin'
         $phaseMs = $context.clock.ElapsedMilliseconds
-        try { $chrome = Find-ApsChrome $context }
-        catch {
-            Write-ApsLog $context $_.Exception.Message
-            Write-Host ('[launcher] ' + $_.Exception.Message)
-            if (-not $context.portable -and $env:APS_CHROME_EXE) { return 4 }
+        $chrome = Join-Path $context.directory 'tools\chrome109\chrome.exe'
+        if (-not [IO.File]::Exists($chrome)) {
+            $message = 'Portable browser is missing. Extract the complete portable package.'
+            Write-ApsLog $context $message
+            Write-Host ('[launcher] ' + $message)
             return 2
         }
         Write-ApsLog $context ('app_exe="' + $context.exe + '" chrome_exe="' + $chrome +
@@ -510,6 +469,31 @@ function Invoke-ApsLauncher([string]$Directory, [Diagnostics.Stopwatch]$LaunchCl
     }
 }
 
+function Find-ApsSelectionRoot([string]$Directory) {
+    if (-not $Directory -or ((Split-Path -Leaf $Directory) -ine 'APS_Portable')) { return '' }
+    $parent = Split-Path -Parent $Directory
+    if (-not $parent) { return '' }
+    if ([IO.File]::Exists((Join-Path $parent 'Start.ps1')) -and
+        [IO.File]::Exists((Join-Path $parent 'files.csv'))) {
+        return $parent
+    }
+    if ([IO.Path]::GetFileName($parent) -ieq 'sample-context') {
+        $grandParent = Split-Path -Parent $parent
+        if ($grandParent -and
+            [IO.File]::Exists((Join-Path $grandParent 'Start.ps1')) -and
+            [IO.File]::Exists((Join-Path $grandParent 'files.csv'))) {
+            return $grandParent
+        }
+    }
+    return ''
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
-    exit (Invoke-ApsLauncher (Split-Path -Parent $MyInvocation.MyCommand.Path) $script:ApsScriptClock $script:ApsScriptStartedUtc)
+    $launcherDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $outerRoot = Find-ApsSelectionRoot $launcherDir
+    if ($outerRoot) {
+        . (Join-Path $outerRoot 'Start.ps1')
+        exit (Invoke-ApsSelection $outerRoot 'Start' $true)
+    }
+    exit (Invoke-ApsLauncher $launcherDir $script:ApsScriptClock $script:ApsScriptStartedUtc)
 }

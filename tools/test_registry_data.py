@@ -151,7 +151,7 @@ _WORKBENCH_TESTS = (
 _RUNTIME_TESTS = (
     *QUALITY_GATE_STARTUP_REGRESSION_ARGS,
     'tests/app_runtime/test_codex_hook_authorization.py',
-    'tests/app_runtime/test_win7_installer_contracts.py',
+    'tests/app_runtime/test_win7_portable_build_contracts.py',
     'tests/web_pages/test_system_health_route.py',
     'tests/web_pages/test_system_runtime_logs_page.py',
 )
@@ -292,11 +292,9 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             'web/**/*.py',
             'desktop/**/*.py',
             'assets/**/*',
-            'installer/**/*',
             'packaging/win7/**/*',
             'build_win7*.bat',
             'setup_win7_build.bat',
-            'stage_chrome109_to_dist.bat',
             'validate_dist_exe.py',
             'templates/**/*.html',
             'static/**/*',

@@ -11,11 +11,9 @@ function Get-ApsApplicationPath([string]$Root,[bool]$Sample){
 }
 
 function Get-ApsProgram([string]$Directory){
- $executables=@([IO.Directory]::GetFiles($Directory,'*.exe')|Sort-Object|Where-Object {
-  [IO.Path]::GetFileName($_) -notmatch '^(unins.*|chrome)\.exe$'
- })
- if($executables.Count -eq 0){throw ('APS executable is missing: '+$Directory)}
- return $executables[0]
+ $exe=Find-ApsExecutable $Directory
+ if(-not $exe){throw ('APS executable is missing: '+$Directory)}
+ return $exe
 }
 
 function Invoke-ApsProgram([string]$Directory,[string]$Arguments){
@@ -31,17 +29,11 @@ function Invoke-ApsProgram([string]$Directory,[string]$Arguments){
 }
 
 function Stop-ApsApplication([string]$Directory){
+ if(-not [IO.File]::Exists((Join-Path $Directory 'aps-portable.txt'))){
+  throw ('Portable marker aps-portable.txt is missing: '+$Directory)
+ }
  $code=Invoke-ApsProgram $Directory ('--runtime-stop "'+$Directory+'" --stop-aps-chrome')
  if($code -ne 0){throw ('APS could not stop normally. The selected context was not changed. Exit code: '+$code)}
-}
-
-function Get-ApsStaticFile([string]$Parent,[string]$Relative){
- $parts=$Relative -split '[/\\]'
- if(-not $Relative -or [IO.Path]::IsPathRooted($Relative) -or $Relative.Contains(':') -or
-  $parts -contains '..' -or $parts -contains '.' -or $parts[0] -ieq 'user-data'){
-  throw ('The program file list contains a non-program path: '+$Relative)
- }
- return [IO.Path]::GetFullPath((Join-Path $Parent $Relative))
 }
 
 function Copy-ApsSampleProgram([string]$Root){
@@ -50,8 +42,8 @@ function Copy-ApsSampleProgram([string]$Root){
  $rows=@([IO.File]::ReadAllText((Join-Path $Root 'files.csv'),[Text.Encoding]::UTF8)|ConvertFrom-Csv)
  if($rows.Count -eq 0){throw 'The program file list is empty.'}
  foreach($row in $rows){
-  $original=Get-ApsStaticFile $source $row.Path
-  $target=Get-ApsStaticFile $sample $row.Path
+  $original=[IO.Path]::GetFullPath((Join-Path $source $row.Path))
+  $target=[IO.Path]::GetFullPath((Join-Path $sample $row.Path))
   [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
   if(-not [IO.File]::Exists($target)){[IO.File]::Copy($original,$target,$false)}
  }
@@ -62,19 +54,12 @@ function Copy-ApsSampleProgram([string]$Root){
 function Read-ApsSampleState([string]$Directory){
  $report=Join-Path $Directory 'user-data\sample-acceptance.json'
  if(-not [IO.File]::Exists($report)){return ''}
- $reader=Join-Path $Directory 'aps-launcher.ps1'
- . $reader
  try{
   $result=Read-ApsJson ([IO.File]::ReadAllText($report,[Text.Encoding]::UTF8))
   $state=[string](Get-ApsValue $result 'state')
   if(-not $state){throw 'The sample result has no state.'}
   return $state
  }catch{throw ('Sample result could not be read. Keep the report and use SampleOff.cmd to return: '+$report)}
-}
-
-function Start-ApsApplication([string]$Directory){
- . (Join-Path $Directory 'aps-launcher.ps1')
- return (Invoke-ApsLauncher $Directory $script:ApsSelectionClock $script:ApsSelectionStartedUtc)
 }
 
 function Start-ApsSelectedApplication([string]$Directory,[bool]$Sample){
@@ -86,7 +71,7 @@ function Start-ApsSelectedApplication([string]$Directory,[bool]$Sample){
     (Join-Path $Directory 'user-data\sample-acceptance.json')+'. Use SampleOff.cmd to return to your original data.')
   }
  }
- $code=Start-ApsApplication $Directory
+ $code=Invoke-ApsLauncher $Directory $script:ApsSelectionClock $script:ApsSelectionStartedUtc
  if($code -ne 0){return $code}
  if($Sample -and $state -ne 'complete'){
   Write-Host 'Creating and scheduling the independent complex sample. Please wait...'
@@ -100,9 +85,38 @@ function Start-ApsSelectedApplication([string]$Directory,[bool]$Sample){
  return 0
 }
 
-function Invoke-ApsSelection([string]$Root,[string]$Selection){
+function Enter-ApsSelectionLock([string]$LockPath,[int]$TimeoutMs){
+ $wait=[Diagnostics.Stopwatch]::StartNew()
+ while($true){
+  try{
+   return [IO.File]::Open($LockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+  }catch [IO.IOException]{
+   $ex=$_.Exception
+   if($ex -is [IO.DirectoryNotFoundException] -or $ex -is [IO.DriveNotFoundException] -or
+      $ex -is [IO.FileNotFoundException] -or $ex -is [IO.PathTooLongException]){throw}
+   $hr=[Runtime.InteropServices.Marshal]::GetHRForException($ex)
+   if([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT){
+    if($hr -ne -2147024864 -and $hr -ne -2147024863){throw}
+   }elseif(-not [IO.File]::Exists($LockPath)){
+    throw
+   }
+   if($wait.ElapsedMilliseconds -ge $TimeoutMs){
+    throw ('Another APS start or sample switch is still in progress. Wait and try again. Lock: '+$LockPath)
+   }
+   Start-Sleep -Milliseconds 200
+  }
+ }
+}
+
+function Invoke-ApsSelection([string]$Root,[string]$Selection,[bool]$LauncherLoaded=$false){
+ $selectionLock=$null
  try{
   $root=[IO.Path]::GetFullPath($Root)
+  $selectionLock=Enter-ApsSelectionLock (Join-Path $root 'sample-selection.lock') 30000
+  $formal=Get-ApsApplicationPath $root $false
+  if(-not $LauncherLoaded){
+   . (Join-Path $formal 'aps-launcher.ps1')
+  }
   $switchFile=Join-Path $root 'sample-enabled.txt'
   $sample=[IO.File]::Exists($switchFile)
   $current=Get-ApsApplicationPath $root $sample
@@ -116,13 +130,15 @@ function Invoke-ApsSelection([string]$Root,[string]$Selection){
    if(-not $sample){return (Start-ApsSelectedApplication $current $false)}
    Stop-ApsApplication $current
    [IO.File]::Delete($switchFile)
-   $target=Get-ApsApplicationPath $root $false
+   $target=$formal
    $sample=$false
   }else{$target=$current}
   return (Start-ApsSelectedApplication $target $sample)
  }catch{
   Write-Host ('ERROR: '+$_.Exception.Message) -ForegroundColor Red
   return 1
+ }finally{
+  if($null -ne $selectionLock){$selectionLock.Dispose()}
  }
 }
 

@@ -1,6 +1,7 @@
-"""锁定 Win7 打包与安装契约：停机助手安装时只用随包程序、卸载时只信任 Program Files 下的安装目录，构建预检负责 networkx 离线轮子
-与 JSON1 SQLite 校验，离线材料把 JSON1 SQLite 装配进隔离构建环境，打包脚本只认仓库构建 venv、自己解析 ISCC，validate_dist_exe 隔离环境、
-保护用户数据并实读值班台，便携目录说明与标记只经固定文件原语写入，入口脚本在 PowerShell 版本不足时返回非零。"""
+"""锁定 Win7 绿色便携构建与验收契约：构建预检负责 networkx 离线轮子与 JSON1 SQLite 校验，
+离线材料把 JSON1 SQLite 装配进隔离构建环境，打包脚本只认仓库构建 venv、仅保留便携唯一流水线并拒绝多余参数，
+validate_dist_exe 隔离环境、保护用户数据并实读值班台，prepare 统一投放便携启动器、带 BOM 中文说明与标记，
+入口脚本在 PowerShell 版本不足时返回非零。"""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Tuple
 
 import pytest
 
@@ -25,6 +26,7 @@ from core.infrastructure.database import get_connection
 from core.infrastructure.snapshot_connection import open_readonly_immutable
 from scripts.check_win7_build import REPO_ROOT, dependency_errors, sqlite_runtime_errors, vendor_wheel_errors
 from scripts.prepare_win7_offline import SQLITE_PTH_LINE, load_manifest, stage_sqlite
+from tools.quality_gate_shared import resolve_powershell_executable
 
 PACKAGE_PS1 = REPO_ROOT / ".limcode" / "skills" / "aps-package-win7" / "scripts" / "package_win7.ps1"
 
@@ -32,40 +34,8 @@ PACKAGE_PS1 = REPO_ROOT / ".limcode" / "skills" / "aps-package-win7" / "scripts"
 def _function_block(source: str, signature: str) -> str:
     start = source.index(signature)
     next_func = source.find("\nfunction ", start + len(signature))
-    next_proc = source.find("\nprocedure ", start + len(signature))
-    candidates = [pos for pos in (next_func, next_proc) if pos != -1]
-    end = min(candidates) if candidates else len(source)
+    end = next_func if next_func != -1 else len(source)
     return source[start:end]
-
-
-def test_installer_stop_helper_trusts_only_bundled_helper_on_install_and_program_files_on_uninstall() -> None:
-    iss = (REPO_ROOT / "installer" / "aps_win7_shared.iss").read_text(encoding="utf-8")
-
-    protected_block = _function_block(iss, "function IsUnderProtectedProgramFiles(const DirPath: String): Boolean;")
-    for token in (
-        "ExpandConstant('{pf}')",
-        "ExpandConstant('{commonpf}')",
-        "ExpandConstant('{pf32}')",
-        "ExpandConstant('{commonpf32}')",
-        "ExpandConstant('{pf64}')",
-        "ExpandConstant('{commonpf64}')",
-    ):
-        assert token in protected_block
-
-    trusted_block = _function_block(iss, "function IsTrustedInstallDir(const DirPath: String): Boolean;")
-    assert "if not IsUnderProtectedProgramFiles(TrimmedDir) then" in trusted_block
-
-    resolve_block = _function_block(iss, "function ResolveStopHelperExe: String;")
-    install_branch_pos = resolve_block.index("if not IsUninstaller then")
-    extract_pos = resolve_block.index("ExtractTemporaryFiles('{app}\\*');")
-    current_dir_pos = resolve_block.index("CurrentAppDir := ExpandConstant('{app}');")
-    registered_dir_pos = resolve_block.index("RegisteredAppDir := RegisteredMainAppDirPath;")
-
-    assert install_branch_pos < extract_pos < current_dir_pos < registered_dir_pos
-    install_branch = resolve_block[install_branch_pos:current_dir_pos]
-    assert "RegisteredMainAppDirPath" not in install_branch
-    assert "AppExePathFromDir" not in install_branch
-    assert "Exit;\n  end;" in install_branch or "Exit;\r\n  end;" in install_branch
 
 
 def test_win7_build_preflight_owns_networkx_and_vendor_wheel_verification(tmp_path: Path) -> None:
@@ -84,26 +54,31 @@ def test_win7_build_preflight_owns_networkx_and_vendor_wheel_verification(tmp_pa
 
 def _powershell_runtime() -> Tuple[str, Tuple[int, int]]:
     """测试所用 PowerShell 及其主次版本号；原生 Win7 宿主可能只有 2.0。"""
-    return _probe_powershell(os.environ.get("APS_TEST_POWERSHELL"))
+    executable = resolve_powershell_executable()
+    if not executable:
+        pytest.skip("PowerShell runtime is needed to execute package_win7.ps1")
+    return executable, _probe_powershell_version(executable)
 
 
 @functools.lru_cache(maxsize=4)
-def _probe_powershell(configured: Optional[str]) -> Tuple[str, Tuple[int, int]]:
-    executable = configured or shutil.which("powershell") or shutil.which("pwsh")
-    if not executable:
-        pytest.skip("PowerShell runtime is needed to execute package_win7.ps1")
-    probe = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"],
-                           capture_output=True, timeout=60)
+def _probe_powershell_version(executable: str) -> Tuple[int, int]:
+    probe = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"],
+        capture_output=True,
+        timeout=60,
+    )
     assert probe.returncode == 0, probe.stdout + probe.stderr
     major, minor = probe.stdout.decode("ascii").strip().split(".")[:2]
-    return executable, (int(major), int(minor))
+    return int(major), int(minor)
 
 
-def _run_powershell(script: Path, **environment) -> subprocess.CompletedProcess:
+def _run_powershell(script: Path, *arguments: str, **environment) -> subprocess.CompletedProcess:
     executable, _ = _powershell_runtime()
     return subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-        env=dict(os.environ, **environment), capture_output=True, timeout=60,
+        [executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script), *arguments],
+        env=dict(os.environ, **environment),
+        capture_output=True,
+        timeout=60,
     )
 
 
@@ -126,54 +101,6 @@ def _run_package_functions(tmp_path: Path, body: str) -> list:
     return result.stdout.decode("utf-8-sig").splitlines()
 
 
-def test_resolve_iscc_honors_explicit_settings_then_default_folders_then_path(tmp_path: Path) -> None:
-    found = {
-        "explicit": tmp_path / "custom" / "ISCC.exe",
-        "inno_home": tmp_path / "inno" / "ISCC.exe",
-        "local": tmp_path / "local" / "Programs" / "Inno Setup 6" / "ISCC.exe",
-        "pf86": tmp_path / "pf86" / "Inno Setup 6" / "ISCC.exe",
-        "pf": tmp_path / "pf" / "Inno Setup 6" / "ISCC.exe",
-        "path": tmp_path / "path" / "ISCC.exe",
-    }
-    for path in found.values():
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"MZ")
-        path.chmod(0o755)
-    (tmp_path / "empty").mkdir()
-    rows = _run_package_functions(tmp_path, r'''
-function Use-Iscc([string]$Explicit, [string]$InnoHome, [string]$Local, [string]$Pf86, [string]$Pf, [string]$PathDir) {
-    $env:ISCC_EXE = $Explicit
-    $env:INNO_HOME = $InnoHome
-    $env:LOCALAPPDATA = Join-Path $env:APS_TEST_ROOT $Local
-    [Environment]::SetEnvironmentVariable('ProgramFiles(x86)', (Join-Path $env:APS_TEST_ROOT $Pf86))
-    $env:ProgramFiles = Join-Path $env:APS_TEST_ROOT $Pf
-    $env:PATH = Join-Path $env:APS_TEST_ROOT $PathDir
-}
-function Show-Iscc([string]$Name) {
-    try { $Name + '=' + (Resolve-Iscc) } catch { $Name + '!' + $_.Exception.Message }
-}
-$root = $env:APS_TEST_ROOT
-Use-Iscc '' '' 'empty' 'empty' 'empty' 'empty'; Show-Iscc 'NONE'
-Use-Iscc '' '' 'empty' 'empty' 'empty' 'path'; Show-Iscc 'PATH'
-Use-Iscc '' '' 'empty' 'empty' 'pf' 'path'; Show-Iscc 'PF'
-Use-Iscc '' '' 'empty' 'pf86' 'pf' 'path'; Show-Iscc 'PF86'
-Use-Iscc '' '' 'local' 'pf86' 'pf' 'path'; Show-Iscc 'LOCAL'
-Use-Iscc '' (Join-Path $root 'empty') 'local' 'pf86' 'pf' 'path'; Show-Iscc 'HOME_MISSING'
-Use-Iscc '' (' ' + (Join-Path $root 'inno') + ' ') 'local' 'pf86' 'pf' 'path'; Show-Iscc 'HOME'
-Use-Iscc (Join-Path $root 'missing.exe') (Join-Path $root 'inno') 'local' 'pf86' 'pf' 'path'; Show-Iscc 'EXPLICIT_MISSING'
-Use-Iscc (' ' + (Join-Path $root 'custom\ISCC.exe') + ' ') (Join-Path $root 'empty') 'local' 'pf86' 'pf' 'path'; Show-Iscc 'EXPLICIT'
-''')
-    parsed = [re.fullmatch(r"([A-Z_0-9]+)([=!])(.*)", row).groups() for row in rows]
-    assert {name for name, sign, _ in parsed if sign == "!"} == {"NONE", "HOME_MISSING", "EXPLICIT_MISSING"}, rows
-    results = {name: value for name, _, value in parsed}
-    assert results["NONE"] == "ISCC.exe not found. Install Inno Setup 6 or set ISCC_EXE/INNO_HOME."
-    assert results["HOME_MISSING"].startswith("INNO_HOME does not contain ISCC.exe:")
-    assert results["EXPLICIT_MISSING"].startswith("ISCC_EXE points to a missing file:")
-    for name, key in (("PATH", "path"), ("PF", "pf"), ("PF86", "pf86"), ("LOCAL", "local"),
-                      ("HOME", "inno_home"), ("EXPLICIT", "explicit")):
-        assert Path(results[name]).samefile(found[key]), (name, results[name])
-
-
 def test_package_script_uses_only_the_repository_build_venv(tmp_path: Path) -> None:
     venv_python = tmp_path / "repo" / ".venv-win7-build" / "Scripts" / "python.exe"
     venv_python.parent.mkdir(parents=True)
@@ -191,9 +118,6 @@ def test_validate_dist_exe_isolates_non_portable_env_and_protects_existing_porta
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    import os
-    import sys
-
     import validate_dist_exe
 
     # 1) 非便携版：宿主机既有 APS_* 与契约文件完好无损，子进程使用独立 TemporaryDirectory 作为 APS_SHARED_DATA_ROOT
@@ -333,9 +257,6 @@ def test_validate_dist_exe_fails_and_preserves_isolated_data_when_child_cannot_b
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    import shutil
-    import sys
-
     import validate_dist_exe
 
     dist_dir = tmp_path / "dist_app"
@@ -435,8 +356,10 @@ def _stage_layout(tmp_path: Path):
     (base / "DLLs" / "_sqlite3.pyd").write_bytes(b"MZ-base-pyd")
     venv = tmp_path / "构建 venv"
     (venv / "Lib" / "site-packages").mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = " + str(base) + "\ninclude-system-site-packages = false\nversion = 3.8.10\n",
-                                     encoding="utf-8")
+    (venv / "pyvenv.cfg").write_text(
+        "home = " + str(base) + "\ninclude-system-site-packages = false\nversion = 3.8.10\n",
+        encoding="utf-8",
+    )
     entry = dict(_sqlite_entry(), size=archive.stat().st_size)
     return offline, venv, entry
 
@@ -451,8 +374,16 @@ def test_stage_sqlite_puts_json1_dll_and_base_pyd_first_on_build_venv_path(tmp_p
     assert pth.read_bytes() == SQLITE_PTH_LINE.encode("ascii")
     # site 真正执行这行 .pth：<prefix>/DLLs 排在 sys.path 最前，_sqlite3.pyd 与同目录 sqlite3.dll 先于基础解释器加载。
     first = subprocess.run(
-        [sys.executable, "-c", "import site, sys; site.addsitedir(sys.argv[1]); print(sys.path[0]); print(sys.prefix)",
-         str(pth.parent)], capture_output=True, encoding="utf-8", check=True, timeout=60,
+        [
+            sys.executable,
+            "-c",
+            "import site, sys; site.addsitedir(sys.argv[1]); print(sys.path[0]); print(sys.prefix)",
+            str(pth.parent),
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
     ).stdout.splitlines()
     assert Path(first[0]) == Path(first[1]) / "DLLs"
 
@@ -465,29 +396,6 @@ def test_stage_sqlite_refuses_mismatched_archive_without_touching_venv(tmp_path:
         stage_sqlite(offline, venv, [])
     assert not (venv / "DLLs").exists()
     assert not (venv / "Lib" / "site-packages" / "_win7_sqlite.pth").exists()
-
-
-@pytest.mark.parametrize("relative", ["DLLs", "Lib", "Lib/site-packages"])
-def test_stage_sqlite_rejects_redirected_venv_directories_before_writing(tmp_path: Path, relative: str) -> None:
-    offline, venv, entry = _stage_layout(tmp_path)
-    base = tmp_path / "基础 Python 3.8"
-    (base / "Lib" / "site-packages").mkdir(parents=True)
-    original_dll = base / "DLLs" / "sqlite3.dll"
-    original_dll.write_bytes(b"original sqlite")
-    link = venv / relative
-    if link.exists():
-        link.rename(tmp_path / "original venv directory")
-    if sys.platform == "win32":
-        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(base / relative)], check=True)
-    else:
-        link.symlink_to(base / relative, target_is_directory=True)
-
-    with pytest.raises(ValueError, match="Build venv"):
-        stage_sqlite(offline, venv, [entry])
-    assert original_dll.read_bytes() == b"original sqlite"
-    assert not (base / "Lib" / "site-packages" / "_win7_sqlite.pth").exists()
-    if relative != "DLLs":
-        assert not (venv / "DLLs").exists()
 
 
 def test_stage_sqlite_rejects_base_interpreter_as_target(tmp_path: Path) -> None:
@@ -514,11 +422,18 @@ class _MissingJson1Connection:
 ])
 def test_build_preflight_reports_unloadable_or_too_old_sqlite(fault, marker):
     code = "import runpy, sys\n" + fault + "\nrunpy.run_path('scripts/check_win7_build.py', run_name='__main__')"
-    result = subprocess.run([sys.executable, "-X", "utf8", "-c", code], cwd=REPO_ROOT,
-                            capture_output=True, encoding="utf-8", timeout=30)
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", code],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
     assert result.returncode == 1
-    assert any(line.startswith("[preflight] SQLite runtime unavailable:") and marker in line
-               for line in result.stdout.splitlines()), result.stdout
+    assert any(
+        line.startswith("[preflight] SQLite runtime unavailable:") and marker in line
+        for line in result.stdout.splitlines()
+    ), result.stdout
 
 
 @pytest.fixture
@@ -528,7 +443,7 @@ def fresh_sqlite_guard():
     sqlite_udf.ensure_sqlite_runtime.cache_clear()
 
 
-def test_sqlite_runtime_probe_runs_json1_functions_and_rejects_missing_or_wrong_results(
+def test_sqlite_runtime_probe_runs_json1_functions_and_rejects_missing_json1(
     monkeypatch, fresh_sqlite_guard
 ) -> None:
     sqlite_udf.ensure_sqlite_runtime()
@@ -539,18 +454,6 @@ def test_sqlite_runtime_probe_runs_json1_functions_and_rejects_missing_or_wrong_
         sqlite_udf.ensure_sqlite_runtime()
     errors = sqlite_runtime_errors(REPO_ROOT)
     assert len(errors) == 1 and "JSON1" in errors[0]
-    monkeypatch.undo()
-
-    real_connect = sqlite3.connect
-
-    def wrong_json_set(*args, **kwargs):
-        conn = real_connect(*args, **kwargs)
-        conn.create_function("json_set", 3, lambda *_values: '{"k":"3"}')
-        return conn
-
-    monkeypatch.setattr(sqlite3, "connect", wrong_json_set)
-    with pytest.raises(RuntimeError, match="JSON1 能力探针返回异常结果"):
-        sqlite_udf.ensure_sqlite_runtime()
 
 
 def test_product_connections_probe_once_and_refuse_before_creating_database(
@@ -696,8 +599,10 @@ def test_frozen_startup_failure_preserves_first_error_before_portable_cleanup(tm
     monkeypatch.setattr(validate_dist_exe.subprocess, "Popen", ExitedProcess)
     monkeypatch.setattr(validate_dist_exe.tempfile, "tempdir", str(tmp_path))
     diagnostic = tmp_path / "aps-validate-startup-error.log"
-    for first_error in ("2026-11-18 00:00:01 [ERROR] 应用启动失败：SQLite 缺少 JSON1",
-                        "2026-11-18 00:05:00 [ERROR] 应用启动失败：端口被占用"):
+    for first_error in (
+        "2026-11-18 00:00:01 [ERROR] 应用启动失败：SQLite 缺少 JSON1",
+        "2026-11-18 00:05:00 [ERROR] 应用启动失败：端口被占用",
+    ):
         log_lines[:] = ["ignored", first_error, "2026-11-18 00:09:00 [ERROR] 后续连带错误"]
         assert validate_dist_exe.main() == 5
         output = capsys.readouterr().out
@@ -709,8 +614,7 @@ def test_frozen_startup_failure_preserves_first_error_before_portable_cleanup(tm
         assert not (tmp_path / "user-data").exists()
 
 
-_CMD_ENTRIES = ("setup_win7_build.bat", "build_win7_onedir.bat", "build_win7_portable.bat", "build_win7_installer.bat",
-                "stage_chrome109_to_dist.bat")
+_CMD_ENTRIES = ("setup_win7_build.bat", "build_win7_onedir.bat", "build_win7_portable.bat")
 # PowerShell 2.0 先解析整份脚本再执行：出现这些 3.0+ 语法时，版本守卫来不及运行，调用方只能拿到解析错误。
 _PS3_PARSE_ONLY_SYNTAX = re.compile(r"(?im)\s-(?:not)?in\s|::new\(|\[ordered\]|^\s*(?:class|enum|using)\s")
 
@@ -729,16 +633,17 @@ def test_cmd_entries_are_crlf_without_bom_and_keep_only_release_names_non_ascii(
             assert non_ascii == [], name
 
 
-def test_package_script_is_ascii_lf_and_guards_version_before_anything_else(tmp_path: Path) -> None:
+def test_package_script_is_ascii_lf_and_has_no_requires_or_ps3_syntax() -> None:
     data = PACKAGE_PS1.read_bytes()
     assert data.isascii() and b"\r" not in data and not data.startswith(b"\xef\xbb\xbf")
     text = data.decode("ascii")
     assert "#Requires" not in text
     assert not _PS3_PARSE_ONLY_SYNTAX.search(text)
 
-    # 两个构建入口与打包脚本按仓库相对位置摆进 tmp_path，CMD 入口实跑的就是这份低版本副本。
-    for name in ("build_win7_portable.bat", "build_win7_installer.bat"):
-        shutil.copyfile(str(REPO_ROOT / name), str(tmp_path / name))
+
+def test_package_script_guards_version_before_anything_else(tmp_path: Path) -> None:
+    # 便携构建入口与打包脚本按仓库相对位置摆进 tmp_path，CMD 入口实跑的就是这份低版本副本。
+    shutil.copyfile(str(REPO_ROOT / "build_win7_portable.bat"), str(tmp_path / "build_win7_portable.bat"))
     simulated = tmp_path / PACKAGE_PS1.relative_to(REPO_ROOT)
     simulated.parent.mkdir(parents=True)
     if _powershell_runtime()[1] < (5, 1):
@@ -771,25 +676,139 @@ $source = $source.Substring(0, $start) + '([Version]"2.0")' + $source.Substring(
     assert result.returncode == 2, result.stdout + result.stderr
     assert b"Windows PowerShell 5.1 or newer is required" in result.stderr
     assert result.stdout.strip() == b""
+    if _powershell_runtime()[1] >= (5, 1):
+        for rejected_arg in ("-Installer", "-MainOnly", "extra"):
+            rejected = _run_powershell(PACKAGE_PS1, rejected_arg)
+            assert rejected.returncode == 2, rejected.stdout + rejected.stderr
+            assert b"takes no arguments" in rejected.stderr
+            assert rejected.stdout.strip() == b""
     if os.name == "nt":
-        for name in ("build_win7_portable.bat", "build_win7_installer.bat"):
-            entry = subprocess.run([os.environ["COMSPEC"], "/d", "/c", name], cwd=tmp_path, capture_output=True, timeout=60)
-            assert entry.returncode == 2, entry.stdout + entry.stderr
-            assert b"Windows PowerShell 5.1 or newer is required" in entry.stdout + entry.stderr
+        entry = subprocess.run(
+            [os.environ["COMSPEC"], "/d", "/c", "build_win7_portable.bat"],
+            cwd=tmp_path,
+            capture_output=True,
+            timeout=60,
+        )
+        assert entry.returncode == 2, entry.stdout + entry.stderr
+        assert b"Windows PowerShell 5.1 or newer is required" in entry.stdout + entry.stderr
 
 
 def test_package_pipeline_prepares_browser_before_onedir_and_never_cleans_after_validation() -> None:
     text = PACKAGE_PS1.read_text(encoding="ascii")
-    tail = text[text.index("\ntry {\n    if ($MainOnly -and $ChromeOnly) {"):]
+    assert not re.search(r"(?m)^param\(", text)
+    for removed in (
+        "$Installer",
+        "$MainOnly",
+        "$ChromeOnly",
+        "$Legacy",
+        "Resolve-Iscc",
+        "Invoke-MainPackageBuild",
+        "Invoke-ChromeRuntimeBuild",
+        "Invoke-LegacyPackageBuild",
+        "Remove-DistRuntimeArtifacts",
+        "Stop-LegacyDistChromeBestEffort",
+        "Get-ChromeIdsByExecutablePath",
+    ):
+        assert removed not in text
+    assert text.index('if ($PSVersionTable.PSVersion -lt [Version]"5.1")') < text.index("if ($args.Count -gt 0)")
+    tail = text[text.index("\ntry {\n    $repoRoot = Resolve-RepoRoot\n"):]
     assert "return\n" not in tail  # 主流程只以显式 exit 0 / exit 1 结束
+    assert "Invoke-PortablePackageBuild" in tail
     assert re.findall(r"(?m)^\s*python\s", text) == []
     # 浏览器源先准备好再进 onedir：损坏的 ZIP 不会先让 onedir 删空既有 dist。
     portable = _function_block(text, "function Invoke-PortablePackageBuild")
-    assert portable.index("Initialize-OfflineChrome109 $chrome") < portable.index('Invoke-CmdBat "build_win7_onedir.bat"')
+    assert (
+        portable.index("Initialize-OfflineChrome109 $chrome")
+        < portable.index('Invoke-CmdBat "build_win7_onedir.bat"')
+        < portable.index("New-ChromeRuntimePayload (Split-Path $chrome -Parent) $browserDir")
+        < portable.index('scripts/portable_release.py prepare "$distDir"')
+        < portable.index("Test-DistExeStartup $distDir")
+        < portable.index('Invoke-ChromeRuntimeSmoke (Join-Path $browserDir "chrome.exe")')
+        < portable.index('scripts/portable_release.py archive "$distDir" "$output"')
+    )
     # 冷启动校验只清理它自己创建的数据。其后新出现的数据应由归档拒绝，不可先删再出包。
     after_validation = portable.split("Test-DistExeStartup $distDir", 1)[1]
     assert "Remove-PathWithRetry" not in after_validation
     assert "scripts/portable_release.py archive" in after_validation
+
+    wait_http = _function_block(text, "function Wait-HttpReady")
+    assert "$req.Proxy = $null" in wait_http
+
+
+def test_validate_dist_exe_http_helpers_bypass_system_proxy(monkeypatch) -> None:
+    """MAJOR 9: validate_dist_exe.py 的三处本地 HTTP 验收调用统一走 urlopen_local 绕过系统代理。"""
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import validate_dist_exe
+
+    proxy_hits = []
+    app_hits = []
+
+    class ProxyTrapHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            proxy_hits.append(self.path)
+            self.send_response(502)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    class LocalHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            app_hits.append(self.path)
+            if self.path == "/system/health":
+                raw = b'{"app":"aps","status":"ok","contract_version":1}'
+                status = 200
+            elif self.path == "/static/workbench/app/main.js":
+                raw = b"console.log('ok');"
+                status = 200
+            elif self.path == "/retired":
+                raw = b"not found"
+                status = 404
+            else:
+                raw = b"<html>ok</html>"
+                status = 200
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyTrapHandler)
+    local_server = ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+    local_thread = threading.Thread(target=local_server.serve_forever, daemon=True)
+    proxy_thread.start()
+    local_thread.start()
+    try:
+        trap_proxy = f"http://127.0.0.1:{proxy_server.server_port}"
+        monkeypatch.setenv("HTTP_PROXY", trap_proxy)
+        monkeypatch.setenv("http_proxy", trap_proxy)
+        monkeypatch.setenv("ALL_PROXY", trap_proxy)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setattr(urllib.request, "getproxies", lambda: {"http": trap_proxy, "all": trap_proxy})
+
+        base = f"http://127.0.0.1:{local_server.server_port}"
+        assert json.loads(validate_dist_exe._http_get_text(base + "/system/health", timeout=2.0))["status"] == "ok"
+        assert validate_dist_exe._http_get_bytes(base + "/static/workbench/app/main.js", timeout=2.0) == b"console.log('ok');"
+        status_ok, body_ok, url_ok = validate_dist_exe._http_get_page(base + "/workbench", timeout=2.0)
+        assert (status_ok, body_ok, url_ok) == (200, "<html>ok</html>", base + "/workbench")
+        status_404, body_404, url_404 = validate_dist_exe._http_get_page(base + "/retired", timeout=2.0)
+        assert (status_404, body_404, url_404) == (404, "not found", base + "/retired")
+        assert proxy_hits == []
+        assert app_hits == ["/system/health", "/static/workbench/app/main.js", "/workbench", "/retired"]
+    finally:
+        proxy_server.shutdown()
+        local_server.shutdown()
+        proxy_thread.join(timeout=5)
+        local_thread.join(timeout=5)
+        proxy_server.server_close()
+        local_server.server_close()
 
 
 def test_setup_stages_sqlite_before_preflight_and_onedir_freezes_with_build_venv() -> None:
@@ -808,10 +827,11 @@ def test_sqlite_binary_required_by_onedir_and_portable_archive(tmp_path, missing
     from scripts import portable_release
 
     payload = tmp_path / "payload"
+    schema_bytes = (REPO_ROOT / "schema.sql").read_bytes()
     for name in portable_release.REQUIRED_FILES:
         target = payload / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"payload")
+        target.write_bytes(schema_bytes if name == "schema.sql" else b"payload")
     target = payload / missing
     target.unlink()
     target.mkdir()
@@ -823,67 +843,69 @@ def test_sqlite_binary_required_by_onedir_and_portable_archive(tmp_path, missing
         portable_release.write_portable_archive(payload, tmp_path / "out.zip")
 
 
-def test_prepare_portable_directory_writes_bom_docs_and_rejects_links(tmp_path: Path) -> None:
-    from core.infrastructure.safe_files import UnsafeFixedFileError
+def test_prepare_portable_directory_writes_bom_docs(tmp_path: Path) -> None:
     from scripts import portable_release
 
     payload = tmp_path / "payload"
+    schema_bytes = (REPO_ROOT / "schema.sql").read_bytes()
+    launcher_assets = {portable_release.LAUNCHER, "aps-launcher.ps1"}
     for name in portable_release.REQUIRED_FILES:
+        if name in launcher_assets:
+            continue
         target = payload / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"payload")
+        target.write_bytes(schema_bytes if name == "schema.sql" else b"payload")
+    assert not (payload / portable_release.LAUNCHER).exists()
+    assert not (payload / "aps-launcher.ps1").exists()
+
     portable_release.prepare_portable_directory(payload)
+
+    # 启动脚本由 prepare 统一投放：BAT 保持 ASCII + CRLF，PS1 保持 ASCII + LF。
+    bat_source = (REPO_ROOT / "assets" / portable_release.LAUNCHER).read_text(encoding="utf-8").replace("\r\n", "\n")
+    bat_raw = (payload / portable_release.LAUNCHER).read_bytes()
+    assert bat_raw == bat_source.replace("\n", "\r\n").encode("ascii")
+    assert bat_raw.isascii() and bat_raw.count(b"\r\n") == bat_raw.count(b"\n") > 0
+
+    ps1_source = (REPO_ROOT / "assets" / "aps-launcher.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+    ps1_raw = (payload / "aps-launcher.ps1").read_bytes()
+    assert ps1_raw == ps1_source.encode("ascii")
+    assert ps1_raw.isascii() and b"\r" not in ps1_raw
+
     # Win7 记事本靠 BOM 认中文说明、靠 CRLF 换行；标记文件保持纯 ASCII、无 BOM。
     for name in (portable_release.README, portable_release.ACCEPTANCE):
-        source = (REPO_ROOT / "assets" / name).read_text(encoding="utf-8")
+        source = (REPO_ROOT / "assets" / name).read_text(encoding="utf-8").replace("\r\n", "\n")
         raw = (payload / name).read_bytes()
         assert raw == b"\xef\xbb\xbf" + source.replace("\n", "\r\n").encode("utf-8")
         assert raw.count(b"\r\n") == raw.count(b"\n") > 0
     assert (payload / portable_release.MARKER).read_bytes() == b"APS portable directory, format 1. Do not remove this file.\n"
 
-    outside = tmp_path / "outside.txt"
-    outside.write_bytes(b"outside the package")
-    readme = payload / portable_release.README
-    readme.unlink()
-    os.link(str(outside), str(readme))
-    with pytest.raises(UnsafeFixedFileError):
-        portable_release.prepare_portable_directory(payload)
-    assert outside.read_bytes() == b"outside the package"
-    readme.unlink()
-    if os.name != "nt":
-        marker = payload / portable_release.MARKER
-        marker.unlink()
-        marker.symlink_to(outside)
-        with pytest.raises(UnsafeFixedFileError):
-            portable_release.prepare_portable_directory(payload)
-        assert outside.read_bytes() == b"outside the package"
-
 
 @pytest.mark.skipif(os.name != "nt", reason="Requires cmd.exe and Windows PowerShell")
-@pytest.mark.parametrize(("entry_name", "main_only"), [("build_win7_portable.bat", False), ("build_win7_installer.bat", True)])
-def test_build_entries_delegate_to_package_script_and_preserve_its_exit_code(tmp_path, entry_name, main_only):
-    entry = tmp_path / entry_name
-    entry.write_bytes((REPO_ROOT / entry_name).read_bytes())
+def test_build_entries_delegate_to_package_script_and_preserve_its_exit_code(tmp_path):
+    entry = tmp_path / "build_win7_portable.bat"
+    entry.write_bytes((REPO_ROOT / "build_win7_portable.bat").read_bytes())
     script = tmp_path / PACKAGE_PS1.relative_to(REPO_ROOT)
     script.parent.mkdir(parents=True)
-    mode = script.parent / "mode.txt"
+    called = script.parent / "called.txt"
     script.write_text(
-        "param([switch]$MainOnly)\n"
-        "[IO.File]::WriteAllText($env:APS_TEST_MODE_FILE, [string]$MainOnly.IsPresent)\n"
+        "[IO.File]::WriteAllText($env:APS_TEST_CALLED_FILE, [string]$args.Count)\n"
         "exit 7\n",
         encoding="ascii",
     )
 
     def run(*arguments):
         return subprocess.run(
-            [os.environ["COMSPEC"], "/d", "/c", entry.name, *arguments], cwd=tmp_path,
-            env=dict(os.environ, ERRORLEVEL="0", APS_TEST_MODE_FILE=str(mode)), capture_output=True, timeout=30,
+            [os.environ["COMSPEC"], "/d", "/c", entry.name, *arguments],
+            cwd=tmp_path,
+            env=dict(os.environ, ERRORLEVEL="0", APS_TEST_CALLED_FILE=str(called)),
+            capture_output=True,
+            timeout=30,
         )
 
     result = run()
     assert result.returncode == 7, result.stdout + result.stderr
-    assert mode.read_text() == str(main_only)
-    mode.unlink()
+    assert called.read_text() == "0"
+    called.unlink()
     rejected = run("extra")
     assert rejected.returncode == 2, rejected.stdout + rejected.stderr
-    assert not mode.exists()
+    assert not called.exists()

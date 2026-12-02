@@ -7,16 +7,17 @@ from __future__ import annotations
 
 import csv
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tools.quality_gate_shared import resolve_powershell_executable
+
 REPO = Path(__file__).resolve().parents[2]
 SELECTOR = REPO / "packaging/win7/Start.ps1"
 HARNESS = Path(__file__).with_name("switch_harness.ps1")
-POWERSHELL = shutil.which("pwsh.exe") or shutil.which("pwsh")
+POWERSHELL = resolve_powershell_executable(candidates=("pwsh.exe", "pwsh"), allow_configured=False)
 
 pytestmark = pytest.mark.skipif(not POWERSHELL, reason="Host PowerShell 7 is unavailable")
 
@@ -170,14 +171,97 @@ def test_original_launcher_failure_prevents_injection(application):
     assert actions(result) == ["stop", "start"]
 
 
-@pytest.mark.parametrize("relative", ["user-data/db/aps.db", "USER-DATA/private-export.xlsx",
-                                      "./user-data/db/aps.db", "../APS_Portable/user-data/db/aps.db"])
-def test_program_manifest_cannot_copy_original_user_data(application, relative):
-    root, _, files = application
-    files[relative] = b"must not be copied"
-    write_manifest(root, files)
-    result = run_case(application, "invalid-manifest")
-    assert result["codes"] == [1]
-    assert result["enabled"] is False
+def test_selector_loads_launcher_in_selection_scope_without_preloading(application):
+    """Start.ps1 must dot-source aps-launcher.ps1 directly inside Invoke-ApsSelection so Invoke-ApsLauncher,
+    Find-ApsExecutable, Read-ApsJson and Get-ApsValue stay visible to every child call."""
+    root, formal, _ = application
+    completed = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(HARNESS),
+         "-Launcher", str(SELECTOR), "-Root", str(root), "-Scenario", "real-launcher-scope"],
+        capture_output=True, text=True, encoding="utf-8", timeout=45,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+    # First call hits real Invoke-ApsLauncher -> Find-ApsExecutable -> missing chrome.exe (exit 2);
+    # second call hits real Read-ApsSampleState -> Read-ApsJson/Get-ApsValue -> pending state error (exit 1).
+    assert result["codes"] == [2, 1]
+    assert "Sample state: pending." in completed.stdout
+    log = (formal / "user-data/logs/launcher.log").read_text(encoding="utf-8")
+    assert "launcher_begin" in log and "Portable browser is missing." in log
+
+
+def test_selection_lock_blocks_concurrent_caller_and_releases_in_finally(application):
+    """M9: sample-selection.lock 独占互斥锁阻止并发切换并在 finally 释放句柄。"""
+    root, formal, _ = application
+    result = run_case(application, "selection-lock-contention")
+    assert result["codes"] == [0]
+    assert any(event.startswith("lock_blocked|Another APS start or sample switch") for event in result["events"])
+    assert "start|" + str(formal) in result["events"]
+    assert result["events"][-1] == "lock_released"
+    assert (root / "sample-selection.lock").is_file()
+
+
+def test_inner_launcher_delegates_to_outer_selector_and_acquires_selection_lock(application):
+    """MAJOR 6: 分包内层 APS_Portable 与 sample-context/APS_Portable 直接启动时统一转交外层 Start.ps1 抢占选择锁。"""
+    root, formal, files = application
     sample = root / "sample-context/APS_Portable"
-    assert not (sample / "user-data").exists()
+    sample.mkdir(parents=True)
+    for name, content in files.items():
+        target = sample / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    # 在外层放一份记录被调参数并占用验证 Start.ps1，确认内层直跑时不会绕过外层选择器。
+    record_file = root / "outer-invoked.txt"
+    (root / "Start.ps1").write_text(
+        "param([string]$Mode='Start')\n"
+        "function Invoke-ApsSelection([string]$Root,[string]$Selection,[bool]$LauncherLoaded=$false){\n"
+        " [IO.File]::AppendAllText((Join-Path $Root 'outer-invoked.txt'), ($Selection + '|' + $Root + '|' + $LauncherLoaded + \"`n\"))\n"
+        " return 0\n"
+        "}\n"
+        "if($MyInvocation.InvocationName -ne '.'){\n"
+        " exit (Invoke-ApsSelection ([IO.Path]::GetDirectoryName($MyInvocation.MyCommand.Path)) $Mode)\n"
+        "}\n",
+        encoding="ascii",
+    )
+
+    assert POWERSHELL is not None
+    for launcher_script in (formal / "aps-launcher.ps1", sample / "aps-launcher.ps1"):
+        completed = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(launcher_script)],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    lines = record_file.read_text(encoding="utf-8").splitlines()
+    assert lines == [f"Start|{root}|True", f"Start|{root}|True"]
+
+
+def test_selection_lock_fails_immediately_on_missing_directory_without_waiting(tmp_path):
+    """MAJOR 6: 目录不存在等普通 I/O 错误必须立即原样抛出，绝不空等 30 秒谎报锁竞争。"""
+    import os
+
+    assert POWERSHELL is not None
+    missing_lock = tmp_path / "missing-dir" / "sample-selection.lock"
+    driver = tmp_path / "check-missing-lock.ps1"
+    driver.write_text(
+        "$ErrorActionPreference='Stop'\n"
+        ". $env:APS_TEST_SELECTOR\n"
+        "$sw=[Diagnostics.Stopwatch]::StartNew()\n"
+        "try{\n"
+        " $null=Enter-ApsSelectionLock $env:APS_TEST_MISSING_LOCK 30000\n"
+        " throw 'Expected DirectoryNotFoundException'\n"
+        "}catch [IO.DirectoryNotFoundException]{\n"
+        " Write-Output ('FAST_FAIL|' + $sw.ElapsedMilliseconds)\n"
+        "}\n",
+        encoding="utf-8-sig",
+    )
+    completed = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(driver)],
+        env=dict(os.environ, APS_TEST_SELECTOR=str(SELECTOR), APS_TEST_MISSING_LOCK=str(missing_lock)),
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    marker, elapsed_ms = completed.stdout.strip().splitlines()[-1].split("|", 1)
+    assert marker == "FAST_FAIL"
+    assert int(elapsed_ms) < 5000

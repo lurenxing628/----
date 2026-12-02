@@ -1,29 +1,21 @@
-# APS Win7 packaging pipeline:
-# default -> build self-contained portable ZIP, no Inno Setup required
-# -Installer -> build the previous main + browser runtime installers
-# legacy  -> build self-contained full installer for internal fallback only
+# APS Win7 portable packaging pipeline:
+# Builds the self-contained portable ZIP (dist\APS_Portable_Win7_x64.zip).
 #
 # Run:
-#   powershell -ExecutionPolicy Bypass -File .limcode/skills/aps-package-win7/scripts/package_win7.ps1
-#   powershell -ExecutionPolicy Bypass -File .limcode/skills/aps-package-win7/scripts/package_win7.ps1 -MainOnly
-#   powershell -ExecutionPolicy Bypass -File .limcode/skills/aps-package-win7/scripts/package_win7.ps1 -ChromeOnly
-#   powershell -ExecutionPolicy Bypass -File .limcode/skills/aps-package-win7/scripts/package_win7.ps1 -Legacy
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .limcode/skills/aps-package-win7/scripts/package_win7.ps1
 #
 # NOTE (Windows PowerShell 5.1):
-# Keep this script ASCII-only to avoid ParserError when saved as UTF-8 without BOM.
+# Keep this script ASCII-only with LF line endings to avoid ParserError when saved as UTF-8 without BOM.
 # The version guard below is the first statement and must keep parsing under PowerShell 2.0,
 # so an older host reports a readable error and exit code 2 instead of a silent success.
 
-param(
-    [switch]$Installer,
-    [switch]$MainOnly,
-    [switch]$ChromeOnly,
-    [switch]$Legacy
-)
-
 if ($PSVersionTable.PSVersion -lt [Version]"5.1") {
     [Console]::Error.WriteLine("[package_win7] ERROR: Windows PowerShell 5.1 or newer is required; this host runs " + $PSVersionTable.PSVersion + ".")
-    $global:LASTEXITCODE = 2
+    exit 2
+}
+
+if ($args.Count -gt 0) {
+    [Console]::Error.WriteLine("[package_win7] ERROR: package_win7.ps1 takes no arguments; only the portable ZIP build is supported.")
     exit 2
 }
 
@@ -35,6 +27,8 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $utf8NoBom
 $OutputEncoding = $utf8NoBom
 $env:PYTHONIOENCODING = "utf-8"
+$script:AppName = -join ([char[]](25490, 20135, 31995, 32479))
+$script:AppExeName = $script:AppName + ".exe"
 
 function Resolve-RepoRoot {
     # This script lives in: <repo>/.limcode/skills/aps-package-win7/scripts/package_win7.ps1
@@ -87,86 +81,9 @@ function Remove-PathWithRetry([string]$path) {
     }
 }
 
-function Remove-DistRuntimeArtifacts([string]$distDir) {
-    $runtimeDirs = @(
-        (Join-Path $distDir "db"),
-        (Join-Path $distDir "logs"),
-        (Join-Path $distDir "backups")
-    )
-
-    foreach ($path in $runtimeDirs) {
-        if (Test-Path -LiteralPath $path) {
-            Remove-PathWithRetry $path
-        }
-    }
-
-    $rootPatterns = @("*.maintenance.lock", "*.rollback_tmp", "*.db-wal", "*.db-shm", "*.db-journal")
-    foreach ($pattern in $rootPatterns) {
-        Get-ChildItem -LiteralPath $distDir -Filter $pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-function Resolve-DistDir {
-    foreach ($d in (Get-ChildItem dist -Directory -ErrorAction SilentlyContinue)) {
-        $hasExe = Get-ChildItem -LiteralPath $d.FullName -Filter *.exe -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($hasExe) {
-            return $d.FullName
-        }
-    }
-
-    throw "dist output directory not found."
-}
-
-function Resolve-Iscc {
-    # An explicit ISCC_EXE or INNO_HOME must be valid; only without them are the default folders and PATH searched.
-    if (-not [string]::IsNullOrWhiteSpace($env:ISCC_EXE)) {
-        $explicitIscc = $env:ISCC_EXE.Trim()
-        if (-not (Test-Path -LiteralPath $explicitIscc -PathType Leaf)) {
-            throw ("ISCC_EXE points to a missing file: `"" + $explicitIscc + "`"")
-        }
-        return (Resolve-Path -LiteralPath $explicitIscc).Path
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($env:INNO_HOME)) {
-        $innoCandidate = Join-Path $env:INNO_HOME.Trim() "ISCC.exe"
-        if (-not (Test-Path -LiteralPath $innoCandidate -PathType Leaf)) {
-            throw ("INNO_HOME does not contain ISCC.exe: `"" + $innoCandidate + "`"")
-        }
-        return (Resolve-Path -LiteralPath $innoCandidate).Path
-    }
-
-    $defaultCandidates = @()
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $defaultCandidates += (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
-    }
-    $pf86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
-    if (-not [string]::IsNullOrWhiteSpace($pf86)) {
-        $defaultCandidates += (Join-Path $pf86 "Inno Setup 6\ISCC.exe")
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
-        $defaultCandidates += (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
-    }
-    foreach ($candidate in $defaultCandidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $candidate).Path
-        }
-    }
-
-    $pathCommand = Get-Command "ISCC.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($pathCommand) {
-        return $pathCommand.Path
-    }
-
-    throw "ISCC.exe not found. Install Inno Setup 6 or set ISCC_EXE/INNO_HOME."
-}
-
 function Test-DistExeStartup([string]$distDir) {
-    $exe = (Get-ChildItem -LiteralPath $distDir -Filter *.exe -File | Select-Object -First 1).FullName
-    if (-not $exe) {
-        throw "Main exe not found in $distDir."
-    }
+    $exe = Join-Path $distDir $script:AppExeName
+    Test-PathOrThrow $exe "Main exe not found: $exe"
 
     & $pythonExe validate_dist_exe.py "$exe"
     if ($LASTEXITCODE -ne 0) {
@@ -188,6 +105,7 @@ function Wait-HttpReady([string]$url, [int]$timeoutSeconds) {
     while ((Get-Date) -lt $deadline) {
         try {
             $req = [System.Net.HttpWebRequest]::Create($url)
+            $req.Proxy = $null
             $req.Timeout = 1000
             $req.ReadWriteTimeout = 1000
             $resp = $req.GetResponse()
@@ -202,10 +120,6 @@ function Wait-HttpReady([string]$url, [int]$timeoutSeconds) {
 }
 
 function Get-ChromeIdsByMarker([string]$marker) {
-    if ($null -eq $marker -or $marker.Trim().Length -eq 0) {
-        return @()
-    }
-
     $markerLower = $marker.ToLowerInvariant()
     $items = $null
     $prefix = "--user-data-dir="
@@ -241,16 +155,7 @@ function Get-ChromeIdsByMarker([string]$marker) {
             }
         }
         if ($matchedProfile) {
-            $targetIdValue = 0
-            try {
-                $targetIdValue = [int]$item.ProcessId
-            } catch {
-                $targetIdValue = 0
-            }
-
-            if ($targetIdValue -gt 0 -and -not $targetIds.Contains($targetIdValue)) {
-                $targetIds.Add($targetIdValue)
-            }
+            $targetIds.Add($item.ProcessId)
         }
     }
 
@@ -297,88 +202,18 @@ function Split-CommandLineArgs([string]$cmdLine) {
 
 function Stop-ProcessTreeByIds([int[]]$targetIds) {
     foreach ($targetId in @($targetIds)) {
-        if ($targetId -le 0) {
-            continue
-        }
-
-        & taskkill /PID $targetId /F /T | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to stop process tree for process id=$targetId"
-        }
-    }
-}
-
-function Stop-ProcessTreeByIdsBestEffort([int[]]$targetIds) {
-    try {
-        Stop-ProcessTreeByIds $targetIds
-    } catch {
-    }
-}
-
-function Get-ChromeIdsByExecutablePath([string]$chromeExe) {
-    if ($null -eq $chromeExe -or $chromeExe.Trim().Length -eq 0 -or -not (Test-Path -LiteralPath $chromeExe)) {
-        return @()
-    }
-
-    $targetExe = (Resolve-Path -LiteralPath $chromeExe).Path.ToLowerInvariant()
-    $items = $null
-    if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
         try {
-            $items = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction Stop)
-        } catch {
-            $items = $null
-        }
-    }
-
-    if ($null -eq $items) {
-        if (-not (Get-Command Get-WmiObject -ErrorAction SilentlyContinue)) {
-            return @()
-        }
-
-        try {
-            $items = @(Get-WmiObject Win32_Process -Filter "Name='chrome.exe'" -ErrorAction Stop)
-        } catch {
-            return @()
-        }
-    }
-
-    $targetIds = New-Object System.Collections.Generic.List[int]
-    foreach ($item in @($items)) {
-        $exePath = [string]$item.ExecutablePath
-        if ($null -eq $exePath -or $exePath.Trim().Length -eq 0) {
-            continue
-        }
-        if ($exePath.ToLowerInvariant() -eq $targetExe) {
-            $targetIdValue = 0
-            try {
-                $targetIdValue = [int]$item.ProcessId
-            } catch {
-                $targetIdValue = 0
+            & taskkill /PID $targetId /F /T | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                [Console]::Error.WriteLine("[package_win7] WARN: taskkill failed for process id=$targetId (exit=$LASTEXITCODE)")
             }
-            if ($targetIdValue -gt 0 -and -not $targetIds.Contains($targetIdValue)) {
-                $targetIds.Add($targetIdValue)
-            }
-        }
-    }
-
-    return $targetIds.ToArray()
-}
-
-function Stop-LegacyDistChromeBestEffort {
-    if (-not (Test-Path "dist")) {
-        return
-    }
-
-    foreach ($distEntry in @(Get-ChildItem dist -Directory -ErrorAction SilentlyContinue)) {
-        $chromeExe = Join-Path $distEntry.FullName "tools\chrome109\chrome.exe"
-        $chromeIds = @(Get-ChromeIdsByExecutablePath $chromeExe)
-        if ($chromeIds.Count -gt 0) {
-            Stop-ProcessTreeByIdsBestEffort $chromeIds
+        } catch {
+            [Console]::Error.WriteLine("[package_win7] WARN: taskkill threw for process id=$targetId ($($_.Exception.Message))")
         }
     }
 }
 
-function Invoke-ChromeRuntimeSmoke([string]$chromeExe, [string]$label) {
+function Invoke-ChromeRuntimeSmoke([string]$chromeExe) {
     Test-PathOrThrow $chromeExe "Missing Chrome executable for smoke: $chromeExe"
 
     # Exercise non-ASCII paths and spaces in every real Windows browser smoke.
@@ -422,34 +257,40 @@ function Invoke-ChromeRuntimeSmoke([string]$chromeExe, [string]$label) {
         }
 
         if ($matchedChromeIds.Count -eq 0) {
-            throw "Chrome smoke did not create a running chrome.exe process for $label."
+            throw "Chrome smoke did not create a running chrome.exe process."
         }
 
         Start-Sleep -Seconds 2
         $stillRunning = @(Get-ChromeIdsByMarker $marker)
         if ($stillRunning.Count -eq 0) {
-            throw "Chrome smoke chrome.exe did not stay alive for $label."
+            throw "Chrome smoke chrome.exe did not stay alive."
         }
 
-        Write-Host ("BROWSER SMOKE OK: " + $label + " -> " + $chromeExe)
+        Write-Host ("BROWSER SMOKE OK: " + $chromeExe)
     } finally {
         if ($marker) {
-            $cleanupChromeIds = @(Get-ChromeIdsByMarker $marker)
-            if ($cleanupChromeIds.Count -gt 0) {
-                Stop-ProcessTreeByIdsBestEffort $cleanupChromeIds
+            try {
+                $cleanupChromeIds = @(Get-ChromeIdsByMarker $marker)
+                if ($cleanupChromeIds.Count -gt 0) {
+                    Stop-ProcessTreeByIds $cleanupChromeIds
+                }
+            } catch {
+                [Console]::Error.WriteLine("[package_win7] WARN: Chrome smoke cleanup failed: " + $_.Exception.Message)
             }
         }
 
         try {
             if ($serverProc -and -not $serverProc.HasExited) {
-                Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
+                Stop-Process -Id $serverProc.Id -Force -ErrorAction Stop
             }
         } catch {
+            [Console]::Error.WriteLine("[package_win7] WARN: Smoke HTTP server cleanup failed: " + $_.Exception.Message)
         }
 
         try {
             Remove-PathWithRetry $smokeRoot
         } catch {
+            [Console]::Error.WriteLine("[package_win7] WARN: Smoke temp directory cleanup failed: " + $_.Exception.Message)
         }
     }
 }
@@ -492,6 +333,7 @@ function Initialize-OfflineChrome109([string]$chromeExe) {
     try {
         Remove-PathWithRetry $tmp
     } catch {
+        [Console]::Error.WriteLine("[package_win7] WARN: Chrome staging directory cleanup failed: " + $_.Exception.Message)
     }
 }
 
@@ -546,24 +388,13 @@ function New-ChromeRuntimePayload([string]$sourceDir, [string]$payloadDir) {
     Write-Host ("Prepared trimmed Chrome runtime payload: " + $payloadDir + " (" + $payloadBytes + " bytes)")
 }
 
-function Invoke-MainPackageBuild([string]$iscc) {
-    Invoke-CmdBat "build_win7_onedir.bat"
-    $distDir = Resolve-DistDir
-    Test-DistExeStartup $distDir
-    Remove-DistRuntimeArtifacts $distDir
-
-    & $iscc "installer\aps_win7.iss"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compile failed for installer\\aps_win7.iss (exit=$LASTEXITCODE)."
-    }
-}
-
 function Invoke-PortablePackageBuild {
     $chrome = "tools\Chrome.109.0.5414.120.x64\chrome.exe"
     Initialize-OfflineChrome109 $chrome
 
     Invoke-CmdBat "build_win7_onedir.bat"
-    $distDir = Resolve-DistDir
+    $distDir = Join-Path "dist" $script:AppName
+    Test-PathOrThrow $distDir "dist output directory not found: $distDir"
     $browserDir = Join-Path $distDir "tools\chrome109"
     New-Item -ItemType Directory -Path (Split-Path $browserDir -Parent) -Force | Out-Null
     New-ChromeRuntimePayload (Split-Path $chrome -Parent) $browserDir
@@ -571,7 +402,7 @@ function Invoke-PortablePackageBuild {
     if ($LASTEXITCODE -ne 0) { throw "Portable payload preparation failed." }
 
     Test-DistExeStartup $distDir
-    Invoke-ChromeRuntimeSmoke (Join-Path $browserDir "chrome.exe") "portable browser"
+    Invoke-ChromeRuntimeSmoke (Join-Path $browserDir "chrome.exe")
     # validate_dist_exe cleans its own probe. The archive rejects any subsequent user data.
     $output = "dist\APS_Portable_Win7_x64.zip"
     & $pythonExe scripts/portable_release.py archive "$distDir" "$output"
@@ -579,51 +410,7 @@ function Invoke-PortablePackageBuild {
     Write-Host ("DONE: " + $output)
 }
 
-function Invoke-ChromeRuntimeBuild([string]$iscc) {
-    $chrome = "tools\Chrome.109.0.5414.120.x64\chrome.exe"
-    Initialize-OfflineChrome109 $chrome
-    $payloadDir = "build\chrome109_runtime_payload"
-    New-ChromeRuntimePayload (Split-Path $chrome -Parent) $payloadDir
-    Invoke-ChromeRuntimeSmoke (Join-Path $payloadDir "chrome.exe") "chrome runtime payload"
-    $runtimeArg = "/DRuntimeDir=$((Resolve-Path -LiteralPath $payloadDir).Path)"
-
-    & $iscc $runtimeArg "installer\aps_win7_chrome.iss"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compile failed for installer\\aps_win7_chrome.iss (exit=$LASTEXITCODE)."
-    }
-}
-
-function Invoke-LegacyPackageBuild([string]$iscc) {
-    $chrome = "tools\Chrome.109.0.5414.120.x64\chrome.exe"
-    Initialize-OfflineChrome109 $chrome
-
-    Stop-LegacyDistChromeBestEffort
-
-    Invoke-CmdBat "build_win7_onedir.bat"
-    Invoke-CmdBat "stage_chrome109_to_dist.bat"
-
-    $distDir = Resolve-DistDir
-    Invoke-ChromeRuntimeSmoke (Join-Path $distDir "tools\chrome109\chrome.exe") "legacy dist chrome runtime"
-    Test-DistExeStartup $distDir
-    Remove-DistRuntimeArtifacts $distDir
-
-    & $iscc "installer\aps_win7_legacy.iss"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compile failed for installer\\aps_win7_legacy.iss (exit=$LASTEXITCODE)."
-    }
-}
-
 try {
-    if ($MainOnly -and $ChromeOnly) {
-        throw "MainOnly and ChromeOnly cannot be used together."
-    }
-
-    if ($Legacy -and ($Installer -or $MainOnly -or $ChromeOnly)) {
-        throw "Legacy cannot be combined with Installer, MainOnly or ChromeOnly."
-    }
-
-    $buildMain = -not $ChromeOnly
-    $buildChrome = -not $MainOnly
     $repoRoot = Resolve-RepoRoot
     $pythonExe = Resolve-PythonExe $repoRoot
     $originalPath = $env:PATH
@@ -632,33 +419,7 @@ try {
     try {
         $env:PATH = (Split-Path $pythonExe -Parent) + [IO.Path]::PathSeparator + $originalPath
         $env:PYTHONHOME = $null
-        if (-not ($Installer -or $MainOnly -or $ChromeOnly -or $Legacy)) {
-            Invoke-PortablePackageBuild
-        } else {
-            $iscc = Resolve-Iscc
-            $outputs = New-Object System.Collections.Generic.List[string]
-            if ($Legacy) {
-                Invoke-LegacyPackageBuild $iscc
-                $outputs.Add("installer\output\APS_Legacy_Full_Setup.exe") | Out-Null
-                Write-Host ("DONE: " + ($outputs -join ", ") + "  (legacy fallback)")
-                Write-Host "VALIDATED: dist exe cold start OK (isolated validate_dist_exe.py runtime)"
-            } else {
-                if ($buildMain) {
-                    Invoke-MainPackageBuild $iscc
-                    $outputs.Add("installer\output\APS_Main_Setup.exe") | Out-Null
-                }
-
-                if ($buildChrome) {
-                    Invoke-ChromeRuntimeBuild $iscc
-                    $outputs.Add("installer\output\APS_Chrome109_Runtime.exe") | Out-Null
-                }
-
-                Write-Host ("DONE: " + ($outputs -join ", "))
-                if ($buildMain) {
-                    Write-Host "VALIDATED: dist exe cold start OK (isolated validate_dist_exe.py runtime)"
-                }
-            }
-        }
+        Invoke-PortablePackageBuild
     } finally {
         $env:PYTHONHOME = $originalPythonHome
         $env:PATH = $originalPath

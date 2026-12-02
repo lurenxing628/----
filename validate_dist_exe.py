@@ -38,6 +38,7 @@ from typing import Dict, Optional, Tuple
 
 from core.infrastructure.safe_files import read_fixed_text, write_fixed_text
 from core.models.workbench_dashboard import CATEGORIES as _DASHBOARD_CATEGORIES
+from web.bootstrap.launcher_network import urlopen_local
 from web.bootstrap.launcher_observability import LAUNCHER_LOG_FILE
 
 _EXPECTED_CONTRACT_VERSION = 1
@@ -66,21 +67,21 @@ def _is_port_open(host: str, port: int) -> bool:
 
 def _http_get_text(url: str, timeout: float = 2.5) -> str:
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urlopen_local(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8")
 
 
 def _http_get_bytes(url: str, timeout: float = 2.5) -> bytes:
     """GET 原始字节（css/js 载荷检查用，避免按 utf-8 解码引入无关失败）。"""
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urlopen_local(req, timeout=timeout) as resp:
         return resp.read()
 
 
 def _http_get_page(url: str, timeout: float = 3.0) -> Tuple[int, str, str]:
     req = urllib.request.Request(url, method="GET")
     try:
-        response = urllib.request.urlopen(req, timeout=timeout)
+        response = urlopen_local(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         response = exc
     with response:
@@ -182,12 +183,11 @@ def _assert_retired_page(base_url: str, path: str) -> None:
 
 
 def _normalize_db_path(path: str) -> str:
-    raw = str(path or "").strip()
-    if not raw:
+    if not path:
         return ""
-    if not os.path.isabs(raw):
+    if not os.path.isabs(path):
         raise RuntimeError(f"运行时 DB 路径不是绝对路径：{path}")
-    return os.path.normcase(os.path.abspath(raw))
+    return os.path.normcase(os.path.abspath(path))
 
 
 def _runtime_contract_paths(log_dir: str) -> Tuple[str, str, str]:
@@ -203,7 +203,7 @@ def _read_port_file(path: str) -> int:
 
 
 def _read_host_file(path: str) -> str:
-    return str(read_fixed_text(path).strip())
+    return read_fixed_text(path).strip()
 
 
 def _read_db_file(path: str) -> str:
@@ -381,11 +381,8 @@ def _assert_static_bundled(exe_dir: str) -> None:
 
 
 def _assert_runtime_db_path(db_path: str) -> None:
-    normalized = _normalize_db_path(db_path)
-    if not normalized:
-        raise RuntimeError("运行时 DB 契约文件为空。")
-    if not os.path.exists(normalized):
-        raise RuntimeError(f"运行时 DB 文件不存在：{normalized}")
+    if not os.path.exists(db_path):
+        raise RuntimeError(f"运行时 DB 文件不存在：{db_path}")
 
 
 def _build_isolated_env(shared_data_root: Optional[str] = None) -> Dict[str, str]:
@@ -449,7 +446,7 @@ def main() -> int:
 
         host, port, db_path = _wait_for_runtime_contract(log_dir, p, timeout_s=20.0)
         _assert_runtime_db_path(db_path)
-        if _normalize_db_path(db_path) != expected_db_path:
+        if db_path != expected_db_path:
             raise RuntimeError(f"运行时数据库偏离交付目录配置：expected={expected_db_path} actual={db_path}")
         _wait_port_open(host, port, p, timeout_s=20.0)
         _assert_process_running(p, f"运行时端口就绪后进程已退出：{host}:{port}")

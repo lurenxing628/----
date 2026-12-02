@@ -24,7 +24,6 @@
     "build",
     "dist",
     "evidence",
-    "installer",
     "logs",
     "templates_excel",
     "validate_dist_exe.py"

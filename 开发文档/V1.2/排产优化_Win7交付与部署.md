@@ -4,15 +4,15 @@
 >
 > 总览入口：[APS测试系统_排产优化完整方案.md](APS测试系统_排产优化完整方案.md)
 >
-> 当前仓库现行交付口径（v1.3.x）：采用“双包交付（`APS_Main_Setup.exe` + `APS_Chrome109_Runtime.exe`）”。若本文中的目标态/历史口径与现状冲突，以仓库根目录的 `installer/README_WIN7_INSTALLER.md` 与 `DELIVERY_WIN7.md` 为准。
+> **现行交付口径提示**：旧双包安装器（`APS_Main_Setup.exe` + `APS_Chrome109_Runtime.exe` 及已删除的 `installer/` 脚本与说明）已彻底退役，当前唯一现行 Win7 交付规范见仓库根目录 [`DELIVERY_WIN7.md`](../../DELIVERY_WIN7.md)（绿色便携版）。以下为 V1.2/v1.3.x 历史设计归档，保留原貌供追溯。
 
 ## 文档目的
 
 覆盖 Win7 SP1 x64 单机部署的完整交付链：兼容性基线、PyInstaller 打包、运行库依赖、旧技术栈生命周期、运维启停与留痕落盘。
 
-## 当前现行实现补充（v1.3.x）
+## 历史实现补充（v1.3.x，已退役）
 
-当前仓库已落地的安装边界，与本文部分“目标态/待接入”条目不同：
+以下记录为当时 v1.3.x 双包安装器阶段的边界说明（已随安装器退役，现行交付请改看仓库根目录 [`DELIVERY_WIN7.md`](../../DELIVERY_WIN7.md)）：
 
 - 安装形态：管理员统一安装双包。
 - 程序目录：机器级共享。
@@ -20,11 +20,7 @@
 - 浏览器 Profile：每用户独立（`%LOCALAPPDATA%\APS\Chrome109Profile`）。
 - 运行模型：共享同一套业务数据，但仅允许**单活用户**；第二个账户会被明确阻止进入。
 
-因此，阅读本文时请按以下优先级理解：
-
-1. 当前仓库实现与 `installer/README_WIN7_INSTALLER.md`
-2. `DELIVERY_WIN7.md`
-3. 本文中的目标态/待接入条目
+阅读本文时，请以仓库根目录 [`DELIVERY_WIN7.md`](../../DELIVERY_WIN7.md) 为现行交付事实源，下文仅作历史目标态与演进记录参考。
 
 ## 本文边界
 

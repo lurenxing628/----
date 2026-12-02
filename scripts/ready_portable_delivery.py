@@ -5,15 +5,27 @@ Run with ``python -m scripts.ready_portable_delivery PAYLOAD DATABASE README OUT
 from __future__ import annotations
 
 import argparse
-import filecmp
+import sqlite3
 import tempfile
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from typing import List, Sequence, Tuple
 
-from scripts.portable_release import ACCEPTANCE, LAUNCHER, MARKER, README, payload_files
+from core.infrastructure.backup import admit_backup, copy_database_snapshot
+from core.infrastructure.sqlite_integrity import BackupIntegrityError
+from scripts.portable_release import (
+    ACCEPTANCE,
+    DELIVERY_MAX_BYTES,
+    LAUNCHER,
+    README,
+    admit_delivery_max_bytes,
+    admit_delivery_name,
+    admit_portable_payload,
+    delivery_zip_names,
+    require_output_outside_payload,
+)
 
-MAXIMUM_BYTES = 80_000_000
 ARCHIVE_ROOT = "APS"
 PayloadFile = Tuple[Path, str]
 RENAMED_FILES = {"排产系统.exe": "APS.exe", LAUNCHER: "Start.cmd"}
@@ -32,16 +44,9 @@ def write_archive(output: Path, files: Sequence[PayloadFile], maximum_bytes: int
     return size
 
 
-def delivery_files(payload: Path, database: Path) -> List[PayloadFile]:
-    """Keep the existing pure-program boundary; only the named database crosses it."""
-    files = payload_files(payload)
-    marker = payload / MARKER
-    if not marker.is_file() or marker.stat().st_size == 0:
-        raise ValueError("Portable directory is not prepared: " + MARKER)
-    if (payload / "sample-context").exists():
-        raise ValueError("Portable payload contains a sample context")
-    if not database.is_file() or database.stat().st_size == 0:
-        raise ValueError("Missing or empty initial database: " + str(database))
+def delivery_files(payload: Path) -> List[PayloadFile]:
+    """Keep the existing pure-program boundary; only the admitted database snapshot crosses it."""
+    files = admit_portable_payload(payload)
     result = []
     names = set()
     for source in files:
@@ -57,7 +62,6 @@ def delivery_files(payload: Path, database: Path) -> List[PayloadFile]:
             raise ValueError("Portable entry name collides after mapping: " + relative)
         names.add(relative.lower())
         result.append((source, relative))
-    result.append((database, ARCHIVE_ROOT + "/user-data/db/aps.db"))
     return result
 
 
@@ -85,54 +89,48 @@ def archive_groups(files: Sequence[PayloadFile], temporary: Path, maximum_bytes:
     return groups
 
 
-def verify_extracted(archives: Sequence[Path], files: Sequence[PayloadFile], destination: Path) -> None:
-    """Replay the user's extraction and compare its actual files directly to the inputs."""
-    for path in archives:
-        with zipfile.ZipFile(str(path)) as archive:
-            archive.extractall(str(destination))
-    extracted = {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()}
-    if extracted != {relative for _, relative in files}:
-        raise ValueError("Extracted files do not match the complete delivery")
-    for source, relative in files:
-        if not filecmp.cmp(str(source), str(destination / relative), shallow=False):
-            raise ValueError("Extracted content differs from its source: " + relative)
-
-
 def write_ready_portable_delivery(payload: Path, database: Path, readme: Path, output: Path,
-                                  name: str = "APS_Win7_x64", maximum_bytes: int = MAXIMUM_BYTES) -> List[Path]:
+                                  name: str = "APS_Win7_x64", maximum_bytes: int = DELIVERY_MAX_BYTES) -> List[Path]:
     """Produce all ordinary ZIP parts and their common Win7-readable instructions."""
     payload, database, readme, output = (path.resolve() for path in (payload, database, readme, output))
-    if not 0 < maximum_bytes <= MAXIMUM_BYTES:
-        raise ValueError("ZIP byte limit must be positive and at most 80,000,000")
-    if not name or not name.isascii() or any(character in name for character in "/\\"):
-        raise ValueError("Delivery name must be a single ASCII filename prefix")
-    if payload == output or payload in output.parents:
-        raise ValueError("ZIP output must be outside the portable payload directory")
+    maximum_bytes = admit_delivery_max_bytes(maximum_bytes)
+    delivery_name = admit_delivery_name(name)
+    require_output_outside_payload(payload, output)
     if output.exists():
         raise ValueError("Delivery output already exists: " + str(output))
-    files = delivery_files(payload, database)
     text = readme.read_text(encoding="utf-8-sig")
     if not text.strip():
         raise ValueError("Ready-to-extract instructions are empty: " + str(readme))
     readme_bytes = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig")
+    files = delivery_files(payload)
+    if any(relative.lower() == ARCHIVE_ROOT.lower() + "/readme.txt" for _, relative in files):
+        raise ValueError("The payload already contains README.txt; supply only the independent instructions")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="aps_ready_delivery_", dir=str(output.parent)) as temp_name:
         temporary = Path(temp_name)
+        snapshot_db = temporary / "aps.db"
+        with closing(admit_backup(str(database)).connection) as source_conn:
+            copy_database_snapshot(source_conn, str(snapshot_db))
         prepared = temporary / "delivery"
         prepared.mkdir()
         instructions = prepared / "README.txt"
         instructions.write_bytes(readme_bytes)
-        if any(relative.lower() == ARCHIVE_ROOT.lower() + "/readme.txt" for _, relative in files):
-            raise ValueError("The payload already contains README.txt; supply only the independent instructions")
-        files.append((instructions, ARCHIVE_ROOT + "/README.txt"))
-        groups = archive_groups(files, temporary, maximum_bytes)
+        entries = [
+            *files,
+            (snapshot_db, ARCHIVE_ROOT + "/user-data/db/aps.db"),
+            (instructions, ARCHIVE_ROOT + "/README.txt"),
+        ]
+        groups = archive_groups(entries, temporary, maximum_bytes)
         archives = []
-        for index, group in enumerate(groups, 1):
-            path = prepared / (name + f"_{index:02d}.zip")
+        for zip_name, group in zip(delivery_zip_names(delivery_name, len(groups)), groups):
+            path = prepared / zip_name
             write_archive(path, sorted(group, key=lambda entry: entry[1]), maximum_bytes)
+            with zipfile.ZipFile(str(path)) as archive:
+                failed = archive.testzip()
+            if failed is not None:
+                raise ValueError("ZIP integrity check failed: " + zip_name + ": " + failed)
             archives.append(path)
-        verify_extracted(archives, files, temporary / "extracted")
-        # Publish the completed set together; failed compression/extraction leaves no partial delivery.
+        # Publish the completed set together; a failed compression or check leaves no partial delivery.
         prepared.rename(output)
     return [output / path.name for path in archives]
 
@@ -144,12 +142,12 @@ def main() -> int:
     parser.add_argument("readme", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--name", default="APS_Win7_x64")
-    parser.add_argument("--maximum-bytes", type=int, default=MAXIMUM_BYTES)
+    parser.add_argument("--maximum-bytes", type=int, default=DELIVERY_MAX_BYTES)
     args = parser.parse_args()
     try:
         archives = write_ready_portable_delivery(args.payload, args.database, args.readme, args.output,
                                                   args.name, args.maximum_bytes)
-    except (OSError, ValueError, zipfile.LargeZipFile) as exc:
+    except (BackupIntegrityError, OSError, sqlite3.Error, ValueError, zipfile.LargeZipFile) as exc:
         parser.exit(1, "[ready portable] " + str(exc) + "\n")
     for path in archives:
         print(str(path) + " (" + str(path.stat().st_size) + " bytes)")

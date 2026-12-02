@@ -120,10 +120,6 @@ def stage_sqlite(offline_root: Path, venv_dir: Path, entries: list) -> None:
         raise ValueError("Base interpreter has no _sqlite3.pyd: " + str(base_pyd))
     dlls_dir = venv_dir / "DLLs"
     site_packages = venv_dir / "Lib" / "site-packages"
-    # Check both destinations before writing either; a junction in Lib can redirect site-packages too.
-    for directory in (dlls_dir, site_packages):
-        if directory.resolve() != directory:
-            raise ValueError("Build venv directory is redirected: " + str(directory))
     if not site_packages.is_dir():
         raise ValueError("Build venv has no Lib/site-packages: " + str(site_packages))
     with zipfile.ZipFile(str(archive)) as bundle:

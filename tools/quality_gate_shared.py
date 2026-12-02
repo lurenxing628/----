@@ -4,6 +4,7 @@ import glob
 import json
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -283,16 +284,91 @@ FULL_TEST_DEBT_ALLOWED_ACTIVE_XFAIL_NODEIDS = (
     "tests/excel_data_io/test_operator_machine_exception_paths.py::test_resolve_write_values_only_converts_validation_error",
     "tests/models_domain/test_query_services.py::test_operator_machine_query_service_lists_with_names_and_linkage_rows",
 )
-# These real socket tests require Windows. Their existing skipif permits POSIX
-# collection; the Windows gate must execute them and obtain passed reports.
+# These real Windows socket / process / batch delegation tests require Windows. Their existing
+# skipif permits POSIX collection; the Windows gate must execute them and obtain passed reports.
 REQUIRED_REGRESSION_ALLOWED_SKIPPED_PLATFORMS: Dict[str, Tuple[str, ...]] = {
+    "tests/app_runtime/test_launcher_startup.py::test_direct_process_preserves_unicode_arguments_working_directory_and_environment": ("posix",),
+    "tests/app_runtime/test_launcher_startup.py::test_cmd_entry_preserves_unicode_bang_path_without_path_search[entry_source0-aps-launcher.ps1]": ("posix",),
+    "tests/app_runtime/test_launcher_startup.py::test_cmd_entry_preserves_unicode_bang_path_without_path_search[entry_source1-Start.ps1]": ("posix",),
     "tests/app_runtime/test_runtime_server_binding.py::test_listener_rejects_even_a_reusable_competing_bind": ("posix",),
     "tests/app_runtime/test_runtime_server_binding.py::test_competing_reusable_listener_is_not_stolen": ("posix",),
     "tests/app_runtime/test_runtime_server_binding.py::test_fallback_serves_on_the_same_reserved_socket": ("posix",),
     "tests/app_runtime/test_runtime_server_binding.py::test_failed_bind_does_not_leak_a_socket": ("posix",),
     "tests/app_runtime/test_runtime_server_binding.py::test_failed_listen_releases_the_bound_socket": ("posix",),
+    "tests/app_runtime/test_win7_portable_build_contracts.py::test_build_entries_delegate_to_package_script_and_preserve_its_exit_code": ("posix",),
 }
-REQUIRED_REGRESSION_ALLOWED_SKIPPED_NODEIDS = tuple(REQUIRED_REGRESSION_ALLOWED_SKIPPED_PLATFORMS)
+# These required tests execute real PowerShell scripts via APS_TEST_POWERSHELL / powershell / pwsh.
+# On Windows (nt) or any POSIX host with PowerShell available, they MUST run and pass;
+# only on POSIX hosts without PowerShell (powershell_available is False) may they be skipped.
+REQUIRED_REGRESSION_POWERSHELL_RUNTIME_NODEIDS: Tuple[str, ...] = (
+    "tests/app_runtime/test_win7_portable_build_contracts.py::test_package_script_uses_only_the_repository_build_venv",
+    "tests/app_runtime/test_win7_portable_build_contracts.py::test_package_script_guards_version_before_anything_else",
+    "tests/app_runtime/test_launcher_startup.py::test_unicode_log_and_pid_queries_stay_in_one_process",
+    r"tests/app_runtime/test_launcher_startup.py::test_health_identity_and_readonly_recovery[200-patch0-LOCAL\\operator-0]",
+    r"tests/app_runtime/test_launcher_startup.py::test_health_identity_and_readonly_recovery[503-patch1-LOCAL\\operator-3]",
+    r"tests/app_runtime/test_launcher_startup.py::test_health_identity_and_readonly_recovery[503-patch2-LOCAL\\operator-2]",
+    r"tests/app_runtime/test_launcher_startup.py::test_health_identity_and_readonly_recovery[200-patch3-LOCAL\\operator-2]",
+    r"tests/app_runtime/test_launcher_startup.py::test_health_identity_and_readonly_recovery[200-patch4-LOCAL\\operator-2]",
+    r"tests/app_runtime/test_launcher_startup.py::test_health_identity_and_readonly_recovery[200-patch5-LOCAL\\operator-2]",
+    r"tests/app_runtime/test_launcher_startup.py::test_health_identity_and_readonly_recovery[200-patch6-OTHER\\operator-4]",
+    "tests/app_runtime/test_launcher_startup.py::test_existing_owner_and_database_are_verified_before_reuse",
+    "tests/app_runtime/test_launcher_startup.py::test_wait_counts_probe_time_and_preserves_concurrent_error",
+    "tests/app_runtime/test_launcher_startup.py::test_restart_over_old_contract_reaches_new_instance_with_one_get_per_round",
+    "tests/app_runtime/test_launcher_startup.py::test_wait_polls_through_publication_races_until_ready",
+    "tests/app_runtime/test_launcher_startup.py::test_wait_stops_on_final_states_and_judges_spawned_child_by_exit_code",
+    "tests/app_runtime/test_launcher_startup.py::test_first_launch_and_reopen_preserve_portable_paths_and_owner_files[False]",
+    "tests/app_runtime/test_launcher_startup.py::test_first_launch_and_reopen_preserve_portable_paths_and_owner_files[True]",
+    "tests/app_runtime/test_launcher_startup.py::test_first_launch_and_reopen_preserve_portable_paths_and_owner_files[publishing]",
+    "tests/app_runtime/test_launcher_startup.py::test_static_probe_of_healthy_instance_without_owner_proof_stops_with_exit_9",
+    "tests/app_runtime/test_launcher_startup.py::test_launcher_requires_portable_marker_before_creating_logs_or_spawning",
+    "tests/app_runtime/test_launcher_startup.py::test_launcher_finds_outer_selection_root_for_split_package_only",
+)
+
+
+class PowerShellRuntimeError(RuntimeError):
+    """APS_TEST_POWERSHELL 指向了缺失或不可执行的 PowerShell。"""
+
+    def __init__(self, message: str, *, configured_powershell: str) -> None:
+        super().__init__(message)
+        self.configured_powershell = configured_powershell
+
+
+def resolve_powershell_executable(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    candidates: Sequence[str] = ("powershell", "pwsh"),
+    allow_configured: bool = True,
+) -> Optional[str]:
+    """统一 PowerShell 可执行文件解析原语：支持显式 env['PATH'] 与 APS_TEST_POWERSHELL。
+
+    若 ``allow_configured`` 为真且 ``APS_TEST_POWERSHELL`` 非空但无法解析为可执行文件，
+    抛出 ``PowerShellRuntimeError``，不静默回退到默认 PATH。
+    """
+    mapping = os.environ if env is None else env
+    path = "" if env is not None and "PATH" not in env else mapping.get("PATH")
+    configured = mapping.get("APS_TEST_POWERSHELL") if allow_configured else None
+    if configured:
+        resolved = shutil.which(configured, path=path)
+        if resolved:
+            return os.path.realpath(resolved)
+        if os.path.sep in configured or (os.path.altsep and os.path.altsep in configured):
+            candidate = os.path.realpath(configured)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        raise PowerShellRuntimeError(
+            f"APS_TEST_POWERSHELL is not executable: {configured}",
+            configured_powershell=str(configured),
+        )
+    for name in candidates:
+        resolved = shutil.which(name, path=path)
+        if resolved:
+            return os.path.realpath(resolved)
+    return None
+
+
+def powershell_runtime_available(env: Optional[Mapping[str, str]] = None) -> bool:
+    """与 test_win7_portable_build_contracts / test_launcher_startup 一致的 PowerShell 运行时探测口径。"""
+    return resolve_powershell_executable(env) is not None
 
 ENTRY_MANUAL_FIELDS = ["status", "owner", "batch", "notes", "exit_condition"]
 ENTRY_COMMON_FIELDS = ["id", "path", "symbol", "status", "owner", "batch", "exit_condition", "last_verified_at"]
