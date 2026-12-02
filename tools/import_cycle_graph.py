@@ -5,10 +5,34 @@ import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 LoaderCandidates = Dict[str, Set[str]]
-StaticValue = Union[str, Path]
+#: 静态路径上的一步操作：`("join", 片段)`、`("parent",)`、`("parents", 下标)` 或 `("resolve",)`。
+PathOperation = Union[
+    Tuple[Literal["join"], str],
+    Tuple[Literal["parent"]],
+    Tuple[Literal["parents"], int],
+    Tuple[Literal["resolve"]],
+]
+
+
+class StaticPath(NamedTuple):
+    """语法上静态可知的 `pathlib.Path` 表达式：起点文本加依次施加的路径操作。
+
+    提取阶段只记语法、不碰文件系统；每次扫描解析文件导入时由 `source_file_target` 求值，
+    `resolve` 这一步才按当时的文件系统解析符号链接。`.parents[i]` 记成一步 `("parents", i)`，
+    求值时与运行时一样按下标取祖先，越界就求不出。
+    """
+
+    origin: str
+    operations: Tuple[PathOperation, ...]
+
+    def then(self, *operations: PathOperation) -> StaticPath:
+        return StaticPath(self.origin, self.operations + operations)
+
+
+StaticValue = Union[str, StaticPath]
 
 # import 四分类按加载期强度从强到弱排列；运行时图 = hard + cond + lazy（typeonly 运行时不执行）。
 IMPORT_KINDS = ("hard", "cond", "lazy", "typeonly")
@@ -195,16 +219,16 @@ def static_import_value(node: ast.AST, values: Dict[str, StaticValue], aliases: 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         left = static_import_value(node.left, values, aliases)
         right = static_import_value(node.right, values, aliases)
-        return left / right if isinstance(left, Path) and isinstance(right, str) else None
+        return left.then(("join", right)) if isinstance(left, StaticPath) and isinstance(right, str) else None
     if isinstance(node, ast.Attribute) and node.attr == "parent":
         base = static_import_value(node.value, values, aliases)
-        return base.parent if isinstance(base, Path) else None
+        return base.then(("parent",)) if isinstance(base, StaticPath) else None
     if isinstance(node, ast.Subscript):
         return _static_parent(node, values, aliases)
     return None
 
 
-def _static_path_call(node: ast.Call, values: Dict[str, StaticValue], aliases: Dict[str, str]) -> Optional[Path]:
+def _static_path_call(node: ast.Call, values: Dict[str, StaticValue], aliases: Dict[str, str]) -> Optional[StaticPath]:
     if node.keywords:
         return None
     func = node.func
@@ -213,32 +237,53 @@ def _static_path_call(node: ast.Call, values: Dict[str, StaticValue], aliases: D
         constructor = func.attr == "Path" and aliases.get(func.value.id) == "pathlib"
     if constructor and len(node.args) == 1:
         value = static_import_value(node.args[0], values, aliases)
-        return Path(value) if value is not None else None
+        return StaticPath(value, ()) if isinstance(value, str) else value
     if isinstance(func, ast.Attribute) and func.attr == "resolve" and not node.args:
         base = static_import_value(func.value, values, aliases)
-        if isinstance(base, Path) and base.is_absolute():
-            try:
-                return base.resolve()
-            except (OSError, RuntimeError, ValueError):
-                return None
+        return base.then(("resolve",)) if isinstance(base, StaticPath) else None
     return None
 
 
-def _static_parent(node: ast.Subscript, values: Dict[str, StaticValue], aliases: Dict[str, str]) -> Optional[Path]:
+def _static_parent(node: ast.Subscript, values: Dict[str, StaticValue], aliases: Dict[str, str]) -> Optional[StaticPath]:
     if not isinstance(node.value, ast.Attribute) or node.value.attr != "parents":
         return None
     base = static_import_value(node.value.value, values, aliases)
     index = next(ast.iter_child_nodes(node.slice)) if isinstance(node.slice, ast.Index) else node.slice
-    if not isinstance(base, Path) or not isinstance(index, ast.Constant) or type(index.value) is not int:
+    if not isinstance(base, StaticPath) or not isinstance(index, ast.Constant) or type(index.value) is not int:
         return None
-    return base.parents[index.value] if 0 <= index.value < len(base.parents) else None
+    return base.then(("parents", index.value))
+
+
+def _evaluate_static_path(value: StaticPath) -> Optional[Path]:
+    """按当时的文件系统求出路径；`.parents[i]` 越界、对相对路径 `resolve` 或解析失败时求不出。"""
+    path = Path(value.origin)
+    for operation in value.operations:
+        if operation[0] == "join":
+            path = path / operation[1]
+        elif operation[0] == "parent":
+            path = path.parent
+        elif operation[0] == "parents":
+            try:
+                path = path.parents[operation[1]]
+            except IndexError:
+                return None
+        else:
+            if not path.is_absolute():
+                return None
+            try:
+                path = path.resolve()
+            except (OSError, RuntimeError, ValueError):
+                return None
+    return path
 
 
 def source_file_target(value: Optional[StaticValue], file_to_mod: Dict[str, str]) -> Optional[str]:
-    if value is None or not os.path.isabs(value):
+    """文件导入的位置在当次扫描里指向的模块：按当时的文件系统求值并解析符号链接，再查当次的模块索引。"""
+    path = _evaluate_static_path(value) if isinstance(value, StaticPath) else value
+    if path is None or not os.path.isabs(path):
         return None
     try:
-        source = str(Path(value).resolve(strict=True))
+        source = str(Path(path).resolve(strict=True))
     except (OSError, RuntimeError, ValueError):
         return None
     return file_to_mod.get(source)
@@ -329,13 +374,6 @@ def module_from_path(rel: str) -> str:
 def current_package_parts(path: str, module: str) -> List[str]:
     parts = module.split(".")
     return parts if os.path.basename(path) == "__init__.py" else parts[:-1]
-
-
-def target_directory(module: str, mod_to_file: Dict[str, str], repo_root: str) -> Optional[str]:
-    path = mod_to_file.get(module)
-    if not path:
-        return None
-    return os.path.dirname(os.path.relpath(path, repo_root)).replace("\\", "/") or "."
 
 
 def adjacency(edge_map: Dict[Tuple[str, str], list]) -> Dict[str, List[str]]:

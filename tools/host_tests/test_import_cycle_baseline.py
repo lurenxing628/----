@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -9,16 +10,17 @@ from pathlib import Path
 import pytest
 
 from tools import scan_import_cycles
-from tools.import_cycle_analysis import dyn_imports
+from tools.import_cycle_analysis import FileImportCall, extract_dynamic_imports, resolve_dynamic_imports
 from tools.import_cycle_baseline import (
     SCOPE_PRODUCTION,
     SCOPE_WITH_TESTS,
     CycleBaselineError,
     compare_with_baseline,
+    default_baseline_path,
     load_baseline,
     write_baseline,
 )
-from tools.import_cycle_graph import canonical_call_ast
+from tools.import_cycle_graph import canonical_call_ast, source_file_target
 from tools.scan_import_cycles import PRODUCTION_SCOPE_ROLES, WITH_TESTS_SCOPE_ROLES, scan
 
 
@@ -50,6 +52,86 @@ def test_scan_scope_follows_path_roles_and_host_tests_count_only_with_tests(tmp_
     assert [record["members"] for record in with_tests["runtime_file_cycles"]] == [
         ["tools.host_tests.helper", "tools.runner"]
     ]
+
+
+def _counting_parse(monkeypatch: pytest.MonkeyPatch) -> list:
+    """把 ast.parse 换成记下每次解析源码的版本，返回记录列表。"""
+    parsed_sources: list = []
+    real_parse = ast.parse
+
+    def counting_parse(source, *args, **kwargs):
+        parsed_sources.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+    return parsed_sources
+
+
+def test_rescan_follows_a_repointed_symlink(tmp_path: Path) -> None:
+    # 按 __file__ 解析符号链接再定位的文件导入：每次扫描都按当前真实符号链接落位。
+    repo = Path(os.path.realpath(tmp_path)) / "repo"
+    loader_source = (
+        "import importlib.util\n"
+        "from pathlib import Path\n"
+        "SPEC = importlib.util.spec_from_file_location('target', Path(__file__).resolve().parent / 'target.py')\n"
+    )
+    for package in ("core", "core.one", "core.two"):
+        _write_module(repo, f"{package}.__init__", "")
+    first_impl = _write_module(repo, "core.one.impl", loader_source)
+    second_impl = _write_module(repo, "core.two.impl", loader_source)
+    _write_module(repo, "core.one.target", "from core.loader import SPEC\n")
+    _write_module(repo, "core.two.target", "VALUE = 1\n")
+    link = repo / "core" / "loader.py"
+    try:
+        link.symlink_to(first_impl)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前宿主不能创建文件符号链接")
+
+    assert ["core.loader", "core.one.target"] in _scan(repo)["hard_file_cycles"]
+
+    # 链接改指向另一份实现：文件导入按新的指向落到 core.two.target，环消失。
+    link.unlink()
+    link.symlink_to(second_impl)
+    repointed = _scan(repo)
+    assert repointed["hard_file_cycles"] == []
+
+
+def test_all_scopes_runs_both_scopes_in_one_process_against_their_own_baselines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    runner = _write_module(repo, "tools.runner", "VALUE = 1\n")
+    helper = _write_module(repo, "tools.host_tests.helper", "from tools.runner import VALUE\n")
+    repo_args = ["--repo-root", str(repo)]
+    for scope_args in ([], ["--include-tests"]):
+        assert scan_import_cycles.main(["--update-baseline", *scope_args, *repo_args]) == 0
+    gate = ["--all-scopes", "--fail-on-new-cycle", "--quiet-when-clean", *repo_args]
+
+    # 一次调用跑两档：含测试档复用本次生产档已提取的 tools/runner.py，并集内每个文件只解析一次；两档都干净时不输出。
+    parsed_sources = _counting_parse(monkeypatch)
+    capsys.readouterr()
+    assert scan_import_cycles.main(gate) == 0
+    assert capsys.readouterr().out == ""
+    assert sorted(parsed_sources) == sorted(path.read_text(encoding="utf-8") for path in (runner, helper))
+
+    # 宿主工具函数体内导回宿主测试辅助模块：只有含测试档出现新环，只报这一档，退出码 1。
+    runner.write_text("def run():\n    from tools.host_tests.helper import VALUE\n    return VALUE\n", encoding="utf-8")
+    assert scan_import_cycles.main(gate) == 1
+    output = capsys.readouterr()
+    assert f"扫描范围：{SCOPE_WITH_TESTS} =====" in output.out
+    assert f"扫描范围：{SCOPE_PRODUCTION} =====" not in output.out
+
+    # 每一档都照常跑完并报告，退出码取最严重的：生产档缺基线（2）压过含测试档的新环（1）。
+    Path(default_baseline_path(str(repo), include_tests=False)).unlink()
+    assert scan_import_cycles.main(gate) == 2
+    output = capsys.readouterr()
+    assert f"缺少 {SCOPE_PRODUCTION!r} 基线" in output.err
+    assert f"扫描范围：{SCOPE_WITH_TESTS} =====" in output.out
+
+    for conflicting in (["--include-tests"], ["--json"], ["--update-baseline"], ["--baseline", "other.json"]):
+        with pytest.raises(SystemExit) as exit_info:
+            scan_import_cycles.main([*gate, *conflicting])
+        assert exit_info.value.code == 2
 
 
 def test_line_drift_keeps_semantic_identity_clean_and_duplicate_call_ratchets(
@@ -248,6 +330,57 @@ def test_update_baseline_refuses_growth_without_allow_growth(
     assert baseline_file.read_text(encoding="utf-8") == accepted
 
 
+def test_fail_on_hard_cycle_blocks_registered_hard_cycles_even_when_quiet_when_clean(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    _write_module(repo, "core.__init__", "")
+    _write_module(repo, "core.a", "from core.b import B\nA = 1\n")
+    _write_module(repo, "core.b", "from core.a import A\nB = 1\n")
+    repo_args = ["--repo-root", str(repo), "--baseline", str(tmp_path / "baseline.json")]
+    assert scan_import_cycles.main(["--update-baseline", *repo_args]) == 0
+    quiet_baseline = ["--fail-on-new-cycle", "--quiet-when-clean", *repo_args]
+
+    # 硬环已登记进基线：只看基线时无新增，照样静默通过。
+    capsys.readouterr()
+    assert scan_import_cycles.main(quiet_baseline) == 0
+    assert capsys.readouterr().out == ""
+    # 再加 --fail-on-hard-cycle：现存硬环必须阻断，--quiet-when-clean 不能把它静默成 0。
+    assert scan_import_cycles.main(["--fail-on-hard-cycle", *quiet_baseline]) == 1
+    assert "按 --fail-on-hard-cycle 阻断" in capsys.readouterr().out
+
+    # 断开硬环后没有可阻断的结果，组合参数恢复静默通过。
+    _write_module(repo, "core.b", "B = 1\n")
+    assert scan_import_cycles.main(["--fail-on-hard-cycle", *quiet_baseline]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_static_parents_index_follows_runtime_path_parents_including_out_of_range(tmp_path: Path) -> None:
+    root = Path(os.path.realpath(tmp_path))
+    target = _write_module(root, "core.target", "VALUE = 1\n")
+    source_path = str(root / "core" / "pkg" / "loader.py")
+    file_to_mod = {str(target.resolve()): "core.target"}
+    depth = len(Path(source_path).parents)
+
+    def location(subscript: str):
+        # 从文件系统根一路拼回目标：越界下标若被夹到根目录上，就会错误地拼出真实存在的目标文件。
+        joined = "".join(f" / {part!r}" for part in target.parts[1:])
+        tree = ast.parse(
+            "import importlib.util\n"
+            "from pathlib import Path\n"
+            f"SPEC = importlib.util.spec_from_file_location('target', Path(__file__).parents[{subscript}]{joined})\n"
+        )
+        (item,) = extract_dynamic_imports(tree, source_path=source_path)
+        assert isinstance(item, FileImportCall)
+        return item.location
+
+    in_range = location(str(depth - 1))
+    assert in_range.operations[0] == ("parents", depth - 1)
+    assert source_file_target(in_range, file_to_mod) == "core.target"
+    # Path.parents[i] 越界在运行时抛 IndexError，静态求值同样求不出，不停在根目录上。
+    assert source_file_target(location(str(depth)), file_to_mod) is None
+
+
 @pytest.mark.parametrize(
     "mutated_source",
     [
@@ -311,7 +444,7 @@ def test_canonical_call_ast_is_identical_across_python_versions() -> None:
         "def load_ext(path):\n"
         "    return importlib.util.spec_from_file_location('\\U00030000', path)\n"
     )
-    _, unresolved = dyn_imports(ast.parse(module_source))
+    _, unresolved = resolve_dynamic_imports(extract_dynamic_imports(ast.parse(module_source), source_path="ext.py"), {})
     local_dyn = [(item.expression, item.call_ast) for item in unresolved]
     assert local_dyn == [
         (
@@ -325,11 +458,12 @@ def test_canonical_call_ast_is_identical_across_python_versions() -> None:
     if venv_python.is_file() and venv_python.resolve() != Path(sys.executable).resolve():
         code = (
             "import ast, json; "
-            "from tools.import_cycle_analysis import dyn_imports; "
+            "from tools.import_cycle_analysis import extract_dynamic_imports, resolve_dynamic_imports; "
             "from tools.import_cycle_graph import canonical_call_ast; "
             f"exprs = {expressions!r}; "
             f"mod_src = {module_source!r}; "
-            "_, unresolved = dyn_imports(ast.parse(mod_src)); "
+            "_, unresolved = resolve_dynamic_imports("
+            "extract_dynamic_imports(ast.parse(mod_src), source_path='ext.py'), {}); "
             "print(json.dumps({"
             "'ast': [canonical_call_ast(ast.parse(e, mode='eval').body) for e in exprs], "
             "'dyn': [[u.expression, u.call_ast] for u in unresolved]"

@@ -26,6 +26,7 @@ import 四分类(决定一条 import 边进哪张图):
   1  --fail-on-new-cycle 检出基线外新增环 / 圈内锁定边 / 未解析动态导入;--fail-on-hard-cycle 检出硬加载期环;
      --update-baseline 未加 --allow-growth 时遇到增长
   2  工具自身错误、基线缺失或异常、正式模式下源码解析失败
+  --all-scopes 两档各自照常判定并报告，退出码取两档中最大的一个。
 
 口径要点(经 Codex 对抗核验修正,详见 .codestable/audits/2026-06-28-circular-imports/):
   - `from . import 兄弟模块` 不连"包根"假边:仅当确有 name 来自 __init__/包符号时才连包根。
@@ -34,7 +35,9 @@ import 四分类(决定一条 import 边进哪张图):
   - 运行时图 = hard + cond + lazy(排除 typeonly,运行时不执行)。
 
 扫描范围按 tools/path_roles.py 的路径角色：默认扫生产与宿主工具代码；测试角色(tests/ 与 tools/host_tests/)
-只在 --include-tests 时纳入。
+只在 --include-tests 时纳入。--all-scopes 在同一进程里依次跑生产档与含测试档，各按自己的默认基线判定。
+每个文件的语法导入项只取决于它的源码与路径，与扫描范围和文件系统状态无关：单次 --all-scopes 调用周期内，
+两档按规范化路径共享成功解析出的导入提取结果（不设跨调用的模块级缓存），再各自按当次的文件系统与模块索引解析成边。
 Py3.8 兼容、纯标准库。
 """
 from __future__ import annotations
@@ -44,12 +47,21 @@ import ast
 import importlib.util
 import json
 import os
+import posixpath
 import sys
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from tools import import_cycle_graph as _graph
-from tools.import_cycle_analysis import classify, dyn_imports, expand_parent_packages, resolve_targets
+from tools.import_cycle_analysis import (
+    ClassifiedImports,
+    DynamicImportItem,
+    classify,
+    expand_parent_packages,
+    extract_dynamic_imports,
+    resolve_dynamic_imports,
+    resolve_targets,
+)
 from tools.import_cycle_baseline import (
     CycleBaselineComparison,
     CycleBaselineError,
@@ -70,7 +82,6 @@ FILE_CYCLE_SEMANTICS = "explicit import edges plus implicit parent-package __ini
 
 path_to_mod = _graph.module_from_path
 cur_pkg_parts = _graph.current_package_parts
-tdir = _graph.target_directory
 render_text = _graph.render_text
 
 
@@ -81,15 +92,62 @@ _file_cycle_records = _graph.file_cycle_records
 _delayed_dir_cycle_records = _graph.delayed_dir_cycle_records
 
 
-def _index_modules(roles: Sequence[str], repo_root: str) -> Tuple[Dict[str, str], Dict[str, str]]:
+class _ModuleFile(NamedTuple):
+    path: str
+    module: str
+    rel_path: str
+    directory: str
+
+
+class _ModuleIndex(NamedTuple):
+    """一次扫描的模块索引：每个源文件的模块名、仓库相对路径（`/` 分隔）与所在目录（仓库根记作 "."）只换算一次。"""
+
+    files: Tuple[_ModuleFile, ...]
+    file_to_mod: Dict[str, str]
+    mod_to_file: Dict[str, str]
+    #: 模块 → 所在目录，与 mod_to_file 指向同一个文件；目录边按它取目标目录。
+    directories: Dict[str, str]
+
+
+def _index_modules(roles: Sequence[str], repo_root: str) -> _ModuleIndex:
+    files: List[_ModuleFile] = []
     file_to_mod: Dict[str, str] = {}
     mod_to_file: Dict[str, str] = {}
+    directories: Dict[str, str] = {}
     for rel in iter_role_files(repo_root, roles, (".py",)):
-        absolute = os.path.abspath(os.path.join(repo_root, rel))
-        module = path_to_mod(rel)
-        file_to_mod[absolute] = module
-        mod_to_file[module] = absolute
-    return file_to_mod, mod_to_file
+        module_file = _ModuleFile(
+            os.path.abspath(os.path.join(repo_root, rel)), path_to_mod(rel), rel, posixpath.dirname(rel) or "."
+        )
+        files.append(module_file)
+        file_to_mod[module_file.path] = module_file.module
+        mod_to_file[module_file.module] = module_file.path
+        directories[module_file.module] = module_file.directory
+    return _ModuleIndex(tuple(files), file_to_mod, mod_to_file, directories)
+
+
+class _ModuleImports(NamedTuple):
+    """一个源文件语法上的全部导入项，与扫描范围无关；每次扫描再按当次的模块索引解析成边。"""
+
+    statements: ClassifiedImports
+    dynamic: Tuple[DynamicImportItem, ...]
+
+
+def _parse_module_imports(path: str) -> _ModuleImports:
+    """读源码并提取语法上的导入项；读取、解码或解析失败照常抛出。"""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    tree = ast.parse(data.decode("utf-8"))
+    return _ModuleImports(classify(tree), extract_dynamic_imports(tree, source_path=path))
+
+
+def _module_imports(path: str, parsed_imports: Optional[Dict[str, _ModuleImports]]) -> _ModuleImports:
+    key = os.path.normpath(os.path.abspath(path))
+    if parsed_imports is not None and key in parsed_imports:
+        return parsed_imports[key]
+    imports = _parse_module_imports(path)
+    if parsed_imports is not None:
+        parsed_imports[key] = imports
+    return imports
 
 
 def _add_edge(
@@ -102,15 +160,17 @@ def _add_edge(
     source_dir: str,
     rel_path: str,
     line: int,
-    mod_to_file: Dict[str, str],
-    repo_root: str,
-    include_directory_edge: bool = True,
+    directories: Dict[str, str],
+    include_directory_edge: bool,
 ) -> None:
     if target_mod == source_mod:
         return
     edges_file[kind][(source_mod, target_mod)].append((rel_path, line))
-    target_dir = tdir(target_mod, mod_to_file, repo_root)
-    if include_directory_edge and target_dir is not None and target_dir != source_dir:
+    # 父包初始化的隐式边只进文件图；目标目录只给要进目录图的边查。
+    if not include_directory_edge:
+        return
+    target_dir = directories[target_mod]
+    if target_dir != source_dir:
         edges_dir[kind][(source_dir, target_dir)].append((rel_path, line, target_mod))
 
 
@@ -137,23 +197,20 @@ def _resolved_dynamic_target(
 
 
 def _collect_module_edges(
-    ab: str,
-    mod: str,
-    tree: ast.AST,
-    file_to_mod: Dict[str, str],
-    mod_to_file: Dict[str, str],
+    module_file: _ModuleFile,
+    imports: _ModuleImports,
+    index: _ModuleIndex,
     edges_file: dict,
     explicit_edges_file: dict,
     edges_dir: dict,
     unresolved_dynamic_imports: List[dict],
     parent_package_init_edges: List[dict],
-    repo_root: str,
 ) -> None:
-    pkg = cur_pkg_parts(ab, mod)
-    rel = os.path.relpath(ab, repo_root).replace("\\", "/")
-    source_dir = os.path.dirname(os.path.relpath(ab, repo_root)).replace("\\", "/") or "."
-    for node, kind in classify(tree):
-        direct_targets = resolve_targets(node, pkg, mod_to_file, include_parent_packages=False)
+    mod, rel, source_dir = module_file.module, module_file.rel_path, module_file.directory
+    mod_to_file = index.mod_to_file
+    pkg = cur_pkg_parts(module_file.path, mod)
+    for node, kind in imports.statements:
+        direct_targets = resolve_targets(node, pkg, mod_to_file)
         for target_mod in expand_parent_packages(direct_targets, mod_to_file):
             parent_init = target_mod not in direct_targets
             _add_edge(
@@ -164,24 +221,17 @@ def _collect_module_edges(
                 target_mod=target_mod,
                 source_dir=source_dir,
                 rel_path=rel,
-                line=node.lineno,  # type: ignore[attr-defined]
-                mod_to_file=mod_to_file,
-                repo_root=repo_root,
+                line=node.lineno,
+                directories=index.directories,
                 include_directory_edge=not parent_init,
             )
             if not parent_init:
-                explicit_edges_file[kind][(mod, target_mod)].append((rel, node.lineno))  # type: ignore[attr-defined]
+                explicit_edges_file[kind][(mod, target_mod)].append((rel, node.lineno))
             if parent_init:
                 parent_package_init_edges.append(
-                    {
-                        "source": mod,
-                        "target": target_mod,
-                        "file": rel,
-                        "line": node.lineno,  # type: ignore[attr-defined]
-                        "context": kind,
-                    }
+                    {"source": mod, "target": target_mod, "file": rel, "line": node.lineno, "context": kind}
                 )
-    resolved_dynamic, unresolved_dynamic = dyn_imports(tree, source_path=ab, file_to_mod=file_to_mod)
+    resolved_dynamic, unresolved_dynamic = resolve_dynamic_imports(imports.dynamic, index.file_to_mod)
     for dynamic_import in resolved_dynamic:
         raw_target, package = dynamic_import.target, dynamic_import.package
         kind, line = dynamic_import.context, dynamic_import.line
@@ -200,8 +250,7 @@ def _collect_module_edges(
                 source_dir=source_dir,
                 rel_path=rel,
                 line=line,
-                mod_to_file=mod_to_file,
-                repo_root=repo_root,
+                directories=index.directories,
                 include_directory_edge=not parent_init,
             )
             if not parent_init:
@@ -228,9 +277,14 @@ def _dynamic_targets(dynamic_import: tuple, target_mod: Optional[str], mod_to_fi
     return expand_parent_packages([target_mod], mod_to_file) if target_mod else []
 
 
-def scan(roles: Sequence[str], repo_root: str) -> dict:
+def scan(
+    roles: Sequence[str],
+    repo_root: str,
+    *,
+    parsed_imports: Optional[Dict[str, _ModuleImports]] = None,
+) -> dict:
     """扫描属于给定路径角色的 Python 文件,返回四类环 + 边计数 + 解析失败的结构化结果。"""
-    file_to_mod, mod_to_file = _index_modules(roles, repo_root)
+    index = _index_modules(roles, repo_root)
     edges_file = {k: defaultdict(list) for k in _graph.IMPORT_KINDS}
     explicit_edges_file = {k: defaultdict(list) for k in _graph.IMPORT_KINDS}
     edges_dir = {k: defaultdict(list) for k in _graph.IMPORT_KINDS}
@@ -238,25 +292,21 @@ def scan(roles: Sequence[str], repo_root: str) -> dict:
     unresolved_dynamic_imports: List[dict] = []
     parent_package_init_edges: List[dict] = []
 
-    for ab, mod in file_to_mod.items():
+    for module_file in index.files:
         try:
-            with open(ab, encoding="utf-8") as handle:
-                tree = ast.parse(handle.read())
+            imports = _module_imports(module_file.path, parsed_imports)
         except (OSError, SyntaxError, UnicodeError) as exc:
-            parse_errors.append({"file": os.path.relpath(ab, repo_root), "error": str(exc)})
+            parse_errors.append({"file": module_file.rel_path, "error": str(exc)})
             continue
         _collect_module_edges(
-            ab,
-            mod,
-            tree,
-            file_to_mod,
-            mod_to_file,
+            module_file,
+            imports,
+            index,
             edges_file,
             explicit_edges_file,
             edges_dir,
             unresolved_dynamic_imports,
             parent_package_init_edges,
-            repo_root,
         )
 
     hard_dir = _merge(edges_dir, ("hard",))
@@ -274,7 +324,7 @@ def scan(roles: Sequence[str], repo_root: str) -> dict:
     explicit_rt_file_sccs = _graph.tarjan(_adj(explicit_rt_file))
 
     return {
-        "module_count": len(file_to_mod),
+        "module_count": len(index.files),
         "scan_roots": list(role_roots(roles)),
         "file_cycle_semantics": FILE_CYCLE_SEMANTICS,
         "parse_errors": parse_errors,
@@ -307,6 +357,12 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
         help="把测试角色(tests/ 与 tools/host_tests/)也纳入扫描(默认只扫生产与宿主工具代码)",
     )
     parser.add_argument(
+        "--all-scopes",
+        action="store_true",
+        help="同一进程内依次跑生产档与含测试档，含测试档复用生产档已提取的源码导入项；"
+        "各档按自己的默认基线判定，退出码取两档中最严重的",
+    )
+    parser.add_argument(
         "--fail-on-hard-cycle",
         action="store_true",
         help="检出任何硬加载期目录环/文件环即退出码 1(治理完成后用,严格禁环)",
@@ -334,26 +390,17 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument(
         "--quiet-when-clean",
         action="store_true",
-        help="无需报告时完全不输出(clean 含义随模式:相对基线无新增 / 无任何硬环)",
+        help="无需报告时完全不输出(clean 含义随模式:相对基线无新增 / 无任何硬环);--fail-on-hard-cycle 阻断时照常输出",
     )
     parser.add_argument("--repo-root", default=resolve_repo_root(), help=argparse.SUPPRESS)
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.baseline is None:
-        args.baseline = default_baseline_path(args.repo_root, include_tests=bool(args.include_tests))
+    if args.all_scopes and (args.include_tests or args.baseline is not None or args.update_baseline or args.json):
+        parser.error("--all-scopes 两档各用自己的默认基线，不能与 --include-tests、--baseline、--update-baseline、--json 合用")
     return args
 
 
 def _error(message: str) -> None:
     print(f"[import-cycles] {message}", file=sys.stderr, flush=True)
-
-
-def _load_scan_result(args: argparse.Namespace) -> Tuple[Optional[dict], int]:
-    roles = WITH_TESTS_SCOPE_ROLES if args.include_tests else PRODUCTION_SCOPE_ROLES
-    try:
-        return scan(roles, args.repo_root), 0
-    except Exception as exc:
-        _error(f"扫描自身异常，无法产出可信结果：{exc}")
-        return None, 2
 
 
 def _print_parse_errors(result: dict) -> None:
@@ -368,11 +415,14 @@ def _print_parse_errors(result: dict) -> None:
 def _print_result(
     result: dict,
     args: argparse.Namespace,
+    scope: str,
     comparison: Optional[CycleBaselineComparison],
 ) -> None:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
+    if args.all_scopes:
+        print(f"[import-cycles] ===== 扫描范围：{scope} =====", flush=True)
     print(render_text(result), flush=True)
     if not args.fail_on_new_cycle or comparison is None:
         return
@@ -383,28 +433,28 @@ def _print_result(
 
 
 def _baseline_comparison(
-    args: argparse.Namespace,
+    baseline: str,
     result: dict,
     scope: str,
 ) -> Tuple[Optional[CycleBaselineComparison], int]:
     try:
-        comparison = compare_with_baseline(args.baseline, result, expected_scope=scope)
+        comparison = compare_with_baseline(baseline, result, expected_scope=scope)
     except CycleBaselineError as exc:
         _error(str(exc))
         return None, 2
     if comparison.baseline_missing:
         _error(
-            f"正式循环门禁缺少 {scope!r} 基线：{args.baseline}；"
+            f"正式循环门禁缺少 {scope!r} 基线：{baseline}；"
             "请先查看完整扫描差异，确认无新增债务后再受控执行 --update-baseline"
         )
         return None, 2
     return comparison, 0
 
 
-def _update_baseline(args: argparse.Namespace, result: dict, scope: str) -> int:
+def _update_baseline(args: argparse.Namespace, baseline: str, result: dict, scope: str) -> int:
     if not args.allow_growth:
         try:
-            comparison = compare_with_baseline(args.baseline, result, expected_scope=scope)
+            comparison = compare_with_baseline(baseline, result, expected_scope=scope)
         except CycleBaselineError as exc:
             _error(str(exc))
             return 2
@@ -413,46 +463,56 @@ def _update_baseline(args: argparse.Namespace, result: dict, scope: str) -> int:
             _error("基线刷新被拒绝：存在上面列出的增长；请先断开新增依赖，或人工核对后加 --allow-growth")
             return 1
     try:
-        write_baseline(args.baseline, result, scope=scope)
+        write_baseline(baseline, result, scope=scope)
     except OSError as exc:
-        _error(f"无法写入循环依赖基线 {args.baseline}：{exc}")
+        _error(f"无法写入循环依赖基线 {baseline}：{exc}")
         return 2
-    rel = os.path.relpath(args.baseline, args.repo_root)
+    rel = os.path.relpath(baseline, args.repo_root)
     print(f"[import-cycles] {scope} 基线已刷新：{cycle_count_summary(result)} -> {rel}", flush=True)
     return 0
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = _parse_args(argv)
-    result, error_code = _load_scan_result(args)
-    if result is None:
-        return error_code
-
+def _run_scope(
+    args: argparse.Namespace,
+    *,
+    include_tests: bool,
+    parsed_imports: Optional[Dict[str, _ModuleImports]] = None,
+) -> int:
+    """扫一档并按本次的模式判定，返回这一档的退出码。"""
+    roles = WITH_TESTS_SCOPE_ROLES if include_tests else PRODUCTION_SCOPE_ROLES
+    try:
+        result = scan(roles, args.repo_root, parsed_imports=parsed_imports)
+    except Exception as exc:
+        _error(f"扫描自身异常，无法产出可信结果：{exc}")
+        return 2
+    scope = baseline_scope(include_tests)
     formal_mode = bool(args.fail_on_new_cycle or args.fail_on_hard_cycle or args.update_baseline)
     if formal_mode and result["parse_errors"]:
-        _print_result(result, args, None)
+        _print_result(result, args, scope, None)
         _print_parse_errors(result)
         return 2
 
-    scope = baseline_scope(bool(args.include_tests))
+    baseline = args.baseline if args.baseline is not None else default_baseline_path(args.repo_root, include_tests=include_tests)
     if args.update_baseline:
-        return _update_baseline(args, result, scope)
+        return _update_baseline(args, baseline, result, scope)
 
     has_hard = bool(result["hard_dir_cycles"]) or bool(result["hard_file_cycles"])
     comparison: Optional[CycleBaselineComparison] = None
     if args.fail_on_new_cycle:
-        comparison, error_code = _baseline_comparison(args, result, scope)
+        comparison, error_code = _baseline_comparison(baseline, result, scope)
         if comparison is None:
-            _print_result(result, args, None)
+            _print_result(result, args, scope, None)
             return error_code
 
     clean = comparison.clean if comparison is not None else not has_hard
-    if args.quiet_when_clean and clean and not args.json:
+    blocked_by_hard_cycle = args.fail_on_hard_cycle and has_hard
+    # 静默只给无需报告的结果；--fail-on-hard-cycle 阻断时，即使相对基线无新增也要输出并以 1 退出。
+    if args.quiet_when_clean and clean and not blocked_by_hard_cycle and not args.json:
         return 0
 
-    _print_result(result, args, comparison)
+    _print_result(result, args, scope, comparison)
 
-    if args.fail_on_hard_cycle and has_hard:
+    if blocked_by_hard_cycle:
         if not args.json:
             print(
                 f"[import-cycles] ⚠️ 检出硬加载期环(目录 {len(result['hard_dir_cycles'])} / "
@@ -463,6 +523,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if comparison is not None and comparison.has_new:
         return 1
     return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _parse_args(argv)
+    scopes = (False, True) if args.all_scopes else (bool(args.include_tests),)
+    shared_imports: Optional[Dict[str, _ModuleImports]] = {} if args.all_scopes else None
+    # 退出码 2（工具错误）比 1（检出增长或硬环）更严重，取各档最大值；每一档都照常跑完并报告。
+    return max(_run_scope(args, include_tests=include_tests, parsed_imports=shared_imports) for include_tests in scopes)
 
 
 if __name__ == "__main__":

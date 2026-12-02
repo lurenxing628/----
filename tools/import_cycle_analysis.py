@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import ast
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from tools import import_cycle_graph as _graph
 
+ImportStatement = Union[ast.Import, ast.ImportFrom]
+ClassifiedImports = List[Tuple[ImportStatement, str]]
 
-def classify(tree: ast.AST) -> List[Tuple[ast.AST, str]]:
-    out: List[Tuple[ast.AST, str]] = []
-    for statement in tree.body:  # type: ignore[attr-defined]
+
+def classify(tree: ast.Module) -> ClassifiedImports:
+    out: ClassifiedImports = []
+    for statement in tree.body:
         _classify_statement(statement, "hard", out)
     return out
 
 
-def _classify_statement(statement: ast.AST, context: str, out: List[Tuple[ast.AST, str]]) -> None:
+def _classify_statement(statement: ast.AST, context: str, out: ClassifiedImports) -> None:
     if isinstance(statement, (ast.Import, ast.ImportFrom)):
         out.append((statement, context))
         return
@@ -37,7 +40,7 @@ def _classify_statement(statement: ast.AST, context: str, out: List[Tuple[ast.AS
         _classify_body(statement.body, context, out)
 
 
-def _classify_body(statements: Sequence[ast.AST], context: str, out: List[Tuple[ast.AST, str]]) -> None:
+def _classify_body(statements: Sequence[ast.AST], context: str, out: ClassifiedImports) -> None:
     for statement in statements:
         _classify_statement(statement, context, out)
 
@@ -52,7 +55,7 @@ def _conditional_context(context: str) -> str:
     return context if context in ("lazy", "typeonly") else "cond"
 
 
-def _classify_if(statement: ast.If, context: str, out: List[Tuple[ast.AST, str]]) -> None:
+def _classify_if(statement: ast.If, context: str, out: ClassifiedImports) -> None:
     if _is_type_checking_test(statement.test):
         _classify_body(statement.body, "typeonly", out)
         _classify_body(statement.orelse, context, out)
@@ -62,7 +65,7 @@ def _classify_if(statement: ast.If, context: str, out: List[Tuple[ast.AST, str]]
     _classify_body(statement.orelse, branch_context, out)
 
 
-def _classify_try(statement: ast.Try, context: str, out: List[Tuple[ast.AST, str]]) -> None:
+def _classify_try(statement: ast.Try, context: str, out: ClassifiedImports) -> None:
     branch_context = _conditional_context(context)
     _classify_body(statement.body, branch_context, out)
     for handler in statement.handlers:
@@ -74,6 +77,27 @@ def _classify_try(statement: ast.Try, context: str, out: List[Tuple[ast.AST, str
 ResolvedDynamicImport = Union[_graph.ResolvedFileImport, _graph.ResolvedNameImport]
 UnresolvedDynamicImport = _graph.UnresolvedDynamicImport
 LoaderCandidates = Dict[str, Set[str]]
+
+
+class FileImportCall(NamedTuple):
+    """`spec_from_file_location` 调用的语法提取结果；`location` 只记语法上的路径表达式。
+
+    位置按当时的文件系统指向哪个文件（含符号链接）、该文件归哪个模块，都留到 `resolve_dynamic_imports`
+    按当次扫描判定。`standard_call` 表示模块名是静态字符串、只用 name/location 两个标准参数，
+    只有这种调用才可能解析成文件导入。
+    """
+
+    location: Optional[_graph.StaticValue]
+    standard_call: bool
+    context: str
+    line: int
+    scope: str
+    expression: str
+    call_ast: str
+
+
+#: 一个源文件的动态导入提取项，只取决于它的源码与路径：文件导入调用留到 `resolve_dynamic_imports` 再判定。
+DynamicImportItem = Union[_graph.ResolvedNameImport, UnresolvedDynamicImport, FileImportCall]
 
 
 def _dynamic_loader_kind(func: ast.AST, aliases: Dict[str, str]) -> Optional[str]:
@@ -135,7 +159,7 @@ def _dynamic_argument_text(node: ast.AST) -> str:
 
 
 class _DynamicImportVisitor(ast.NodeVisitor):
-    def __init__(self, source_path: Optional[str], file_to_mod: Optional[Dict[str, str]]) -> None:
+    def __init__(self, source_path: str) -> None:
         self.context = "hard"
         self.aliases = {"__import__": "__import__"}
         self.candidates: LoaderCandidates = {"__import__": {"__import__"}}
@@ -143,15 +167,15 @@ class _DynamicImportVisitor(ast.NodeVisitor):
         self.scope_kind = "root"
         self.class_outer_aliases: Dict[str, str] = {}
         self.class_outer_candidates: LoaderCandidates = {}
-        self.values: Dict[str, _graph.StaticValue] = {"__package__": "__package__", "__name__": "__name__"}
-        if source_path is not None:
-            self.values["__file__"] = source_path
-        self.file_to_mod = file_to_mod or {}
+        self.values: Dict[str, _graph.StaticValue] = {
+            "__package__": "__package__",
+            "__name__": "__name__",
+            "__file__": source_path,
+        }
         self.scope_assignments: Dict[str, ast.AST] = {}
         self.class_outer_values: Dict[str, _graph.StaticValue] = {}
         self.scope_parts: Tuple[str, ...] = ()
-        self.resolved: List[ResolvedDynamicImport] = []
-        self.unresolved: List[UnresolvedDynamicImport] = []
+        self.items: List[DynamicImportItem] = []
 
     @property
     def current_scope(self) -> str:
@@ -349,7 +373,7 @@ class _DynamicImportVisitor(ast.NodeVisitor):
         first_arg = _call_argument(node, 0, "name")
         if loader_kind:
             if first_arg is None:
-                self.unresolved.append(
+                self.items.append(
                     _graph.UnresolvedDynamicImport(
                         self.context, node.lineno, self.current_scope, loader_kind,
                         f"{loader_kind}(<missing name>)", _graph.canonical_call_ast(node),
@@ -362,7 +386,7 @@ class _DynamicImportVisitor(ast.NodeVisitor):
         elif _is_unproven_dynamic_loader(node.func, self.candidates):
             argument = "<missing name>" if first_arg is None else _dynamic_argument_text(first_arg)
             expression = f"unproven loader binding: {_dynamic_argument_text(node.func)}({argument})"
-            self.unresolved.append(
+            self.items.append(
                 _graph.UnresolvedDynamicImport(
                     self.context, node.lineno, self.current_scope, "unproven",
                     expression, _graph.canonical_call_ast(node),
@@ -378,7 +402,7 @@ class _DynamicImportVisitor(ast.NodeVisitor):
             package = _graph.static_import_value(package_arg, self.values, self.aliases) if package_arg else None
             package = package if target.startswith(".") and isinstance(package, str) else None
             if not target.startswith(".") or package is not None:
-                self.resolved.append(
+                self.items.append(
                     _graph.ResolvedNameImport(
                         target, package, self.context, node.lineno, self.current_scope, loader_kind, call_ast
                     )
@@ -388,7 +412,7 @@ class _DynamicImportVisitor(ast.NodeVisitor):
         else:
             argument = _dynamic_argument_text(first_arg)
             expression = argument if loader_kind == "import_module" else f"{loader_kind}({argument})"
-        self.unresolved.append(
+        self.items.append(
             _graph.UnresolvedDynamicImport(
                 self.context, node.lineno, self.current_scope, loader_kind, expression, call_ast
             )
@@ -396,20 +420,19 @@ class _DynamicImportVisitor(ast.NodeVisitor):
 
     def _record_file_import(self, node: ast.Call, first_arg: ast.AST) -> None:
         location = _call_argument(node, 1, "location")
-        value = _graph.static_import_value(location, self.values, self.aliases) if location else None
-        target = _graph.source_file_target(value, self.file_to_mod)
         name = _graph.static_import_value(first_arg, self.values, self.aliases)
         standard_args = len(node.args) <= 2 and all(k.arg in {"name", "location"} for k in node.keywords)
-        if target is not None and isinstance(name, str) and standard_args:
-            self.resolved.append(_graph.ResolvedFileImport(target, None, self.context, node.lineno))
-        else:
-            expression = f"spec_from_file_location({_dynamic_argument_text(first_arg)})"
-            self.unresolved.append(
-                _graph.UnresolvedDynamicImport(
-                    self.context, node.lineno, self.current_scope, "spec_from_file_location",
-                    expression, _graph.canonical_call_ast(node),
-                )
+        self.items.append(
+            FileImportCall(
+                _graph.static_import_value(location, self.values, self.aliases) if location else None,
+                isinstance(name, str) and standard_args,
+                self.context,
+                node.lineno,
+                self.current_scope,
+                f"spec_from_file_location({_dynamic_argument_text(first_arg)})",
+                _graph.canonical_call_ast(node),
             )
+        )
 
 
 def _call_argument(call: ast.Call, position: int, *keyword_names: str) -> Optional[ast.AST]:
@@ -422,26 +445,47 @@ def _call_argument(call: ast.Call, position: int, *keyword_names: str) -> Option
     return None
 
 
-def dyn_imports(
-    tree: ast.AST, *, source_path: Optional[str] = None, file_to_mod: Optional[Dict[str, str]] = None,
-) -> Tuple[List[ResolvedDynamicImport], List[UnresolvedDynamicImport]]:
-    visitor = _DynamicImportVisitor(source_path, file_to_mod)
+def extract_dynamic_imports(tree: ast.Module, *, source_path: str) -> Tuple[DynamicImportItem, ...]:
+    """按源码出现顺序提取动态导入项；`source_path` 是 `__file__` 的取值。
+
+    结果只取决于语法树与源文件路径，不读文件系统，同一份源码的提取结果可以跨扫描复用。
+    """
+    visitor = _DynamicImportVisitor(source_path)
     visitor.visit(tree)
-    return visitor.resolved, visitor.unresolved
+    return tuple(visitor.items)
 
 
-def resolve_targets(
-    node: ast.AST,
-    pkg: List[str],
-    mod_to_file: Dict[str, str],
-    *,
-    include_parent_packages: bool = True,
-) -> List[str]:
+def _resolve_file_import(
+    call: FileImportCall, file_to_mod: Dict[str, str]
+) -> Union[_graph.ResolvedFileImport, UnresolvedDynamicImport]:
+    target = _graph.source_file_target(call.location, file_to_mod) if call.standard_call else None
+    if target is not None:
+        return _graph.ResolvedFileImport(target, None, call.context, call.line)
+    return _graph.UnresolvedDynamicImport(
+        call.context, call.line, call.scope, "spec_from_file_location", call.expression, call.call_ast
+    )
+
+
+def resolve_dynamic_imports(
+    items: Sequence[DynamicImportItem], file_to_mod: Dict[str, str]
+) -> Tuple[List[ResolvedDynamicImport], List[UnresolvedDynamicImport]]:
+    """按当时的文件系统与当次扫描的模块索引把提取项分成已解析与未解析两组，各组保持源码顺序。"""
+    resolved: List[ResolvedDynamicImport] = []
+    unresolved: List[UnresolvedDynamicImport] = []
+    for item in items:
+        settled = _resolve_file_import(item, file_to_mod) if isinstance(item, FileImportCall) else item
+        if isinstance(settled, _graph.UnresolvedDynamicImport):
+            unresolved.append(settled)
+        else:
+            resolved.append(settled)
+    return resolved, unresolved
+
+
+def resolve_targets(node: ImportStatement, pkg: List[str], mod_to_file: Dict[str, str]) -> List[str]:
+    """The modules an import statement names explicitly; parent package initialization is expanded separately."""
     if isinstance(node, ast.ImportFrom):
-        targets = _import_from_targets(node, pkg, mod_to_file)
-    else:
-        targets = _direct_import_targets(node, mod_to_file)
-    return expand_parent_packages(targets, mod_to_file) if include_parent_packages else targets
+        return _import_from_targets(node, pkg, mod_to_file)
+    return _direct_import_targets(node, mod_to_file)
 
 
 def expand_parent_packages(targets: Sequence[str], mod_to_file: Dict[str, str]) -> List[str]:
@@ -481,7 +525,5 @@ def _all_names_are_child_modules(base: str, names: List[str], mod_to_file: Dict[
     return bool(names) and all((base + "." + name) in mod_to_file for name in names)
 
 
-def _direct_import_targets(node: ast.AST, mod_to_file: Dict[str, str]) -> List[str]:
-    if not isinstance(node, ast.Import):
-        return []
+def _direct_import_targets(node: ast.Import, mod_to_file: Dict[str, str]) -> List[str]:
     return [alias.name for alias in node.names if alias.name in mod_to_file]

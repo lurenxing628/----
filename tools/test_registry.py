@@ -175,9 +175,10 @@ def validate_required_regression_group_coverage(
 def scope_matches_path(path: str, scope: str) -> bool:
     """门禁范围（规格与登记表的 `*_file_scopes`、`target_paths`）匹配仓库相对路径的唯一实现。
 
-    `./` 加文件名通配（如 `./*.json`）只匹配仓库根下的文件，与路径角色的根目录通配同一判定
-    （`tools.path_roles.matches_root_file`）。其余范围按 fnmatch 宽语义：`*` 跨 `/`，所以 `*.py`
-    匹配全仓 `.py`；含 `**/` 的范围再按去掉 `**/` 匹配一次，让 `tools/**/*.py` 也覆盖 `tools/x.py`。
+    `./` 前缀从仓库根锚定：目录部分逐字相等、文件名按通配匹配，`./*.json` 只取仓库根下的文件，
+    `./tools/*.py` 只取 tools/ 下一层的文件；与路径角色的根目录通配同一判定（`tools.path_roles.matches_root_file`）。
+    其余范围按 fnmatch 宽语义：`*` 跨 `/`，所以 `*.py` 匹配全仓 `.py`；含 `**/` 的范围再按去掉 `**/`
+    匹配一次，让 `tools/**/*.py` 也覆盖 `tools/x.py`。
     """
     if scope.startswith(ROOT_FILE_SCOPE_PREFIX):
         return matches_root_file(path, scope[len(ROOT_FILE_SCOPE_PREFIX):])
