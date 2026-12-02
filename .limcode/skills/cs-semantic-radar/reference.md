@@ -74,7 +74,7 @@ concepts:
 
 - `run_semantic_guards.py`：定位 `.venv-semantic/bin/python` → `pytest .codestable/semantics/tests/`；缺环境给重建命令；`HYPOTHESIS_PROFILE` 默认 semantic_fast。
 - `run_drift_scan.py`：`.venv-semantic/bin/drift analyze --repo . --format json --progress none -o evidence/.../drift-baseline.json`；exit 0/1 都算成功（1=有 findings）；再出 markdown。
-- `check_concept_registry.py`：读 yaml + import 真模块，比对 plan_role 值集/标签、graph choices；不一致 exit 1。3.8/3.14 都能跑（只依赖 PyYAML + 项目代码）。
+- `check_concept_registry.py`：读 yaml + import 真模块，核对登记概念集合、`source_of_truth` 路径、`graph_analysis_mode` 字段规格/默认值/选项及 `fallback_degradation` 分类集；不一致 exit 1。3.8/3.14 都能跑（只依赖 PyYAML + 项目代码）。
 - `snapshot_json.py`：normalize（排序+易变键占位）→ `APS_UPDATE_SEMANTIC_SNAPSHOTS=1` 写基线否则断言；缺 snapshot 一律失败（不静默通过）。
 
 ## drift triage 6 类裁定

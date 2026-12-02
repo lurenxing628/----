@@ -7,7 +7,7 @@ description: 只读核对 APS 概念语义是否一致，或在明确授权时�
 
 ## 这个 skill 干什么
 
-普通 lint 抓单文件坏味道；cs-audit 抓代码债；cs-checkup 体检地基。但有一类债它们都接不住：**LLM 反复生成后，同一个概念（plan_role / graph_analysis_mode / 降级语义…）在不同地方悄悄长出第二种含义**——这就是"失忆债 / 语义漂移债"。
+普通 lint 抓单文件坏味道；cs-audit 抓代码债；cs-checkup 体检地基。但有一类债它们都接不住：**LLM 反复生成后，同一个概念（graph_analysis_mode / 降级语义…）在不同地方悄悄长出第二种含义**——这就是"失忆债 / 语义漂移债"。
 
 cs-semantic-radar 补这块。核心不是"自动改代码"，是建一套**长期资产 + 持续守卫**：
 
@@ -57,11 +57,9 @@ cs-semantic-radar 补这块。核心不是"自动改代码"，是建一套**长�
 
 ## 本项目的真收口点 / 真概念（判 P5、写身份证用）
 
-- **plan_role**：唯一收口 `core/models/schedule_plan_role.py`（PLAN_ROLE_LABELS / plan_role_label / VALID_PLAN_ROLES）。⚠️ 严禁为满足测试在 `core/services/scheduler/` 新建第二个 plan_role 模块——那就是它要治的 P5。严格校验在 `schedule_plan_query_service.resolve_plan_view`。
-- **graph_analysis_mode**：`config_field_spec.py`（enum, default 'on', choices off/report/on）；当前现状 `ARCHITECTURE.md` 第6节（on 已接入 ready 队列+图评分，与旧 ADR-0012 冲突 = SEM-0001 stale_doc）。
-- **数值解析收口点**：`core/shared/strict_parse.py`（parse_finite_int / parse_required_*）。
-- **资源归一收口点**：`normalize_schedule_resource_filter` / `report_context_filters.normalize_report_resource_filter`。
-- **降级语义**：灵魂线"坏数据不准静默兜底、宁可暴露错误也不自欺"。
+- **graph_analysis_mode**：`core/models/schedule_config_runtime_fields.py` + `core/services/scheduler/config/config_field_spec.py`（enum, default `'on'`, choices `off`/`report`/`on`）；当前现状见 `.codestable/architecture/ARCHITECTURE.md` 第 6 节（`on` 已接入 ready 队列与 GraphReady 候选池，历史 ADR-0012 旧口径差异见 `SEM-0001` 结案记录）。
+- **数值解析与编码收口点**：`core/shared/strict_parse.py`（`parse_required_int` / `parse_required_float` / `parse_bounded_positive_int` / `finite_float` / `is_exact_positive_int` / `is_stored_number` / `is_external_days` / `wire_int`）。
+- **降级语义（fallback_degradation）**：灵魂线"坏数据不准静默兜底、宁可暴露错误也不自欺"，台账与扫描口径见 `开发文档/技术债务治理台账.md` 与 `tools/quality_gate_scan.py`。
 
 ---
 
@@ -82,8 +80,8 @@ cs-semantic-radar 补这块。核心不是"自动改代码"，是建一套**长�
 
 ### Phase 2：建守卫（首次 / 新守卫）
 
-1. Hypothesis 性质测试打在**已存在的真收口点**上（plan_role 标签稳定性、config 默认值自洽、未知值 raise）。
-2. JSON snapshot 锁对外语义形状（中文标签映射、graph 配置默认值）。首次 `APS_UPDATE_SEMANTIC_SNAPSHOTS=1` 建基线。
+1. Hypothesis 性质测试打在**已存在的真收口点**上（config 默认值自洽、枚举合法值自洽、未知值 raise）。
+2. JSON snapshot 锁对外语义形状（如 graph 配置默认值与合法值集）。首次 `APS_UPDATE_SEMANTIC_SNAPSHOTS=1` 建基线。
 3. 写概念账本校验器 `tools/check_concept_registry.py`（账本 vs 真代码一致性，3.8/3.14 都能跑）。
 4. **负向验证每个 snapshot 守卫**：篡改→必须红，还原→绿。守卫不会红就是没用。
 

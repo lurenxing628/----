@@ -84,7 +84,7 @@ updated: 2026-11-09
 - **基础设置与事实**：`settings`、`facts`（`PreflightFacts`）、`batches`、`operations`（原始 `BatchOperation`）、`config`（`ScheduleConfigSnapshot`）、`start`、`end_date`、`readiness_gate_enabled`。
 - **完整 `algo_ops: Sequence[OpForScheduleAlgo]`**：精确定义为**可排工序 + 执行/合并外协保护节点**（见 [input.py:153](../../../core/services/workbench/run/input.py#L153) `_algorithm_scope`）。既不能把 skipped/合法待料工序塞回求解图，也不能从 `PreparedBusinessInput` 移走——否则会导致候选验证 [compute_validation.py:16](../../../core/services/workbench/run/compute_validation.py#L16)、[:49](../../../core/services/workbench/run/compute_validation.py#L49)、采用复核 [candidate_adoption_constraints.py:83](../../../core/services/workbench/run/candidate_adoption_constraints.py#L83)、[:152](../../../core/services/workbench/run/candidate_adoption_constraints.py#L152) 以及分件采用 [piece_adoption.py:78](../../../core/services/workbench/run/piece_adoption.py#L78) 断链。
 - **完整业务执行保护结构 `ExecutionGuardState`**：内聚 `execution_facts`（含多段实际资源占用 `execution_resource_segments`）、`execution_completed_op_ids`、`execution_seed_results` 以及 `execution_snapshot_revision / op_ids / op_count`（见 [input.py:104](../../../core/services/workbench/run/input.py#L104)、[candidate_adoption_constraints.py:27](../../../core/services/workbench/run/candidate_adoption_constraints.py#L27)、[schedule_orchestrator.py:83](../../../core/services/scheduler/run/schedule_orchestrator.py#L83)）。数量只在构造处求出一次，下游直接消费。
-- **`seeds: SeedPreparation`**：包含 `frozen_op_ids`、`seed_results`、`freeze_meta`、在种子准备阶段形成的**待排子集 `to_schedule: Sequence[OpForScheduleAlgo]`** 以及 `unscheduled_external_seed_by_op`。工时准入已在读取边界 `batch_model` / `operation_model` 一次完成；种子准备阶段仅保留完成种子先后序校验与固定人员资格校验（[schedule_input_runtime_support.py:82](../../../core/services/scheduler/run/schedule_input_runtime_support.py#L82)），采用路径同样执行该业务准入，绝不跳过。
+- **`seeds: SeedPreparation`**：包含 `frozen_op_ids`、`seed_results`、`freeze`、在种子准备阶段形成的**待排子集 `to_schedule: Sequence[OpForScheduleAlgo]`** 以及 `unscheduled_external_seed_by_op`。工时准入已在读取边界 `batch_model` / `operation_model` 一次完成；种子准备阶段仅保留完成种子先后序校验与固定人员资格校验（[schedule_input_runtime_support.py:82](../../../core/services/scheduler/run/schedule_input_runtime_support.py#L82)），采用路径同样执行该业务准入，绝不跳过。
 - **完整 `piece_scope: Optional[PieceScope]` 与显式前置关系 `predecessors: Mapping[int, Sequence[int]]`**：`piece_scope` 保留分件目标数量 `work.target_quantity` 与分件树范围（供 [piece_adoption.py:93](../../../core/services/workbench/run/piece_adoption.py#L93)、[:110](../../../core/services/workbench/run/piece_adoption.py#L110) 核验），`predecessors` 表达完整显式前置边。
 - **分类与基线约束**：`dispositions`、`baseline_version`（原 `prev_version`）、`latest_plan_rows`、`allowed_op_ids`（原 `schedule_output_allowed_op_ids`）、`missing_internal_resource_op_ids`、`operation_sources`。
 - **`operation_efforts: Sequence[OperationEffort]`**：在受理回执（[jobs.py:94-97](../../../core/services/workbench/run/jobs.py#L94-L97)）与计算结果发布（[result_preparation.py:78](../../../core/services/workbench/run/result_preparation.py#L78)）两个出口消费，供下游决策、候选工时与试调消费。其构造依赖 `seeds.to_schedule` 和 [input_effort.py:19](../../../core/services/workbench/run/input_effort.py#L19) 的 `saved_seed_efforts` 按原正式版本读取保留安排的历史工时需求（不能用当前模板重算保留安排）；仅正式采用路径不构造 `operation_efforts`（传 `()`）。
@@ -121,8 +121,8 @@ updated: 2026-11-09
 2. **缺表按实际依赖惰性解释**：
    `CalendarInputs` 显式区分缺表（`None`）与空表（`()`）。个人显式覆盖命中时不读取全局/班次表；轮休保持 `available + [] + 0`；只有实际计算走到缺失表的日期或人员时，才抛出携带 `missing_fact / policy_date` 的结构化异常，由 [archived_calendar.py:59](../../../core/services/workbench/facts/archived_calendar.py#L59) 转为局部 `unavailable`（完整保留其他 `known_windows`，见 [test_archived_calendar.py:193](../../../tests/workbench/test_archived_calendar.py#L193)）。
 
-3. **`provenance()` 与 `CalendarProjection`（[calendar_reading.py:20](../../../core/services/workbench/resource/calendar_reading.py#L20)、[calendars.py:128](../../../core/services/workbench/resource/calendars.py#L128)）**：
-   保留 `provenance()`；月历跨夜合计所需的次月 1 日通过显式扩展视图读取，按日惰性解析。次月 1 日坏数据只让月合计为 `None`，绝不阻断本月日格正常显示（见 [test_calendar_periods.py:445](../../../tests/calendar_maintenance/test_calendar_periods.py#L445)）；个人月历“未设置”保持 `explicit=False`。
+3. **`provenance()` 与月历读取（[engine.py:221](../../../core/services/scheduler/calendar/engine.py#L221)、[calendar_reading.py](../../../core/services/workbench/resource/calendar_reading.py)、[calendars.py:172](../../../core/services/workbench/resource/calendars.py#L172)）**：
+   `provenance()` 是 `CalendarEngine` 的方法，容量投影用它标明逐日来源；月历读取用 `CalendarEngine.with_global_rows` 派生引擎，逐日生效投影与月合计由 `calendar_reading.py` 的 `effective_calendar_day`、`month_stats` 给出。月末班次跨过零点时才补读次月 1 日那一行（`_following_row`），只用于月合计、按日惰性解析。次月 1 日坏数据只让月合计为 `None`，绝不阻断本月日格正常显示（见 [test_calendar_periods.py:417](../../../tests/calendar_maintenance/test_calendar_periods.py#L417)）；个人月历“未设置”保持 `explicit=False`。
 
 4. **跨夜尾巴分段计算同源**：
    提取消费已解析 `DayPolicy` 的“今日安排覆盖昨日跨夜尾巴”纯分段函数，同时服务排产引擎（[engine.py:313](../../../core/services/scheduler/calendar/engine.py#L313)）与容量投影（[plan_calendar_windows.py:33](../../../core/services/capacity/plan_calendar_windows.py#L33)），消除两处镜像分段逻辑。
@@ -152,7 +152,7 @@ class ExecutionGuardState:
 class SeedPreparation:
     frozen_op_ids: Set[int]
     seed_results: List[Dict[str, Any]]
-    freeze_meta: Mapping[str, Any]
+    freeze: "FreezeWindowOutcome"
     to_schedule: List["OpForScheduleAlgo"]
     unscheduled_external_seed_by_op: Mapping[int, Tuple[datetime, datetime]]
 
@@ -226,7 +226,7 @@ def prepare_business_input(
     facts: "PreflightFacts",
     config_snapshot: Optional["ScheduleConfigSnapshot"] = None,
     baseline: Optional[Mapping[str, Any]] = None,
-    held: Optional["HeldArrangements"] = None,
+    held: Optional["FreezeWindowOutcome"] = None,
     preflight_rows: Optional[Sequence[Mapping[str, Any]]] = None,
     admitted_dispositions: Any = _CLASSIFY_CURRENT,
     include_efforts: bool = True,
@@ -235,7 +235,7 @@ def prepare_business_input(
 def prepare_solver_input(business: PreparedBusinessInput) -> SolverInput: ...
 
 def calendar_inputs_from_capture(
-    capture: "ProductionFactsCapture", *, operator_ids: Optional[Iterable[str]] = None,
+    capture: "ProductionFactsCapture", *, operator_ids: Iterable[str],
 ) -> CalendarInputs: ...
 
 def calendar_inputs_from_facts(facts: Mapping[str, Any]) -> CalendarInputs: ...

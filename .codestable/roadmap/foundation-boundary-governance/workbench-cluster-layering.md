@@ -277,7 +277,7 @@ python3 -m tools.scan_import_cycles --fail-on-new-cycle
 | `piece_adoption_facts` | run | `run/piece_adoption_facts.py` |
 | `piece_adoption_trial` | run | `run/piece_adoption_trial.py` |
 | `preflight` | run | `run/preflight.py` |
-| `preflight_execution` | run | `run/preflight_execution.py` |
+| `preflight_execution` | run | `run/preflight_execution.py`（2026-11 已删，闭包投影由 `run/jobs_facts.py:closure_projections` 一次装载） |
 | `preflight_facts` | run | `run/preflight_facts.py` |
 | `preflight_result` | run | `run/preflight_result.py` |
 | `run_candidate_adoption` | run | `run/candidate_adoption.py` |

@@ -113,7 +113,7 @@ tags: [convention, ui-copy, glossary, workbench, frontend, backend-messages]
 | 文件大小 | MB，不用 MiB | 文件不超过 16 MB |
 | 括号 | 中文句里用全角 | 有效工时（小时） |
 | 百分比 | 数字紧跟 % | 利用率 96% |
-| 比较符号 | 允许 > < ≥ ≤ = | 仅看偏差 > 20% |
+| 比较符号 | 允许 > < ≥ ≤ = | 仅看绝对偏差 > 20% |
 | 版本 | 句子里"第 N 版"；表格单元格和页头身份标签允许 v3 | |
 | 量词 | 记录条、批次批、工序道、设备台、人员人、文件行 | |
 | 时间格式说明 | 给例子不给模板串 | "请按 2026-09-13 08:30 这样填" |
@@ -135,17 +135,16 @@ tags: [convention, ui-copy, glossary, workbench, frontend, backend-messages]
 
 ## E. 句式模板
 
-结果未知这一族提示，前端用 `WorkbenchTerms.outcomes`，后端用 `core/services/workbench/messages.py`，不再各域自己写。
+通用结果与异常提示，前端用 `WorkbenchTerms.outcomes`（写入结果未确认的统一文案在 `frontend/workbench/app/shared/network/transport.js`），后端用 `core/services/workbench/messages.py`，不再各域自己写。
 
-| 状态 | 模板 |
-|---|---|
-| 查询中 | 上次{操作}的结果还没查到，可能已经生效。请点「查询结果」，不要重复提交。 |
-| 被拒绝 | 上次{操作}没有生效：{原因}填写内容已保留，改好后重新提交。 |
-| 已成功 | {操作}已完成。{下一步} |
-| 结果不确定 | {操作}结果不确定，可能已经生效。请刷新后核对，不要重复提交。 |
-| 数据过期 | 数据已更新，请刷新后重试。刚才的选择已保留。 |
-| 功能未开通 | 此功能尚未开通。 |
-| 程序出错 | 操作没有完成。请刷新重试；仍不行请联系维护人员，并告知下方编号。 |
+| 状态 | 模板 | 来源 |
+|---|---|---|
+| 已成功 | {操作}已完成。{下一步} | `WorkbenchTerms.outcomes.done` |
+| 数据过期 | 数据已更新，请刷新后重试。刚才的选择已保留。 | `WorkbenchTerms.outcomes.stale` / `messages.STALE` |
+| 功能未开通 | 此功能尚未开通。 | `WorkbenchTerms.outcomes.unavailable` / `messages.UNAVAILABLE` |
+| 程序出错 | 操作没有完成。请刷新重试；仍不行请联系维护人员，并告知下方编号。 | `messages.FAILURE` |
+| 业务提交结果未确认 | 这次提交结果尚未确认，请勿刷新页面，直接点「重试核对上次结果」或原确认按钮按原编号核对；若本机服务未响应，请确认软件仍在运行后再试。 | `transport.js`（`write`） |
+| 系统维护结果未确认 | 这次维护结果尚未确认，请勿重复提交，先查看维护状态与维护记录核对上次结果。 | `transport.js`（`maintenance`） |
 
 其他错误提示统一三段式，最多两句：发生了什么 → 哪些没变 → 点哪里。动作要写界面上真实存在的按钮名。禁止只写系统没做什么。
 

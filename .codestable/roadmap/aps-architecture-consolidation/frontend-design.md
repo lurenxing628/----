@@ -139,6 +139,8 @@ Node 原生无法直接 `import` `.jsx` 源码，且现有契约测试依赖沙�
 
 ### 8.2 命令结算会话分层（拒绝带一串布尔开关的万能 `useCommand`）
 
+> **Schema v52 演进说明**：本节与第 9 节记录的是 **Schema v45 阶段**的历史设计方案；原设计的 `pending-store.js`、`localStorage` / `sessionStorage` 跨刷新命令意图恢复、跨标签页 Web Locks 互斥与按键 `GET` 回执查询消费均已在 **Schema v52 单机离线架构**中全面退役。现行底层会话为纯内存 `frontend/workbench/app/shared/session/command-session.js`（导出 `useIntentKey` / `useCommand`），在内存中绑定唯一 `request_key` 与冻结负载并经原 `POST` 入口实现同键幂等重放（遇未知结果冻结草稿并提供自包含 `replay()`），现行契约一律以 [workbench-shell.md](../../architecture/workbench-shell.md) 为准。
+
 不同领域的写操作具有真实的业务协议差异（例如：是否有预览确认流、排产任务的后台轮询、拒绝后是保留草稿供修改还是直接清除、重试是否沿用原 `request_key`）。若强行塞进一个带一串布尔配置开关的万能 `useCommand` Hook，只会制造新的伪可选分支与耦合（母题 A / J）。目标采用清晰的**双层架构**：
 
 1. **底层命令结算会话（`shared/session/command-session.js` + `pending-store.js`）**：
@@ -148,6 +150,8 @@ Node 原生无法直接 `import` `.jsx` 源码，且现有契约测试依赖沙�
    - 各页面的草稿、预览、二次确认，以及各业务协议特有的轮询、恢复、拒绝后保留还是清除本机记录、是否沿用 `request_key`，仍由各自领域协议模块直接表达。
 
 ## 9. 存储互斥边界与 7 条回执协议前后端同步消费
+
+> **Schema v52 演进说明（历史设计归档）**：本节所述的 `pending-store.js`、`localStorage` / `sessionStorage` 命令恢复、跨标签页 Web Locks 与 7 条按键 `GET` 回执查询消费均已在 **Schema v52 单机离线架构**中全面退役；现行 `localStorage` 仅保存主题、密度、经办人初值与阅读视图偏好，SQLite 业务写命令统一采用纯内存 `command-session.js`（`useIntentKey` / `useCommand`）冻结同键 `POST` 重放与后端 `WorkbenchCommandReceipts` 同事务幂等，现行行为以 [workbench-shell.md](../../architecture/workbench-shell.md) 为准。
 
 ### 9.1 守住本机存储与跨页互斥边界
 
@@ -219,4 +223,4 @@ Node 原生无法直接 `import` `.jsx` 源码，且现有契约测试依赖沙�
 - **Node `vm.Context` 契约宿主**：21 项 Node 契约测试（[`test_ui_refinement_node_contracts.py:13`](../../../tests/workbench/test_ui_refinement_node_contracts.py#L13)）与甘特 VM 宿主（[`gantt_current_runtime.cjs:7`](../../../tests/_support/gantt_current_runtime.cjs#L7)）全部通过 `esbuild + vm.createContext` 沙箱执行真实生产 ESM/JSX 源码，沙箱存储/网络/锁隔离与 Hook/替身注入正常工作。
 - **DTO 减负与 5 类真实边界**：25 个 `*Contract.js / *API.js` 的 `Reflect.ownKeys` 键白名单、分页算术重验、2 万行基线 diff 重算、全图闭包与 SQL 排序重验全部清零；`PlanGanttModel` 正确展开紧凑 `after` 引用，业务分流、`bindResponse` 身份绑定、外部用户输入归一化（`input`）与本机存储反序列化校验（`validIntent`）全部通过验证。
 - **`prototype/` 断联与原生 `Table`**：`ds-projection.cjs` 与 AST 切片删除；`shared/ui/Table.jsx` 原生渲染 `<caption>`、`<th scope="col">` 并保留列宽拖拽手柄、百分比列宽、右对齐、自定义单元格与横向滚动，`ReportEvidence.jsx` 无 `useLayoutEffect` DOM 修补。
-- **命令结算与 7 条回执消费**：同一 `storage + key` 由底层会话管理，[`storage_write_contract.cjs:81`](../../../tests/workbench/storage_write_contract.cjs#L81) 锁定的先写 `RECENT` 再清 `PENDING`、`read()` 不暗写、Web Locks 锁内 `flush()`、刷盘失败终态不退回 `pending` 全部保持；5 类数据库命令回执查询消费者统一对接 `{state: "recorded" | "not_observed", receipt, may_be_in_flight, resolution}`（采用链路含 `data_context_ref`），排产任务受理查询保持 `{found, run, resolution, data_context_ref}`，系统维护查询保持数据库回执或外部维护日志协议，无 404 `receipt_not_found` 特判，校准采用 `expect` 地址一致。
+- **命令结算与同键重放**：单机离线架构下浏览器仅在内存态会话保留未确认 `request_key` 与冻结负载供同键幂等重放（旧 `pending-store.js`、独立回执 lookup 路由与 `/scheduling/requests/<request_key>` 及 `{found, run, resolution, data_context_ref}` 信封已退役）；排产受理统一以同键 `POST /api/workbench/v1/scheduling/runs` 取回 `run_ref` 再经 `GET /api/workbench/v1/scheduling/runs/<run_ref>` 查询；系统文件维护按 `job_ref` 查询外部维护日志协议。

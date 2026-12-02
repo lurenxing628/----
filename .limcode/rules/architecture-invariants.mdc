@@ -19,7 +19,7 @@ core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessI
   ├─→ core/services/scheduler/（SolverInput/SolverResources、CalendarEngine、CalendarAdmin）
   │     ↓
   │   core/algorithms/ → core/algorithm_runtime/ → core/algorithm_contracts/
-  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 50）
+  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 52）
         ↑
       core/infrastructure/（连接、事务、Schema 契约、备份与安全文件边界）
 ```
@@ -55,7 +55,7 @@ core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessI
 
 - 每个类/模块只做一件事；Service 之间可单向调用但禁止循环依赖（由 `tools/scan_import_cycles.py` 阻断）。
 - 数据在层间传递使用明确类型（不可变 dataclass、显式事实作用域、具名参数），禁止传整个 `request` 或多元素位置元组。
-- 配置值通过 `ScheduleConfig`（17 项运行配置快照）/ `SystemConfig` 管理，不硬编码。
+- 配置值通过 `ScheduleConfig`（字段定义唯一事实源见 `core/models/schedule_config_runtime_fields.py`，共 14 项运行配置字段）/ `SystemConfig` 管理，不硬编码。
 - 发现多重职责或无关模块被牵连时检查依赖；按真实职责决定拆分，不仅依据方法数量。
 
 ## 新增模块检查单
@@ -98,4 +98,4 @@ core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessI
 
 ## 关键技术选型（变更前必须创建 ADR）
 
-Python 3.8 | Flask 2.3.3 | SQLite（Schema v50） | openpyxl 3.0.10（表格文件读写只用 openpyxl） | React 18.3.1（宿主 esbuild 离线编译 ESM，目标 Chrome 109） | PyInstaller 4.10
+Python 3.8 | Flask 2.3.3 | SQLite（Schema v52） | openpyxl 3.0.10（表格文件读写只用 openpyxl） | React 18.3.1（宿主 esbuild 离线编译 ESM，目标 Chrome 109） | PyInstaller 4.10

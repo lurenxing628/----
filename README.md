@@ -8,12 +8,12 @@
 
 ## 主要能力
 
-- **基础资料维护**：人员、班组、设备、停机计划、工艺路线、工种、供应商、物料与批次物料。
-- **Excel 导入导出**：12 张业务表的模板由工作台按表描述现生成（数据表 + 「填写说明」两张工作表），支持上传预检、确认入库、导出、操作留痕；预检存在错误时整批拒绝导入，Excel 文件本体上限为 16MB。
-- **排产调度**：批次管理、批次工序补充、候选排产与方案对比、正式采用、手动试调、齐套约束、工作时段日历与排产运行参数配置。
-- **结果查看**：资源排班中心、甘特图、周计划、排产优化分析、排产历史。
-- **报表中心**：逾期、资源利用率、停机影响等报表，并支持导出。
-- **系统管理**：健康检查、系统概况、备份/恢复、操作与运行日志、排产历史。
+- **基础资料与资料总览**：通过工作台侧栏「数据准备」（基础资料、资料总览、批次管理）维护零件工艺、物料、自制/外协工种、设备及停机计划、人员及可操作设备与个人日历、供应商、全局工作日历与批次物料。
+- **Excel / CSV 导入导出**：12 张业务表的模板由工作台按表描述现生成（数据表 + 「填写说明」两张工作表），支持上传预检、确认入库、导出与操作留痕；预检存在错误时整批拒绝导入。文件大小与行数上限按表而定：工艺/资源/物料/可操作设备/工作日历/个人日历为 16 MB、2000 行，批次信息为 10 MB、5000 行，报工记录为 8 MB、5000 行。
+- **排产调度**：通过侧栏「排产」（执行排产、选择排产方案、试调排产方案）完成排产检查、候选排产与方案对比、正式采用、手动试调、齐套约束与不重排时段控制；「选择排产方案」内置计划甘特与交付风险页签，排产记录位于「执行排产 → 排产记录」。
+- **现场执行**：通过侧栏「现场」（现场记录、现场实际甘特）完成逐次报工、补齐、更正、撤销、报工文件导入导出与计划/实际对照。
+- **统计分析**：通过侧栏「统计分析」（报表中心、工时定额校准）查看工序完成情况、报工记录、设备/人员工时、数据完整性、执行复盘页签以及超期批次、资源负荷/利用率、停机影响等报表与定额校准。
+- **系统管理**：通过侧栏「系统」（系统管理）查看系统概况、备份/恢复、操作与运行日志及自动维护配置；侧栏共 6 组 12 个菜单项、对应 15 个工作台视图（含计划甘特、交付风险、执行复盘 3 个页内页签视图）。
 
 ## 快速启动
 
@@ -43,11 +43,10 @@ py -3.8 -m venv .venv
 - 联网准备机运行 `python scripts/prepare_win7_offline.py download`，把源码与 `offline/win7/` 一起带到 Win7 SP1 x64 / PowerShell 5.1 打包机；执行 `setup_win7_build.bat` 后运行 `build_win7_portable.bat`，生成并检查 `dist/APS_Portable_Win7_x64.zip`，无需 Inno Setup。
 - 目标机完整解压后双击 `启动_排产系统_Chrome.bat`；无需管理员安装，也无需选择本地账户或域账户。
 - 数据库、备份、日志和浏览器配置统一放在便携目录内的 `user-data/`；目录必须对当前账户可写，同一份数据一次只允许一个实例使用。
-- `aps-portable.txt` 标记阻止便携版读取旧安装的注册表目录及数据路径环境变量；旧数据通过系统备份/恢复转入，首次启动不会自动迁移旧库。
+- `aps-portable.txt` 标记阻止便携版读取外部数据路径环境变量（本版已移除 Windows 注册表读取）。本版固定数据库结构版本 `v52`，不接收 `v51` 及更早旧库（或高于 `v52` 的新版库）及异版备份（启动阶段直连旧库或新版库会拒绝启动，主程序退出码 `14`、便携启动器 BAT/`Start.cmd` 返回 `6`，并在 `launcher.log` 与 `aps_launch_error.txt` 直接写出明确的 `SchemaVersion` 版本不兼容提示；工作台系统维护恢复选入旧版或新版备份时原数据库没有改动，软件不停机，界面返回 409 `backup_version_incompatible` 并直接展示版本不兼容提示，详细 `SchemaVersion` 原因写入服务端日志；无法读取、文件损坏、空文件或结构不完整仍返回 409 `backup_integrity_failed`「所选备份无法读取、文件损坏或结构不完整，原数据库没有改动，软件照常可用，不用重启。请换一个完整备份再试。」）；旧版目录或历史安装版请原样保留备查，新便携包首次启动建立 `v52` 空库（基础资料、零件工艺与批次通过工作台模板导入导出迁入），仅同为 `v52` 的备份可在系统维护页恢复，首次启动不会自动迁移旧库。
 - Chrome109 运行时只保证打开 APS 本地页面，不承诺完整桌面 Chrome 能力。
 - 构建、升级、数据迁移与 PowerShell 5.1 编码约定见 `DELIVERY_WIN7.md`。
 - 构建依赖锁定在 `requirements-win7-build.txt`；随包 `WIN7_ACCEPTANCE.txt` 提供实机验收及记录表。只拿 GitHub 源码不能离线出包，须先备齐上述材料。
-- 原双安装包保留为显式 `-Installer` 维护入口，历史安装版说明见 `installer/README_WIN7_INSTALLER.md`。
 
 ## 开发与质量门禁
 
@@ -59,7 +58,7 @@ py -3.8 -m venv .venv
 .venv\Scripts\python scripts/run_daily_quality_gate.py
 ```
 
-它会先看本次改了哪些文件：只改 README、开发文档或 CodeStable 记录时，只做本地产物拦截和一小组重点冒烟测试；改了 Python 文件时，对还存在的改动文件跑 `ruff check`，并把受影响的测试文件（含 21 项工作台 Node `vm.Context` UI 契约）与重点冒烟用例合成一次 pytest；公共配置、门禁工具配置或改动范围无法判断时，使用全仓静态检查和保留的业务回归。有 Python 改动（含删除的文件）或要全量跑 `ruff check` 时，七个扫描器全跑：五个共用棘轮（`scan_sql_boundary`、`scan_private_imports`、`scan_dead_path_literals`、`scan_over_defense`、`scan_dead_code_islands`）加循环依赖扫描器 `scan_import_cycles` 的生产、含测试两档；没有 Python 改动时，改动文件落在哪个扫描器规格声明的范围（它读取的输入、它的基线、工具与依赖，以及只看是否存在的路径）里就跑哪个，例如只改前端 JS 或模板会跑 `scan_over_defense`，改动 `docs/`、`开发文档/`、`frontend/` 等顶层目录下带路径扩展名的文件（含增删）会跑 `scan_dead_path_literals`，只改某个扫描器的基线会跑该扫描器，与所有扫描器范围都无关的文档不触发，细节见 `开发文档/README.md` 的“质量治理入口”。日常门禁不再另跑全仓收集检查，也不重复执行已经包含在目标文件里的重点用例。
+它会先看本次改了哪些文件：只改 README、开发文档或 CodeStable 记录时，只做本地产物拦截和一小组重点冒烟测试；改了 Python 文件时，对还存在的改动文件跑 `ruff check`，并把受影响的测试文件（含工作台 Node `vm.Context` UI 契约 `tests/workbench/test_ui_refinement_node_contracts.py`）与重点冒烟用例合成一次 pytest；公共配置、门禁工具配置或改动范围无法判断时，使用全仓静态检查和保留的业务回归。有 Python 改动（含删除的文件）或要全量跑 `ruff check` 时，七个扫描器全跑：五个共用棘轮（`scan_sql_boundary`、`scan_private_imports`、`scan_dead_path_literals`、`scan_over_defense`、`scan_dead_code_islands`）加循环依赖扫描器 `scan_import_cycles` 的生产、含测试两档；没有 Python 改动时，改动文件落在哪个扫描器规格声明的范围（它读取的输入、它的基线、工具与依赖，以及只看是否存在的路径）里就跑哪个，例如只改前端 JS 或模板会跑 `scan_over_defense`，改动 `docs/`、`开发文档/`、`frontend/` 等顶层目录下带路径扩展名的文件（含增删）会跑 `scan_dead_path_literals`，只改某个扫描器的基线会跑该扫描器，与所有扫描器范围都无关的文档不触发，细节见 `开发文档/README.md` 的“质量治理入口”。日常门禁不再另跑全仓收集检查，也不重复执行已经包含在目标文件里的重点用例。
 
 请注意：这条命令只用来尽快挡住明显问题，**不是最终 clean proof**。它不声明 full-test-debt proof，也不声明干净工作区证明。`.pre-commit-config.yaml` 的 pre-push hook 现在默认调用这条快门禁，所以日常推送不会每次都被完整 full-test-debt 执行拖住。
 
@@ -98,7 +97,7 @@ full-test-debt proof 的意思是：当前没有未登记的 full pytest 失败�
 补充说明：
 
 - `.venv\Scripts\python -m pytest --collect-only tests -q` 只列出测试，不执行 full pytest。
-- `.venv\Scripts\python -m pytest tests -q` 执行全部保留的业务测试（含纳入常规 pytest 的 21 项工作台 Node `vm.Context` UI 契约 `tests/workbench/test_ui_refinement_node_contracts.py`）；Windows 的 `run_smoke_full_e2e.bat` 使用同一入口。
+- `.venv\Scripts\python -m pytest tests -q` 执行全部保留的业务测试（含纳入常规 pytest 的工作台 Node `vm.Context` UI 契约 `tests/workbench/test_ui_refinement_node_contracts.py`）；Windows 的 `run_smoke_full_e2e.bat` 使用同一入口。
 - 测试分组与必跑清单统一维护在 `tools/test_registry_data.py`，并由 `tools/test_registry.py` 直接校验全量生产源文件覆盖，不再维护单独的浏览器测试车道。
 - `.venv\Scripts\python scripts\run_quality_gate.py --fast-precheck` 只对本次改动相关的 Python 文件跑局部 ruff，用来提前提醒明显问题。它不是 `ruff_check_full`，也不是 `pyright_gate_full` / `pyright_tools_full`，不能当成完整质量门禁、clean proof 或 long gate proof。
 - 上面这些常用定向命令只适合定位问题，不能当成最终 clean proof。最终 clean proof 需要在干净工作区跑完整质量门禁，并且门禁结束后工作区仍然干净。
@@ -107,7 +106,7 @@ full-test-debt proof 的意思是：当前没有未登记的 full pytest 失败�
 - 长耗时门禁缓存需要显式传 `.venv\Scripts\python scripts/run_quality_gate.py --long-gate-cache` 才会尝试复用。当前 enabled long gate entry 是 `pytest_collect_all`、`full_test_debt`、`ruff_check_full`、`pyright_gate_full`、`pyright_tools_full`、`required_regressions`、`debt_ledger_sync`、`quickref_vs_routes`、`import_cycles_production`、`import_cycles_with_tests`、`sql_boundary`、`private_imports`、`over_defense` 和 `dead_code_islands`。
 - 要预热最终完整门禁会用到的 long gate 缓存，请跑完整门禁链：`.venv\Scripts\python scripts/run_quality_gate.py --require-clean-worktree --long-gate-cache`。这条命令成功后，才会留下 long gate success cache。
 - `.github/workflows/quality.yml` 当前只通过 `workflow_dispatch` 手动触发。GitHub Actions 在完整门禁前先按 `scripts/workbench/esbuild-manifest.json` 缓存并校验安装固定版本宿主 `esbuild`，再恢复 long gate cache，成功后按 workflow 条件保存；当前实际保存入口也是手动运行。restore/save 使用同一 `quality-long-gate-v2` key，由系统、Python 3.8、`github.ref`、既有提交号 `github.sha`、`github.run_id` 和 `github.run_attempt` 定位；restore-prefix 使用同一系统、Python 和 ref。运输范围收口为 `evidence/QualityGate/long_gate/`、`evidence/QualityGate/v4/` 与 `evidence/QualityGate/collect_nodeids.v2.json`。恢复后的运行产物仍由仓库内完整内容和真实环境判断是否可复用。
-- 当前 shared proof/receipt 使用 schema 5，manifest、专项 proof、receipts 和日志写入 `evidence/QualityGate/v4/`（目录名不随 schema 变）；long gate cache 记录使用 schema 3，成功/失败结果文件名仍为 `<entry>.v2.success.json` / `<entry>.v2.failure.json`。这些门禁证据 JSON 统一由 `tools/long_gate_records.py` 读入并做结构准入，`NaN`/`Infinity` 与溢出数字一律拒绝。命中前比较完整 command、源码原字节、登记内容、公开环境、工具 metadata、runner/tooling 源内容、stdout/stderr 日志、输出 proof、schema 和 repo identity；receipt 以 `run_id`、`command_index`、路径和完整 receipt JSON 绑定本次执行。`--allow-dirty-worktree` 续跑时按命令序号逐步复用：上次失败步骤之前、已校验通过的步骤直接复用，`reuse_policy=none` 的探针步骤每次照常执行，失败步骤及之后照常执行，续跑期间不读写 long gate cache。原字节用可逆 Base64 保存，结构内容用规范 JSON 比较。缺证据或内容变化就重跑对应命令；实际失败继续失败，已登记测试债务继续受台账约束。
+- 当前 shared proof/receipt 使用 schema 6，manifest、专项 proof、receipts 和日志写入 `evidence/QualityGate/v4/`（目录名不随 schema 变）；long gate cache 记录使用 schema 3，成功/失败结果文件名仍为 `<entry>.v2.success.json` / `<entry>.v2.failure.json`。这些门禁证据 JSON 统一由 `tools/long_gate_records.py` 读入并做结构准入，`NaN`/`Infinity` 与溢出数字一律拒绝。命中前比较完整 command、源码原字节、登记内容、公开环境、工具 metadata、runner/tooling 源内容、stdout/stderr 日志、输出 proof、schema 和 repo identity；receipt 以 `run_id`、`command_index`、路径和完整 receipt JSON 绑定本次执行。`--allow-dirty-worktree` 续跑时按命令序号逐步复用：上次失败步骤之前、已校验通过的步骤直接复用（某步命令自写产物已不在磁盘上时，从该步起照常执行），`reuse_policy=none` 的探针步骤每次照常执行，失败步骤及之后照常执行，续跑期间不读写 long gate cache。原字节用可逆 Base64 保存，结构内容用规范 JSON 比较。缺证据或内容变化就重跑对应命令；实际失败继续失败，已登记测试债务继续受台账约束。
 - `--long-gate-cache-explain` 只打印“会不会复用”的判断，不执行门禁，也不能当作通过证明。summary counts 只告诉你本轮执行、复用、失败、disabled 各有多少条，也不是通过证明。CI 日志里看到 cache hit，也只能说明旧运行产物被拿回来参与校验，不能当成这次门禁已经通过。
 - CI 和最终 clean gate 的要求不降低。最终 clean proof 仍要在干净工作区跑 `.venv\Scripts\python scripts/run_quality_gate.py --require-clean-worktree --long-gate-cache`，并且门禁结束后 `git status --short` 仍然没有输出。
 - 去掉 `--long-gate-cache` 或加 `--no-long-gate-cache` 只适合维护者强制全量重跑或排查缓存问题；对外收口、PR 和 CI 的最终证明仍按 `--require-clean-worktree --long-gate-cache` 或 `tools\git_hook_checks.py run-final-quality-gate` 口径写。
@@ -136,7 +135,6 @@ full-test-debt proof 的意思是：当前没有未登记的 full pytest 失败�
 - `tests/`：精简后的业务回归，按业务目录放置标准 `test_*.py` 用例；`tests/gate_meta/` 只保留速查表检查工具。
 - `开发文档/`：开发说明、系统速查表、页面与接口清单、设计资料。
 - `AGENTS.md`：AI 协作约定、CodeStable 分流规则和 APS 硬约束。
-- `installer/`：Win7 双包安装器说明与脚本。
 - `.codestable/`：现行项目需求、架构、路线图、任务、决定与审计报告事实源（具体见 `AGENTS.md` 与 `.codestable/attention.md`，本地缓存及临时产物的忽略规则见 `.gitignore`）。
 - `.limcode/`：现行项目技能入口（`.limcode/skills/`）、架构不变量规则（`.limcode/rules/`）及历史设计/规划/审查兼容存档（目录分工见 `.limcode/README.md` 与 `AGENTS.md`，保留与忽略范围见 `.gitignore`）。
 - `audit/`、`evidence/`、`reports/`：本机运行与历史证据输出目录，默认忽略模式及保留例外见 `.gitignore`。
@@ -149,7 +147,6 @@ full-test-debt proof 的意思是：当前没有未登记的 full pytest 失败�
 | `AGENTS.md` | AI 协作约定、CodeStable 默认分流规则、Win7 / Python 3.8 硬约束 |
 | `开发文档/系统速查表.md` | 术语、枚举、接口、数据库字段、Excel 模板、打包交付关键点 |
 | `开发文档/面板与接口清单.md` | 2026-09-18 已退役经典多页 HTML 面板、路由、按钮与文案历史对照记录（现行工作台见 `开发文档.md`、`系统速查表.md` 与 `static/docs/scheduler_manual.md`） |
-| `installer/README_WIN7_INSTALLER.md` | Win7 双包构建、安装、卸载、强制清理与启动排障 |
 | `DELIVERY_WIN7.md` | Win7 绿色便携版构建、使用、升级、数据迁移和 PowerShell 5.1 约定 |
 
 ## Win7 / Python 3.8 兼容边界
