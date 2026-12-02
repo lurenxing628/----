@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -24,8 +26,16 @@ from tools.long_gate_records import (
     Rejection,
     admit_cache_record,
 )
-from tools.long_gate_schema import LONG_GATE_CACHE_SCHEMA_VERSION, content_equal, read_file_content
+from tools.long_gate_schema import LONG_GATE_CACHE_SCHEMA_VERSION, content_equal, read_file_bytes, read_file_content
 from tools.quality_gate_shared import sanitize_quality_gate_output
+
+#: 由 runner 在写成功缓存时代写的专题证明/收集结果，命令回执不消费其 SHA-256 摘要。
+_RUNNER_WRITTEN_PROOF_KINDS = frozenset({"collect_nodeids", "required_regressions", "debt_ledger_sync", "static_check"})
+
+
+def is_runner_written_proof_kind(proof_kind: Optional[str]) -> bool:
+    """判断输出文件是否由 runner 在写 long-gate 成功缓存时代写，而非命令本身写出。"""
+    return proof_kind in _RUNNER_WRITTEN_PROOF_KINDS
 
 
 def resolve_cache_dir(repo_root: str, cache_dir: Optional[str]) -> str:
@@ -60,10 +70,11 @@ def cache_log_rel_paths(entry_id: str, *, cache_dir: str) -> Tuple[str, str]:
 
 @dataclass(frozen=True)
 class CacheEvaluation:
-    """一次缓存判定：决策，以及命中（复用成功或缓存失败）时已准入的记录。"""
+    """一次缓存判定：决策，以及命中（复用成功或缓存失败）时已准入的记录与已核验的输出文件 SHA-256 摘要。"""
 
     decision: CacheDecision
     record: Optional[CacheRecord]
+    output_file_digests: Mapping[str, str] = field(default_factory=dict)
 
 
 CACHE_UNAVAILABLE_CAUSES: Dict[str, str] = {
@@ -163,14 +174,20 @@ def _log_mismatch(repo_root: str, record: CacheRecord, *, entry_id: str, cache_d
     return ""
 
 
-def _output_file_mismatch(repo_root: str, row: Mapping[str, Any]) -> str:
+def _verify_output_file(
+    repo_root: str, row: Mapping[str, Any], *, compute_digest: bool
+) -> Tuple[str, Optional[str]]:
     try:
         abs_path = resolve_repo_path(repo_root, row["path"], description="cache path")
-        if not os.path.isfile(abs_path) or not content_equal(read_file_content(abs_path), row["content_base64"]):
-            return "previous output files missing or content mismatch"
+        if not os.path.isfile(abs_path):
+            return "previous output files missing or content mismatch", None
+        raw = read_file_bytes(abs_path)
+        expected = base64.b64decode(row["content_base64"].encode("ascii"))
+        if raw != expected:
+            return "previous output files missing or content mismatch", None
+        return "", hashlib.sha256(raw).hexdigest() if compute_digest else None
     except (OSError, ValueError) as exc:
-        return str(exc)
-    return ""
+        return str(exc), None
 
 
 def missing_declared_output(entry: GateEntry, output_files: Sequence[Mapping[str, Any]]) -> str:
@@ -241,10 +258,14 @@ def evaluate_cache(
     if log_error:
         return _run(log_error)
     if kind == "success":
+        need_digests = not is_runner_written_proof_kind(entry.spec.proof_kind)
+        output_file_digests: Dict[str, str] = {}
         for row in record.output_files:
-            output_error = _output_file_mismatch(root, row)
+            output_error, digest = _verify_output_file(root, row, compute_digest=need_digests)
             if output_error:
                 return _run(output_error)
+            if digest is not None:
+                output_file_digests[row["path"]] = digest
         coverage_error = missing_declared_output(entry, record.output_files)
         if coverage_error:
             return _run(coverage_error)
@@ -254,13 +275,13 @@ def evaluate_cache(
             "fingerprint matched previous successful result",
             previous_result_path=result_rel,
         )
-    else:
-        decision = CacheDecision(
-            "cached_failure",
-            DecisionCause.MATCHED,
-            "fingerprint matched previous failed result",
-            previous_result_path=result_rel,
-        )
+        return CacheEvaluation(decision, record, output_file_digests)
+    decision = CacheDecision(
+        "cached_failure",
+        DecisionCause.MATCHED,
+        "fingerprint matched previous failed result",
+        previous_result_path=result_rel,
+    )
     return CacheEvaluation(decision, record)
 
 

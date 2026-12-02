@@ -28,6 +28,8 @@ from tools.long_gate_records import (
     gate_entries,
 )
 from tools.long_gate_schema import canonical_content, repo_identity
+from tools.path_roles import PRODUCTION, ROLES, TEST, TOOL, iter_files, iter_role_files, role_of, role_roots
+from tools.scan_import_cycles import PRODUCTION_SCOPE_ROLES, WITH_TESTS_SCOPE_ROLES
 from tools.test_registry import iter_required_regression_groups, scope_matches_path, validate_test_registry
 
 REPO_ROOT = resolve_repo_root()
@@ -72,6 +74,7 @@ def _receipt_files(root, entry, stdout="real output\n", *, run_id="run-content",
         command_index=entry.index,
         result=replace(result, **result_overrides),
         environment=fingerprint_environment(entry.spec.env_keys, repo_root=str(root)),
+        output_file_digests={},
     )
     path = shared.build_quality_gate_receipt_rel_path(entry.index, entry.spec.display)
     (root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +82,7 @@ def _receipt_files(root, entry, stdout="real output\n", *, run_id="run-content",
     return receipt, path
 
 
-def test_schema5_binds_original_source_and_receipt_content(tmp_path, monkeypatch):
+def test_receipt_binds_original_source_and_receipt_content(tmp_path, monkeypatch):
     monkeypatch.setattr(shared, "QUALITY_GATE_SOURCE_FILES", ["source.py"])
     original = b"source\x00\xff\n"
     (tmp_path / "source.py").write_bytes(original)
@@ -137,6 +140,8 @@ def test_receipt_admission_checks_path_execution_mode_and_reused_from(tmp_path):
         ({"execution_mode": "cached_failure"}, "execution_mode mismatch"),
         ({"execution_mode": "resumed_success_prefix"}, "execution_mode mismatch"),
         ({"execution_mode": "resumed_success", "reused_from": {"run_id": "older"}}, "reused_from receipt_path missing"),
+        ({"execution_mode": "resumed_success", "reused_from": {"receipt_path": path, "run_id": "older"}},
+         "reused_from resume_origin missing"),
         ({"execution_mode": "reused_success_cache", "reused_from": {"result_path": "r.json"}}, "reused_from completed_at missing"),
     ):
         (tmp_path / path).write_text(canonical_content({**receipt, **overrides}), encoding="utf-8")
@@ -380,11 +385,44 @@ def test_scanner_specs_fingerprint_every_tools_module_the_scanner_loads():
         loaded = [os.path.relpath(path, REPO_ROOT).replace(os.sep, "/") for path in completed.stdout.splitlines()]
         unbound = [path for path in loaded if not any(scope_matches_path(path, scope) for scope in spec.tool_file_scopes)]
         assert unbound == [], (check_id, unbound)
-    # 声明范围与 git 路径共用 scope_matches_path：`./` 前缀只认仓库根，`*` 与 `**` 保留 fnmatch 的跨目录语义。
+
+
+def test_root_anchored_scopes_match_exactly_one_directory_level():
+    # 声明范围与 git 路径共用 scope_matches_path：`./` 前缀从仓库根锚定，目录部分逐字相等、通配不跨层；
+    # 其余范围的 `*` 与 `**` 保留 fnmatch 的跨目录语义。
     assert scope_matches_path("pyproject.toml", "./*.toml")
     assert not scope_matches_path(".venv/x/pyproject.toml", "./*.toml")
+    assert scope_matches_path("tools/quality_gate_shared.py", "./tools/*.py")
+    for outside in (
+        "app.py",
+        "tools/host_tests/test_quality_gate_shared.py",
+        "tools/wufenchang_demo/builder.py",
+        "evidence/tools/old_script.py",
+    ):
+        assert not scope_matches_path(outside, "./tools/*.py"), outside
     assert scope_matches_path("tools/host_tests/test_quality_gate_shared.py", "*.py")
     assert scope_matches_path("tools/quality_gate_shared.py", "tools/**/*.py")
+    # 路径角色的根目录通配 `*.py` 走同一判定，仍只认仓库根下的文件。
+    assert [role_of(path) for path in ("app.py", "validate_dist_exe.py", "tools/path_roles.py", "tools/host_tests/test_quality_gate_shared.py")] == [
+        PRODUCTION, TOOL, TOOL, TEST,
+    ]
+    with pytest.raises(ValueError, match="路径不属于任何角色"):
+        role_of("evidence/history/old_script.py")
+
+
+def test_import_cycle_specs_fingerprint_exactly_the_files_each_scope_scans():
+    # 生产档不扫宿主测试：它的输入范围单层锚定 tools/ 根下文件、逐个展开其余子包，不把 tools/host_tests/ 卷进缓存指纹。
+    specs = {spec.check_id: spec for spec in shared.build_quality_gate_check_specs(REPO_ROOT)}
+    role_python_files = iter_files(REPO_ROOT, role_roots(ROLES), (".py",))
+    for check_id, roles in (
+        (shared.ENTRY_IMPORT_CYCLES_PRODUCTION, PRODUCTION_SCOPE_ROLES),
+        (shared.ENTRY_IMPORT_CYCLES_WITH_TESTS, WITH_TESTS_SCOPE_ROLES),
+    ):
+        scopes = specs[check_id].input_file_scopes
+        matched = {path for path in role_python_files if any(scope_matches_path(path, scope) for scope in scopes)}
+        assert matched == set(iter_role_files(REPO_ROOT, roles, (".py",))), check_id
+    production_scopes = specs[shared.ENTRY_IMPORT_CYCLES_PRODUCTION].input_file_scopes
+    assert "./tools/*.py" in production_scopes and "tools/**/*.py" not in production_scopes
 
 
 def test_only_dead_code_scan_reruns_when_dependency_declarations_change():
@@ -425,3 +463,33 @@ def test_direct_script_entries_bootstrap_outside_repo_root(analysis_repo, tmp_pa
         completed = subprocess.run(command, cwd=str(tmp_path), env=env, capture_output=True, text=True, check=False)
         assert completed.returncode == 0, completed.stderr
         assert expected in completed.stdout
+
+
+def test_resolve_powershell_executable_honors_explicit_path_and_rejects_bad_override(tmp_path):
+    bin_dir = tmp_path / "ps_bin"
+    bin_dir.mkdir()
+    exe_name = "pwsh.exe" if os.name == "nt" else "pwsh"
+    fake_pwsh = bin_dir / exe_name
+    fake_pwsh.write_text("#!/bin/sh\necho 7.4.0\n", encoding="utf-8")
+    fake_pwsh.chmod(0o755)
+
+    assert shared.resolve_powershell_executable(env={"PATH": ""}) is None
+    assert shared.powershell_runtime_available(env={"PATH": ""}) is False
+    assert shared.resolve_powershell_executable(env={}) is None
+
+    resolved = shared.resolve_powershell_executable(env={"PATH": str(bin_dir)})
+    assert resolved == os.path.realpath(str(fake_pwsh))
+    assert shared.powershell_runtime_available(env={"PATH": str(bin_dir)}) is True
+
+    pwsh_only = shared.resolve_powershell_executable(
+        env={"PATH": str(bin_dir), "APS_TEST_POWERSHELL": "missing-custom-ps"},
+        candidates=("pwsh.exe", "pwsh"),
+        allow_configured=False,
+    )
+    assert pwsh_only == os.path.realpath(str(fake_pwsh))
+
+    with pytest.raises(shared.PowerShellRuntimeError) as exc_info:
+        shared.resolve_powershell_executable(env={"PATH": str(bin_dir), "APS_TEST_POWERSHELL": "missing-custom-ps"})
+    assert exc_info.value.configured_powershell == "missing-custom-ps"
+    with pytest.raises(shared.PowerShellRuntimeError):
+        shared.powershell_runtime_available(env={"PATH": "", "APS_TEST_POWERSHELL": "missing-custom-ps"})

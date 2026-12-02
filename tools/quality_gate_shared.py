@@ -25,7 +25,14 @@ from tools.long_gate_schema import (
     private_environment_value,
     read_file_content,
 )
-from tools.path_roles import PRODUCTION, ROLES, ROOT_FILE_SCOPE_PREFIX, python_file_scopes, role_roots
+from tools.path_roles import (
+    PRODUCTION,
+    ROLES,
+    ROOT_FILE_SCOPE_PREFIX,
+    python_file_scopes,
+    role_python_file_scopes,
+    role_roots,
+)
 from tools.test_registry import (
     QUALITY_GATE_REQUIRED_TESTS,
     iter_required_regression_common_scope_policy,
@@ -127,8 +134,8 @@ QUALITY_GATE_PROOF_SCOPE = {
     "claim": "required_registry_bound_to_clean_worktree",
     "does_not_claim": "risk_coverage_complete",
 }
-# Schema 2/3 records remain historical; new verification binds complete original content.
-QUALITY_GATE_PROOF_SCHEMA_VERSION = 5
+# 形状变化时加 1，旧版本的 manifest 与 receipt 明确失效、不能续跑。receipt 绑定命令日志原文与自写产物摘要。
+QUALITY_GATE_PROOF_SCHEMA_VERSION = 7
 IMPORT_CYCLE_PRODUCTION_DISPLAY = (
     "python -m tools.scan_import_cycles --fail-on-new-cycle --quiet-when-clean"
 )
@@ -417,10 +424,7 @@ SILENT_FALLBACK_EXTERNAL_IO_CALLS = frozenset(
         "subprocess.run",
         "getpass.getuser",
         "urllib.request.urlopen",
-        "winreg.CloseKey",
-        "winreg.QueryValueEx",
         "core.infrastructure.safe_files.create_fixed_file_exclusive",
-        "core.infrastructure.safe_files.is_regular_file",
         "core.infrastructure.safe_files.read_fixed_text",
         "core.infrastructure.safe_files.remove_fixed_file",
         "core.infrastructure.safe_files.write_fixed_text",
@@ -438,8 +442,7 @@ class QualityGateError(RuntimeError):
 class SilentFallbackSample:
     path: str
     symbol: str
-    line_start: int
-    line_end: int
+    except_ordinal: int
     fallback_kind: str
 
 
@@ -447,36 +450,25 @@ STARTUP_SAMPLE_EXPECTATIONS = [
     SilentFallbackSample(
         path="web/bootstrap/entrypoint.py",
         symbol="_acquire_runtime_lock_before_app",
-        line_start=396,
-        line_end=401,
+        except_ordinal=1,
         fallback_kind="observable_degrade",
     ),
     SilentFallbackSample(
         path="web/bootstrap/launcher_shutdown.py",
         symbol="read_exit_backup_enabled",
-        line_start=98,
-        line_end=100,
-        fallback_kind="observable_degrade",
-    ),
-    SilentFallbackSample(
-        path="web/bootstrap/workbench_system_restore_view.py",
-        symbol="recovery_response",
-        line_start=57,
-        line_end=61,
+        except_ordinal=1,
         fallback_kind="observable_degrade",
     ),
     SilentFallbackSample(
         path="web/bootstrap/factory.py",
         symbol="_shutdown",
-        line_start=172,
-        line_end=173,
+        except_ordinal=1,
         fallback_kind="cleanup_best_effort",
     ),
     SilentFallbackSample(
         path="web/bootstrap/workbench_system_restore.py",
         symbol="execute",
-        line_start=217,
-        line_end=232,
+        except_ordinal=1,
         fallback_kind="cleanup_best_effort",
     ),
 ]
@@ -729,6 +721,9 @@ _COMMON_DEPENDENCY_SCOPES = (
     "Pipfile.lock",
     "vendor/wheels/*.whl",
 )
+#: 产品测试（tests/）导入的宿主工具源码：tools/ 根下模块与 tools/wufenchang_demo/ 子包，测试收集与全量 pytest
+#: 的结果都随它变化；tools/host_tests/ 等其余子目录不被产品测试导入，不在其列。
+_PRODUCT_TEST_TOOL_SCOPES = (ROOT_FILE_SCOPE_PREFIX + "tools/*.py", "tools/wufenchang_demo/**/*.py")
 
 
 def _dedupe_tuple(items: Sequence[str]) -> Tuple[str, ...]:
@@ -1065,7 +1060,7 @@ def build_quality_gate_check_specs(
             args=("python", *IMPORT_CYCLE_PRODUCTION_ARGS),
             capture_output=True,
             output_policy="normalized",
-            input_file_scopes=python_file_scopes(role_roots(scan_import_cycles.PRODUCTION_SCOPE_ROLES)),
+            input_file_scopes=role_python_file_scopes(repo_root, scan_import_cycles.PRODUCTION_SCOPE_ROLES),
             config_file_scopes=(".codestable/checkup/import_cycles_production_baseline.json",),
             tool_file_scopes=import_cycle_tools,
             env_keys=_SCANNER_ENV_KEYS,
@@ -1079,7 +1074,7 @@ def build_quality_gate_check_specs(
             args=("python", *IMPORT_CYCLE_WITH_TESTS_ARGS),
             capture_output=True,
             output_policy="normalized",
-            input_file_scopes=python_file_scopes(role_roots(scan_import_cycles.WITH_TESTS_SCOPE_ROLES)),
+            input_file_scopes=role_python_file_scopes(repo_root, scan_import_cycles.WITH_TESTS_SCOPE_ROLES),
             config_file_scopes=(".codestable/checkup/import_cycles_with_tests_baseline.json",),
             tool_file_scopes=import_cycle_tools,
             env_keys=_SCANNER_ENV_KEYS,
@@ -1102,8 +1097,8 @@ def build_quality_gate_check_specs(
                     "web/**/*.py",
                     "data/**/*.py",
                     "scripts/**/*.py",
-                    "*.py",
-                    "app.py",
+                    ROOT_FILE_SCOPE_PREFIX + "*.py",
+                    *_PRODUCT_TEST_TOOL_SCOPES,
                     "schema.sql",
                 )
             ),
@@ -1117,10 +1112,6 @@ def build_quality_gate_check_specs(
                 "tools/test_registry.py",
                 "scripts/run_quality_gate.py",
                 LEDGER_REL,
-            ),
-            tool_file_scopes=(
-                "tools/quality_gate_ledger.py",
-                "tools/test_registry*.py",
             ),
             dependency_file_scopes=_COMMON_DEPENDENCY_SCOPES,
             env_keys=_dedupe_tuple(
@@ -1378,11 +1369,10 @@ def build_quality_gate_check_specs(
                     "scripts/**/*.py",
                     "scripts/workbench/*.cjs",
                     "desktop/**/*.py",
-                    "app.py",
+                    ROOT_FILE_SCOPE_PREFIX + "*.py",
+                    *_PRODUCT_TEST_TOOL_SCOPES,
                     "schema.sql",
-                    "validate_dist_exe.py",
                     "assets/**/*",
-                    "installer/**/*",
                     "build_win7*.bat",
                     "templates/**/*.html",
                     "static/**/*",
@@ -1405,7 +1395,6 @@ def build_quality_gate_check_specs(
                     ".limcode/skills/**/*.py",
                     ".limcode/skills/**/*.ps1",
                     "开发文档/**/*.md",
-                    QUALITY_GATE_COLLECT_NODEIDS_REL,
                 )
             ),
             config_file_scopes=(
@@ -1422,12 +1411,7 @@ def build_quality_gate_check_specs(
                 *CODESTABLE_TOOL_FILES,
                 "scripts/run_quality_gate.py",
             ),
-            tool_file_scopes=(
-                "tools/test_registry*.py",
-                "tools/generate_schema_sql.py",
-                "tools/wufenchang_demo/**/*.py",
-                *_ESBUILD_GATE_SCOPES,
-            ),
+            tool_file_scopes=_ESBUILD_GATE_SCOPES,
             dependency_file_scopes=(
                 *_COMMON_DEPENDENCY_SCOPES,
                 *_ESBUILD_GATE_SCOPES,
@@ -1489,27 +1473,15 @@ def build_quality_gate_receipt_rel_path(index: int, display: str) -> str:
     return os.path.join(QUALITY_GATE_RECEIPTS_DIR_REL, f"{int(index):02d}_{short_slug}.json").replace("\\", "/")
 
 
-def build_quality_gate_collection_proof(
-    default_collect_nodeids: List[str],
-    *,
-    required_tests: Sequence[str],
-) -> Dict[str, Any]:
+def build_quality_gate_collection_proof(default_collect_nodeids: List[str]) -> Dict[str, Any]:
     """manifest collection proof 的唯一构造，只在 collect 步骤通过后调用一次；collect 尚未通过时 manifest 里记 None。
 
-    nodeid 来自 `parse_pytest_collect_nodeids`（已去空、去重），required_tests 来自已规范化的登记表，这里不再清洗。
+    nodeid 来自 `parse_pytest_collect_nodeids`（已去空、去重），这里不再清洗。required 文件清单由 manifest 顶层
+    `required_tests` 记录；调用方已拒绝任何没被默认收集覆盖的 required 文件，这里不再逐个复述。
     """
     return {
         "collected_count": len(default_collect_nodeids),
         "default_collect_nodeids": default_collect_nodeids,
-        "key_tests": [
-            {
-                "path": path,
-                "execution_mode": "default_collect"
-                if any(nodeid == path or nodeid.startswith(f"{path}::") for nodeid in default_collect_nodeids)
-                else "explicit_run",
-            }
-            for path in sorted(required_tests)
-        ],
     }
 
 

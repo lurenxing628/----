@@ -40,7 +40,9 @@ from tools.long_gate_schema import (
 from tools.quality_gate_shared import (
     QUALITY_GATE_COLLECT_NODEIDS_REL,
     QUALITY_GATE_CURRENT_FULL_TEST_DEBT_REL,
+    PowerShellRuntimeError,
     QualityGateError,
+    resolve_powershell_executable,
 )
 from tools.test_registry import scope_matches_path
 
@@ -397,28 +399,21 @@ def _resolve_node_executable(
 
 def _powershell_executable_realpath(environment: Optional[Mapping[str, str]] = None) -> str:
     env = _effective_environment(environment)
-    path = env.get("PATH")
-    configured = env.get("APS_TEST_POWERSHELL")
-    if configured:
-        resolved = shutil.which(configured, path=path)
-        if resolved:
-            return os.path.realpath(resolved)
-        if os.path.sep in configured or (os.path.altsep and os.path.altsep in configured):
-            candidate = os.path.realpath(configured)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-        return "__missing_powershell__:" + str(configured)
-    resolved = shutil.which("powershell", path=path) or shutil.which("pwsh", path=path)
-    if not resolved:
+    try:
+        resolved = resolve_powershell_executable(env)
+    except PowerShellRuntimeError as exc:
+        return "__missing_powershell__:" + exc.configured_powershell
+    if resolved is None:
         return "__missing_powershell__"
-    return os.path.realpath(resolved)
+    return resolved
 
 
-def _powershell_version(*, strict: bool = False, environment: Optional[Mapping[str, str]] = None) -> str:
-    env = _effective_environment(environment)
-    powershell = _powershell_executable_realpath(environment=environment)
+def _powershell_version_for_executable(
+    powershell: str, *, strict: bool = False, environment: Optional[Mapping[str, str]] = None
+) -> str:
     if powershell.startswith("__missing_powershell__"):
         return powershell
+    env = _effective_environment(environment)
     cache_key = _runtime_probe_cache_key("powershell_version", powershell, env)
     cached = _RUNTIME_FINGERPRINT_CACHE.get(cache_key)
     if cached is not None:
@@ -447,6 +442,15 @@ def _powershell_version(*, strict: bool = False, environment: Optional[Mapping[s
     value = str(completed.stdout or "").strip()
     _RUNTIME_FINGERPRINT_CACHE[cache_key] = value
     return value
+
+
+def resolve_powershell_runtime(
+    *, strict: bool = False, environment: Optional[Mapping[str, str]] = None
+) -> Tuple[str, str]:
+    """Resolve the PowerShell executable once and query its version using that resolved path."""
+    env = _effective_environment(environment)
+    powershell = _powershell_executable_realpath(environment=env)
+    return powershell, _powershell_version_for_executable(powershell, strict=strict, environment=env)
 
 
 def _pytest_plugin_distribution_versions(*, strict: bool = False) -> Any:
@@ -498,10 +502,6 @@ def _runtime_fingerprint_value(
         return _distribution_version("pyright", strict=strict)
     if key == "platform":
         return platform.platform()
-    if key == "powershell_executable_realpath":
-        return _powershell_executable_realpath(environment=environment)
-    if key == "powershell_version":
-        return _powershell_version(strict=strict, environment=environment)
     if key == "git_executable_realpath":
         return _git_executable_realpath(environment=environment)
     if key == "git_version":
@@ -540,12 +540,25 @@ def fingerprint_environment(
         if ("node_executable_realpath" in key_list or "node_version" in key_list)
         else None
     )
+    need_powershell_version = "powershell_version" in key_list
+    need_powershell_path = "powershell_executable_realpath" in key_list
+    powershell_runtime = (
+        resolve_powershell_runtime(strict=strict, environment=environment)
+        if need_powershell_version
+        else (_powershell_executable_realpath(environment=environment), "")
+        if need_powershell_path
+        else None
+    )
     values: Dict[str, Any] = {}
     for key in key_list:
         if node_resolution is not None and key == "node_executable_realpath":
             values[key] = node_resolution[0] or node_resolution[1]
         elif node_resolution is not None and key == "node_version":
             values[key] = node_resolution[1]
+        elif powershell_runtime is not None and key == "powershell_executable_realpath":
+            values[key] = powershell_runtime[0]
+        elif powershell_runtime is not None and key == "powershell_version":
+            values[key] = powershell_runtime[1]
         else:
             values[key] = _runtime_fingerprint_value(
                 key,
@@ -578,7 +591,10 @@ def _entry_file_scopes_for_fingerprint(entry: GateEntry) -> List[str]:
 
 
 def _collect_nodeids_component(repo_root: str) -> Dict[str, Any]:
-    """collect 收集结果整份进指纹；准入失败时只记缺失与理由。"""
+    """collect 解析出的 nodeids 与 pytest 版本进指纹；准入失败时只记缺失与理由。
+
+    收集日志原文带 pytest 耗时秒数，只由产物准入核验与 nodeids 一致，不进指纹。
+    """
     admitted = admit_collect_nodeids(repo_root)
     if isinstance(admitted, Rejection):
         return {
@@ -591,8 +607,6 @@ def _collect_nodeids_component(repo_root: str) -> Dict[str, Any]:
         "exists": True,
         "error": "",
         "nodeids": list(admitted.nodeids),
-        "collect_stdout_content": admitted.collect_stdout_content,
-        "collect_stdout_log_path": admitted.collect_stdout_log_path,
         "pytest_version": admitted.pytest_version,
     }
 

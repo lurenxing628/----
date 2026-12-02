@@ -20,11 +20,25 @@ from tools import fast_static_precheck as precheck
 from tools import git_hook_cache as hooks
 from tools import git_hook_checks as checks
 from tools import long_gate_fingerprint as lg_fp
+from tools import long_gate_schema as lg_schema
 from tools import quality_gate_shared as shared
 from tools.long_gate_paths import LEDGER_REL, LONG_GATE_CACHE_DIR_REL, GateContext, resolve_repo_root
-from tools.long_gate_records import CacheDecision, CommandResult, DecisionCause, ReceiptRow, RuntimeEntry, gate_entries
+from tools.long_gate_records import (
+    CacheDecision,
+    CommandResult,
+    DecisionCause,
+    ReceiptRow,
+    RuntimeEntry,
+    admit_collect_nodeids,
+    gate_entries,
+)
 from tools.long_gate_schema import SensitiveSourceError, content_equal
 from tools.long_gate_summary import summary_entry
+from tools.test_debt_registry import BASELINE_CLASSIFICATION_KEYS, BASELINE_SCHEMA_VERSION
+from tools.verify_required_regressions_from_full_test_debt import (
+    RequiredRegressionProofError,
+    verify_required_regressions_from_payload,
+)
 
 REPO_ROOT = resolve_repo_root()
 
@@ -75,7 +89,7 @@ def test_runner_binds_dirty_source_and_resume_receipt_to_original_content(tmp_pa
     assert directory_row["kind"] == "directory"
     assert [row["path"] for row in directory_row["files"]] == ["fresh_dir/a.bin", "fresh_dir/nested/b.bin"]
     monkeypatch.setattr(runner, "REQUIRED_TEST_ARGS", ["input.bin"])
-    monkeypatch.setattr(runner, "_guard_test_tracked", lambda _ctx, _path: False)
+    monkeypatch.setattr(runner, "_git_tracked_paths", lambda _ctx: set())
     runner._assert_guard_tests_ready(ctx, require_tracked=False)
     with pytest.raises(runner.QualityGateError, match="untracked"):
         runner._assert_guard_tests_ready(ctx, require_tracked=True)
@@ -113,6 +127,7 @@ def test_runner_binds_dirty_source_and_resume_receipt_to_original_content(tmp_pa
         run_id="saved-run",
         result=result,
         environment=lg_fp.fingerprint_environment(spec.env_keys, repo_root=ctx.repo_root),
+        output_file_digests={},
     )
     assert receipt["path"] == shared.build_quality_gate_receipt_rel_path(1, "host contract")
     assert receipt["content"]["stdout_content"] == "[REDACTED]\r\nchecked\n"
@@ -149,9 +164,67 @@ def test_runner_binds_dirty_source_and_resume_receipt_to_original_content(tmp_pa
     assert (resumed["stdout_content"], resumed["stderr_content"]) == ("[REDACTED]\r\nchecked\n", "")
     assert resumed["environment"] == receipt["content"]["environment"]
     assert resumed["execution_mode"] == "resumed_success"
-    assert resumed["reused_from"]["receipt_content"] == receipt["content"]
+    assert resumed["reused_from"]["resume_origin"] == receipt["content"]
+    assert "receipt_content" not in resumed["reused_from"]
     assert (resumed["run_id"], resumed["reused_from"]["run_id"]) == ("resumed-run", "saved-run")
     assert (tmp_path / stdout_log).read_bytes() == b"[REDACTED]\r\nchecked\n"
+
+
+@pytest.mark.parametrize("origin_mode, expected_original", [("executed", 0.1), ("reused_success_cache", 0.0)])
+def test_repeated_resume_embeds_one_origin_receipt_with_its_original_duration(
+    tmp_path, monkeypatch, origin_mode, expected_original
+):
+    ctx = GateContext(str(tmp_path))
+    spec = shared.GateCheckSpec(
+        check_id="resume_chain",
+        entry_type=shared.ENTRY_VERSION_OR_ENV_PROBE,
+        display="resume chain",
+        args=("python", "resume_chain.py"),
+        capture_output=True,
+        output_policy="exact",
+        reuse_policy="success",
+        runner_handler="default",
+    )
+    entry = gate_entries([spec])[0]
+    environment = lg_fp.fingerprint_environment(spec.env_keys, repo_root=ctx.repo_root)
+    stdout_log, stderr_log = runner._write_command_output_logs(ctx, entry, stdout="checked\n", stderr="")
+    result = replace(_command_result("checked\n"), stdout_log_path=stdout_log, stderr_log_path=stderr_log)
+    if origin_mode == "reused_success_cache":
+        result = replace(
+            result,
+            execution_mode="reused_success_cache",
+            reused_from={"result_path": "evidence/cache/result.json", "completed_at": "2026-11-15T00:00:00",
+                         "fingerprint": {"schema_version": 1}},
+            duration_kind="reuse_overhead",
+            original_duration_s=0.0,
+        )
+    origin = runner._write_command_receipt(
+        ctx, entry, run_id="origin-run", result=result, environment=environment, output_file_digests={}
+    )
+    row, previous_run_id = ReceiptRow(origin["path"], origin["content"]), "origin-run"
+    for run_id in ("first-resume", "second-resume"):
+        step = runner._bind_previous_receipt(ctx, row, entry, previous_run_id=previous_run_id)
+        assert isinstance(step, runner.ResumedStep), step
+        progress = runner.PlanProgress(
+            run_id=run_id, total=1, commands=[], command_receipts=[], parsed_command_results={}, pending_successes=[]
+        )
+        runner._run_quality_gate_command_plan(
+            ctx,
+            [entry],
+            progress,
+            resume_decision=runner.ResumeDecision(True, "ok", resumed_steps=(step,)),
+            long_gate_runtime_entries={},
+            long_gate_context=None,
+        )
+        receipt = progress.command_receipts[0]
+        row, previous_run_id = ReceiptRow(receipt["path"], receipt["content"]), run_id
+    resumed = row.content
+    # The second resume points at the first one, yet embeds the same single origin instead of nesting it.
+    assert resumed["execution_mode"] == "resumed_success"
+    assert (resumed["reused_from"]["receipt_path"], resumed["reused_from"]["run_id"]) == (origin["path"], "first-resume")
+    assert resumed["reused_from"]["resume_origin"] == origin["content"]
+    assert resumed["reused_from"]["resume_origin"]["execution_mode"] == origin_mode
+    assert resumed["original_duration_s"] == expected_original
 
 
 def test_debt_ledger_sync_proof_records_repo_relative_ledger_path_under_injected_root(tmp_path):
@@ -374,6 +447,178 @@ def test_dirty_resume_reuses_validated_steps_by_command_index_and_reruns_none_st
     assert summary["failure"] is None
 
 
+_REQUIRED_NODEID = "tests/test_sample.py::test_ok"
+_REQUIRED_TEST = _REQUIRED_NODEID.split("::", 1)[0]
+_REQUIRED_GROUPS = [
+    {
+        "group_id": "sample",
+        "label": "Sample required regressions",
+        "target_paths": [_REQUIRED_TEST],
+        "input_file_scopes": [
+            "app.py",
+            "schema.sql",
+            "core/**/*.py",
+            "data/**/*.py",
+            "web/**/*.py",
+            "desktop/**/*.py",
+            "frontend/workbench/app/**/*",
+            "scripts/workbench/**/*",
+            "templates/**/*.html",
+            "static/**/*",
+        ],
+        "config_file_scopes": [],
+        "tool_file_scopes": [],
+        "dependency_file_scopes": [],
+        "env_keys": [],
+    }
+]
+
+
+def _full_test_debt_payload():
+    """全量 pytest 只收集到唯一 required 用例、它的 call 阶段通过时的 full_test_debt payload。"""
+    report = {
+        "nodeid": _REQUIRED_NODEID,
+        "when": "call",
+        "outcome": "passed",
+        "xfail_marker_present": False,
+        "xfail_marker_reason": "",
+        "xfail_marker_strict": False,
+        "xfail_marker_run": False,
+        "wasxfail_reason": "",
+        "strict_xpass": False,
+    }
+    return {
+        "schema_version": BASELINE_SCHEMA_VERSION,
+        "baseline_kind": "after_main_style_isolation",
+        "exitstatus": 0,
+        "pytest_args": list(shared.FORMAL_FULL_TEST_PYTEST_ARGS),
+        "collection_errors": [],
+        "os_name": os.name,
+        "classifications": {key: [] for key in BASELINE_CLASSIFICATION_KEYS},
+        "collected_nodeids": [_REQUIRED_NODEID],
+        "reports": [report],
+        "summary": {
+            "collected_count": 1,
+            "failed_nodeid_count": 0,
+            "collection_error_count": 0,
+            "outcome_counts": {"call:passed": 1},
+            "classification_counts": {key: 0 for key in BASELINE_CLASSIFICATION_KEYS},
+        },
+    }
+
+
+def _verify_required_regressions(payload_path):
+    """真实核销器读磁盘上的 payload：核销通过返回 0，被拒返回 1。"""
+    try:
+        verify_required_regressions_from_payload(
+            json.loads(payload_path.read_text(encoding="utf-8")),
+            repo_root=REPO_ROOT,
+            required_tests=[_REQUIRED_TEST],
+            required_groups=_REQUIRED_GROUPS,
+        )
+    except RequiredRegressionProofError:
+        return 1
+    return 0
+
+
+def test_dirty_resume_reuses_full_test_debt_only_while_its_payload_is_still_on_disk(tmp_path, monkeypatch):
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    repo = _init_fixture_repo(tmp_path, "resume_outputs_repo")
+    _use_repo_root(monkeypatch, repo)
+    monkeypatch.setattr(runner, "REQUIRED_TEST_ARGS", [])
+    monkeypatch.setattr(shared, "QUALITY_GATE_SOURCE_FILES", ())
+    current_rel = shared.QUALITY_GATE_CURRENT_FULL_TEST_DEBT_REL.replace("\\", "/")
+    summary_rel = shared.QUALITY_GATE_FULL_TEST_DEBT_SUMMARY_REL.replace("\\", "/")
+
+    def step(check_id, reuse_policy, runner_handler="default", **fields):
+        return shared.GateCheckSpec(
+            check_id=check_id,
+            entry_type=shared.ENTRY_VERSION_OR_ENV_PROBE,
+            display=f"step {check_id}",
+            args=("python", f"{check_id}.py"),
+            capture_output=True,
+            reuse_policy=reuse_policy,
+            runner_handler=runner_handler,
+            **fields,
+        )
+
+    specs = [
+        step("ruff_probe", "none", "ruff_version"),
+        step("pyright_probe", "none", "pyright_version"),
+        step("collect", "success", "pytest_collect_all"),
+        # runner 代写的专题证明只随干净工作区的成功缓存写出，dirty 运行里从来没有，不挡续跑。
+        step("static", "success", output_result_files=("evidence/QualityGate/v4/static_probe.json",),
+             proof_kind="static_check"),
+        step("full_debt", "success_or_failure", output_result_files=(current_rel, summary_rel),
+             proof_kind="full_test_debt"),
+        step("verify", "success"),
+    ]
+    outputs = {
+        "ruff_probe": "ruff 0.15.0\n",
+        "pyright_probe": "pyright 1.1.406\n",
+        "collect": f"{_REQUIRED_NODEID}\n\n1 test collected\n",
+    }
+    calls = []
+    verdicts = []
+    # 前两轮核销器通过后仍让这一步失败（如别的 required 守卫失败），留下可续跑的失败记录。
+    injected_verify_failures = [True, True]
+
+    def fake_run(_ctx, check_id, _args, **_kw):
+        calls.append(check_id)
+        returncode = 0
+        if check_id == "full_debt":
+            for rel_path, payload in ((current_rel, _full_test_debt_payload()), (summary_rel, {"passed": 1})):
+                (repo / rel_path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel_path).write_text(json.dumps(payload), encoding="utf-8")
+        if check_id == "verify":
+            verdicts.append(_verify_required_regressions(repo / current_rel))
+            returncode = verdicts[-1] or int(bool(injected_verify_failures) and injected_verify_failures.pop(0))
+        return {"returncode": returncode, "stdout": outputs.get(check_id, f"{check_id} ok\n"), "stderr": "", "interrupted": False}
+
+    monkeypatch.setattr(shared, "build_quality_gate_check_specs", lambda _root, **_kw: specs)
+    monkeypatch.setattr(runner, "_run_command", fake_run)
+
+    def run_gate():
+        calls.clear()
+        if injected_verify_failures:
+            with pytest.raises(runner.QualityGateError, match="第 6/6 步失败"):
+                runner.main(["--allow-dirty-worktree"])
+            return None
+        return runner.main(["--allow-dirty-worktree"])
+
+    def manifest():
+        return json.loads((repo / shared.QUALITY_GATE_MANIFEST_REL).read_text(encoding="utf-8"))
+
+    run_gate()
+    assert calls == ["ruff_probe", "pyright_probe", "collect", "static", "full_debt", "verify"]
+
+    # full_test_debt 交出的 payload 还在：续跑复用它，核销器读的就是这份 payload，照样通过。
+    run_gate()
+    assert calls == ["ruff_probe", "pyright_probe", "verify"]
+    assert verdicts == [0, 0]
+    assert manifest()["resume"]["resumed_command_indexes"] == [3, 4, 5]
+
+    # payload 被外部覆盖改写：receipt 绑定内容摘要不匹配，同样不能跳过产出者，必须从 full_test_debt 起重跑。
+    (repo / current_rel).write_text('{"tampered": true}\n', encoding="utf-8")
+    injected_verify_failures.append(1)
+    run_gate()
+    assert calls == ["ruff_probe", "pyright_probe", "full_debt", "verify"]
+    assert verdicts == [0, 0, 0]
+    resume_changed = manifest()["resume"]
+    assert resume_changed["resumed_command_indexes"] == [3, 4]
+    assert resume_changed["reason"] == f"找到可复用的成功步骤；第 5 步的产物内容已变化（{current_rel}），从该步起重跑"
+
+    # payload 被删掉：不能再跳过产出者，从 full_test_debt 起重跑，之前的步骤照常复用，核销读到重新产出的 payload。
+    (repo / current_rel).unlink()
+    assert run_gate() == 2
+    assert calls == ["ruff_probe", "pyright_probe", "full_debt", "verify"]
+    assert verdicts == [0, 0, 0, 0]
+    resume = manifest()["resume"]
+    assert resume["resumed_command_indexes"] == [3, 4]
+    assert resume["reason"] == f"找到可复用的成功步骤；第 5 步的产物已缺失（{current_rel}），从该步起重跑"
+    assert manifest()["status"] == "passed_but_unbound"
+
+
 class _FakeChild:
     """门禁子命令替身：输出预先备好，先“运行” `running_polls` 轮再结束。
 
@@ -582,25 +827,33 @@ def test_daily_gate_cache_key_tracks_symlink_venv_pytest_plugin_versions(tmp_pat
     assert not hooks._cache_matches(cache_file, key_v2)
 
 
+_DAILY_SCANNER_STEPS = (*shared.BOUNDARY_RATCHET_CHECK_IDS, daily.IMPORT_CYCLES_ALL_SCOPES_LABEL)
+
+
 def test_daily_gate_runs_all_scanners_after_ruff_whenever_ruff_runs():
-    # 五个棘轮与两档循环依赖共用一条触发规则：有 Python 变更（含删除）或要全量跑 ruff 时七个全跑。
+    # 五个棘轮与两档循环依赖共用一条触发规则：有 Python 变更（含删除）或要全量跑 ruff 时七个全跑；
+    # 两档循环依赖合成一步，同一进程依次扫生产档与含测试档。
     specs = _daily_specs()
-    scanners = [*shared.BOUNDARY_RATCHET_CHECK_IDS, *shared.IMPORT_CYCLE_CHECK_IDS]
-    assert scanners == [
+    scanners = (*shared.BOUNDARY_RATCHET_CHECK_IDS, *shared.IMPORT_CYCLE_CHECK_IDS)
+    assert scanners == (
         "sql_boundary", "private_imports", "dead_path_literals", "over_defense", "dead_code_islands",
         "import_cycles_production", "import_cycles_with_tests",
-    ]
+    )
     for changed_paths, scope_known in ((["core/models/machine.py"], True), ([], False)):
         scope = _plan(changed_paths, scope_known=scope_known)
         assert scope.ruff_plan.all_files or scope.ruff_plan.target_paths
+        assert scope.ruff_plan.boundary_scanners == scanners
         commands = daily._commands([], scope.ruff_plan, specs)
         labels = [label for label, _command in commands]
         ruff_index = next(index for index, label in enumerate(labels) if label.startswith("ruff check"))
-        scanner_indexes = [index for index, label in enumerate(labels) if label in scanners]
-        assert [labels[index] for index in scanner_indexes] == scanners
+        scanner_indexes = [index for index, label in enumerate(labels) if label in _DAILY_SCANNER_STEPS]
+        assert tuple(labels[index] for index in scanner_indexes) == _DAILY_SCANNER_STEPS
         assert all(index > ruff_index for index in scanner_indexes)
+        assert dict(commands)[daily.IMPORT_CYCLES_ALL_SCOPES_LABEL] == [
+            sys.executable, "-m", "tools.scan_import_cycles", "--fail-on-new-cycle", "--quiet-when-clean", "--all-scopes",
+        ]
     skipped = _plan(["README.md"])
-    assert not set(scanners) & {label for label, _command in daily._commands([], skipped.ruff_plan, specs)}
+    assert not set(_DAILY_SCANNER_STEPS) & {label for label, _command in daily._commands([], skipped.ruff_plan, specs)}
 
 
 def test_daily_gate_scans_deleted_python_files_and_lints_only_existing_ones(tmp_path):
@@ -619,14 +872,14 @@ def test_daily_gate_scans_deleted_python_files_and_lints_only_existing_ones(tmp_
         [], False, "changed Python files are all deleted: scanners only, ruff skipped", scanners,
     )
     assert [label for label, _command in daily._commands([], deleted_only.ruff_plan, specs)] == [
-        "block staged runtime artifacts", *scanners, "focused pytest",
+        "block staged runtime artifacts", *_DAILY_SCANNER_STEPS, "focused pytest",
     ]
 
     mixed = _plan([deleted, modified], repo_root=str(tmp_path))
     assert mixed.ruff_plan == scope_tools.RuffPlan([modified], False, "changed Python files", scanners)
     mixed_commands = dict(daily._commands([], mixed.ruff_plan, specs))
     assert mixed_commands["ruff check changed files"][-2:] == ["--", modified]
-    assert set(scanners) <= set(mixed_commands)
+    assert set(_DAILY_SCANNER_STEPS) <= set(mixed_commands)
 
 
 def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes():
@@ -747,7 +1000,7 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
         "impact and focused pytest",
     ]
 
-    # Python 文件 + 循环依赖基线混合改动：跑 ruff 就七个扫描器全跑，命中的基线不收窄范围
+    # Python 文件 + 循环依赖基线混合改动：跑 ruff 就七个扫描器全跑，命中的基线不收窄范围；两档循环依赖合成一步
     py_and_cycle_scope = _plan([
         "core/models/machine.py",
         ".codestable/checkup/import_cycles_with_tests_baseline.json",
@@ -758,8 +1011,8 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
     py_and_cycle_cmds = daily._commands(
         py_and_cycle_scope.impact_plan.target_paths, py_and_cycle_scope.ruff_plan, specs
     )
-    scanner_ids = {spec.check_id for spec in specs}
-    assert tuple(label for label, _cmd in py_and_cycle_cmds if label in scanner_ids) == expected_py_scanners
+    scanner_steps = {*(spec.check_id for spec in specs), daily.IMPORT_CYCLES_ALL_SCOPES_LABEL}
+    assert tuple(label for label, _cmd in py_and_cycle_cmds if label in scanner_steps) == _DAILY_SCANNER_STEPS
 
 
 def test_daily_cli_and_pre_push_hook_plan_the_same_scope_from_the_same_changes(tmp_path):
@@ -1546,6 +1799,31 @@ def _clean_collect_gate_repo(tmp_path, monkeypatch):
     return repo, all_specs
 
 
+def test_collect_output_is_admitted_once_for_count_manifest_and_written_collect_result(tmp_path, monkeypatch, capsys):
+    repo, _all_specs = _clean_collect_gate_repo(tmp_path, monkeypatch)
+    parsed_outputs = []
+    real_parse = runner.parse_pytest_collect_nodeids
+
+    def counting_parse(output):
+        parsed_outputs.append(output)
+        return real_parse(output)
+
+    monkeypatch.setattr(runner, "parse_pytest_collect_nodeids", counting_parse)
+    nodeids = ["tests/test_sample.py::test_ok"]
+    # 第一次实际执行并写收集结果，第二次复用成功缓存：collect 输出每次只解析一次，收集数、manifest 与收集结果同出一份。
+    for expected_mode in ("executed", "reused_success_cache"):
+        parsed_outputs.clear()
+        capsys.readouterr()
+        assert runner.main(["--require-clean-worktree", "--long-gate-cache"]) == 0
+        assert capsys.readouterr().out.count("collected_count=1\n") == 1
+        assert len(parsed_outputs) == 1
+        manifest = json.loads((repo / shared.QUALITY_GATE_MANIFEST_REL).read_text(encoding="utf-8"))
+        assert manifest["command_receipts"][-1]["content"]["execution_mode"] == expected_mode
+        assert manifest["collection_proof"]["default_collect_nodeids"] == nodeids
+        admitted = admit_collect_nodeids(str(repo))
+        assert not isinstance(admitted, runner.Rejection) and list(admitted.nodeids) == nodeids
+
+
 def test_proof_write_failure_after_command_success_keeps_step_result_in_summary(tmp_path, monkeypatch):
     repo, _all_specs = _clean_collect_gate_repo(tmp_path, monkeypatch)
 
@@ -1862,7 +2140,7 @@ def test_provision_worktree_esbuild_vendor_skips_minimal_copies_cleanly_and_fail
     assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
-def test_daily_gate_cache_invalidates_when_host_esbuild_vendor_tampered_or_removed(tmp_path, monkeypatch):
+def test_daily_gate_cache_invalidates_when_host_esbuild_vendor_tampered_or_removed(tmp_path):
     source_root = Path(__file__).resolve().parents[2]
     repo = tmp_path / "esbuild_cache_repo"
     (repo / "scripts" / "workbench").mkdir(parents=True)
@@ -1906,33 +2184,49 @@ def test_daily_gate_cache_invalidates_when_host_esbuild_vendor_tampered_or_remov
         repo, sys.executable, remote_name="origin", remote_ref="refs/heads/main", scope_payload=content, ref_contexts=ref_contexts
     )
 
-    # Modifying esbuild core JS updates (size, mtime_ns) metadata and misses cache immediately.
+    # Updating esbuild core JS with equal byte length and newer mtime keeps verified=True
+    # while changing files['vendor/node_modules/esbuild/lib/main.js'] and invalidating cache immediately.
     main_js = repo / "vendor/node_modules/esbuild/lib/main.js"
-    original_main_js = main_js.read_bytes()
-    original_stat = main_js.stat()
-    tampered_main_js = (b"//" if not original_main_js.startswith(b"//") else b"/*") + original_main_js[2:]
-    main_js.write_bytes(tampered_main_js)
-    os.utime(main_js, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns + 1_000_000))
-    key_tampered = hooks.daily_gate_cache_key(
+    raw_main_js = main_js.read_bytes()
+    before_stat = main_js.stat()
+    flipped_tail = b"\n" if raw_main_js[-1:] != b"\n" else b" "
+    updated_main_js = raw_main_js[:-1] + flipped_tail
+    assert len(updated_main_js) == len(raw_main_js)
+    main_js.write_bytes(updated_main_js)
+    os.utime(main_js, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns + 1_000_000_000))
+    key_updated = hooks.daily_gate_cache_key(
         repo, sys.executable, remote_name="origin", remote_ref="refs/heads/main", scope_payload=content, ref_contexts=ref_contexts
     )
-    assert key_tampered["extra"]["esbuild_vendor"]["verified"] is True
-    assert key_tampered["extra"]["esbuild_vendor"]["files"] != esbuild_meta["files"]
+    updated_meta = key_updated["extra"]["esbuild_vendor"]
+    assert updated_meta["verified"] is True
+    assert (
+        updated_meta["files"]["vendor/node_modules/esbuild/lib/main.js"]
+        != esbuild_meta["files"]["vendor/node_modules/esbuild/lib/main.js"]
+    )
+    assert updated_meta != esbuild_meta
+    assert key_updated != key_ok
     assert not hooks.pre_push_daily_cache_hit(
         repo, sys.executable, remote_name="origin", remote_ref="refs/heads/main", scope_payload=content, ref_contexts=ref_contexts
     )
-
-    main_js.write_bytes(original_main_js)
-    os.utime(main_js, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    hooks.write_pre_push_daily_cache(
+        repo,
+        sys.executable,
+        remote_name="origin",
+        remote_ref="refs/heads/main",
+        scope_payload=content,
+        ref_contexts=ref_contexts,
+        key_payload=key_updated,
+    )
     assert hooks.pre_push_daily_cache_hit(
         repo, sys.executable, remote_name="origin", remote_ref="refs/heads/main", scope_payload=content, ref_contexts=ref_contexts
     )
 
-    # Removing host esbuild vendor flips verified=False and invalidates cache immediately.
+    # Removing host esbuild vendor after caching the updated key flips verified=False and invalidates cache again.
     shutil.rmtree(repo / "vendor/node_modules/esbuild")
     key_missing = hooks.daily_gate_cache_key(
         repo, sys.executable, remote_name="origin", remote_ref="refs/heads/main", scope_payload=content, ref_contexts=ref_contexts
     )
+    assert key_missing != key_updated
     assert key_missing["extra"]["esbuild_vendor"]["required"] is True
     assert key_missing["extra"]["esbuild_vendor"]["verified"] is False
     assert not hooks.pre_push_daily_cache_hit(
@@ -2256,3 +2550,201 @@ def test_command_environment_empty_path_segment_and_hook_node_probe_dedup(tmp_pa
         )
     assert rc == 0
     assert ok_log.read_text(encoding="utf-8").splitlines() == ["--version", "-p"]
+
+
+def test_failed_receipt_skips_output_digest_and_resume_reuses_verified_digests(tmp_path, monkeypatch):
+    ctx = GateContext(str(tmp_path))
+    output_rel = "evidence/QualityGate/v4/sample_output.json"
+    output_abs = tmp_path / output_rel
+    output_abs.parent.mkdir(parents=True, exist_ok=True)
+    output_abs.write_text('{"ok": true}\n', encoding="utf-8")
+
+    spec = shared.GateCheckSpec(
+        check_id="digest_reuse_contract",
+        entry_type=shared.ENTRY_VERSION_OR_ENV_PROBE,
+        display="digest reuse contract",
+        args=("python", "digest_check.py"),
+        capture_output=True,
+        output_policy="exact",
+        output_result_files=(output_rel,),
+        reuse_policy="success",
+        runner_handler="default",
+    )
+    entry = gate_entries([spec])[0]
+    environment = lg_fp.fingerprint_environment(spec.env_keys, repo_root=ctx.repo_root)
+    stdout_log, stderr_log = runner._write_command_output_logs(ctx, entry, stdout="ok\n", stderr="")
+
+    sha_calls = []
+    real_sha = runner._sha256_file
+
+    def counting_sha(path):
+        sha_calls.append(path)
+        return real_sha(path)
+
+    monkeypatch.setattr(runner, "_sha256_file", counting_sha)
+
+    # 1. Failed execution does NOT hash output files and stores {}.
+    run_payloads = [
+        {"stdout": "err\n", "stderr": "", "returncode": 1, "interrupted": False},
+        {"stdout": "ok\n", "stderr": "", "returncode": 0, "interrupted": False},
+    ]
+    monkeypatch.setattr(runner, "_run_command", lambda *_a, **_kw: run_payloads.pop(0))
+    failed_progress = runner.PlanProgress(
+        run_id="failed-run", total=1, commands=[], command_receipts=[], parsed_command_results={}, pending_successes=[]
+    )
+    runner._execute_step(
+        ctx,
+        entry,
+        failed_progress,
+        {},
+        started=runner._step_start(),
+        environment={},
+        environment_fingerprint=environment,
+    )
+    failed_receipt = failed_progress.command_receipts[0]
+    assert failed_receipt["content"]["output_file_digests"] == {}
+    assert sha_calls == []
+
+    # 2. Successful execution hashes output once; resume step reuses verified digests with 0 extra hashes.
+    ok_progress = runner.PlanProgress(
+        run_id="ok-run", total=1, commands=[], command_receipts=[], parsed_command_results={}, pending_successes=[]
+    )
+    ok_result, _ = runner._execute_step(
+        ctx,
+        entry,
+        ok_progress,
+        {},
+        started=runner._step_start(),
+        environment={},
+        environment_fingerprint=environment,
+    )
+    ok_receipt = ok_progress.command_receipts[0]
+    expected_digest = ok_receipt["content"]["output_file_digests"][output_rel]
+    assert len(sha_calls) == 1
+
+    step = runner._bind_previous_receipt(
+        ctx, ReceiptRow(ok_receipt["path"], ok_receipt["content"]), entry, previous_run_id="ok-run"
+    )
+    assert isinstance(step, runner.ResumedStep)
+    sha_calls.clear()
+    progress = runner.PlanProgress(
+        run_id="resumed-run", total=1, commands=[], command_receipts=[], parsed_command_results={}, pending_successes=[]
+    )
+    runner._run_resumed_step(ctx, entry, step, progress, {})
+    assert sha_calls == []
+    assert progress.command_receipts[0]["content"]["output_file_digests"] == {output_rel: expected_digest}
+
+    # 3. Long-gate cache hit reuses verified output digests from evaluate_cache with 0 extra _sha256_file calls.
+    lg_cache_dir = LONG_GATE_CACHE_DIR_REL
+    monkeypatch.setattr(lg_fp, "_git_path_sources", lambda *_a, **_kw: (set(), set(), "available"))
+    monkeypatch.setattr(
+        lg_schema,
+        "repo_identity",
+        lambda root: {
+            "checkout_root_realpath": os.path.realpath(str(root)),
+            "git_common_dir_realpath": os.path.realpath(os.path.join(str(root), ".git")),
+        },
+    )
+    metadata = runner.long_gate_cache_metadata(ctx.repo_root, cache_dir=lg_cache_dir)
+    fp = lg_fp.fingerprint_entry(entry, ctx.repo_root, strict=True)
+    prepared = runner.prepare_success_write(
+        entry,
+        fp,
+        ok_result,
+        entry.spec.output_result_files,
+        receipt_path=ok_receipt["path"],
+        run_id="ok-run",
+        metadata=metadata,
+        repo_root=ctx.repo_root,
+        cache_dir=lg_cache_dir,
+    )
+    runner.commit_prepared_success_write(ctx.repo_root, prepared)
+    evaluation = runner.evaluate_cache(
+        entry, fp, kind="success", metadata=metadata, repo_root=ctx.repo_root, cache_dir=lg_cache_dir
+    )
+    assert evaluation.record is not None
+    assert evaluation.output_file_digests == {output_rel: expected_digest}
+    lg_context = runner.LongGateCacheContext(
+        lg_cache_dir, metadata, True, {entry.spec.check_id: evaluation.output_file_digests}
+    )
+    runtime_entries = {entry.spec.check_id: RuntimeEntry(entry, evaluation.decision, fp, evaluation.record)}
+    lg_progress = runner.PlanProgress(
+        run_id="cache-hit-run", total=1, commands=[], command_receipts=[], parsed_command_results={}, pending_successes=[]
+    )
+    sha_calls.clear()
+    runner._run_long_gate_step(
+        ctx,
+        entry,
+        lg_progress,
+        runtime_entries,
+        lg_context,
+        started=runner._step_start(),
+        environment={},
+        environment_fingerprint=environment,
+    )
+    assert sha_calls == []
+    assert lg_progress.command_receipts[0]["content"]["output_file_digests"] == {output_rel: expected_digest}
+
+
+def test_fingerprint_environment_resolves_powershell_once_for_path_and_version(monkeypatch):
+    calls = []
+    real_resolve = lg_fp.resolve_powershell_executable
+
+    def counting_resolve(env=None, **kwargs):
+        calls.append(env)
+        return real_resolve(env, **kwargs)
+
+    monkeypatch.setattr(lg_fp, "resolve_powershell_executable", counting_resolve)
+    env = {"PATH": "", "APS_TEST_POWERSHELL": "missing-pwsh-once"}
+    result = lg_fp.fingerprint_environment(
+        ("powershell_executable_realpath", "powershell_version"),
+        repo_root=REPO_ROOT,
+        environment=env,
+    )
+    assert result["values"]["powershell_executable_realpath"] == "__missing_powershell__:missing-pwsh-once"
+    assert result["values"]["powershell_version"] == "__missing_powershell__:missing-pwsh-once"
+    assert len(calls) == 1
+
+    calls.clear()
+    daily_env, _node_rt = hooks._daily_pytest_environment(env)
+    assert daily_env["powershell_executable_realpath"] == "__missing_powershell__:missing-pwsh-once"
+    assert daily_env["powershell_version"] == "__missing_powershell__:missing-pwsh-once"
+    assert len(calls) == 1
+
+
+def test_refresh_long_gate_decision_skips_recheck_unless_upstream_executed(tmp_path, monkeypatch):
+    ctx = GateContext(str(tmp_path))
+    spec = shared.GateCheckSpec(
+        check_id="full_debt_probe",
+        entry_type=shared.ENTRY_FULL_TEST_DEBT,
+        display="full debt probe",
+        args=("python", "debt.py"),
+        capture_output=True,
+        output_policy="exact",
+        output_result_files=("evidence/QualityGate/v4/debt.json",),
+        reuse_policy="success",
+        runner_handler="default",
+        proof_kind="full_test_debt",
+    )
+    entry = gate_entries([spec])[0]
+    initial_fp = {
+        "schema_version": 2,
+        "components": {"command": entry.command, "environment": {"non_reusable_env_keys": []}},
+    }
+    initial_rt = RuntimeEntry(entry, CacheDecision("reuse", DecisionCause.MATCHED, "matched"), initial_fp, object())
+    fp_calls = []
+
+    def counting_fp(_ctx, target_entry, **_kw):
+        fp_calls.append(target_entry.spec.check_id)
+        return initial_fp
+
+    monkeypatch.setattr(runner, "_strict_long_gate_fingerprint", counting_fp)
+    context = runner.LongGateCacheContext(LONG_GATE_CACHE_DIR_REL, {"cache_dir": LONG_GATE_CACHE_DIR_REL}, True)
+    kept = runner._refresh_long_gate_decision(ctx, initial_rt, context)
+    assert kept is initial_rt
+    assert fp_calls == []
+
+    context.executed_proof_kinds.add("collect_nodeids")
+    refreshed = runner._refresh_long_gate_decision(ctx, initial_rt, context)
+    assert fp_calls == ["full_debt_probe"]
+    assert refreshed.decision.cause is DecisionCause.MISSING

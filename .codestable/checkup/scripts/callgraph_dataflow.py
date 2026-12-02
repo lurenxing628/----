@@ -9,17 +9,14 @@ import callgraph_call_sites as _callsites
 HARDCODED_HINT = ("RESOLUTION", "DEFAULT", "ADOPTED", "FALLBACK", "PLACEHOLDER", "DUMMY", "STUB")
 SENSITIVE = (
     "scenario_id",
-    "plan_role",
-    "requested_role",
     "is_preview",
     "is_simulation",
     "version",
     "plan_resolution",
-    "is_superseded_by_newer_version",
 )
 SINK_WRITE = ("execute", "executemany", "insert", "update", "delete", "commit", "save", "write", "create")
 SINK_RENDER = ("render", "to_dict", "jsonify", "make_response")
-SINK_RESOLVE = ("resolve_plan", "resolve_version", "resolve_plan_view", "build_plan_identity")
+SINK_RESOLVE = ("resolve_plan", "resolve_existing_plan")
 
 
 def _remember_identifier(name: str, sensitive: Set[str], hardcoded: Set[str]) -> None:

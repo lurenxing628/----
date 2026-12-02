@@ -117,17 +117,23 @@ def verify_required_regressions_from_payload(
             reports_by_nodeid[nodeid].append(report)
 
     allowed_skipped_platforms = quality_gate_shared.REQUIRED_REGRESSION_ALLOWED_SKIPPED_PLATFORMS
+    powershell_runtime_nodeids = frozenset(quality_gate_shared.REQUIRED_REGRESSION_POWERSHELL_RUNTIME_NODEIDS)
+    powershell_available = payload.get("powershell_available")
+    posix_without_powershell = payload_os_name == "posix" and powershell_available is False
     bad_reports: List[str] = []
     xfail_reports: List[str] = []
     for nodeid in required_nodeids:
         for report in reports_by_nodeid[nodeid]:
             when = report["when"]
             outcome = report["outcome"]
-            # 仅白名单内 nodeid 在对应平台的 skipped 视为可接受；
-            # 其余非 passed（failed/error，或未登记/非平台合法的 skipped）一律视为非通过，守卫不放水。
+            # 仅白名单内 nodeid 在对应平台（或 POSIX 宿主确实无 PowerShell 运行时）的 skipped 视为可接受；
+            # 其余非 passed（failed/error，或 Windows / 具备 PowerShell 时的 skipped）一律视为非通过，守卫不放水。
             if outcome == "passed":
                 pass
-            elif outcome == "skipped" and payload_os_name in allowed_skipped_platforms.get(nodeid, set()):
+            elif outcome == "skipped" and (
+                payload_os_name in allowed_skipped_platforms.get(nodeid, ())
+                or (posix_without_powershell and nodeid in powershell_runtime_nodeids)
+            ):
                 pass
             else:
                 bad_reports.append(f"{nodeid} [{when}:{outcome}]")

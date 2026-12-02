@@ -6,8 +6,9 @@
     sqlite_connect 直接 sqlite3.connect(...)
     schema_probe   字符串含 sqlite_master 或以 PRAGMA 开头
     sql_literal    字符串以 SELECT/INSERT/UPDATE/DELETE/WITH/CREATE/DROP/ALTER 开头
+    repository_import web/routes/ 下导入 data.repositories（路由层只调服务层，不直接拿仓储读写）
 - data_policy 扫描 data/：
-    policy_import    import reject/inconsistent/fail/WorkbenchCommandRejected/WorkbenchCommandUncertain
+    policy_import    import reject/inconsistent/fail/WorkbenchCommandRejected
     policy_raise     raise WorkbenchCommandRejected(...) 或调用 reject(/inconsistent(/fail(
     identifier_param 函数形参被拼进含 FROM/INTO/UPDATE/JOIN 的 SQL 里（按表名读表的逃生口）
 
@@ -24,7 +25,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from tools.boundary_baseline import add_ratchet_arguments, evaluate_ratchet_rule
 from tools.path_roles import iter_files
@@ -36,11 +37,13 @@ RULES: Tuple[str, ...] = (RULE_SQL_BOUNDARY, RULE_DATA_POLICY)
 SQL_BOUNDARY_ROOTS: Tuple[str, ...] = ("core", "web")
 SQL_BOUNDARY_EXCLUDED_PREFIXES: Tuple[str, ...] = ("core/infrastructure/",)
 DATA_POLICY_ROOTS: Tuple[str, ...] = ("data",)
+ROUTE_PREFIX = "web/routes/"
+REPOSITORY_PACKAGE = "data.repositories"
 
 CONN_METHODS = frozenset({"execute", "executemany", "executescript", "fetchone", "fetchall"})
 CONN_NAMES = frozenset({"conn", "connection", "db", "cursor", "cur"})
-POLICY_NAMES = frozenset({"reject", "inconsistent", "fail", "WorkbenchCommandRejected", "WorkbenchCommandUncertain"})
-POLICY_EXCEPTIONS = frozenset({"WorkbenchCommandRejected", "WorkbenchCommandUncertain"})
+POLICY_NAMES = frozenset({"reject", "inconsistent", "fail", "WorkbenchCommandRejected"})
+POLICY_EXCEPTIONS = frozenset({"WorkbenchCommandRejected"})
 POLICY_CALLS = frozenset({"reject", "inconsistent", "fail"})
 
 _SQL_LITERAL_RE = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH|CREATE|DROP|ALTER)\s+\S")
@@ -85,11 +88,27 @@ def _call_name(node: ast.Call) -> Optional[str]:
     return None
 
 
+def _repository_module(module: str) -> bool:
+    return module == REPOSITORY_PACKAGE or module.startswith(REPOSITORY_PACKAGE + ".")
+
+
+def _imports_repository(node: Union[ast.Import, ast.ImportFrom]) -> bool:
+    if isinstance(node, ast.Import):
+        return any(_repository_module(alias.name) for alias in node.names)
+    if node.level or node.module is None:
+        return False
+    return _repository_module(node.module) or node.module == "data" and any(
+        alias.name == "repositories" for alias in node.names)
+
+
 def scan_sql_boundary_file(rel_path: str, source: str) -> List[Dict[str, Any]]:
     """返回该文件的命中列表：{kind, line}。解析失败直接抛错，门禁 fail closed。"""
     tree = ast.parse(source, filename=rel_path)
     hits: List[Dict[str, Any]] = []
+    route = rel_path.startswith(ROUTE_PREFIX)
     for node in ast.walk(tree):
+        if route and isinstance(node, (ast.Import, ast.ImportFrom)) and _imports_repository(node):
+            hits.append({"kind": "repository_import", "line": node.lineno})
         if isinstance(node, ast.Call):
             name = _call_name(node)
             if isinstance(node.func, ast.Attribute) and node.func.attr in CONN_METHODS and _is_conn_like(node.func.value):

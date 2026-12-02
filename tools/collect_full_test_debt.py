@@ -25,6 +25,7 @@ from tools.quality_gate_shared import (
     is_teardown_failure_report,
     is_terminal_pytest_report,
     iter_quality_gate_required_tests,
+    powershell_runtime_available,
     quality_gate_required_test_nodeid_matches,
 )
 from tools.test_debt_registry import BASELINE_SCHEMA_VERSION
@@ -312,6 +313,7 @@ def _build_payload(
         "python_executable": sys.executable,
         "python_version": sys.version.splitlines()[0],
         "os_name": os.name,
+        "powershell_available": powershell_runtime_available(),
         "pytest_version": pytest_version,
         "pytest_args": list(pytest_args),
         "exitstatus": int(exitstatus),

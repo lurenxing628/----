@@ -13,7 +13,7 @@ from tools.long_gate_paths import real_repo_root
 # tools/quality_gate_shared.py（QUALITY_GATE_PROOF_SCHEMA_VERSION），环境指纹的版本在
 # tools/long_gate_fingerprint.py（ENVIRONMENT_FINGERPRINT_SCHEMA_VERSION）。形状变化时加 1，旧记录明确失效。
 LONG_GATE_CACHE_SCHEMA_VERSION = 3
-LONG_GATE_FINGERPRINT_SCHEMA_VERSION = 3
+LONG_GATE_FINGERPRINT_SCHEMA_VERSION = 4
 LONG_GATE_MANIFEST_SCHEMA_VERSION = 2
 LONG_GATE_SUMMARY_SCHEMA_VERSION = 3
 COLLECT_NODEIDS_SCHEMA_VERSION = 3
@@ -105,8 +105,8 @@ class SensitiveSourceError(ValueError):
     """A source holds credentials, so its content must not enter cache or proof payloads."""
 
 
-def read_file_content(path: str) -> str:
-    """Return original bytes reversibly; credentials stay in their existing owner."""
+def read_file_bytes(path: str) -> bytes:
+    """Read original bytes once after verifying credentials cannot enter cache or proof payloads."""
     if os.path.basename(os.path.realpath(path)).lower() in SENSITIVE_SOURCE_BASENAMES:
         raise SensitiveSourceError(f"source is a credential-bearing runtime file: {path}")
     with open(path, "rb") as handle:
@@ -115,7 +115,12 @@ def read_file_content(path: str) -> str:
         value = private_environment_value(os.environ, key)
         if value and os.fsencode(value) in data:
             raise SensitiveSourceError(f"source contains sensitive environment value for {key}: {path}")
-    return base64.b64encode(data).decode("ascii")
+    return data
+
+
+def read_file_content(path: str) -> str:
+    """Return original bytes reversibly; credentials stay in their existing owner."""
+    return base64.b64encode(read_file_bytes(path)).decode("ascii")
 
 
 def _validate_json_value(value: Any) -> None:

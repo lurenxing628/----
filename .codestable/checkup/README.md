@@ -14,7 +14,7 @@
 
 - **死代码基线** `dead_code_islands_baseline.json`：条目 `path` 为 `文件::函数限定名`，`kind` 为 `suspect_dead`（没有任何引用）或 `test_only`（只有测试代码引用），`count` 恒为 1。
 - **路径角色**：生产、测试、宿主工具三种角色见 `tools/path_roles.py`，`tests/` 与 `tools/host_tests/` 归测试。
-- **循环依赖两档**：生产档（`import_cycles_production_baseline.json`）扫生产与宿主工具代码；含测试档（`--include-tests`，`import_cycles_with_tests_baseline.json`）再加测试角色。
+- **循环依赖两档**：生产档（`import_cycles_production_baseline.json`）扫生产与宿主工具代码；含测试档（`--include-tests`，`import_cycles_with_tests_baseline.json`）再加测试角色；`--all-scopes` 在同一进程依次跑两档、各按自己的默认基线判定（日常门禁两档都要跑时用它，完整门禁仍分两步）。
 
 ## 2026-07-13 未推送提交复审修正（当前工作树事实）
 
@@ -118,7 +118,7 @@ A1 的 clean proof 只绑定 `c2243cd0`；当前总入口已经由上节 A2 自�
 - `BuildOutcome.has_events`：生产代码和测试均有属性读取。
 - `registered_neighborhoods`：公开导出并有合同测试。
 - `VnsState.__post_init__`：dataclass 生命周期回调。
-- `graph_score_requested`、`graph_score_weights`、`score_disabled_public_fields`：通过重导出/别名在生产链与测试中使用。
+- `graph_score_requested`、`graph_score_weights`、`score_disabled_public_fields`：通过重导出/别名在生产链与测试中使用。（这三个符号已于 2026-11 随旧单公式图评分整片删除。）
 
 它们属于 quick AST 使用图的已知误报，不是本轮要删除的死代码。按 `.codestable/attention.md` 的项目口径，用 `--mode quick --refresh` 收敛了基线；没有用 precise 口径覆盖 quick 门禁基线。
 

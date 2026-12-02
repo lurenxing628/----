@@ -6,6 +6,8 @@ import base64
 import copy
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -43,12 +45,15 @@ from tools.long_gate_summary import build_long_gate_summary, summary_entry, writ
 from tools.quality_gate_shared import (
     FORMAL_FULL_TEST_PYTEST_ARGS,
     QUALITY_GATE_COLLECT_NODEIDS_REL,
+    REQUIRED_REGRESSION_ALLOWED_SKIPPED_PLATFORMS,
     GateCheckSpec,
     QualityGateError,
     build_quality_gate_check_specs,
     normalize_quality_gate_command,
+    parse_pytest_collect_nodeids,
 )
 from tools.test_debt_registry import BASELINE_SCHEMA_VERSION
+from tools.test_registry_data import RegistryGroup
 from tools.verify_required_regressions_from_full_test_debt import (
     RequiredRegressionProofError,
     verify_required_regressions_from_payload,
@@ -205,8 +210,8 @@ class LongGateContentTests(unittest.TestCase):
                 ("node", "/node", (("PATH", "/bin"), ("SECRET_KEY", "a"))),
             )
             self.assertEqual(
-                fingerprint._powershell_version(environment={"PATH": "", "APS_TEST_POWERSHELL": "missing-pwsh"}),
-                "__missing_powershell__:missing-pwsh",
+                fingerprint.resolve_powershell_runtime(environment={"PATH": "", "APS_TEST_POWERSHELL": "missing-pwsh"}),
+                ("__missing_powershell__:missing-pwsh", "__missing_powershell__:missing-pwsh"),
             )
             self.assertEqual(
                 fingerprint.fingerprint_environment(
@@ -505,7 +510,7 @@ class LongGateContentTests(unittest.TestCase):
         (self.root / collect_log).parent.mkdir(parents=True, exist_ok=True)
         (self.root / collect_log).write_bytes(collect_stdout.encode("utf-8"))
         payload = build_collect_nodeids_payload(
-            collect_stdout, pytest_version="8.3.5", collect_stdout_log_path=collect_log
+            collect_stdout, nodeids=[nodeid], pytest_version="8.3.5", collect_stdout_log_path=collect_log
         )
         self.assertEqual(write_collect_nodeids(payload, repo_root=str(self.root)), QUALITY_GATE_COLLECT_NODEIDS_REL)
         full_payload = {
@@ -555,12 +560,69 @@ class LongGateContentTests(unittest.TestCase):
                 (invalid.cause, invalid.reason), (DecisionCause.COLLECT_NODEIDS_INVALID, "collect nodeids proof is invalid")
             )
 
+    def test_full_test_debt_fingerprint_ignores_collect_timing(self):
+        full = next(entry for entry in gate_entries(build_quality_gate_check_specs(str(REPO_ROOT)))
+                    if entry.spec.check_id == "full_test_debt")
+        log_rel = "evidence/QualityGate/v4/logs/12_collect.stdout.log"
+        (self.root / log_rel).parent.mkdir(parents=True, exist_ok=True)
+
+        def fingerprint_after_collect(seconds):
+            stdout = f"tests/example.py::test_one\n\n1 test collected in {seconds}\n"
+            (self.root / log_rel).write_bytes(stdout.encode("utf-8"))
+            payload = build_collect_nodeids_payload(
+                stdout, nodeids=["tests/example.py::test_one"], pytest_version="8.3.5", collect_stdout_log_path=log_rel
+            )
+            write_collect_nodeids(payload, repo_root=str(self.root))
+            with patch.object(
+                fingerprint, "fingerprint_environment", return_value={"values": {}, "non_reusable_env_keys": []}
+            ):
+                return self.current(full)
+
+        before = fingerprint_after_collect("0.51s")
+        after = fingerprint_after_collect("0.52s")
+        self.assertEqual(before["components"]["collect_nodeids"]["nodeids"], ["tests/example.py::test_one"])
+        self.assertTrue(content_equal(before, after))
+        paths = {row["path"] for row in before["components"]["files"]["files"]}
+        self.assertNotIn(QUALITY_GATE_COLLECT_NODEIDS_REL, paths)
+
+    def test_collect_and_full_test_debt_track_tools_the_product_tests_import_and_nothing_else(self):
+        entries = {entry.spec.check_id: entry for entry in gate_entries(build_quality_gate_check_specs(str(REPO_ROOT)))}
+        imported = ("tools/long_gate_paths.py", "tools/wufenchang_demo/builder.py")
+        ignored = ("tools/host_tests/test_long_gate_content.py", "evidence/history/old_script.py")
+        tracked = {"source.py", *imported, *ignored}
+        for relative in tracked - {"source.py"}:
+            (self.root / relative).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / relative).write_text("value = 1\n")
+        # 宿主测试与历史证据脚本也被 git 跟踪：产品测试不导入它们，改了也不该让收集与全量 pytest 重跑。
+        with patch.object(fingerprint, "_git_path_sources", return_value=(tracked, set(), "available")), patch.object(
+            fingerprint, "fingerprint_environment", return_value={"values": {}, "non_reusable_env_keys": []}
+        ):
+            for check_id in ("pytest_collect_all", "full_test_debt"):
+                entry = entries[check_id]
+                before = self.current(entry)
+                paths = {row["path"] for row in before["components"]["files"]["files"]}
+                self.assertTrue({"source.py", *imported} <= paths, check_id)
+                self.assertFalse(set(ignored) & paths, check_id)
+                for relative in (*imported, *ignored):
+                    with self.subTest(check_id=check_id, path=relative):
+                        path = self.root / relative
+                        path.write_text("value = 2\n")
+                        try:
+                            changed = not content_equal(before, self.current(entry))
+                        finally:
+                            path.write_text("value = 1\n")
+                        self.assertEqual(changed, relative in imported)
+
     def test_collect_and_required_use_full_nodeids_and_actual_reports(self):
         stdout = "tests/example.py::test_one\ntests/example.py::test_two[param]\n\n2 tests collected in 0.1s\n"
         log_rel = "evidence/QualityGate/v4/logs/12_collect.stdout.log"
         (self.root / log_rel).parent.mkdir(parents=True, exist_ok=True)
         (self.root / log_rel).write_bytes(stdout.encode("utf-8"))
-        payload = build_collect_nodeids_payload(stdout, pytest_version="8.3.5", collect_stdout_log_path=log_rel)
+        nodeids = parse_pytest_collect_nodeids(stdout)
+        self.assertEqual(nodeids, ["tests/example.py::test_one", "tests/example.py::test_two[param]"])
+        payload = build_collect_nodeids_payload(
+            stdout, nodeids=nodeids, pytest_version="8.3.5", collect_stdout_log_path=log_rel
+        )
         self.assertEqual(payload["collect_stdout_content"], stdout)
         write_collect_nodeids(payload, repo_root=str(self.root))
         collect = fingerprint._collect_nodeids_component(str(self.root))
@@ -891,11 +953,11 @@ class LongGateContentTests(unittest.TestCase):
         environment = {"keys": [], "values": {}, "non_reusable_env_keys": []}
         valid = build_receipt(
             entries[0].command, run_id="host-run", command_index=1, result=replace(self.result, duration_s=1.25),
-            environment=environment,
+            environment=environment, output_file_digests={},
         )
         retired = build_receipt(
             {**entries[0].command, "check_id": "retired_check"}, run_id="host-run", command_index=2,
-            result=self.result, environment=environment,
+            result=self.result, environment=environment, output_file_digests={},
         )
         receipts_dir = self.root / "evidence" / "QualityGate" / "v4" / "receipts"
         receipts_dir.mkdir(parents=True, exist_ok=True)
@@ -926,6 +988,201 @@ class LongGateContentTests(unittest.TestCase):
                 f"receipt rejected: {prefix}05_nan.json: UNBOUND: quality gate command receipt unreadable",
             ],
         )
+
+    def test_required_regressions_allow_native_windows_launcher_skips_only_on_posix(self):
+        launcher_target = "tests/app_runtime/test_launcher_startup.py"
+        expected_native_win_nodeids = [
+            "tests/app_runtime/test_launcher_startup.py::test_cmd_entry_preserves_unicode_bang_path_without_path_search[entry_source0-aps-launcher.ps1]",
+            "tests/app_runtime/test_launcher_startup.py::test_cmd_entry_preserves_unicode_bang_path_without_path_search[entry_source1-Start.ps1]",
+            "tests/app_runtime/test_launcher_startup.py::test_direct_process_preserves_unicode_arguments_working_directory_and_environment",
+        ]
+        configured_launcher_keys = {
+            nodeid
+            for nodeid in REQUIRED_REGRESSION_ALLOWED_SKIPPED_PLATFORMS
+            if nodeid.startswith(launcher_target + "::")
+        }
+        self.assertEqual(configured_launcher_keys, set(expected_native_win_nodeids))
+        for nodeid in expected_native_win_nodeids:
+            self.assertEqual(REQUIRED_REGRESSION_ALLOWED_SKIPPED_PLATFORMS[nodeid], ("posix",))
+        collect_env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+        collected = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", launcher_target],
+            cwd=str(REPO_ROOT),
+            env=collect_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(collected.returncode, 0, msg=collected.stdout + collected.stderr)
+        collected_nodeids = set(parse_pytest_collect_nodeids(collected.stdout))
+        for nodeid in expected_native_win_nodeids:
+            self.assertIn(nodeid, collected_nodeids)
+
+        classification_keys = (
+            "required_or_quality_gate_self_failure",
+            "main_style_isolation_candidate",
+            "candidate_test_debt",
+        )
+        required_tests = [launcher_target]
+        required_groups: tuple[RegistryGroup, ...] = (
+            {
+                "group_id": "launcher",
+                "label": "Launcher startup regressions",
+                "target_paths": tuple(required_tests),
+                "input_file_scopes": (),
+                "config_file_scopes": (),
+                "tool_file_scopes": (),
+                "dependency_file_scopes": (),
+                "env_keys": (),
+            },
+        )
+
+        def make_payload(os_name: str):
+            return {
+                "schema_version": BASELINE_SCHEMA_VERSION,
+                "baseline_kind": "after_main_style_isolation",
+                "exitstatus": 0,
+                "pytest_args": list(FORMAL_FULL_TEST_PYTEST_ARGS),
+                "collection_errors": [],
+                "os_name": os_name,
+                "classifications": {key: [] for key in classification_keys},
+                "collected_nodeids": expected_native_win_nodeids,
+                "reports": [
+                    {
+                        "nodeid": nodeid,
+                        "when": "setup",
+                        "outcome": "skipped",
+                        "xfail_marker_present": False,
+                        "xfail_marker_reason": "",
+                        "xfail_marker_strict": False,
+                        "xfail_marker_run": False,
+                        "wasxfail_reason": "",
+                        "strict_xpass": False,
+                    }
+                    for nodeid in expected_native_win_nodeids
+                ],
+                "summary": {
+                    "collected_count": len(expected_native_win_nodeids),
+                    "failed_nodeid_count": 0,
+                    "collection_error_count": 0,
+                    "outcome_counts": {"setup:skipped": len(expected_native_win_nodeids)},
+                    "classification_counts": {key: 0 for key in classification_keys},
+                },
+            }
+
+        verified = verify_required_regressions_from_payload(
+            make_payload("posix"),
+            repo_root=str(self.root),
+            required_tests=required_tests,
+            required_groups=required_groups,
+        )
+        self.assertEqual(verified["required_nodeids"], expected_native_win_nodeids)
+        with self.assertRaises(RequiredRegressionProofError):
+            verify_required_regressions_from_payload(
+                make_payload("nt"),
+                repo_root=str(self.root),
+                required_tests=required_tests,
+                required_groups=required_groups,
+            )
+
+    def test_required_regressions_allow_powershell_runtime_skips_only_on_posix_without_powershell(self):
+        from tools.quality_gate_shared import REQUIRED_REGRESSION_POWERSHELL_RUNTIME_NODEIDS
+
+        ps_targets = [
+            "tests/app_runtime/test_win7_portable_build_contracts.py",
+            "tests/app_runtime/test_launcher_startup.py",
+        ]
+        collect_env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+        collected = subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", *ps_targets],
+            cwd=str(REPO_ROOT),
+            env=collect_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(collected.returncode, 0, msg=collected.stdout + collected.stderr)
+        collected_nodeids = set(parse_pytest_collect_nodeids(collected.stdout))
+        for nodeid in REQUIRED_REGRESSION_POWERSHELL_RUNTIME_NODEIDS:
+            self.assertIn(nodeid, collected_nodeids)
+        # Pure Python static check on package_win7.ps1 must NEVER be exempted as a PowerShell runtime test.
+        static_nodeid = (
+            "tests/app_runtime/test_win7_portable_build_contracts.py::"
+            "test_package_script_is_ascii_lf_and_has_no_requires_or_ps3_syntax"
+        )
+        self.assertIn(static_nodeid, collected_nodeids)
+        self.assertNotIn(static_nodeid, REQUIRED_REGRESSION_POWERSHELL_RUNTIME_NODEIDS)
+
+        classification_keys = (
+            "required_or_quality_gate_self_failure",
+            "main_style_isolation_candidate",
+            "candidate_test_debt",
+        )
+        required_groups: tuple[RegistryGroup, ...] = (
+            {
+                "group_id": "ps_runtime",
+                "label": "PowerShell runtime regressions",
+                "target_paths": tuple(ps_targets),
+                "input_file_scopes": (),
+                "config_file_scopes": (),
+                "tool_file_scopes": (),
+                "dependency_file_scopes": (),
+                "env_keys": (),
+            },
+        )
+        nodeids = list(REQUIRED_REGRESSION_POWERSHELL_RUNTIME_NODEIDS)
+
+        def make_payload(os_name: str, powershell_available: object):
+            payload = {
+                "schema_version": BASELINE_SCHEMA_VERSION,
+                "baseline_kind": "after_main_style_isolation",
+                "exitstatus": 0,
+                "pytest_args": list(FORMAL_FULL_TEST_PYTEST_ARGS),
+                "collection_errors": [],
+                "os_name": os_name,
+                "classifications": {key: [] for key in classification_keys},
+                "collected_nodeids": nodeids,
+                "reports": [
+                    {
+                        "nodeid": nodeid,
+                        "when": "setup",
+                        "outcome": "skipped",
+                        "xfail_marker_present": False,
+                        "xfail_marker_reason": "",
+                        "xfail_marker_strict": False,
+                        "xfail_marker_run": False,
+                        "wasxfail_reason": "",
+                        "strict_xpass": False,
+                    }
+                    for nodeid in nodeids
+                ],
+                "summary": {
+                    "collected_count": len(nodeids),
+                    "failed_nodeid_count": 0,
+                    "collection_error_count": 0,
+                    "outcome_counts": {"setup:skipped": len(nodeids)},
+                    "classification_counts": {key: 0 for key in classification_keys},
+                },
+            }
+            if powershell_available is not None:
+                payload["powershell_available"] = powershell_available
+            return payload
+
+        verified = verify_required_regressions_from_payload(
+            make_payload("posix", False),
+            repo_root=str(self.root),
+            required_tests=ps_targets,
+            required_groups=required_groups,
+        )
+        self.assertEqual(verified["required_nodeids"], sorted(nodeids))
+        for bad_os, bad_ps in (("posix", True), ("posix", None), ("nt", False), ("nt", True)):
+            with self.assertRaises(RequiredRegressionProofError):
+                verify_required_regressions_from_payload(
+                    make_payload(bad_os, bad_ps),
+                    repo_root=str(self.root),
+                    required_tests=ps_targets,
+                    required_groups=required_groups,
+                )
 
 
 if __name__ == "__main__":

@@ -93,7 +93,6 @@
 - `tests/resource_dispatch/test_resource_dispatch_invalid_summary_surfaces_overdue_degraded.py`
 - `tests/schedule/service/test_schedule_input_collector_legacy_compat.py`
 - `tests/schedule/service/test_schedule_service_missing_resource_source_case_insensitive.py`
-- `tests/schedule/service/test_schedule_service_reschedulable_contract.py`
 - `tests/scheduler_analysis/test_scheduler_delay_diagnosis_contract.py`
 - `tests/schedule/route_view/test_scheduler_workbench_link_execution_review_contract.py`
 - `tests/schedule/route_view/test_scheduler_workbench_link_guardrails_contract.py`

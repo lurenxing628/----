@@ -489,11 +489,10 @@ def validate_ledger_against_current_scan(repo_root: str, ledger: Dict[str, Any])
         current_entry = silent_scan[key]
         if not silent_entry_content_equal(entry, current_entry):
             raise QualityGateError(f"静默回退条目 handler_signature / handler_context 与当前扫描不一致：{entry['id']}")
-        for field_name in ("fallback_kind", "line_start", "line_end"):
-            if current_entry[field_name] != entry[field_name]:
-                raise QualityGateError(
-                    f"静默回退条目 {field_name} 与当前扫描不一致：{entry['id']}"
-                )
+        if current_entry["fallback_kind"] != entry["fallback_kind"]:
+            raise QualityGateError(
+                f"静默回退条目 fallback_kind 与当前扫描不一致：{entry['id']}"
+            )
     return {"samples": sample_summary}
 
 

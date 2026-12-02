@@ -206,6 +206,8 @@ EXTERNAL_CALLBACKS: Dict[str, FrozenSet[str]] = {
     "socketserver.TCPServer": frozenset({"server_bind", "server_activate"}),
     "flask.json.provider.JSONProvider": frozenset({"dumps", "loads", "response"}),
     "builtins.BaseException": frozenset({"__str__"}),
+    # 包进 BufferedReader 后由它在 C 层回调；关闭外层读取器时也回调底层的 close。
+    "io.RawIOBase": frozenset({"readable", "readinto", "close"}),
 }
 
 

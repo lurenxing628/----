@@ -12,13 +12,8 @@
   "note": "反过度防御棘轮基线（内部反射字面量/参数进门覆盖/零引用与只被测试引用的函数/往外部对象写私有属性/前端 typeof command.reset）：条目只减不增，刷新走 --refresh。",
   "entries": [
     {
-      "path": "core/services/workbench/run/worker_claim.py",
-      "kind": "internal_reflect_literal",
-      "count": 1
-    },
-    {
-      "path": "web/bootstrap/workbench_request_lifecycle_state.py",
-      "kind": "internal_reflect_literal",
+      "path": "core/services/common/excel_cell_values.py",
+      "kind": "foreign_private_attr_assign",
       "count": 1
     },
     {

@@ -23,10 +23,9 @@ from scripts.workbench.node_runtime import NodeRuntimeError, SelectedNodeRuntime
 from tools.long_gate_fingerprint import (
     _git_executable_realpath,
     _git_version,
-    _powershell_executable_realpath,
-    _powershell_version,
     resolve_cached_esbuild_platform,
     resolve_cached_node_runtime,
+    resolve_powershell_runtime,
 )
 from tools.long_gate_schema import (
     PRIVATE_ENVIRONMENT_KEYS,
@@ -485,8 +484,9 @@ def _daily_pytest_environment(env: Mapping[str, str]) -> Tuple[Dict[str, Any], O
     else:
         values["node_executable_realpath"] = node_rt.realpath
         values["node_version"] = node_rt.version
-    values["powershell_executable_realpath"] = _powershell_executable_realpath(environment=env)
-    values["powershell_version"] = _powershell_version(strict=False, environment=env)
+    values["powershell_executable_realpath"], values["powershell_version"] = resolve_powershell_runtime(
+        strict=False, environment=env
+    )
     return values, node_rt
 
 

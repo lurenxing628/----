@@ -46,7 +46,7 @@ BASELINE_NOTE = "失效仓库路径字面量棘轮基线：删文件必须同步
 #: 本机历史归档目录，不纳入全仓字面量存在性扫描。
 REPO_TOP_DIRS = frozenset({
     "core", "web", "data", "tools", "scripts", "tests", "static", "templates",
-    "frontend", "installer", "assets", "docs", "开发文档",
+    "frontend", "assets", "docs", "开发文档",
     "templates_excel", ".github",
 })
 
@@ -58,7 +58,7 @@ RUNTIME_PREFIXES = (
 
 #: 当成仓库路径的字符串必须带的扩展名。
 PATH_LITERAL_EXTENSIONS = (
-    "py", "js", "jsx", "cjs", "json", "html", "css", "md", "xlsx", "txt", "bat", "iss", "yaml", "yml", "cfg",
+    "py", "js", "jsx", "cjs", "json", "html", "css", "md", "xlsx", "txt", "bat", "yaml", "yml", "cfg",
     "toml", "ini",
 )
 _EXTENSION = re.compile(r"\.(" + "|".join(PATH_LITERAL_EXTENSIONS) + r")$")

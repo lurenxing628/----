@@ -339,8 +339,6 @@ def admit_cache_record(repo_root: str, rel_path: str, *, kind: str) -> Union[Cac
 @dataclass(frozen=True)
 class CollectNodeids:
     nodeids: Tuple[str, ...]
-    collect_stdout_content: str
-    collect_stdout_log_path: str
     pytest_version: str
 
 
@@ -353,7 +351,7 @@ _COLLECT_FIELDS: _FieldRules = (
 
 
 def admit_collect_nodeids(repo_root: str) -> Union[CollectNodeids, Rejection]:
-    """collect 收集结果的唯一准入：返回完整产物，下游不再复核其字段。"""
+    """collect 收集结果的唯一准入：日志原文与 nodeids 核验一致后交出 nodeids 与 pytest 版本，下游不再复核。"""
     rel_path = QUALITY_GATE_COLLECT_NODEIDS_REL
     try:
         payload = load_gate_json(resolve_repo_path(repo_root, rel_path, description="collect nodeids path"))
@@ -378,12 +376,7 @@ def admit_collect_nodeids(repo_root: str) -> Union[CollectNodeids, Rejection]:
         return Rejection(DecisionCause.REJECTED, f"collect_nodeids payload is invalid: {exc}")
     if log_bytes != stdout.encode("utf-8"):
         return Rejection(DecisionCause.REJECTED, "collect_nodeids payload is invalid: stdout log content changed")
-    return CollectNodeids(
-        nodeids=tuple(nodeids),
-        collect_stdout_content=stdout,
-        collect_stdout_log_path=log_path,
-        pytest_version=payload["pytest_version"],
-    )
+    return CollectNodeids(nodeids=tuple(nodeids), pytest_version=payload["pytest_version"])
 
 
 # --------------------------------------------------------------------------- 命令执行结果与 receipt
@@ -414,7 +407,7 @@ _REUSED_FROM_REQUIRED_KEYS: Dict[str, Tuple[Tuple[str, Callable[[Any], bool]], .
     "cached_failure": (("result_path", _is_text), ("completed_at", _is_text), ("fingerprint", _is_object)),
     "resumed_success": (
         ("receipt_path", _is_text),
-        ("receipt_content", _is_object),
+        ("resume_origin", _is_object),
         ("run_id", _is_text),
         ("completed_at", _is_text),
     ),
@@ -428,6 +421,7 @@ def build_receipt(
     command_index: int,
     result: CommandResult,
     environment: Mapping[str, Any],
+    output_file_digests: Mapping[str, str],
 ) -> Dict[str, Any]:
     """receipt 的唯一写出形状；`admit_receipt` 按同一形状读回。"""
     policy = command["output_policy"]
@@ -437,6 +431,7 @@ def build_receipt(
         "command_index": command_index,
         **command,
         "environment": environment,
+        "output_file_digests": dict(output_file_digests),
         "returncode": result.returncode,
         "stdout_content": normalize_command_output_for_policy(result.stdout, policy=policy),
         "stderr_content": normalize_command_output_for_policy(result.stderr, policy=policy),
@@ -450,6 +445,13 @@ def build_receipt(
         "duration_kind": result.duration_kind,
         "original_duration_s": result.original_duration_s,
     }
+
+
+def _is_output_file_digests(value: Any) -> bool:
+    return _is_object(value) and all(
+        _is_text(key) and isinstance(digest, str) and len(digest) == 64
+        for key, digest in value.items()
+    )
 
 
 def _is_environment(value: Any) -> bool:
@@ -480,6 +482,7 @@ _RECEIPT_FIELDS: _FieldRules = (
     ("command_index", _is_int),
     *_RECEIPT_COMMAND_FIELDS,
     ("environment", _is_environment),
+    ("output_file_digests", _is_output_file_digests),
     ("returncode", _is_int),
     ("stdout_content", _is_text),
     ("stderr_content", _is_text),
@@ -505,6 +508,7 @@ class Receipt:
     command_index: int
     command: Mapping[str, Any]
     environment: Mapping[str, Any]
+    output_file_digests: Mapping[str, str]
     returncode: int
     stdout_content: str
     stderr_content: str
@@ -560,6 +564,7 @@ def admit_receipt(repo_root: str, rel_path: str) -> Union[Receipt, Rejection]:
         command_index=payload["command_index"],
         command={key: payload[key] for key in QUALITY_GATE_COMMAND_KEYS},
         environment=payload["environment"],
+        output_file_digests=payload["output_file_digests"],
         returncode=payload["returncode"],
         stdout_content=payload["stdout_content"],
         stderr_content=payload["stderr_content"],

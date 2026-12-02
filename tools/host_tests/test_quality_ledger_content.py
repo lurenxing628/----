@@ -552,3 +552,46 @@ def test_refresh_auto_fields_complexity_exit_alignment_and_fixed_rejection(tmp_p
         assert [(entry["id"], entry["current_value"]) for entry in refreshed] == [(entry_id, 16)]
         with pytest.raises(QualityGateError, match="不能标记为 fixed"):
             operations.refresh_auto_fields(root, fixed_ledger)
+
+
+def test_ledger_check_ignores_line_number_drift_while_enforcing_content_and_kind(tmp_path, monkeypatch):
+    ctx = GateContext(str(tmp_path))
+    stored = _ledger(build_silent_entry(_scan_entry(tmp_path), source="baseline_scan"))
+    ledger_tools.save_ledger(ctx.ledger_path, stored)
+    _stub_startup_samples(monkeypatch, 1)
+
+    # 在函数上方插入空行：line_start / line_end 整体后移，但业务身份、内容原文和分类都没变，check 必须通过。
+    _write(tmp_path, PATH, "\n\n\n" + _handler_source("before"))
+    reloaded = ledger_tools.load_ledger(ctx.ledger_path)
+    shifted = primitives.scan_silent_fallback_entries(PATH, context=primitives.ScanContext(str(tmp_path)))[0]
+    assert shifted["line_start"] > reloaded["silent_fallback"]["entries"][0]["line_start"]
+    assert operations.validate_ledger_against_current_scan(ctx.repo_root, reloaded) == {"samples": {"count": 1}}
+
+
+def test_validate_startup_samples_matches_by_except_ordinal_independent_of_line_numbers():
+    from tools.quality_gate_shared import STARTUP_SAMPLE_EXPECTATIONS
+
+    entries = [
+        {
+            "path": sample.path,
+            "symbol": sample.symbol,
+            "except_ordinal": sample.except_ordinal,
+            "line_start": 900 + idx * 10,
+            "line_end": 905 + idx * 10,
+            "fallback_kind": sample.fallback_kind,
+        }
+        for idx, sample in enumerate(STARTUP_SAMPLE_EXPECTATIONS)
+    ]
+    summary = primitives.validate_startup_samples(entries)
+    assert summary == {
+        "sample_count": len(STARTUP_SAMPLE_EXPECTATIONS),
+        "fallback_kinds": sorted({sample.fallback_kind for sample in STARTUP_SAMPLE_EXPECTATIONS}),
+    }
+
+    wrong_ordinal = [dict(entry, except_ordinal=2) if idx == 0 else entry for idx, entry in enumerate(entries)]
+    with pytest.raises(QualityGateError, match="未命中样本"):
+        primitives.validate_startup_samples(wrong_ordinal)
+
+    wrong_kind = [dict(entry, fallback_kind="silent_swallow") if idx == 0 else entry for idx, entry in enumerate(entries)]
+    with pytest.raises(QualityGateError, match="样本分类不匹配"):
+        primitives.validate_startup_samples(wrong_kind)

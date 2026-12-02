@@ -30,7 +30,7 @@ from tools.daily_gate_scope import (
     with_local_changes,
 )
 from tools.long_gate_paths import GateContext, resolve_repo_root
-from tools.quality_gate_shared import GateCheckSpec
+from tools.quality_gate_shared import ENTRY_IMPORT_CYCLES_PRODUCTION, IMPORT_CYCLE_CHECK_IDS, GateCheckSpec
 
 # Every daily run includes these two real application contracts. If an impact
 # target already includes their files, that execution also supplies the smoke proof.
@@ -38,6 +38,9 @@ FOCUSED_PYTEST_NODEIDS: Tuple[str, ...] = (
     "tests/app_runtime/test_launcher_startup.py::test_app_create_app_smoke",
     "tests/app_runtime/test_frontend_offline_static_assets.py::test_frontend_static_assets_are_offline_local",
 )
+#: 两档循环依赖都要跑时合成的那一步：同一进程依次扫两档，含测试档复用生产档已提取的源码导入项。
+#: 完整门禁仍按两份规格各自执行、各写 receipt。
+IMPORT_CYCLES_ALL_SCOPES_LABEL = "import_cycles_all_scopes"
 
 
 def _gate_env() -> Dict[str, str]:
@@ -68,11 +71,16 @@ def _commands(
             )
         )
     selected_scanners = set(ruff_plan.boundary_scanners)
+    both_cycle_scopes = selected_scanners.issuperset(IMPORT_CYCLE_CHECK_IDS)
     commands.extend(
         (spec.check_id, [sys.executable, *spec.args[1:]])
         for spec in specs
-        if spec.check_id in selected_scanners
+        if spec.check_id in selected_scanners and not (both_cycle_scopes and spec.check_id in IMPORT_CYCLE_CHECK_IDS)
     )
+    if both_cycle_scopes:
+        # 循环依赖两档登记在扫描器规格末尾，合成的这一步照样排在棘轮之后。
+        production = next(spec for spec in specs if spec.check_id == ENTRY_IMPORT_CYCLES_PRODUCTION)
+        commands.append((IMPORT_CYCLES_ALL_SCOPES_LABEL, [sys.executable, *production.args[1:], "--all-scopes"]))
 
     covered_files = {target for target in required_targets if "::" not in target}
     pytest_targets = list(required_targets)

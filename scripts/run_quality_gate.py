@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from typing import Any, Callable, Dict, List, Mapping, NoReturn, Optional, Sequence, Set, Tuple, Union, cast
@@ -27,6 +28,7 @@ from tools.long_gate_cache import (
     cache_unavailable_decision,
     commit_prepared_success_write,
     evaluate_cache,
+    is_runner_written_proof_kind,
     prepare_success_write,
     resolve_cache_dir,
     write_failure,
@@ -138,8 +140,12 @@ GENERATED_CLEAN_WORKTREE_EXCLUDED_PATHS = [
 HIGH_RISK_UNTRACKED_SOURCE_PREFIXES = ("core/", "web/", "data/", "tools/", "scripts/")
 HIGH_RISK_UNTRACKED_SOURCE_SUFFIXES = (".py", ".js", ".ts", ".html", ".css", ".sql")
 # 这两类条目的输入含本次前序步骤的产物（collect 收集结果、full_test_debt payload）：
-# 执行前按当时的输入重新判定复用，成功后按命令完成时的输入写成功缓存。
-_INPUTS_FROM_EARLIER_STEPS = frozenset({"full_test_debt", "required_regressions"})
+# 上游依赖本轮实际重跑时，执行前按当前输入重新判定复用，成功后按命令完成时的输入写成功缓存。
+_UPSTREAM_PROOF_KIND: Dict[str, str] = {
+    "full_test_debt": "collect_nodeids",
+    "required_regressions": "full_test_debt",
+}
+_INPUTS_FROM_EARLIER_STEPS = frozenset(_UPSTREAM_PROOF_KIND)
 
 
 @dataclass(frozen=True)
@@ -153,7 +159,7 @@ class ResumedStep:
 
 @dataclass(frozen=True)
 class ResumeDecision:
-    """续跑判定；resumed_steps 是旧失败位置之前、已校验成功的非 none 步骤，按原序号排列。"""
+    """续跑判定；resumed_steps 是旧失败位置之前、已校验成功的非 none 步骤，按原序号排列，未启用时为空。"""
 
     enabled: bool
     reason: str
@@ -167,7 +173,7 @@ class ResumeDecision:
 
 @dataclass(frozen=True)
 class LongGateCacheContext:
-    """本次生效的 long-gate 缓存：缓存目录、缓存元数据、是否写入缓存。
+    """本次生效的 long-gate 缓存：缓存目录、缓存元数据、是否写入缓存，以及命中成功缓存时已核验的输出文件摘要。
 
     metadata 为 None 表示元数据含敏感内容、不可用；此时每个条目的决策都是 cache unavailable，
     执行中不读写缓存。
@@ -176,6 +182,8 @@ class LongGateCacheContext:
     cache_dir: str
     metadata: Optional[Mapping[str, Any]]
     write_success: bool
+    verified_output_digests: Dict[str, Mapping[str, str]] = field(default_factory=dict)
+    executed_proof_kinds: Set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -293,10 +301,8 @@ def _run_command(
     stdout = "".join(stdout_chunks)
     stderr = "".join(stderr_chunks)
     if capture_output:
-        if check_id == quality_gate_shared.ENTRY_PYTEST_COLLECT_ALL:
-            if returncode == 0:
-                print(_format_collect_only_success(stdout), flush=True)
-        elif stdout:
+        # collect 的逐条 nodeid 不回显；收集数由它的结果处理器在准入后打印。
+        if stdout and check_id != quality_gate_shared.ENTRY_PYTEST_COLLECT_ALL:
             print(quality_gate_shared.sanitize_quality_gate_output(stdout).rstrip(), flush=True)
     elif returncode != 0:
         if stdout and not stdout.endswith("\n"):
@@ -309,17 +315,6 @@ def _run_command(
         "returncode": int(returncode),
         "interrupted": interrupted,
     }
-
-
-def _format_collect_only_success(stdout: str) -> str:
-    return f"collected_count={len(_parse_collect_nodeids(stdout))}"
-
-
-def _collect_nodeids_or_raise(stdout: str) -> List[str]:
-    nodeids = _parse_collect_nodeids(stdout)
-    if not nodeids:
-        raise QualityGateError("pytest collect-only 输出没有任何 test nodeid，不能生成 collection proof")
-    return nodeids
 
 
 def _print_command_log_tail(result: CommandResult) -> None:
@@ -543,7 +538,10 @@ def _execute_step(
         duration_kind="executed",
         original_duration_s=None,
     )
-    receipt_path = _record_step(ctx, progress, entry, result, environment_fingerprint)
+    digests = {} if (raw["interrupted"] or result.returncode != 0) else _command_output_file_digests(ctx, entry)
+    receipt_path = _record_step(
+        ctx, progress, entry, result, environment_fingerprint, output_file_digests=digests
+    )
     if raw["interrupted"]:
         _record_outcome(runtime_entries, entry, result, receipt_path, failed=True)
         _print_step_end(entry, total=progress.total, result=result, receipt_path=receipt_path, failed=True, label="[interrupted] ")
@@ -554,7 +552,14 @@ def _execute_step(
 
 
 def _resumed_result(ctx: GateContext, entry: GateEntry, step: ResumedStep, started: Tuple[str, float]) -> CommandResult:
+    """续跑结果指向紧邻的上次 receipt，并内嵌整条续跑链最早那份非续跑 receipt（`resume_origin`）。
+
+    上次本身是续跑时沿用它记下的起点，所以多次续跑不再一层套一层；起点可以是实际执行或缓存命中。
+    原始耗时只有实际执行取它自己的 `duration_s`，其余沿用上次记下的原始耗时（缓存命中的 0 也照样保留）。
+    """
     receipt = step.receipt
+    previous_mode = receipt.payload["execution_mode"]
+    resumed_again = previous_mode == "resumed_success"
     return _command_result(
         started,
         stdout=step.stdout,
@@ -564,12 +569,12 @@ def _resumed_result(ctx: GateContext, entry: GateEntry, step: ResumedStep, start
         execution_mode="resumed_success",
         reused_from={
             "receipt_path": receipt.path,
-            "receipt_content": receipt.payload,
             "run_id": receipt.run_id,
             "completed_at": receipt.ended_at,
+            "resume_origin": receipt.payload["reused_from"]["resume_origin"] if resumed_again else receipt.payload,
         },
         duration_kind="resume_overhead",
-        original_duration_s=receipt.duration_s,
+        original_duration_s=receipt.duration_s if previous_mode == "executed" else receipt.original_duration_s,
     )
 
 
@@ -630,6 +635,54 @@ def _fingerprint_failure_kind(error: QualityGateError) -> str:
 
 def _changed_environment_keys(previous: Mapping[str, Any], current: Mapping[str, Any]) -> List[str]:
     return [key for key in current["keys"] if not content_equal(previous["values"][key], current["values"][key])]
+
+
+def _command_output_files(entry: GateEntry) -> Tuple[str, ...]:
+    """本步命令自己写出的输出文件。
+
+    runner 代写的专题证明与收集结果（`is_runner_written_proof_kind`）只在写 long-gate 成功缓存时生成，不算命令产物。
+    """
+    return () if is_runner_written_proof_kind(entry.spec.proof_kind) else entry.spec.output_result_files
+
+
+def _sha256_file(abs_path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(abs_path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _command_output_file_digests(ctx: GateContext, entry: GateEntry) -> Dict[str, str]:
+    """本步命令自写产物此刻在磁盘上的 SHA-256 摘要，用于续跑时核对产物未被外部运行改写。"""
+    digests: Dict[str, str] = {}
+    for rel_path in _command_output_files(entry):
+        abs_path = os.path.join(ctx.repo_root, rel_path.replace("/", os.sep))
+        if os.path.isfile(abs_path):
+            digests[rel_path] = _sha256_file(abs_path)
+    return digests
+
+
+def _missing_command_output_files(ctx: GateContext, entry: GateEntry) -> List[str]:
+    """本步命令自写产物里此刻已不在磁盘上的文件。"""
+    return [
+        rel_path
+        for rel_path in _command_output_files(entry)
+        if not os.path.isfile(os.path.join(ctx.repo_root, rel_path.replace("/", os.sep)))
+    ]
+
+
+def _changed_command_output_files(
+    ctx: GateContext, entry: GateEntry, recorded: Mapping[str, str]
+) -> List[str]:
+    """本步命令自写产物里当前磁盘内容与该步 receipt 记录摘要不一致的文件。"""
+    changed: List[str] = []
+    for rel_path in _command_output_files(entry):
+        expected = recorded.get(rel_path)
+        abs_path = os.path.join(ctx.repo_root, rel_path.replace("/", os.sep))
+        if expected is None or _sha256_file(abs_path) != expected:
+            changed.append(rel_path)
+    return changed
 
 
 def _bind_previous_receipt(
@@ -710,6 +763,7 @@ def _decide_resume_from_previous_failure(
     if not 1 <= failed_index <= len(plan):
         return ResumeDecision(False, f"旧 manifest 的失败步骤不在本次命令计划内：第 {failed_index} 步")
     resumed_steps: List[ResumedStep] = []
+    rerun_note = ""
     for entry in plan[: failed_index - 1]:
         index = entry.index
         if index > len(manifest.command_receipts):
@@ -721,6 +775,17 @@ def _decide_resume_from_previous_failure(
             return ResumeDecision(False, bound)
         if bound.receipt.returncode != 0:
             return ResumeDecision(False, f"旧 receipt 在失败步骤之前就已失败：第 {index} 步")
+        missing_outputs = _missing_command_output_files(ctx, entry)
+        if missing_outputs:
+            # 跳过一步等于宣称它交出的产物还在；产物没了（如被手工或别的门禁运行清掉），
+            # 后面读它的步骤就读不到，所以从这个产出者起照常执行。
+            rerun_note = f"第 {index} 步的产物已缺失（{'、'.join(missing_outputs)}），从该步起重跑"
+            break
+        changed_outputs = _changed_command_output_files(ctx, entry, bound.receipt.output_file_digests)
+        if changed_outputs:
+            # 产物仍在但内容已与该步 receipt 绑定摘要不一致（如被外部运行覆盖），不能跳过该产出步。
+            rerun_note = f"第 {index} 步的产物内容已变化（{'、'.join(changed_outputs)}），从该步起重跑"
+            break
         if entry.spec.reuse_policy == "none":
             # 版本与环境探针等 none 步骤每次都重新执行，不复用。
             continue
@@ -739,10 +804,10 @@ def _decide_resume_from_previous_failure(
             )
         resumed_steps.append(bound)
     if not resumed_steps:
-        return ResumeDecision(False, f"上次失败在第 {failed_index} 步，之前没有可复用的成功步骤")
+        return ResumeDecision(False, rerun_note or f"上次失败在第 {failed_index} 步，之前没有可复用的成功步骤")
     return ResumeDecision(
         True,
-        "找到可复用的成功步骤",
+        "找到可复用的成功步骤" + (f"；{rerun_note}" if rerun_note else ""),
         previous_run_id=manifest.run_id,
         previous_failure_message=manifest.failure_message,
         failed_command_index=failed_index,
@@ -753,13 +818,24 @@ def _decide_resume_from_previous_failure(
 
 
 def _write_command_receipt(
-    ctx: GateContext, entry: GateEntry, *, run_id: str, result: CommandResult, environment: Mapping[str, Any]
+    ctx: GateContext,
+    entry: GateEntry,
+    *,
+    run_id: str,
+    result: CommandResult,
+    environment: Mapping[str, Any],
+    output_file_digests: Mapping[str, str],
 ) -> Dict[str, Any]:
     receipt_rel = build_quality_gate_receipt_rel_path(entry.index, entry.spec.display)
     receipt_abs = os.path.join(ctx.repo_root, receipt_rel.replace("/", os.sep))
     os.makedirs(os.path.dirname(receipt_abs), exist_ok=True)
     payload = build_receipt(
-        entry.command, run_id=run_id, command_index=entry.index, result=result, environment=environment
+        entry.command,
+        run_id=run_id,
+        command_index=entry.index,
+        result=result,
+        environment=environment,
+        output_file_digests=output_file_digests,
     )
     with open(receipt_abs, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
@@ -768,10 +844,23 @@ def _write_command_receipt(
 
 
 def _record_step(
-    ctx: GateContext, progress: PlanProgress, entry: GateEntry, result: CommandResult, environment: Mapping[str, Any]
+    ctx: GateContext,
+    progress: PlanProgress,
+    entry: GateEntry,
+    result: CommandResult,
+    environment: Mapping[str, Any],
+    *,
+    output_file_digests: Mapping[str, str],
 ) -> str:
     progress.commands.append(entry.command)
-    receipt = _write_command_receipt(ctx, entry, run_id=progress.run_id, result=result, environment=environment)
+    receipt = _write_command_receipt(
+        ctx,
+        entry,
+        run_id=progress.run_id,
+        result=result,
+        environment=environment,
+        output_file_digests=output_file_digests,
+    )
     progress.command_receipts.append(receipt)
     return receipt["path"]
 
@@ -863,16 +952,11 @@ def _guard_test_exists(ctx: GateContext, rel_path: str) -> bool:
     return os.path.isfile(os.path.join(ctx.repo_root, rel_path))
 
 
-def _guard_test_tracked(ctx: GateContext, rel_path: str) -> bool:
-    completed = subprocess.run(
-        ["git", "ls-files", "--error-unmatch", "--", rel_path],
-        cwd=ctx.repo_root,
-        text=True,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    return completed.returncode == 0
+def _git_tracked_paths(ctx: GateContext) -> Set[str]:
+    completed = subprocess.run(["git", "ls-files", "-z"], cwd=ctx.repo_root, capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise QualityGateError("无法读取 git ls-files，不能确认 required 测试已被跟踪")
+    return set(decode_nul_paths(completed.stdout))
 
 
 def _repo_identity(ctx: GateContext) -> Dict[str, str]:
@@ -884,8 +968,10 @@ def _repo_identity(ctx: GateContext) -> Dict[str, str]:
 
 def _assert_guard_tests_ready(ctx: GateContext, *, require_tracked: bool) -> None:
     missing = [path for path in REQUIRED_TEST_ARGS if not _guard_test_exists(ctx, path)]
-    untracked = ([path for path in REQUIRED_TEST_ARGS if path not in missing and not _guard_test_tracked(ctx, path)]
-                 if require_tracked else [])
+    untracked: List[str] = []
+    if require_tracked:
+        tracked = _git_tracked_paths(ctx)
+        untracked = [path for path in REQUIRED_TEST_ARGS if path not in missing and path not in tracked]
     if not missing and not untracked:
         return
 
@@ -931,7 +1017,7 @@ def _assert_pyright_version(output: str) -> str:
     return text
 
 
-# 结果处理器只在命令返回 0 后调用，产出 manifest 需要的解析结果；不通过时抛 QualityGateError。
+# 结果处理器只在命令返回 0 后调用，产出 manifest 与随成功缓存写出的输出文件需要的解析结果；不通过时抛 QualityGateError。
 CommandResultHandler = Callable[[GateContext, CommandResult], Dict[str, Any]]
 
 
@@ -940,12 +1026,23 @@ def _handle_checked_quality_gate_command(_ctx: GateContext, _result: CommandResu
 
 
 def _handle_collect_quality_gate_command(_ctx: GateContext, result: CommandResult) -> Dict[str, Any]:
-    nodeids = _collect_nodeids_or_raise(result.stdout.strip())
+    """collect 输出只在这里准入一次：nodeid 直接从 pytest 原始输出解析，落盘与返回的收集文本先脱敏。
+
+    收集数打印、manifest 的 collection proof 与收集结果写出都用这同一份 nodeid 与脱敏文本。
+    """
+    nodeids = parse_pytest_collect_nodeids(result.stdout)
+    collect_stdout_content = quality_gate_shared.sanitize_quality_gate_output(result.stdout)
+    if not nodeids:
+        raise QualityGateError("pytest collect-only 输出没有任何 test nodeid，不能生成 collection proof")
     collected_paths = {nodeid.split("::", 1)[0].replace("\\", "/") for nodeid in nodeids}
     missing = [path for path in REQUIRED_TEST_ARGS if path.replace("\\", "/") not in collected_paths]
     if missing:
         raise QualityGateError("required 文件没有被实际 collect 覆盖：" + ", ".join(missing))
-    return {"collection_proof": build_quality_gate_collection_proof(nodeids, required_tests=REQUIRED_TEST_ARGS)}
+    print(f"collected_count={len(nodeids)}", flush=True)
+    return {
+        "collection_proof": build_quality_gate_collection_proof(nodeids),
+        "collect_stdout_content": collect_stdout_content,
+    }
 
 
 def _handle_ruff_version_quality_gate_command(_ctx: GateContext, result: CommandResult) -> Dict[str, Any]:
@@ -1081,8 +1178,15 @@ def _run_resumed_step(
 ) -> None:
     print(f"==> 第 {entry.index}/{progress.total} 步：[resume-skip] {entry.spec.display}", flush=True)
     result = _resumed_result(ctx, entry, step, _step_start())
-    # 续跑判定已核过这份环境指纹与当前环境逐项相等，直接沿用。
-    receipt_path = _record_step(ctx, progress, entry, result, step.receipt.environment)
+    # 续跑判定已核过这份环境指纹与自写产物摘要，直接沿用，不再二次读盘计算哈希。
+    receipt_path = _record_step(
+        ctx,
+        progress,
+        entry,
+        result,
+        step.receipt.environment,
+        output_file_digests=step.receipt.output_file_digests,
+    )
     try:
         progress.parsed_command_results.update(RUNNER_HANDLERS[entry.spec.runner_handler](ctx, result))
     except QualityGateError as exc:
@@ -1134,9 +1238,13 @@ def _run_long_gate_step(
     runtime_entries[entry.spec.check_id] = rt
     handler = RUNNER_HANDLERS[entry.spec.runner_handler]
     if rt.record is not None:
-        # 决策为复用成功缓存。
+        # 决策为复用成功缓存：evaluate_cache 已核过全部输出文件并算出 SHA-256 摘要，直接复用，不再二次读盘哈希。
         result = _reused_success_result(ctx, entry, rt.record, started)
-        receipt_path = _record_step(ctx, progress, entry, result, environment_fingerprint)
+        verified_digests = context.verified_output_digests[entry.spec.check_id]
+        digests = {rel_path: verified_digests[rel_path] for rel_path in _command_output_files(entry)}
+        receipt_path = _record_step(
+            ctx, progress, entry, result, environment_fingerprint, output_file_digests=digests
+        )
         try:
             progress.parsed_command_results.update(handler(ctx, result))
         except QualityGateError as exc:
@@ -1150,7 +1258,9 @@ def _run_long_gate_step(
     cached_failure = _cached_failure_record(ctx, rt, context)
     if cached_failure is not None:
         result = _cached_failure_result(cached_failure, started)
-        receipt_path = _record_step(ctx, progress, entry, result, environment_fingerprint)
+        receipt_path = _record_step(
+            ctx, progress, entry, result, environment_fingerprint, output_file_digests={}
+        )
         _record_long_gate_failure(runtime_entries, entry, result, receipt_path)
         _clear_full_test_debt_current_outputs_after_failure(ctx, entry)
         label = "[long-gate-cached-failure] "
@@ -1173,16 +1283,21 @@ def _run_long_gate_step(
         _print_step_end(entry, total=total, result=result, receipt_path=receipt_path, failed=True)
         _raise_command_failure(entry, total=total, receipt_path=receipt_path, result=result)
     try:
-        progress.parsed_command_results.update(handler(ctx, result))
+        parsed = handler(ctx, result)
     except QualityGateError as exc:
         _record_long_gate_failure(runtime_entries, entry, result, receipt_path)
         _print_step_end(entry, total=total, result=result, receipt_path=receipt_path, failed=True)
         _raise_command_failure(entry, total=total, receipt_path=receipt_path, result=result, detail=str(exc))
+    progress.parsed_command_results.update(parsed)
     # 输出文件与专题证明写出可能失败（磁盘、权限）：写之前先按失败登记已取得的结果与 receipt，写完才改记为通过，
     # 写出失败时本步状态与已取得的信息都留在 summary 里。
     _record_outcome(runtime_entries, entry, result, receipt_path, failed=True)
-    rt, output_files = _stage_long_gate_success(ctx, rt, context, result, receipt_path=receipt_path, progress=progress)
+    rt, output_files = _stage_long_gate_success(
+        ctx, rt, context, result, parsed=parsed, receipt_path=receipt_path, progress=progress
+    )
     runtime_entries[entry.spec.check_id] = rt
+    if entry.spec.proof_kind:
+        context.executed_proof_kinds.add(entry.spec.proof_kind)
     _record_outcome(runtime_entries, entry, result, receipt_path, failed=False, output_files=output_files)
     _print_step_end(entry, total=total, result=result, receipt_path=receipt_path, failed=False)
 
@@ -1443,10 +1558,6 @@ def _dirty_worktree_message(lines: Sequence[str]) -> str:
     return message
 
 
-def _parse_collect_nodeids(output: str) -> List[str]:
-    return parse_pytest_collect_nodeids(output)
-
-
 def _long_gate_execution_proof(
     entry: GateEntry,
     result: CommandResult,
@@ -1594,31 +1705,36 @@ def _write_static_check_proof(
     return _write_long_gate_topic_proof(ctx, entry.spec.output_result_files[0], payload)
 
 
+#: runner 在命令通过后代写专题证明的 proof_kind 与写出函数。
+_TOPIC_PROOF_WRITERS: Dict[str, Callable[..., str]] = {
+    "required_regressions": _write_required_regressions_proof,
+    "debt_ledger_sync": _write_debt_ledger_sync_proof,
+    "static_check": _write_static_check_proof,
+}
+
+
 def _write_long_gate_output_files(
     ctx: GateContext,
     entry: GateEntry,
     result: CommandResult,
     *,
+    parsed: Mapping[str, Any],
     run_id: str,
     fingerprint: Mapping[str, Any],
     cache_dir: str,
 ) -> Tuple[str, ...]:
-    """写本条目随成功缓存保存的输出文件，返回它们的仓库相对路径。"""
+    """写本条目随成功缓存保存的输出文件，返回它们的仓库相对路径；`parsed` 是本步结果处理器的输出。"""
     proof_kind = entry.spec.proof_kind
     if proof_kind == "collect_nodeids":
         collect_payload = build_collect_nodeids_payload(
-            result.stdout,
+            parsed["collect_stdout_content"],
+            nodeids=parsed["collection_proof"]["default_collect_nodeids"],
             pytest_version=pytest_distribution_version(strict=True),
             collect_stdout_log_path=result.stdout_log_path,
         )
         return (write_collect_nodeids(collect_payload, repo_root=ctx.repo_root),)
-    writers = {
-        "required_regressions": _write_required_regressions_proof,
-        "debt_ledger_sync": _write_debt_ledger_sync_proof,
-        "static_check": _write_static_check_proof,
-    }
-    if proof_kind in writers:
-        writer = writers[proof_kind]
+    if proof_kind in _TOPIC_PROOF_WRITERS:
+        writer = _TOPIC_PROOF_WRITERS[proof_kind]
         return (writer(ctx, entry, result, run_id=run_id, fingerprint=fingerprint, cache_dir=cache_dir),)
     return entry.spec.output_result_files
 
@@ -1641,7 +1757,7 @@ def _cache_fingerprint(rt: RuntimeEntry) -> Mapping[str, Any]:
 
 
 def _refresh_long_gate_decision(ctx: GateContext, rt: RuntimeEntry, context: LongGateCacheContext) -> RuntimeEntry:
-    """输入含本次前序步骤产物的条目，执行前按当前输入重新判定；full_test_debt 不复用时删掉旧输出。"""
+    """输入含本次前序步骤产物的条目，仅当上游依赖本轮实际重跑（或尚无初始指纹）时重判；full_test_debt 不复用时删掉旧输出。"""
     entry = rt.entry
     metadata = _usable_cache_metadata(rt, context)
     if (
@@ -1650,17 +1766,26 @@ def _refresh_long_gate_decision(ctx: GateContext, rt: RuntimeEntry, context: Lon
         or rt.decision.cause is DecisionCause.FORCED
     ):
         return rt
-    try:
-        fingerprint = _strict_long_gate_fingerprint(ctx, entry)
-    except QualityGateError as exc:
-        refreshed = _cache_unavailable_runtime_entry(
-            replace(rt, fingerprint=None), failure_kind=_fingerprint_failure_kind(exc), message=str(exc)
-        )
+    upstream = _UPSTREAM_PROOF_KIND[entry.spec.proof_kind]
+    if rt.fingerprint is not None and upstream not in context.executed_proof_kinds:
+        refreshed = rt
     else:
-        evaluation = evaluate_cache(
-            entry, fingerprint, kind="success", metadata=metadata, repo_root=ctx.repo_root, cache_dir=context.cache_dir
-        )
-        refreshed = replace(rt, decision=evaluation.decision, fingerprint=fingerprint, record=evaluation.record)
+        try:
+            fingerprint = _strict_long_gate_fingerprint(ctx, entry)
+        except QualityGateError as exc:
+            context.verified_output_digests.pop(entry.spec.check_id, None)
+            refreshed = _cache_unavailable_runtime_entry(
+                replace(rt, fingerprint=None), failure_kind=_fingerprint_failure_kind(exc), message=str(exc)
+            )
+        else:
+            evaluation = evaluate_cache(
+                entry, fingerprint, kind="success", metadata=metadata, repo_root=ctx.repo_root, cache_dir=context.cache_dir
+            )
+            if evaluation.record is not None:
+                context.verified_output_digests[entry.spec.check_id] = evaluation.output_file_digests
+            else:
+                context.verified_output_digests.pop(entry.spec.check_id, None)
+            refreshed = replace(rt, decision=evaluation.decision, fingerprint=fingerprint, record=evaluation.record)
     if entry.spec.proof_kind == "full_test_debt" and refreshed.record is None:
         for rel_path in entry.spec.output_result_files:
             abs_path = os.path.join(ctx.repo_root, rel_path.replace("/", os.sep))
@@ -1724,10 +1849,14 @@ def _stage_long_gate_success(
     context: LongGateCacheContext,
     result: CommandResult,
     *,
+    parsed: Mapping[str, Any],
     receipt_path: str,
     progress: PlanProgress,
 ) -> Tuple[RuntimeEntry, Tuple[str, ...]]:
-    """命令通过后写输出文件并登记待落盘的成功缓存；返回更新后的条目与输出文件路径。"""
+    """命令通过后写输出文件并登记待落盘的成功缓存；返回更新后的条目与输出文件路径。
+
+    `parsed` 是本步结果处理器的输出，收集结果按它准入的脱敏文本与 nodeid 写出。
+    """
     entry = rt.entry
     skip_prefix = f"==> 第 {entry.index}/{progress.total} 步：跳过 long-gate success cache 写入，"
     metadata = _usable_cache_metadata(rt, context)
@@ -1747,16 +1876,26 @@ def _stage_long_gate_success(
         print(skip_prefix + "因为 strict fingerprint 失败，该 entry 当前 cache unavailable", flush=True)
         return _cache_unavailable_runtime_entry(rt, failure_kind=_fingerprint_failure_kind(exc), message=str(exc)), ()
     output_files = _write_long_gate_output_files(
-        ctx, entry, result, run_id=progress.run_id, fingerprint=fingerprint, cache_dir=context.cache_dir
+        ctx, entry, result, parsed=parsed, run_id=progress.run_id, fingerprint=fingerprint, cache_dir=context.cache_dir
     )
     progress.pending_successes.append(PendingSuccess(entry, fingerprint, result, receipt_path, output_files, metadata))
     return replace(rt, fingerprint=fingerprint), output_files
 
 
 def _should_preserve_full_test_debt_outputs(
-    ctx: GateContext, runtime_entries: Mapping[str, RuntimeEntry], *, cache_dir: str
+    ctx: GateContext,
+    runtime_entries: Mapping[str, RuntimeEntry],
+    *,
+    cache_dir: str,
+    resume_decision: ResumeDecision,
 ) -> bool:
-    """full_test_debt 本次复用，或只因 collect 证明待本次重新生成而暂判重跑且已有成功缓存时，执行前保留它的输出。"""
+    """执行前是否保留 full_test_debt 的输出。
+
+    续跑复用它时保留（续跑期间 long-gate 缓存关闭，下游核销步骤读的就是这份 payload）；
+    long-gate 复用它，或只因 collect 证明待本次重新生成而暂判重跑且已有成功缓存时，同样保留。
+    """
+    if any(step.receipt.command["proof_kind"] == "full_test_debt" for step in resume_decision.resumed_steps):
+        return True
     for rt in runtime_entries.values():
         if rt.entry.spec.proof_kind != "full_test_debt":
             continue
@@ -2042,6 +2181,7 @@ def _prepare_long_gate_cache_decisions(
         return unavailable, LongGateCacheContext(cache_dir, None, write_success)
     file_snapshot = FingerprintFileSnapshot(ctx.repo_root, strict=True)
     runtime_entries: Dict[str, RuntimeEntry] = {}
+    verified_output_digests: Dict[str, Mapping[str, str]] = {}
     for entry in cache_entries:
         entry_id = entry.spec.check_id
         try:
@@ -2061,8 +2201,10 @@ def _prepare_long_gate_cache_decisions(
         evaluation = evaluate_cache(
             entry, fingerprint, kind="success", metadata=metadata, repo_root=ctx.repo_root, cache_dir=cache_dir
         )
+        if evaluation.record is not None:
+            verified_output_digests[entry_id] = evaluation.output_file_digests
         runtime_entries[entry_id] = RuntimeEntry(entry, evaluation.decision, fingerprint, evaluation.record)
-    return runtime_entries, LongGateCacheContext(cache_dir, metadata, write_success)
+    return runtime_entries, LongGateCacheContext(cache_dir, metadata, write_success, verified_output_digests)
 
 
 def _print_long_gate_cache_decisions(
@@ -2359,7 +2501,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     failure_kind: Optional[str] = None
     git_status_short_after: Optional[List[str]] = None
     preserve_full_test_debt_outputs = _should_preserve_full_test_debt_outputs(
-        ctx, runtime_entries, cache_dir=long_gate_cache_dir
+        ctx, runtime_entries, cache_dir=long_gate_cache_dir, resume_decision=resume_decision
     )
     manifest = _base_quality_gate_manifest(
         ctx,

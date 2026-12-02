@@ -798,6 +798,7 @@ def test_external_calls_return_every_value_python_may_hand_back(tmp_path):
 
 def test_external_callbacks_follow_real_base_chain_and_exact_names(tmp_path):
     index = _index(tmp_path, {M: """
+        import io
         from html.parser import HTMLParser
         from http.server import HTTPServer
         from socketserver import BaseServer
@@ -834,6 +835,16 @@ def test_external_callbacks_follow_real_base_chain_and_exact_names(tmp_path):
             def handle_starttag(self, tag, attrs):
                 return None
 
+        class Chunks(io.RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                return 0
+
+            def read_banana(self):
+                return None
+
         class Plugin:
             def pytest_collection_modifyitems(self, items):
                 return None
@@ -850,6 +861,9 @@ def test_external_callbacks_follow_real_base_chain_and_exact_names(tmp_path):
     # 绑定由 TCPServer.__init__ 调用：HTTPServer 的子类有，直接继承 BaseServer 的没有。
     assert _uses(index, "Server.server_bind") == _uses(index, "Loop.service_actions") == [(CALLBACK, "<module>")]
     assert _uses(index, "Loop.server_bind") == []
+    # 原始字节流包进 BufferedReader 后，readable/readinto 由它回调。
+    assert _uses(index, "Chunks.readable") == _uses(index, "Chunks.readinto") == [(CALLBACK, "<module>")]
+    assert _uses(index, "Chunks.read_banana") == []
     assert _uses(index, "Plugin.pytest_collection_modifyitems") == [(PROTOCOL, f"{M}::run")]
     assert _uses(index, "Parser.handle_banana") == []
     # typing 的泛型别名作基类时按它代表的类（dict）读继承链，不是 BaseException，__str__ 不是回调。

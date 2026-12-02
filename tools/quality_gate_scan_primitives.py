@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
 
-from .quality_gate_ledger import complexity_entry_key
+from .quality_gate_ledger import complexity_entry_key, silent_entry_key
 from .quality_gate_shared import (
     _CLEANUP_KEYWORDS,
     _LOG_METHODS,
@@ -480,37 +480,17 @@ def scan_silent_fallback_entries(rel_path: str, *, context: ScanContext) -> List
 def validate_startup_samples(entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     errors = []
     matched_kinds = set()
+    entries_by_key = {silent_entry_key(entry): entry for entry in entries}
     for sample in STARTUP_SAMPLE_EXPECTATIONS:
-        matches = [
-            entry
-            for entry in entries
-            if entry["path"] == sample.path
-            and entry["symbol"] == sample.symbol
-            and entry["line_start"] <= sample.line_end
-            and entry["line_end"] >= sample.line_start
-        ]
-        if not matches:
-            errors.append(f"未命中样本：{sample.path}:{sample.symbol}@{sample.line_start}-{sample.line_end}")
+        match = entries_by_key.get((sample.path, sample.symbol, sample.except_ordinal))
+        if match is None:
+            errors.append(f"未命中样本：{sample.path}:{sample.symbol}:except:{sample.except_ordinal}")
             continue
-
-        def _sample_rank(
-            entry: Dict[str, Any],
-            target_line_start: int = sample.line_start,
-            target_line_end: int = sample.line_end,
-        ) -> Tuple[int, int, int]:
-            line_start = entry["line_start"]
-            line_end = entry["line_end"]
-            overlap_start = max(line_start, target_line_start)
-            overlap_end = min(line_end, target_line_end)
-            overlap = overlap_end - overlap_start + 1 if overlap_end >= overlap_start else 0
-            distance = abs(line_start - target_line_start) + abs(line_end - target_line_end)
-            return (distance, -overlap, entry["except_ordinal"])
-
-        matches.sort(key=_sample_rank)
-        match = matches[0]
         if match["fallback_kind"] != sample.fallback_kind:
             errors.append(
-                "样本分类不匹配：{}:{} 期望 {}，实际 {}".format(sample.path, sample.symbol, sample.fallback_kind, match["fallback_kind"])
+                "样本分类不匹配：{}:{}:except:{} 期望 {}，实际 {}".format(
+                    sample.path, sample.symbol, sample.except_ordinal, sample.fallback_kind, match["fallback_kind"]
+                )
             )
         matched_kinds.add(match["fallback_kind"])
     present_kinds = {entry["fallback_kind"] for entry in entries}
