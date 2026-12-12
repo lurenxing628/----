@@ -32,10 +32,9 @@ from core.infrastructure.maintenance_lock import (
     maintenance_window,
 )
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_system import TERMINAL_STATES
+from core.models.workbench_system import TERMINAL_STATES, MaintenanceAdmissionRejected
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench.facts.system_journal import (
-    JOURNAL_UNREADABLE_ADMISSION,
     JOURNAL_UNREADABLE_READ,
     MaintenanceReadiness,
     SystemMaintenanceJournal,
@@ -113,10 +112,15 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
     def observe_job(self, job_ref: str):
         """Atomically observe host status and one job record under the fixed ``_lock -> _JOURNAL_IO_LOCK`` order."""
         journal = SystemMaintenanceJournal(self.journal_dir, self.db_path)
-        with self._lock:
-            status = self._static_status_locked()
-            raw = journal.read_job_bytes(job_ref)
-        return status, journal.parse_job_bytes(job_ref, raw), journal
+        try:
+            with self._lock:
+                status = self._static_status_locked()
+                raw = journal.read_job_bytes(job_ref)
+            row = journal.parse_job_bytes(job_ref, raw)
+        except (OSError, RuntimeError):
+            self.stop_unconfirmed()
+            raise
+        return status, row, journal
 
     def _status(self):
         with self._lock:
@@ -191,22 +195,19 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                     raise WorkbenchCommandRejected("maintenance_active", "本软件已停止维护，请先查询原操作结果并重启。", 503)
             with maintenance_window(self.db_path, logger=self.app.logger, action="automatic_maintenance"):
                 try:
-                    SystemMaintenanceJournal(self.journal_dir, self.db_path).readiness().assert_ready()
+                    SystemMaintenanceJournal(self.journal_dir, self.db_path).admission()
                 except WorkbenchCommandRejected:
                     self._stop_unconfirmed(job_ref=None)
                     raise
-                except (OSError, RuntimeError) as exc:
-                    self._stop_unconfirmed(job_ref=None)
-                    raise WorkbenchCommandRejected("maintenance_unconfirmed", JOURNAL_UNREADABLE_ADMISSION, 503) from exc
                 yield
 
-    def execute_file(self, service: SystemFileWorkspace, *, action, guard, audit):
+    def execute_file(self, service: SystemFileWorkspace, *, action, guard, audit, job_ref=None, note=""):
         """Own create/delete uncertainty as well as restore; history is checked at acceptance."""
         self.verify()
         with self._write_journal_gate():
             with self._lock:
                 if not self._accepting():
-                    raise WorkbenchCommandRejected("maintenance_active", "本软件已停止普通维护，请先查询结果并重启。", 503)
+                    raise MaintenanceAdmissionRejected("maintenance_active", "本软件已停止普通维护，请先查询结果并重启。")
             marked = [False]
             accepted_job = [None]
 
@@ -221,6 +222,8 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                     audit=audit,
                     on_accepted=lambda ref: accepted_job.__setitem__(0, ref),
                     on_unconfirmed=mark_unconfirmed,
+                    job_ref=job_ref,
+                    note=note,
                 )
             except MaintenanceWindowError:
                 raise
@@ -238,12 +241,12 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                 self._shutdown_after_stop()
             return result
 
-    def execute(self, service: SystemFileWorkspace, *, guard, audit):
+    def execute(self, service: SystemFileWorkspace, *, guard, audit, job_ref=None):
         self.verify()
         conn = g.get("db")
         if conn is None or conn.in_transaction:
-            raise WorkbenchCommandRejected("maintenance_active", "还有没结束的数据库操作，恢复没有执行。请稍后重新点「恢复」。", 503)
-        row, admitted = self._prepare(service, guard)
+            raise MaintenanceAdmissionRejected("maintenance_active", "还有没结束的数据库操作，恢复没有执行。请稍后重新点「恢复」。")
+        row, admitted = self._prepare(service, guard, job_ref=job_ref)
         with closing(admitted.connection):
             try:
                 lease = self.gate.maintenance_owner()
@@ -334,7 +337,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
         finally:
             close_workbench_request_connection(conn)
 
-    def _prepare(self, service: SystemFileWorkspace, guard):
+    def _prepare(self, service: SystemFileWorkspace, guard, *, job_ref=None):
         bound_job = [None]
 
         def publish_accepted(replace_record, updated):
@@ -355,6 +358,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                     check_ready=self._check_ready,
                     publish_accepted=publish_accepted,
                     publish_checking=publish_checking,
+                    job_ref=job_ref,
                 )
             except MaintenanceWindowError:
                 raise

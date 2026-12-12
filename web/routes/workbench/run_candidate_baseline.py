@@ -16,9 +16,12 @@ def run_candidate_baseline(candidate_ref):
     scope = RunCandidateBaselineScope(candidate_ref, request.args.get("range_start"), request.args.get("range_end"),
                                       request.args.get("batch_ref"), request.args.get("sort", "sequence"),
                                       request.args.get("order", "asc"))
+    token = request.args.get("snapshot_ref")
     return candidate_response(
-        request.args.get("snapshot_ref"),
-        lambda bind: WorkbenchRunCandidateBaselineQueryService(g.db).baseline(scope, bind_snapshot=bind),
+        token,
+        lambda snap: WorkbenchRunCandidateBaselineQueryService(g.db).baseline(
+            scope, bind_snapshot=snap.bind, continuation=token is not None
+        ),
     )
 
 

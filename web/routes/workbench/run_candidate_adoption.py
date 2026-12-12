@@ -12,13 +12,16 @@ from .request_json import BodyTexts, command_body, read_json_body, rejecter
 from .write_context import admit_write_context, issue_write_context
 
 
-def _service():
+def _service(clock):
     from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
 
-    return WorkbenchRunCandidateAdoptionService(g.db,
-        integration_enabled=current_app.config.get("WORKBENCH_CANDIDATE_ADOPTION_ENABLED") is True,
-        context_factory=issue_write_context, context_admitter=admit_write_context,
-        clock=wall_clock(current_app))
+    return WorkbenchRunCandidateAdoptionService(
+        g.db,
+        integration_enabled=current_app.config.get("WORKBENCH_CANDIDATE_ADOPTION_ENABLED"),
+        context_factory=issue_write_context,
+        context_admitter=admit_write_context,
+        clock=clock,
+    )
 
 
 _REJECTED = "提交的内容不完整或有多余项，还没有采用。请刷新页面后重新点「确认正式采用」。"
@@ -30,14 +33,16 @@ def run_candidate_adopt_preview(candidate_ref):
     if not keys_conform(read_json_body(_BODY), ()):
         rejecter(_REJECTED)()
     as_of = current_snapshot_time()
-    data = _service().preview(candidate_ref)
+    data = _service(lambda: as_of).preview(candidate_ref)
     return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
 def run_candidate_adopt(candidate_ref):
     value = command_body(_BODY, stale="本页数据已过期，还没有采用。请刷新页面后重新点「确认正式采用」。")
-    result = _service().adopt(candidate_ref, value["write_token"], value["request_key"], value["input"])
+    result = _service(wall_clock(current_app)).adopt(
+        candidate_ref, value["write_token"], value["request_key"], value["input"]
+    )
     return json_response(result)
 
 

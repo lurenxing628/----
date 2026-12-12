@@ -23,6 +23,10 @@ REQUEST_LIFECYCLE_EXTENSION = "workbench_request_lifecycle"
 RUN_DISPATCHER_EXTENSION = "workbench_run_dispatcher"
 RUNTIME_IDENTITY_EXTENSION = "aps.runtime_identity"
 WALL_CLOCK_EXTENSION = "aps.wall_clock"
+# 服务端在明确尚未进入路由或尚未发布 accepted 外部维护记录的 503 拒绝边界签发此头；
+# 前端仅在无 request_key 的文件维护命令（modes.maintenance）收到合法 503 失败信封且带此头时判 confirmedUncommitted=true。
+MAINTENANCE_ADMISSION_HEADER = "X-Workbench-Maintenance-Admission"
+MAINTENANCE_ADMISSION_REJECTED = "rejected"
 
 
 def normalize_runtime_db_path(db_path: Optional[str]) -> str:
@@ -93,10 +97,10 @@ class SystemRestoreHost(ABC):
     def status(self) -> Dict[str, Any]: ...
 
     @abstractmethod
-    def execute(self, service, *, guard, audit): ...
+    def execute(self, service, *, guard, audit, job_ref=None): ...
 
     @abstractmethod
-    def execute_file(self, service, *, action, guard, audit): ...
+    def execute_file(self, service, *, action, guard, audit, job_ref=None, note=""): ...
 
     @abstractmethod
     def capture_maintenance_records(self) -> Tuple[List[Dict[str, Any]], MaintenanceReadiness]: ...

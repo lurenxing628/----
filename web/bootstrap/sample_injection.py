@@ -64,8 +64,8 @@ class SampleInjector:
         operations = {op["sequence"]: op for op in detail["data"]["operations"] if op["status"] == "active"}
         source = {"operations": [{"ref": operations[op["seq"]]["ref"], "source": op["source"],
                                   "op_type_ref": self.refs["op_type"][op["op_type_code"]],
-                                  "supplier_ref": self.refs["supplier"][op["supplier_code"]] if op["supplier_code"] else None,
-                                  "confirmed": True} for op in row["operations"]], "discard_group_refs": []}
+                                  "supplier_ref": self.refs["supplier"][op["supplier_code"]] if op["supplier_code"] else None}
+                                 for op in row["operations"]], "discard_group_refs": []}
         self._stage(ref, "source_confirm", source, detail)
         detail = self.client.document(collection + "/" + ref)
         groups = {"groups": [{"ref": None, "operation_refs": [operations[seq]["ref"] for seq in group["sequences"]],
@@ -79,7 +79,7 @@ class SampleInjector:
                     {"setup_hours": op["setup_hours"], "unit_hours": op["unit_hours"]} if op["source"] == "internal"
                     else {"external_days": None})) for op in row["operations"]],
                  "groups": [{"ref": group["ref"], "total_days": group["total_days"]}
-                            for group in detail["external_groups"]], "confirm_zero_unit_hours": False}
+                            for group in detail["external_groups"]]}
         self.client.command(BASE + "/process/" + ref + "/hours_confirm", detail["write_context"], hours)
         return {"ref": ref, "operation_count": len(operations), "external_group_count": len(hours["groups"])}
 
@@ -95,15 +95,12 @@ class SampleInjector:
     def batch(self, row):
         path = BASE + "/entities/batch"
         context = self.client.get(path)["create_context"]
-        ref = self.client.command(path + "/create", context, {"business_code": row["business_code"],
-                    "part_ref": self.refs["part"][row["part_code"]], "fields": row["fields"]})["data"]["entity_ref"]
+        # 样例零件的工艺都已齐，建批命令同事务按模板生成工序。
+        created = self.client.command(path + "/create", context, {"business_code": row["business_code"],
+                    "part_ref": self.refs["part"][row["part_code"]], "fields": row["fields"]})["data"]
+        ref = created["entity_ref"]
         self.refs["batch"][row["business_code"]] = ref
         path += "/" + ref
-        detail = self.client.document(path)
-        preview = self.client.post(path + "/sync-preview", {"input": {},
-                                   "snapshot_ref": detail["meta"]["snapshot_ref"]})["data"]
-        result = self.client.command(path + "/sync-confirm", preview["write_context"],
-                                     {"preview_ref": preview["preview_ref"]})
         detail = self.client.get(path)
         self.operation_refs[row["business_code"]] = {str(op["sequence"]): op["ref"] for op in detail["operations"]}
         if row["materials"]:
@@ -113,7 +110,7 @@ class SampleInjector:
                        if item["operation_seq"] is not None else None,
                      "arrivals": item["arrivals"]} for item in row["materials"]]
             self.client.command(path + "/materials_update", detail["write_context"], {"rows": rows, "removed_keys": []})
-        return {"ref": ref, "operation_count": result["data"]["operation_count"], "material_count": len(row["materials"])}
+        return {"ref": ref, "operation_count": created["operation_count"], "material_count": len(row["materials"])}
 
     def calendar(self, row, operator=False):
         date = row["date"]

@@ -10,14 +10,7 @@ from web.api_responses import encode_json_bytes, query_success_issued_bytes
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
-from .read_context import (
-    bind_revision_snapshot,
-    fact_value,
-    issue_read_facts,
-    page_integer,
-    read_snapshot_time,
-    rebind_read_snapshot,
-)
+from .read_context import DeferredReadSnapshot, bind_revision_snapshot, page_integer, read_snapshot_time
 from .request_json import single_value_arguments
 
 _ARGUMENTS_REJECTED = "分析的查询条件有重复或不支持的项，当前范围没有变化。请点「刷新分析」后重试。"
@@ -69,24 +62,16 @@ def dashboard_candidate_comparison(candidate_ref):
         request.args.get("range_end"),
         request.args.get("batch_ref"),
     )
-    token = request.args.get("snapshot_ref")
-    as_of, binding = read_snapshot_time(token)
+    snap = DeferredReadSnapshot(request.args.get("snapshot_ref"))
     # 整份候选加正式计划基线一起重建，和看板、现场页一起排读额度。
     with PLAN_READ_SLOTS.slot():
-        if binding is None:
-            data, read_scope, state, snapshot = read_candidate_comparison(g.db, scope)
-        else:
-            data, read_scope, state, snapshot = read_candidate_comparison(
-                g.db,
-                scope,
-                check_scope=binding.require_scope_fields,
-                rebind=lambda read_scope, state: rebind_read_snapshot(read_scope, state, token, binding=binding),
-            )
-        as_of_text = as_of.isoformat(timespec="seconds")
+        data, snapshot = read_candidate_comparison(
+            g.db, scope, require_scope=snap.require_scope, bind_snapshot=snap.bind
+        )
         return query_success_issued_bytes(
             encode_json_bytes(data),
             snapshot=snapshot,
-            as_of_text=as_of_text,
-            issue_snapshot=lambda: issue_read_facts(read_scope, fact_value(state), as_of=as_of_text),
+            as_of_text=snap.as_of_text,
+            issue_snapshot=snap.issue,
             byte_limit=MAX_BYTES,
         )

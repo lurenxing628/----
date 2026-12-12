@@ -17,7 +17,7 @@ from core.models.enums import RUN_RESULT_STATE_VALUES, RUN_TERMINAL_STATES
 from .sample_constraint_checks import check_candidate, require
 from .sample_exports import verify_exports
 from .sample_formal_read import read_formal
-from .sample_http import BASE, SampleAPIError, SampleClient, SampleProgress
+from .sample_http import BASE, SampleClient, SampleProgress
 
 
 def _key():
@@ -94,13 +94,17 @@ def _formal(client, plan_ref, expected):
 def _conflict_trial(client, plan_ref):
     value = {"base": {"plan_ref": plan_ref}}
     preview = client.post(BASE + "/trial/drafts/preview", value)["data"]
-    draft = client.command(BASE + "/trial/drafts", preview["write_context"], value)["data"]
+    # 试调写入只回执标量；每次写后照页面的做法读一次草稿，取最新视图与写票。
+    created = client.command(BASE + "/trial/drafts", preview["write_context"], value)["data"]
+    path = BASE + "/trial/drafts/" + created["draft_ref"]
+    draft = client.get(path)
     internal = [row for row in draft["tasks"] if row["source"] == "internal" and row["edit_context"]["can_change"]]
     first = internal[0]
     later = next(row for row in internal if row["batch_id"] == first["batch_id"] and row["sequence"] > first["sequence"])
-    path = BASE + "/trial/drafts/" + draft["draft_ref"]
-    changed = client.command(path + "/change", draft["write_context"], {"task_ref": later["task_ref"],
-                             "machine_ref": later["machine_ref"], "operator_ref": later["operator_ref"], "start": first["start"]})["data"]
+    client.command(path + "/change", draft["write_context"], {"task_ref": later["task_ref"],
+                   "machine_ref": later["machine_ref"], "operator_ref": later["operator_ref"],
+                   "start": first["start"], "cascade_downstream": False})
+    changed = client.get(path)
     require(changed["validation"]["constraints_status"] == "blocked", "故意把后道提前的试调没有显示约束冲突。")
     require(any(row["code"] == "precedence_violation" for row in changed["validation"]["issues"]), "试调没有保留前后道冲突证据。")
     saved = client.command(path + "/save", changed["write_context"], {"name": "复杂样例 · 故意前后道冲突（未采用）"})["data"]
@@ -112,7 +116,7 @@ def _conflict_trial(client, plan_ref):
             "adoption_validation": adopted["validation"]}
 
 
-def _partial_report(client, task, quantity):
+def _partial_report(client, task, quantity, *, recent_window=False):
     path = BASE + "/execution/tasks/" + task["task_ref"]
     document = client.post(path, {})
     current = document["data"]["task"]
@@ -120,16 +124,26 @@ def _partial_report(client, task, quantity):
     if start.microsecond:
         start = start.replace(microsecond=0) + timedelta(seconds=1)
     planned_end = datetime.fromisoformat(current["planned_end"])
-    elapsed = (planned_end - start).total_seconds()
-    require(elapsed >= 2 and 0 < quantity < current["quantity"], "所选工序无法形成有真实时间和剩余数量的分次报工。")
-    duration = max(1, int(elapsed / 2))
-    end = (start + timedelta(seconds=duration)).replace(microsecond=0)
     server_now = datetime.fromisoformat(document["meta"]["as_of"])
     require(planned_end <= server_now, "实际报工只选择已采用计划里真正过去的任务，不把未来计划写成过去执行。")
+    require(0 < quantity < current["quantity"], "所选工序无法形成有真实时间和剩余数量的分次报工。")
+    if recent_window:
+        recent_end = (server_now - timedelta(minutes=30)).replace(microsecond=0)
+        recent_start = (recent_end - timedelta(hours=1)).replace(microsecond=0)
+        if recent_start >= start:
+            start, end = recent_start, recent_end
+        else:
+            elapsed = (planned_end - start).total_seconds()
+            require(elapsed >= 2, "所选工序无法形成有真实时间和剩余数量的分次报工。")
+            end = (start + timedelta(seconds=max(1, int(elapsed / 2)))).replace(microsecond=0)
+    else:
+        elapsed = (planned_end - start).total_seconds()
+        require(elapsed >= 2, "所选工序无法形成有真实时间和剩余数量的分次报工。")
+        end = (start + timedelta(seconds=max(1, int(elapsed / 2)))).replace(microsecond=0)
     value = {"actual_start": start.isoformat(timespec="seconds"), "actual_end": end.isoformat(timespec="seconds"),
              "completed_quantity": quantity, "effective_processing_hours": (end - start).total_seconds() / 3600,
              "actual_machine_ref": current["planned_machine_ref"], "actual_operator_ref": current["planned_operator_ref"],
-             "remark": "[复杂样例] 按已采用计划的过去时段保存分次报工，保留剩余数量并核对重排保护"}
+             "remark": "[复杂样例] 按已采用计划的过去时段保存分次报工，保留剩余数量并核对在制续占与暂停重排"}
     receipt = client.command(path + "/reports", current["execution"]["write_context"], value)
     fresh = client.post(path, {})["data"]["task"]["execution"]
     require(fresh["known_completed_quantity"] == quantity and fresh["remaining_quantity"] == current["quantity"] - quantity,
@@ -139,61 +153,84 @@ def _partial_report(client, task, quantity):
             "known_completed_quantity": quantity, "remaining_quantity": fresh["remaining_quantity"], "input": value,
             "execution_state": fresh["execution_state"], "report_count": len(fresh["reports"]),
             "original_report_ref": fresh["reports"][0]["report_ref"], "batch_id": current["batch_id"],
-            "time_basis": "sample_planned_interval_in_past",
+            "time_basis": "sample_recent_in_progress_window" if recent_window else "sample_planned_interval_in_past",
             "server_as_of": document["meta"]["as_of"], "planned_start": current["planned_start"], "planned_end": current["planned_end"]}
 
 
-def _directory(client):
-    runs = client.get(BASE + "/scheduling/runs?size=50")
-    candidates = []
-    for run in runs["runs"]:
-        catalog = client.get(BASE + "/scheduling/runs/" + run["run_ref"] + "/candidates?size=50")
-        candidates.append({"run_ref": run["run_ref"], "count": catalog["candidate_count"],
-                           "candidate_refs": [row["candidate_ref"] for row in catalog["candidates"]]})
-    plans = client.get(BASE + "/plans?size=50")
-    return {"run_count": runs["run_count"], "runs": [(row["run_ref"], row["state"], row["candidate_count"]) for row in runs["runs"]],
-            "candidates": candidates, "plans": [(row["plan_ref"], row["version"], row["kind"], row["is_current_official"]) for row in plans["plans"]]}
+def _check_partial_report_unchanged(client, report):
+    fresh = client.post(BASE + "/execution/tasks/" + report["task_ref"], {})["data"]["task"]["execution"]
+    original = next(row for row in fresh["reports"] if row["report_ref"] == report["original_report_ref"])
+    require(fresh["known_completed_quantity"] == report["known_completed_quantity"]
+            and fresh["remaining_quantity"] == report["remaining_quantity"] and fresh["execution_state"] == "partial"
+            and len(fresh["reports"]) == report["report_count"]
+            and all(original[key] == value for key, value in report["input"].items()),
+            "在制重排改动了原分次报工。")
 
 
-def _blocked_replan_request(client, seed, batch_codes, expected_code):
-    value = dict(seed["schedule_window"], batch_refs=sorted(seed["refs"]["batch"][code] for code in batch_codes), hold_window=None)
-    preflight = client.post(BASE + "/scheduling/preflight", value)["data"]
-    preview = client.post(BASE + "/scheduling/runs/preview", {"input_ref": preflight["input_ref"]})["data"]
-    context = preview["write_context"]
-    require(context["capabilities"]["scheduling.run"] is False
-            and any(row["code"] == expected_code for row in context["blocked_reasons"]),
-            "已有未完成实际工序的重排，没有保留产品明确的复核保护。")
-    key = _key()
-    try:
-        client.post(BASE + "/scheduling/runs", {"input_ref": preflight["input_ref"], "write_token": "blocked-sample-probe", "request_key": key}, status=202)
-    except SampleAPIError as rejected:
-        require(rejected.status == 409 and rejected.body["error"]["code"] == "stale_write",
-                "已知不可排的范围没有在受理入口准确拒绝。")
-        rejection = rejected.body
-    else:
-        raise RuntimeError("已知不可排的范围仍创建了新排产任务。")
-    return {"blockers": context["blocked_reasons"], "admission_error": rejection["error"]}
+def _wip_continuation_replan(client, seed, progress, primary, others):
+    for extra in others:
+        client.post(
+            BASE + "/execution/operations/" + extra["operation_ref"] + "/pause",
+            {"request_key": _key(), "input": {"reason": "复杂样例暂停其余在制工序以独立验收代表续占",
+                                              "declared_operator": "复杂样例验收"}},
+        )
+    as_of = client.post(BASE + "/execution/tasks/" + primary["task_ref"], {})["meta"]["as_of"]
+    eta = (datetime.fromisoformat(as_of) + timedelta(hours=2)).replace(microsecond=0).isoformat(timespec="seconds")
+    client.post(
+        BASE + "/execution/operations/" + primary["operation_ref"] + "/finish-estimate",
+        {"request_key": _key(), "input": {"estimated_finish_at": eta, "declared_operator": "复杂样例验收"}},
+    )
+    rerun = _run(client, seed, progress, "wip-continuation-replan")
+    preview = client.post(BASE + "/scheduling/candidates/" + rerun["candidate_ref"] + "/adopt-preview", {})["data"]
+    require(preview["validation"]["can_adopt"] is True and preview["task_count"] == seed["counts"]["operations"],
+            "设置有效预计完工后的在制续占重排未通过采用复核：{}".format(preview["validation"]))
+    task = next(row for row in rerun["workspace"]["data"]["tasks"] if row["operation_ref"] == primary["operation_ref"])
+    require(task["retention_reason"] == "wip_continuation", "在制续占重排未保留 wip_continuation 处置标记。")
+    require(task["start"] == primary["input"]["actual_end"] and task["end"] == eta,
+            "在制续占尾段未按有效预计完工占用。")
+    actual_segs = [seg for seg in task["occupied_segments"] if seg["role"] == "actual"]
+    planned_segs = [seg for seg in task["occupied_segments"] if seg["role"] == "planned"]
+    require(len(actual_segs) == 1 and actual_segs[0]["start"] == primary["input"]["actual_start"]
+            and actual_segs[0]["end"] == primary["input"]["actual_end"], "在制续占重排未保留历史实绩段。")
+    require(len(planned_segs) == 1 and planned_segs[0]["start"] == primary["input"]["actual_end"]
+            and planned_segs[0]["end"] == eta, "在制续占重排未保留按 ETA 占用的计划尾段。")
+    _check_partial_report_unchanged(client, primary)
+    return dict(_summary_run(rerun), operation_ref=primary["operation_ref"], estimated_finish_at=eta,
+                retention_reason=task["retention_reason"], actual_segment=actual_segs[0],
+                planned_segment=planned_segs[0], adoption_validation=preview["validation"],
+                partial_actuals_unchanged=True)
 
 
-def _check_replan_invariants(client, before, reports):
-    require(before == _directory(client), "被拒绝的排产改变了已有run/candidate/plan目录。")
-    for report in reports:
-        fresh = client.post(BASE + "/execution/tasks/" + report["task_ref"], {})["data"]["task"]["execution"]
-        original = next(row for row in fresh["reports"] if row["report_ref"] == report["original_report_ref"])
-        require(fresh["known_completed_quantity"] == report["known_completed_quantity"]
-                and fresh["remaining_quantity"] == report["remaining_quantity"] and fresh["execution_state"] == "partial"
-                and len(fresh["reports"]) == report["report_count"] and all(original[key] == value for key, value in report["input"].items()),
-                "被拒的重排改动了原分次报工。")
-
-
-def _partial_replan_blocked(client, seed, reports, batch_codes, expected_code):
-    before = _directory(client)
-    rejection = _blocked_replan_request(client, seed, batch_codes, expected_code)
-    _check_replan_invariants(client, before, reports)
-    return {"expected_rejection": True, "reason": "未完成实际工序缺少可信剩余安排，当前产品不能在此状态下再次排产。",
-            "selected_batch_count": len(batch_codes), "selected_operation_count": sum(len(seed["operation_refs"][code]) for code in batch_codes),
-            "blockers": rejection["blockers"], "partial_actuals_unchanged": True,
-            "admission_error": rejection["admission_error"], "new_job_or_receipt": False, "existing_directories_unchanged": True}
+def _wip_paused_replan(client, seed, artifacts, progress, primary):
+    paused_receipt = client.post(
+        BASE + "/execution/operations/" + primary["operation_ref"] + "/pause",
+        {"request_key": _key(), "input": {"reason": "复杂样例现场暂停让机验收", "declared_operator": "复杂样例验收"}},
+    )
+    paused_at = paused_receipt["data"]["paused_at"]
+    rerun = _run(client, seed, progress, "wip-paused-replan")
+    preview = client.post(BASE + "/scheduling/candidates/" + rerun["candidate_ref"] + "/adopt-preview", {})["data"]
+    require(preview["validation"]["can_adopt"] is True and preview["task_count"] == seed["counts"]["operations"],
+            "登记暂停让机后的重排未通过采用复核：{}".format(preview["validation"]))
+    task = next(row for row in rerun["workspace"]["data"]["tasks"] if row["operation_ref"] == primary["operation_ref"])
+    require(task["retention_reason"] == "none", "暂停让机后的剩余工序不应继续标为在制续占或原计划保留。")
+    require(datetime.fromisoformat(task["start"]) >= datetime.fromisoformat(paused_at),
+            "暂停让机后的剩余工序安排早于暂停释放时刻。")
+    actual_segs = [seg for seg in task["occupied_segments"] if seg["role"] == "actual"]
+    planned_segs = [seg for seg in task["occupied_segments"] if seg["role"] == "planned"]
+    require(len(actual_segs) == 1 and actual_segs[0]["start"] == primary["input"]["actual_start"]
+            and actual_segs[0]["end"] == primary["input"]["actual_end"], "暂停让机重排未保留历史实绩段。")
+    require(len(planned_segs) == 1 and planned_segs[0]["start"] == task["start"]
+            and planned_segs[0]["end"] == task["end"], "暂停让机重排未独立安排剩余件计划段。")
+    effort = task["operation_effort"]
+    require(effort["allocation_state"] == "new_schedule" and effort["remaining_quantity"] == primary["remaining_quantity"],
+            "暂停让机重排未按剩余数量进入新安排工时账。")
+    _check_partial_report_unchanged(client, primary)
+    _formal(client, artifacts["plan_ref"], artifacts["baseline"]["workspace"]["data"]["tasks"])
+    return dict(_summary_run(rerun), operation_ref=primary["operation_ref"], paused_at=paused_at,
+                retention_reason=task["retention_reason"], remaining_quantity=primary["remaining_quantity"],
+                allocation_state=effort["allocation_state"], actual_segment=actual_segs[0],
+                planned_segment=planned_segs[0], adoption_validation=preview["validation"],
+                partial_actuals_unchanged=True, original_formal_plan_unchanged=True)
 
 
 def _baseline_run(client, seed, progress, artifacts):
@@ -216,7 +253,7 @@ def _adopt_candidate(client, artifacts):
     baseline = artifacts["baseline"]
     receipt = client.command(BASE + "/scheduling/candidates/" + baseline["candidate_ref"] + "/adopt",
                              artifacts["adoption_preview"]["write_context"],
-                             {"confirm": True, "reason": "独立复杂样例真实排产验收", "declared_operator": "复杂样例验收"})
+                             {"reason": "独立复杂样例真实排产验收", "declared_operator": "复杂样例验收"})
     artifacts["plan_ref"] = receipt["data"]["official_plan"]["plan_ref"]
     artifacts["formal"] = _formal(client, artifacts["plan_ref"], baseline["workspace"]["data"]["tasks"])
     return {"result": receipt["result"], "receipt_ref": receipt["receipt_ref"],
@@ -298,19 +335,12 @@ def _select_partial_report_tasks(client, seed, artifacts, progress):
     return selection
 
 
-def _verify_replan_blocks(client, seed, artifacts, progress, reports):
-    all_codes = list(seed["refs"]["batch"])
-    affected = {row["batch_id"] for row in reports}
-    remaining = [code for code in all_codes if code not in affected]
-    progress.step("exercise:partial-actual-replan-blocked",
-                  partial(_partial_replan_blocked, client, seed, reports, all_codes, "execution_review_required"))
-
-    def _outside_blocked():
-        result = _partial_replan_blocked(client, seed, reports, remaining, "execution_ledger_requires_reconciliation")
-        _formal(client, artifacts["plan_ref"], artifacts["baseline"]["workspace"]["data"]["tasks"])
-        return result
-
-    progress.step("exercise:outside-partial-replan-blocked", _outside_blocked)
+def _verify_wip_replan_flows(client, seed, artifacts, progress, reports):
+    primary, others = reports[0], reports[1:]
+    progress.step("exercise:wip-continuation-replan",
+                  partial(_wip_continuation_replan, client, seed, progress, primary, others))
+    progress.step("exercise:wip-paused-replan",
+                  partial(_wip_paused_replan, client, seed, artifacts, progress, primary))
 
 
 def exercise(client, seed_state, progress):
@@ -331,17 +361,15 @@ def exercise(client, seed_state, progress):
         progress.step("exercise:select-partial-report-tasks",
                       partial(_select_partial_report_tasks, client, seed_state, artifacts, progress))
         reports = []
-        for task in artifacts["partial_report_tasks"]:
+        for idx, task in enumerate(artifacts["partial_report_tasks"]):
             reports.append(progress.step("exercise:partial-report:" + task["batch_id"],
-                           partial(_partial_report, client, task, max(1, task["quantity"] // 3))))
-        _verify_replan_blocks(client, seed_state, artifacts, progress, reports)
-        limitation = "未完成实际工序缺少可信剩余安排，当前产品不支持报工后再次排产（即使只选未报工批次）；已验证准确拒绝并保留原计划/报工。"
-        progress.report.setdefault("limitations", []).append(limitation)
-        progress.report.setdefault("unsupported", []).append(limitation)
+                           partial(_partial_report, client, task, max(1, task["quantity"] // 3),
+                                   recent_window=(idx == 0))))
+        _verify_wip_replan_flows(client, seed_state, artifacts, progress, reports)
         progress.report.update(state="complete", exercise_state="complete", official_plan_ref=artifacts["plan_ref"],
                                baseline_run_ref=artifacts["baseline"]["run"]["run_ref"],
                                second_run_ref=artifacts["second"]["run"]["run_ref"], actual_report_count=len(reports),
-                               completion_scope="样例初始化、既有可用流程和真实拒绝护栏验收完成；不表示已支持报工后再次排产。")
+                               completion_scope="样例初始化、既有可用流程、在制续占重排与暂停让机重排验收完成。")
         progress.save()
         return progress.report
     except Exception:

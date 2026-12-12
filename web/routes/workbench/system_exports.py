@@ -4,20 +4,16 @@ from urllib.parse import quote
 
 from flask import Response
 
-from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.workbench import messages
 from core.services.workbench.system.exports import diagnostic_zip, logs_csv
 
 from .system_context import system_endpoint
-from .system_reads import collection
+from .system_reads import admit_collection_request, collection
 
 
 @system_endpoint
 def system_log_export(format_name):
-    from flask import request
-    if not request.args.get("snapshot_ref"):
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-    rows, sources, query, snapshot = collection("logs")
+    admitted = admit_collection_request("logs", require_snapshot=True)
+    rows, sources, _query, snapshot = collection("logs", admitted=admitted)
     if format_name == "csv":
         data, mime, name, ascii_name = logs_csv(rows), "text/csv; charset=utf-8", "系统日志片段.csv", "aps-system-log.csv"
     else:

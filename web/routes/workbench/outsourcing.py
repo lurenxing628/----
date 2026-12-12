@@ -1,11 +1,13 @@
 """Unregistered DI hook; coordinator owns root blueprint, migration and lifecycle.
 
 POST receipts/preview accepts {input: ReceiptInput}; receipts accepts CommandInput.
-Create input: target={kind,batch_ref,supplier_ref,operation_refs}, sent, planned,
-returned (null when absent), confirmedState, declared_operator, reason.
-Update input: outsourcing_ref, declared_operator, reason, and sparse fact fields.
-An omitted date is preserved; explicit null only clears returned with matching state.
-Each new intent records a confirmation, including unchanged-value reconfirmations.
+Create input: target={kind,batch_ref,supplier_ref,operation_refs}, sent, planned, declared_operator, optional
+reason, and either confirmedState (in_transit | awaiting_confirmation) or a first arrival.
+Update input: outsourcing_ref, declared_operator, optional reason, sparse sent / planned / confirmedState, and either
+an arrival or a count correction (returned_quantity with last_arrival_at), never both.
+An arrival is arrival_quantity, arrival_at and sync_production_report together; synced, it also writes one
+completion report per member in the same transaction. The state follows from the pieces counted back.
+A reason is required only when a registered fact changes; each new intent records a confirmation.
 """
 
 from flask import current_app, g
@@ -43,9 +45,9 @@ def _check_operation_refs(raw):
 def _arguments(kind):
     allowed = {"snapshot_ref", "page", "size"}
     if kind in ("targets", "receipts"):
-        allowed.add("batch_ref")
+        allowed.update(("batch_ref", "query"))
     if kind == "targets":
-        allowed.update(("query", "check_operation_refs"))
+        allowed.add("check_operation_refs")
     if kind == "receipts":
         allowed.add("status")
     args = single_value_arguments(allowed, message="外协的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")

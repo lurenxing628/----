@@ -82,7 +82,7 @@ class CachedValue(Generic[_ValT]):
     size_bytes: int
     allow_lru: bool = True
     store_key: Optional[Hashable] = None
-    run_defaults: Optional[Tuple[Optional[str], str, str]] = None
+    run_defaults: Optional[Tuple[Optional[str], ...]] = None
     version_key: Optional[Hashable] = None
 
 
@@ -184,13 +184,13 @@ class WorkbenchReadCache:
         self._max_entries = max_entries
         self._lock = threading.RLock()
         self._entries: OrderedDictType[Hashable, _CacheItem] = OrderedDict()
-        self._run_defaults: Dict[Hashable, Tuple[Optional[str], str, str]] = {}
+        self._run_defaults: Dict[Hashable, Tuple[Optional[str], ...]] = {}
         self._version_entry_counts: Dict[Hashable, int] = {}
         self._inflight: Dict[Hashable, _Flight] = {}
         self._total_bytes = 0
         self._sealed = False
 
-    def get_run_defaults(self, version_key: Hashable) -> Optional[Tuple[Optional[str], str, str]]:
+    def get_run_defaults(self, version_key: Hashable) -> Optional[Tuple[Optional[str], ...]]:
         with self._lock:
             return self._run_defaults.get(version_key)
 

@@ -15,7 +15,7 @@ from .api_responses import worded_read_endpoint
 from .materials import material_row
 from .read_context import bind_read_snapshot, read_snapshot_time, rebind_read_snapshot
 from .request_json import BodyTexts, read_json_body
-from .resources import resource_row
+from .resources import resource_rows
 from .write_context import issue_write_context
 
 MAX_TABLE_BODY_BYTES = 32 * 1024 * 1024
@@ -90,7 +90,7 @@ def _resource_table_query(query: ResourcePageRequest, token):
         records, page = scope.page(query)
         if query.number > page["pages"]:
             raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
-        entities = [resource_row(kind, record) for record in records]
+        entities = resource_rows(reader, records)
         metrics = page.pop("metrics")
         data = {"entities": entities, "page": page, "metrics": metrics,
                 "create_context": issue_write_context(kind + ":create", [kind + ".create"], reader.create_relations_snapshot())}

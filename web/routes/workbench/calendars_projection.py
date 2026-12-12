@@ -3,7 +3,6 @@
 from typing import Any, Dict, List, Mapping, Sequence
 
 _STATE_FIELDS = ("date", "explicit", "calendar_ref", "revision", "row", "identity", "history", "effective", "default_periods")
-_STORED_FIELDS = ("day_type", "efficiency", "allow_normal", "allow_urgent", "remark")
 
 
 def _copy_periods(periods: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -32,10 +31,10 @@ def calendar_snapshot(day: Dict[str, Any]) -> Dict[str, Any]:
 
 def calendar_policy(state: Dict[str, Any]) -> Dict[str, Any]:
     effective, row = state["effective"], state["row"]
-    fields = {key: effective[key] for key in ("type", "hours", "eff", "allowNormal", "allowUrgent")}
-    # A configured workday with both priorities disabled is stopped, not a holiday edit.
-    if row is not None and row["day_type"] == "workday":
-        fields["type"] = "work"
+    fields = {key: effective[key] for key in ("hours", "eff", "allowNormal", "allowUrgent")}
+    # 编辑类型是这一天规则的日类型（登记的工作日 / 假期，没登记的按默认规则），不是能不能排产：
+    # 两类都停排的工作日仍是工作日，文件导入的带工时假期仍是休息日。能不能排产由 effective 回答。
+    fields["type"] = "work" if effective["day_type"] == "workday" else "rest"
     fields["periods"] = _copy_periods(effective["periods"])
     fields["note"] = row["remark"] if row is not None else None
     return {
@@ -43,7 +42,6 @@ def calendar_policy(state: Dict[str, Any]) -> Dict[str, Any]:
         "fields": fields,
         "effective": _copy_effective(effective),
         "default_periods": _copy_periods(state["default_periods"]),
-        "stored": {key: row[key] for key in _STORED_FIELDS} if row is not None else None,
     }
 
 

@@ -14,7 +14,7 @@ PREVIEW_SCOPE = "workbench-process-action-preview-v1"
 EXPORT_SCOPE = "workbench-process-file-export-v1"
 
 
-def action_preview(preview, command, *, kind=None, extra):
+def action_preview(preview, command, *, kind=None, extra=None):
     ref, expiry = retain_action_preview(PREVIEW_SCOPE, preview)
     body = preview.as_dict()
     context = preview_write_context(ref, expiry, [command])
@@ -25,11 +25,12 @@ def action_preview(preview, command, *, kind=None, extra):
     result = {"preview_ref": ref, "expires_at": expiry, "operation": body["operation"],
               "summary": body["summary"], "rows": [public_action_row(row) for row in body["rows"]],
               "can_confirm": not rejected, "write_context": context,
-              "columns": public_columns(kind or "route"), "scope": body["request"]["scope"]}
+              "scope": body["request"]["scope"]}
     if kind is not None:
-        result.update(kind=kind, instructions=INSTRUCTIONS[kind])
+        result.update(kind=kind, columns=public_columns(kind), instructions=INSTRUCTIONS[kind])
         result.update({key: body["request"][key] for key in ("format", "mode")})
-    result.update(extra)
+    if extra:
+        result.update(extra)
     return result
 
 

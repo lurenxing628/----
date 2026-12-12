@@ -1,11 +1,15 @@
 """System maintenance collections with explicit log-window and snapshot semantics."""
 
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
+
 from flask import current_app, g, request
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_system import QUERY_FIELDS, RESTORE_DISABLED, filter_records, query_input
+from core.models.workbench_system import QUERY_FIELDS, RESTORE_DISABLED, SystemQuery, filter_records, query_input
+from core.services.workbench import messages
 from core.services.workbench.facts.system_journal import MAINTENANCE_UNFINISHED
 from core.services.workbench.facts.system_reads import log_records
 from core.services.workbench.facts.system_redaction import public_system_text
@@ -15,7 +19,14 @@ from core.shared.pagination import page_count
 from web.api_responses import query_success
 from web.runtime_host import restore_host
 
-from .read_context import bind_read_snapshot, current_snapshot_time
+from .read_context import (
+    ReadBinding,
+    current_snapshot_time,
+    fact_value,
+    issue_read_facts_text,
+    rebind_bound_facts,
+    resolve_read_snapshot,
+)
 from .request_json import single_value_arguments
 from .system_context import issue_context, journal, query_payload, read_journal, system_endpoint
 from .system_log_snapshots import resolve_log_snapshot, retain_log_snapshot
@@ -41,34 +52,75 @@ def capture_backup_journal(event_journal):
     return records, readiness.database_scope, file_capabilities(blocked_reason, can_restore=False)
 
 
-def collection(kind, *, event_journal=None, journal_records=None):
+@dataclass(frozen=True)
+class AdmittedCollectionRequest:
+    query: SystemQuery
+    scope: Dict[str, Any]
+    scope_text: str
+    token: Optional[str]
+    binding: Optional[ReadBinding]
+    log_window: Optional[Tuple[Any, Any, Dict[str, str]]] = None
+
+
+def admit_collection_request(kind, *, require_snapshot: bool = False) -> AdmittedCollectionRequest:
+    """轻量纯内存准入：先验查询参数、必填 snapshot_ref、票据存活与精确 scope，通过后再扫维护日志或开事务；
+    日志续页在此只解析一次暂存票并直接带出暂存窗口。"""
     arguments = single_value_arguments(QUERY_FIELDS, message="筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    token = arguments.get("snapshot_ref")
+    if (require_snapshot or token is not None) and not token:
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
     query = query_input(arguments, kind)
     scope = {"kind": "system." + kind, **{key: value for key, value in query.items() if key not in ("page", "page_size")}}
-    token = request.args.get("snapshot_ref")
-    if kind == "logs" and token:
-        rows, sources, snapshot = resolve_log_snapshot(scope, token)
+    scope_text = content_text(scope)
+    binding = None
+    log_window = None
+    if token is not None:
+        if kind == "logs":
+            log_window = resolve_log_snapshot(scope, token)
+        else:
+            binding = resolve_read_snapshot(token)
+            if binding.scope != scope_text:
+                raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+    return AdmittedCollectionRequest(
+        query=query, scope=scope, scope_text=scope_text, token=token, binding=binding, log_window=log_window
+    )
+
+
+def collection(kind, *, admitted: AdmittedCollectionRequest, event_journal=None, journal_records=None):
+    query, scope, scope_text, token, binding = admitted.query, admitted.scope, admitted.scope_text, admitted.token, admitted.binding
+    if admitted.log_window is not None:
+        rows, sources, snapshot = admitted.log_window
         return rows, sources, query, snapshot
-    as_of = current_snapshot_time()
+    as_of = binding.as_of if binding is not None else current_snapshot_time()
     if kind == "backups":
         rows, sources = maintenance_records(g.db, current_app.config["BACKUP_DIR"], event_journal,
-                                            journal_records=journal_records)
+                                            journal_records=journal_records, record_kind=query["record_kind"])
     else:
         rows, sources = log_records(g.db, current_app.config["LOG_DIR"], current_app.logger)
     filtered = filter_records(rows, query)
-    snapshot = (retain_log_snapshot(scope, filtered, sources, as_of=as_of) if kind == "logs" else
-                bind_read_snapshot(scope, content_text({"rows": filtered, "sources": sources}), token, as_of=as_of))
+    if kind == "logs":
+        snapshot = retain_log_snapshot(scope, filtered, sources, as_of=as_of)
+    else:
+        facts = fact_value(content_text({"rows": filtered, "sources": sources}))
+        snapshot = (
+            rebind_bound_facts(facts, token, binding)
+            if token is not None and binding is not None
+            else issue_read_facts_text(scope_text, facts, as_of=as_of)
+        )
     return filtered, sources, query, snapshot
 
 
 @system_endpoint
 def system_collection(kind):
+    admitted = admit_collection_request(kind)
     event_journal = records = capabilities = database = None
     if kind == "backups":
         event_journal = journal()
         records, database, capabilities = capture_backup_journal(event_journal)
     with TransactionManager(g.db).transaction():
-        rows, sources, query, snapshot = collection(kind, event_journal=event_journal, journal_records=records)
+        rows, sources, query, snapshot = collection(
+            kind, admitted=admitted, event_journal=event_journal, journal_records=records
+        )
     count, size, page = len(rows), query["page_size"], query["page"]
     pages = page_count(count, size)
     if page > pages:

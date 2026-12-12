@@ -5,6 +5,8 @@ All paths start /api/workbench/v1. Previews are read-only QuerySuccess values:
     {action:'delete', refs:[EntityRef], scope:{query?,status?,sort?,direction?},
      snapshot_ref:<list meta.snapshot_ref>, page_size?:20}
   POST imports/material/preview: multipart file, format=csv|xlsx, mode=upsert.
+  POST imports/material/preview-prune {preview_ref}: rerun the retained source without its rejected rows.
+  GET imports/material/import-errors?preview_ref=: the preview's problem list as CSV.
   POST entities/material/bulk-confirm or imports/material/confirm:
     {request_key, write_token:<preview write_context.write_token>, input:{preview_ref}}
 
@@ -43,6 +45,7 @@ from .material_actions_context import (
 from .material_actions_export import material_export, material_export_preview, material_template
 from .read_context import current_snapshot_time, rebind_read_snapshot, unbound_snapshot
 from .request_json import preview_confirm_body, read_upload_file, read_upload_form
+from .resource_action_context import import_issues_response, prune_import_preview
 from .write_context import admit_action_preview
 
 
@@ -71,14 +74,28 @@ def _upload():
     return content, file_format, mode
 
 
+def _import_response(preview, as_of):
+    return query_success(issue_preview(preview), unbound_snapshot(as_of), preview.as_dict()["notices"])
+
+
 @read_endpoint
 def material_import_preview():
     content, file_format, mode = _upload()
     as_of = current_snapshot_time()
     service = WorkbenchMaterialFileService(g.db, current_app.logger)
-    preview = service.preview_import(content, file_format=file_format, mode=mode)
-    data = issue_preview(preview)
-    return query_success(data, unbound_snapshot(as_of), preview.as_dict()["notices"])
+    return _import_response(service.preview_import(content, file_format=file_format, mode=mode), as_of)
+
+
+@read_endpoint
+def material_import_prune():
+    as_of = current_snapshot_time()
+    service = WorkbenchMaterialFileService(g.db, current_app.logger)
+    return _import_response(prune_import_preview(PREVIEW_SCOPE, "material.import", service.preview_source), as_of)
+
+
+@read_endpoint
+def material_import_issues():
+    return import_issues_response(PREVIEW_SCOPE, "material.import", "material")
 
 
 def _apply_preview(action, preview):
@@ -110,6 +127,8 @@ def register_material_action_routes(bp):
     base = "/api/workbench/v1"
     bp.add_url_rule(base + "/entities/material/bulk-preview", view_func=material_bulk_preview, methods=["POST"])
     bp.add_url_rule(base + "/imports/material/preview", view_func=material_import_preview, methods=["POST"])
+    bp.add_url_rule(base + "/imports/material/preview-prune", view_func=material_import_prune, methods=["POST"])
+    bp.add_url_rule(base + "/imports/material/import-errors", view_func=material_import_issues, methods=["GET"])
     for path, action in (("/entities/material/bulk-confirm", "material.bulk_delete"),
                          ("/imports/material/confirm", "material.import")):
         bp.add_url_rule(base + path, endpoint=action.replace(".", "_") + "_confirm", view_func=material_action_confirm,

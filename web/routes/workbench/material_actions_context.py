@@ -82,6 +82,7 @@ def _public_after(row, before):
 
 
 def public_row(row):
+    """关联数按认出的物料读：认不出是哪一条（没写编号、所选记录已失效）给 None，新编号没有需求是真实的 0。"""
     expected = row["expected"]
     before = _public_before(expected)
     after = _public_after(row, before)
@@ -92,4 +93,4 @@ def public_row(row):
             "changes": {_PUBLIC_FIELD_NAMES[key]: value for key, value in row["changes"].items()},
             "errors": row["errors"], "notes": row["notes"], "requires_confirmation": row["requires_confirmation"],
             "reference_fields": row["reference_fields"],
-            "reference_count": len(expected["requirements"]) if expected else 0}
+            "reference_count": len(expected["requirements"]) if expected else None}

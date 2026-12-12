@@ -4,6 +4,7 @@ from io import BytesIO
 
 from flask import current_app, g, request, send_file
 
+from core.errors import ValidationError
 from core.models.content import content_text
 from core.models.workbench_batch import object_fields, public_ref
 from core.models.workbench_batch_file import MAX_BYTES, MAX_ROWS, MIME
@@ -15,13 +16,16 @@ from core.services.workbench.batch.files import WorkbenchBatchFileService
 from core.services.workbench.batch.queries import WorkbenchBatchQueryService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.commands import WorkbenchCommandService
+from core.services.workbench.facts.file_issues_csv import ImportIssue, import_issues_csv
 from core.shared.strict_json import load_strict_json
 from web.api_responses import json_response, query_success
+from web.public_token_registry import resolve_public_token
 
 from .api_responses import api_endpoint
-from .batch_context import BODY, STALE, admit_preview, load_preview, retry_message, save_preview
+from .batch_context import BODY, PREVIEW_SCOPE, STALE, admit_preview, load_preview, retry_message, save_preview
 from .read_context import bind_read_snapshot, current_snapshot_time, fact_value, resolve_read_snapshot, unbound_snapshot
 from .request_json import command_body, read_json_body, rejecter, single_value_arguments
+from .resource_action_context import ROW_NOT_IMPORTED, file_response, issues_query_ref
 from .write_context import preview_write_context
 
 
@@ -56,24 +60,26 @@ def batch_import_preview():
     upload = request.files["file"]
     if not upload.filename or not upload.filename.lower().endswith(".xlsx") or not request.form["snapshot_ref"]:
         raise WorkbenchCommandRejected("invalid_input", "批次文件必须是 XLSX，并且要在当前页面数据下导入；文件还没有导入。请刷新页面后重新选择文件。", 400)
-    # 读票先于读文件：过期、改过或别的列表范围签的票当场按数据已更新拒绝，上传的文件一字不读；指纹等读到当前来源修订再核对。
+    # 读票先于读文件：先验票面与范围，再做轻量来源修订指纹核对；过期、改过、范围不符或资料已变时当场按数据已更新拒绝，上传的文件一字不读。
     read_binding = resolve_read_snapshot(request.form["snapshot_ref"])
     if read_binding.scope != content_text(snapshot_scope(query)):
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+    reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
+
+    def verify_snapshot(fingerprint):
+        if read_binding.fingerprint != fact_value(fingerprint):
+            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+    verify_snapshot(reader.facts.current_fingerprint())
     content = upload.stream.read(MAX_BYTES + 1)
     mode = request.form["mode"]
     parsed = WorkbenchBatchFileService.read(content, mode)
-    reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
     if mode in ("append", "overwrite"):
         snap_mode = "import_preview"
         snap_filter = WorkbenchBatchFileService.import_preview_filter(parsed, mode)
     else:
         snap_mode = "collection"
         snap_filter = None
-
-    def verify_snapshot(fingerprint):
-        if read_binding.fingerprint != fact_value(fingerprint):
-            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
     with reader.facts.detached_read_snapshot(bind=verify_snapshot, mode=snap_mode, query_filter=snap_filter) as scope:
         document = WorkbenchBatchFileService(g.db, current_app.logger).preview(scope, mode, parsed)
@@ -83,6 +89,30 @@ def batch_import_preview():
     if document["can_confirm"]:
         data["write_context"] = preview_write_context(token, expires_at, ["batch.import_confirm"])
     return query_success(data, unbound_snapshot(reader.as_of))
+
+
+_ISSUES_EXPIRED = "预检结果已过期，问题清单没有下载。请重新预检后再点「下载问题清单」。"
+
+
+def _iter_batch_issues(document):
+    for row in document["rows"]:
+        for message in row["errors"]:
+            yield ImportIssue(row["row"], row["business_code"], ROW_NOT_IMPORTED, message, ())
+    for item in document["deleted"]:
+        for message in item["errors"]:
+            yield ImportIssue(None, item["before"]["business_code"], "整份没有导入", message, ())
+
+
+@api_endpoint
+def batch_import_issues():
+    """这份批次导入预检的问题清单：每个行错误写一行；整批替换时库里待删却删不了的批次写批次号、行号留空。"""
+    try:
+        binding = resolve_public_token(PREVIEW_SCOPE, issues_query_ref(), message=_ISSUES_EXPIRED, field="preview_ref")
+    except ValidationError as exc:
+        raise WorkbenchCommandRejected("snapshot_stale", _ISSUES_EXPIRED) from exc
+    if binding["action"] != "import_confirm" or binding["ref"] is not None:
+        raise WorkbenchCommandRejected("snapshot_stale", _ISSUES_EXPIRED)
+    return file_response(import_issues_csv("批次", _iter_batch_issues(binding["input"]), locators=()))
 
 
 @api_endpoint
@@ -183,5 +213,6 @@ def batch_export():
 def register_batch_file_routes(bp):
     base = "/api/workbench/v1/entities/batch"
     for suffix, function, method in (("template", batch_template, "GET"), ("import-preview", batch_import_preview, "POST"),
+                                    ("import-errors", batch_import_issues, "GET"),
                                     ("import-confirm", batch_import_confirm, "POST"), ("export-preview", batch_export_preview, "POST"), ("export", batch_export, "GET")):
         bp.add_url_rule(base + "/" + suffix, view_func=function, methods=[method])

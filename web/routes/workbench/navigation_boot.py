@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
 from typing import Any, Dict, NoReturn, Optional
 
 from core.errors import AppError
@@ -26,7 +25,12 @@ from core.models.workbench_master_overview import (
 )
 from core.models.workbench_material_query import MaterialPageRequest
 from core.models.workbench_plan_scope import PlanReadScope, plan_reference, request_window
-from core.models.workbench_preflight import INPUT_FIELDS, OPTIONAL_FIELDS, admit_preflight_input
+from core.models.workbench_preflight import (
+    INPUT_FIELDS,
+    OPTIONAL_FIELDS,
+    admit_preflight_input,
+    default_preflight_date_window,
+)
 from core.models.workbench_process_table_query import process_table_request
 from core.models.workbench_report import REPORT_SCOPE_KEYS, ReportPage, ReportScope
 from core.models.workbench_resource_query import ResourcePageRequest
@@ -38,7 +42,7 @@ from core.models.workbench_system import (
 from core.models.workbench_system import (
     query_input as system_query_input,
 )
-from core.models.workbench_trial import create_input, reference
+from core.models.workbench_trial import create_input, is_search_text, reference
 from core.services.workbench.execution.actual_gantt_scope import (
     COHORT_KEYS as ACTUAL_GANTT_COHORT_KEYS,
 )
@@ -170,7 +174,7 @@ def _candidate_restore_context(context):
         _invalid("正式计划身份需要对应受理时基准，请从方案对比重新打开。")
     if "candidate_tab" in context and context["candidate_tab"] not in ("tasks", "unplanned", "delivery", "history"):
         _invalid("候选明细页签无效，请从本次排产重新选择。")
-    if "query" in context and type(context["query"]) is not str:
+    if "query" in context and not is_search_text(context["query"]):
         _unreadable()
     for key in ("detail_queries", "detail_query"):
         if key in context and type(context[key]) is not dict:
@@ -191,6 +195,9 @@ def _candidate_restore_context(context):
 def _plan_restore_context(context):
     if not context:
         return
+    _plan_pin(context)
+    if "follow_latest" in context and context["follow_latest"] is not True:
+        _unreadable()
     if "selected_segment_index" in context and not (
             type(context["selected_segment_index"]) is int and context["selected_segment_index"] >= 0):
         _invalid("实占段定位无效，请从来源页面重新选择。")
@@ -203,7 +210,7 @@ def _plan_restore_context(context):
         _invalid("甘特分组无效，请从计划甘特重新选择。")
     if "resource_kind" in context and context["resource_kind"] not in ("machine", "operator"):
         _invalid("资源类别无效，请从计划负荷重新选择。")
-    if "query" in context and type(context["query"]) is not str:
+    if "query" in context and not is_search_text(context["query"]):
         _unreadable()
     if "projection_tab" in context and context["projection_tab"] not in ("risk", "load", "calendar"):
         _unreadable()
@@ -317,7 +324,9 @@ def _resource_restore_context(context):
             _resource_read_view(context["read_view"], kind, context.get("category"))
         return
     if "entity_ref" not in context:
-        _invalid(_INCOMPLETE)
+        if any(key in context for key in ("stage", "template_operation_ref", "template_external_group_ref")):
+            _invalid(_INCOMPLETE)
+        return
     reference(context["entity_ref"])
     _part_context(context, kind)
 
@@ -358,10 +367,21 @@ def _batch_restore_context(context):
             if sort_state["key"] != scope["sort"] or sort_state["direction"] != scope["direction"]:
                 _unreadable()
         return
+    if "create_part_ref" in context:
+        reference(context["create_part_ref"])
     scope = {"focus": context["focus"]} if "focus" in context else {}
     if "batchIds" in context:
         scope["batch_ids"] = context["batchIds"]
     batch_scope(scope)
+
+
+def _outsourcing_restore_context(context):
+    for key in ("outsourcing_ref", "batch_ref", "operation_ref"):
+        if key in context:
+            reference(context[key])
+
+
+_REPORT_NAV_SCOPE_KEYS = tuple(key for key in REPORT_SCOPE_KEYS if key != "plan_ref") + ("kind",)
 
 
 def _report_restore_context(context):
@@ -369,7 +389,8 @@ def _report_restore_context(context):
         return
     if "scope" in context:
         scope = context["scope"]
-        _object(scope, REPORT_SCOPE_KEYS + ("kind",))
+        # 报表与执行复盘只读当前正式计划：导航范围不收计划版本，带 plan_ref 的地址或恢复状态明确拒绝，不悄悄丢掉。
+        _object(scope, _REPORT_NAV_SCOPE_KEYS)
         if "kind" in scope and scope["kind"] != "execution_analysis":
             _invalid("页面地址里的报表范围不对，页面没有打开；系统没有替你换统计范围。请从侧栏进入「报表中心」重新选择。")
         ReportScope(**{key: value for key, value in scope.items() if key != "kind"})
@@ -394,8 +415,6 @@ def _report_restore_context(context):
     for key in ("chartsOpen", "catalogOpen"):
         if key in context and type(context[key]) is not bool:
             _invalid("页面地址里报表列表的展开状态填写不对，页面没有打开。请从侧栏进入「报表中心」重新进入。")
-    if "scroll" in context and type(context["scroll"]) is not dict:
-        _unreadable()
     if "resourceView" in context:
         rv = context["resourceView"]
         _object(rv, ("kind", "page"))
@@ -442,11 +461,11 @@ def _trial_restore_context(context):
 def _preflight_restore_context(context):
     if not context:
         return
-    start = date.today()
+    start_date, end_date = default_preflight_date_window()
     candidate: Dict[str, Any] = {
         "batch_refs": [],
-        "start_date": start.isoformat(),
-        "end_date": (start + timedelta(days=6)).isoformat(),
+        "start_date": start_date,
+        "end_date": end_date,
         "ready_check": True,
         "material_strategy": "strict",
         "missing_resource_policy": "auto_assign",
@@ -556,9 +575,16 @@ def _basedata_restore_context(context):
             _nonempty_text(selected["issue_ref"])
 
 
+def _plan_pin(context):
+    """plan_pinned 表示用户在页内主动固定了 plan_ref 这一版，只能是 true、跟着具体的 plan_ref。"""
+    if "plan_pinned" in context and (context["plan_pinned"] is not True or context["plan_ref"] is None):
+        _unreadable()
+
+
 def _field_restore_context(context):
     if not context:
         return
+    _plan_pin(context)
     if "plan_ref" in context and context["plan_ref"] is not None:
         plan_reference(context["plan_ref"])
     for key in ("task_ref", "operation_ref", "report_ref"):
@@ -583,7 +609,9 @@ def _field_restore_context(context):
 
 
 _ACTUAL_GANTT_POSITION_KEYS = ("top", "windowSpan", "centerAt")
-_ACTUAL_GANTT_VIEW_KEYS = ("mode", "query", "selected", "report", "late", "collapsed", "onlySelected", "details", "chain")
+_ACTUAL_GANTT_VIEW_REQUIRED_KEYS = ("mode", "query", "late", "collapsed", "onlySelected", "details", "chain")
+_ACTUAL_GANTT_VIEW_KEYS = _ACTUAL_GANTT_VIEW_REQUIRED_KEYS + ("feedback",)
+_FOLLOW_LATEST_PLACEHOLDER_REF = "0" * 48
 
 
 def _actual_gantt_view(av):
@@ -597,17 +625,15 @@ def _actual_gantt_view(av):
             or not is_exact_finite_number(pos["centerAt"])):
         _unreadable()
     view = av["view"]
-    _object(view, _ACTUAL_GANTT_VIEW_KEYS, _ACTUAL_GANTT_VIEW_KEYS)
+    _object(view, _ACTUAL_GANTT_VIEW_KEYS, _ACTUAL_GANTT_VIEW_REQUIRED_KEYS)
     if (view["mode"] not in ("machine", "operator", "batch")
             or view["late"] not in ("all", "finishLate", "unclosed", "forecastLate")
+            or ("feedback" in view and view["feedback"] not in ("all", "reported", "unreported"))
             or type(view["query"]) is not str or len(view["query"]) > 200
             or any(type(view[key]) is not bool for key in ("onlySelected", "details", "chain"))
             or type(view["collapsed"]) is not dict
             or any(type(val) is not bool for val in view["collapsed"].values())):
         _unreadable()
-    for key in ("selected", "report"):
-        if view[key] is not None:
-            reference(view[key])
 
 
 def _fieldgantt_restore_context(context):
@@ -637,12 +663,13 @@ def _fieldgantt_restore_context(context):
             _unreadable()
         cohort = {key: raw[key] for key in ACTUAL_GANTT_COHORT_KEYS if key in raw and (key != "plan_ref" or raw[key] is not None)}
         if effective_plan_ref is None:
-            if (set(cohort) - {"source"} or cohort.get("source", "production") != "production"
-                    or ("actual_view" not in context and context.get("task_ref") is not None)):
+            if cohort.get("task_ref") is not None or ("actual_view" not in context and context.get("task_ref") is not None):
                 _unreadable()
+            # 跟随最新正式计划态没有固定 plan_ref，仍复用 ActualGanttScope.parse 对全部独立筛选字段做同口径校验。
+            cohort["plan_ref"] = _FOLLOW_LATEST_PLACEHOLDER_REF
         else:
             cohort["plan_ref"] = effective_plan_ref
-            ActualGanttScope.parse(cohort)
+        ActualGanttScope.parse(cohort)
     else:
         effective_plan_ref = context.get("plan_ref")
         if effective_plan_ref is not None:
@@ -744,6 +771,8 @@ def _restore_domain(view, variant_name, context):
         _field_restore_context(context)
     elif view == "fieldgantt":
         _fieldgantt_restore_context(context)
+    elif view == "outsourcing":
+        _outsourcing_restore_context(context)
     elif view == "calib":
         _calib_restore_context(context)
     elif view == "system":
@@ -800,18 +829,17 @@ def _context(view, context):
             elif variant_name == "candidate":
                 _object(body, _URL_CANDIDATE_FIELDS)
             else:
-                _object(body, _URL_PLAN_FIELDS, ("plan_ref",))
+                # 正式批次冷链接只开放给计划甘特（按批次定位条形）；analysis、delay 的批次选中只经站内跳转和页面记忆恢复。
+                allowed = _URL_PLAN_FIELDS + ("selected_batch_ref",) if view == "gantt" else _URL_PLAN_FIELDS
+                _object(body, allowed, ("plan_ref",))
         elif view == "process":
             if "read_view" in body:
                 _invalid(_INCOMPLETE)
         elif view == "batches":
             _object(body, ("entity_ref", "focus", "batchIds"))
         elif view in ("reports", "review"):
-            allowed = ("scope", "topic", "catalogOpen") if view == "reports" else ("scope",)
-            _object(body, allowed, ("scope",))
-            scope = body["scope"]
-            if type(scope) is not dict or "plan_ref" not in scope or scope["plan_ref"] is None:
-                _invalid(_INCOMPLETE)
+            # 报表与复盘的冷链接跟随最新正式计划，scope 不收 plan_ref（_report_restore_context）。
+            _object(body, ("scope", "topic", "catalogOpen") if view == "reports" else ("scope",))
         elif view == "run":
             _object(body, ("run_ref",), ("run_ref",))
         elif view == "trial":

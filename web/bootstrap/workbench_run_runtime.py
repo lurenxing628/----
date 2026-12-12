@@ -192,9 +192,16 @@ class WorkbenchRunRuntime:
                                             app_error_message=user_visible_app_error_message)
                 try:
                     existing = worker.execute(run_ref, admit_claim=self._admit_claim())
-                    if existing is not None and existing["state"] not in RUN_TERMINAL_STATES:
-                        self._disable("awaiting_reconciliation: " + run_ref)
-                        self._stop.set()
+                    if existing is not None:
+                        if existing["state"] not in RUN_TERMINAL_STATES:
+                            self._disable("awaiting_reconciliation: " + run_ref)
+                            self._stop.set()
+                        elif existing["state"] == RunState.FAILED.value and "error" in existing:
+                            self.app.logger.info(
+                                "Workbench run failed with deterministic business rejection: run_ref=%s code=%s",
+                                run_ref,
+                                existing["error"]["code"],
+                            )
                     return
                 except RunClaimBusy:
                     claim_failures += 1

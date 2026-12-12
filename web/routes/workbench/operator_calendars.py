@@ -1,8 +1,9 @@
 """个人工作日历的读写路由。
 
 写入照「编辑可操作设备」那条已跑通的链路：先用月份或范围的写令牌确认人员及日历事实没有变化，再进命令服务。
-范围清除是两段式（先只读预览命中哪些天，再确认），单日保存和清除是一段式，与全局日历页一致。
-写令牌只绑人员和原始日历事实（``month_facts`` / ``range_facts``）：签发的读取和写锁内的核对算同一份，核对不重建展示。
+范围设置与清除共用一个两段式入口（先只读预检逐日结果，再确认），单日保存和清除是一段式，与全局日历页一致。
+月票绑人员、默认工作时段修订号和当月原始日历事实（``month_facts``）；范围票绑人员、这次范围操作（含应用到与字段）
+和逐日事实（``range_plan``）：签发的读取和写锁内的核对算同一份，核对不重建展示。
 """
 
 from dataclasses import asdict
@@ -27,7 +28,7 @@ from .resource_action_context import BODY, PAGE_STALE_MESSAGE, json_body, read_e
 from .write_context import admit_write_context, issue_write_context
 
 ACTIONS = {"upsert": "operator.calendar_upsert", "delete": "operator.calendar_delete",
-           "range_clear": "operator.calendar_range_clear"}
+           "range": "operator.calendar_range"}
 
 
 def _reader():
@@ -48,9 +49,9 @@ def _month_input():
         {"year", "month", "snapshot_ref"}, message="个人日历的查询条件有重复或不支持的项，当前月份没有变化。请刷新页面后重新选择月份。"))
 
 
-def _write_binding(resource_state, facts):
-    """范围写令牌绑定的事实：人员和原始日历事实（``range_facts``）。"""
-    return {"resource": resource_state, **facts}
+def _range_binding(resource_state, request, days):
+    """范围写令牌绑定的事实：人员、这次范围操作的纯 JSON 意图和逐日事实（``range_plan``）。"""
+    return {"resource": resource_state, "request": request, "days": days}
 
 
 def _month_write_binding(resource_state, facts, default_revision: int):
@@ -78,7 +79,7 @@ def operator_calendar_month(ref):
             days.append(public)
         data = {key: month[key] for key in ("year", "month", "as_of", "time_basis", "previous_month", "next_month", "stats")}
         data.update(operator_ref=ref, days=days)
-        # 月读只签单日保存与清除；范围清除的能力和令牌只由范围预检签发，确认端也只认那一份。
+        # 月读只签单日保存与清除；范围设置与清除的能力和令牌只由范围预检签发，确认端也只认那一份。
         data["write_context"] = issue_write_context(
             ref,
             [ACTIONS["upsert"], ACTIONS["delete"]],
@@ -97,13 +98,13 @@ def _guarded_day(ref, ticket, day):
     return service, service.checked_day(facts, day)
 
 
-def _guarded_range(ref, ticket, payload):
-    """Confirm the Step 0 admitted range ticket against the range's current calendar facts under the write lock."""
+def _guarded_range(ref, ticket, request, public_request):
+    """Confirm the Step 0 admitted range ticket against the range's current day facts under the write lock."""
     identity, resource_state = _operator_state(_reader(), ref)
     service = _service(identity.entity_key)
-    facts = service.range_facts(payload)
-    ticket.confirm(_write_binding(resource_state, facts))
-    return service, facts
+    changes, days = service.range_plan(request)
+    ticket.confirm(_range_binding(resource_state, public_request, days))
+    return service, changes
 
 
 @api_endpoint
@@ -130,37 +131,37 @@ def operator_calendar_command(ref, action):
 @read_endpoint
 def operator_calendar_range_preview(ref):
     body = json_body({"input"})
-    request_range = WorkbenchOperatorCalendarService.normalize("range_clear", body["input"])
+    request_range = WorkbenchOperatorCalendarService.normalize("range", body["input"])
+    public_request = calendar_command_json(request_range)
     as_of = current_snapshot_time()
     reader = _reader()
-    # 在同一读事务内核对人员并预检这段日期；预检结果不续读，确认时由写令牌核对人员和命中的日期都没变。
+    # 在同一读事务内核对人员并预检这段日期；预检结果不续读，确认时由写令牌核对人员、这次操作和逐日事实都没变。
     with TransactionManager(g.db).transaction():
         identity, resource_state = _operator_state(reader, ref)
-        service = _service(identity.entity_key)
-        preview = service.preview_range_clear(request_range)
-        data = {"operator_ref": ref, "range": preview["request"], "count": preview["count"],
-                "days": [WorkbenchOperatorCalendarService.public_day(day) for day in preview["days"]],
-                "write_context": issue_write_context(ref, [ACTIONS["range_clear"]],
-                                                     _write_binding(resource_state, preview["facts"]))}
+        preview = _service(identity.entity_key).preview_range(request_range)
+        data = {"operator_ref": ref, "range": public_request, "counts": preview["counts"], "days": preview["days"],
+                "write_context": issue_write_context(ref, [ACTIONS["range"]],
+                                                     _range_binding(resource_state, public_request, preview["facts"]))}
     return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
-def operator_calendar_range_clear(ref):
+def operator_calendar_range_confirm(ref):
     body = command_body(BODY, stale=PAGE_STALE_MESSAGE)
-    payload = WorkbenchOperatorCalendarService.normalize("range_clear", body["input"])
+    request_range = WorkbenchOperatorCalendarService.normalize("range", body["input"])
+    public_request = calendar_command_json(request_range)
 
     def mutate(checked):
-        service, checked_state = checked
-        return service.apply_checked("range_clear", payload, checked_state)
+        service, changes = checked
+        return service.apply_range(changes)
 
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
         request_key=body["request_key"],
-        action=ACTIONS["range_clear"],
+        action=ACTIONS["range"],
         context_ref=ref,
-        normalized_input={"operator_ref": ref, **payload},
-        admit_ticket=lambda: admit_write_context(body["write_token"], ref, ACTIONS["range_clear"]),
-        guard=lambda ticket: _guarded_range(ref, ticket, payload),
+        normalized_input={"operator_ref": ref, **public_request},
+        admit_ticket=lambda: admit_write_context(body["write_token"], ref, ACTIONS["range"]),
+        guard=lambda ticket: _guarded_range(ref, ticket, request_range, public_request),
         mutate=mutate,
     )
     return json_response(outcome)
@@ -173,4 +174,4 @@ def register_operator_calendar_routes(bp):
         bp.add_url_rule(base + "/" + action, endpoint="operator_calendar_" + action,
                         view_func=operator_calendar_command, defaults={"action": action}, methods=["POST"])
     bp.add_url_rule(base + "/range-preview", view_func=operator_calendar_range_preview, methods=["POST"])
-    bp.add_url_rule(base + "/range-clear", view_func=operator_calendar_range_clear, methods=["POST"])
+    bp.add_url_rule(base + "/range-confirm", view_func=operator_calendar_range_confirm, methods=["POST"])

@@ -79,6 +79,12 @@ VIEW_MANUALS: Dict[str, Dict[str, Any]] = {
         "summary": "按设备、人员或批次看实际报工的时间分布，和计划对照。",
         "related": ("field", "gantt", "reports"),
     },
+    "outsourcing": {
+        "title": "外协收发",
+        "heading": "9.3 外协收发",
+        "summary": "登记外协发出和按件分批回厂，到货时可同步生成每道外协工序的完工报工。",
+        "related": ("field", "fieldgantt", "dashboard"),
+    },
     "reports": {
         "title": "报表中心",
         "heading": "10.1 报表中心",

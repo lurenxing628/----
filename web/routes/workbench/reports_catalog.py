@@ -45,7 +45,7 @@ def _official(export):
                 plan_context,
                 scope,
                 bind_snapshot=snap.bind,
-                include_choices=not export,
+                include_choices=False,
             )
         # 读事务已释放：下面只在内存里投影已读出的结果，仍占着读额度。
         if export:
@@ -53,7 +53,7 @@ def _official(export):
                 read, snap.as_of, topic, page, include_summary=False
             )
         else:
-            data = report_workspace(read, snap.as_of, topic, page)
+            data = report_workspace(read, snap.as_of, topic, page, include_analytics=False)
     if not export:
         return query_success_issued_bytes(
             encode_json_bytes(data),

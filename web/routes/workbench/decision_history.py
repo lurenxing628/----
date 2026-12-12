@@ -51,6 +51,7 @@ def decision_history_export():
             g.db,
             values,
             section=None if section == "all" else section,
+            export_format=fmt,
             bind_snapshot=snapshot_binder(token),
         )
     download = (write_decision_xlsx(write_history_export, data, snapshot, section) if fmt == "xlsx" else

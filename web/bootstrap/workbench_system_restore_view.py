@@ -9,18 +9,11 @@ from werkzeug.wrappers import Request, Response
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import validate_maintenance_job_ref
+from core.services.workbench.facts.system_journal import ORIGIN_LABELS
 
 from .paths import runtime_base_dir
 
 DIAGNOSTIC_FILENAME = "维护诊断.json"
-# 恢复各阶段与数据库来源的叫法必须和 frontend/workbench/app/SystemRestoreStatus.js 的 labels / origins 逐字相同，
-# 冷启动维护页和工作台里的维护面板才会说同一句话。
-LABELS = {"accepted": "已接收", "checking": "检查中", "protecting": "生成保护副本", "restoring": "恢复中",
-          "rolling_back": "还原中", "succeeded": "已完成", "failed": "操作失败",
-          "rolled_back": "恢复失败，已还原", "rollback_failed": "还原失败，需人工核对",
-          "recovery_required": "结果不确定，需人工核对"}
-ORIGINS = {"selected_backup": "来自所选备份", "protection_backup": "已还原到恢复前的保护副本",
-           "unchanged": "原数据库未被替换", "unconfirmed": "维护记录尚未确认数据库来源"}
 _HISTORY_OVER_CAPACITY = "维护记录条数超过一次能列出的上限，这里不是完整清单。可以用维护记录编号单独查一条记录。"
 _HISTORY_UNREADABLE = "维护记录损坏或读不出来，这里无法列出记录。请不要再操作，联系维护人员。"
 _RESULT_UNREADABLE = "维护记录损坏或读不出来，不能确认这次恢复的结果。系统已停下，请不要再操作，联系维护人员。"
@@ -28,8 +21,9 @@ _ACTIVE_UNREADABLE = "当前维护记录损坏或读不出来，不能确认本�
 _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
 
 
-def _query(request, status):
-    """The page's own query; the transport routes only GET requests here."""
+def _admit_query(request):
+    """在扫描 .system-journal 前先校验查询参数与非空 32 位十六进制编号；返回 None 表示省略 reference，
+    空串表示显式传空，非空表示已通过格式校验的维护记录编号。"""
     args = request.args
     if (set(args) - {"reference", "download", "view"}
             or any(len(args.getlist(key)) != 1 for key in args)
@@ -40,7 +34,7 @@ def _query(request, status):
         if reference:
             validate_maintenance_job_ref(reference)
         return reference
-    return status["job_ref"] or ""
+    return None
 
 
 def _recent_records(journal, records):
@@ -105,14 +99,10 @@ def _observe_active(status, active_ref, observe_job, logger):
     return active_status, active_row, ""
 
 
-def _lookup(request, status, observe_job, format_result, journal, records_by_ref, logger):
-    """Returns ``(status, reference, result, synced_row, error, active_error, code)`` for the page's query."""
-    try:
-        reference = _query(request, status)
-    except WorkbenchCommandRejected as exc:
-        return status, "", None, None, str(exc), "", exc.status
+def _lookup(reference, status, observe_job, format_result, journal, records_by_ref, logger):
+    """Returns ``(status, result, synced_row, error, active_error)`` for the admitted query reference."""
     if not reference:
-        return status, reference, None, None, "", "", 503
+        return status, None, None, "", ""
     is_hot = status["references"] != "unconfirmed_do_not_use"
     active_ref = status["job_ref"]
     if is_hot and active_ref and reference == active_ref:
@@ -120,27 +110,40 @@ def _lookup(request, status, observe_job, format_result, journal, records_by_ref
             observed_status, row, observed_journal = observe_job(reference)
         except (OSError, RuntimeError):
             logger.exception("恢复页查询维护记录失败：reference=%s", reference)
-            return status, reference, None, None, _RESULT_UNREADABLE, "", 503
-        return observed_status, reference, format_result(row, observed_status, observed_journal), row, "", "", 503
+            return status, None, None, _RESULT_UNREADABLE, ""
+        return observed_status, format_result(row, observed_status, observed_journal), row, "", ""
     synced_row, active_error = None, ""
     if is_hot and active_ref:
         status, synced_row, active_error = _observe_active(status, active_ref, observe_job, logger)
     row, error = _read_record(reference, journal, records_by_ref, logger)
     if error:
-        return status, reference, None, synced_row, error, active_error, 503
-    return status, reference, format_result(row, status, journal), synced_row, "", active_error, 503
+        return status, None, synced_row, error, active_error
+    return status, format_result(row, status, journal), synced_row, "", active_error
 
 
 def recovery_response(environ, journal_factory, status, observe_job, format_result, logger):
     request = Request(environ)
+    try:
+        explicit_reference = _admit_query(request)
+    except WorkbenchCommandRejected as exc:
+        data = {
+            "host": status, "result": None, "query_error": str(exc), "active_error": None,
+            "history_error": None, "query": {"reference": ""},
+            "recent_records": [], "scope": "read_only_maintenance", "result_source": "external_maintenance_journal",
+            "database_checked_by_page": False, "history_limit": 20,
+            "action_origin": ORIGIN_LABELS["unconfirmed"], "source_facts": [],
+            "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。",
+        }
+        return _page(data, None, exc.status, history_loaded=False)
     journal = journal_factory()
     records_by_ref, overflow_paths, history_error = _history(journal, logger)
     history_records = records_by_ref
     status, records_by_ref, history_error = _resolve_unbound_host(
         request, status, journal, records_by_ref, overflow_paths, history_error, logger
     )
-    status, reference, result, synced_row, error, active_error, code = _lookup(
-        request, status, observe_job, format_result, journal, records_by_ref, logger
+    reference = (status["job_ref"] or "") if explicit_reference is None else explicit_reference
+    status, result, synced_row, error, active_error = _lookup(
+        reference, status, observe_job, format_result, journal, records_by_ref, logger
     )
     if history_records is None:
         rows = []
@@ -148,28 +151,30 @@ def recovery_response(environ, journal_factory, status, observe_job, format_resu
         if synced_row is not None:
             history_records[synced_row["job_ref"]] = synced_row
         rows = _recent_records(journal, history_records.values())
+    operation = result["operation"] if result and result["kind"] == "file_operation" else None
     data = {"host": status, "result": result, "query_error": error or None, "active_error": active_error or None,
             "history_error": history_error or None,
             "query": {"reference": reference},
             "recent_records": rows, "scope": "read_only_maintenance", "result_source": "external_maintenance_journal",
             "database_checked_by_page": False, "history_limit": 20,
+            "action_origin": operation["action_origin"] if operation else ORIGIN_LABELS["unconfirmed"],
+            "source_facts": operation["source_facts"] if operation else [],
             "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。"}
-    if request.args.get("download") == "diagnostic" and code != 400:
+    if request.args.get("download") == "diagnostic":
         # 与工作台里的「导出维护诊断」同名：维护诊断.json；ASCII 备用名给不认 UTF-8 文件名的浏览器。
         headers = {**_HEADERS, "Content-Disposition": ("attachment; filename=\"maintenance-diagnostic.json\"; "
                                                        "filename*=UTF-8''" + quote(DIAGNOSTIC_FILENAME))}
         return Response(json.dumps(data, ensure_ascii=True, indent=2, allow_nan=False), content_type="application/json", headers=headers)
-    operation = result["operation"] if result and result["kind"] == "file_operation" else None
     if synced_row is None:
         active_operation = None
     elif operation and operation["job_ref"] == synced_row["job_ref"]:
         active_operation = operation
     else:
         active_operation = journal.public(synced_row)
-    return _page(data, active_operation, code)
+    return _page(data, active_operation, 503, history_loaded=True)
 
 
-def _page(data, active_operation, code):
+def _page(data, active_operation, code, *, history_loaded):
     status, result = data["host"], data["result"]
     operation = result["operation"] if result and result["kind"] == "file_operation" else None
     uncertain = (
@@ -183,8 +188,9 @@ def _page(data, active_operation, code):
     templates = Environment(loader=FileSystemLoader(str(root / "templates")), autoescape=select_autoescape(("html",)))
     html = templates.get_template("workbench/recovery.html").render(
         host=status, result=result, operation=operation, error=page_error, history_error=data["history_error"],
+        history_loaded=history_loaded,
         rows=data["recent_records"], reference=data["query"]["reference"], uncertain=uncertain,
-        labels=LABELS, origins=ORIGINS)
+        action_origin=data["action_origin"], source_facts=data["source_facts"])
     # img-src data: 只为页面里内联的图标；维护期间 /static 不可用，所以图标不走外部地址。
     headers = {**_HEADERS, "Content-Security-Policy": ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
                                                        "img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")}

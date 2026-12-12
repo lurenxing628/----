@@ -11,6 +11,7 @@ from core.services.workbench.resource.bulk import WorkbenchResourceBulkService
 from core.services.workbench.resource.files import WorkbenchResourceFileService
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from web.api_responses import json_response, query_success
+from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
 from .operator_machine_permissions import register_operator_machine_routes
@@ -22,8 +23,10 @@ from .resource_action_context import (
     EXPIRED_MESSAGE,
     PREVIEW_SCOPE,
     STALE_REF_MESSAGE,
+    import_issues_response,
     issue_preview,
     json_body,
+    prune_import_preview,
     read_endpoint,
     scope_input,
 )
@@ -59,21 +62,37 @@ def _upload(kind):
     return content, fmt, mode, category
 
 
+def _import_response(kind, preview, as_of):
+    return query_success(issue_preview(kind, preview), unbound_snapshot(as_of), preview.as_dict()["notices"])
+
+
 @read_endpoint
 def resource_import_preview(kind):
     action_kind(kind)
     content, fmt, mode, category = _upload(kind)
     as_of = current_snapshot_time()
     service = WorkbenchResourceFileService(g.db, kind, current_app.logger)
-    preview = service.preview_import(content, file_format=fmt, mode=mode, category=category)
-    data = issue_preview(kind, preview)
-    return query_success(data, unbound_snapshot(as_of), preview.as_dict()["notices"])
+    return _import_response(kind, service.preview_import(content, file_format=fmt, mode=mode, category=category), as_of)
+
+
+@read_endpoint
+def resource_import_prune(kind):
+    action_kind(kind)
+    as_of = current_snapshot_time()
+    service = WorkbenchResourceFileService(g.db, kind, current_app.logger)
+    return _import_response(kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", service.preview_source), as_of)
+
+
+@read_endpoint
+def resource_import_issues(kind):
+    return import_issues_response(PREVIEW_SCOPE, action_kind(kind) + ".import", kind)
 
 
 def _apply(kind, action, preview):
+    now = wall_clock(current_app)()
     if action == "bulk_delete":
-        return WorkbenchResourceBulkService(g.db, kind, current_app.logger).confirm_delete(preview)
-    return WorkbenchResourceFileService(g.db, kind, current_app.logger).confirm_import(preview)
+        return WorkbenchResourceBulkService(g.db, kind, current_app.logger).confirm_delete(preview, now=now)
+    return WorkbenchResourceFileService(g.db, kind, current_app.logger).confirm_import(preview, now=now)
 
 
 @api_endpoint
@@ -102,6 +121,8 @@ def register_resource_action_routes(bp):
     base = "/api/workbench/v1"
     bp.add_url_rule(base + "/entities/<kind>/bulk-preview", view_func=resource_bulk_preview, methods=["POST"])
     bp.add_url_rule(base + "/imports/<kind>/preview", view_func=resource_import_preview, methods=["POST"])
+    bp.add_url_rule(base + "/imports/<kind>/preview-prune", view_func=resource_import_prune, methods=["POST"])
+    bp.add_url_rule(base + "/imports/<kind>/import-errors", view_func=resource_import_issues, methods=["GET"])
     for path, action in (("/entities/<kind>/bulk-confirm", "bulk_delete"), ("/imports/<kind>/confirm", "import")):
         bp.add_url_rule(base + path, endpoint="resource_" + action + "_confirm", view_func=resource_action_confirm,
                         defaults={"action": action}, methods=["POST"])

@@ -57,16 +57,26 @@ class ReadBinding:
         return datetime.fromisoformat(self.as_of)
 
     def require_scope_fields(
-        self, expected: Mapping[str, Any], *, allowed_extra: Optional[Iterable[str]] = None
+        self,
+        expected: Mapping[str, Any],
+        filters: Optional[Mapping[str, Any]],
+        *,
+        allowed_extra: Optional[Iterable[str]] = None,
     ) -> None:
-        """The token names a read of ``expected``: every expected key, one expected to be ``None`` included, is in the
-        saved scope with an equal value, and with ``allowed_extra`` the saved scope holds no other key outside it.
-        Another domain's, kind's or filter's token is stale (409)."""
+        """The token names a read of ``expected`` and ``filters``: every expected key, one expected to be ``None``
+        included, is in the saved scope with an equal value; a read without filters (``filters`` None) binds none, a
+        detail read binds filters holding each of ``filters`` (those its request fixes) with an equal value; and with
+        ``allowed_extra`` the saved scope holds no other key outside it. Another domain's, kind's or filter's token is
+        stale (409)."""
         saved = json.loads(self.scope)
-        if any(key not in saved or saved[key] != value for key, value in expected.items()) or (
-            allowed_extra is not None and not set(saved).difference(expected) <= set(allowed_extra)
-        ):
+        if not _holds(saved, expected) or ("filters" in saved) != (filters is not None) or (
+            filters is not None and not _holds(saved["filters"], filters)
+        ) or (allowed_extra is not None and not set(saved).difference(expected) <= set(allowed_extra)):
             raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+
+def _holds(saved: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    return all(key in saved and saved[key] == value for key, value in expected.items())
 
 
 def current_snapshot_time() -> datetime:
@@ -118,7 +128,7 @@ def precheck_read_facts(
     binding: ReadBinding,
 ) -> None:
     """Verify already-resolved scope fields and fact digest against ``binding`` before expensive scope queries."""
-    binding.require_scope_fields(partial_scope)
+    binding.require_scope_fields(partial_scope, filters=None)
     if binding.fingerprint != facts:
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
@@ -223,6 +233,13 @@ class DeferredReadSnapshot:
         self._pending: Optional[Tuple[Any, Tuple[str, bytes]]] = None
         self._prechecked = False
 
+    def require_scope(self, requested: Mapping[str, Any], *, allowed_extra: Tuple[str, ...] = ()) -> None:
+        """A continuation's early check, once its permanent object is found and before any archive loads: the token
+        names a read of ``requested`` (each key equal) and holds no other key outside ``allowed_extra``, the scope keys
+        only the archive resolves. Another read's token is stale (409); a first read has no token to check."""
+        if self.binding is not None:
+            self.binding.require_scope_fields(requested, filters=None, allowed_extra=allowed_extra)
+
     def precheck(self, partial_scope: Dict[str, Any], fingerprint: Any) -> None:
         """A continuation's early check of the scope fields resolved so far and of the facts (``precheck_read_facts``),
         before the read's expensive queries; ``bind`` then compares only the complete scope."""
@@ -230,17 +247,18 @@ class DeferredReadSnapshot:
             precheck_read_facts(partial_scope, fact_value(fingerprint), self.binding)
             self._prechecked = True
 
-    def bind(self, scope: Any, fingerprint: Any, *, stale_message=messages.STALE) -> None:
-        """Rebind the continuation to ``scope`` and ``fingerprint`` (``stale_message`` when the facts changed), or hold
-        them for the first read's ``issue``."""
+    def bind(self, scope: Any, fingerprint: Any, *, stale_message=messages.STALE) -> Optional[Dict[str, str]]:
+        """Rebind the continuation to ``scope`` and ``fingerprint`` (``stale_message`` when the facts changed) and
+        return its snapshot, or hold them for the first read's ``issue`` (None)."""
         if self.token is not None:
             self.rebound = (
                 rebind_prechecked_scope(scope, self.token, cast(ReadBinding, self.binding))
                 if self._prechecked
                 else rebind_read_snapshot(scope, fingerprint, self.token, binding=self.binding, stale_message=stale_message)
             )
-            return
+            return self.rebound
         self._pending = (scope, fact_value(fingerprint))
+        return None
 
     def export_snapshot(self) -> Dict[str, str]:
         assert self.rebound is not None

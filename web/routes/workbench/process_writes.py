@@ -6,7 +6,6 @@ from flask import current_app, g
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_process_commands import normalize_process_input
-from core.services.process.workflow_state import confirmation_stamp
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.process.mutations import WorkbenchProcessMutationService
 from core.services.workbench.process.projection import project_group
@@ -21,7 +20,7 @@ from .process_action_context import PROCESS_INCOMPLETE, PROCESS_STALE
 from .process_json import process_command_body, read_process_json
 from .process_reads import admit_part_read, part_read
 from .read_context import current_snapshot_time, unbound_snapshot
-from .write_context import admit_write_context, issue_write_context
+from .write_context import admit_write_context, issue_write_context, live_write_context
 
 
 def reviewed_input(action, normalized):
@@ -57,6 +56,8 @@ def process_stage_preview(ref):
                 "write_context": issue_write_context(ref, ["process." + action], binding)}
         if action == "groups_confirm":
             data["changes"] = prepared.auxiliary
+        else:
+            data["created_groups"] = prepared.created_groups
     return query_success(data, unbound_snapshot(now))
 
 
@@ -69,7 +70,13 @@ def process_stage_command(ref, action):
         raise WorkbenchCommandRejected("invalid_input", "这个操作入口不对，工艺资料没有改动。请刷新页面后重试。", 400)
     body = process_command_body("工艺保存", 4 * 1024 * 1024, incomplete=PROCESS_INCOMPLETE, stale=PROCESS_STALE)
     domain = WorkbenchProcessMutationService(g.db)
-    normalized = normalize_process_input(action, body["input"])
+    admitted_ticket = (
+        live_write_context(body["write_token"], ref, "process.route_confirm")
+        if action == "route_confirm"
+        else None
+    )
+    admitted_route = None if admitted_ticket is None else admitted_ticket.binding.admitted_payload
+    normalized = normalize_process_input(action, body["input"], admitted_route=admitted_route)
     reader = WorkbenchProcessQueryService(g.db, current_app.logger, part_ref=ref)
 
     def guard(ticket):
@@ -89,9 +96,13 @@ def process_stage_command(ref, action):
         action="process." + action,
         context_ref=ref,
         normalized_input=normalized,
-        admit_ticket=lambda: admit_write_context(body["write_token"], ref, "process." + action),
+        admit_ticket=(
+            (lambda: admitted_ticket)
+            if admitted_ticket is not None
+            else (lambda: admit_write_context(body["write_token"], ref, "process." + action))
+        ),
         guard=guard,
-        mutate=lambda prepared: domain.apply_prepared(prepared, confirmed_at=confirmation_stamp(wall_clock(current_app)())),
+        mutate=lambda prepared: domain.apply_prepared(prepared, now=wall_clock(current_app)()),
     )
     return json_response(outcome)
 

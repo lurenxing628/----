@@ -1,20 +1,17 @@
-"""Owned, read-only candidate computation outside the frozen Windows HTTP GIL.
+"""Connection-free candidate computation outside the frozen Windows HTTP GIL.
 
-The parent's WorkbenchRunWorker alone owns admission, the scheduling lock, final
-freshness checks and result persistence. A failed child is never recomputed here.
+The parent's WorkbenchRunWorker alone owns admission, the scheduling lock and result
+persistence. Only the admitted run row and decision baseline cross to the child;
+a failed child is never recomputed here.
 """
 
 import logging
 import multiprocessing
 import os
-import tempfile
 import threading
-from pathlib import Path
 
 from core.errors import AppError, ErrorCode
-from core.infrastructure.snapshot_connection import backup_to_file, open_readonly_immutable
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_run_compute import CandidateRunInputError
 from web.error_boundary import user_visible_app_error_message
 
 _LOGGER = logging.getLogger(__name__)
@@ -33,40 +30,33 @@ def _parent_watchdog(control):
 def _error_message(exc):
     if isinstance(exc, WorkbenchCommandRejected):
         return ("rejected", exc.code, str(exc), exc.status)
-    if isinstance(exc, CandidateRunInputError):
-        return ("input", exc.reason, str(exc), exc.issues)
     if isinstance(exc, AppError):
-        # Strings only cross (details may not pickle): the user-visible text, plus the
-        # original type and text that the parent records as diagnostic, as in thread mode.
-        from core.services.workbench.facts.run_history_projection import hold_failure_message
-
-        message = hold_failure_message(exc) or user_visible_app_error_message(exc)
-        return ("app", exc.code.value, message, type(exc).__name__, str(exc))
+        return ("app", exc.code.value, user_visible_app_error_message(exc), type(exc).__name__, str(exc))
     return ("failed", type(exc).__name__, str(exc))
 
 
 def _raise_remote(error):
     if error[0] == "rejected":
         raise WorkbenchCommandRejected(error[1], error[2], error[3])
-    if error[0] == "input":
-        raise CandidateRunInputError(error[1], error[2], issues=error[3])
     if error[0] == "app":
         from core.services.workbench.run.worker import CHILD_EXCEPTION
 
-        raise AppError(ErrorCode(error[1]), error[2],
-                       internal_details={CHILD_EXCEPTION: {"exception_type": error[3], "message": error[4]}})
+        raise AppError(
+            ErrorCode(error[1]),
+            error[2],
+            internal_details={CHILD_EXCEPTION: {"exception_type": error[3], "message": error[4]}},
+        )
     raise RuntimeError("Candidate child failed: " + error[1] + ": " + error[2])
 
 
-def _compute_child(snapshot_path, row, sender, control):
+def _compute_child(row, decision_baseline, sender, control):
     threading.Thread(target=_parent_watchdog, args=(control,), daemon=True).start()
     try:
-        from core.services.workbench.run.worker import compute_owned_snapshot
+        from core.services.workbench.run.worker import compute_archived_run
 
-        # Only this owned, consistent copy enters the child. The production path,
-        # host runtime locks, the parent's writable connection and its clock are not passed.
-        with open_readonly_immutable(snapshot_path) as snapshot:
-            result = compute_owned_snapshot(snapshot, row)
+        # Only the admitted run row and its decision baseline cross to the child.
+        # No business database path, connection, runtime locks or clock enter here.
+        result = compute_archived_run(row, decision_baseline)
         sender.send(("result", result))
     except Exception as exc:
         sender.send(("error", _error_message(exc)))
@@ -94,34 +84,31 @@ def _receive(process, receiver):
         return message[1]
 
 
-def run_compute_in_process(source, row):
-    if source.in_transaction:
-        raise RuntimeError("Candidate process snapshot requires no active transaction")
-    # TemporaryDirectory owns this fresh directory; nothing supplied by HTTP is
-    # used as a path. Cleanup occurs after the child has released all file handles.
-    with tempfile.TemporaryDirectory(prefix="aps-run-compute-") as temporary:
-        path = str(Path(temporary) / "snapshot.db")
-        backup_to_file(source, path)
-        context = multiprocessing.get_context("spawn")
-        receiver, sender = context.Pipe(duplex=False)
-        child_control, parent_control = context.Pipe(duplex=False)
-        process = context.Process(target=_compute_child,
-            args=(path, row, sender, child_control), name="aps-candidate-compute", daemon=True)
-        try:
-            process.start()
-            _LOGGER.info("Candidate read-only computation started: run_ref=%s child_pid=%s", row["run_ref"], process.pid)
-            sender.close()
-            child_control.close()
-            return _receive(process, receiver)
-        finally:
-            parent_control.close()
-            sender.close()
-            child_control.close()
-            receiver.close()
-            if process.pid is not None:
-                if process.is_alive():
-                    # Only this invocation's disposable, read-only child can be
-                    # terminated; the parent records failure, never a result.
-                    process.terminate()
-                    process.join()
-                process.close()
+def run_compute_in_process(row, decision_baseline):
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    child_control, parent_control = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_compute_child,
+        args=(row, decision_baseline, sender, child_control),
+        name="aps-candidate-compute",
+        daemon=True,
+    )
+    try:
+        process.start()
+        _LOGGER.info("Candidate read-only computation started: run_ref=%s child_pid=%s", row["run_ref"], process.pid)
+        sender.close()
+        child_control.close()
+        return _receive(process, receiver)
+    finally:
+        parent_control.close()
+        sender.close()
+        child_control.close()
+        receiver.close()
+        if process.pid is not None:
+            if process.is_alive():
+                # Only this invocation's disposable, read-only child can be
+                # terminated; the parent records failure, never a result.
+                process.terminate()
+                process.join()
+            process.close()

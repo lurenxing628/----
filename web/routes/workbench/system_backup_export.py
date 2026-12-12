@@ -3,16 +3,21 @@
 import os
 from urllib.parse import quote
 
-from flask import Response, current_app, request
+from flask import Response, current_app
 
 from core.infrastructure.backup import backup_file_io_lock
 from core.infrastructure.safe_files import open_fixed_file_for_read_binary_with_stat
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.workbench import messages
 from core.services.workbench.facts.system_reads import backup_file_signature
 
-from .system_context import journal, read_journal, resolve_context, system_endpoint
-from .system_reads import collection
+from .system_context import (
+    admit_system_token,
+    confirm_system_context,
+    journal,
+    read_journal,
+    system_endpoint,
+)
+from .system_reads import admit_collection_request, collection
 
 
 def _selected_filename(selected, rows):
@@ -45,13 +50,15 @@ def _selected_bytes(selected, rows):
 
 @system_endpoint
 def system_backup_export(backup_ref):
-    if not request.args.get("snapshot_ref"):
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+    admitted = admit_collection_request("backups", require_snapshot=True)
+    backup_ticket = admit_system_token("backup", backup_ref)
     event_journal = journal()
     records = read_journal(event_journal.collection, purpose="read")
     database = event_journal.database_scope_of(records)
-    selected = resolve_context("backup", backup_ref, database=database)
-    rows, _sources, _query, _snapshot = collection("backups", event_journal=event_journal, journal_records=records)
+    selected = confirm_system_context(backup_ticket, database=database)
+    rows, _sources, _query, _snapshot = collection(
+        "backups", admitted=admitted, event_journal=event_journal, journal_records=records
+    )
     data, name = _selected_bytes(selected, rows)
     response = Response(data, content_type="application/vnd.sqlite3")
     response.headers["Content-Disposition"] = "attachment; filename=aps-backup.db; filename*=UTF-8''" + quote(name, safe="")

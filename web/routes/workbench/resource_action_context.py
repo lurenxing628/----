@@ -3,13 +3,17 @@
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
+from typing import cast
 
 from core.errors import ValidationError
 from core.models.workbench_action_values import UPSERT_IMPORT_MODES
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import public_action_row, resource_scope_request, wire_resource_scope
-from core.models.workbench_resource_file import INSTRUCTIONS, public_columns
+from core.models.workbench_resource_file import instructions_for, public_columns
+from core.models.workbench_resource_file_source import PreparedImportSource
+from core.models.workbench_table_catalog import table_descriptor
 from core.models.workbench_table_descriptor import FILE_FORMATS
+from core.services.workbench.facts.file_issues_csv import ImportIssue, import_issues_csv
 from core.shared.key_sets import keys_conform
 from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token
 
@@ -123,9 +127,10 @@ def issue_preview(kind, preview):
               "can_confirm": not rejected, "write_context": context, "columns": public_columns(kind)}
     if action.endswith(".import"):
         result.update({key: body["request"][key] for key in ("actual_source_ref", "format", "mode")})
-        result["instructions"] = INSTRUCTIONS[kind]
+        category = body["request"]["category"] if kind == "op_type" else None
+        result["instructions"] = instructions_for(kind, category)
         if kind == "op_type":
-            result["category"] = body["request"]["category"]
+            result["category"] = category
     else:
         result["scope"] = body["request"]["scope"]
     return result
@@ -191,3 +196,87 @@ def file_response(download):
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)
     return response
+
+
+ROW_NOT_IMPORTED = "这一行没有导入"
+_ISSUES_QUERY = "下载条件不完整或有多余项，问题清单没有下载。请重新预检后再点「下载问题清单」。"
+_ISSUES_EXPIRED = "预检结果已过期，问题清单没有下载。"
+_PRUNE_EXPIRED = "预检结果已过期，报错行没有剔除，数据没有改动。请点「更换文件」重新选择文件后预检。"
+_PRUNE_EMPTY = "去掉报错的行以后没有可保留的有效行，数据没有改动。请改好文件后点「更换文件」重新选择。"
+
+
+def issues_query_ref():
+    """问题清单下载的查询串：恰好一个 ``preview_ref``。"""
+    arguments = single_value_arguments({"preview_ref"}, required={"preview_ref"}, message=_ISSUES_QUERY)
+    return opaque_ref(arguments["preview_ref"], STALE_REF_MESSAGE)
+
+
+def _retained_import(namespace, operation, ref, expired_message):
+    """这张表一份还在有效期内的导入预检。同一保存区还放着别的表和批量删除的预检，编号属于别的操作同样按过期拒绝。"""
+    try:
+        preview = resolve_public_token(namespace, ref, message=expired_message, field="preview_ref")
+    except ValidationError as exc:
+        raise WorkbenchCommandRejected("snapshot_stale", expired_message) from exc
+    if preview.as_dict()["operation"] != operation:
+        raise WorkbenchCommandRejected("snapshot_stale", expired_message)
+    return preview
+
+
+_DIAGNOSTIC_SEVERITY = {"error": "错误", "warning": "警告"}
+
+
+def _iter_import_issues(rows, labels, *, include_route_diagnostics: bool):
+    """逐条产出问题项供 CSV 编码器单遍消费：路线无效行从 route_summary.diagnostics 输出工序号、严重度与说明，与页面同源。"""
+    for row in rows:
+        for error in row["errors"]:
+            column = labels.get(error["field"])
+            if include_route_diagnostics and error["code"] == "route_invalid":
+                for diagnostic in row["route_summary"]["diagnostics"]:
+                    yield ImportIssue(
+                        row["row"],
+                        row["business_code"],
+                        ROW_NOT_IMPORTED,
+                        diagnostic["message"],
+                        ((column, diagnostic.get("sequence"), _DIAGNOSTIC_SEVERITY[diagnostic["severity"]]),),
+                    )
+            elif include_route_diagnostics:
+                yield ImportIssue(
+                    row["row"],
+                    row["business_code"],
+                    ROW_NOT_IMPORTED,
+                    error["message"],
+                    ((column, None, _DIAGNOSTIC_SEVERITY["error"]),),
+                )
+            else:
+                yield ImportIssue(row["row"], row["business_code"], ROW_NOT_IMPORTED, error["message"], ((column,),))
+
+
+def import_issues_response(namespace, operation, table_id):
+    """``GET …/import-errors?preview_ref=``：10 张保留预检表共用的问题清单下载。
+
+    每个行错误写一行，定位列“出错的列”写那一列在文件里的表头；不落在某一列上的问题这一格留空（与预检表格里
+    显示“数据”同一口径）。工艺路线表另带“工序号、严重度”两列，路线无效行直接从 ``route_summary.diagnostics``
+    输出逐条诊断。没有问题项时文件只有表头，界面只在这份预检有问题项时给下载。"""
+    preview = _retained_import(namespace, operation, issues_query_ref(), _ISSUES_EXPIRED)
+    descriptor = table_descriptor(table_id)
+    labels = {column["key"]: column["label"] for column in descriptor["columns"]}
+    is_route = table_id == "route"
+    locators = ("出错的列", "工序号", "严重度") if is_route else ("出错的列",)
+    issues = _iter_import_issues(preview.as_dict()["rows"], labels, include_route_diagnostics=is_route)
+    return file_response(import_issues_csv(descriptor["file_stem"], issues, locators=locators))
+
+
+def prune_import_preview(namespace, operation, rerun):
+    """``POST …/preview-prune {preview_ref}``：8 张独立主数据表共用的剔错重检，返回 ``rerun`` 重跑出的新预检。
+
+    取这份还在有效期内的导入预检（过期 409），去掉全部带报错的原行（行号保留文件里的原值），用剩下的行按同一份
+    保留源完整重跑这张表的预检：同码整组冲突、整文件的日期跨度、供应商至少一家可用都按新来源与库里现状重核。
+    没有报错行时就是按保留源原样重跑——剔过之后的「重新预检」走这里，不再上传原文件。剩 0 行拒绝（422）。"""
+    preview = _retained_import(namespace, operation, opaque_ref(json_body({"preview_ref"})["preview_ref"], STALE_REF_MESSAGE),
+                               _PRUNE_EXPIRED)
+    # 保留的导入预检都带着读文件时交出的保留源。
+    source = cast(PreparedImportSource, preview.source)
+    kept = source.without_rows({row["row"] for row in preview.as_dict()["rows"] if row["errors"]})
+    if not kept.parsed()[0]:
+        raise WorkbenchCommandRejected("invalid_input", _PRUNE_EMPTY, 422)
+    return rerun(kept)

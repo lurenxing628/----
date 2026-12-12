@@ -9,6 +9,7 @@ from .calibration_adoption import register_calibration_adoption_routes
 from .dashboard import register_dashboard_routes
 from .decision_history import register_decision_history_routes
 from .execution import register_execution_routes
+from .field_progress import register_field_progress_routes
 from .master_overview import register_master_overview_routes
 from .material_actions import register_material_action_routes
 from .materials import register_material_routes
@@ -56,6 +57,7 @@ register_process_table_routes(bp)
 register_process_file_routes(bp)
 register_plan_read_routes(bp)
 register_execution_routes(bp)
+register_field_progress_routes(bp)
 register_actual_gantt_routes(bp)
 register_preflight_routes(bp)
 register_scheduling_job_routes(bp)

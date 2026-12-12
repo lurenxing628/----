@@ -33,6 +33,7 @@ from core.services.workbench.run.decision_queries import (
     normalize_filters,
     parse_page,
     read_decision_details,
+    snapshot_detail_filters,
 )
 from core.services.workbench.run.decision_resource_workspace import (
     parse_resource_workspace_query,
@@ -45,7 +46,12 @@ from core.services.workbench.run.decision_resources import (
     parse_heatmap_size,
     read_resource_details,
 )
-from core.services.workbench.run.decision_session import read_run_version
+from core.services.workbench.run.decision_session import (
+    known_decision_fields,
+    known_process_filters,
+    known_resource_filters,
+    read_run_version,
+)
 from core.services.workbench.run.decision_source import AdmittedDecisionQuery, admit_decision_query
 from core.services.workbench.run.decision_workspace import read_reference_workspace
 from web.api_responses import (
@@ -69,12 +75,11 @@ from .read_context import (
     rebind_read_facts_text,
     rebind_read_snapshot,
     resolve_read_snapshot,
-    snapshot_binder,
 )
 from .request_json import single_value_arguments
 
 _QUERY = ("comparison_mode", "reference_candidate_ref", "selected_candidate_ref", "range_start", "range_end", "resource_view")
-_FILTERS = ("batch_ref", "resource_ref", "change_kind", "sort", "order", "delivery_filter", "selected_batch_ref")
+_FILTERS = ("batch_ref", "resource_ref", "change_kind", "sort", "order", "delivery_filter", "color_tier", "selected_batch_ref")
 _RESOURCE_PERIOD_FILTERS = ("grain", "pressure_threshold", "display_start", "display_end", "bucket_start", "bucket_end")
 
 
@@ -113,20 +118,23 @@ def _response_bytes(data_bytes: bytes, snapshot):
 def _base_query_key(
     base: Mapping[str, str],
     *,
-    default_comparison_mode: str = "candidates",
-    defaults: Optional[Tuple[Optional[str], str, str]] = None,
+    default_comparison_mode: Optional[str] = None,
+    defaults: Optional[Tuple[Optional[str], ...]] = None,
 ) -> Tuple[Optional[str], ...]:
-    comparison_mode = base.get("comparison_mode", default_comparison_mode)
+    raw_mode = base.get("comparison_mode", default_comparison_mode)
     reference_ref = base.get("reference_candidate_ref")
     selected_ref = base.get("selected_candidate_ref")
     range_start = base.get("range_start")
     range_end = base.get("range_end")
+    comparison_mode: Optional[str] = "candidates" if raw_mode is None and reference_ref is not None else raw_mode
     if defaults is not None:
-        default_selected, default_start, default_end = defaults
+        default_mode, default_selected, default_candidates_ref, default_start, default_end = defaults
+        if comparison_mode is None:
+            comparison_mode = default_mode
         if selected_ref is None:
             selected_ref = default_selected
         if comparison_mode == "candidates" and reference_ref is None:
-            reference_ref = default_selected
+            reference_ref = default_candidates_ref
         if range_start is None and range_end is None:
             range_start, range_end = default_start, default_end
     return (
@@ -144,22 +152,38 @@ def _extract_run_defaults(
     scope: Mapping[str, Any],
     data: Mapping[str, Any],
     *,
-    default_comparison_mode: str = "candidates",
-) -> Optional[Tuple[Optional[str], str, str]]:
+    default_comparison_mode: Optional[str] = None,
+) -> Optional[Tuple[Optional[str], ...]]:
     if base_query.get("range_start") is not None or base_query.get("range_end") is not None:
         return None
     if "selection_basis" in data:
-        default_selected = data["selection_basis"]["selected_candidate_ref"]
-    elif base_query.get("selected_candidate_ref") is None:
-        default_selected = scope["selected_candidate_ref"]
-    elif (
-        base_query.get("comparison_mode", default_comparison_mode) == "candidates"
+        basis = data["selection_basis"]
+        default_selected = basis["selected_candidate_ref"]
+        strategy_cards = basis["strategy_cards"]
+        if strategy_cards is not None:
+            default_comparison = strategy_cards["default_comparison"]
+            default_mode = default_comparison["comparison_mode"]
+            default_candidates_ref = (
+                default_comparison["reference_candidate_ref"]
+                if default_comparison["reference_candidate_ref"] is not None
+                else default_selected
+            )
+        else:
+            default_mode = "candidates"
+            default_candidates_ref = default_selected
+        return (default_mode, default_selected, default_candidates_ref, scope["range_start"], scope["range_end"])
+    if (
+        base_query.get("comparison_mode", default_comparison_mode) is None
+        and base_query.get("selected_candidate_ref") is None
         and base_query.get("reference_candidate_ref") is None
     ):
-        default_selected = scope["reference"]["candidate_ref"]
-    else:
-        return None
-    return (default_selected, scope["range_start"], scope["range_end"])
+        default_mode = scope["comparison_mode"]
+        default_selected = scope["selected_candidate_ref"]
+        default_candidates_ref = (
+            scope["reference"]["candidate_ref"] if default_mode == "candidates" else default_selected
+        )
+        return (default_mode, default_selected, default_candidates_ref, scope["range_start"], scope["range_end"])
+    return None
 
 
 def _decision_cache_key(
@@ -174,7 +198,7 @@ def _decision_cache_key(
 def _admit_base_query(
     base_query: Mapping[str, str],
     *,
-    default_comparison_mode: str = "candidates",
+    default_comparison_mode: Optional[str] = None,
 ) -> AdmittedDecisionQuery:
     return admit_decision_query(
         comparison_mode=base_query.get("comparison_mode", default_comparison_mode),
@@ -194,15 +218,16 @@ def _cached_decision_read(
     token: Optional[str],
     run_reader: Callable[..., Tuple[Any, Any]],
     parse_extra: Optional[Callable[[AdmittedDecisionQuery], Tuple[Hashable, Any]]] = None,
-    default_comparison_mode: str = "candidates",
+    known_view: Callable[[AdmittedDecisionQuery, Any], Tuple[Dict[str, Any], Optional[Mapping[str, Any]]]],
+    default_comparison_mode: Optional[str] = None,
 ):
     admitted_query = _admit_base_query(base_query, default_comparison_mode=default_comparison_mode)
     extra_key, parsed = (None, None) if parse_extra is None else parse_extra(admitted_query)
-    if token is not None:
-        as_of_text, binding = "", resolve_read_snapshot(token)
-    else:
-        as_of_text, binding = current_snapshot_time().isoformat(timespec="seconds"), None
+    binding = None if token is None else resolve_read_snapshot(token)
+    as_of_text = "" if token is not None else current_snapshot_time().isoformat(timespec="seconds")
     probe_version, is_terminal = read_run_version(g.db, run_ref)
+    if binding is not None and probe_version is not None:
+        binding.require_scope_fields(*known_view(admitted_query, parsed))
     if not is_terminal:
         bound_nonterminal: List[Tuple[Any, Any]] = []
 
@@ -213,11 +238,7 @@ def _cached_decision_read(
             return None
 
         with PLAN_READ_SLOTS.slot():
-            data, snapshot = (
-                run_reader(binder, admitted_query)
-                if parse_extra is None
-                else run_reader(binder, admitted_query, parsed)
-            )
+            data, snapshot = run_reader(binder, admitted_query, parsed)
         return query_success_issued_bytes(
             encode_json_bytes(data),
             snapshot=snapshot,
@@ -252,7 +273,7 @@ def _cached_decision_read(
     def compute(
         _ctx: Any,
         publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], None],
-    ) -> Tuple[Any, str, Tuple[str, bytes], Optional[Tuple[Optional[str], str, str]]]:
+    ) -> Tuple[Any, str, Tuple[str, bytes], Optional[Tuple[Optional[str], ...]]]:
         nonlocal admitted
         captured: List[Tuple[Dict[str, Any], str, Tuple[str, bytes]]] = []
 
@@ -272,11 +293,7 @@ def _cached_decision_read(
             captured.append((scope, scope_text, state_fp))
             return snapshot
 
-        data, _ = (
-            run_reader(capture, admitted_query)
-            if parse_extra is None
-            else run_reader(capture, admitted_query, parsed)
-        )
+        data, _ = run_reader(capture, admitted_query, parsed)
         scope, scope_text, state_fp = captured[0]
         observed_defaults = _extract_run_defaults(
             base_query, scope, data, default_comparison_mode=default_comparison_mode
@@ -284,7 +301,7 @@ def _cached_decision_read(
         return data, scope_text, state_fp, observed_defaults
 
     def encode(
-        raw: Tuple[Any, str, Tuple[str, bytes], Optional[Tuple[Optional[str], str, str]]],
+        raw: Tuple[Any, str, Tuple[str, bytes], Optional[Tuple[Optional[str], ...]]],
     ) -> CachedValue[_CachedDecisionEntry]:
         data, scope_text, state_fp, observed_defaults = raw
         data_bytes = encode_json_bytes(data)
@@ -354,7 +371,8 @@ def _read(run_ref: str, projection_id: str, reader):
         run_ref,
         query,
         token=token,
-        run_reader=lambda binder, admitted_query: reader(
+        known_view=lambda query, _parsed: (known_decision_fields("run-decision", run_ref, query), None),
+        run_reader=lambda binder, admitted_query, _parsed: reader(
             g.db, run_ref, bind_snapshot=binder, admitted_query=admitted_query
         ),
     )
@@ -380,6 +398,10 @@ def _detail(run_ref: str, section: str):
         base,
         token=token,
         parse_extra=parse_extra,
+        known_view=lambda query, parsed: (
+            known_decision_fields("run-decision", run_ref, query),
+            snapshot_detail_filters(parsed[0]),
+        ),
         run_reader=lambda binder, admitted_query, parsed: read_decision_details(
             g.db,
             run_ref,
@@ -424,6 +446,7 @@ def run_decision_completion_batches(run_ref):
         base,
         token=token,
         parse_extra=parse_extra,
+        known_view=lambda query, parsed: (known_decision_fields("run-decision", run_ref, query), parsed[0]),
         run_reader=lambda binder, admitted_query, parsed: read_completion_batches(
             g.db,
             run_ref,
@@ -457,6 +480,7 @@ def run_decision_process(run_ref):
         base,
         token=token,
         parse_extra=parse_extra,
+        known_view=lambda query, parsed: (known_decision_fields("run-decision", run_ref, query), known_process_filters(parsed[0])),
         run_reader=lambda binder, admitted_query, parsed: read_process_details(
             g.db,
             run_ref,
@@ -491,6 +515,7 @@ def _preparation_detail(run_ref: str, section: str):
         base,
         token=token,
         parse_extra=parse_extra,
+        known_view=lambda query, parsed: (known_decision_fields("run-decision", run_ref, query), parsed[0]),
         run_reader=lambda binder, admitted_query, parsed: read_preparation_details(
             g.db,
             run_ref,
@@ -556,6 +581,7 @@ def _resource_detail(run_ref: str, section: str):
         base,
         token=token,
         parse_extra=parse_extra,
+        known_view=lambda query, parsed: (known_decision_fields("run-decision", run_ref, query), known_resource_filters(parsed[0].filters)),
         run_reader=lambda binder, admitted_query, parsed: read_resource_details(
             g.db,
             run_ref,
@@ -602,6 +628,7 @@ def run_decision_reference_workspace(run_ref):
         token=token,
         parse_extra=parse_extra,
         default_comparison_mode="admission_official",
+        known_view=lambda query, batch_ref: ({**known_decision_fields("run-decision-reference", run_ref, query), "batch_ref": batch_ref}, None),
         run_reader=lambda binder, admitted_query, batch_ref: read_reference_workspace(
             g.db,
             run_ref,
@@ -622,12 +649,13 @@ def run_decision_summary(run_ref):
     return _read(run_ref, "summary", read_run_decision_summary)
 
 
-def _resource_workspace_binder(summary_token, captured_scopes: List[Tuple[str, Optional[str], Tuple[str, bytes]]]):
-    """Rebind provided tokens immediately; defer fresh token issuance until response byte checks pass."""
+def _resource_workspace_binder(summary_token, summary_binding, captured_scopes: List[Tuple[str, Optional[str], Tuple[str, bytes]]]):
+    """Rebind provided tokens immediately (the summary token from its binding resolved once at the request entry);
+    defer fresh token issuance until response byte checks pass."""
     def bind(scope, state, resource):
         summary_scope_text = content_text(scope)
         state_fp = fact_value(state)
-        snapshot = rebind_read_facts_text(summary_scope_text, state_fp, summary_token) if summary_token is not None else None
+        snapshot = rebind_read_facts_text(summary_scope_text, state_fp, summary_token, binding=summary_binding) if summary_token is not None else None
         resource_snapshot, error = None, None
         resource_scope_text = None
         if resource is not None:
@@ -805,6 +833,9 @@ def run_decision_resource_workspace(run_ref):
     admitted_summary_query = _admit_base_query(summary_query)
     saved_view, parsed_filters = parse_resource_workspace_query(resource_query_no_token)
     probe_version, is_terminal = read_run_version(g.db, run_ref)
+    summary_binding = None if summary_token is None or probe_version is None else resolve_read_snapshot(summary_token)
+    if summary_binding is not None:
+        summary_binding.require_scope_fields(known_decision_fields("run-decision", run_ref, admitted_summary_query), filters=None)
     if not is_terminal:
         captured_nonterminal: List[Tuple[str, Optional[str], Tuple[str, bytes]]] = []
         with PLAN_READ_SLOTS.slot():
@@ -815,7 +846,7 @@ def run_decision_resource_workspace(run_ref):
                 admitted_filters=parsed_filters,
                 admitted_query=admitted_summary_query,
                 resource_token=resource_token,
-                bind_snapshot=_resource_workspace_binder(summary_token, captured_nonterminal),
+                bind_snapshot=_resource_workspace_binder(summary_token, summary_binding, captured_nonterminal),
             )
         prefix_bytes, mid_bytes, suffix_bytes = _encode_resource_workspace_template(data)
         eq_prefix_bytes, eq_suffix_bytes = _encode_effective_query_slices(effective)
@@ -842,7 +873,7 @@ def run_decision_resource_workspace(run_ref):
 
     def _load_entry(
         probe_key: Tuple[Any, ...],
-        defaults: Optional[Tuple[Optional[str], str, str]],
+        defaults: Optional[Tuple[Optional[str], ...]],
     ) -> Tuple[
         _CachedResourceWorkspaceEntry,
         Optional[Tuple[Tuple[str, Tuple[str, bytes]], Dict[str, Any]]],
@@ -857,7 +888,7 @@ def run_decision_resource_workspace(run_ref):
             def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> None:
                 nonlocal admitted_summary
                 fact_scope_text, fact_fp = binding_fact
-                admitted_summary = (binding_fact, rebind_read_facts_text(fact_scope_text, fact_fp, req_summary_token))
+                admitted_summary = (binding_fact, rebind_read_facts_text(fact_scope_text, fact_fp, req_summary_token, binding=summary_binding))
 
             admit_binding = _admit_binding
 
@@ -874,7 +905,7 @@ def run_decision_resource_workspace(run_ref):
             Tuple[str, bytes],
             bool,
             bool,
-            Optional[Tuple[Optional[str], str, str]],
+            Optional[Tuple[Optional[str], ...]],
         ]:
             nonlocal admitted_summary, admitted_resource
             captured: List[Tuple[str, Optional[str], Tuple[str, bytes]]] = []
@@ -889,7 +920,7 @@ def run_decision_resource_workspace(run_ref):
                 summary_snapshot = None
                 if summary_token is not None:
                     try:
-                        summary_snapshot = rebind_read_facts_text(summary_scope_text, state_fp, summary_token)
+                        summary_snapshot = rebind_read_facts_text(summary_scope_text, state_fp, summary_token, binding=summary_binding)
                     except WorkbenchCommandRejected as exc:
                         raise PrivateRequestAbort(exc, binding_fact=binding_fact) from None
                     admitted_summary = (binding_fact, summary_snapshot)
@@ -921,19 +952,8 @@ def run_decision_resource_workspace(run_ref):
             )
             summary_scope_text, resource_scope_text, state_fp = captured[0]
             observed_defaults = _extract_run_defaults(summary_query, summary["scope"], summary)
-            if inner_stale:
-                return (
-                    summary,
-                    None,
-                    effective,
-                    None,
-                    summary_scope_text,
-                    resource_scope_text,
-                    state_fp,
-                    dropped_token,
-                    False,
-                    observed_defaults,
-                )
+            if inner_stale:  # 资源票过期时资源子区不算已读，交给外层按其自身错误重报。
+                resource_data, resource_error = None, None
             return (
                 summary,
                 resource_data,
@@ -943,7 +963,7 @@ def run_decision_resource_workspace(run_ref):
                 resource_scope_text,
                 state_fp,
                 dropped_token,
-                True,
+                not inner_stale,
                 observed_defaults,
             )
 
@@ -958,7 +978,7 @@ def run_decision_resource_workspace(run_ref):
                 Tuple[str, bytes],
                 bool,
                 bool,
-                Optional[Tuple[Optional[str], str, str]],
+                Optional[Tuple[Optional[str], ...]],
             ],
         ) -> CachedValue[_CachedResourceWorkspaceEntry]:
             (
@@ -1062,7 +1082,7 @@ def run_decision_resource_workspace(run_ref):
             if admitted_summary is not None and admitted_summary[0] == summary_fact:
                 snapshot = admitted_summary[1]
             else:
-                snapshot = rebind_read_facts_text(entry.summary_scope_text, entry.state_fingerprint, summary_token)
+                snapshot = rebind_read_facts_text(entry.summary_scope_text, entry.state_fingerprint, summary_token, binding=summary_binding)
         else:
             snapshot = None
 
@@ -1116,8 +1136,10 @@ def run_decision_export(run_ref):
         raise WorkbenchCommandRejected("invalid_input", "CSV 可导出单个页签，XLSX 可导出页签或全部比较表。", 422)
     if not token:
         raise WorkbenchCommandRejected("invalid_input", "请刷新方案比较后导出当前资料。", 422)
+    binding = resolve_read_snapshot(token)
     with PLAN_READ_SLOTS.slot():
-        data, snapshot = read_decision_export(g.db, run_ref, section, bind_snapshot=snapshot_binder(token), fmt=fmt, **values)
+        data, snapshot = read_decision_export(g.db, run_ref, section, require_scope=binding.require_scope_fields, fmt=fmt,
+            bind_snapshot=lambda scope, state: rebind_read_snapshot(scope, state, token, binding=binding), **values)
     download = (write_decision_xlsx(write_run_decision_export, data, snapshot, section) if fmt == "xlsx" else
                 write_run_decision_export(data, snapshot, fmt, section))
     response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,

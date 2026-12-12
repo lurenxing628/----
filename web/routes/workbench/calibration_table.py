@@ -75,7 +75,7 @@ def calibration_facets(column, selection=False):
         # 读事务已释放：样本评估和列筛选计数只在内存里用已读出的事实做，仍占着读额度。
         cell_cache = {}
         facts = evaluate_calibration(read, as_of=effective_as_of)
-        rows = filtered_suggestions(facts["rows"], query, cell_cache=cell_cache, sort=False)
+        rows = filtered_suggestions(facts["rows"], query, cell_cache=cell_cache)
         data = facet_data(rows, column, search, number, size, selection=selection, cell_cache=cell_cache)
         if binding is None:
             snapshot = issue_read_facts(bound, fact_value(content), as_of=effective_as_of)

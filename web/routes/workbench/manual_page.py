@@ -288,6 +288,8 @@ def config_manual_download():
             as_attachment=True,
             download_name="系统使用说明.md",
             mimetype="text/markdown; charset=utf-8",
+            # 说明书随包更新：不套静态资源的 12 小时缓存，每次按 ETag / 修改时间向本机核对。
+            max_age=0,
         )
     except Exception:
         current_app.logger.exception("下载系统使用说明失败")

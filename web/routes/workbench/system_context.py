@@ -12,16 +12,16 @@ from werkzeug.exceptions import HTTPException
 from core.errors import ValidationError
 from core.infrastructure.maintenance_lock import MaintenanceWindowError
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_system import MaintenanceAdmissionRejected
 from core.services.workbench import messages
 from core.services.workbench.facts.system_journal import (
     JOURNAL_UNREADABLE_ADMISSION,
     JOURNAL_UNREADABLE_READ,
-    JOURNAL_UNREADABLE_RESULT,
     SystemMaintenanceJournal,
 )
 from web.api_responses import failure, maintenance_detection_failure, query_success
 from web.public_token_registry import issue_public_token, resolve_public_token
-from web.runtime_host import restore_host
+from web.runtime_host import MAINTENANCE_ADMISSION_HEADER, MAINTENANCE_ADMISSION_REJECTED, restore_host
 
 from .api_responses import rejection_failure
 from .read_context import fact_value, unbound_snapshot
@@ -29,7 +29,6 @@ from .read_context import fact_value, unbound_snapshot
 SCOPE = "workbench-system-maintenance-v1"
 _JOURNAL_UNREADABLE: Dict[str, str] = {
     "read": JOURNAL_UNREADABLE_READ,  # lists, downloads and the token scope
-    "result": JOURNAL_UNREADABLE_RESULT,  # reading one job result
     "admission": JOURNAL_UNREADABLE_ADMISSION,  # new maintenance
 }
 _Read = TypeVar("_Read")
@@ -42,11 +41,14 @@ def system_endpoint(function):
             response = current_app.make_response(function(*args, **kwargs))
         except WorkbenchCommandRejected as exc:
             response = rejection_failure(exc)
+            if isinstance(exc, MaintenanceAdmissionRejected):
+                response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
         except MaintenanceWindowError as exc:
             if exc.code == "lock_state_unavailable":
                 response = maintenance_detection_failure(current_app.logger, exc)
             else:
                 response = failure(exc.code, exc.message, 503)
+                response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
         except HTTPException as exc:
             response = failure("invalid_input", "提交的内容格式不正确，还没有保存。请刷新页面后重新填写。", exc.code or 400)
         except Exception:
@@ -99,16 +101,11 @@ def confirm_system_context(admitted: AdmittedSystemToken, *, database):
     return _check_database_scope(admitted.payload, database)
 
 
-def resolve_context(kind, token, *, database):
-    """``database`` is the scope of the journal capture this request's operation already holds."""
-    return _check_database_scope(admit_system_token(kind, token).payload, database)
-
-
 def journal():
     return SystemMaintenanceJournal(current_app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], current_app.config["DATABASE_PATH"])
 
 
-def read_journal(read: Callable[[], _Read], *, purpose: Literal["read", "result", "admission"]) -> _Read:
+def read_journal(read: Callable[[], _Read], *, purpose: Literal["read", "admission"]) -> _Read:
     """Runtime maintenance-record reads of the system maintenance routes (``web/routes/workbench/system_*.py``);
     their job refs were admitted before the read.
 

@@ -35,8 +35,10 @@ from .resource_action_context import (
     download_args,
     export_identity,
     file_response,
+    import_issues_response,
     issue_file_preview,
     json_body,
+    prune_import_preview,
     read_endpoint,
     resolve_export,
     retain_export,
@@ -56,15 +58,29 @@ def _service(kind):
     return WorkbenchRelationFileService(g.db, kind, current_app.logger)
 
 
+def _import_response(kind, preview, as_of):
+    data = issue_file_preview(preview, columns=public_columns(kind), instructions=INSTRUCTIONS)
+    return query_success(data, unbound_snapshot(as_of), preview.as_dict()["notices"])
+
+
 @read_endpoint
 def relation_import_preview(kind):
     relation_kind(kind)
     content, fmt, mode = upload_body()
     as_of = current_snapshot_time()
-    service = _service(kind)
-    preview = service.preview_import(content, file_format=fmt, mode=mode)
-    data = issue_file_preview(preview, columns=public_columns(kind), instructions=INSTRUCTIONS)
-    return query_success(data, unbound_snapshot(as_of), preview.as_dict()["notices"])
+    return _import_response(kind, _service(kind).preview_import(content, file_format=fmt, mode=mode), as_of)
+
+
+@read_endpoint
+def relation_import_prune(kind):
+    relation_kind(kind)
+    as_of = current_snapshot_time()
+    return _import_response(kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", _service(kind).preview_source), as_of)
+
+
+@read_endpoint
+def relation_import_issues(kind):
+    return import_issues_response(PREVIEW_SCOPE, relation_kind(kind) + ".import", kind)
 
 
 @api_endpoint
@@ -137,6 +153,8 @@ def relation_template(kind):
 
 def register_relation_file_routes(bp):
     bp.add_url_rule(BASE + "/<kind>/preview", view_func=relation_import_preview, methods=["POST"])
+    bp.add_url_rule(BASE + "/<kind>/preview-prune", view_func=relation_import_prune, methods=["POST"])
+    bp.add_url_rule(BASE + "/<kind>/import-errors", view_func=relation_import_issues, methods=["GET"])
     bp.add_url_rule(BASE + "/<kind>/confirm", view_func=relation_import_confirm, methods=["POST"])
     bp.add_url_rule(BASE + "/<kind>/export-preview", view_func=relation_export_preview, methods=["POST"])
     bp.add_url_rule(BASE + "/<kind>/export", view_func=relation_export, methods=["GET"])

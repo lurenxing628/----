@@ -9,7 +9,9 @@ from core.models.workbench_resource_query import ResourcePageRequest, resource_k
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.resource.projection import resource_action_policy
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
+from core.services.workbench.resource.suppliers import WorkbenchSupplierService
 from web.api_responses import json_response, query_success
+from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
 from .downtimes import register_downtime_routes
@@ -44,13 +46,22 @@ def _query(kind):
                                sort=request.args.get("sort", "business_code"), direction=request.args.get("direction", "asc"))
 
 
-def resource_row(kind, record):
-    """A list row: action availability only; editing reads the detail for its write token."""
-    return {**record.entity, "write_context": policy_write_context(resource_action_policy(kind, record.state))}
+def _action_policies(reader, records):
+    """每条记录的操作能力。供应商交给供应商领域，删除另按命令终态判断；其余资料只看引用。"""
+    if isinstance(reader.domain, WorkbenchSupplierService):
+        return reader.domain.action_policies(records)
+    return [resource_action_policy(reader.kind, record.state) for record in records]
 
 
-def resource_entity(kind, record):
-    return entity_with_context(record, resource_action_policy(kind, record.state), record.state)
+def resource_rows(reader, records):
+    """List rows: action availability only; editing reads the detail for its write token."""
+    return [{**record.entity, "write_context": policy_write_context(policy)}
+            for record, policy in zip(records, _action_policies(reader, records))]
+
+
+def resource_entity(reader, record):
+    [policy] = _action_policies(reader, [record])
+    return entity_with_context(record, policy, record.state)
 
 
 @api_endpoint
@@ -63,7 +74,7 @@ def resource_list(kind):
         snapshot = bind_read_snapshot(query.scope(), scope.state_fingerprint(), token, as_of=as_of, binding=binding)
         records, page = scope.page(query)
         metrics = page.pop("metrics")
-        data = {"entities": [resource_row(kind, record) for record in records], "page": page, "metrics": metrics,
+        data = {"entities": resource_rows(reader, records), "page": page, "metrics": metrics,
                 "create_context": issue_write_context(kind + ":create", [kind + ".create"], reader.create_relations_snapshot())}
     return query_success(data, snapshot)
 
@@ -81,7 +92,7 @@ def resource_detail(kind, ref):
             if token is not None
             else None
         )
-        entity = resource_entity(kind, scope.detail(ref))
+        entity = resource_entity(reader, scope.detail(ref))
         if snapshot is None:
             snapshot = bind_read_snapshot(snap_scope, scope.state_fingerprint(), as_of=as_of)
     return query_success(entity, snapshot)
@@ -113,7 +124,7 @@ def resource_command(kind, action, ref=None):
         normalized_input=normalized,
         admit_ticket=lambda: admit_write_context(body["write_token"], subject, command),
         guard=guard,
-        mutate=reader.domain.apply_prepared,
+        mutate=lambda change: reader.domain.apply_prepared(change, now=wall_clock(current_app)()),
     )
     return json_response(outcome)
 

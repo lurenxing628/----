@@ -28,10 +28,9 @@ _BODY = BodyTexts(transport=_REJECTED, malformed=_REJECTED, incomplete=_REJECTED
 
 @api_endpoint
 def calibration_adoption_preview(suggestion_ref):
-    value = read_json_body(_BODY)
-    if not keys_conform(value, ("input",)):
+    if not keys_conform(read_json_body(_BODY), ()):
         rejecter(_REJECTED)()
-    data = _service().preview(suggestion_ref, value["input"])
+    data = _service().preview(suggestion_ref)
     # 采用预览靠写入凭据防并发，没有可回绑的读取快照。
     return query_success(data, unbound_snapshot(data["generated_at"]), byte_limit=MAX_RESPONSE_BYTES,
         too_large_message="这次要读的采用明细超过 8 MB，还没有采用。请缩小范围后重试。")

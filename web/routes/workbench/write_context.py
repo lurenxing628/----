@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
 from core.errors import ValidationError
-from core.models.workbench_action_values import AtomicActionPreview
+from core.models.workbench_action_values import AtomicActionPreview, StagedWriteSnapshot
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench import messages
 from web.public_token_registry import PublicTokenIssuer, issue_public_token_with_expiry, resolve_public_token
@@ -32,6 +32,8 @@ class WriteBinding:
     subject_ref: str
     actions: tuple
     snapshot: tuple
+    head_snapshot: Optional[tuple] = None
+    admitted_payload: Any = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,12 @@ class AdmittedWriteContext:
             resolve_public_token(_SCOPE, self.token, message=messages.STALE, field="write_token")
         except ValidationError as exc:
             raise WorkbenchCommandRejected("stale_write", messages.STALE) from exc
+
+    def confirm_head(self, current_head_snapshot: Mapping[str, Any]) -> None:
+        """Compare lightweight scalar head facts before heavy reads, after ``confirm_live()`` already ran. A ticket
+        issued without head facts never equals the ``fact_value`` tuple of the current head."""
+        if self.binding.head_snapshot != fact_value(current_head_snapshot):
+            raise WorkbenchCommandRejected("stale_write", messages.STALE)
 
     def confirm_snapshot(self, current_snapshot: Any) -> None:
         """Compare facts against the admitted snapshot after ``confirm_live()`` already ran under the lock."""
@@ -81,20 +89,30 @@ class WriteContextFactory:
     """A single context or a batch of subjects bound to one canonical snapshot."""
 
     def __call__(self, subject_ref: str, actions: Iterable[str], snapshot: Any, *,
-                 max_expires_at: Optional[float] = None) -> Dict[str, Any]:
-        return self.for_snapshot(snapshot, max_expires_at=max_expires_at)(subject_ref, actions)
+                 max_expires_at: Optional[float] = None, admitted_payload: Any = None) -> Dict[str, Any]:
+        return self.for_snapshot(snapshot, max_expires_at=max_expires_at, admitted_payload=admitted_payload)(
+            subject_ref, actions
+        )
 
     def for_snapshot(self, snapshot: Any, *,
-                     max_expires_at: Optional[float] = None) -> Callable[[str, Iterable[str]], Dict[str, Any]]:
+                     max_expires_at: Optional[float] = None,
+                     admitted_payload: Any = None) -> Callable[[str, Iterable[str]], Dict[str, Any]]:
         """The actual page/operation owns this issuer; rows supply only small keys."""
-        facts = fact_value(snapshot)
+        if isinstance(snapshot, StagedWriteSnapshot):
+            facts = fact_value(snapshot.full_snapshot)
+            head_facts: Optional[Tuple[str, bytes]] = fact_value(snapshot.head_snapshot)
+        else:
+            facts = fact_value(snapshot)
+            head_facts = None
         issuer = PublicTokenIssuer(_SCOPE, group=facts, ttl_seconds=_TTL_SECONDS, max_expires_at=max_expires_at)
 
         def issue(subject_ref: str, actions: Iterable[str]) -> Dict[str, Any]:
             actions_value = tuple(sorted(set(actions)))
             try:
                 token, expiry = issuer.issue_bound_with_expiry(
-                    lambda canonical: WriteBinding(subject_ref, actions_value, canonical), key=(subject_ref, actions_value))
+                    lambda canonical: WriteBinding(subject_ref, actions_value, canonical, head_facts, admitted_payload),
+                    key=(subject_ref, actions_value, head_facts),
+                )
             except ValidationError as exc:
                 raise WorkbenchCommandRejected("snapshot_stale", messages.STALE) from exc
             return {"write_token": token, "expires_at": datetime.fromtimestamp(expiry).isoformat(timespec="seconds"),
@@ -118,6 +136,17 @@ def entity_with_context(record, policy, state) -> Dict[str, Any]:
     context = issue_write_context(record.identity.ref, actions, state)
     context.update(capabilities=capabilities, blocked_reasons=blocked_reasons)
     return {**record.entity, "write_context": context}
+
+
+def live_write_context(token: str, subject_ref: str, action: str) -> Optional[AdmittedWriteContext]:
+    """Return the live write context when ``token`` currently matches ``(subject_ref, action)``, else ``None``."""
+    try:
+        binding = resolve_public_token(_SCOPE, token, message=messages.STALE, field="write_token")
+    except ValidationError:
+        return None
+    if binding.subject_ref != subject_ref or action not in binding.actions:
+        return None
+    return AdmittedWriteContext(token, binding)
 
 
 def admit_write_context(token: str, subject_ref: str, action: str) -> AdmittedWriteContext:

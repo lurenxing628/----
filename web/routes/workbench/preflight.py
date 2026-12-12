@@ -10,15 +10,18 @@ from werkzeug.exceptions import HTTPException
 
 from core.errors import AppError, ValidationError
 from core.infrastructure.transaction import TransactionManager
+from core.models.content import same
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import (
     SCHEDULING_PREFERENCES_ACTION,
     SCHEDULING_PREFERENCES_SUBJECT,
-    AdmittedRunInput,
+    default_preflight_date_window,
 )
 from core.models.workbench_run_job import AdmittedPreflightInput
+from core.services.workbench.facts.work_freshness import disposition_semantics
 from core.services.workbench.run.preferences import SchedulingPreferencesService
-from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight import PREFLIGHT_CHANGED, PreflightService
+from core.services.workbench.run.preflight_facts import SelectedBatchMissing
 from core.shared.refs import new_ref
 from web.api_responses import failure, json_response, query_success
 from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token_with_expiry
@@ -40,18 +43,52 @@ _PREFLIGHT_BODY = BodyTexts(
 )
 
 
-def issue_preflight_input_token(run_input: AdmittedRunInput, fingerprint, *, ttl_seconds=900):
-    """签发私有排产检查续读令牌：把这次检查定型的排产输入（规范输入、``RunDates`` 与三态 ``HoldWindowSpec``）与指纹一并绑定。"""
+def _held_semantics(prepared: "PreparedPreflight"):
+    return {
+        row["operation_ref"]: (held["basis"], held["start"], held["end"])
+        for row in prepared.evaluation_rows
+        for held in (row["held"],)
+        if held is not None
+    }
+
+
+def _preflight_semantics(prepared: "PreparedPreflight"):
+    projections = prepared.execution_projections.by_ref
+    rows = [
+        {**row, "execution": projections[row["operation_ref"]]}
+        for row in prepared.evaluation_rows
+    ]
+    semantics = {
+        "dispositions": disposition_semantics(rows),
+        "held": _held_semantics(prepared),
+    }
+    blocker_signatures = frozenset(
+        (item["code"], item.get("operation_ref"), item.get("batch_ref"))
+        for item in prepared.data["blockers"]
+    )
+    config_error_code = None if prepared.config_error is None else prepared.config_error.code.value
+    return semantics, blocker_signatures, config_error_code
+
+
+def issue_preflight_input_token(prepared: "PreparedPreflight", *, ttl_seconds=900):
+    """签发私有排产检查续读令牌：把这次检查定型的排产输入、指纹、处置语义与阻断身份签名集合一并绑定，另绑正式版本与在用底盘，
+    续用时由 ``evaluate_prepared(expected_scope=...)`` 先于整轮重查核对。"""
+    semantics, blocker_signatures, config_error_code = _preflight_semantics(prepared)
     binding = {
-        "input": run_input,
-        "fingerprint": fingerprint,
+        "input": prepared.run_input,
+        "fingerprint": prepared.fingerprint,
+        "disposition_semantics": semantics,
+        "blocker_codes": blocker_signatures,
+        "config_error_code": config_error_code,
+        "baseline_version": prepared.baseline["version"],
+        "chassis_batch_refs": tuple(prepared.data["chassis_batch_refs"]),
         "check_ref": new_ref(),
     }
     return issue_public_token_with_expiry(
         INPUT_SCOPE,
         MappingProxyType(binding),
         key=binding["check_ref"],
-        group=fingerprint,
+        group=prepared.fingerprint,
         ttl_seconds=ttl_seconds,
     )
 
@@ -76,33 +113,48 @@ def admit_preflight_input_token(input_ref: str) -> AdmittedPreflightInput:
         run_input=bound["input"],
         fingerprint=bound["fingerprint"],
         expires_at=expires_at,
+        disposition_semantics=bound["disposition_semantics"],
+        blocker_codes=bound["blocker_codes"],
+        config_error_code=bound["config_error_code"],
+        baseline_version=bound["baseline_version"],
+        chassis_batch_refs=bound["chassis_batch_refs"],
     )
-
-
-def _require_current(original, current):
-    if original != current:
-        raise WorkbenchCommandRejected("snapshot_stale", "排产检查之后批次范围或现场记录有变化，这次排产没有开始。请重新点「开始排产检查」。")
 
 
 def evaluate_preflight_input_prepared(conn, admitted: AdmittedPreflightInput, *, facts: "PreflightFacts",
-                                      material_day: str) -> "PreparedPreflight":
-    """Private same-transaction continuation; caller owns transaction, admitted token, PreflightFacts and the material day."""
-    _require_current(admitted.fingerprint, facts.fingerprint())
-    return PreflightService(conn).evaluate_prepared(
-        admitted.run_input,
-        facts=facts,
-        material_day=material_day,
-        fingerprint=admitted.fingerprint,
-    )
+                                      material_day: str, evaluated_at: datetime) -> "PreparedPreflight":
+    """Private same-transaction continuation; caller owns transaction, admitted token, PreflightFacts and the material day.
+
+    The signed official version and active chassis are checked first (``expected_scope``); a changed fingerprint then
+    compares the dispositions, held arrangements, blocker codes and configuration code."""
+    try:
+        prepared = PreflightService(conn).evaluate_prepared(
+            admitted.run_input, facts=facts, material_day=material_day, evaluated_at=evaluated_at,
+            expected_scope=(admitted.baseline_version, admitted.chassis_batch_refs),
+        )
+    except SelectedBatchMissing as exc:
+        raise WorkbenchCommandRejected("snapshot_stale", PREFLIGHT_CHANGED) from exc
+    if prepared.fingerprint == admitted.fingerprint:
+        return prepared
+    semantics, blocker_signatures, config_error_code = _preflight_semantics(prepared)
+    if (
+        not same(semantics, admitted.disposition_semantics)
+        or blocker_signatures != admitted.blocker_codes
+        or config_error_code != admitted.config_error_code
+    ):
+        raise WorkbenchCommandRejected("snapshot_stale", PREFLIGHT_CHANGED)
+    return prepared
 
 
 def scheduling_preflight():
     try:
         body = read_json_body(_PREFLIGHT_BODY)
         as_of = current_snapshot_time()
-        prepared = PreflightService(g.db).evaluate_input(body, material_day=as_of.date().isoformat())
+        prepared = PreflightService(g.db).evaluate_input(
+            body, material_day=as_of.date().isoformat(), evaluated_at=as_of
+        )
         data = prepared.data
-        token, expires = issue_preflight_input_token(prepared.run_input, prepared.fingerprint)
+        token, expires = issue_preflight_input_token(prepared)
         data.update(input_ref=token, input_expires_at=datetime.fromtimestamp(expires).strftime("%Y-%m-%dT%H:%M:%S"),
                     write_context={"write_token": None, "expires_at": None,
                                    "capabilities": {"scheduling.preflight": True, "scheduling.run": False},
@@ -127,8 +179,10 @@ def scheduling_preferences_read():
     if request.args:
         raise WorkbenchCommandRejected("invalid_input", "排产范围读取条件不正确。", 400)
     as_of = current_snapshot_time()
+    start_date, end_date = default_preflight_date_window(as_of.date())
     with TransactionManager(g.db).transaction():
         data, state = SchedulingPreferencesService(g.db).snapshot()
+        data["default_date_window"] = {"start_date": start_date, "end_date": end_date}
         data["write_context"] = issue_write_context(SCHEDULING_PREFERENCES_SUBJECT, [SCHEDULING_PREFERENCES_ACTION], state)
     # 排产偏好只读这一次、不续读；保存时由写令牌核对它没变。
     return query_success(data, unbound_snapshot(as_of))

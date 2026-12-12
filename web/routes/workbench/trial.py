@@ -12,6 +12,7 @@ from core.services.workbench import messages
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.trial.catalog import WorkbenchTrialCatalogService
 from core.services.workbench.trial.facts import trial_source_state
+from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
 from web.runtime_host import wall_clock
 
@@ -24,19 +25,27 @@ from .read_context import (
     resolve_read_snapshot,
     unbound_snapshot,
 )
-from .request_json import BodyTexts, command_body, read_json_body, single_value_arguments
+from .request_json import BodyTexts, command_body, read_json_body, rejecter, single_value_arguments
 from .write_context import admit_write_context, issue_write_context
 
 
-def _service():
+def _service(clock):
     from core.services.workbench.trial.service import WorkbenchTrialService
 
     return WorkbenchTrialService(
         g.db,
         context_factory=issue_write_context,
         context_admitter=admit_write_context,
-        clock=wall_clock(current_app),
+        clock=clock,
     )
+
+
+def _service_at(as_of):
+    return _service(lambda: as_of)
+
+
+def _command_service():
+    return _service(wall_clock(current_app))
 
 
 _UNREADABLE = "提交的内容格式不正确，试调还没有保存。请刷新页面后重新填写。"
@@ -48,6 +57,7 @@ def _command():
 
 
 def _draft_state():
+    # 试调草稿读票只绑生产输入与试调记录，不含 run_jobs：受理新排产不令读票失效。
     state = trial_source_state(g.db)
     return state, {"revisions": state}
 
@@ -61,17 +71,18 @@ def _scenario_state(header):
 
 
 def _query(read, scope, *, precheck, bind_state):
-    """One read transaction: ``precheck`` (the entity header), ``bind_state(header)`` producing
-    ``(state, fingerprint)`` bound or checked as the read snapshot before any heavy read, then ``read(header, state)``."""
+    """One read transaction: ``precheck(service)`` (the entity header), ``bind_state(header)`` producing
+    ``(state, fingerprint)`` bound or checked as the read snapshot before any heavy read, then ``read(service, header, state)``."""
     allowed = {"snapshot_ref"}
     single_value_arguments(allowed, message=messages.STALE)
     token = request.args.get("snapshot_ref")
     as_of, binding = read_snapshot_time(token)
+    service = _service_at(as_of)
     with candidate_read_snapshot(g.db):
-        checked = precheck()
+        checked = precheck(service)
         state, fingerprint = bind_state(checked)
         snapshot = bind_read_snapshot(scope, content_text(fingerprint), token, as_of=as_of, binding=binding)
-        data = read(checked, state)
+        data = read(service, checked, state)
     return query_success(data, snapshot)
 
 
@@ -80,24 +91,23 @@ def trial_create_preview():
     body = read_json_body(_BODY)
     as_of = current_snapshot_time()
     # 预检的读快照由 preview_create 自己持有；创建预检不续读，创建时由写令牌核对预检时的数据没变。
-    data = _service().preview_create(body)
+    data = _service_at(as_of).preview_create(body)
     return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
 def trial_create():
     value = _command()
-    return json_response(_service().create(value["input"], value["write_token"], value["request_key"]))
+    return json_response(_command_service().create(value["input"], value["write_token"], value["request_key"]))
 
 
 @api_endpoint
 def trial_read(draft_ref):
     reference(draft_ref)
-    service = _service()
     return _query(
-        lambda header, state: service.get(draft_ref, header=header, source_state=state),
+        lambda service, header, state: service.get(draft_ref, header=header, source_state=state),
         {"kind": "trial_draft", "draft_ref": draft_ref},
-        precheck=lambda: service.require_draft_header(draft_ref),
+        precheck=lambda service: service.require_draft_header(draft_ref),
         bind_state=lambda _header: _draft_state(),
     )
 
@@ -105,34 +115,58 @@ def trial_read(draft_ref):
 @api_endpoint
 def trial_change(draft_ref):
     value = _command()
-    return json_response(_service().change(draft_ref, value["input"], value["write_token"], value["request_key"]))
+    return json_response(
+        _command_service().change(draft_ref, value["input"], value["write_token"], value["request_key"])
+    )
 
 
 @api_endpoint
 def trial_save(draft_ref):
     value = _command()
-    return json_response(_service().save(draft_ref, value["input"], value["write_token"], value["request_key"]))
+    return json_response(
+        _command_service().save(draft_ref, value["input"], value["write_token"], value["request_key"])
+    )
 
 
 @api_endpoint
 def trial_discard(draft_ref):
     value = _command()
-    return json_response(_service().discard(draft_ref, value["input"], value["write_token"], value["request_key"]))
+    return json_response(
+        _command_service().discard(draft_ref, value["input"], value["write_token"], value["request_key"])
+    )
+
+
+@api_endpoint
+def trial_refresh_preview(draft_ref):
+    if not keys_conform(read_json_body(_BODY), ()):
+        rejecter(SHAPE_REJECTED)()
+    as_of = current_snapshot_time()
+    data = _service_at(as_of).preview_refresh(draft_ref)
+    return query_success(data, unbound_snapshot(as_of))
+
+
+@api_endpoint
+def trial_refresh(draft_ref):
+    value = _command()
+    return json_response(
+        _command_service().refresh(draft_ref, value["input"], value["write_token"], value["request_key"])
+    )
 
 
 @api_endpoint
 def trial_scenario(scenario_ref):
-    service = _service()
     return _query(
-        lambda header, _state: service.scenario(scenario_ref, header=header),
+        lambda service, header, _state: service.scenario(header=header),
         {"kind": "trial_scenario", "scenario_ref": scenario_ref},
-        precheck=lambda: service.require_scenario_scalar_header(scenario_ref),
+        precheck=lambda service: service.require_scenario_scalar_header(scenario_ref),
         bind_state=lambda header: _scenario_state(header),
     )
 
 
 def _catalog(collection):
     allowed = {"page", "size", "status", "base_kind", "base_ref", "snapshot_ref"}
+    if collection == "scenarios":
+        allowed.add("draft_ref")
     single_value_arguments(allowed, message="试调列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
     numbers = {}
     for key, default in (("page", "1"), ("size", "20")):
@@ -141,7 +175,8 @@ def _catalog(collection):
             reject("invalid_input", "页码或每页数量填写不对，列表没有变化。请回到第 1 页重新查询。", 400)
         numbers[key] = int(raw)
     scope = TrialCatalogScope(collection, status=request.args.get("status", "all"),
-        base_kind=request.args.get("base_kind"), base_ref=request.args.get("base_ref"), **numbers)
+        base_kind=request.args.get("base_kind"), base_ref=request.args.get("base_ref"),
+        draft_ref=request.args.get("draft_ref"), **numbers)
     token = request.args.get("snapshot_ref")
     service = WorkbenchTrialCatalogService(g.db)
     if token is not None:
@@ -177,6 +212,8 @@ def register_trial_routes(bp):
         ("/drafts/preview", trial_create_preview, ["POST"]), ("/drafts", trial_create, ["POST"]),
         ("/drafts/<draft_ref>", trial_read, ["GET"]), ("/drafts/<draft_ref>/change", trial_change, ["POST"]),
         ("/drafts/<draft_ref>/save", trial_save, ["POST"]), ("/drafts/<draft_ref>/discard", trial_discard, ["POST"]),
+        ("/drafts/<draft_ref>/refresh-preview", trial_refresh_preview, ["POST"]),
+        ("/drafts/<draft_ref>/refresh", trial_refresh, ["POST"]),
         ("/scenarios/<scenario_ref>", trial_scenario, ["GET"]),
     ):
         bp.add_url_rule(base + suffix, view_func=function, methods=methods)

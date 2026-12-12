@@ -52,9 +52,14 @@ def _arguments(*, export, detail):
     }
     if export:
         allowed.add("format")
+    if not export and not detail:
+        # 只有列表接受核对编号：它只问“这条建议在不在当前筛选结果里”，不进筛选范围，也不进快照票绑定。
+        allowed.add("check_suggestion_ref")
     single_value_arguments(allowed, message="工时校准的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
     fields: Dict[str, Any] = {
-        key: value for key, value in request.args.items() if key not in ("snapshot_ref", "format", "page", "size")
+        key: value
+        for key, value in request.args.items()
+        if key not in ("snapshot_ref", "format", "page", "size", "check_suggestion_ref")
     }
     fields.update(
         number=page_integer(request.args.get("page", "1"), max_digits=7),
@@ -70,11 +75,14 @@ def _arguments(*, export, detail):
     token = request.args.get("snapshot_ref")
     if (export or detail) and not token:
         raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
-    return query, token
+    check_suggestion_ref = request.args.get("check_suggestion_ref")
+    if check_suggestion_ref is not None:
+        public_ref(check_suggestion_ref)
+    return query, token, check_suggestion_ref
 
 
 def _list():
-    query, token = _arguments(export=False, detail=False)
+    query, token, check_suggestion_ref = _arguments(export=False, detail=False)
     service = WorkbenchCalibrationService(g.db)
     if token is not None:
         binding = resolve_read_snapshot(token)
@@ -87,7 +95,12 @@ def _list():
                         query.scope(), content, token, binding=binding
                     ),
                 )
-            data = calibration_workspace(evaluate_calibration(read, as_of=as_of), query, clamp_page=False)
+            data = calibration_workspace(
+                evaluate_calibration(read, as_of=as_of),
+                query,
+                clamp_page=False,
+                check_suggestion_ref=check_suggestion_ref,
+            )
         return query_success(data, snapshot, byte_limit=MAX_RESPONSE_BYTES, too_large_message=_TOO_LARGE)
 
     with PLAN_READ_SLOTS.slot():
@@ -97,7 +110,12 @@ def _list():
             content = service.source_content()
             read = service.read(query)
         # 读事务已释放：样本评估、筛选、排序和分页只在内存里用已读出的事实做，仍占着读额度。
-        data = calibration_workspace(evaluate_calibration(read, as_of=as_of), query, clamp_page=True)
+        data = calibration_workspace(
+            evaluate_calibration(read, as_of=as_of),
+            query,
+            clamp_page=True,
+            check_suggestion_ref=check_suggestion_ref,
+        )
         as_of_text = as_of.isoformat(timespec="seconds")
         return query_success_issued_bytes(
             encode_json_bytes(data),
@@ -110,7 +128,7 @@ def _list():
 
 
 def _export():
-    query, token = _arguments(export=True, detail=False)
+    query, token, _ = _arguments(export=True, detail=False)
     format_name = request.args.get("format", "csv")
     if format_name not in ("csv", "xlsx"):
         raise WorkbenchCommandRejected("invalid_input", "只支持 CSV 或 XLSX 格式。", 400)
@@ -152,7 +170,7 @@ def _export():
 
 
 def _detail(suggestion_ref):
-    query, token = _arguments(export=False, detail=True)
+    query, token, _ = _arguments(export=False, detail=True)
     public_ref(suggestion_ref)
     binding = resolve_read_snapshot(token)
     as_of = binding.as_of_time

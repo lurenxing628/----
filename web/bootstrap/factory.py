@@ -31,7 +31,12 @@ from web.error_handlers import register_error_handlers
 from web.routes.workbench.manual_page import bp as manual_bp
 from web.routes.workbench.registration import bp as workbench_bp
 from web.routes.workbench.system_runtime import bp as runtime_bp
-from web.runtime_host import install_runtime_host, install_wall_clock
+from web.runtime_host import (
+    MAINTENANCE_ADMISSION_HEADER,
+    MAINTENANCE_ADMISSION_REJECTED,
+    install_runtime_host,
+    install_wall_clock,
+)
 
 from .app_config import config as _config_map
 from .json_provider import StrictJSONProvider
@@ -197,11 +202,13 @@ def run_exit_backup_now() -> None:
 def _maintenance_gate_response():
     message = "系统正在维护中，请稍后重试。"
     if request.path.startswith("/api/workbench/v1/"):
-        return workbench_api_failure(
+        response = workbench_api_failure(
             "service_unavailable",
             "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。",
             503,
         )
+        response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
+        return response
     if wants_json_error_response():
         return {"success": False, "error": {"code": "503", "message": message}}, 503
     return render_error_template(title="系统维护中", message=message), 503

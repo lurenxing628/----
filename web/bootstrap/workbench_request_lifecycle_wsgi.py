@@ -2,6 +2,8 @@
 
 from flask import Response, g, request
 
+from web.runtime_host import MAINTENANCE_ADMISSION_HEADER, MAINTENANCE_ADMISSION_REJECTED
+
 from .workbench_request_lifecycle_state import RequestFrame, bind_frame, current_frame
 
 _FRAME_KEY = "aps.workbench.request_lifecycle"
@@ -19,7 +21,9 @@ def stopping_response():
     if request.path.startswith("/api/workbench/"):
         from web.api_responses import failure
 
-        return failure("request_lifecycle_stopping", message, 503)
+        response = failure("request_lifecycle_stopping", message, 503)
+        response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
+        return response
     return Response(message, status=503, content_type="text/plain; charset=utf-8",
                     headers={"Cache-Control": "no-store"})
 

@@ -148,8 +148,12 @@ def process_route_preview(ref):
         plan = domain.prepare_review("route_confirm", normalized, read.identity, read.scope).changes
         data = route_review(ref, plan)
         if plan.can_confirm:
-            data["write_context"] = issue_write_context(ref, ["process.route_confirm"],
-                                                        route_ticket(read.scope, plan, normalized["route"]))
+            data["write_context"] = issue_write_context(
+                ref,
+                ["process.route_confirm"],
+                route_ticket(read.scope, plan, normalized["route"]),
+                admitted_payload=normalized["route"],
+            )
     return query_success(data, unbound_snapshot(as_of))
 
 
