@@ -14,15 +14,11 @@ function targetOf(candidateRef, candidateDisplay, candidateCatalog) {
 }
 
 // onAdopted 收到已确认的采用回执，宿主据此让它打开着的本方案采用记录重读。
-function RunAdoptionAction({ candidateRef, candidateDisplay, candidateCatalog, onAdopted, onNavigate }) {
-  // 开窗或重置草稿时只读一次本机经办人初值，不随其他标签页实时写入 localStorage 漂移。
-  const initialOperator = React.useRef(null);
-  function freshDraft() {
-    const value = WorkbenchHandlerMemory.read().value;
-    initialOperator.current = value;
-    return { reason: '', declared_operator: value };
-  }
-  const [draft, setDraft] = React.useState(freshDraft), [consentFor, setConsentFor] = React.useState(null);
+function RunAdoptionAction({ candidateRef, candidateDisplay, candidateCatalog, onAdopted, onNavigate, externalLocked = false, onLockChange }) {
+  // 经办人按“开窗初值 + 确收后写”：开窗或重置草稿时读一次初值，服务端确收后才用这次提交的经办人写回。
+  const memory = WorkbenchHandlerMemory.useFormMemory();
+  const freshDraft = () => ({ reason: '', declared_operator: memory.open() });
+  const [draft, setDraft] = React.useState(freshDraft), [committedInput, setCommittedInput] = React.useState(null);
   const [result, setResult] = React.useState(null), [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false), [failure, setFailure] = React.useState(NO_FAILURE);
   const intentKey = useIntentKey('adoption');
@@ -50,26 +46,34 @@ function RunAdoptionAction({ candidateRef, candidateDisplay, candidateCatalog, o
     tokenOf: value => value.write_context.write_token
   });
   const preview = previewSession.value;
-  // 勾选只属于勾选时那份已发布预检：预检换新或被撤下，勾选随之失效。
-  const consent = preview !== null && consentFor === preview;
   const effectiveBusy = busy || previewSession.loading || refreshLock.refreshing;
+  const adoptionLocked = effectiveBusy || unconfirmed;
+  const onLockChangeRef = React.useRef(onLockChange);
+  onLockChangeRef.current = onLockChange;
+  React.useEffect(() => {
+    if (onLockChangeRef.current) onLockChangeRef.current(adoptionLocked);
+  }, [adoptionLocked]);
+  React.useEffect(() => () => {
+    if (onLockChangeRef.current) onLockChangeRef.current(false);
+  }, []);
+  // 离开确认只算在途采用提交（busy）、结果未决与已填的原因或改过的经办人；开窗自动预检与重检只是读取，不拦离开。
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: open && !result && (effectiveBusy || unconfirmed || !!draft.reason || draft.declared_operator !== initialOperator.current || consent),
+    dirty: open && !result && (busy || unconfirmed || !!draft.reason || memory.changed(draft.declared_operator)),
     message: unconfirmed ? '上次正式采用结果尚未确认，离开前请先核对正式计划。' : '正式采用的原因或经办人还没提交。'
   });
   React.useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  // 换了当前候选：还没提交的预检、勾选、在途预检和同键意图都属于上一个候选，一并作废重建；未确认提交期间保持冻结。
+  // 换了当前候选：还没提交的预检、在途预检和同键意图都属于上一个候选，一并作废重建；未确认提交期间保持冻结。
   const clearPreview = previewSession.clear;
   React.useEffect(() => {
     if (intentKey.isUnconfirmed()) return;
     clearPreview();
     intentKey.clear();
-    setResult(null); setFailure(NO_FAILURE); setOpen(false); setDraft(freshDraft());
+    setResult(null); setCommittedInput(null); setFailure(NO_FAILURE); setOpen(false); setDraft(freshDraft());
   }, [candidateRef, clearPreview]);
 
   async function inspect() {
-    if (lock.current || refreshLock.isRefreshing() || !ref48(candidateRef)) return;
+    if (externalLocked || lock.current || refreshLock.isRefreshing() || !ref48(candidateRef)) return;
     const targetRef = candidateRef;
     await previewSession.run(signal => {
       if (!open) setDraft(freshDraft());
@@ -83,7 +87,8 @@ function RunAdoptionAction({ candidateRef, candidateDisplay, candidateCatalog, o
     try {
       const receipt = await A.adopt(frozenPreview, entry.writeToken, values, entry.requestKey);
       intentKey.settle(null);
-      if (alive.current) { setResult(receipt); setDraft(values); onAdopted(receipt); }
+      memory.confirmed(values.declared_operator);
+      if (alive.current) { setResult(receipt); setCommittedInput(values); onAdopted(receipt); }
     } catch (e) {
       intentKey.settle(e);
       if (alive.current) setFailure(commandFailure(e, entry.writeToken, A.invalidatesAdoptionPreview(e)));
@@ -93,18 +98,17 @@ function RunAdoptionAction({ candidateRef, candidateDisplay, candidateCatalog, o
     }
   }
   async function submit() {
-    if (lock.current || refreshLock.isRefreshing()) return;
+    if (externalLocked || lock.current || refreshLock.isRefreshing()) return;
     if (intentKey.isUnconfirmed()) return dispatchAdopt(intentKey.frozen());
-    if (!preview || !preview.validation.can_adopt || !consent || candidateRef !== preview.candidate_ref) return;
+    if (!preview || !preview.validation.can_adopt || candidateRef !== preview.candidate_ref) return;
     let values;
-    try { values = A.input({ reason: draft.reason, declared_operator: draft.declared_operator }); }
+    try { values = A.input(draft); }
     catch (e) { setFailure({ ...NO_FAILURE, error: e }); return; }
-    WorkbenchHandlerMemory.write(values.declared_operator);
     const entry = intentKey.acquire(preview.write_context.write_token, { preview, values });
     return dispatchAdopt(entry);
   }
   async function replay() {
-    if (lock.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
+    if (externalLocked || lock.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
     return dispatchAdopt(intentKey.frozen());
   }
   async function close(detail) {
@@ -113,7 +117,7 @@ function RunAdoptionAction({ candidateRef, candidateDisplay, candidateCatalog, o
     previewSession.clear();
     intentKey.abandon();
     setOpen(false); setFailure(NO_FAILURE);
-    if (result) setResult(null);
+    if (result) { setResult(null); setCommittedInput(null); }
     setDraft(freshDraft());
   }
 
@@ -122,13 +126,13 @@ function RunAdoptionAction({ candidateRef, candidateDisplay, candidateCatalog, o
   const display = preview || { candidate_ref: candidateRef || '未指定' };
   const targetDisplay = targetOf(display.candidate_ref, candidateDisplay, candidateCatalog);
   return <span className="plana run-adoption-action" data-run-adoption-action="true">
-    <U.Button icon="check" className="btn primary" disabled={!canStart} onClick={inspect}
+    <U.Button icon="check" className="btn primary" disabled={!canStart || externalLocked} onClick={inspect}
       aria-expanded={open} aria-label={targetDisplay ? '采用前核对 ' + targetDisplay.label : label}
       title={targetDisplay ? '采用前核对 ' + targetDisplay.label : undefined} busy={effectiveBusy && !open}>{label}</U.Button>
-    {open && <U.Dialog value={display} result={result} preview={preview} draft={draft} consent={consent} busy={effectiveBusy} unconfirmed={unconfirmed}
-      candidateDisplay={targetDisplay} canStart={canStart} error={previewSession.error || failure.error} guardOwner={guardOwner}
+    {open && <U.Dialog value={display} result={result} committedInput={committedInput} memoryNotice={memory.notice} preview={preview} draft={draft}
+      busy={effectiveBusy} unconfirmed={unconfirmed} externalLocked={externalLocked} candidateDisplay={targetDisplay} canStart={canStart} error={previewSession.error || failure.error} guardOwner={guardOwner}
       onChange={value => { setDraft(value); clearRejection(); previewSession.clearError(); }}
-      onConsent={checked => setConsentFor(checked ? preview : null)} onClose={close} onPreview={inspect} onConfirm={submit} onReplay={replay} onNavigate={onNavigate} />}
+      onClose={close} onPreview={inspect} onConfirm={submit} onReplay={replay} onNavigate={onNavigate} />}
   </span>;
 }
 export { RunAdoptionAction };

@@ -7,6 +7,7 @@ import { rawDateEntry } from './BatchControls.jsx';
 import APSBatchContract from './BatchContract.js';
 import { useQuery } from './shared/session/query.js';
 import APSBatchAPI from './BatchAPI.js';
+import PreflightAPI from './PreflightAPI.js';
 
 // 默认可选未开工和加工中的批次；带上本次排产开始日期后，已完成批次中完工晚于当天 0 点、仍在当前正式计划里的还没结案，后端照常列入。
 const startDay = value => /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : undefined;
@@ -14,10 +15,10 @@ const baseScope = day => ({ query: '', page: 1, size: 20, sort: 'business_code',
 function DueDate({ value }) {
   const formatted = WorkbenchTerms.due_date(value);
   const rawEntry = rawDateEntry('due_date', value);
-  return <span>交期：{formatted}{rawEntry && <WorkbenchReference entries={rawEntry} />}</span>;
+  return <span className="pf-picker-due">交期：{formatted}{rawEntry && <WorkbenchReference entries={rawEntry} />}</span>;
 }
 const HIDDEN_PAGE_SIZE = 20;
-function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCodes, onRememberCodes, splitChild }) {
+function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCodes, onRememberCodes, splitChild, chassisRefs }) {
   const day = startDay(startDate);
   const [scope, setScope] = React.useState(() => baseScope(day)), [query, setQuery] = React.useState('');
   // error 只放选择动作（勾选、快捷全选）的错误；批次列表的读取错误是 read.error。换范围就是一次新读取，同时撤下上一次动作的错误。
@@ -35,8 +36,10 @@ function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCo
   React.useEffect(() => {
     if (disabled) { cancelSelection(); setSelecting(false); }
   }, [disabled]);
-  const result = read.result, loading = read.loading;
+  // 换范围、翻页、刷新的读取进行中继续显示上一次列表（read.shown，表框标 aria-busy）；勾选、全选、翻页只认当前读取的 result 与它的数据版本。
+  const result = read.result, loading = read.loading, shownData = read.shown && read.shown.data;
   const data = result && result.data, snapshot = result && result.meta.snapshot_ref, chosen = new Set(selected);
+  const chassisSet = React.useMemo(() => new Set(chassisRefs), [chassisRefs]);
   React.useEffect(() => {
     if (data) onRememberCodes(data.entities.map(row => [row.ref, row.business_code]));
   }, [data, onRememberCodes]);
@@ -53,12 +56,12 @@ function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCo
     filter({ active_for_start_date: day });
   }, [day, splitChild]);
   function toggle(ref) {
-    if (busy) return;
-    onChange(chosen.has(ref) ? selected.filter(item => item !== ref) : selected.concat(ref));
+    if (busy || chassisSet.has(ref)) return;
+    onChange({ batch_refs: chosen.has(ref) ? selected.filter(item => item !== ref) : selected.concat(ref) });
   }
   function clearHidden() {
     if (busy) return;
-    onChange(selected.filter(ref => classifiedVisible.has(ref)));
+    onChange({ batch_refs: selected.filter(ref => classifiedVisible.has(ref)) });
   }
   async function select(mode) {
     if (busy || mode === 'filtered' && !snapshot) return;
@@ -76,8 +79,17 @@ function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCo
         const listed = await APSBatchAPI.list(next, controller.signal);
         requestScope = { ...next, snapshot_ref: listed.meta.snapshot_ref };
       }
-      const refs = (await APSBatchAPI.selection(requestScope, controller.signal)).data.refs;
-      if (id === serial.current && !controller.signal.aborted && !disabledRef.current) onChange(refs);
+      const [selectionResponse, prefResponse] = await Promise.all([
+        APSBatchAPI.selection(requestScope, controller.signal),
+        PreflightAPI.preferences(controller.signal),
+      ]);
+      const refs = selectionResponse.data.refs;
+      const latestChassis = prefResponse.data.chassis_batch_refs;
+      const latestChassisSet = new Set(latestChassis);
+      const manualRefs = latestChassisSet.size ? refs.filter(ref => !latestChassisSet.has(ref)) : refs;
+      if (id === serial.current && !controller.signal.aborted && !disabledRef.current) {
+        onChange({ batch_refs: manualRefs, chassis_refs: latestChassis });
+      }
     } catch (problem) {
       if (id === serial.current && !controller.signal.aborted && problem.name !== 'AbortError') setError(problem);
     } finally {
@@ -85,9 +97,10 @@ function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCo
       if (id === serial.current) setSelecting(false);
     }
   }
-  const visible = data ? data.entities : [];
-  const shownData = read.shown && read.shown.data;
+  const visible = shownData ? shownData.entities : [];
   const hasVisiblePage = Boolean(shownData);
+  // 列表读取或快捷全选核对进行中的说明：已有可见页时作为列表上方的状态行，没有可见页时作为空态标题。
+  const pendingTitle = selecting ? '正在核对全部选择范围' : loading ? '正在读取批次' : null;
   const classifiedVisible = hasVisiblePage ? new Set(shownData.entities.map(row => row.ref)) : null;
   const unlistedRefs = hasVisiblePage ? selected.filter(ref => !classifiedVisible.has(ref)) : read.error ? selected : [];
   const hiddenPages = Math.max(1, Math.ceil(unlistedRefs.length / HIDDEN_PAGE_SIZE));
@@ -110,8 +123,9 @@ function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCo
       </select></label><Button icon="refresh-cw" aria-label="刷新批次范围" disabled={busy} onClick={() => filter({})}>刷新范围</Button>
     </form>
     <div className="pf-tools"><Button disabled={busy} onClick={() => select('all')}>全部可选</Button><Button disabled={busy} onClick={() => select('ready')}>仅齐套</Button>
-      <Button disabled={busy || !snapshot} onClick={() => select('filtered')}>全选当前筛选</Button><Button icon="x" disabled={disabled || selecting || !selected.length} onClick={() => onChange([])}>清除选择</Button>
-      <span aria-live="polite">已选 {selected.length} 批{hasVisiblePage && unlistedRefs.length > 0 ? ' · 含非当前页 ' + unlistedRefs.length + ' 批' : ''}</span></div>
+      <Button disabled={busy || !snapshot} onClick={() => select('filtered')}>全选当前筛选</Button><Button icon="x" disabled={disabled || selecting || !selected.length} onClick={() => onChange({ batch_refs: [] })}>清除选择</Button>
+      <span aria-live="polite">{chassisRefs.length ? '新增手选 ' : '已选 '}{selected.length} 批{hasVisiblePage && unlistedRefs.length > 0 ? ' · 含非当前页 ' + unlistedRefs.length + ' 批' : ''}</span>
+      {hasVisiblePage && pendingTitle && <span className="pf-muted" role="status">{pendingTitle}</span>}</div>
     {unlistedRefs.length > 0 && <div className="pf-hidden-selected" data-pf-hidden-selected>
       <div className="pf-tools">
         <Button icon={hiddenOpen ? 'chevron-up' : 'chevron-down'} aria-expanded={hiddenOpen} onClick={() => setHiddenOpen(open => !open)}>
@@ -124,20 +138,24 @@ function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCo
       {hiddenOpen && <div className="pf-hidden-selected-list" data-pf-hidden-list>
         <div className="pf-tools">{hiddenSlice.map(ref => {
           const label = knownCodes.get(ref) || ('批次 ' + ref.slice(0, 8));
-          return <Button key={ref} icon="x" className="mini" disabled={busy} title={ref} aria-label={'取消选择 ' + label} onClick={() => toggle(ref)}>{label}</Button>;
+          return <Button key={ref} data-wb-print-value icon="x" className="mini" disabled={busy} title={ref} aria-label={'取消选择 ' + label} onClick={() => toggle(ref)}>{label}</Button>;
         })}</div>
         {hiddenPages > 1 && <Pager page={currentHiddenPage} pages={hiddenPages} total={unlistedRefs.length} size={HIDDEN_PAGE_SIZE} unit="批" label={hasVisiblePage ? '非当前页已选批次' : '已选批次'} onPage={setHiddenPage} />}
       </div>}
     </div>}
     <ErrorBox error={read.error} /><ErrorBox error={error} />{(read.error || error) && <Button icon="refresh-cw" disabled={disabled || loading || selecting} onClick={() => filter({})}>刷新批次</Button>}
-    {loading || selecting ? <EmptyState kind="loading" title={selecting ? '正在核对全部选择范围' : '正在读取批次'} /> : data && !visible.length ? <EmptyState kind="filtered" title="当前筛选没有可选批次" hint="调整关键词或齐套筛选后再试。" action={<Button onClick={() => { setQuery(''); rescope(baseScope(day)); }}>清除筛选</Button>} /> : null}
-    {!loading && data && <div className="pf-picker-list">{visible.map(row => <label className="pf-picker-row" key={row.ref}>
-      <input type="checkbox" aria-label={'选择 ' + row.business_code} checked={chosen.has(row.ref)} disabled={busy} onChange={() => toggle(row.ref)} />
-      <strong>{row.business_code}</strong><span>{row.relationships.part_no} · {row.label}</span><span>{row.relationships.operation_count} 道工序</span>
-      <DueDate value={row.fields.due_date} /><span>优先级：{APSBatchContract.label('priority', row.fields.priority)}</span>
-      <span>{APSBatchContract.label('status', row.status)} · {APSBatchContract.readyLabel(row.display_ready_status)}</span>
-    </label>)}</div>}
-    {data && <Pager page={data.page} size={scope.size} sizes={[20, 50, 100]} unit="批" label="批次" busy={busy}
+    {!hasVisiblePage ? pendingTitle && <EmptyState kind="loading" title={pendingTitle} />
+      : !visible.length && <EmptyState kind="filtered" title="当前筛选没有可选批次" hint="调整关键词或齐套筛选后再试。" action={<Button disabled={busy} onClick={() => { setQuery(''); rescope(baseScope(day)); }}>清除筛选</Button>} />}
+    {hasVisiblePage && <div className="pf-picker-list wb-table-frame" role="region" aria-label="可选排产批次列表" tabIndex={0} aria-busy={loading || selecting}>{visible.map(row => {
+      const chassis = chassisSet.has(row.ref);
+      return <label className="pf-picker-row" key={row.ref} data-pf-chassis={chassis || undefined}>
+      <input type="checkbox" aria-label={'选择 ' + row.business_code} checked={chassis || chosen.has(row.ref)} disabled={busy || chassis} onChange={() => toggle(row.ref)} />
+      <span className="pf-picker-code"><strong>{row.business_code}</strong>{chassis && <span className="pill ok" data-pf-chassis-badge>在用计划 · 自动带入</span>}{row.pinned && <span className="pill warn" data-pf-pinned-badge>已钉死</span>}</span>
+      <span className="pf-picker-part">{row.relationships.part_no} · {row.label}</span><span className="pf-picker-ops">{row.relationships.operation_count} 道工序</span>
+      <DueDate value={row.fields.due_date} /><span className="pf-picker-priority">优先级：{APSBatchContract.label('priority', row.fields.priority)}</span>
+      <span className="pf-picker-status">{APSBatchContract.label('status', row.status)} · {APSBatchContract.readyLabel(row.display_ready_status)}</span>
+    </label>; })}</div>}
+    {hasVisiblePage && <Pager page={shownData.page} size={scope.size} sizes={[20, 50, 100]} unit="批" label="批次" busy={busy}
       onSize={size => filter({ size })} onPage={page => rescope(old => ({ ...old, page, snapshot_ref: snapshot }))} />}
   </section>;
 }

@@ -6,6 +6,8 @@ import RunGenerationContract from './RunGenerationContract.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import RunOperationEffort from './RunOperationEffort.jsx';
+import SegmentLaneModel from './SegmentLaneModel.js';
+import ArrangementExecutor from './ArrangementExecutor.js';
 import { Reasons } from './RunReasons.jsx';
 import GanttRouteList from './GanttRouteList.jsx';
 
@@ -92,34 +94,70 @@ function Generation({ data, analysis, meta }) {
 function DetailFacts({ rows }) {
   return <dl>{rows.map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value == null ? '未记录' : value}</dd></div>)}</dl>;
 }
-function Detail({ data, prepared, task, segmentIndex, onClose, onRelated, onCollapse }) {
+// isStacked 是候选布局容器的并排预算读取器（RunCandidateWorkspace 在 .rc-main 上接 useDetailStack）：甘特详情抽屉开窗时，只有被堆到甘特下方才自动滚入视口。
+function Detail({ data, prepared, task, segmentIndex, baselineItem = null, reveal = 0, revealOnMount = true, isStacked, onClose, onRelated, onCollapse }) {
   const M = RunCandidateModel;
   // 选中的是某一实占段时，与悬停文案（M.title）同一语义：写出这一段的序号、起止和资源，并保留整道起止。
   const seg = task && segmentIndex != null && task.occupied_segments[segmentIndex];
   const compact = !!onCollapse, execution = task && task.execution_at_generation;
   const routineUnreported = execution && execution.execution_state === 'unreported' && ['complete', 'incomplete'].includes(execution.data_quality);
-  const recordsCollapsible = compact || routineUnreported, RecordSection = recordsCollapsible ? 'details' : 'section', RecordHeading = recordsCollapsible ? 'summary' : 'h4', panel = React.useRef(null);
-  React.useEffect(() => { if (compact && window.matchMedia('(max-width:1050px)').matches) panel.current.scrollIntoView({ block: 'nearest' }); }, [compact]);
-  const batchQuantityLabel = data.reference ? '排产时整批量' : '生成时整批量', savedLockLabel = data.reference ? '基准保存标记' : '方案保存标记';
-  const supplierApplicable = task && (task.source === 'external' || task.supplier);
-  const sourceKeys = new Set([batchQuantityLabel, '外协商', '来源', savedLockLabel]);
+  const recordsCollapsible = compact || routineUnreported, RecordSection = recordsCollapsible ? 'details' : 'section', RecordHeading = recordsCollapsible ? 'summary' : 'h4', panel = React.useRef(null), bodyRef = React.useRef(null);
+  const selectionKey = task
+    ? 'task:' + (task.row_ref || task.operation_ref) + ':' + (segmentIndex == null ? '' : segmentIndex)
+    : baselineItem ? 'base:' + baselineItem.comparison.operation_ref + ':' + (baselineItem.segIndex == null ? '' : baselineItem.segIndex) : '';
+  React.useEffect(() => {
+    if (panel.current && (reveal > 0 || compact && revealOnMount && isStacked())) {
+      panel.current.scrollIntoView({ block: 'nearest' });
+    }
+  }, [compact, reveal, revealOnMount]);
+  // 只在页内从一道已选工序换到另一道时把详情滚回顶部；从未选中到第一次选中（F5、前进后退、页内返回恢复的焦点）不动，
+  // 详情的滚动位置归壳层恢复（与 PlanDetailsUI 同一规则）。
+  const shownSelection = React.useRef('');
+  React.useEffect(() => {
+    const previous = shownSelection.current;
+    if (!selectionKey) return;
+    shownSelection.current = selectionKey;
+    if (previous && previous !== selectionKey) (compact ? bodyRef.current : panel.current).scrollTop = 0;
+  }, [selectionKey]);
+  // 自制工序不带外协供应商（写入边界保证），供应商一行只属于外协工序。
+  const supplierApplicable = task && ArrangementExecutor.isExternal(task.source);
+  const sourceKeys = new Set(['归档整批量', ArrangementExecutor.terms.supplier, '来源', '保留原因']);
   const facts = task ? [['零件', task.part_label], ['工序顺序', M.number(task.sequence)],
         ['分件', task.piece_id === null ? task.data_gaps.some(g => g.field === 'piece_id') ? '分件未记录' : '共同工序' : task.piece_id],
-        ['本工序目标量', M.quantityLabel(task)], [batchQuantityLabel, M.quantityLabel(task, 'batch_quantity')], ['交期', WorkbenchTerms.due_date(task.due_date, task.due_state, task.due_issue)],
-        ...(seg ? [['实占段', '第 ' + (segmentIndex + 1) + ' / ' + task.occupied_segments.length + ' 段'],
+        ['本工序目标量', M.quantityLabel(task)], ['归档整批量', M.quantityLabel(task, 'batch_quantity')], ['交期', WorkbenchTerms.due_date(task.due_date, task.due_state, task.due_issue)],
+        ...(seg ? [[SegmentLaneModel.roleLabel(seg), '第 ' + (segmentIndex + 1) + ' / ' + task.occupied_segments.length + ' 段'],
           ['本段开始', M.timeLabel(seg.start)], ['本段结束', M.timeLabel(seg.end)],
           ['本段设备', M.segmentResourceLabel(task, seg, 'machine')], ['本段人员', M.segmentResourceLabel(task, seg, 'operator')]] : []),
         [seg ? '整道开始' : '开始', task.start && M.timeLabel(task.start)], [seg ? '整道结束' : '结束', task.end && M.timeLabel(task.end)], ['设备', M.resourceLabel(task, 'machine')], ['人员', M.resourceLabel(task, 'operator')],
-        ...(supplierApplicable ? [['外协商', M.resourceLabel(task, 'supplier')]] : []), ['来源', WorkbenchTerms.operation_sources[task.source]],
-        [savedLockLabel, typeof task.locked === 'boolean' ? task.locked ? '是' : '否' : null], ['安排状态', task.reason ? task.reason.message : data.reference ? '已保存正式归档安排' : '已保存候选安排']] : [];
+        ...(supplierApplicable ? [[ArrangementExecutor.terms.supplier, M.resourceLabel(task, 'supplier')]] : []), ['来源', WorkbenchTerms.operation_sources[task.source]],
+        // 保留原因只属于已排的安排；未安排的工序（row_ref 为 null）没有这一项。
+        ...(task.row_ref != null ? [['保留原因', WorkbenchTerms.retention_reasons[task.retention_reason]]] : []),
+        ['安排状态', task.reason ? task.reason.message : data.reference ? '已保存正式归档安排' : '已保存候选安排']] : [];
   const reference = task && <WorkbenchReference entries={{ '安排编号': task.row_ref, '工序编号': task.operation_ref, '批次编号': task.batch_ref,
     '设备编号': task.machine && task.machine.ref, '人员编号': task.operator && task.operator.ref,
-    ...(seg ? { '本段设备编号': seg.machine.ref, '本段人员编号': seg.operator.ref } : {}),
+    ...(seg ? { '本段设备编号': seg.machine && seg.machine.ref, '本段人员编号': seg.operator && seg.operator.ref } : {}),
     '供应商编号': task.supplier && task.supplier.ref }} />;
+  const baseRow = !task && baselineItem ? baselineItem.comparison : null;
+  const baseSeg = !task && baselineItem && baselineItem.segment ? baselineItem.segment : null;
+  const baseSubSeg = baseSeg && baselineItem.segIndex != null ? baseSeg.occupied_segments[baselineItem.segIndex] : null;
+  const baseFacts = baseRow && baseSeg ? [
+    ['记录性质', '原安排（只读）'],
+    ['工序顺序', M.number(baseRow.sequence)],
+    ...(baseSubSeg ? [[SegmentLaneModel.roleLabel(baseSubSeg), '第 ' + (baselineItem.segIndex + 1) + ' / ' + baseSeg.occupied_segments.length + ' 段'],
+      ['本段开始', M.timeLabel(baseSubSeg.start)], ['本段结束', M.timeLabel(baseSubSeg.end)]] : []),
+    ['开始', M.timeLabel(baseSeg.start)], ['结束', M.timeLabel(baseSeg.end)],
+    ['设备', baseSubSeg ? M.segmentResourceLabel(baseSeg, baseSubSeg, 'machine') : M.resourceLabel(baseSeg, 'machine')],
+    ['人员', baseSubSeg ? M.segmentResourceLabel(baseSeg, baseSubSeg, 'operator') : M.resourceLabel(baseSeg, 'operator')],
+    ...(ArrangementExecutor.isExternal(baseSeg.source) ? [[ArrangementExecutor.terms.supplier, M.resourceLabel(baseSeg, 'supplier')]] : []),
+    ['来源', WorkbenchTerms.operation_sources[baseSeg.source]],
+  ] : [];
   return <aside ref={panel} className={'rc-detail' + (compact ? ' wb-gantt-detail-panel' : '')} id={compact ? 'candidate-gantt-detail' : undefined} aria-label={data.reference ? '正式归档工序详情' : '候选工序详情'}>
-    <header className={compact ? 'wb-gantt-detail-header' : 'rc-heading'}><h3>工序详情</h3>{compact ? <Button icon="panel-right-close" onClick={onCollapse}>收起详情</Button> : task && <Button icon="x" aria-label="关闭工序详情" onClick={onClose} />}</header>
-    <div className={compact ? 'wb-gantt-detail-body' : undefined} data-wb-scroll-key={compact ? 'candidate-inspector' : undefined}>
-    {!task ? <p className="rc-muted">尚未选择工序</p> : <><strong>{task.batch_label} · {task.process_label}</strong>
+    <header className={compact ? 'wb-gantt-detail-header' : 'rc-heading'}><h3>{baseRow ? '原安排详情（只读）' : '工序详情'}</h3>{compact ? <Button icon="panel-right-close" onClick={onCollapse}>收起详情</Button> : (task || baseRow) && <Button icon="x" aria-label="关闭工序详情" onClick={onClose} />}</header>
+    <div ref={bodyRef} className={compact ? 'wb-gantt-detail-body' : undefined} data-wb-scroll-key={compact ? 'candidate-inspector' : undefined}>
+    {!task && baseRow ? <><strong>{baseRow.batch_label} · {baseRow.process_label}</strong>
+      <DetailFacts rows={baseFacts} />
+      <WorkbenchReference entries={{ '工序编号': baseRow.operation_ref, '原安排编号': baseSeg && baseSeg.row_ref }} /></>
+    : !task ? <p className="rc-muted">尚未选择工序</p> : <><strong>{task.batch_label} · {task.process_label}</strong>
       <DetailFacts rows={compact ? facts.filter(([key]) => !sourceKeys.has(key)) : facts} />
       <RunOperationEffort.Detail value={task.operation_effort} compact={compact} />
       {!compact && reference}
@@ -130,7 +168,8 @@ function Detail({ data, prepared, task, segmentIndex, onClose, onRelated, onColl
       </div></RecordSection><Reasons rows={task.data_gaps} /></>}</div>
   </aside>;
 }
-function Delivery({ data, onLast }) {
+// busy：交付风险是主读取进行中保留的上一次展示值，本表翻页照常，「定位末端工序」保留位置但不可点。
+function Delivery({ data, onLast, busy }) {
   const M = RunCandidateModel, F = WorkbenchFormat, T = WorkbenchTerms;
   const [page, setPage] = React.useState(1), summary = data.summary;
   const pages = Math.max(1, Math.ceil(data.items.length / 20)), current = Math.min(page, pages);
@@ -140,7 +179,7 @@ function Delivery({ data, onLast }) {
       {value === null && summary.known_due_count > 0 && <small>已知小计 {M.number(subtotal)}</small>}</dd></div>)}
       <div><dt>关联批次</dt><dd>{M.number(summary.batch_count)}</dd></div></dl>
     {data.issues.map((issue, index) => <p className="rc-notice" key={index}>{issue.message}</p>)}
-    <div className="rc-table wb-table-frame" data-sticky-head data-sticky-actions><table className="wb-table" aria-label="候选交付风险列表"><caption className="wb-visually-hidden">候选交付风险列表</caption><thead><tr>{['批次 / 零件', '批量 / ' + T.arrangement_labels.status, '交期', T.finish_label(hasActual), hasActual ? '交付状态' : '预计交付', '末端工序 / 依据'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
+    <div className="rc-table wb-table-frame" data-sticky-head aria-busy={busy || undefined}><table className="wb-table" aria-label="候选交付风险列表"><caption className="wb-visually-hidden">候选交付风险列表</caption><thead><tr>{['批次 / 零件', '批量 / ' + T.arrangement_labels.status, '交期', T.finish_label(hasActual), hasActual ? '交付状态' : '预计交付', '末端工序 / 依据'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
       <tbody>{data.items.slice((current - 1) * 20, current * 20).map(row => {
         const missing = T.missing_arrangements(row.ordinary_unscheduled_operation_count, row.deferred_operation_count);
         const closedOut = row.delivery_source === 'closed_out_actual', actual = T.is_actual_delivery(row);
@@ -151,7 +190,7 @@ function Delivery({ data, onLast }) {
           {actual && row.planned_finish && <small>报工确认完工</small>}
           {!actual && !row.planned_finish && row.partial_planned_finish && <small title={M.timeLabel(row.partial_planned_finish)}>{T.arrangement_labels.partial_finish}：{F.dateTime(row.partial_planned_finish)}</small>}</td>
         <td>{T.delivery_risk_label(row.risk, row.delivery_source)}{row.delay_hours > 0 && <small>{M.number(row.delay_hours)} 小时</small>}</td>
-        <td>{closedOut ? <small>排产起日前已整批结案</small> : row.last_operations.map(task => <Button key={task.row_ref} icon="search" className="mini" onClick={() => onLast(task)}
+        <td>{closedOut ? <small>排产起日前已整批结案</small> : row.last_operations.map(task => <Button key={task.row_ref} data-wb-print-value icon="search" className="mini" disabled={busy} onClick={() => onLast(task)}
           aria-label={'定位末端工序 ' + row.batch_id + ' ' + task.sequence + (task.piece_id ? ' ' + task.piece_id : '')}>
           {M.number(task.sequence)} {task.process_label}{task.piece_id && ' · ' + task.piece_id}</Button>)}
           {row.issues.map((code, index) => <small key={index}>{T.delivery_issue(code)}</small>)}</td>

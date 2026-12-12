@@ -3,7 +3,8 @@ import K from './CalendarContract.js';
 import APSResourceAPI from './resource-api.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { Button, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
-import { Fields, Policy, RefreshResult, fieldPaths } from './CalendarFields.jsx';
+import { Fields, Policy, fieldPaths } from './CalendarFields.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -11,19 +12,20 @@ import { failure } from './shared/contract/kit.js';
 
 // 单日日历：整月读取的写入依据归宿主 ResourceCalendar（basis）。本窗重读整月成功即发布给宿主，草稿仍建在开窗时那一行（base）上；
 // 宿主现值里这一天换成了新的一行就显示核对，等用户采用。重读失败记在宿主，关窗重开仍锁住新提交，重放未决命令不受这些限制。
-function CalendarDayDialog({ day, basis, command, onClose, refreshState, onRefresh }) {
+// settlement 是宿主对这次回执的写后读结算：保存确收后窗口留着，重读进行中锁住关闭，读回本月就在上方显示最新的这一天。
+function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
   const [base, setBase] = React.useState(day), [value, setValue] = React.useState(() => K.draft(day));
   const [error, setError] = React.useState(null), [clearing, setClearing] = React.useState(false), [readError, setReadError] = React.useState(null);
   const formRef = React.useRef(null), formId = React.useId();
   const done = command.phase === 'done';
   const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: 'calendar-day-' + formId,
-    dirty: !done && (clearing || !K.sameDraft(value, K.draft(base)) || command.busy || command.unconfirmed),
+    dirty: !done && (!K.sameDraft(value, K.draft(base)) || command.busy || command.unconfirmed),
     message: command.unconfirmed ? '上次工作日历提交结果尚未确认，离开前请先核对。' : '工作日历有尚未保存的修改。' });
   const reread = useGuardedRun({ intent: command, guardOwner, getSubject: () => base.date });
   const reading = reread.loading;
   const disabled = command.busy || command.refreshing || done || reading, editLocked = disabled || command.unconfirmed;
   async function close(detail) {
-    if (command.busy || command.refreshing || reading) return;
+    if (command.busy || command.refreshing || reading || settlement.loading) return;
     if (!(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
     if (command.unconfirmed) command.abandon();
     onClose();
@@ -38,6 +40,8 @@ function CalendarDayDialog({ day, basis, command, onClose, refreshState, onRefre
       : latest !== base ? '请先核对最新资料。'
         : rejected ? WorkbenchTerms.outcomes.stale : '';
   const review = !done && !reading && !basis.loadFailed && month && latest !== base ? latest : null;
+  // 上方现状区：编辑期间是开窗时那一行（base）；保存完成且宿主回读成功后，是最新读到的这一天。
+  const shownDay = done && settlement.done ? latest : base;
   function reloadContext() {
     if (disabled) return;
     const year = Number(base.date.slice(0, 4)), monthNumber = Number(base.date.slice(5, 7));
@@ -68,22 +72,24 @@ function CalendarDayDialog({ day, basis, command, onClose, refreshState, onRefre
     setClearing(next); setError(null);
     command.clearRejection();
   }
-  return <Modal title={base.date + ' · 工作日历'} icon="calendar-days" onClose={close} guardOwner={guardOwner} locked={command.busy || reading}
-    footer={<><Button disabled={command.busy || reading} onClick={close}>{done ? '关闭' : '取消'}</Button>
+  return <Modal title={base.date + ' · 工作日历'} icon="calendar-days" onClose={close} guardOwner={guardOwner} locked={command.busy || reading || settlement.loading}
+    footer={<><Button disabled={command.busy || reading || settlement.loading} onClick={close}>{done ? '关闭' : '取消'}</Button>
       {!done && !clearing && base.explicit && <Button icon="minus" disabled={editLocked || Boolean(reason)} onClick={() => toggleClearing(true)}>清除单独设置</Button>}
       {!done && clearing && <Button disabled={editLocked} onClick={() => toggleClearing(false)}>返回编辑</Button>}
       {!done && <Button type="submit" form={formId} className="btn primary" icon={clearing ? 'minus' : 'check'} busy={disabled} reason={command.unconfirmed ? '' : reason} reasonDisplay={command.stale || rejected ? 'tooltip' : 'inline'}>
         {clearing ? '确认清除，恢复默认' : '保存配置'}</Button>}</>}>
     <form id={formId} ref={formRef} className="modal-b form scroll" onSubmit={save} noValidate>
-      <div style={{ borderBottom: '1px solid var(--ui-border)', paddingBottom: 12, marginBottom: 16 }}><Policy value={base} /></div>
+      <div style={{ borderBottom: '1px solid var(--ui-border)', paddingBottom: 12, marginBottom: 16 }}><Policy value={shownDay} /></div>
       {clearing ? <p>将清除 <b>{base.date}</b> 的单独设置，改用该日期的默认规则。{WorkbenchTerms.personal_calendar}和班次不变。</p> :
-        <Fields value={value} error={error || command.error} disabled={editLocked} onChange={next => { setValue(next); setError(null); command.clearRejection(); }} />}
-      <ErrorBox error={error} excludePaths={clearing ? [] : fieldPaths} /><Feedback command={command} excludePaths={clearing || error ? [] : fieldPaths} /><ErrorBox error={readError} />
+        <Fields value={value} error={error || command.error} disabled={editLocked} onChange={next => { setValue(next); setError(null); command.clearRejection(); }}
+          restNote={K.storedRest(base) ? '保存时这一天已登记的安排不变（见上方）。' : '保存后这一天将清除工作时段，普通件和急件都不可排。'} />}
+      <ErrorBox error={error} excludePaths={clearing ? [] : fieldPaths(value)} /><Feedback command={command} excludePaths={clearing || error ? [] : fieldPaths(value)} settlement={settlement} /><ErrorBox error={readError} />
       {!done && <Button icon="refresh-cw" busy={reading} disabled={command.busy} onClick={reloadContext}>{WorkbenchTerms.refresh_latest}</Button>}
       {review && <div className="match-note is-block">
         <p>最新资料已读取，已填写的内容保持不变。请核对后继续编辑。</p><Policy value={review} />
         <Button disabled={disabled} onClick={accept}>{WorkbenchTerms.accept_latest}</Button></div>}
-      {done && <RefreshResult state={refreshState} onRefresh={onRefresh} />}
+      {done && settlement.done && <p role="status">已刷新，显示最新工作日历。</p>}
+      {done && <SavedResult settlement={settlement} subject="工作日历" />}
     </form></Modal>;
 }
 

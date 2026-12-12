@@ -19,7 +19,7 @@ const statuses = {
 };
 const textFields = {
   material: ['spec', 'unit', 'remark'], op_type: ['category', 'default_merge_mode', 'remark'],
-  machine: [], operator: [], supplier: []
+  machine: ['remark'], operator: ['remark'], supplier: ['remark']
 };
 // 每种可编辑资料都登记关系表；空表表示这类资料没有关系字段。
 const relations = {
@@ -90,10 +90,14 @@ function fieldLabels(kind, category) {
   if (kind === 'machine') labels.category = '设备分类（只读）';
   return labels;
 }
+// 基础资料关系列、默认班次与表单空值文案（与后端 core/models/workbench_terms.py 同字）。
+const EMPTY_RELATION_LABEL = '未选';
+const DEFAULT_SHIFT_PROFILE_LABEL = '跟随全局工作日历';
+const EMPTY_FIELD_LABEL = '未填写';
 // 词表里的三项取值受库表 CHECK 约束（OpTypes.category、WorkbenchOpTypePolicies.default_merge_mode、人员与供应商资料的
 // inactive_reason），导入预览的提议值也先过同一套资料准入，词表外的码进不来；其余项是数字或自由文本，照原值显示。
 function fieldValue(kind, key, value) {
-  if (value == null || value === '') return '未填写';
+  if (value == null || value === '') return EMPTY_FIELD_LABEL;
   const values = {
     category: WorkbenchTerms.op_type_categories, default_merge_mode: WorkbenchTerms.merge_modes,
     inactive_reason: { disabled: '停用', leave: '请假', pending_review: '待复核' }
@@ -108,7 +112,6 @@ function draft(kind, current, category = '') {
   const result = { business_code: current ? current.business_code : '', label: current ? current.label : '', fields: {}, relationships: {} };
   textFields[kind].forEach(key => { result.fields[key] = fields[key] == null ? '' : fields[key]; });
   if (kind === 'op_type' && !current) result.fields.category = category;
-  if (kind === 'op_type' && result.fields.category === 'internal') result.fields.default_merge_mode = '';
   if (statuses[kind]) result.fields.status = current ? current.status : '';
   if (kind === 'material') result.fields.stock_qty = fields.stock_qty == null ? '' : String(fields.stock_qty);
   if (kind === 'supplier') result.fields.default_days = fields.default_days == null ? '' : String(fields.default_days);
@@ -118,6 +121,7 @@ function draft(kind, current, category = '') {
     result.relationships[item.key] = value === null ? (item.multiple ? [] : '') : value;
   });
   // 人员技能区分“未登记”（skills_declared=false 且空数组）与“明确空集合”（skills_declared=true 且空数组）。
+  // 草稿的 skillsDeclared 只管技能选空时算不算已登记：已登记的人一直算，未登记的人只有明确勾选“登记为没有技能”才算；勾选技能不改它。
   if (kind === 'operator') {
     result.skillsDeclared = current ? Boolean(current.relationships.skills_declared) : false;
   }
@@ -126,7 +130,7 @@ function draft(kind, current, category = '') {
 function relationSemantic(kind, value, item) {
   const raw = value.relationships[item.key];
   if (kind === 'operator' && item.key === 'skill_refs') {
-    return !value.skillsDeclared && (!Array.isArray(raw) || raw.length === 0) ? null : raw;
+    return !value.skillsDeclared && raw.length === 0 ? null : raw;
   }
   return raw;
 }
@@ -206,15 +210,18 @@ function rebaseDraft(kind, value, original, after, category) {
   Object.keys(fresh.fields).forEach(k => {
     next.fields[k] = merged.draft['f:' + k];
   });
+  // 自制工种用不上默认周期规则，合并按空值比较；本地也选着自制时，隐藏期间的原选择照样留在草稿里，选回外协还是它。
   if (kind === 'op_type' && next.fields.category === 'internal') {
-    next.fields.default_merge_mode = '';
+    next.fields.default_merge_mode = value.fields.category === 'internal' ? value.fields.default_merge_mode : '';
   }
   relations[kind].forEach(item => {
     const val = merged.draft['r:' + item.key];
     next.relationships[item.key] = val === null ? (item.multiple ? [] : '') : val;
   });
+  // 合并后是未登记就不算登记；登记了空集合就算；有技能时，选空算不算登记沿用新基线或本地已有的登记。
   if (kind === 'operator') {
-    next.skillsDeclared = merged.draft['r:skill_refs'] !== null;
+    const skills = merged.draft['r:skill_refs'];
+    next.skillsDeclared = skills !== null && (!skills.length || fresh.skillsDeclared || value.skillsDeclared);
   }
   return { draft: next, baseline: fresh, conflicts: merged.conflicts, locked: merged.locked, notice: reconcileNotice(merged) };
 }
@@ -272,23 +279,23 @@ function input(kind, value, original, category) {
   if (errors.length) throw failure('请核对标红的项。', { fields: errors });
   return result;
 }
-// 只在命令已完成（commandReceipt 校验通过，data 已定型为对象）后调用；个人日历等命令不回 entity_ref，沿用意图里的记录编号。
-function resultRef(result, fallback) {
-  return result.data.entity_ref || fallback;
-}
 // 批量删除回执带 deleted_count 与逐条 rows；其他回执没有删除记录，给空数组。只在命令完成后调用。
 function removedRefs(result) {
   return own(result.data, 'deleted_count') ? result.data.rows.map(row => row.entity_ref) : [];
 }
+// 人员未设班次时默认跟随全局工作日历（个人日历优先），不显示易误导的“未选”。
+function emptyRelationLabel(field) {
+  return field === 'shift_profile_ref' ? DEFAULT_SHIFT_PROFILE_LABEL : EMPTY_RELATION_LABEL;
+}
 const APSResourceContract = {
   nodes, statuses, relations, own, missingContext, blocked, listBlocked, monthGrid,
   stale, fieldErrors, fieldMessages, statusLabel, resourceName, codeLabel, nameLabel, fieldLabels, fieldValue,
-  draft, sameDraft, rebaseDraft, input, resultRef, removedRefs
+  emptyRelationLabel, draft, sameDraft, rebaseDraft, input, removedRefs
 };
 export {
   APSResourceContract,
   nodes, statuses, relations, own, missingContext, blocked, listBlocked, monthGrid,
   stale, fieldErrors, fieldMessages, statusLabel, resourceName, codeLabel, nameLabel, fieldLabels, fieldValue,
-  draft, sameDraft, rebaseDraft, input, resultRef, removedRefs
+  emptyRelationLabel, draft, sameDraft, rebaseDraft, input, removedRefs
 };
 export default APSResourceContract;

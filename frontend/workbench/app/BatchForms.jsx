@@ -5,51 +5,51 @@ import { useQuery } from './shared/session/query.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
 import { Button, Modal, ErrorBox, Issues, focusFirstInvalid } from './ResourceControls.jsx';
-import { BaseFields, display, rawDateEntry, rawDateEntries } from './BatchControls.jsx';
+import { BaseFields, display, rawDateEntry } from './BatchControls.jsx';
+import { SyncPreview } from './BatchSyncPreview.jsx';
+import { BulkRows, GenerationRows, SplitQuantity, SplitPlan, UnsplitPlan } from './BatchPreviewBodies.jsx';
+import { useWriteExpiry } from './shared/session/write-basis.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { Feedback } from './ResourceForms.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { failure, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 
-// Maintenance and confirmation values keep the accepted numeric precision.
-const ENTERED_HOURS = { exact: true }, ENTERED_DAYS = { exact: true };
 // basis 是本弹窗依据的写入依据持有者：新增用列表读取的持有者（取 create_context），编辑用打开批次的详情持有者。
 // 草稿建在开窗时的现值 base 上；刷新成功就把读到的资料发布给持有者，现值与 base 不是同一份时显示核对、等用户采用。
 // 刷新失败交给宿主的 onReadFailure 判定（编辑时整批 404 由宿主退役批次）；subjectRetired 是宿主对打开批次的退役结论，新增时恒为 false。
-function BaseEditor({ creating, basis, onReadFailure, subjectRetired, command, onClose, onCommitted }) {
+// settlement：宿主对本窗这次回执的写后读结算（「刷新保存结果」只重读）：重读进行中锁住全部关闭入口，读到后宿主就关窗。
+// partRef 是新增时预选的零件：草稿和未改动基线都从它开始，所以预选本身不算未保存修改。
+function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetired, command, onClose, settlement }) {
   const [base, setBase] = React.useState(() => basis.current);
   const entity = creating ? null : base.data, context = creating ? base.data.create_context : entity.write_context;
-  const baseDraft = React.useMemo(() => B.draft(entity), [entity]);
+  const baseDraft = React.useMemo(() => entity ? B.draft(entity) : { ...B.draft(null), part_ref: partRef }, [entity]);
   const [value, setValue] = React.useState(baseDraft);
   const [error, setError] = React.useState(null);
-  const form = React.useId(), guardId = React.useId(), action = entity ? 'update' : 'create', seen = React.useRef(null);
+  const form = React.useId(), guardId = React.useId(), action = entity ? 'update' : 'create';
   const formElement = React.useRef(null);
-  const paths = ['business_code', 'part_ref', ...B.fields.map(key => 'fields.' + key)];
+  const paths = ['business_code', 'plan_code', 'part_ref', ...B.fields.map(key => 'fields.' + key)];
   const admitted = React.useMemo(() => B.admitDraft(value, entity), [value, entity]);
   const currentError = error || command.error;
   const formDirty = React.useMemo(() => entity
     ? admitted.errors.length > 0 || Object.keys(admitted.body.fields).length > 0
-    : value.business_code !== baseDraft.business_code || value.part_ref !== baseDraft.part_ref
+    : value.business_code !== baseDraft.business_code || value.plan_code !== baseDraft.plan_code || value.part_ref !== baseDraft.part_ref
       || B.fields.some(key => key === 'quantity' ? value.quantity.trim() !== '' : !B.sameField(key, value[key], baseDraft[key])),
     [entity, admitted, value, baseDraft]);
   const done = command.phase === 'done';
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => (entity ? entity.ref : null) });
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: subjectGuardDirty(subjectRetired, formDirty, { done, busy: command.busy || reread.loading, unconfirmed: command.unconfirmed }),
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: subjectGuardDirty(subjectRetired, formDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: '批次资料尚未保存或存在待核对提交，离开会丢失本次填写。' });
   React.useEffect(() => { if (currentError) focusFirstInvalid(formElement.current); }, [currentError]);
   async function close(detail) {
-    if (command.busy || command.refreshing || reread.loading) return;
+    if (command.busy || command.refreshing || reread.loading || settlement.loading) return;
     if (!(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
     if (command.unconfirmed) command.abandon();
     onClose();
   }
   const choices = useQuery(signal => APSBatchAPI.choices(signal), [], { enabled: !entity });
-  React.useEffect(() => {
-    if (!done || seen.current === command.result.receipt_ref) return;
-    seen.current = command.result.receipt_ref; onCommitted(command.result);
-  }, [done, command.result]);
   const locked = command.busy || command.refreshing || done || reread.loading;
   const editLocked = locked || command.unconfirmed || subjectRetired || Boolean(entity && basis.loadFailed);
   const latest = !done && basis.current !== null && basis.current !== base ? basis.current : null;
@@ -117,13 +117,14 @@ function BaseEditor({ creating, basis, onReadFailure, subjectRetired, command, o
     }
     catch (error) { setError(error); }
   }
-  return <Modal title={entity ? '编辑批次基础信息' : '新增批次'} icon="box" guardOwner={guardOwner} locked={command.busy || command.refreshing || reread.loading} onClose={close} footer={<>
-    <Button onClick={close} disabled={command.busy || command.refreshing || reread.loading}>{done || subjectRetired ? '关闭' : '取消'}</Button>
+  return <Modal title={entity ? '编辑批次基础信息' : '新增批次'} icon="box" guardOwner={guardOwner} locked={command.busy || command.refreshing || reread.loading || settlement.loading} onClose={close} footer={<>
+    <Button onClick={close} disabled={command.busy || command.refreshing || reread.loading || settlement.loading}>{done || subjectRetired ? '关闭' : '取消'}</Button>
     {!done && <Button type="submit" form={form} icon="check" className="btn primary" disabled={submitBlocked}
       reasonDisplay="inline" reason={command.unconfirmed ? '' : submitReason}>{entity ? '保存基础信息' : '确认新增'}</Button>}</>}>
     <form id={form} ref={formElement} className="modal-b form" onSubmit={submit} noValidate>
       <BaseFields value={value} setValue={next => { setValue(next); setError(null); command.clearRejection(); }} entity={entity} disabled={editLocked} choices={choices.result && choices.result.data} error={currentError} />
-      <ErrorBox error={error} excludePaths={paths} /><ErrorBox error={choices.error} /><Feedback command={command} excludePaths={error ? [] : paths} />
+      <ErrorBox error={error} excludePaths={paths} /><ErrorBox error={choices.error} /><Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
+      {done && <SavedResult settlement={settlement} />}
       {!done && <Button icon="refresh-cw" disabled={locked || subjectRetired} onClick={reload}>{WorkbenchTerms.refresh_latest}</Button>}
       {review && <div className="batch-band"><Issues issues={[{ message: '已读到最新资料，已填写的内容没有被覆盖。' }]} />
         {entity && <dl>{B.fields.map(key => {
@@ -134,84 +135,78 @@ function BaseEditor({ creating, basis, onReadFailure, subjectRetired, command, o
     </form>
   </Modal>;
 }
-function SyncPreview({ preview }) {
-  const changeNames = { added: '新增', removed: '删除', updated: '修改', unchanged: '内容不变' };
-  const operation = row => row ? <><div>{row.label} · {WorkbenchTerms.operation_sources[row.source]}</div>
-    {row.source === 'internal' ? <div>换型 {WorkbenchFormat.hours(row.setup_hours, ENTERED_HOURS)} / 单件 {WorkbenchFormat.hours(row.unit_hours, ENTERED_HOURS)}</div>
-      : <><div>{row.external_group && row.external_group.merge_mode === 'merged' ? '整组周期 ' + WorkbenchFormat.number(row.external_group.total_days, ENTERED_DAYS) : '本序周期 ' + WorkbenchFormat.number(row.external_days, ENTERED_DAYS)} 天</div>
-        {row.external_group && <div>外协段：工序 {row.external_group.start_sequence} 至 {row.external_group.end_sequence}</div>}
-        <div>供应商：{row.resources.supplier ? row.resources.supplier.label : '未填写'}</div></>}</> : '—';
-  const groups = preview.external_groups, groupList = rows => rows.length ? <ul>{rows.map((row, index) => <li key={index}>
-    工序 {row.start_sequence} 至 {row.end_sequence}{row.piece_id ? ' · 分件 ' + row.piece_id : ''}；成员：{row.member_sequences.join('、')}；
-    {row.merge_mode === 'merged' ? '整段只计算一次 ' + WorkbenchFormat.number(row.total_days, ENTERED_DAYS) + ' 天' : '按各工序周期分别计算'}
-  </li>)}</ul> : '无外协段';
-  return <><div className="batch-sync-summary">{Object.entries(changeNames).map(([key, label]) => <span key={key}>{label} <b>{preview.change_counts[key]}</b> 道</span>)}</div>
-    <div className="batch-preview wb-table-frame" data-sticky-head><table className="tbl wb-table batch-sync-table" aria-label="工序更新前后对照"><caption className="wb-visually-hidden">工序更新前后对照</caption>
-      <thead><tr><th scope="col" style={{ width: 90 }}>工序 / 变化</th><th scope="col">当前批次工序</th><th scope="col">更新后</th></tr></thead><tbody>
-        {preview.changes.map((row, index) => <tr key={index}><td><div>{row.sequence}{row.piece_id ? ' · ' + row.piece_id : ''}</div><div>{changeNames[row.change]}</div></td><td>{operation(row.before)}</td><td>{operation(row.after)}</td></tr>)}
-      </tbody></table></div>
-    {(groups.before.length > 0 || groups.after.length > 0) && <section aria-label="外协段更新前后对照"><h3>外协段更新前后对照</h3>
-      <div className="wb-table-frame"><table className="tbl wb-table"><caption className="wb-visually-hidden">外协段更新前后对照</caption>
-        <thead><tr><th scope="col">当前批次外协段</th><th scope="col">更新后外协段</th></tr></thead>
-        <tbody><tr><td>{groupList(groups.before)}</td><td>{groupList(groups.after)}</td></tr></tbody></table></div></section>}
-    <div className="batch-sync-resources"><h3>设备和人员指定</h3>{preview.cleared_resources.length ? <><p>以下 {preview.cleared_resources.length} 道工序的指定将被清除，更新后可重新指定。</p>
-      <ul>{preview.cleared_resources.map(row => <li key={row.business_code}>{row.business_code}：{[row.machine && '设备 ' + row.machine.label, row.operator && '人员 ' + row.operator.label].filter(Boolean).join('；')}</li>)}</ul></>
-      : <p>当前工序没有设备或人员指定，无需清除。</p>}</div>
-    <p>确认后，将用上表中的工艺工序替换本批次现有工序。</p></>;
+const CONFIRM_LABELS = { sync_confirm: '确认更新工序', split_confirm: '确认拆批', unsplit_confirm: '确认撤销拆批' };
+const BULK_LABELS = { update: '确认变更', copy: '确认变更', delete: '确认删除', generate_operations: '确认生成工序' };
+function previewTitle(action, preview, single) {
+  if (action === 'sync_confirm') return '确认更新批次工序';
+  if (action === 'split_confirm') return '拆批';
+  if (action === 'unsplit_confirm') return '撤销拆批 · ' + preview.child_code;
+  if (single) return '确认删除批次 ' + single;
+  return preview.action === 'generate_operations' ? '批量生成工序' : '确认批量' + ({ update: '修改', delete: '删除', copy: '复制' })[preview.action];
 }
-// preview 是宿主发布、本窗展示的这份预检；confirmable 是宿主给出的这次发布能否确认（确认被明确拒绝后为 false，窗内没有重新预检的入口）。
-function Preview({ preview, confirmable, command, onClose, onCommitted }) {
-  const seen = React.useRef(null), [acknowledged, setAcknowledged] = React.useState(false);
-  const [now, setNow] = React.useState(() => Date.now());
-  const action = preview.operation.split('.')[1], subject = action === 'bulk_confirm' ? preview.preview_ref : preview.entity_ref;
-  // 批量变更与工序更新的预检成功响应必签确认票和到期时间。
-  const expiresAt = preview.write_context.expires_at;
-  React.useEffect(() => {
-    const remaining = Date.parse(expiresAt) - Date.now();
-    if (remaining <= 0) { setNow(Date.now()); return undefined; }
-    const timer = setTimeout(() => setNow(Date.now()), Math.min(remaining + 1, 2147483647));
-    return () => clearTimeout(timer);
-  }, [expiresAt]);
-  const expired = now >= Date.parse(expiresAt);
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ dirty: command.phase !== 'done' && (acknowledged && !expired && confirmable || command.busy || command.unconfirmed),
-    message: '批次变更确认尚未完成，离开会放弃本次确认。' });
-  React.useEffect(() => {
-    if (command.phase !== 'done' || seen.current === command.result.receipt_ref) return;
-    seen.current = command.result.receipt_ref; onCommitted(command.result);
-  }, [command.phase, command.result]);
+// action 是这个窗要确认的动作（工序更新、拆批、撤销拆批或批量确认）；preview 是宿主发布、本窗展示的这份预检，拆批窗刚打开或改了数量时为 null。
+// confirmable 是宿主给出的这次发布能否确认（确认被明确拒绝、改选待重检或重新预检失败后为 false）；loading 是宿主正在重新预检。
+// 窗内能重新预检的只有工序更新（逐道选择、用料去处，由宿主统一持有 syncDraft 与 submittedSync，onRepreview 交完整选择）和拆批（数量，onRepreview 交数量，onEdit 是改了数量）。
+// 整批不能提交（can_confirm 为假，后端不签写票）时：不出现核对勾选与“确认后将……”的说明，确认按钮禁用并写明原因，逐行结果与问题照常显示。
+// settlement：宿主对本窗这次回执的写后读结算（「刷新保存结果」只重读）：重读进行中锁住全部关闭入口，读到后宿主就关窗。
+// 草稿与基础信息、逐道补充、物料编辑、撤出窗同一套判断（subjectGuardDirty）：这次确认过程里任一人工输入都算草稿，离开前提醒。
+// 窗内的输入是拆批数量；宿主持有的输入是批量修改填的条件（drafted）与工序更新草稿（syncDraft）。删除的核对勾选只是确认，不算草稿。
+function Preview({ action, preview, confirmable, loading, error, drafted, syncDraft, submittedSync, subjectRetired, command, onRepreview, onEdit, onClose, settlement }) {
+  const [acknowledged, setAcknowledged] = React.useState(false), [splitText, setSplitText] = React.useState('');
+  const sync = action === 'sync_confirm';
+  const syncStale = sync && syncDraft !== submittedSync;
+  const writable = preview !== null && preview.can_confirm;
+  const { expired, checkExpired } = useWriteExpiry(writable ? preview.write_context.expires_at : null);
+  const done = command.phase === 'done';
+  const entered = drafted || splitText.trim() !== ''
+    || (sync && (Object.keys(syncDraft.choices).length > 0 || Object.keys(syncDraft.materials).length > 0));
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ dirty: subjectGuardDirty(subjectRetired, entered, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
+    message: '批次变更确认尚未完成，离开会放弃本次填写和确认。' });
   async function close(detail) {
-    if (command.busy) return;
-    if (command.phase !== 'done' && !(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
+    if (command.busy || settlement.loading) return;
+    if (!done && !(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
     if (command.unconfirmed) command.abandon();
     onClose();
   }
-  const value = row => {
-    if (!row) return '删除';
-    const rawEntries = rawDateEntries(row.fields);
-    return <><div>{[row.business_code, row.relationships.part_no, ...B.fields.map(key => display(key, row.fields[key]))].join(' · ')}</div>
-      {rawEntries && <WorkbenchReference label="原值" entries={rawEntries} />}
-      {row.operations.map((op, index) => <div key={index}>{op.business_code} · {op.sequence} · {op.label} · {WorkbenchTerms.operation_sources[op.source]} ·
-        {Object.values(op.resources).filter(Boolean).map(resource => resource.label).join(' / ')} · {op.source === 'internal'
-          ? <>换型 {WorkbenchFormat.hours(op.setup_hours, ENTERED_HOURS)} / 单件 {WorkbenchFormat.hours(op.unit_hours, ENTERED_HOURS)}</>
-          : <>{op.external_group && op.external_group.merge_mode === 'merged' ? '整组周期 ' + WorkbenchFormat.number(op.external_group.total_days, ENTERED_DAYS) : '本序周期 ' + WorkbenchFormat.number(op.external_days, ENTERED_DAYS)} 天</>} · {WorkbenchTerms.execution_states[op.execution_state]}</div>)}
-      <div>物料需求 {row.relationships.material_requirement_count} 项</div></>;
-  };
-  const deleting = action === 'bulk_confirm' && preview.action === 'delete';
-  // 只删一个批次时标题直接点名；删除要先核对明细并勾选，主按钮按危险动作着色。
+  const bulk = action === 'bulk_confirm' ? preview.action : null, deleting = bulk === 'delete';
+  // 只删一个批次时标题直接点名，危险色的「确认删除」就是确认；一次删多个批次要先核对明细并勾选。
   const single = deleting && preview.rows.length === 1 && preview.rows[0].before ? preview.rows[0].before.business_code : null;
-  const title = action === 'sync_confirm' ? '确认更新批次工序' : single ? '确认删除批次 ' + single : '确认批量' + ({ update: '修改', delete: '删除', copy: '复制' })[preview.action];
-  const reason = !confirmable ? '当前预检已失效，请关闭后重新核对再确认。' : expired ? '当前预检已过期，请关闭后重新核对再确认。' : deleting && !acknowledged ? '请先核对明细并勾选确认删除。' : '';
+  const needsAcknowledgement = deleting && !single;
+  const retry = action === 'split_confirm' ? '请重新点「预检可开工数量」。'
+    : sync ? '请点「重新预检」重新核对。'
+    : '请关闭后重新核对再确认。';
+  const reason = subjectRetired ? '该批次已不存在，请关闭后返回批次列表。'
+    : preview === null ? '请先预检可开工数量。'
+    : loading ? '正在重新预检，请稍候。'
+    : !confirmable ? '当前预检已失效，' + retry
+    : syncStale ? '当前预检与当前选择不一致，' + retry
+    : !preview.can_confirm ? '这次预检没有通过，请按上面列出的问题或原因处理。'
+    : expired ? '当前预检已过期，' + retry
+    : needsAcknowledgement && !acknowledged ? '请先核对明细并勾选确认删除。' : '';
   const confirmBlocked = command.unconfirmed ? command.busy : (command.busy || Boolean(reason));
-  return <Modal title={title} icon={deleting ? 'trash-2' : 'check'} guardOwner={guardOwner} locked={command.busy} onClose={close}
-    footer={<><Button onClick={close} disabled={command.busy}>{command.phase === 'done' ? '关闭' : '取消'}</Button>{command.phase !== 'done' && <Button icon={deleting ? 'trash-2' : 'check'} className={'btn ' + (deleting ? 'danger' : 'primary')} disabled={confirmBlocked} reason={command.unconfirmed ? '' : reason}
-      onClick={() => { if (confirmBlocked) return; if (command.unconfirmed) command.replay(); else command.submit('batch', action, subject, preview.write_context, { preview_ref: preview.preview_ref }); }}>{action === 'sync_confirm' ? '确认更新工序' : deleting ? '确认删除' : '确认变更'}</Button>}</>}>
-    <div className="modal-b">{action === 'sync_confirm' ? <SyncPreview preview={preview} /> : <div className="batch-preview wb-table-frame" data-sticky-head><table className="tbl wb-table"><caption className="wb-visually-hidden">批次变更前后对照</caption><thead><tr><th scope="col">原记录</th><th scope="col">确认后</th></tr></thead><tbody>
-      {preview.rows.map(row => <tr key={row.entity_ref}><td>{value(row.before)}</td><td>{value(row.after)}</td></tr>)}
-    </tbody></table></div>}
-      <Issues issues={preview.warnings} />
-      {deleting && command.phase !== 'done' && <label className="batch-check"><input type="checkbox" checked={acknowledged} disabled={command.busy || command.unconfirmed || expired || !confirmable} onChange={event => setAcknowledged(event.target.checked)} />
-        {single ? '已核对明细，确认删除批次 ' + single + '。' : '已核对全部明细，确认删除这 ' + WorkbenchFormat.number(preview.rows.length, { digits: 0 }) + ' 个批次。'}</label>}
-      <Feedback command={command} action={deleting ? 'delete' : 'save'} /></div>
+  const editLocked = Boolean(command.busy || command.unconfirmed || done || loading || subjectRetired);
+  const syncInteractive = !done && !command.unconfirmed && !subjectRetired;
+  function confirm() {
+    if (confirmBlocked) return;
+    if (command.unconfirmed) { command.replay(); return; }
+    if (checkExpired()) return;
+    command.submit('batch', action, action === 'bulk_confirm' ? preview.preview_ref : preview.entity_ref, preview.write_context, { preview_ref: preview.preview_ref });
+  }
+  const body = preview === null ? null : sync ? <SyncPreview preview={preview} draft={syncDraft} active={syncInteractive} stale={!confirmable || syncStale} expired={expired} loading={loading} disabled={editLocked} onSelect={next => { if (!editLocked) onRepreview(next); }} />
+    : action === 'split_confirm' ? <SplitPlan preview={preview} /> : action === 'unsplit_confirm' ? <UnsplitPlan preview={preview} />
+      : bulk === 'generate_operations' ? <GenerationRows preview={preview} /> : <BulkRows preview={preview} />;
+  return <Modal title={previewTitle(action, preview, single)} icon={deleting ? 'trash-2' : 'check'} guardOwner={guardOwner} locked={command.busy || settlement.loading} onClose={close}
+    footer={<><Button onClick={close} disabled={command.busy || settlement.loading}>{done || subjectRetired ? '关闭' : '取消'}</Button>{!done && <Button icon={deleting ? 'trash-2' : 'check'} className={'btn ' + (deleting ? 'danger' : 'primary')} disabled={confirmBlocked} reason={command.unconfirmed ? '' : reason}
+      onClick={confirm}>
+      {action === 'bulk_confirm' ? BULK_LABELS[bulk] : CONFIRM_LABELS[action]}</Button>}</>}>
+    <div className="modal-b">{action === 'split_confirm' && <SplitQuantity value={splitText} onChange={setSplitText} disabled={editLocked} loading={loading} error={error} onPreview={onRepreview} onEdit={onEdit} />}
+      {body}{preview !== null && <Issues issues={preview.warnings} />}<ErrorBox error={error} excludePaths={['quantity']} />
+      {sync && syncInteractive && (!confirmable || syncStale || expired) && <div className="toolbar">
+        <Button icon="refresh-cw" busy={loading} disabled={editLocked} onClick={() => { if (!editLocked) onRepreview(syncDraft); }}>重新预检</Button>
+      </div>}
+      {needsAcknowledgement && writable && !done && <label className="batch-check"><input type="checkbox" checked={acknowledged} disabled={editLocked || expired || !confirmable} onChange={event => setAcknowledged(event.target.checked)} />
+        {'已核对全部明细，确认删除这 ' + WorkbenchFormat.number(preview.rows.length, { digits: 0 }) + ' 个批次。'}</label>}
+      <Feedback command={command} action={bulk} settlement={settlement} />{done && <SavedResult settlement={settlement} />}</div>
   </Modal>;
 }
 const BatchForms = { BaseEditor, Preview };

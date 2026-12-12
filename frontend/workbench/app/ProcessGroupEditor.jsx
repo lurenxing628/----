@@ -6,7 +6,7 @@ import { usePublishedPreview } from './shared/session/preview-session.js';
 import E from './ProcessStageEditor.jsx';
 import { Button, FieldCell, Modal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
-import { ProcessSourcePicker } from './ProcessSourceEditor.jsx';
+import { ProcessSourcePicker, supplierChoice } from './ProcessSourceEditor.jsx';
 import { failure, parseDecimalText, sameNumText, sameRefSet, reconcileNotice } from './shared/contract/kit.js';
 
 const build = () => ({ groups: [], discard_group_refs: [] });
@@ -118,18 +118,24 @@ function ProcessGroupEditor({ basis, command, guardOwner, disabled, subjectRetir
   const shownError = model.error || command.error;
   const validPreview = !retired && !model.loadFailed && preview && preview.draft === draft && preview.base === model.base && !model.busy && !model.review && !model.stale ? preview : null;
   const reason = retired ? '当前零件已删除或不存在，请关闭窗口。'
-    : model.busy ? '正在读取最新资料。' : model.loadFailed ? '最新资料尚未刷新成功，请再次刷新或取消关闭。' : model.review ? '请先核对最新资料。' : model.stale ? '零件资料已更新，请先点「刷新最新资料」后再预检。' : entity.workflow.route.state !== 'confirmed' ? '请先确认路线。'
+    : model.busy ? '正在读取最新资料。' : model.loadFailed ? '最新资料尚未刷新成功，请再次刷新或取消关闭。' : model.review ? '请先核对最新资料。' : model.stale ? '零件资料已更新，请先点「刷新最新资料」后再预检。' : entity.workflow.route.state !== 'confirmed' ? '请先保存路线。'
       : !model.dirty ? '请先新增、修改或解除外协段。' : '';
   // 确认按钮与 save() 读同一份条件：当前已发布、且与草稿和依据对得上的预检。
   const confirmable = !blocked && !retired && !checking && validPreview !== null && !reason;
   const membershipKey = draft.groups.map(row => row.key + ':' + row.operation_refs.join(',')).join('|');
+  // 工序归属索引单遍建立：先记下每道工序被草稿里哪些段选中（正在编辑的段之外的段占用的记为“已选入另一段”），
+  // 再按路线顺序走一遍外协工序分进各段；空段得到空成员表，同一工序被几段同时选中时各段都列它。
   const { membersByKey, elsewhereSet } = React.useMemo(() => {
-    const map = new Map(), elsewhere = new Set();
+    const map = new Map(), keysByRef = new Map(), elsewhere = new Set();
     draft.groups.forEach(row => {
-      const refs = new Set(row.operation_refs);
-      map.set(row.key, externalOperations.filter(op => refs.has(op.ref)));
-      if (row.key !== editing) row.operation_refs.forEach(ref => elsewhere.add(ref));
+      map.set(row.key, []);
+      row.operation_refs.forEach(ref => {
+        if (!keysByRef.has(ref)) keysByRef.set(ref, new Set());
+        keysByRef.get(ref).add(row.key);
+        if (row.key !== editing) elsewhere.add(ref);
+      });
     });
+    externalOperations.forEach(op => { if (keysByRef.has(op.ref)) keysByRef.get(op.ref).forEach(key => map.get(key).push(op)); });
     return { membersByKey: map, elsewhereSet: elsewhere };
   }, [externalOperations, membershipKey, editing]);
   React.useEffect(() => () => { onDirty('groups', false); }, []);
@@ -205,7 +211,7 @@ function ProcessGroupEditor({ basis, command, guardOwner, disabled, subjectRetir
       {
         canCommit: () => staged.commit(),
         onCommit: () => {
-          model.commitReload(staged.fresh);
+          if (model.commitReload(staged.fresh)) command.clearRejection({ includeStale: true });
         },
         onError: problem => {
           model.setError(problem);
@@ -226,8 +232,8 @@ function ProcessGroupEditor({ basis, command, guardOwner, disabled, subjectRetir
   function label(fact) { return fact ? '工序 ' + (fact.sequences.join('、') || '无有效成员') + '；供应商 ' + (fact.supplier_label || fact.supplier_id || '未选') + '；' + (fact.merge_mode === 'merged' ? '整段 ' + E.value(fact.total_days) + ' 天' : '逐序周期') : '无'; }
   return createPortal(<div className="plana process-detail" data-process-group-editor><Modal title="管理外协段" icon="chart-gantt" onClose={close} locked={blocked || checking} suspended={!!picker}
     footer={<><Button disabled={blocked || checking} onClick={close}>{retired ? '关闭' : '返回工时'}</Button><Button icon="search" disabled={blocked || retired || checking} reason={reason} reasonDisplay="tooltip" onClick={check}>预检外协段</Button>
-      <Button className="btn primary" icon="check" disabled={command.unconfirmed ? (blocked || checking) : !confirmable} reason={command.unconfirmed ? '' : reason} onClick={save}>确认保存外协段</Button></>}>
-    <div className="modal-b scroll"><p>一段表示一次送出、一次回厂。只选路线中连续且属于同一家供应商的外协工序；两次送出请分别建段。整段周期只计算一次，修改后还需确认工时。</p>
+      <Button className="btn primary" icon="check" disabled={command.unconfirmed ? (blocked || checking) : !confirmable} reason={command.unconfirmed ? '' : reason} onClick={save}>保存外协段</Button></>}>
+    <div className="modal-b scroll"><p>一段表示一次送出、一次回厂。只选路线中连续且属于同一家供应商的外协工序；两次送出请分别建段。整段周期只计算一次，保存后系统会自动更新工时资料状态。</p>
       <p className="muted">拆分时先缩小原段的工序范围，再新增另一段；解除后各工序恢复原逐序周期，原来未填写的请补齐。未编辑的段及历史记录保留。</p>
       <div className="toolbar"><h3>已有外协段</h3><span className="tb-spacer" /><Button icon="plus" disabled={editLocked} onClick={() => start(null)}>新增外协段</Button></div>
       <div className="wb-table-frame"><table className="tbl wb-table" aria-label="已有外协段"><thead><tr><th scope="col">工序范围</th><th scope="col">供应商</th><th scope="col">周期</th><th scope="col">本次操作</th></tr></thead>
@@ -248,10 +254,10 @@ function ProcessGroupEditor({ basis, command, guardOwner, disabled, subjectRetir
             // 成员不连续、与别段重叠报在 external_group_ref（勾选框），供应商不合适报在 supplier_ref（归属 / 供应商）。
             // 本地已勾选但已失效的工序保持可取消勾选，避免死锁。
             return <tr key={row.ref}><td><label><FieldCell path={'operations.' + row.ref + '.external_group_ref'} error={shownError}><input type="checkbox" aria-label={'外协段包含工序 ' + row.sequence} checked={checked} disabled={editLocked || (!checked && unavailable)}
-              onChange={event => patch({ operation_refs: event.target.checked ? current.operation_refs.concat(row.ref) : current.operation_refs.filter(ref => ref !== row.ref) })} /></FieldCell>{checked && unavailable ? '已失效，请取消勾选' : row.source !== 'external' ? '自制工序' : elsewhere ? '已选入另一段' : occupied ? '先编辑或解除原段' : '选择'}</label></td><td>{row.sequence} · {row.label}</td>
+              onChange={event => patch({ operation_refs: event.target.checked ? current.operation_refs.concat(row.ref) : current.operation_refs.filter(ref => ref !== row.ref) })} /></FieldCell>{checked && unavailable ? '已失效，请取消勾选' : row.source === 'internal' ? '自制工序' : row.source === null ? '归属未定，请先补归属' : elsewhere ? '已选入另一段' : occupied ? '先编辑或解除原段' : '选择'}</label></td><td>{row.sequence} · {row.label}</td>
               <td><FieldCell path={'operations.' + row.ref + '.supplier_ref'} error={shownError}><span>{P.sourceLabel(row.source)} · {row.source === 'internal' ? '不适用供应商' : row.supplier_label || '未选供应商'}</span></FieldCell></td></tr>; })}</tbody></table></div><E.Pager paging={paging} disabled={blocked || checking} />
-        <div className="toolbar"><span>供应商：{current.supplier_label || '未选择'}</span><Button icon="search" disabled={editLocked || !currentMembers.length} onClick={() => { setPicker({ kind: 'supplier', source: 'external', sequence: currentMembers[0].sequence,
-          group: { start_sequence: currentMembers[0].sequence, end_sequence: currentMembers[currentMembers.length - 1].sequence }, members: currentMembers }); }}>选择整段供应商</Button>
+        <div className="toolbar"><span>供应商：{current.supplier_label || '未选择'}</span><Button icon="search" disabled={editLocked || !currentMembers.length} onClick={() => { setPicker({ kind: 'supplier', sequence: currentMembers[0].sequence,
+          choice: supplierChoice(currentMembers, entity.supplier_candidates, { start_sequence: currentMembers[0].sequence, end_sequence: currentMembers[currentMembers.length - 1].sequence }) }); }}>选择整段供应商</Button>
           <label>整段周期（天）<FieldCell path={totalPath(draft.groups.indexOf(current))} error={shownError}><input className="wt-in" type="number" step="any" min="0" aria-label="整段外协周期" value={current.total_days} disabled={editLocked} onChange={event => patch({ total_days: event.target.value })} /></FieldCell></label></div>
       </section>}
       {losesSelections && !retired && <p role="status">最新资料中有外协段或工序已失效。接受后会移除失效段的编辑、解除选择和失效工序选择，保留仍有效的段草稿。</p>}

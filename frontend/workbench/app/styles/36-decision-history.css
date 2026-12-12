@@ -65,12 +65,19 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
 .dh-selection-prompt{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);padding:var(--space-2) 0;color:var(--ui-info-muted)}
 .decision-history-workspace [data-history-detail-title]{scroll-margin-top:calc(var(--wb-header-height) + 16px)}
 .dh-list-title{margin:var(--space-3) 0 var(--space-2);font-size:var(--font-size-3)}
-.dh-history-table table{--wb-table-min:760px}
+/* 历史数值表按内容排列宽（排产记录区表格默认 table-layout:fixed，指标一多就把各列均分成窄列）：发生时间、来源与状态、业务范围、各指标数值列和对照操作列
+   各以常用列最小可读宽为下限，框比各列下限合计还窄时整表横滚；数值格不换行，长指标名表头在列宽内折行。 */
+.dh-history-table table{table-layout:auto}
+.dh-history-table thead th.wb-col-key{min-width:var(--wb-col-time-min)}
+.dh-history-table thead th:nth-child(2){min-width:var(--wb-col-status-min)}
+.dh-history-table thead th:nth-child(3){min-width:var(--wb-col-name-min)}
+.dh-history-table thead th.dh-number{min-width:var(--wb-col-qty-min)}
+.dh-history-table thead th.wb-col-actions{min-width:var(--wb-col-actions-min)}
 .dh-history-table th,.dh-history-table td{vertical-align:top}
-.dh-history-table tr[data-selected="true"]{background:var(--ui-primary-soft)}
 .dh-history-table small{display:block;margin-top:var(--space-1)}
 .dh-range-change{color:var(--ui-warning-text)}
-.dh-history-table .dh-number{font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.dh-history-table .dh-number{font-variant-numeric:tabular-nums;text-align:right}
+.dh-history-table tbody td.dh-number{white-space:nowrap}
 .dh-row-choice{min-width:0;text-align:left;white-space:normal!important;flex-direction:column;align-items:flex-start}
 .dh-number>small{white-space:normal;max-width:16rem;text-align:right}
 .dh-page{margin:var(--space-3) 0}
@@ -81,7 +88,6 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
 .dh-detail-heading{display:flex;align-items:start;justify-content:space-between;gap:var(--space-3);flex-wrap:wrap;margin-bottom:var(--space-2)}
 .dh-selected-scope{text-align:right;font-variant-numeric:tabular-nums}
 .dh-quantity{display:block;margin-top:var(--space-1);color:var(--ui-info-muted);font-size:var(--font-size-2)}
-.dh-quantity>small{display:block}
 .dh-comparison-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) auto;align-items:center;gap:var(--space-3);padding:var(--space-2);background:var(--ui-surface-muted);border-radius:var(--wb-radius-control);margin-bottom:var(--space-3)}
 .dh-comparison-pair>span{display:flex;flex-direction:column;gap:var(--space-1);min-width:0}
 .dh-comparison-pair small,.dh-comparison-pair>span>span{color:var(--ui-info-muted);font-size:var(--font-size-2)}
@@ -91,7 +97,7 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
 .dh-metric-scope{margin:var(--space-1) 0 0;font-size:var(--font-size-2)}
 .dh-metric-table td[data-direction="better"]>strong{color:var(--ui-success-text)}
 .dh-metric-table td[data-direction="worse"]>strong{color:var(--ui-danger-text)}
-.dh-conclusion,.dh-next-step,.dh-conditions{margin-top:var(--space-3);padding-top:var(--space-3);border-top:1px solid var(--ui-border)}
+.dh-conclusion,.dh-next-step{margin-top:var(--space-3);padding-top:var(--space-3);border-top:1px solid var(--ui-border)}
 .dh-next-step{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}
 .dh-next-step h4{margin:0}
 .dh-detail-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:var(--space-3)}

@@ -11,7 +11,7 @@ const topicDefs = Object.freeze([
 ]);
 const topics = topicDefs.map(item => item.key);
 const topicLabels = Object.freeze(Object.fromEntries(topicDefs.map(item => [item.key, item.label])));
-const scopeKeys = ['source', 'plan_ref', 'plan_finish_date_from', 'plan_finish_date_to', 'batch_ref', 'resource_type', 'resource_ref', 'query', 'focus'];
+const scopeKeys = ['source', 'plan_ref', 'plan_finish_date_from', 'plan_finish_date_to', 'batch_ref', 'resource_type', 'resource_ref', 'actual_machine_ref', 'actual_operator_ref', 'query', 'focus'];
 const sorts = {
   delivery: ['batch_label', 'planned_end', 'finish_deviation_minutes', 'effective_processing_hours'],
   records: ['event_time', 'batch_label', 'completed_quantity', 'effective_processing_hours'],
@@ -20,18 +20,26 @@ const sorts = {
   quality: ['batch_label', 'production_report_count', 'data_quality']
 };
 
-function requestScope(value) {
+// 报表只读当前正式计划，后端 plan_ref 留空就跟随最新正式版本，所以页面筛选里没有计划版本：
+// 页面状态、页面快照、清除筛选和跨页钻取都只带 filterScope；导航与筛选准入 scope() 收到 plan_ref 直接拒绝（后端导航启动同样拒绝）。
+// 读回的范围 requestScope(data.scope) 含所读计划，只给这一页会话里的导出、工序详情和其他报表绑定所读版本。
+const filterKeys = scopeKeys.filter(key => key !== 'plan_ref');
+
+function pick(value, keys) {
   const result = { source: 'production' };
-  scopeKeys.forEach(key => { if (value[key] !== undefined && value[key] !== null && value[key] !== '') result[key] = value[key]; });
+  keys.forEach(key => { if (value[key] !== undefined && value[key] !== null && value[key] !== '') result[key] = value[key]; });
   return result;
 }
 
+const requestScope = value => pick(value, scopeKeys);
+const filterScope = value => pick(value, filterKeys);
+
 function scope(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).some(key => key !== 'kind' && !scopeKeys.includes(key))
+    || Object.keys(value).some(key => key !== 'kind' && !filterKeys.includes(key))
     || ('kind' in value && value.kind !== undefined && value.kind !== 'execution_analysis'))
     throw failure('传入范围里有本页不支持的条件，没有忽略日期或批次筛选。');
-  return requestScope(value);
+  return filterScope(value);
 }
 
 function table(value = {}, topic = 'delivery') {
@@ -72,7 +80,7 @@ async function download(path, input, signal) {
   return { filename: file.filename };
 }
 
-const ReportAPI = { read, detail, catalog, download, scope, requestScope, table, topicDefs, topics, topicLabels, sorts };
+const ReportAPI = { read, detail, catalog, download, scope, requestScope, filterScope, table, topicDefs, topics, topicLabels, sorts };
 
-export { ReportAPI, read, detail, catalog, download, scope, requestScope, table, topicDefs, topics, topicLabels, sorts };
+export { ReportAPI, read, detail, catalog, download, scope, requestScope, filterScope, table, topicDefs, topics, topicLabels, sorts };
 export default ReportAPI;

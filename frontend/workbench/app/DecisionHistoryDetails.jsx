@@ -14,24 +14,40 @@ const gateLabels = { comparable: '可按相同口径对照', different_condition
 const directionLabels = { better: '改善', worse: '变差', equal: '持平', neutral: '观测差值' };
 const timeBasisLabels = { accepted_at_factory_local: '排产受理时间（工厂本地）', adopted_at_factory_local: '采用时间（工厂本地）',
   committed_at_utc_to_factory_local: '回执提交时间（UTC 转工厂本地）' };
-const fieldLabels = { batch_refs: '选中批次',
+const fieldLabels = Object.freeze({
+  availability: '资料可用性',
   start_date: '排产起日', end_date: '排产止日', ready_check: '齐套检查', material_strategy: '物料齐套规则', hold_window: '不重排时段',
   missing_resource_policy: '缺设备人员规则', completed_policy: '执行记录规则', quantity: '数量', due_date: '交期', priority: '优先级',
   ready_status: '齐套状态', ready_date: '齐套日期', status: '状态', piece_id: '分件编号', seq: '工序顺序', source: '安排类型',
   op_type_id: '工种', setup_hours: '准备定额', unit_hours: '单件加工定额', machine_id: '指定设备',
   operator_id: '指定人员', supplier_id: '外协供应商', ext_days: '外协周期', target_quantity: '目标数量',
-  remaining_quantity: '剩余数量', execution: '执行记录', baseline: '正式安排对比基准', locked: '保存的锁定标记', skills_declared: '技能登记状态',
-  suppliers: '供应商集合', materials: '物料条件', objective: '优化目标', time_budget_seconds: '候选计算预算（秒）',
-  batch_member: '所选批次成员', operation_member: '应排工序成员', part_no: '所属零件', sort_strategy: '排产规则',
+  remaining_quantity: '剩余数量', objective: '优化目标', time_budget_seconds: '候选计算预算（秒）',
+  batch_member: '所选批次成员', operation_member: '应排工序成员', frozen_member: '不重排时段成员', part_no: '所属零件', sort_strategy: '排产规则',
   priority_weight: '优先级权重', due_weight: '交期权重', ready_weight: '齐套权重',
   dispatch_mode: '工序派工方式', dispatch_rule: '工序派工规则', auto_assign_enabled: '未指定设备或人员时，系统自动分配', algo_mode: '算法模式',
   graph_analysis_mode: '图分析方式', objective_name: '目标名称',
   primary_objective: '主目标', target_objectives: '同时探索方向',
-  reviewed_quantity: '已核对批次数量', quantity_review_required: '待重新核对用料' };
-const fieldKey = field => field.split('.').pop().replace(/\[\d+\]$/, '');
+  material_ref: '物料标识', available_qty: '可用量', required_qty: '需求量', use_operation_ref: '用料工序',
+  reviewed_quantity: '已核对批次数量', quantity_review_required: '待重新核对用料',
+  end_sequence: '外协段末序', group_ref: '外协段标识', merge_mode: '外协周期计算方式', sequence: '外协工序序号',
+  start_sequence: '外协段首序', total_days: '整段周期（天）', supplier_facts: '供应商资料', default_days: '默认外协周期（天）',
+  internal_work_type_eligible: '工种可用于自制', resource_ref: '资源标识', work_type_ref: '设备支持工种',
+  work_type_eligible: '人员具备该工种资格', authorization: '人员设备授权', is_primary: '主操设备', skill_rank: '技能等级序位',
+  effective_hours: '当日有效工时', allow_normal: '允许普通件', allow_urgent: '允许急件', efficiency: '时段效率',
+  end: '窗口结束', start: '窗口开始',
+  pinned: '批次钉死', execution_state: '执行状态', first_actual_start: '首次实际开工时间', confirmed_finish: '已确认完工时间',
+  known_completed_quantity: '已知累计完工数量', quantity_complete: '报工数量已达目标', records_complete: '报工必填项已齐全',
+  target_basis: '目标数量依据', finish_estimate: '预计完工时间', open_pause_ref: '开放暂停编号', open_pause_at: '暂停时间',
+  actual_start: '实际开始时间', actual_end: '实际结束时间', actual_machine_ref: '实际设备', actual_operator_ref: '实际人员',
+  completed_quantity: '本次报工完工数量', effective_processing_hours: '本次有效加工工时',
+  reserved_wall_hours: '正式安排占用时长（自然小时）', end_time: '正式安排结束', start_time: '正式安排开始' });
+const scoreFieldLabels = Object.freeze({
+  failed_ops: '未安排工序', overdue_count: '算法超期批次', total_tardiness_hours: '算法总拖期',
+  weighted_tardiness_hours: '算法加权拖期', makespan_hours: '已排跨度', changeover_count: '算法工种切换',
+});
 const fieldLabel = row => row.entity.key === 'run_options' && row.field === 'time_budget_seconds' ? '总计算预算（秒）'
-  : fieldLabels[row.field] || fieldLabels[fieldKey(row.field)] || '保存的字段';
-const number = (value, unit = '', precision = 0) => value === null ? '未知' : A.numberText(value, unit, precision);
+  : fieldLabels[row.field];
+const number = (value, unit, precision = 0) => A.numberText(value, unit, precision);
 const localTime = value => value === null ? '未记录' : F.dateTime(value, { seconds: true, fractions: true });
 function Reason({ value }) { return value ? <p className="dh-note">{value.message}</p> : null; }
 function Raw({ value }) {
@@ -40,14 +56,19 @@ function Raw({ value }) {
 }
 // 文本取值按字段查词表（WorkbenchTerms.condition_value）：受控枚举显示中文，图号、分件编号等自由文本照原值。
 function SavedSide({ value, row }) {
-  const saved = value.value, field = fieldKey(row.field);
-  const preview = saved === null ? '空值'
+  const saved = value.value, field = row.field;
+  const preview = !value.present ? '未保存'
+    : value.state !== 'known' ? '待确认'
+    : field === 'hold_window' ? WorkbenchTerms.hold_window(saved)
+    : row.entity.key === 'objective' && field === 'objective'
+      ? WorkbenchTerms.condition_value('objective', saved.name) + '（评分顺序：' + saved.field_order.map(item => scoreFieldLabels[item]).join(' → ') + '）'
+    : saved === null ? '空值'
     : saved === false ? '否'
     : saved === true ? '是'
-    : field === 'target_objectives' && Array.isArray(saved) && saved.length && saved.every(value => typeof value === 'string') ? saved.map(item => WorkbenchTerms.condition_value(field, item)).join(' · ')
-    : Array.isArray(saved) ? saved.length + ' 项' : typeof saved === 'object' ? '字段记录' : saved === '' ? '空文本'
+    : field === 'target_objectives' ? saved.map(item => WorkbenchTerms.condition_value(field, item)).join(' · ')
+    : saved === '' ? '空文本'
     : typeof saved === 'string' ? WorkbenchTerms.condition_value(field, saved) : String(saved);
-  return <div data-history-saved-state={value.state} data-history-value-present={value.present}><span>{value.present ? preview : '未保存'}</span>{value.state !== 'known' && <Reason value={value.reason} />}</div>;
+  return <div data-history-saved-state={value.state} data-history-value-present={value.present}><span>{preview}</span>{value.state !== 'known' && <Reason value={value.reason} />}</div>;
 }
 function Navigation({ entry, onOpen, busy }) {
   return <div className="dh-actions">{entry.navigation.map((target, index) => <div key={target.view + ':' + index}>
@@ -55,12 +76,9 @@ function Navigation({ entry, onOpen, busy }) {
       onClick={() => onOpen(target)}>{target.label}</C.Button>{!target.enabled && target.reason && <p className="dh-note">{target.reason}</p>}
   </div>)}</div>;
 }
-function BatchQuantity({ value }) {
-  return <span className="dh-quantity">批次原数量合计 {A.metricText(value, { precision: 0 })}{value.value === null && value.known_count > 0 && value.known_subtotal !== null && <small>已知小计 {A.numberText(value.known_subtotal, value.unit, 0)} · {value.unknown_count} 批待确认</small>}</span>;
-}
 function EntryIdentity({ entry, reference, onEndComparison, busy }) {
   return <div className="dh-selected-record"><div className="dh-detail-heading"><div><h3 data-history-detail-title tabIndex={-1}>{reference ? '记录对照' : entry.label}</h3>{!reference && <p className="dh-note">{A.sourceLabel(entry)} · {localTime(entry.occurred_at)} · {A.stateLabel(entry.state)}</p>}</div>
-    <div className="dh-selected-scope">{number(entry.scope.batch_count, '批次')} · {number(entry.scope.operation_count, '工序')}<BatchQuantity value={entry.scope.batch_quantity} /></div></div>
+    <div className="dh-selected-scope">{number(entry.scope.batch_count, '批次')} · {number(entry.scope.operation_count, '工序')}<span className="dh-quantity">批次原数量合计 {A.metricText(entry.scope.batch_quantity, { precision: 0 })}</span></div></div>
     {reference && <div className="dh-comparison-pair"><span><small>当前记录</small><strong>{entry.label}</strong><span>{localTime(entry.occurred_at)} · {A.sourceLabel(entry)}</span></span><span><small>对照记录</small><strong>{reference.label}</strong><span>{localTime(reference.occurred_at)} · {A.sourceLabel(reference)}</span></span><C.Button disabled={busy} onClick={onEndComparison}>结束对照</C.Button></div>}
     {entry.source.reason && <Reason value={entry.source.reason} />}
   </div>;
@@ -75,7 +93,7 @@ function MetricValue({ value, definition, sourceKind }) {
   </>;
 }
 function MetricTable({ entry, reference, definitions, comparison, compare }) {
-  return <div className="wb-table-frame dh-metric-table" tabIndex={0} aria-label="历史指标表格滚动区域"><table className="wb-table" aria-label="历史指标原值">
+  return <div className="wb-table-frame dh-metric-table" data-sticky-head data-wb-scroll-key="decision-history-metrics" tabIndex={0} aria-label="历史指标表格滚动区域"><table className="wb-table" aria-label="历史指标原值">
     <caption className="wb-visually-hidden">历史指标原值与对照</caption><thead><tr><th scope="col">结果指标</th><th scope="col">当前记录</th>{compare && <><th scope="col">对照记录</th><th scope="col">变化</th></>}</tr></thead>
     <tbody>{definitions.map(definition => {
       const selected = entry.metrics[definition.key], before = reference && reference.metrics[definition.key], delta = comparison.metric_deltas[definition.key];
@@ -87,10 +105,10 @@ function MetricTable({ entry, reference, definitions, comparison, compare }) {
 function ResourceWindow({ entry, label, definitions }) {
   const value = entry.reading_context.resource_window, metrics = ['machine', 'operator'].map(kind => definitions.find(definition =>
     definition.source === 'archived_resource_calendar' && definition.key.startsWith(kind + '_')
-    && /(?:utilization_ratio|balance_cv)$/.test(definition.key) && Object.prototype.hasOwnProperty.call(entry.metrics, definition.key))).filter(Boolean);
+    && /(?:utilization_ratio|balance_cv)$/.test(definition.key))).filter(Boolean);
   return <div className="dh-resource-context"><h4>{label}统计时间</h4><p>{localTime(value.start)} 至 {localTime(value.end)}<small className="dh-note">（含开始、不含结束）</small></p>
     <p className="dh-note">{value.mode === 'absolute' ? '共同起止时间' : '各记录起点起 ' + number(value.days, '天')} · 设备 {value.cohort.machine_count === null ? '未知' : value.cohort.machine_count} · 人员 {value.cohort.operator_count === null ? '未知' : value.cohort.operator_count}</p><Reason value={value.reason} />
-    {metrics.length > 0 && <div className="wb-table-frame dh-gate-table" tabIndex={0} aria-label={label + '资源容量表格滚动区域'}><table className="wb-table" aria-label={label + '资源容量与分母'}><caption className="wb-visually-hidden">{label}资源容量与分母</caption>
+    {metrics.length > 0 && <div className="wb-table-frame dh-gate-table" data-sticky-head data-wb-scroll-key={'decision-history-resource:' + label} tabIndex={0} aria-label={label + '资源容量表格滚动区域'}><table className="wb-table" aria-label={label + '资源容量与分母'}><caption className="wb-visually-hidden">{label}资源容量与分母</caption>
       <thead><tr><th scope="col">资源</th><th scope="col">窗口班内已占</th><th scope="col">窗口可排总时长</th><th scope="col">待确认工作</th></tr></thead><tbody>{metrics.map(definition => { const metric = entry.metrics[definition.key];
         return <tr key={definition.key}><th scope="row">{definition.key.startsWith('machine_') ? '设备' : '人员'}</th><td>{number(metric.numerator_hours, '小时', 3)}</td><td>{number(metric.denominator_hours, '小时', 3)}</td><td>{number(metric.unknown_workload_count, '项')}</td></tr>;
       })}</tbody></table></div>}
@@ -99,9 +117,9 @@ function ResourceWindow({ entry, label, definitions }) {
 // 条件行的分类由后端按同一份分类清单生成（history_entries/conditions.py 的 _CATEGORIES 与算法配置的 algorithm），行里的分类一定在 categories 里。
 function PairRows({ rows, categories, label }) {
   const names = Object.fromEntries(categories.map(category => [category.key, category.label]));
-  return rows.length ? <div className="wb-table-frame dh-condition-table" tabIndex={0} aria-label={label + '表格滚动区域'}><table className="wb-table" aria-label={label}>
+  return rows.length ? <div className="wb-table-frame dh-condition-table" data-sticky-head data-wb-scroll-key={'decision-history-conditions:' + label} tabIndex={0} aria-label={label + '表格滚动区域'}><table className="wb-table" aria-label={label}>
     <caption className="wb-visually-hidden">{label}保存值</caption><thead><tr><th scope="col">对象</th><th scope="col">条件</th><th scope="col">对照记录</th><th scope="col">当前记录</th><th scope="col">结果</th></tr></thead>
-    <tbody>{rows.map((row, index) => <tr key={row.category + ':' + row.entity.key + ':' + row.field + ':' + index} data-history-condition-state={row.state}><td>{row.entity.label}<small className="dh-note">{names[row.category]}</small></td><th scope="row">{fieldLabel(row)}</th>
+    <tbody>{rows.map(row => <tr key={row.category + ':' + row.entity.key + ':' + row.field} data-history-condition-state={row.state}><td>{row.entity.label}<small className="dh-note">{names[row.category]}</small></td><th scope="row">{fieldLabel(row)}</th>
       <td><SavedSide value={row.before} row={row} /></td><td><SavedSide value={row.after} row={row} /></td><td>{pairLabels[row.state]}</td></tr>)}</tbody></table></div> : <p className="dh-note">本页没有{label}。</p>;
 }
 function ConditionSummary({ value }) {
@@ -126,7 +144,7 @@ function Sources({ data, result }) {
   const referenceSource = React.useMemo(() => reference ? { identity: reference.identity, times: reference.times, source: reference.source, scope: reference.scope, reading_context: reference.reading_context, metrics: reference.metrics } : null, [reference]);
   return <details className="dh-source-details" open={open} onToggle={event => setOpen(event.currentTarget.open)}><summary>数据来源</summary>{data && <><div>历次排产 {data.totals.run} 次 · 已采用方案 {data.totals.official} 次</div><div>刷新时间：{F.dateTime(result.meta.as_of, { seconds: true, fractions: true })}</div><WorkbenchReference value={result.meta.snapshot_ref} label="历史快照" />
     {entry && <dl className="dh-detail-meta"><div><dt>原正式基准</dt><dd>{entry.baseline.version === null ? '版本未记录' : entry.baseline.version === 0 ? '当时无正式计划' : '第 ' + entry.baseline.version + ' 版'}</dd></div>
-      <div><dt>应排需求</dt><dd>{number(entry.scope.demand_hours, '小时', 3)}<Reason value={entry.scope.reason} /></dd></div><div><dt>时间来源</dt><dd>{timeBasisLabels[entry.time_basis] || (entry.time_basis === null ? '未记录' : '其他计算方式')}</dd></div><div><dt>保存来源</dt><dd>{savedSourceLabels[entry.source.kind]}</dd></div></dl>}
+      <div><dt>应排需求</dt><dd>{number(entry.scope.demand_hours, '小时', 3)}</dd></div><div><dt>时间来源</dt><dd>{timeBasisLabels[entry.time_basis] || (entry.time_basis === null ? '未记录' : '其他计算方式')}</dd></div><div><dt>保存来源</dt><dd>{savedSourceLabels[entry.source.kind]}</dd></div></dl>}
     {open && <div className="dh-source-grid">
       {entrySource && <Raw value={entrySource} />}
       {referenceSource && <><h4>对照记录来源</h4><Raw value={referenceSource} /></>}
@@ -137,7 +155,8 @@ function Sources({ data, result }) {
 function Details({ data, onQuery, onOpen, busy, onEndComparison, conditionsOpen, onConditionsToggle }) {
   const entry = data.selection.entry, reference = data.selection.reference;
   if (!entry || reference && reference.entry_ref === entry.entry_ref) return <div className="dh-selection-prompt" data-history-detail-title tabIndex={-1} aria-label="记录详情">{reference ? <><span>对照：{reference.label}，请选择另一条记录。</span><C.Button disabled={busy} onClick={onEndComparison}>结束对照</C.Button></> : '选择记录查看结果'}</div>;
-  const definitions = data.metric_definitions.filter(definition => data.filters.metric_keys.includes(definition.key) && Object.prototype.hasOwnProperty.call(entry.metrics, definition.key)), compare = reference !== null;
+  // 每条记录都按请求的指标键交出定型指标对象（不可用的也带状态与原因），按请求键直接读。
+  const definitions = data.metric_definitions.filter(definition => data.filters.metric_keys.includes(definition.key)), compare = reference !== null;
   const configurations = data.comparison.configurations, configurationChanged = configurations.summary.different + configurations.summary.unknown > 0;
   return <section className="dh-detail" aria-label="记录详情" aria-busy={busy || undefined} data-history-detail={entry.entry_ref}>
     <EntryIdentity entry={entry} reference={reference} onEndComparison={onEndComparison} busy={busy} />

@@ -88,15 +88,17 @@ function failed(payload) {
 
 const CONFIRMED_UNCOMMITTED_STATUSES = new Set([400, 404, 409, 413, 422]);
 // 失败信封唯一的解析点：web/api_responses.py 的 failure_payload、pages.py 的统一兜底与 run_decision.py 的内嵌资源失败。
-// 仅 400/404/409/413/422 的合法失败信封（committed === false）证明服务端未提交（confirmedUncommitted: true）；500/503/超时/响应体读断/非法响应均为结果未知。
-function parseFailure(payload, status) {
+// 仅 400/404/409/413/422 的合法失败信封（committed === false）证明服务端未提交（confirmedUncommitted: true）；
+// 500/503/超时/响应体读断/非法响应默认结果未知，仅无 request_key 的文件维护命令在收到 503 且带
+// X-Workbench-Maintenance-Admission: rejected 确证头时由 command() 提升为 confirmedUncommitted: true。
+function parseFailure(payload, status, confirmedUncommitted = CONFIRMED_UNCOMMITTED_STATUSES.has(status)) {
   if (!failed(payload) || !Number.isInteger(status) || status < 400 || status > 599 || payload.status !== undefined && payload.status !== status)
     return null;
   const e = payload.error;
   return failure(e.message, {
     code: e.code, fields: e.fields, conflicts: e.conflicts || [], status,
     requestRef: e.request_ref,
-    confirmedUncommitted: CONFIRMED_UNCOMMITTED_STATUSES.has(status)
+    confirmedUncommitted
   });
 }
 
@@ -151,20 +153,38 @@ async function answer(response, raw) {
   return raw ? payload : recordArrival(envelope(payload));
 }
 
+// 还没返回的读取请求数（GET 读取与预检 POST）：页面数据是否读完的一部分依据，见 shared/session/query.js 的 hasPendingReads。
+let inflightReads = 0;
+function pendingRequests() {
+  return inflightReads;
+}
+async function counted(work) {
+  inflightReads += 1;
+  try { return await work(); }
+  finally { inflightReads -= 1; }
+}
+
 async function read(path, query, { signal, timeout, lane, raw = false } = {}) {
   const headers = lane ? { Accept: 'application/json', 'X-Workbench-Read-Lane': lane } : { Accept: 'application/json' };
-  return send(url(path, query), { method: 'GET', headers }, { signal, timeout }, modes.read, response => answer(response, raw));
+  return counted(() => send(url(path, query), { method: 'GET', headers }, { signal, timeout }, modes.read, response => answer(response, raw)));
 }
 
 async function preview(path, body, { signal, timeout } = {}) {
-  return send(url(path), { method: 'POST', ...encode(body) }, { signal, timeout }, modes.read, response => answer(response, false));
+  return counted(() => send(url(path), { method: 'POST', ...encode(body) }, { signal, timeout }, modes.read, response => answer(response, false)));
 }
 
 async function command(path, body, { timeout } = {}) {
   const mode = object(body) && text(body.request_key) && body.request_key.length > 0 ? modes.write : modes.maintenance;
   return send(url(path), { method: 'POST', ...encode(body) }, { timeout }, mode, async response => {
     const payload = await parse(response, mode);
-    const rejected = parseFailure(payload, response.status);
+    const maintenanceAdmissionRejected = mode === modes.maintenance
+      && response.status === 503
+      && response.headers.get('x-workbench-maintenance-admission') === 'rejected';
+    const rejected = parseFailure(
+      payload,
+      response.status,
+      CONFIRMED_UNCOMMITTED_STATUSES.has(response.status) || maintenanceAdmissionRejected
+    );
     if (rejected) {
       if (!rejected.confirmedUncommitted) {
         const replaceMessage = rejected.status === 500
@@ -246,11 +266,11 @@ function requestKey(prefix) {
 
 const APSWorkbenchTransport = {
   types, url, read, preview, command, download, saveBlob, downloadJSON,
-  requestKey, envelope, envelopeFailure
+  requestKey, envelope, envelopeFailure, pendingRequests
 };
 
 export {
   types, url, read, preview, command, download, saveBlob, downloadJSON,
-  requestKey, envelope, envelopeFailure, APSWorkbenchTransport
+  requestKey, envelope, envelopeFailure, pendingRequests, APSWorkbenchTransport
 };
 export default APSWorkbenchTransport;

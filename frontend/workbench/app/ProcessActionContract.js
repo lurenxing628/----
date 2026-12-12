@@ -24,6 +24,13 @@ function listContext(request) {
   return { scope: request.scope, snapshot_ref: request.snapshot_ref, page_size: request.page_size };
 }
 function deleteBody(request) { return { ...listContext(request), refs: selection(request.refs) }; }
+function matchOpTypesBody(request) { return { ...listContext(request), refs: selection(request.refs, true) }; }
+function reassignSupplierBody(request, fromSupplierRef, toSupplierRef) {
+  if (!ref48(fromSupplierRef)) throw failure('请选择原供应商。');
+  if (!ref48(toSupplierRef)) throw failure('请选择新供应商。');
+  if (fromSupplierRef === toSupplierRef) throw failure('新供应商不能与原供应商相同。');
+  return { ...listContext(request), refs: selection(request.refs), from_supplier_ref: fromSupplierRef, to_supplier_ref: toSupplierRef };
+}
 function createInput(draft) {
   const errors = [], value = { business_code: draft.business_code, label: draft.label.trim() };
   if (isBlankPySpace(draft.business_code)) errors.push({ path: 'business_code', message: '请填写图号。' });
@@ -42,7 +49,7 @@ function blocked(result) {
   if (!result) return '请先完成预检。';
   return !result.data.can_confirm ? '预检含有不能提交的行，本次全部不提交。' : '';
 }
-const APSProcessActions = { fields, scope, facetScope, selection, listContext, deleteBody, createInput, createReason, blocked };
+const APSProcessActions = { fields, scope, facetScope, selection, listContext, deleteBody, matchOpTypesBody, reassignSupplierBody, createInput, createReason, blocked };
 
 export {
   APSProcessActions,
@@ -52,6 +59,8 @@ export {
   selection,
   listContext,
   deleteBody,
+  matchOpTypesBody,
+  reassignSupplierBody,
   createInput,
   createReason,
   blocked

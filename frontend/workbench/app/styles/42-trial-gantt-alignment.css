@@ -11,12 +11,23 @@
 .trial-workspace .tt-bar-face strong,.trial-workspace .tt-bar-face small { display:block; flex:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--font-size-1); font-weight:500; line-height:16px; }
 .trial-workspace .tt-bar.conflict { color:var(--wb-gantt-critical-ink); }
 .trial-workspace .tt-bar.conflict .tt-bar-face { background:var(--wb-gantt-critical-fill); border-color:var(--wb-gantt-critical-edge); }
+.trial-workspace .tt-bar.warning { color:var(--wb-gantt-urgent-ink); }
+.trial-workspace .tt-bar.warning .tt-bar-face { background:var(--wb-gantt-urgent-fill); border-color:var(--wb-gantt-urgent-edge); }
+.trial-workspace .tt-bar.locked { color:var(--wb-gantt-success-ink); }
+.trial-workspace .tt-bar.locked .tt-bar-face { background:var(--wb-gantt-success-fill); border-color:var(--wb-gantt-success-edge); }
 .trial-workspace .tt-bar[aria-pressed=true] .tt-bar-face { box-shadow:inset 0 0 0 1px var(--wb-gantt-gold); border-color:var(--wb-gantt-gold); }
 .trial-workspace .tt-lock-mark { position:absolute; right:4px; top:4px; width:4px; height:4px; background:var(--wb-gantt-success-edge); }
-.trial-workspace .tt-baseline { top:55px; height:6px; background:var(--wb-gantt-plan-fill); border:1px dashed var(--wb-gantt-plan-edge); box-shadow:none; }
+.trial-workspace .tt-baseline { top:55px; height:6px; padding:0; font:inherit; background:var(--wb-gantt-plan-fill); border:1px dashed var(--wb-gantt-plan-edge); box-shadow:none; pointer-events:auto; cursor:pointer; }
+.trial-workspace .tt-baseline[aria-pressed=true] { border-color:var(--wb-gantt-gold); box-shadow:inset 0 0 0 1px var(--wb-gantt-gold); }
 .trial-workspace .tt-legend i.baseline { border-style:dashed; }
 .trial-workspace .tt-legend i.conflict { background:var(--wb-gantt-critical-fill); }
+.trial-workspace .tt-legend i.warning { background:var(--wb-gantt-urgent-fill); border-color:var(--wb-gantt-urgent-edge); }
 .trial-workspace .tt-legend i.locked { width:5px; height:5px; background:var(--wb-gantt-success-edge); border:0; box-shadow:none; border-radius:0; }
-.trial-workspace .tt-expanded { display:flex; flex-direction:column; }
-.trial-workspace .tt-expanded .tt-board { flex:1; min-height:0; height:auto; max-height:none; }
-.trial-workspace .tt-expanded>:not(.tt-board) { flex:none; }
+@media print {
+  body.aps-workbench .trial-workspace .tt-timeline { min-width:0 !important; width:100% !important; }
+  /* 打印态工序标签多出执行主体说明（TrialGantt 的 data-trial-print-current 当前侧、data-trial-print-original 原安排侧）：纸面没有悬浮说明，
+     长名称折行写全；行不再定高，至少容纳条形（对照原安排时再容纳下方的原安排条），随标签折行自然长高，不裁掉说明。 */
+  body.aps-workbench .trial-workspace .tt-gantt-row { height:auto; min-height:62px; break-inside:avoid; page-break-inside:avoid; }
+  body.aps-workbench .trial-workspace .tt-gantt-row[data-show-baseline] { min-height:80px; }
+  body.aps-workbench .trial-workspace .tt-task-label small:is([data-trial-print-current],[data-trial-print-original]) { white-space:normal; overflow:visible; text-overflow:clip; overflow-wrap:anywhere; }
+}

@@ -11,10 +11,10 @@ import { Feedback } from './ResourceForms.jsx';
 
 // basis 是新增零件依据的持有者（ProcessWorkspace 的列表读取），base 是新增草稿依据的那次列表读取（开窗时取现值）。
 // 新增窗刷新成功即向 basis 发布，现值与 base 不同就是待核对；批量删除只用自己的预检，不碰 basis。
-function ProcessCollectionActions({ request, command, basis, onClose, onCommitted, onOpen, disabled = false }) {
+function ProcessCollectionActions({ request, command, basis, onClose, onCommitted, onOpen }) {
   const [base, setBase] = React.useState(() => basis.current);
   const [draft, setDraft] = React.useState({ business_code: '', label: '', route_raw: '', remark: '' });
-  const [error, setError] = React.useState(null), [discard, setDiscard] = React.useState(false);
+  const [error, setError] = React.useState(null);
   const [ackedPreview, setAckedPreview] = React.useState(null), [now, setNow] = React.useState(Date.now()), [opening, setOpening] = React.useState(false);
   const notified = React.useRef(null), controller = React.useRef(null), formId = React.useId();
   const guardId = 'process-collection-' + React.useId();
@@ -40,16 +40,19 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   const ack = result !== null && ackedPreview === result;
   // 保存成功后父列表随即重读，现值会暂空；回执窗不再核对，也不读现值。
   const review = create && !done && basis.current !== base;
-  const dirty = !done && (create
-    ? Object.values(draft).some(value => value !== '') || command.busy || Boolean(command.unconfirmed)
-    : preview.loading || Boolean(result) || ack || command.busy || Boolean(command.unconfirmed));
-  const locked = command.busy || opening || reread.loading, editLocked = disabled || locked || Boolean(command.unconfirmed);
+  // 离开提醒（R13）：新增看已填的字段；删除窗没有可填写的内容，只读的删除预检和它上面的核对勾选都不算草稿。
+  // 两者都守提交在途与结果未决。
+  const dirty = !done && ((create && Object.values(draft).some(value => value !== '')) || command.busy || Boolean(command.unconfirmed));
+  const locked = command.busy || opening || reread.loading, editLocked = locked || Boolean(command.unconfirmed);
   const runPreview = signal => ticket.withFresh(snap => {
     const body = A.deleteBody({ ...request, snapshot_ref: snap });
     return APSProcessAPI.bulkPreview(body, signal);
   }, { isAlive: () => !signal.aborted, signal });
   React.useEffect(() => () => { if (controller.current) controller.current.abort(); }, []);
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty, message: create ? '新增零件的图号、名称或路线填写尚未保存。' : '批量删除预检或确认尚未完成，离开会放弃当前确认。' });
+  const guardMessage = command.unconfirmed
+    ? (create ? '上次新增零件的提交结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。' : '上次删除提交结果尚未确认，删除可能已生效；离开将放弃原提交编号，请先刷新列表核对。')
+    : (create ? '新增零件的图号、名称或路线填写尚未保存，离开会丢弃当前内容。' : '批量删除正在提交，结果尚未确认；离开将放弃本次结果核对。');
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty, message: guardMessage });
   React.useEffect(() => {
     if (!done || notified.current === command.result.receipt_ref) return;
     notified.current = command.result.receipt_ref;
@@ -64,17 +67,17 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
     const timer = setTimeout(() => setNow(Date.now()), Math.max(0, Date.parse(data.expires_at) - Date.now() + 1));
     return () => clearTimeout(timer);
   }, [data]);
-  function close(force = false) {
+  async function close(detail) {
     if (locked) return;
-    const confirmed = force === true || (force && force.guardConfirmed === true && force.guardOwner === guardOwner);
-    if (dirty && !confirmed) { setDiscard(true); return; }
+    const confirmed = Boolean(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner);
+    if (!done && !confirmed && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
     preview.cancel();
     if (command.unconfirmed) command.abandon();
     else if (!command.reset()) return;
     onClose();
   }
   async function preflight() {
-    if (disabled || locked || done || preview.loading) return;
+    if (locked || done || preview.loading) return;
     await preview.run(
       signal => {
         setError(null);
@@ -122,14 +125,14 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
     command.clearRejection();
   }
   function replay() {
-    if (disabled || locked || done || preview.loading || !command.unconfirmed) return;
+    if (locked || done || preview.loading || !command.unconfirmed) return;
     setError(null);
     preview.clearError();
     return command.replay();
   }
   function confirm(event) {
     if (event) event.preventDefault();
-    if (disabled || locked || done || preview.loading) return;
+    if (locked || done || preview.loading) return;
     if (command.unconfirmed) { replay(); return; }
     if (reason) return;
     setError(null);
@@ -140,25 +143,25 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
     } catch (problem) { setError(problem); }
   }
   return <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
-    <Modal title={create ? '新增零件' : request.refs && request.refs.length === 1 ? '删除零件' : '批量删除零件'} icon={create ? 'plus' : 'trash-2'} guardOwner={guardOwner} locked={locked} suspended={discard} onClose={close}
+    <Modal title={create ? '新增零件' : request.refs && request.refs.length === 1 ? '删除零件' : '批量删除零件'} icon={create ? 'plus' : 'trash-2'} guardOwner={guardOwner} locked={locked} onClose={close}
       footer={<><Button disabled={locked} onClick={() => close()}>{done ? '完成' : '取消'}</Button>
-        {!create && !done && <Button icon="check" disabled={disabled || locked} busy={preview.loading} onClick={preflight}>{result || preview.error || command.phase === 'rejected' ? '重新预检' : '检查删除范围'}</Button>}
-        {!done && (create || data) && <Button icon={create ? 'plus' : 'trash-2'} className={'btn ' + (create ? 'primary' : 'danger')} disabled={disabled || locked || preview.loading} reason={command.unconfirmed ? '' : reason}
+        {!create && !done && <Button icon="check" disabled={locked} busy={preview.loading} onClick={preflight}>{result || preview.error || command.phase === 'rejected' ? '重新预检' : '检查删除范围'}</Button>}
+        {!done && (create || data) && <Button icon={create ? 'plus' : 'trash-2'} className={'btn ' + (create ? 'primary' : 'danger')} disabled={locked || preview.loading} reason={command.unconfirmed ? '' : reason}
           type={create ? 'submit' : 'button'} form={create ? formId : undefined} onClick={create ? undefined : confirm}>{create ? '保存零件' : '确认删除'}</Button>}
-        {done && create && <Button icon="arrow-right" className="btn primary" busy={opening} disabled={disabled || locked} onClick={openCreated}>打开工艺详情</Button>}</>}>
+        {done && create && <Button icon="arrow-right" className="btn primary" busy={opening} disabled={locked} onClick={openCreated}>打开工艺详情</Button>}</>}>
       <div className="modal-b scroll rm-body">
         {create && !done && <form id={formId} className="fgrid" onSubmit={confirm}>{[['business_code', '图号'], ['label', '零件名称'], ['route_raw', '路线文字（选填）'], ['remark', '备注（选填）']].map(([key, label]) => <label className={'field' + (['route_raw', 'remark'].includes(key) ? ' full' : '')} key={key}>{label}
           {['route_raw', 'remark'].includes(key) ? <textarea aria-label={label} rows={key === 'route_raw' ? 4 : 2} disabled={editLocked} value={draft[key]} onChange={event => updateDraft(key, event.target.value)} /> : <input aria-label={label} required disabled={editLocked} value={draft[key]} onChange={event => updateDraft(key, event.target.value)} />}</label>)}</form>}
-        {create && !done && <><p>新增后，请继续确认工艺。</p><Button icon="refresh-cw" disabled={disabled || locked} onClick={readCurrent}>{WorkbenchTerms.refresh_latest}</Button></>}
+        {create && !done && <><p>新增后，可打开工艺详情补齐路线、归属和工时。</p><Button icon="refresh-cw" disabled={locked} onClick={readCurrent}>{WorkbenchTerms.refresh_latest}</Button></>}
         {review && <div role="status"><p>已读取最新资料，填写内容未改。请核对后继续保存。</p><Button disabled={locked} onClick={() => { if (command.reset()) setBase(basis.current); }}>{WorkbenchTerms.accept_latest}</Button></div>}
         {!create && <p>本次选中 {request.refs.length} 个零件，包含其他页的选择；已被批次使用的零件不能删除。有一项不能删，本次就一项也不删。</p>}
         {preview.loading && <p role="status">正在检查完整删除范围，尚未删除…</p>}
         <ErrorBox error={error} /><ErrorBox error={preview.error} /><Issues issues={result && result.warnings || []} />
-        {data && <><ProcessActionPreview data={data} />{!done && <label className="rm-check"><input type="checkbox" checked={ack} disabled={editLocked || preview.loading || expired} onChange={event => setAckedPreview(event.target.checked ? result : null)} />已核对全部明细，确认删除这些零件。</label>}</>}
+        {/* 整批不能提交（can_confirm 为假）时只列各行事实与原因，不引导勾选。 */}
+        {data && <><ProcessActionPreview data={data} />{!done && data.can_confirm && <label className="rm-check"><input type="checkbox" checked={ack} disabled={editLocked || preview.loading || expired} onChange={event => setAckedPreview(event.target.checked ? result : null)} />已核对全部明细，确认删除这些零件。</label>}</>}
         <Feedback command={command} onReplay={replay} />
-        {done && <p role="status">{create ? '零件已登记，工艺仍待确认。打开详情前会先刷新这条零件。' : '已确认删除 ' + saved.deleted_count + ' 个零件。'}</p>}
+        {done && <p role="status">{create ? '零件已登记，工艺资料待补齐。打开详情前会先刷新这条零件。' : '已确认删除 ' + saved.deleted_count + ' 个零件。'}</p>}
       </div></Modal>
-    {discard && <Modal title={create ? '放弃新增零件的填写内容？' : '放弃批量删除核对？'} icon={create ? 'square-pen' : 'trash-2'} onClose={() => setDiscard(false)} footer={<><Button onClick={() => setDiscard(false)}>{create ? '继续编辑' : '继续核对'}</Button><Button className="btn danger" onClick={() => close(true)}>{create ? '放弃填写并关闭' : '放弃删除核对并关闭'}</Button></>}><div className="modal-b">{command.unconfirmed ? (create ? '上次新增零件的提交结果尚未确认，可能已生效；放弃并关闭将丢失原提交编号，请先刷新列表核对。' : '上次删除提交结果尚未确认，删除可能已生效；放弃并关闭将丢失原提交编号，请先刷新列表核对。') : (create ? '未保存的新增零件内容将被丢弃。' : '当前批量删除预检与勾选确认将被放弃，不会删除任何零件。')}</div></Modal>}
   </div>;
 }
 

@@ -183,8 +183,6 @@ html, body { margin: 0; }
 .tr-modal-summary { display: grid; grid-template-columns: 1fr 1fr; margin: 12px 0 18px; gap: 8px; }
 .tr-modal-summary div { padding: 10px; background: var(--ui-surface-muted); font-size: var(--font-size-1); }
 .tr-modal-summary strong { display: block; font-size: var(--font-size-4); margin-top: 3px; }
-.tr-fullscreen .tr-sidebar, .tr-fullscreen .tr-header, .tr-fullscreen .tr-heading, .tr-fullscreen .tr-comparison, .tr-fullscreen .tr-lower, .tr-fullscreen .tr-decision-bar, .tr-fullscreen .tr-footer { display: none; }
-.tr-fullscreen .tr-board { max-height: calc(100vh - 140px); min-height: calc(100vh - 140px); }
 .trial-boot { padding: 30px; }
 @media (max-width: 1366px) {
   .tr-comparison, .tr-workspace { grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; }

@@ -1,5 +1,7 @@
 import React from './shared/runtime/react.js';
 import PlanGanttModel from './PlanGanttModel.js';
+import SegmentLaneModel from './SegmentLaneModel.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 
 const DAY = 86400000, weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 function axis({ start, end, width, left = 0, viewport = width }) {
@@ -228,9 +230,8 @@ function layoutPrintLane(row, items, model, width, labelOf, labelWidth) {
       external.push({ item, text, badgeWidth, left, right });
       continue;
     }
-    const rawW = (item.end - item.start) * scale;
-    const w = Math.min(width, Math.max(1, rawW));
-    const x = Math.max(0, Math.min(rawX, width - w));
+    // 条起止已由 SegmentLaneModel.bars 裁入轴域，亚像素条保底 1px；贴着右缘不足 1px 时左移到 width - 1 不越界。
+    const w = Math.max(1, (item.end - item.start) * scale), x = Math.min(rawX, width - w);
     const y = row.before ? 4 : 7, h = row.before ? 18 : 40;
     for (let t = 0; t < baseTiers; t++) placer.reserve(x, x + w, t);
     const inlineRoom = Math.max(20, badgeWidth + 8);
@@ -269,7 +270,7 @@ function layoutPrintLane(row, items, model, width, labelOf, labelWidth) {
   }
   return { baseHeight, height: bandY, continuationLabel, marks, baseLabels, overflowBands };
 }
-function paintBar(ctx, { x, y, width, height, fill, edge, lineWidth = 1, dashed = false, texture = null, textureColor = edge, textColor, font, lines, viewport, onTime = false, locked = false, statusColor, critical = false, criticalColor = edge, muted = false }) {
+function paintBar(ctx, { x, y, width, height, fill, edge, lineWidth = 1, dashed = false, texture = null, textureColor = edge, textColor, font, lines, viewport, onTime = false, retained = false, statusColor, critical = false, criticalColor = edge, muted = false }) {
   if (width <= 0) return;
   ctx.save(); if (muted) ctx.globalAlpha = .66; rounded(ctx, x, y, width, height); ctx.fillStyle = fill; ctx.fill();
   if (texture) {
@@ -291,13 +292,22 @@ function paintBar(ctx, { x, y, width, height, fill, edge, lineWidth = 1, dashed 
     ctx.fillText(fitText(ctx, lines.primary, room), textX, y + (lines.secondary ? 16 : height / 2 + 4));
     if (lines.secondary) ctx.fillText(fitText(ctx, lines.secondary, room), textX, y + 31);
   }
-  if (width >= 28 && (onTime || locked)) {
+  if (width >= 28 && (onTime || retained)) {
     ctx.fillStyle = statusColor;
-    if (locked) ctx.fillRect(x + width - 8, y + 3, 4, 4);
+    if (retained) ctx.fillRect(x + width - 8, y + 3, 4, 4);
     if (onTime) { ctx.beginPath(); ctx.arc(x + width - 6, y + height - 5, 2, 0, Math.PI * 2); ctx.fill(); }
   }
   ctx.restore();
 }
+// 甘特行里正时长条身的纵向几何（行内纵坐标 y 与高 height），是条身纵向位置的唯一来源：DOM 条的内联 top / height（正式计划 Bar、
+// 值班台 TaskBar）、画布绘条、连线端点（GanttGraph.locations）与指针二维命中（paintedBarsAt）都读这里，样式表不再写条身的 top / height。
+// current 是现行安排条（正式计划、候选、试调与值班台），planBaseline 是正式计划的原安排叠层条，candidateBaseline 是候选的原安排叠层条，trialBaseline 是试调的原安排对照条。
+const barBody = {
+  current: { y: 7, height: 40 },
+  planBaseline: { y: 9, height: 8 },
+  candidateBaseline: { y: 11, height: 7 },
+  trialBaseline: { y: 55, height: 6, hitTop: 50, hitHeight: 16 },
+};
 // 正时长条在时间轴像素坐标 [0, width] 下的统一几何（DOM/画布绘制、视口裁剪、连线可见与鼠标命中共用）：
 // 亚像素正时长条保底 1px 可见，withInset 为正式甘特条启用两端留隙。
 function barGeometry(itemStart, itemEnd, modelStart, scale, withInset = false) {
@@ -325,19 +335,54 @@ function visiblePaintedItems(items, leftPx, rightPx, modelStart, scale, withInse
   }
   return result;
 }
-// 按与绘制完全一致的像素区间命中已按时间排序的非重叠正时长条：
-// 绘制右端相对真实结束最多向右延伸 1px，二分定位首个 item.end > modelStart + (pointerX - 1) / scale 后扫描至 rawX > pointerX。
-function hitPaintedBar(items, pointerX, modelStart, scale, withInset = false) {
-  const low = PlanGanttModel.firstIntersecting(items, modelStart + (pointerX - 1) / scale);
-  let matched;
-  for (let index = low; index < items.length; index++) {
-    const item = items[index];
-    const geom = barGeometry(item.start, item.end, modelStart, scale, withInset);
+// 指针（时间轴横坐标 pointerX、行内纵坐标 pointerY）下按绘制几何实际盖住它的全部条：body 是这一行条身的纵向几何（barBody），
+// 指针不在 [body.y, body.y + body.height) 里时没有命中（条上下方露出的行底，如值班台的停机阴影，不归条）。items 是同一子行按时间排好的
+// 不重叠正时长条，亚像素条保底 1px 后可能在同一像素上叠住好几条，所以返回全部命中（按时间先后）。绘制右端相对真实结束最多向右延伸 1px，
+// 二分定位首个 item.end > modelStart + (pointerX - 1) / scale 后扫描至 rawX > pointerX（O(log n + k)）。
+function paintedBarsAt(items, pointerX, pointerY, body, modelStart, scale, withInset = false) {
+  if (pointerY < body.y || pointerY >= body.y + body.height) return [];
+  const hits = [];
+  for (let index = PlanGanttModel.firstIntersecting(items, modelStart + (pointerX - 1) / scale); index < items.length; index++) {
+    const item = items[index], geom = barGeometry(item.start, item.end, modelStart, scale, withInset);
     if (geom.rawX > pointerX) break;
-    if (pointerX >= geom.x && pointerX < geom.x + geom.width) matched = item;
+    if (SegmentLaneModel.containsPoint2D({ left: geom.x, width: geom.width, top: body.y, height: body.height }, pointerX, pointerY)) hits.push(item);
   }
-  return matched;
+  return hits;
 }
-const GanttPresentation = { PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, barGeometry, isBarPaintedInViewport, visiblePaintedItems, hitPaintedBar, useCanvasPaint };
-export { GanttPresentation, PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, barGeometry, isBarPaintedInViewport, visiblePaintedItems, hitPaintedBar, useCanvasPaint };
+// 重叠消歧列表（GanttPresentationUI.PickList）的一项：key 是条身份，item 是这一条，label 写批次与工序；detail 写这一条的段序与真实起止
+// （分段条写它自己的这一段 item.seg，整道条写整道），side 是这条所属的安排（任务或原安排行），不读裁到日期窗内的绘制区间。
+function pickOption(key, item, label, side) {
+  return { key, item, label, detail: item.seg
+    ? SegmentLaneModel.segmentOrdinal(item.segIndex, side.occupied_segments.length, item.seg) + WorkbenchFormat.compactRange(item.seg.start, item.seg.end)
+    : WorkbenchFormat.compactRange(side.start, side.end) };
+}
+// 一处重叠多条时悬浮提示写的摘要：重叠的总条数 count、前三条的消歧选项 preview（标题与起止，调用方只为这三条生成选项），并提示点击后选择。
+function overlapText(count, preview) {
+  return ['此处重叠 ' + count + ' 条安排，点击后选择', ...preview.map(option => option.label + ' · ' + option.detail),
+    count > preview.length ? '另有 ' + (count - preview.length) + ' 条' : null].filter(Boolean).join('\n');
+}
+// 行内逐条切换的键盘步进（四张甘特与值班台共用）：ArrowLeft / ArrowRight 前后一条，Home / End 首末一条，
+// 停在两端；index 是当前一条在行内的下标（还没有游标时为 -1），count 是行内条数。其他按键为 undefined。
+function stepIndex(key, index, count) {
+  const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: count - 1 }[key];
+  return next === undefined ? undefined : Math.max(0, Math.min(count - 1, next));
+}
+// 跨行键盘上下移动：跳过折叠组、空行与分组头，找相邻可聚焦行。
+function adjacentRow(rows, fromIndex, direction, isNavigable) {
+  for (let i = fromIndex + direction; i >= 0 && i < rows.length; i += direction) {
+    if (isNavigable(rows[i])) return rows[i];
+  }
+  return null;
+}
+// 跨行落点：在目标行中挑中心时刻最接近当前焦点的条（保持时间轴列位置连贯）。
+function nearestByTime(items, centerTime) {
+  let best = items[0], bestDistance = Infinity;
+  for (const item of items) {
+    const distance = Math.abs((item.start + item.end) / 2 - centerTime);
+    if (distance < bestDistance) { bestDistance = distance; best = item; }
+  }
+  return best;
+}
+const GanttPresentation = { PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, barBody, barGeometry, isBarPaintedInViewport, visiblePaintedItems, paintedBarsAt, pickOption, overlapText, stepIndex, adjacentRow, nearestByTime, useCanvasPaint };
+export { GanttPresentation, PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, barBody, barGeometry, isBarPaintedInViewport, visiblePaintedItems, paintedBarsAt, pickOption, overlapText, stepIndex, adjacentRow, nearestByTime, useCanvasPaint };
 export default GanttPresentation;

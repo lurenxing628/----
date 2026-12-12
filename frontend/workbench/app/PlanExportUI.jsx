@@ -6,7 +6,9 @@ import APSWorkbenchTransport from './shared/network/transport.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { PlanSegmentUI } from './PlanGantt.jsx';
 
-function PlanExportUI({ result, query, disabled }) {
+// taskFacts 是宿主按当前结果 result 已准备好的任务事实（PlanGanttModel.prepareTasks），搜索匹配条数直接复用；只有补齐工序或数据过期
+// 重新核对拿到新结果对象（fresh）时才按新对象准备。
+function PlanExportUI({ result, taskFacts, query, disabled }) {
   const [format, setFormat] = React.useState(null), [busy, setBusy] = React.useState(false), [error, setError] = React.useState(null), [notice, setNotice] = React.useState('');
   const [fresh, setFresh] = React.useState(null), [refreshNotice, setRefreshNotice] = React.useState('');
   const [staleSnapshot, setStaleSnapshot] = React.useState(null);
@@ -60,10 +62,11 @@ function PlanExportUI({ result, query, disabled }) {
       }
     };
   }, [shouldCompleteTasks, current, result]);
-  const matchedCount = React.useMemo(
-    () => format && current && query.trim() && !incompleteMatch ? M.matching(M.prepareTasks(current.data), query).length : 0,
-    [format, current, query, incompleteMatch]
-  );
+  // 搜索匹配条数只在导出窗开着、有搜索词且工序已核对完整时才算；这期间任务事实按当前结果只准备一次（宿主结果直接复用 taskFacts）。
+  // 导出格式只决定窗口开没开、不影响条数，切换 CSV / XLSX 不重新准备也不重新匹配。
+  const counting = Boolean(format && current && query.trim() && !incompleteMatch);
+  const prepared = React.useMemo(() => !counting ? null : current === result ? taskFacts : M.prepareTasks(current.data), [counting, current, result, taskFacts]);
+  const matchedCount = React.useMemo(() => prepared ? M.matching(prepared, query).length : 0, [prepared, query]);
   function cancel() { if (active.current) active.current.abort(); active.current = null; setBusy(false); setFormat(null); setRefreshNotice(''); }
   async function refreshLocal(target, base, controller) {
     setRefreshNotice('计划数据已更新，正在按最新计划重新核对导出条数…');

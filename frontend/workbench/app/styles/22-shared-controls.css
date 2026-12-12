@@ -24,9 +24,9 @@ body.aps-workbench .wb-pager-size { color: var(--ui-info-muted); font-size: var(
 body.aps-workbench .wb-pager-size select { width: auto; min-width: 80px; max-width: 144px; }
 body.aps-workbench .wb-pager-jump { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 body.aps-workbench .wb-pager-jump input { width: 84px; max-width: 100%; }
-body.aps-workbench .wb-detail-layout { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--space-4); }
+body.aps-workbench .wb-detail-layout { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--wb-detail-gap); }
 body.aps-workbench .wb-detail-layout > * { min-width: 0; }
-body.aps-workbench .wb-detail { scroll-margin-top: calc(var(--wb-header-height) + 16px); box-sizing: border-box; min-width: 0; width: var(--wb-detail-w, 340px); max-width: 100%; padding: var(--space-4); border: 1px solid var(--ui-border); border-radius: var(--wb-radius-surface); background: var(--ui-card-bg); color: var(--ui-text); }
+body.aps-workbench .wb-detail { scroll-margin-top: calc(var(--wb-header-height) + 16px); box-sizing: border-box; min-width: 0; width: var(--wb-detail-w); max-width: 100%; padding: var(--space-4); border: 1px solid var(--ui-border); border-radius: var(--wb-radius-surface); background: var(--ui-card-bg); color: var(--ui-text); }
 body.aps-workbench .wb-detail-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--ui-border); }
 body.aps-workbench .wb-detail-heading { flex: 1; min-width: 0; }
 body.aps-workbench .wb-detail-heading h2 { margin: 0; font-size: var(--font-size-4); line-height: var(--wb-line-body); overflow-wrap: anywhere; }
@@ -34,10 +34,13 @@ body.aps-workbench .wb-detail-heading p { margin: 5px 0 0; color: var(--ui-info-
 body.aps-workbench .wb-detail-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
 body.aps-workbench .wb-detail-body { padding-top: var(--space-3); overflow-wrap: anywhere; }
 body.aps-workbench .wb-detail-body > :first-child { margin-top: 0; }
-@media (max-width: 1280px) {
-  body.aps-workbench .wb-detail-layout { grid-template-columns: minmax(0, 1fr); }
-  body.aps-workbench .wb-detail { width: 100%; scroll-margin-top: calc(var(--wb-header-height) + 16px); }
-}
+/* data-detail-stacked 由 shared/ui/detail-stack.js 按容器实测内容宽与实际两栏间距写入（并排预算见 00-tokens 的 --wb-main-min / --wb-detail-w）。 */
+body.aps-workbench .wb-detail-layout[data-detail-stacked="true"] { grid-template-columns: minmax(0, 1fr); }
+body.aps-workbench .wb-detail-layout[data-detail-stacked="true"] .wb-detail { width: 100%; }
+/* 主纵向滚动区预留滚动条槽：并排 / 堆叠切换会改变页面高度，滚动条一显一隐就让布局容器宽度变化 17px 左右，在阈值附近来回切换。
+   常规布局由文档根滚动；矮屏应用式布局（10-shell.css 的 .wb-fill-viewport）改由 .page-content 滚动，根不再滚动，也不再留槽。 */
+html, body.aps-workbench .page-content { scrollbar-gutter: stable; }
+@media screen and (max-height: 820px) { html:has(.wb-fill-viewport) { scrollbar-gutter: auto; } }
 
 body.aps-workbench .wb-resource-detail { color: var(--ui-text); padding: 20px; }
 body.aps-workbench .wb-resource-identity { display: flex; align-items: flex-start; gap: var(--space-4); padding-bottom: var(--space-4); border-bottom: 1px solid var(--ui-border); }
@@ -78,7 +81,7 @@ body.aps-workbench .pill.wb-status { white-space: normal; }
 body.aps-workbench .wb-chip-link { white-space: normal; overflow-wrap: anywhere; text-align: left; }
 body.aps-workbench .chip.wb-chip-wrap { white-space: normal; overflow-wrap: anywhere; }
 body.aps-workbench .wb-choice { min-width: 0; }
-body.aps-workbench .wb-choice-search { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+body.aps-workbench .wb-choice-search { flex: 0 0 auto; width: 100%; min-width: 0; max-width: 100%; }
 body.aps-workbench .wb-choice-options { max-height: 160px; overflow-y: auto; }
 body.aps-workbench .wb-choice-option { display: inline-flex; align-items: flex-start; gap: 6px; min-width: 0; max-width: 100%; box-sizing: border-box; line-height: 20px; white-space: normal; overflow-wrap: anywhere; }
 body.aps-workbench .wb-choice-label { min-width: 0; }
@@ -87,3 +90,11 @@ body.aps-workbench .wb-choice-option > .wb-choice-check { margin-top: 2px; }
 .wb-date-picker[data-picker-view="months"]:not([data-picker-type="month"]) .wb-picker-grid { height: 250px; grid-template-rows: repeat(4,minmax(0,1fr)); }
 .wb-date-picker[data-picker-view="months"]:not([data-picker-type="month"]) .wb-picker-day { height: 100%; min-height: 0; max-height: none; }
 .wb-date-picker[data-picker-view="months"] .wb-picker-day[data-view-month="true"]:not([aria-selected="true"]) { border-color: var(--ui-border); }
+/* WorkbenchPlanImpact.jsx 与方案对比共享基础徽章及五档四色汇总条/筛选芯片。 */
+.rd-badge { display: inline-block; border: 1px solid var(--ui-border); padding: 1px 6px; font-size: var(--font-size-1); color: var(--ui-info-muted); background: var(--ui-surface-muted); line-height: 1.6; border-radius: var(--wb-radius-control); white-space: nowrap; }
+.wb-impact-summary { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-2) 0; }
+.wb-tier-badge, .wb-tier-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: var(--wb-radius-control); font-size: var(--font-size-1); line-height: 1.5; border: 1px solid var(--ui-border); white-space: nowrap; }
+.wb-tier-chip { cursor: pointer; }
+.wb-tier-chip:not([data-color-tier]) { background: var(--ui-card-bg); color: var(--ui-text); border: 1px solid var(--ui-border); }
+.wb-tier-chip.active { outline: 2px solid var(--ui-primary); outline-offset: 1px; font-weight: 600; }
+.wb-tier-chip:disabled { opacity: 0.6; cursor: default; }

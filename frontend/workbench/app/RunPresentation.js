@@ -1,7 +1,9 @@
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
-function step(input, checked) { return !input || !input.batch_refs.length ? 1 : checked ? 3 : 2; }
+function step(input, checked, chassisCount) {
+  return checked ? 3 : !input || (!input.batch_refs.length && !chassisCount) ? 1 : 2;
+}
 function elapsed(run, now = Date.now()) {
   const start = run.started_at || run.accepted_at, finish = run.finished_at;
   function local(value) {
@@ -18,10 +20,11 @@ function elapsed(run, now = Date.now()) {
   if (!begin || !end || !Number.isFinite(begin.whole) || !Number.isFinite(end.whole)) return '未记录';
   const elapsed = (end.whole - begin.whole) / 1000 + end.fraction - begin.fraction;
   if (elapsed < 0) return '时间记录待核对';
-  const precision = Math.min(begin.precision, end.precision);
+  const precision = Math.min(begin.precision, end.precision, 2);
   if (elapsed < 1 && !precision) return finish
     ? begin.whole === end.whole ? '起止记录在同一秒（记录精确到秒）' : '起止记录相差不足 1 秒（记录精确到秒）'
     : '不到 1 秒（起始记录精确到秒）';
+  if (elapsed > 0 && precision && Number(elapsed.toFixed(2)) === 0) return '< 0.01 秒';
   const seconds = precision ? Number(elapsed.toFixed(precision)) : Math.floor(elapsed);
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60);
   return (hours ? hours + ' 小时 ' : '') + (minutes || hours ? minutes + ' 分钟 ' : '')
@@ -31,6 +34,52 @@ function elapsed(run, now = Date.now()) {
 function stage(run) {
   return run.state === 'queued' ? '等待计算' : run.state === 'running' ? '正在共同优化方案' : '排产已结束';
 }
-const RunPresentation = { step, stage, elapsed };
-export { RunPresentation, step, stage, elapsed };
+function groupReasons(rows) {
+  const byKey = new Map();
+  for (const item of rows) {
+    const subjectKind = item.subject_kind;
+    const key = item.code + '\n' + subjectKind;
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = {
+        key,
+        code: item.code,
+        subjectKind,
+        title: item.summary_title,
+        subjects: new Set(),
+        firstTarget: null,
+        firstMaintenanceTarget: null,
+        detailItems: [],
+      };
+      byKey.set(key, bucket);
+    }
+    if (subjectKind === 'operation') {
+      bucket.subjects.add(item.operation_ref || item.operation_code);
+      bucket.detailItems.push(item);
+    } else if (subjectKind === 'batch') {
+      bucket.subjects.add(item.batch_ref || item.batch_id);
+      bucket.detailItems.push(item);
+    }
+    if (!bucket.firstTarget && item.disposition_target) {
+      bucket.firstTarget = item.disposition_target;
+    }
+    if (!bucket.firstMaintenanceTarget && item.maintenance_target) {
+      bucket.firstMaintenanceTarget = item.maintenance_target;
+    }
+  }
+  return Array.from(byKey.values(), bucket => ({
+    key: bucket.key,
+    code: bucket.code,
+    heading: bucket.subjectKind === 'operation'
+      ? bucket.subjects.size + ' 道工序：' + bucket.title
+      : bucket.subjectKind === 'batch'
+        ? bucket.subjects.size + ' 批：' + bucket.title
+        : bucket.title,
+    firstTarget: bucket.firstTarget,
+    firstMaintenanceTarget: bucket.firstMaintenanceTarget,
+    detailItems: bucket.detailItems,
+  }));
+}
+const RunPresentation = { step, stage, elapsed, groupReasons };
+export { RunPresentation, step, stage, elapsed, groupReasons };
 export default RunPresentation;

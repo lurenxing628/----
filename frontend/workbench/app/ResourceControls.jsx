@@ -2,23 +2,11 @@ import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
 import { useQuery } from './shared/session/query.js';
 import APSResourceAPI from './resource-api.js';
-import { iconNodes, Ico, SMIcon, RESOURCE_CONTROL_ICONS as railPaths } from './shared/ui/icons.jsx';
-import { TransferIcon } from './shared/ui/Button.jsx';
+import { WorkbenchIcon as Icon, TransferIcon } from './shared/ui/icons.jsx';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { object } from './shared/contract/kit.js';
 
-function Icon({ name, className }) {
-  const nodes = iconNodes[name];
-  if (nodes) return <svg className={className} data-wb-icon={name} viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    {nodes.map(([tag, attrs], index) => React.createElement(tag, { ...attrs, key: index }))}</svg>;
-  if (name === 'refresh-cw') return <SMIcon name={name} />;
-  if (railPaths[name]) return <svg className={className} data-wb-icon={name} viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    {railPaths[name].map((d, index) => <path key={index} d={d} />)}
-    {name === 'truck' && <><circle cx="7" cy="18" r="1.9" /><circle cx="17" cy="18" r="1.9" /></>}</svg>;
-  return <Ico name={name} />;
-}
 function Search({ className = '', ...props }) {
   return <label className={'search wb-search ' + className}><Icon name="search" /><input {...props} type="search" /></label>;
 }
@@ -106,21 +94,31 @@ function Status({ kind, entity }) {
 }
 const ModalFocusParent = React.createContext(null), modalStack = [];
 const modalSelector = 'button,input,select,textarea,a[href],[tabindex]';
-let modalFocusQueued = false, modalRestores = [], modalScrollStyles = [];
-function lockModalScroll() {
-  modalScrollStyles = [document.documentElement, document.body].map(node => {
-    const properties = Array.from(node.style).filter(name => /^overflow(?:-[xy])?$/.test(name))
-      .map(name => [name, node.style.getPropertyValue(name), node.style.getPropertyPriority(name)]);
-    node.style.setProperty('overflow', 'hidden', 'important');
-    return { node, properties };
-  });
-}
-function unlockModalScroll() {
-  modalScrollStyles.forEach(({ node, properties }) => {
-    node.style.removeProperty('overflow');
-    properties.forEach(([name, value, priority]) => node.style.setProperty(name, value, priority));
-  });
-  modalScrollStyles = [];
+let modalFocusQueued = false, modalRestores = [];
+let scrollLockCount = 0, savedScrollStyles = [], releaseModalScroll = null;
+function acquireScrollLock() {
+  if (scrollLockCount === 0) {
+    savedScrollStyles = [document.documentElement, document.body].map(node => {
+      const properties = Array.from(node.style).filter(name => /^overflow(?:-[xy])?$/.test(name))
+        .map(name => [name, node.style.getPropertyValue(name), node.style.getPropertyPriority(name)]);
+      node.style.setProperty('overflow', 'hidden', 'important');
+      return { node, properties };
+    });
+  }
+  scrollLockCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    scrollLockCount -= 1;
+    if (scrollLockCount === 0) {
+      savedScrollStyles.forEach(({ node, properties }) => {
+        node.style.removeProperty('overflow');
+        properties.forEach(([name, value, priority]) => node.style.setProperty(name, value, priority));
+      });
+      savedScrollStyles = [];
+    }
+  };
 }
 function modalVisible(node) {
   return !!(node && node.isConnected && node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
@@ -128,6 +126,7 @@ function modalVisible(node) {
 }
 function modalFocusable(node) { return modalVisible(node) && node.matches(modalSelector) && !node.matches(':disabled'); }
 function topModal() { return modalStack.slice().reverse().find(entry => !entry.suspended && modalVisible(entry.root)); }
+function hasOpenModal() { return Boolean(topModal()); }
 function modalItems(entry) { return Array.from(entry.root.querySelectorAll(modalSelector)).filter(node => node.tabIndex >= 0 && modalFocusable(node)); }
 function focusModal(entry, preferred) {
   const items = modalItems(entry);
@@ -164,8 +163,8 @@ function syncModalFocus() {
     modalFocusQueued = false;
     const restores = modalRestores.reverse(); modalRestores = [];
     const top = topModal();
-    if (top && !modalScrollStyles.length) lockModalScroll();
-    else if (!top && modalScrollStyles.length) unlockModalScroll();
+    if (top && !releaseModalScroll) releaseModalScroll = acquireScrollLock();
+    else if (!top && releaseModalScroll) { const release = releaseModalScroll; releaseModalScroll = null; release(); }
     if (top) {
       const previous = restoreCandidate(restores, true, node => modalFocusable(node) && top.root.contains(node));
       if (previous || !top.root.contains(document.activeElement) || !modalFocusable(document.activeElement)) focusModal(top, previous);
@@ -246,55 +245,143 @@ function Modal({ title, icon, children, footer, onClose, locked, labelId, suspen
       <span className="wb-modal-close"><Button className="modal-x" icon="x" aria-label="关闭" onClick={() => { if (canClose()) entry.current.close(); }} reason={locked ? '正在处理中，请稍候。' : ''} /></span></div>
     {children}<div className="modal-f wb-actions wb-modal-footer">{footer}</div></div></div></ModalFocusParent.Provider>;
 }
+const RELATION_OBJECTS = { group_ref: 'group', shift_profile_ref: 'shift_profile', skill_refs: 'skills', op_type_refs: 'op_types' };
 function relationLabels(entity, key) {
   if (!entity) return [];
-  const objects = { group_ref: 'group', shift_profile_ref: 'shift_profile', skill_refs: 'skills', op_type_refs: 'op_types',
-    actual_machine_ref: 'actual_machine', actual_operator_ref: 'actual_operator' };
-  const related = entity.relationships[objects[key]], refs = entity.relationships[key];
-  // 后端投影的多值关系同时给编号表和对象表（编号表由对象表导出），单值关系给对象或 null。
-  if (Array.isArray(related)) return related.map(item => ({ ref: item.ref, label: item.label }));
-  if (object(related)) return [{ ref: refs, label: related.label }];
-  return refs ? [{ ref: refs, label: null }] : [];
+  const related = entity.relationships[RELATION_OBJECTS[key]];
+  if (Array.isArray(related)) return related;
+  return related ? [related] : [];
 }
 function Relation({ entity, field, onOpen }) {
   const items = relationLabels(entity, field);
-  return items.length ? <span className="chipline">{items.map(item => onOpen ? <Button key={item.ref} className="mini wb-chip-link" icon="arrow-right" onClick={() => onOpen(item.ref)}>{item.label || '名称未填写'}</Button> : <span className="chip wb-chip-wrap" key={item.ref}>{item.label || '名称未填写'}</span>)}</span> : <span className="muted">未选</span>;
+  return items.length ? <span className="chipline">{items.map(item => onOpen ? <Button key={item.ref} className="mini wb-chip-link" icon="arrow-right" onClick={() => onOpen(item.ref)}>{item.label || '名称未填写'}</Button> : <span className="chip wb-chip-wrap" key={item.ref}>{item.label || '名称未填写'}</span>)}</span> : <span className="muted">{C.emptyRelationLabel(field)}</span>;
 }
+function sameShallow(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => a[key] === b[key]);
+}
+function mergeFallbackMeta(previous, fallback) {
+  const prevFields = previous ? previous.fields : {};
+  const nextFields = fallback.fields && Object.keys(fallback.fields).length ? fallback.fields : prevFields;
+  return {
+    ref: fallback.ref,
+    business_code: fallback.business_code !== undefined ? fallback.business_code : (previous ? previous.business_code : undefined),
+    label: fallback.label || (previous && previous.label) || '原关联（未在当前选项中）',
+    status: fallback.status != null ? fallback.status : (previous ? previous.status : null),
+    fields: nextFields,
+  };
+}
+function acceptKnownMeta(current, items, seq) {
+  let result = null;
+  for (const item of items) {
+    const existing = current[item.ref] && current[item.ref].item;
+    const merged = mergeFallbackMeta(existing, item);
+    if (!existing || existing.business_code !== merged.business_code || existing.label !== merged.label
+      || existing.status !== merged.status || !sameShallow(existing.fields, merged.fields)) {
+      if (!result) result = { ...current };
+      result[item.ref] = { item: merged, seq };
+    }
+  }
+  return result || current;
+}
+const CHOICE_SEARCH_DEBOUNCE_MS = 250;
 // 关系字段的候选项都是基础资料列表：资源表单与报工表单的实际设备、人员都从这里读。
-function Choice({ field, value, original, onChange, disabled, onCatalog, catalogBusy, error }) {
-  const [search, setSearch] = React.useState(''), [query, setQuery] = React.useState('');
-  const [page, setPage] = React.useState(1), [snapshot, setSnapshot] = React.useState(undefined);
+// known 只接纳真实读取/确收的权威资料（候选列表回包、目录内联保存、详情刷新后的 original / refreshedMeta）；
+// selectedMeta 与首挂 original 仅作未命中 known 时的页外展示回退，绝不覆盖同 ref 已读到的实时资料。
+function Choice({ field, value, original, selectedMeta, refreshedMeta, onChange, disabled, onCatalog, catalogBusy, error }) {
+  const [search, setSearch] = React.useState('');
+  const [composing, setComposing] = React.useState(false);
+  const [applied, setApplied] = React.useState({ query: '', page: 1, snapshot: undefined });
   const [known, setKnown] = React.useState({});
+  const [responseSeq, setResponseSeq] = React.useState(0);
   const [catalogOverlay, setCatalogOverlay] = React.useState({});
+  const seqRef = React.useRef(0);
+  const prevOriginalRef = React.useRef(null);
+  const prevDisabledRef = React.useRef(Boolean(disabled));
+  const composingRef = React.useRef(false);
+  const lastCompleteSearchRef = React.useRef('');
+  const appliedRef = React.useRef(applied);
+  appliedRef.current = applied;
+  const debounceTimerRef = React.useRef(null);
   const id = React.useId();
+  function clearDebounce() {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }
+  React.useEffect(() => clearDebounce, []);
+  const hasPendingSearch = search !== applied.query;
+  const pagingDisabled = disabled || hasPendingSearch || composing;
+  const unlockingPending = prevDisabledRef.current && !disabled && hasPendingSearch;
+  function abortComposition() {
+    if (!composingRef.current) return;
+    composingRef.current = false;
+    setComposing(false);
+    setSearch(lastCompleteSearchRef.current);
+  }
+  React.useEffect(() => {
+    if (disabled) {
+      clearDebounce();
+      abortComposition();
+      prevDisabledRef.current = true;
+      return;
+    }
+    if (prevDisabledRef.current) {
+      prevDisabledRef.current = false;
+      if (search !== applied.query) {
+        clearDebounce();
+        setApplied({ query: search, page: 1, snapshot: undefined });
+      }
+    }
+  }, [disabled, search, applied.query]);
   // 资源表单报 relationships.<键>，报工表单的实际设备 / 人员直接报 <键>。
   const rows = C.fieldErrors(error), messages = Array.from(new Set(C.fieldMessages(rows, 'relationships.' + field.key).concat(C.fieldMessages(rows, field.key))));
   const invalid = messages.length > 0, describedBy = invalid ? id + '-error' : undefined;
   const request = useQuery(async signal => {
-    const scope = { query, page, size: 50 };
+    const scope = { query: applied.query, page: applied.page, size: 50 };
     if (field.category) scope.category = field.category;
-    if (snapshot) scope.snapshot_ref = snapshot;
+    if (applied.snapshot) scope.snapshot_ref = applied.snapshot;
     return APSResourceAPI.forNamespace('resources').list(field.kind, scope, signal);
-  }, [field.kind, field.category, query, page, snapshot]);
+  }, [field.kind, field.category, applied.query, applied.page, applied.snapshot], { enabled: !disabled && !unlockingPending });
   const response = request.result;
   React.useEffect(() => {
     if (!response) return;
+    const seq = ++seqRef.current;
     setCatalogOverlay({});
+    setResponseSeq(seq);
     setKnown(current => {
       const result = { ...current };
-      response.data.entities.forEach(item => { result[item.ref] = item; }); return result;
+      response.data.entities.forEach(item => { result[item.ref] = { item, seq }; });
+      return result;
     });
   }, [response]);
   const selected = React.useMemo(() => field.multiple ? value : value ? [value] : [], [field.multiple, value]);
   const selectedSet = React.useMemo(() => new Set(selected), [selected]);
   const originalByRef = React.useMemo(() => new Map(relationLabels(original, field.key).map(item => [item.ref, item])), [original, field.key]);
+  React.useEffect(() => {
+    const previous = prevOriginalRef.current;
+    prevOriginalRef.current = originalByRef;
+    if (!previous || !originalByRef.size) return;
+    const seq = ++seqRef.current;
+    setKnown(current => acceptKnownMeta(current, originalByRef.values(), seq));
+  }, [originalByRef]);
+  React.useEffect(() => {
+    if (!refreshedMeta) return;
+    const seq = ++seqRef.current;
+    setKnown(current => acceptKnownMeta(current, [refreshedMeta], seq));
+  }, [refreshedMeta]);
   const options = React.useMemo(() => {
     const rows = response ? response.data.entities : [];
     const available = new Map();
     rows.forEach(item => {
       const patch = catalogOverlay[item.ref];
       if (patch && patch.deleted) return;
-      available.set(item.ref, patch ? { ...item, ...patch } : item);
+      if (patch) { available.set(item.ref, { ...item, ...patch }); return; }
+      const entry = known[item.ref];
+      available.set(item.ref, entry && entry.seq > responseSeq ? entry.item : item);
     });
     Object.values(catalogOverlay).forEach(patch => {
       if (!patch.deleted && !available.has(patch.ref)) available.set(patch.ref, patch);
@@ -302,21 +389,45 @@ function Choice({ field, value, original, onChange, disabled, onCatalog, catalog
     selected.forEach(ref => {
       if (catalogOverlay[ref] && catalogOverlay[ref].deleted) return;
       if (!available.has(ref)) {
-        const old = originalByRef.get(ref);
-        available.set(ref, known[ref] || { ref, label: old && old.label || '原关联（未在当前选项中）', status: 'missing', fields: {} });
+        const entry = known[ref];
+        const fallback = originalByRef.get(ref) || (selectedMeta && selectedMeta.ref === ref ? selectedMeta : null);
+        available.set(ref, entry ? entry.item : mergeFallbackMeta(null, fallback || { ref }));
       }
     });
     return Array.from(available.values());
-  }, [response, selected, originalByRef, known, catalogOverlay]);
-  function selectable(item) { return (item.status === 'active' || field.kind === 'op_type' && item.status === null) && (!field.category || [field.category, 'both'].includes(item.fields.category)); }
+  }, [response, responseSeq, selected, originalByRef, selectedMeta, known, catalogOverlay]);
+  // 仅当选项启停状态或工种归属明确已知不可选时标示停用/未确认；页外历史已选项尚未加载状态（status === null）时不谎报。
+  function unavailable(item) {
+    if (field.kind !== 'op_type' && item.status !== null && item.status !== 'active') return true;
+    const category = item.fields.category;
+    return Boolean(field.category && category != null && ![field.category, 'both'].includes(category));
+  }
+  function resourceMeta(item) {
+    return {
+      ref: item.ref,
+      business_code: item.business_code,
+      label: item.label,
+      status: item.status,
+      fields: {},
+    };
+  }
+  function commitLatestFirstPage() {
+    clearDebounce();
+    abortComposition();
+    const targetQuery = lastCompleteSearchRef.current;
+    const current = appliedRef.current;
+    if (current.query === targetQuery && current.page === 1 && current.snapshot === undefined) request.reload();
+    else setApplied({ query: targetQuery, page: 1, snapshot: undefined });
+  }
   // 目录维护只从单选的设备组、班次字段打开；changes 是这次维护里每条有回执的记录（至少一条）。
-  // known 记跨页已选项的名称；catalogOverlay 让未选的新建项在候选重读期间也能出现，并带上删除标记。
+  // known 按代次记跨页已选项和刷新资料的最新展示；catalogOverlay 让未选的新建项在候选重读期间也能出现，并带上删除标记。
   function applyCatalogChanges(changes) {
+    const seq = ++seqRef.current;
     setKnown(current => {
       const next = { ...current };
       changes.forEach(item => {
         if (item.deleted) delete next[item.ref];
-        else next[item.ref] = { ...(next[item.ref] || {}), ...item };
+        else next[item.ref] = { item: { ...(next[item.ref] ? next[item.ref].item : {}), ...item }, seq };
       });
       return next;
     });
@@ -326,41 +437,83 @@ function Choice({ field, value, original, onChange, disabled, onCatalog, catalog
       return next;
     });
     const chosen = changes.find(item => item.ref === value);
-    if (chosen && (chosen.deleted || !selectable(chosen) && !originalByRef.has(value))) onChange('');
-    if (page === 1 && snapshot === undefined) request.reload();
-    else { setPage(1); setSnapshot(undefined); }
+    if (chosen && (chosen.deleted || unavailable(chosen) && !originalByRef.has(value))) onChange('', null);
+    commitLatestFirstPage();
   }
   function choose(ref, checked) {
-    if (field.multiple) onChange(checked ? (selectedSet.has(ref) ? selected : selected.concat(ref)) : selected.filter(item => item !== ref));
-    else onChange(ref);
+    if (field.multiple) {
+      const next = checked ? (selectedSet.has(ref) ? selected : selected.concat(ref)) : selected.filter(item => item !== ref);
+      onChange(next);
+      return;
+    }
+    if (!ref) { onChange('', null); return; }
+    const found = options.find(option => option.ref === ref);
+    onChange(ref, found ? resourceMeta(found) : null);
   }
-  const changePage = next => { setSnapshot(response.meta.snapshot_ref); setPage(next); };
-  const runSearch = () => {
-    if (query === search && page === 1 && snapshot === undefined) request.reload();
-    else { setQuery(search); setPage(1); setSnapshot(undefined); }
+  function scheduleSearch(nextValue) {
+    clearDebounce();
+    if (composingRef.current || disabled) return;
+    if (nextValue === appliedRef.current.query) return;
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      setApplied({ query: nextValue, page: 1, snapshot: undefined });
+    }, CHOICE_SEARCH_DEBOUNCE_MS);
+  }
+  function handleSearchChange(event) {
+    const nextValue = event.target.value;
+    setSearch(nextValue);
+    if (!composingRef.current) lastCompleteSearchRef.current = nextValue;
+    scheduleSearch(nextValue);
+  }
+  function handleCompositionStart() {
+    composingRef.current = true;
+    setComposing(true);
+    clearDebounce();
+  }
+  function handleCompositionEnd(event) {
+    composingRef.current = false;
+    setComposing(false);
+    const nextValue = event.target.value;
+    lastCompleteSearchRef.current = nextValue;
+    setSearch(nextValue);
+    scheduleSearch(nextValue);
+  }
+  function handleSearchKeyDown(event) {
+    if (event.key !== 'Enter') return;
+    if (composingRef.current || event.nativeEvent?.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (disabled) return;
+    commitLatestFirstPage();
+  }
+  const changePage = next => {
+    if (pagingDisabled) return;
+    setApplied(current => ({ ...current, page: next, snapshot: response.meta.snapshot_ref }));
   };
   return <div className={'field wb-field wb-choice' + (field.multiple ? ' full' : '') + (invalid ? ' err' : '')} data-field-path={'relationships.' + field.key}>
     <label htmlFor={id}>{field.label}</label>
-    <div className="rowact"><div className="search wb-choice-search"><span className="ic"><Icon name="search" /></span>
-      <input aria-label={'搜索' + field.label} value={search} disabled={disabled} onChange={event => setSearch(event.target.value)} onKeyDown={event => {
-        if (event.key === 'Enter') { event.preventDefault(); runSearch(); }
-      }} /></div><Button icon="search" aria-label={'执行' + field.label + '搜索'} disabled={disabled} onClick={runSearch} /></div>
+    <div className="search wb-choice-search"><span className="ic"><Icon name="search" /></span>
+      <input type="search" aria-label={'搜索' + field.label} value={search} disabled={disabled}
+        onChange={handleSearchChange} onCompositionStart={handleCompositionStart}
+        onCompositionEnd={handleCompositionEnd} onKeyDown={handleSearchKeyDown} /></div>
     {field.multiple ? <div id={id} role="group" aria-label={field.label} aria-invalid={invalid || undefined} aria-describedby={describedBy} tabIndex={invalid ? -1 : undefined} className="fchips wb-choice-options">
       {options.map(item => {
-        const isSelected = selectedSet.has(item.ref);
+        const isSelected = selectedSet.has(item.ref), blocked = unavailable(item);
         return <label key={item.ref} className={'fchip wb-choice-option' + (isSelected ? ' on' : '')}>
           <input type="checkbox" className="wb-choice-check" checked={isSelected}
-            disabled={disabled || (!isSelected && !selectable(item))} onChange={event => choose(item.ref, event.target.checked)} />
-          <span className="wb-choice-label">{item.label}{!selectable(item) ? '（停用 / 未确认）' : ''}</span></label>;
+            disabled={disabled || (!isSelected && blocked)} onChange={event => choose(item.ref, event.target.checked)} />
+          <span className="wb-choice-label">{WorkbenchFormat.resourceLabel(item.business_code, item.label)}{blocked ? '（停用 / 未确认）' : ''}</span></label>;
       })}</div> :
-      <select id={id} value={value} disabled={disabled} aria-invalid={invalid || undefined} aria-describedby={describedBy} onChange={event => choose(event.target.value)}>
-        <option value="">未选</option>{options.map(item => <option key={item.ref} value={item.ref} disabled={!selectable(item) && item.ref !== value}>
-          {item.label}{!selectable(item) ? '（停用 / 未确认）' : ''}</option>)}</select>}
+      <select id={id} value={value} disabled={disabled} data-wb-select-search="external" aria-invalid={invalid || undefined} aria-describedby={describedBy} onChange={event => choose(event.target.value)}>
+        <option value="">{C.emptyRelationLabel(field.key)}</option>{options.map(item => {
+          const blocked = unavailable(item);
+          return <option key={item.ref} value={item.ref} disabled={blocked && item.ref !== value}>
+            {WorkbenchFormat.resourceLabel(item.business_code, item.label)}{blocked ? '（停用 / 未确认）' : ''}</option>;
+        })}</select>}
     {invalid && <span id={describedBy} className="wb-field-error">{messages.join(' ')}</span>}
     {request.loading && <span role="status" className="fhint">正在读取选项…</span>}
     <ErrorBox error={request.error} />
-    {request.error && <Button disabled={disabled} onClick={() => { if (page === 1 && snapshot === undefined) request.reload(); else { setPage(1); setSnapshot(undefined); } }}>刷新选项</Button>}
-    {response && <Pager page={response.data.page} unit="项" label={field.label} disabled={disabled} onPage={changePage} />}
+    {request.error && <Button disabled={disabled} onClick={commitLatestFirstPage}>刷新选项</Button>}
+    {response && <Pager page={response.data.page} unit="项" label={field.label} disabled={pagingDisabled} onPage={changePage} />}
     {field.catalog && <Button icon="plus" busy={catalogBusy} disabled={disabled} onClick={() => onCatalog(field, applyCatalogChanges)}>维护{field.label}</Button>}
   </div>;
 }
@@ -437,7 +590,7 @@ function TimelineZoom({ zoom, max, scope = '', onZoom, onFit, disabled, classNam
     <Button icon="plus" className={className} aria-label={'放大' + axis} title={'放大' + axis + ' (+)'} disabled={disabled || zoom >= max} onClick={() => onZoom(timelineZoomStep(zoom, 1, max))} />
     <Button icon="unfold-vertical" className={(fitClassName || className) + ' wb-zoom-fit'} aria-label={'显示完整' + range} title={'显示完整' + range + ' (F)'} disabled={disabled || zoom <= 1} onClick={onFit} /></>;
 }
-const ResourceControls = { Icon, Button, Search, ErrorBox, Issues, Status, Modal, Relation, relationLabels, Choice, Field, FieldCell, focusFirstInvalid, MetricValue, EmptyState, Pager, TimelineZoom, timelineZoomKey, timelineZoomStep, focusOrigin, restoreCandidate };
+const ResourceControls = { Icon, Button, Search, ErrorBox, Issues, Status, Modal, hasOpenModal, acquireScrollLock, Relation, Choice, Field, FieldCell, focusFirstInvalid, MetricValue, EmptyState, Pager, TimelineZoom, timelineZoomKey, timelineZoomStep, focusOrigin, restoreCandidate };
 
 export {
   ResourceControls,
@@ -448,8 +601,9 @@ export {
   Issues,
   Status,
   Modal,
+  hasOpenModal,
+  acquireScrollLock,
   Relation,
-  relationLabels,
   Choice,
   Field,
   FieldCell,

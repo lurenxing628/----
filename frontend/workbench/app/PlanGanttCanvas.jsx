@@ -4,21 +4,30 @@ import V from './GanttPresentation.js';
 import PointGanttModel from './PointGanttModel.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
 
-function DenseRow({ row, items, model, width, viewport, left, selectedRef, selectedBefore, selectedSegment, active, deliveryRisks, onSelect, onHover }) {
-  const ref = React.useRef(null), scale = width / (model.end - model.start);
+// 密集行在画布上绘条；指针只报时间轴横坐标与行内纵坐标（onPointer），命中、悬浮与点击和 DOM 行的轨道同一套（PlanGantt 的 pointer），
+// 条身纵向几何与命中同一份（GanttPresentation.barBody）。键盘方向键与 Home/End 交给 PlanGantt 移动游标与行间焦点（不自动选中或展开抽屉），
+// Enter / 空格用当前游标条的完整身份（含侧别与段序号）激活并打开抽屉。画布带行身份 data-plan-dense-row，切换后焦点按它找回。
+function DenseRow({ row, items, model, width, viewport, left, selectedRef, selectedBefore, selectedSegment, cursorBarKey = null, active, deliveryRisks, onSelect, onStep, onPointer }) {
+  const ref = React.useRef(null), scale = width / (model.end - model.start), body = row.before ? V.barBody.planBaseline : V.barBody.current;
+  const [focused, setFocused] = React.useState(false);
   const G = PointGanttModel;
-  const picked = item => item.task.task_ref === selectedRef && !!row.before === !!selectedBefore && SegmentLaneModel.segmentPicked(selectedSegment, item.segIndex);
+  const picked = item => item.task.task_ref === selectedRef && !!row.before === !!selectedBefore && SegmentLaneModel.barPicked(selectedSegment, item);
+  const cursorIndex = cursorBarKey
+    ? row.items.findIndex(item => SegmentLaneModel.barKey(item.task.task_ref, item.segIndex, item.baseline) === cursorBarKey)
+    : row.items.findIndex(picked);
+  const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : null;
   V.useCanvasPaint(ref, (ctx, w, _h, colors) => {
     for (const item of items) {
       const deliveryRow = row.before ? null : deliveryRisks.get(item.task.batch_id);
-      const tone = row.before ? 'plan' : M.tone(deliveryRow), y = row.before ? 9 : 7, height = row.before ? 8 : 40;
+      const tone = row.before ? 'plan' : M.tone(deliveryRow);
       const chosen = picked(item);
+      const isCursor = focused && item === (cursorItem || row.items[0]);
       const related = !row.before && active.related.has(item.task.task_ref), critical = !row.before && active.critical.has(item.task.task_ref);
-      const edge = chosen || related || critical ? colors.gold : colors[tone].edge, lineWidth = chosen || critical ? 2 : related ? 1.5 : 1;
+      const edge = chosen || isCursor || related || critical ? colors.gold : colors[tone].edge, lineWidth = chosen || isCursor || critical ? 2 : related ? 1.5 : 1;
       if (row.point) {
         const x = (item.start - model.start) * scale - left, cy = row.before ? 13 : 27;
         ctx.save(); if (active.target && !row.before && !related && !critical) ctx.globalAlpha = .66;
-        G.paint(ctx, x, cy, colors[tone].fill, edge, chosen, lineWidth);
+        G.paint(ctx, x, cy, colors[tone].fill, edge, chosen || isCursor, lineWidth);
         ctx.restore();
         continue;
       }
@@ -26,39 +35,37 @@ function DenseRow({ row, items, model, width, viewport, left, selectedRef, selec
       const paintX = geom.x - left, painted = geom.width;
       const task = item.task, lines = row.before ? null
         : V.taskLines({ sequence: task.sequence, process: task.process_label, batch: task.batch_id, piece: M.pieceLabel(task),
-          resource: V.laneResource(model.mode, kind => M.barLabel(item, kind, model.labels)) }, model.mode, painted);
-      V.paintBar(ctx, { x: paintX, y, width: painted, height, fill: colors[tone].fill, edge, lineWidth, dashed: row.before,
+          resource: M.executorText(task, V.laneResource(model.mode, kind => M.barLabel(item, kind))) }, model.mode, painted);
+      V.paintBar(ctx, { x: paintX, y: body.y, width: painted, height: body.height, fill: colors[tone].fill, edge, lineWidth, dashed: row.before,
         texture: !row.before && M.hasConflict(model, task.task_ref, item.segIndex) ? 'conflict' : null, textureColor: colors.overlap.edge,
         textColor: colors[tone].ink, font: colors.font, lines, viewport: w,
         critical, criticalColor: colors.gold, muted: !row.before && !!active.target && !related && !critical,
         onTime: !row.before && deliveryRow && deliveryRow.risk === 'on_time', statusColor: colors.success.edge });
     }
-  }, V.palette, [items, selectedRef, selectedBefore, selectedSegment, active, width, left, viewport, deliveryRisks]);
-  function hit(event) {
-    const box = ref.current.getBoundingClientRect();
-    if (row.point) return G.hit(items, event.clientX - box.left, event.clientY - box.top, model, width, left, row.before ? 13 : 27);
-    return V.hitPaintedBar(items, event.clientX - box.left + left, model.start, scale, true);
-  }
-  return <canvas ref={ref} className="plan-row-canvas" data-plan-dense-row data-point-row={row.point || undefined} role="button" tabIndex={0}
-    style={{ left, width: viewport }} aria-label={row.label + '，' + row.taskCount + ' 道' + (row.before ? '原安排' : '安排')}
-    onMouseMove={event => { const item = hit(event); onHover(item ? { task: item.task, before: row.before, segIndex: item.segIndex, x: event.clientX, y: event.clientY } : null); }}
-    onMouseLeave={() => onHover(null)} onClick={event => { const item = hit(event); if (item) onSelect(item.task, row.before, item.segIndex); }}
+  }, V.palette, [items, selectedRef, selectedBefore, selectedSegment, cursorBarKey, focused, active, width, left, viewport, deliveryRisks]);
+  const at = (event, click) => { const box = ref.current.getBoundingClientRect(); onPointer(event, event.clientX - box.left + left, event.clientY - box.top, click); };
+  const activeBarKey = cursorItem ? SegmentLaneModel.barKey(cursorItem.task.task_ref, cursorItem.segIndex, cursorItem.baseline) : undefined;
+  return <canvas ref={ref} className="plan-row-canvas" data-plan-dense-row={row.key} data-active-bar={activeBarKey} data-point-row={row.point || undefined} role="button" tabIndex={0}
+    style={{ left, width: viewport }} aria-label={row.label + '，' + row.taskCount + ' 道' + (row.before ? '原安排' : '安排') + (cursorItem ? '\n' + (cursorItem.baseline ? '原安排\n' : '') + M.taskTitle(cursorItem.task, cursorItem.segIndex, !cursorItem.baseline && M.hasConflict(model, cursorItem.task.task_ref, cursorItem.segIndex)) : '')}
+    onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+    onMouseMove={event => at(event, false)} onMouseLeave={() => onPointer(null, 0, 0, false)} onClick={event => at(event, true)}
     onKeyDown={event => {
-      if (!['Enter', ' ', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault(); const index = row.items.findIndex(picked);
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? row.items.length - 1 : Math.max(0, Math.min(row.items.length - 1, index + (event.key === 'ArrowLeft' ? -1 : 1)));
-      onSelect(row.items[next].task, row.before, row.items[next].segIndex);
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); const item = row.items[Math.max(0, cursorIndex)]; onSelect(item.task, row.before, item.segIndex); return; }
+      onStep(event, cursorIndex);
     }} />;
 }
-function Overview({ model, tasks, prepared: facts, cache, width, viewport, left, onPan }) {
+// 全局时间轴：按每道当前安排真实占用的时间统计像素桶，有实占段的逐段计（历史实绩段与计划尾段，段间空档不计），没有展开段的计整道起止；
+// 零工时点画菱形。区间随甘特事实 facts.items 整理一次（它就是缓存身份），时间轴变了只重算像素桶。
+function Overview({ model, prepared: facts, cache, width, viewport, left, onPan }) {
   const ref = React.useRef(null);
-  if (!cache.current || cache.current.tasks !== tasks) {
+  if (!cache.current || cache.current.items !== facts.items) {
     const intervals = [], points = [];
     for (const item of facts.items) {
-      if (item.point) points.push(item.start);
+      if (item.segments) intervals.push(...item.segments.entries);
+      else if (item.point) points.push(item.start);
       else intervals.push(item);
     }
-    cache.current = { tasks, intervals, points, histogram: null };
+    cache.current = { items: facts.items, intervals, points, histogram: null };
   }
   const prepared = cache.current;
   V.useCanvasPaint(ref, (ctx, w, h, colors) => {
@@ -66,6 +73,8 @@ function Overview({ model, tasks, prepared: facts, cache, width, viewport, left,
     if (!facts || facts.start !== model.start || facts.end !== model.end || facts.cssWidth !== w) {
       const bins = new Float64Array(Math.max(1, Math.ceil(w)) + 1), bars = [];
       for (const item of prepared.intervals) {
+        // 显式日期窗外的段与安排不进直方图；跨界的在窗内的像素桶上计数。
+        if (item.end <= model.start || item.start >= model.end) continue;
         const start = Math.max(0, Math.floor((item.start - model.start) / (model.end - model.start) * w));
         const end = Math.min(bins.length - 1, Math.max(start + 1, Math.ceil((item.end - model.start) / (model.end - model.start) * w)));
         bins[start]++; bins[end]--;

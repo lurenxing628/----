@@ -12,6 +12,9 @@ function fromEntity(entity) {
   return entity.operations.filter(row => row.status === 'active').map(row => ({ seq: String(row.sequence), op_type_name: row.label }));
 }
 const same = (a, b) => !a && !b || !!a && !!b && a.op_type_name === b.op_type_name;
+function sameRows(a, b) {
+  return a.length === b.length && a.every((row, index) => row.seq === b[index].seq && row.op_type_name === b[index].op_type_name);
+}
 const order = (a, b) => a.seq.length - b.seq.length || a.seq.localeCompare(b.seq);
 function merge(before, local, latest) {
   const maps = [before, local, latest].map(rows => new Map(rows.map(row => [String(row.seq), row])));
@@ -28,7 +31,7 @@ function resolve(merged, choices) {
   if (merged.conflicts.some(row => !['local', 'latest'].includes(choices[row.seq]))) throw failure('请逐项选择冲突工序要保留的内容。');
   return merged.rows.concat(merged.conflicts.map(row => row[choices[row.seq]]).filter(Boolean)).sort(order);
 }
-const ProcessRouteDraft = { serialize, fromEntity, merge, resolve };
+const ProcessRouteDraft = { serialize, fromEntity, sameRows, merge, resolve };
 
-export { ProcessRouteDraft, serialize, fromEntity, merge, resolve };
+export { ProcessRouteDraft, serialize, fromEntity, sameRows, merge, resolve };
 export default ProcessRouteDraft;

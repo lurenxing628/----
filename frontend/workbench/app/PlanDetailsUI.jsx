@@ -8,6 +8,7 @@ import PointContract from './PointContract.js';
 import WorkbenchControls from './WorkbenchControls.jsx';
 import { PlanSegmentUI } from './PlanGantt.jsx';
 import { errorText } from './WorkbenchReferences.jsx';
+import ArrangementExecutor from './ArrangementExecutor.js';
 
 // 原安排对照的变化：采用链路里移出本版的工序只有整批结案退出一种来源。
 const comparisonChanges = Object.freeze({ added: '新增安排', changed: '安排已变更', unchanged: '安排未变更', removed: '结案退出' });
@@ -16,10 +17,10 @@ function Facts({ items }) {
   return <dl className="plan-facts">{items.map(([key, value]) => <React.Fragment key={key}><dt>{key}</dt><dd>{value}</dd></React.Fragment>)}</dl>;
 }
 function OccupancyDetails({ row }) {
-  return <details className="plan-row-details"><summary>预留跨度明细</summary><Facts items={[
+  return <details className="plan-row-details"><summary>安排跨度明细</summary><Facts items={[
     ['工序区间累加', F.hours(row.arranged_hours, 2)], ['自然跨度已占', F.hours(row.occupied_hours, 2)],
-    ['自然跨度重叠', F.hours(row.overlap_hours, 2)], ['班表外预留跨度', row.outside_available_hours === null ? '暂无数据' : F.hours(row.outside_available_hours, 2)]
-  ]} /><p className="plan-muted">工序区间累加重复计入重叠跨度，自然跨度已占只计一次；班表外预留跨度可包含休息和夜间等待。</p></details>;
+    ['自然跨度重叠', F.hours(row.overlap_hours, 2)], ['安排跨度跨非工作时段', row.outside_available_hours === null ? '暂无数据' : F.hours(row.outside_available_hours, 2)]
+  ]} /><p className="plan-muted">工序区间累加重复计入重叠跨度，自然跨度已占只计一次；安排跨度跨非工作时段既含计划保留的休息和夜间等待，也含已保存的班外实绩。</p></details>;
 }
 function TimeValue({ value }) {
   if (!value) return '暂无数据';
@@ -61,9 +62,10 @@ function resourceSequenceLabel(entries, kind) {
   if (!entries.length) return '未选' + M.kindLabels[kind];
   return entries.map(entry => entry.label).join(' → ');
 }
-function TaskDetail({ data, prepared, graph, selected, onSelect, onRelated, onCollapse, renderTrial, scope, query, disabled, baselineSlice, graphSlice }) {
+// onField 带所选工序去现场：当前正式计划的本版安排去报工，历史版本和原安排只是查看记录；能不能报工仍由现场详情的写票决定。
+// isStacked 是计划布局容器的并排预算读取器（PlanWorkspace 在 .plan-main 上接 useDetailStack）：甘特详情抽屉开窗时，只有详情被堆到主区下方才自动滚入视口。
+function TaskDetail({ data, prepared, graph, selected, onSelect, onRelated, onCollapse, revealOnMount = true, isStacked, renderTrial, onField, scope, query, disabled, baselineSlice, graphSlice }) {
   const task = selected && selected.task, labels = prepared.labels;
-  const taskLabels = selected && selected.before && prepared.baselineLabels ? prepared.baselineLabels : labels;
   const baseline = data.projections.baseline;
   const comparison = task && baseline.state === 'available' && prepared.comparisons.get(task.operation_ref);
   const changes = [];
@@ -84,31 +86,62 @@ function TaskDetail({ data, prepared, graph, selected, onSelect, onRelated, onCo
         resourceSequenceLabel(comparison.before_resources[kind], kind) + (headChanged ? ' → ' : ' ⇒ ') + resourceSequenceLabel(comparison.after_resources[kind], kind)
       ]);
     }
+    // 外协供应商按两版各自冻结的供应商比较（后端 changed_fields 的 supplier_ref），名称写两版安排行自己记下的供应商名。
+    if (comparison.changed_fields.includes('supplier_ref')) {
+      changes.push([ArrangementExecutor.terms.supplier + '变化',
+        ArrangementExecutor.supplierName(comparison.before.supplier_label) + ' → ' + ArrangementExecutor.supplierName(comparison.after.supplier_label)]);
+    }
   }
   const risk = task && prepared.deliveryRisks.get(task.batch_id);
   const taskFact = task && (comparison ? comparison[selected.before ? 'beforeTime' : 'afterTime'] : prepared.taskIndex.get(task.task_ref));
   // 资源总负荷列这道工序在读取范围内实际占用的资源（负荷投影按实占段拆分，跨机工序列各段设备），不按安排行首段资源。
   const resources = task && prepared.taskResources.get(task.task_ref);
-  const compact = !!onCollapse, panel = React.useRef(null);
-  React.useEffect(() => { if (compact && window.matchMedia('(max-width:1050px)').matches) panel.current.scrollIntoView({ block: 'nearest' }); }, [compact]);
+  const compact = !!onCollapse, panel = React.useRef(null), bodyRef = React.useRef(null);
+  const selectionKey = task ? task.task_ref + ':' + (selected.before ? 'before' : 'current') : '';
+  React.useEffect(() => { if (compact && revealOnMount && isStacked()) panel.current.scrollIntoView({ block: 'nearest' }); }, [compact, revealOnMount]);
+  // 只在页内从一道已选工序换到另一道时把详情滚回顶部；从未选中到第一次选中（F5、前进后退、页内返回恢复的焦点）不动，
+  // 详情的滚动位置归壳层恢复。
+  const shownSelection = React.useRef('');
+  React.useEffect(() => {
+    const previous = shownSelection.current;
+    if (!selectionKey) return;
+    shownSelection.current = selectionKey;
+    if (previous && previous !== selectionKey) (compact ? bodyRef.current : panel.current).scrollTop = 0;
+  }, [selectionKey]);
+  const isContinuation = Boolean(task && task.retention_reason === 'wip_continuation');
+  const isPausedRemainder = Boolean(
+    task && !isContinuation && task.retention_reason !== 'report_protected'
+    && (task.slot_quantity != null
+      || (Array.isArray(task.occupied_segments) && task.occupied_segments.length > 1)
+      || (task.remaining_quantity != null && task.quantity != null && task.remaining_quantity < task.quantity))
+  );
   return <aside ref={panel} className={'plan-inspector' + (compact ? ' wb-gantt-detail-panel' : '')} id={compact ? 'plan-gantt-detail' : undefined} aria-label="工序详情" data-plan-inspector data-plan-inspector-empty={!task || undefined} data-wb-scroll-key={compact ? undefined : 'plan-inspector'}>
     {compact && <header className="wb-gantt-detail-header"><h2>工序详情</h2><Button icon="panel-right-close" onClick={onCollapse}>收起详情</Button></header>}
-    <div className={compact ? 'wb-gantt-detail-body' : undefined} data-wb-scroll-key={compact ? 'plan-inspector' : undefined}>
+    <div ref={bodyRef} className={compact ? 'wb-gantt-detail-body' : undefined} data-wb-scroll-key={compact ? 'plan-inspector' : undefined}>
     <section>{!compact && <h2>工序详情</h2>}{!task ? <div className="plan-empty">选择批次或甘特中的工序，查看安排详情。</div> : <>
       <div className="plan-muted plan-inspector-kind">{selected.before ? '原安排' : '当前所选计划安排'}</div>
       <h3 className="plan-inspector-title">{task.batch_id} · {task.sequence}</h3><p className="plan-wrap">{task.process_label}</p>
       <Facts items={[
         ['分件', <span className="plan-wrap">{M.pieceLabel(task)}</span>],
-        ['本工序目标量', M.quantityLabel(task.quantity, task.quantity_reason)], ...(!compact ? [['计划来源整批量', M.quantityLabel(task.batch_quantity, task.quantity_reason)],
+        ...(task.retention_reason && task.retention_reason !== 'none' ? [['保留原因', T.retention_reasons[task.retention_reason]]] : []),
+        ...(isPausedRemainder
+          ? [['全单目标件数', M.quantityLabel(task.quantity, task.quantity_reason)],
+            ['本次剩余排槽件数', M.quantityLabel(task.slot_quantity != null ? task.slot_quantity : task.remaining_quantity, task.quantity_reason)],
+            ['本次标准需求', task.required_standard_hours != null ? F.hours(task.required_standard_hours, 2) : '未记录']]
+          : [['本工序目标量', M.quantityLabel(task.quantity, task.quantity_reason)]]),
+        ...(!compact ? [['计划来源整批量', M.quantityLabel(task.batch_quantity, task.quantity_reason)],
           ['数量依据', task.quantity_reason ? M.quantityReasons[task.quantity_reason] : task.quantity_basis === 'run_admission' ? '来自上次排产候选方案的数据，已核对采用记录' : '来自新增试调草稿时的数据，已核对采用记录']] : []),
         ...(PointContract.isPoint(task) ? [['安排类型', '零工时工序'], ['本工序占用', '0 小时 · 不占设备人员']] : []),
-        ['预计开始', <TimeValue value={task.start} />], ['预计结束', <TimeValue value={task.end} />], ['安排时长', F.hours((taskFact.end - taskFact.start) / 3600000, 2)],
-        ...(!task.supplier_ref ? [['设备', M.resourceLabel(task, 'machine', taskLabels)], ['人员', M.resourceLabel(task, 'operator', taskLabels)]] : []),
-        ...(task.supplier_ref || !task.machine_ref && !task.operator_ref && !PointContract.isPoint(task) ? [['供应商', task.supplier_ref ? (selected.before ? task.supplier_label : taskLabels.get(task.supplier_ref) || '名称未填写') : '未记录']] : [])
+        ['预计开始', <TimeValue value={task.start} />], [isContinuation ? '预计完工' : '预计结束', <TimeValue value={task.end} />], ['安排时长', F.hours((taskFact.end - taskFact.start) / 3600000, 2)],
+        // 设备、人员与外协供应商读这道安排自己冻结的名称（与甘特条同一取名 M.barLabel 与 ArrangementExecutor）：同一台设备的保留安排记建稿名、新槽记保存名，
+        // 原安排与当前安排各写各的；外协工序严格按冻结 source 显示设备/人员「不适用」并列外协供应商，不靠资源为空反猜。
+        ['设备', M.barLabel({ task }, 'machine')], ['人员', M.barLabel({ task }, 'operator')],
+        ...(ArrangementExecutor.isExternal(task.source) ? [[ArrangementExecutor.terms.supplier, ArrangementExecutor.supplierName(task.supplier_label)]] : [])
       ]} />
       <div className="plan-actions">{renderTrial({ planRef: data.plan.plan_ref, scope, query,
         taskOrigin: { plan_ref: data.plan.plan_ref, operation_ref: task.operation_ref, task_ref: task.task_ref },
-        disabled: disabled || selected.before || task.plan_ref !== data.plan.plan_ref, label: '调整此工序' })}</div>
+        disabled: disabled || selected.before || task.plan_ref !== data.plan.plan_ref, label: '调整此工序' })}
+        <Button icon="clipboard" disabled={disabled} onClick={() => onField(task)}>{data.plan.is_current_official && !selected.before ? '去现场报工' : '查看现场记录'}</Button></div>
     </>}</section>
     {task && <><Route prepared={prepared} graph={graph} graphSlice={graphSlice} selected={selected} onRelated={onRelated} disabled={disabled} collapsible={compact} />
     {compact && <DetailSection title="计划来源" collapsible><Facts items={[
@@ -181,7 +214,7 @@ function Conflicts({ data, prepared }) {
   return <section className="plan-projections" aria-label="资源重叠明细"><h3>班表内资源重叠明细</h3>
     {!known && <div className="plan-note">部分班表资料缺失，以下为已确认的班表内重叠时段。</div>}
     <Issues issues={projection.issues} />
-    {rows.length ? <><div className="plan-projection-table wb-table-frame" data-wb-scroll-key="plan-conflict-table" data-sticky-head data-sticky-actions><table className="wb-table" aria-label="资源重叠明细"><caption className="wb-visually-hidden">资源重叠明细</caption><thead><tr>
+    {rows.length ? <><div className="plan-projection-table wb-table-frame" data-wb-scroll-key="plan-conflict-table" data-sticky-head><table className="wb-table" aria-label="资源重叠明细"><caption className="wb-visually-hidden">资源重叠明细</caption><thead><tr>
       {['资源', '同时安排的工序', '重叠时段'].map((label, index) => <th scope="col" className={index === 0 ? 'wb-col-key' : undefined} key={label}>{label}</th>)}
     </tr></thead><tbody>{visible.map(({ row, tasks }) => { const range = F.rangeWithTitle(row.start, row.end); return <tr key={row.resource_ref + ':' + row.start + ':' + row.end}>
       <td className="wb-col-key">{row.label || labels.get(row.resource_ref) || '资源名称未填写'}<div className="plan-muted">{M.kindLabels[row.kind]}</div></td>
@@ -190,6 +223,8 @@ function Conflicts({ data, prepared }) {
     </tr>; })}</tbody></table></div><WorkbenchControls.Pager label="重叠明细" page={current + 1} pages={Math.ceil(rows.length / 20)} total={rows.length} size={20} sizes={[20]} unit="段" onPage={next => setPage(next - 1)} /></> : <WorkbenchControls.EmptyState kind="empty" title={empty} />}
   </section>;
 }
+// 交付风险表点批次交出它的永久编号 batch_ref（onBatch），由计划页按同一结果定位批次；负荷行点资源交出那一行（onResource）。
+// 两者都只在当前结果读通时由计划页给出，读取中或读取失败时为 null，按钮跟着禁用。
 function ProjectionTables({ data, prepared, onBatch, onResource, tab, onTab, page, onPage, capacitySlice }) {
   const projections = data.projections, labels = prepared.labels;
   // 交付风险与负荷明细恒为数组；班表因范围或资料量超限算不出时 resources 是 null（plan/calendar.py 的不可用结果），按无明细显示。
@@ -208,20 +243,20 @@ function ProjectionTables({ data, prepared, onBatch, onResource, tab, onTab, pag
     </div>}
     {tab === 'load' && <details className="plan-table-help"><summary>负荷怎么算</summary><div>
       <p>占用比例 = 班表内已占时间 ÷ 可排总时长。同一资源的重叠安排只计一次已占时间。</p>
-      <p>班表内重叠表示同一资源在可排时段内同时安排多道工序的时间；跨班表的预留跨度保留在详情。</p>
+      <p>班表内重叠表示同一资源在可排时段内同时安排多道工序的时间；安排跨度跨非工作时段（含计划保留与已保存班外实绩）单列在详情。</p>
     </div></details>}
     {tab === 'calendar' && <details className="plan-table-help"><summary>班表怎么算</summary><div>
       <p>可排总时长是允许排产的时段长度，已扣除停机和停用时间。</p>
       <p>折算标准工时按许可时段乘以效率计算。普通件和急件可共用同一时段，两项不能相加。</p>
     </div></details>}
     {tab !== 'risk' && <Issues issues={projection.issues} />}
-    <div className="plan-projection-table wb-table-frame" data-wb-scroll-key="plan-projection-table" data-sticky-head data-sticky-actions><table className="wb-table" aria-label={tab === 'risk' ? '交付风险列表' : tab === 'load' ? '资源负荷列表' : '资源班表列表'}>
+    <div className="plan-projection-table wb-table-frame" data-wb-scroll-key="plan-projection-table" data-sticky-head><table className="wb-table" aria-label={tab === 'risk' ? '交付风险列表' : tab === 'load' ? '资源负荷列表' : '资源班表列表'}>
       <caption className="wb-visually-hidden">{tab === 'risk' ? '交付风险列表' : tab === 'load' ? '资源负荷列表' : '资源班表列表'}</caption>
       <thead><tr>{(tab === 'risk' ? ['批次 / 零件', '交期', '工序安排 / ' + T.finish_label(T.has_actual_delivery(projections.delivery_risks.summary)), '交付风险', '未安排', '原因'] : tab === 'load' ? ['资源', '可排总时长（小时）', '班内已占（小时）', '占用比例', '异常', '详情'] : ['资源', '可排总时长（小时）', '可排时段', '详情']).map((label, index) => <th scope="col" className={index === 0 ? 'wb-col-key' : undefined} key={label}>{label}</th>)}</tr></thead>
       <tbody>{visible.map(row => tab === 'risk' ? (() => {
         const actual = T.is_actual_delivery(row);
         return <tr key={row.batch_ref}>
-          <td className="wb-col-key"><Button className="linkbtn" onClick={() => onBatch(row.batch_id)}>{row.batch_id}</Button><div className="plan-muted">{row.part_no || '图号未填写'} · {row.part_label || '名称未填写'}</div></td>
+          <td className="wb-col-key"><Button className="linkbtn" disabled={!onBatch} onClick={() => onBatch(row.batch_ref)}>{row.batch_id}</Button><div className="plan-muted">{row.part_no || '图号未填写'} · {row.part_label || '名称未填写'}</div></td>
           <td>{T.due_date(row.due_date, row.due_state, row.due_issue)}</td><td>{T.delivery_completion_label(row)}{row.planned_finish && <div>{actual && '报工确认完工：'}<TimeValue value={row.planned_finish} /></div>}{!actual && row.partial_planned_finish && <div className="plan-muted">{T.arrangement_labels.partial_finish}：<TimeValue value={row.partial_planned_finish} /></div>}</td>
           <td className={row.risk === 'overdue' ? 'plan-danger' : ''}>{T.delivery_risk_label(row.risk, row.delivery_source)}{row.delay_hours > 0 && <div>{F.hours(row.delay_hours, 2)}</div>}</td>
           <td>{row.unscheduled_operation_count} 道{row.ordinary_unscheduled_operation_count > 0 && <div className="plan-muted">{T.arrangement_labels.other_unplanned} {row.ordinary_unscheduled_operation_count} 道</div>}{row.deferred_operation_count > 0 && <div className="plan-muted">{T.arrangement_labels.deferred} {row.deferred_operation_count} 道</div>}</td>

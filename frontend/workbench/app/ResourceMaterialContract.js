@@ -6,8 +6,10 @@ import { failure, object, token32, ref48 } from './shared/contract/kit.js';
 function create(kind = 'material', label = '物料') {
   const fields = { business_code: '物料编号', label: '名称', spec: '规格', unit: '单位', stock_qty: '库存数量', status: '状态', remark: '备注', created_at: '创建时间' };
   const results = { new: '新增', update: '更新', unchanged: '不变', delete: '删除', rejected: '拒绝' };
+  // errors 是这份导入预检的问题清单（GET ?preview_ref=），prune 是剔除报错行后按保留源重新预检（POST { preview_ref }）。
   const paths = {
-    import: 'imports/' + kind + '/preview', bulk: 'entities/' + kind + '/bulk-preview', export: 'exports/' + kind + '/preview',
+    import: 'imports/' + kind + '/preview', prune: 'imports/' + kind + '/preview-prune', errors: 'imports/' + kind + '/import-errors',
+    bulk: 'entities/' + kind + '/bulk-preview', export: 'exports/' + kind + '/preview',
     download: 'exports/' + kind, template: 'templates/' + kind
   };
   function selection(request) {
@@ -46,19 +48,13 @@ function create(kind = 'material', label = '物料') {
     }
     return { ...body, selection: selected, ...(selected === 'selected' ? { refs: selection(request) } : {}) };
   }
-  function blocked(result) {
-    if (!result) return '请先完成预检。';
-    return !result.data.can_confirm ? '存在未通过检查的行，请修正后重新预检。' : '';
-  }
   async function validateFile(file, format) {
-    if (!file || !['csv', 'xlsx'].includes(format) || !file.name.toLowerCase().endsWith('.' + format))
-      throw failure('请选择与文件格式一致的 .csv 或 .xlsx 文件。');
     if (!file.size) throw failure('文件为空，请重新选择。');
     const bytes = new Uint8Array(await file.slice(0, 4).arrayBuffer());
     if (format === 'xlsx' && (bytes[0] !== 80 || bytes[1] !== 75 || bytes[2] !== 3 || bytes[3] !== 4))
       throw failure('文件内容不是 XLSX 工作簿，请勿只修改扩展名。');
     if (format === 'csv' && (bytes.includes(0) || bytes[0] === 80 && bytes[1] === 75))
-      throw failure('文件内容不是 UTF-8 CSV，请核对文件格式。');
+      throw failure('文件内容不是 CSV 文本，请用 Excel 另存为 CSV 后重新选择。');
   }
   function saveDownload(download, format) {
     if (download.contentType !== APSWorkbenchTransport.types[format]) throw failure('下载文件与所选格式不一致，没有保存文件。');
@@ -67,7 +63,9 @@ function create(kind = 'material', label = '物料') {
   }
   const confirmationHint = kind === 'material' ? '涉及已有物料需求，需核对修改前后内容。' : '涉及关键项或已有关联，需核对修改前后内容。';
   const acknowledgeHint = kind === 'material' ? '已核对在用物料的修改前后内容，确认这些更新。' : '已核对关键项和关联关系的修改前后内容，确认这些更新。';
-  return { kind, label, fields, results, paths, category, selection, requestBody, blocked, validateFile, saveDownload, confirmationHint, acknowledgeHint };
+  // 逐行预检的“关联数”一列：物料、基础资料与关联文件按行交出真实的关联数量（认不出是哪一条时为空，显示“—”）；日历文件的合同把它关掉。
+  return { kind, label, fields, results, paths, category, selection, requestBody, validateFile, saveDownload, confirmationHint, acknowledgeHint,
+    referenceColumn: true };
 }
 const defaultInstance = create();
 const APSResourceMaterial = { ...defaultInstance, create };

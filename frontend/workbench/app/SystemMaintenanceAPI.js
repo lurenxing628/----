@@ -19,11 +19,9 @@ function receipt(value) {
   return { kind: 'config', command: value };
 }
 function answerOf(value) {
-  const external = object(value) && object(value.meta) && value.meta.result_source === 'external_maintenance_journal';
-  if (!external) T.envelope(value);
-  const data = external ? SystemRestoreStatus.envelope(value) : value.data;
+  const data = SystemRestoreStatus.envelope(value);
   if (data.kind === 'not_recorded') { check(text(data.message)); return data; }
-  check(data.kind === 'file_operation' && object(data.operation) && typeof data.operation.terminal === 'boolean');
+  check(data.kind === 'file_operation' && object(data.operation) && typeof data.operation.terminal === 'boolean' && nonempty(data.operation.state_label));
   return data;
 }
 function blocked(data, action) {
@@ -55,9 +53,10 @@ function recordSelection(selection, kind) {
 }
 function recordContext(value = {}, kind) {
   check(object(value) && Object.keys(value).every(key => ['filters', 'page', 'selection'].includes(key)), '上次的筛选和翻页状态无法恢复。请刷新后重新筛选。');
-  const filters = { query: '', type: '', status: '', level: '', file: '', start: '', end: '', ...value.filters };
-  check((value.filters === undefined || object(value.filters)) && Object.keys(filters).every(key => ['query', 'type', 'status', 'level', 'file', 'start', 'end'].includes(key)
+  const filters = { query: '', record_kind: '', type: '', status: '', level: '', file: '', start: '', end: '', ...value.filters };
+  check((value.filters === undefined || object(value.filters)) && Object.keys(filters).every(key => ['query', 'record_kind', 'type', 'status', 'level', 'file', 'start', 'end'].includes(key)
     && text(filters[key]) && filters[key].length <= 200), '上次的筛选条件无法恢复。请刷新后重新筛选。');
+  check(kind === 'logs' ? filters.record_kind === '' : ['', 'backup_file', 'maintenance_event'].includes(filters.record_kind), '上次的记录视角筛选无法恢复。请刷新后重新筛选。');
   const page = value.page === undefined ? 1 : value.page;
   check(count(page) && page >= 1 && page <= 100000, '上次的页码无法恢复。请刷新后重新翻页。');
   return { filters, page, selection: recordSelection(value.selection, kind) };

@@ -33,23 +33,49 @@ function readContext(context) {
   return { scope, page: view.page, selected, section: view.section, detailPage: view.detail_page, restored: true };
 }
 const closedDetail = { view: null, selected: null, section: 'issues', page: 1, captured: null };
+// 收起详情（主动关闭与读回后原选中项已不在清单里的被动收起）都在这一页上把详情页签与页码复位到待维护项第 1 页。
+const closedAt = view => ({ ...closedDetail, view });
 const same = (item, target) => (item.entity_ref || item.ref) === target.entity_ref && item.domain === target.domain && (!target.issue_ref || item.issue_ref === target.issue_ref);
 function selection(row) { return { ...row, entity_ref: row.entity_ref || row.ref }; }
 function capturedDetail(view, row, section, page) {
-  return row && row.domain === view.captured.data.entity.domain
+  return row && view.captured && row.domain === view.captured.data.entity.domain
     && (row.entity_ref || row.ref) === view.captured.data.entity.ref && section === 'issues' && page === 1 ? view.captured : null;
 }
+// 页头「维护基础资料」的目标页状态。工种要带分类：取当前视图里选中的工种行；没有选中时取当前视图已读回清单给出的默认分类
+// （data 只属于当前筛选：换筛选、恢复或搜索读取挂起期间与读取失败时为 null，原地刷新与同一筛选翻页期间是同一筛选的上次结果）。
+// 两者都没有时分类未知，返回 null，按钮等清单读回后再可用。
+function maintainContext(domain, selected, data) {
+  if (domain === 'calendar') {
+    const now = new Date();
+    return { source: 'production', kind: 'calendar', month: now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') };
+  }
+  if (domain === 'opType') {
+    if (selected && selected.domain === 'opType') return { source: 'production', kind: 'op_type', category: selected.target.context.category };
+    return data ? { source: 'production', kind: 'op_type', category: data.default_op_type_category } : null;
+  }
+  const byDomain = {
+    part: { source: 'production', kind: 'part' },
+    route: { source: 'production', kind: 'part' },
+    equipment: { source: 'production', kind: 'machine' },
+    personnel: { source: 'production', kind: 'operator' },
+    material: { source: 'production', kind: 'material' },
+    supplier: { source: 'production', kind: 'supplier' },
+  };
+  return byDomain[domain] || { source: 'production' };
+}
 // 读回一页清单后，详情选择跟到这一页：原地刷新沿用原来的选中项，以及当前或挂起期间暂存的页签和页码，选中项不在新清单里就收起；
-// 恢复浏览用保存的选中项、页签和页码；其余选中定位到的资料或首行。随清单读回的首页待维护项（captured）直接展示，不再单独读取。
+// 恢复浏览用保存的选中项、页签和页码（原项已变更/修复时自然收起）；显式定位打开目标资料；普通首访/筛选不强弹首行抽屉。
+// 收起时与主动关闭一样复位页签与页码（closedAt），不再把看不见的旧页签和旧详情页码记进浏览位置。
 function follow(view, request, current) {
   const data = view.list.data, restore = request.restore, focus = data.selected;
-  const target = current.pending || current;
   const row = request.inPlace ? current.selected && data.rows.find(item => same(item, current.selected))
     : restore ? view.restoredRow
-    : focus ? data.rows.find(item => item.ref === focus.entity_ref && item.domain === focus.domain) : data.rows[0];
+    : focus ? data.rows.find(item => item.ref === focus.entity_ref && item.domain === focus.domain) : null;
+  if (!row) return closedAt(view);
+  const target = current.pending || current;
   const section = request.inPlace ? target.section : restore ? restore.section : 'issues';
   const page = request.inPlace ? target.page : restore ? restore.detailPage : 1;
-  return { view, selected: row ? selection(row) : null, section, page, captured: capturedDetail(view, row, section, page) };
+  return { view, selected: selection(row), section, page, captured: capturedDetail(view, row, section, page) };
 }
 function Statistics({ overview, pending, error, scope, domainsId, onDomain }) {
   const metrics = overview && overview.stats, loading = !overview && pending, failure = !overview && error;
@@ -57,7 +83,7 @@ function Statistics({ overview, pending, error, scope, domainsId, onDomain }) {
     <span className="wb-metric-label">{label}</span><strong className="wb-metric-value"><MetricValue pending={loading} error={failure}>{metrics ? metrics[key] : '未读取'}</MetricValue></strong></div>)}</div>
     <div className="wb-metrics mo-domains" aria-label="资料类别数量" aria-busy={pending}>{C.domains.map(([id, label], index) => { const countId = domainsId + '-' + id; return <button type="button" className="wb-metric mo-domain" key={id} aria-pressed={scope.domain === id} aria-label={'查看资料类别 ' + label} aria-describedby={countId + '-count ' + countId + '-helper'}
       onClick={() => onDomain(scope.domain === id ? 'all' : id)}><span className="wb-metric-label">{label}</span><strong className="wb-metric-value" id={countId + '-count'}><MetricValue pending={loading} error={failure}>{overview ? overview.domains[index].count : '未读取'}</MetricValue></strong>
-      <span className="wb-metric-helper" id={countId + '-helper'}><MetricValue pending={loading && !failure} kind="helper">{failure ? '请刷新重试' : overview ? overview.domains[index].attention + ' 条需维护' + (overview.domains[index].unknown ? ' · ' + overview.domains[index].unknown + ' 条未确认' : '') : '来源未读取'}</MetricValue></span></button>; })}</div></>;
+      <span className="wb-metric-helper" id={countId + '-helper'}><MetricValue pending={loading && !failure} kind="helper">{failure ? '请刷新重试' : overview ? overview.domains[index].attention + ' 条需维护' + (overview.domains[index].unknown ? ' · ' + overview.domains[index].unknown + ' 条未检查' : '') : '来源未读取'}</MetricValue></span></button>; })}</div></>;
 }
 function ListTabs({ scope, metrics, pending, error, onChange }) {
   const count = key => <MetricValue pending={!metrics && pending} error={!metrics && error} kind="count">{metrics ? metrics[key] : '未读取'}</MetricValue>;
@@ -70,13 +96,16 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   const [search, setSearch] = React.useState(initial.scope.query), [column, setColumn] = React.useState(null), [columnText, setColumnText] = React.useState('');
   const [message, setMessage] = React.useState(''), [actionError, setActionError] = React.useState(null), [exporting, setExporting] = React.useState(false), [stale, setStale] = React.useState(false);
   const [staleExportSnapshot, setStaleExportSnapshot] = React.useState(null);
-  const opener = React.useRef(null), listRef = React.useRef(null), listHeight = React.useRef(0), exportController = React.useRef(null), alive = React.useRef(true);
+  const opener = React.useRef(null), listRef = React.useRef(null), exportController = React.useRef(null), alive = React.useRef(true);
   const domainsId = React.useId();
+  // 侧栏记住整份浏览位置（read_view：筛选、翻页、选中资料、详情页签与详情页码）：用户主动改这些时解除当前条目的侧栏锁；
+  // 原地刷新不解除，「刷新资料」只在它真的挪动了记住的位置时解除。
+  const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const detailFocus = React.useRef(!!(initial.locate || initial.selected));
-  // 一次读取得到一页清单和随它读回的首页待维护项。统计是整份快照的统计、与筛选无关，接续读取期间一直显示上一次结果（keep 不变）；
-  // 清单只在原地刷新时继续显示上一次结果，其余读取先清空。导出只读当前结果。
+  // 一次读取得到一页清单（显式定位时随页带回该条详情）。统计是整份快照的统计、与筛选无关，接续读取期间一直显示上一次结果（keep 不变）；
+  // 清单在原地刷新与同一筛选翻页时继续显示上一次结果（表格标 aria-busy，行内按钮与翻页在读取期间不可用），换筛选、定位与恢复先清空。导出与翻页只读当前结果。
   const read = useQuery(signal => readPage(request, signal), [request], { keep: 'master-overview' });
-  const view = request.inPlace ? read.shown : read.result, data = view && view.list.data, scope = data ? data.scope : request.scope;
+  const view = request.inPlace || request.paging ? read.shown : read.result, data = view && view.list.data, scope = data ? data.scope : request.scope;
   const pending = read.loading, readError = read.error, latest = read.shown, overview = latest && latest.list.data.overview, metrics = overview && overview.stats;
   // 详情选择记在它所属的那一页上；新读回的当前结果先按 follow 定下选择再渲染，这一页不在屏幕上时详情收起。
   const [chosen, setChosen] = React.useState(closedDetail);
@@ -89,17 +118,14 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   const effectiveDetailPage = currentDetail ? currentDetail.data.page.number : detailPage;
   const detailPending = Boolean(selected) && !captured && (detailRead.loading || !read.result && !detailRead.result), currentDetailError = detailRead.error;
   const currentScope = React.useRef(scope); currentScope.current = scope;
-  React.useLayoutEffect(() => {
-    if (!pending && listRef.current) listHeight.current = Math.ceil(listRef.current.parentElement.getBoundingClientRect().height);
-  }, [pending, data, selected, currentDetail, detailPending]);
   async function readPage(next, signal) {
     if (initial.error) throw initial.error;
     const list = next.locate ? await api.locate(next.scope, next.locate, next.token, signal) : await api.list(next.scope, next.page, next.token, signal);
     const restored = next.restore && next.restore.selected, restoredRow = restored ? list.data.rows.find(item => same(item, restored)) : null;
-    if (restored && !restoredRow) throw failure('原来选中的资料已不在当前范围，这里没有自动换成其他记录。请刷新后重试。');
-    // 首屏详情是后端随这一页清单在同一快照里算好的（定位到的资料或首行的待维护项第 1 页），直接作为详情展示，不再拿同一份响应自比。
+    const restoredMissing = Boolean(restored && !restoredRow);
+    // 显式定位时后端随这一页清单在同一快照里返回 selected_detail，直接作为详情展示；普通首访按需点击再读。
     const captured = list.data.selected_detail && { data: list.data.selected_detail };
-    return { list, restoredRow, captured };
+    return { list, restoredRow, restoredMissing, captured };
   }
   function cancelExport() {
     if (exportController.current) { exportController.current.abort(); exportController.current = null; }
@@ -107,7 +133,12 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   }
   // 每次新读取先撤下上一次的提示和“可能已更新”标记，并停掉进行中的导出。
   function reread(next) { setStale(false); setActionError(null); setMessage(''); cancelExport(); setRequest(next); }
-  const refresh = () => { detailFocus.current = false; reread({ scope: currentScope.current, page: 1 }); };
+  // 「刷新资料」（含读取失败后的重试）回到第 1 页并收起详情：原先不在第 1 页、或详情开着时才改了记住的位置，才解除侧栏锁
+  // （关详情时已把详情页签与页码复位到待维护项第 1 页）；已在第 1 页且没有打开详情时原地刷新，保锁。「刷新本页」（refreshInPlace）保留原位。
+  const refresh = () => {
+    if ((data ? data.page.number : request.page) !== 1 || selected) unlockSidebar();
+    detailFocus.current = false; reread({ scope: currentScope.current, page: 1 });
+  };
   // Re-read the current page in place: page, selected row, detail section and detail page all survive the refresh.
   const refreshInPlace = () => {
     if (selected && !chosen.pending && effectiveDetailPage !== detailPage) {
@@ -117,27 +148,40 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   };
   React.useEffect(() => { alive.current = true; return () => { alive.current = false; if (exportController.current) { exportController.current.abort(); exportController.current = null; } }; }, []);
   React.useEffect(() => {
-    const changed = () => reread({ scope: currentScope.current, page: 1 });
-    // Window focus only marks the list as possibly stale; a real data change still resets the list to page 1.
     const focused = () => setStale(true);
-    window.addEventListener('focus', focused); window.addEventListener('aps:master-data-changed', changed);
-    return () => { window.removeEventListener('focus', focused); window.removeEventListener('aps:master-data-changed', changed); };
+    window.addEventListener('focus', focused);
+    return () => { window.removeEventListener('focus', focused); };
   }, []);
+  const shownMessage = message || (read.result && read.result.restoredMissing ? '原查看的资料已变更或不在当前筛选范围内，已自动收起详情。' : '');
   WorkbenchPageContext.useSnapshot({ read_view: { scope, page: data ? data.page.number : 1,
     selected: selected ? { domain: selected.domain, entity_ref: selected.entity_ref, ...(selected.issue_ref ? { issue_ref: selected.issue_ref } : {}) } : null,
     section, detail_page: effectiveDetailPage } }, !!data && !pending && !detailPending && !currentDetailError && (!selected || !!currentDetail));
-  function filter(patch) { detailFocus.current = false; reread({ scope: C.scope({ ...scope, ...patch }), page: 1 }); setColumn(null); }
+  function filter(patch) { unlockSidebar(); detailFocus.current = false; reread({ scope: C.scope({ ...scope, ...patch }), page: 1 }); setColumn(null); }
   function select(row, button) {
+    unlockSidebar();
     const next = selection(row), hit = capturedDetail(view, next, 'issues', 1);
     detailFocus.current = true; opener.current = button;
     if (!hit && selected && selected.domain === next.domain && selected.entity_ref === next.entity_ref && section === 'issues' && detailPage === 1 && currentDetailError) detailRead.reload();
     setChosen({ view, selected: next, section: 'issues', page: 1, captured: hit });
   }
+  // 详情换到 section 页签的第 page 页：读取挂起期间暂存到 pending，读回后作用在当前结果上；与屏上（或已暂存）的页签页码相同时不动，
+  // 只有真的换了页签或页码才改了记住的位置，才解除侧栏锁。
+  function moveDetail(nextSection, nextPage) {
+    const base = chosen.pending || chosen, shownPage = currentDetail ? currentDetail.data.page.number : chosen.page;
+    const unchanged = read.result ? chosen.section === nextSection && shownPage === nextPage : base.section === nextSection && base.page === nextPage;
+    if (unchanged) return;
+    unlockSidebar();
+    setChosen(read.result ? { view, selected: chosen.selected, section: nextSection, page: nextPage, captured: capturedDetail(view, chosen.selected, nextSection, nextPage) }
+      : { ...chosen, pending: { section: nextSection, page: nextPage } });
+  }
   function clearFilters() { setSearch(''); filter({ domain: 'all', status: 'all', query: '', column_filters: {} }); }
-  function closeDetail() { detailFocus.current = false; setChosen({ view, selected: null, section, page: detailPage, captured: null }); const target = opener.current && opener.current.isConnected ? opener.current : listRef.current; opener.current = target; if (target) target.focus(); }
-  function locate(target) { detailFocus.current = true; setSearch(''); setColumn(null); reread({ scope: data.scope, token: view.list.meta.snapshot_ref, locate: target, page: 1 }); }
+  function closeDetail() { unlockSidebar(); detailFocus.current = false; setChosen(closedAt(view)); const target = opener.current && opener.current.isConnected ? opener.current : listRef.current; opener.current = target; if (target) target.focus(); }
+  function locate(target) { unlockSidebar(); detailFocus.current = true; setSearch(''); setColumn(null); reread({ scope: data.scope, token: view.list.meta.snapshot_ref, locate: target, page: 1 }); }
   async function navigate(target) {
-    try { C.target(target); if (target.unavailable_reason) throw failure(target.unavailable_reason); await onNavigate(target.view, target.context); }
+    try {
+      C.target(target); if (target.unavailable_reason) throw failure(target.unavailable_reason);
+      await onNavigate(target.view, target.context);
+    }
     catch (failure) { setActionError(failure); }
   }
   async function exportRows() {
@@ -164,15 +208,17 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     }
   }
   const exportStale = Boolean(read.result && staleExportSnapshot === read.result.list.meta.snapshot_ref);
+  const maintainTarget = maintainContext(scope.domain, selected, data);
+  const maintainReason = maintainTarget ? '' : pending ? '正在读取工种分类，请稍候。' : '工种列表读取失败，请先刷新资料后再进入维护。';
   const empty = { scope, rows: [] };
   return <section className="plana master-overview" aria-label="资料总览">
     <header className="mo-heading"><div><h2 className="wb-page-title">资料总览</h2><p className="wb-page-context">{latest ? '基础资料 · ' + WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(latest.list.meta.as_of)) : '基础资料'}
       <span role="status">{pending ? latest ? ' · 正在更新统计' : ' · 正在读取资料' : readError ? ' · 读取失败' : ''}</span></p></div>
       <div className="mo-actions"><Button reasonDisplay="inline" className="btn mo-icon" icon="refresh-cw" aria-label="刷新资料" onClick={refresh} />
         <Button reasonDisplay="inline" transfer="export" disabled={!read.result || exporting} reason={exportStale ? '资料数据已更新，请先点「刷新资料」后再导出。' : ''} onClick={exportRows}>导出筛选结果</Button>
-        <Button reasonDisplay="inline" className="btn primary" onClick={async () => { try { await onNavigate('process', { source: 'production' }); } catch (failure) { setActionError(failure); } }}>维护基础资料</Button></div></header>
+        <Button reasonDisplay="inline" className="btn primary" reason={maintainReason} onClick={async () => { try { await onNavigate('process', maintainTarget); } catch (failure) { setActionError(failure); } }}>维护基础资料</Button></div></header>
     <Statistics overview={overview} pending={pending} error={readError} scope={scope} domainsId={domainsId} onDomain={domain => filter({ domain })} />
-    <ErrorBox error={readError || actionError} />{message && <div className="mo-message" role="status">{message}</div>}
+    <ErrorBox error={readError || actionError} />{shownMessage && <div className="mo-message" role="status">{shownMessage}</div>}
     {stale && !pending && data && <div className="mo-message mo-stale" role="status" data-master-stale><span>切回本页后资料可能已更新，当前页、选中项和详情都还保留着。</span><Button icon="refresh-cw" onClick={refreshInPlace}>刷新本页</Button></div>}
     <section className="mo-controls" aria-label="资料清单筛选"><ListTabs scope={scope} metrics={metrics} pending={pending} error={readError} onChange={view => filter({ view, status: 'all', column_filters: {} })} />
     <form className="mo-tools" onSubmit={event => { event.preventDefault(); filter({ query: search }); }}>
@@ -188,29 +234,14 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
       <label>{C.columns[scope.view].find(row => row[0] === column)[1]}<input aria-label="列包含文字" autoFocus value={columnText} maxLength={1000} onChange={event => setColumnText(event.target.value)} /></label>
       <Button reasonDisplay="inline" type="submit" icon="search">应用列筛选</Button><Button reasonDisplay="inline" icon="x" aria-label="关闭列筛选" onClick={() => setColumn(null)} /></form>}
     {Object.keys(scope.column_filters).length > 0 && <p className="mo-muted">已启用 {Object.keys(scope.column_filters).length} 项列筛选</p>}</section>
-    <div className={selected ? 'mo-workspace wb-detail-layout' : 'mo-workspace'}><div className="mo-list" ref={listRef} tabIndex={-1} style={pending && listHeight.current ? { minHeight: listHeight.current } : undefined}><Table data={data || empty} selected={selected} onSelect={select} onMaintain={navigate} onClear={clearFilters} onRetry={refresh} loading={pending} error={readError}
+    <div className={selected ? 'mo-workspace wb-detail-layout' : 'mo-workspace'}><div className="mo-list" ref={listRef} tabIndex={-1}><Table data={data || empty} selected={selected} onSelect={select} onMaintain={navigate} onClear={clearFilters} onRetry={refresh} loading={pending} error={readError}
       onFilter={key => { setColumn(key); setColumnText(scope.column_filters[key] === undefined ? '' : scope.column_filters[key]); }} />
-      <Pager page={data ? data.page : { number: request.page, size: scope.size }} disabled={pending || !data} onSize={size => filter({ size })} onPage={page => reread({ scope: data.scope, page, token: view.list.meta.snapshot_ref })} /></div>
+      <Pager page={data ? data.page : { number: request.page, size: scope.size }} disabled={pending || !read.result} onSize={size => filter({ size })} onPage={page => { unlockSidebar(); reread({ scope: read.result.list.data.scope, page, token: read.result.list.meta.snapshot_ref, paging: true }); }} /></div>
       <MasterOverviewDetail result={currentDetail} selected={selected} section={section} page={effectiveDetailPage}
-        onSection={value => setChosen(c => {
-          if (!read.result) {
-            const base = c.pending || c;
-            return base.section === value && base.page === 1 ? c : { ...c, pending: { section: value, page: 1 } };
-          }
-          const shownPage = currentDetail ? currentDetail.data.page.number : c.page;
-          return c.section === value && shownPage === 1 ? c : { view, selected: c.selected, section: value, page: 1, captured: capturedDetail(view, c.selected, value, 1) };
-        })}
-        onPage={page => setChosen(c => {
-          if (!read.result) {
-            const base = c.pending || c;
-            return base.section === c.section && base.page === page ? c : { ...c, pending: { section: c.section, page } };
-          }
-          const shownPage = currentDetail ? currentDetail.data.page.number : c.page;
-          return page === shownPage ? c : { view, selected: c.selected, section: c.section, page, captured: capturedDetail(view, c.selected, c.section, page) };
-        })}
+        onSection={value => moveDetail(value, 1)} onPage={page => moveDetail(chosen.section, page)}
         onLocate={read.result ? locate : null} onMaintain={navigate}
         onBack={closeDetail} loading={detailPending} error={currentDetailError} triggerRef={opener} autoFocus={detailFocus.current} /></div>
   </section>;
 }
-export { MasterOverviewWorkspace, readContext, Statistics, ListTabs };
+export { MasterOverviewWorkspace };
 export default MasterOverviewWorkspace;

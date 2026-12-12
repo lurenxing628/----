@@ -38,8 +38,8 @@ function describe(value) {
 }
 
 // 工作日却没有可排工时：全局日历和个人日历编辑这一天时按草稿实时显示，不拦保存。事实句与日历文件导入预检
-// （calendar_files/files.py 的 zero_hour_workday_note）相同，后半句的操作提示针对表单控件。
-const zeroHoursNote = '这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要上班请填写工作时间；要休息请改选休息。';
+// （calendar_files/files.py 的 zero_hour_workday_note）相同，后半句的操作提示针对表单控件：只补时段、两项许可都不允许仍排不了产。
+const zeroHoursNote = '这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要上班请填写工作时间，并把要排的类别设为允许；要休息请改选休息。';
 
 const APSWorkPeriods = { inspect, validate, hours, describe, duration, zeroHoursNote };
 export { inspect, validate, hours, describe, duration, zeroHoursNote, APSWorkPeriods };

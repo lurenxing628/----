@@ -1,6 +1,6 @@
 import React, { createPortal } from './shared/runtime/react.js';
 import APSWorkbenchControlBridge from './WorkbenchControlBridge.js';
-import { iconNodes } from './shared/ui/icons.jsx';
+import { getIconNodes } from './shared/ui/icons.jsx';
 
 const parentOwners = new Map();
 const inputClass = 'wb-number-input', parentClass = 'wb-number-parent', staticClass = 'wb-number-parent-static';
@@ -87,7 +87,7 @@ function readBox(input, parent) {
 }
 
 function Arrow({ up }) {
-  const nodes = iconNodes['chevron-down'];
+  const nodes = getIconNodes('chevron-down');
   return <svg className="lucide" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor"
     strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={up ? { transform: 'rotate(180deg)' } : undefined}>
     {nodes.map(([tag, attrs], key) => React.createElement(tag, { ...attrs, key }))}</svg>;

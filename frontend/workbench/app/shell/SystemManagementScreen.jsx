@@ -1,7 +1,6 @@
 import React from '../shared/runtime/react.js';
 import { STATES } from '../shared/runtime/environment.js';
-import { SM_TOOL_ICONS, SMIcon } from '../shared/ui/icons.jsx';
-import { TransferButton } from '../shared/ui/Button.jsx';
+import { SMIcon } from '../shared/ui/icons.jsx';
 
 function SMStatus({ state }) {
   const [label, tone] = STATES[state];
@@ -12,10 +11,6 @@ function SMUnavailable({ title, children }) {
   return <div className="sm-empty"><SMIcon name="folder-open" /><h4>{title}</h4><p>{children}</p></div>;
 }
 
-function SMExport({ disabled, onClick, children }) {
-  return <TransferButton className="sm-button" kind="export" disabled={disabled} onClick={onClick}>{children}</TransferButton>;
-}
-
-const SystemManagementScreen = { SM_TOOL_ICONS, SMIcon, SMStatus, SMUnavailable, SMExport };
-export { SM_TOOL_ICONS, SMIcon, SMStatus, SMUnavailable, SMExport, SystemManagementScreen };
+const SystemManagementScreen = { SMStatus, SMUnavailable };
+export { SMStatus, SMUnavailable, SystemManagementScreen };
 export default SystemManagementScreen;

@@ -34,19 +34,12 @@
 .rw-limitations li + li {margin-top:4px;}
 .rw-data-warnings {margin:10px 0 14px;padding:8px 12px 8px 28px;border-left:3px solid var(--ui-warning-text);background:var(--ui-warning-bg);color:var(--ui-warning-text);font-size:var(--font-size-1);overflow-wrap:anywhere;}
 .rw-data-warnings li + li {margin-top:4px;}
-.rw-workbench .rw-table {table-layout:fixed;min-width:918px;}
-.rw-workbench .rw-resource-table {min-width:640px;}
-.rw-workbench .rw-record-detail {table-layout:fixed;min-width:850px;}
-.rw-table-scroll {max-width:100%;overflow:auto;min-width:0;}
+/* 报表表格的最小宽由各列宽下限累加成 --wb-table-min，列宽按表头给定的宽度分配。 */
+.rw-workbench .rw-table {table-layout:fixed;}
 .rw-table-scroll table.wb-table thead th {border-top:0!important;}
-.rw-table-scroll > .wb-table-shell {overflow:visible;}
-.rw-table-scroll > .wb-table-shell > div {overflow:visible!important;}
-.rw-row-actions {display:flex;align-items:center;gap:7px;white-space:nowrap;}
-.rw-workbench .rw-row-actions .rw-icon-button {width:32px;min-width:32px;height:32px;min-height:32px;padding:6px!important;}
-.rw-row-actions .rw-text-action {display:inline-flex;align-items:center;min-height:32px;}
-.rw-workbench .rw-text-action[aria-expanded="true"] {font-weight:600;background:var(--ui-info-bg);outline:2px solid var(--ui-info-border);outline-offset:3px;}
-.rw-workbench .wb-table td {white-space:pre-wrap!important;overflow-wrap:anywhere;vertical-align:top!important;padding:10px 8px!important;}
-.rw-workbench .wb-table th {padding:10px 8px!important;}
+/* override: workbench-ui.css table.wb-table thead th / tbody td padding:9px 8px!important; 报表单元格内距随表格密度（--wb-table-cell-py / -px），ReportTable 的动作列宽按控件高加两侧内距计算，两边取同一组 token。 */
+.rw-workbench .wb-table td {white-space:pre-wrap!important;overflow-wrap:anywhere;vertical-align:top!important;padding:var(--wb-table-cell-py) var(--wb-table-cell-px)!important;}
+.rw-workbench .wb-table th {padding:var(--wb-table-cell-py) var(--wb-table-cell-px)!important;}
 .rw-stack {display:flex;flex-direction:column;gap:3px;min-width:0;overflow-wrap:anywhere;}
 .rw-header > div,.rw-section-heading > div {min-width:0;}
 .rw-header h2,.rw-section-heading h3 {overflow-wrap:anywhere;}
@@ -60,7 +53,6 @@
 .rw-status.rw-partial,.rw-warning {color:var(--ui-warning-text)!important;}
 .rw-danger {color:var(--ui-danger-text);}
 .rw-status.rw-started {color:var(--ui-info-text);}
-.rw-text-action {border:0;padding:0;background:transparent;color:var(--ui-info-text);font:var(--font-size-2)/1.6 var(--font-family);text-decoration:underline;text-underline-offset:3px;cursor:pointer;}
 .rw-pagination {display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding:12px 0;color:var(--ui-info-muted);font-size:var(--font-size-1);font-variant-numeric:tabular-nums;}
 .rw-pagination > span {margin-right:auto;}
 .rw-empty {padding:40px 16px;text-align:center;color:var(--ui-info-muted);border-block:1px solid var(--ui-border);background:var(--ui-card-bg);}

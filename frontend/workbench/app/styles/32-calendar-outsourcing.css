@@ -10,7 +10,6 @@
     .outsourcing-live th,.outsourcing-live td {border-bottom:1px solid var(--ui-border);padding:var(--wb-table-cell-py) var(--wb-table-cell-px);vertical-align:top;overflow-wrap:anywhere;}
     .outsourcing-live th {background:var(--ui-surface-muted);color:var(--ui-info-muted);font-weight:500;}
     .outsourcing-live .os-table {min-width:680px;} .outsourcing-live .os-table th:first-child {width:24%;} .outsourcing-live .os-table th:last-child {width:88px;}
-    .outsourcing-live tr[data-selected=true] {background:var(--ui-primary-soft);}
     .outsourcing-live .os-note {padding:10px var(--space-3);margin:var(--space-2) 0;background:var(--ui-surface-muted);overflow-wrap:anywhere;}
     .outsourcing-live .os-note.warning,.outsourcing-live .os-state.warning {color:var(--ui-warning-text);background:var(--ui-warning-bg);}
     .outsourcing-live .os-note.success,.outsourcing-live .os-state.success {color:var(--ui-success-text);background:var(--ui-success-bg);}
@@ -34,8 +33,8 @@
     .outsourcing-live summary {cursor:pointer;color:var(--ui-info-text);overflow-wrap:anywhere;}
     .outsourcing-live .os-form {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-3);margin-top:var(--space-4);}
     .outsourcing-live .os-form label {display:flex;flex-direction:column;gap:var(--space-1);min-width:0;}.outsourcing-live .os-form .wide {grid-column:1/-1;}
-    .outsourcing-live .os-modes label {display:flex;align-items:center;gap:var(--space-2);cursor:pointer;}.outsourcing-live .os-clear {display:flex;align-items:flex-end;}
-    .outsourcing-live .os-pick-scroll {max-height:248px;}.outsourcing-live .os-pick-table {min-width:570px;}.outsourcing-live .os-pick-table th:first-child {width:52px;}.outsourcing-live .os-pick-table th:last-child {width:145px;}
+    .outsourcing-live .os-modes label {display:flex;align-items:center;gap:var(--space-2);cursor:pointer;}
+    .outsourcing-live .os-pick-table th:first-child {width:52px;}.outsourcing-live .os-pick-table th:last-child {width:145px;}
     .outsourcing-live .modal {display:flex;flex-direction:column;width:850px;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);color:var(--ui-text);background:var(--ui-card-bg);}
     .outsourcing-live .modal-head {flex:none;background:var(--ui-surface-soft);}.outsourcing-live .modal-f {flex:none;background:var(--ui-surface-muted);}
     .outsourcing-live .os-dialog-body {padding:18px 22px;overflow-y:auto;min-height:0;}
@@ -48,8 +47,8 @@ body.aps-workbench .plana .cal-cell.we .d { color: var(--ui-danger-text); }
 .plana .cal-preview-scroll { --wb-table-max-height: min(52vh, 460px); --wb-table-min: 610px; }
 .plana .cal-preview-table { min-width: 610px; width: 100%; table-layout: fixed; }
 .plana .cal-preview-table caption, .outsourcing-live table caption { caption-side: top; padding: var(--space-2); text-align: left; color: var(--ui-info-muted); font-size: var(--font-size-1); }
-.outsourcing-live tr[data-selected=true] td { background: var(--ui-primary-soft); }
 .outsourcing-live .os-register-scroll { --wb-table-max-height: min(56vh, 520px); --wb-table-min: 680px; }
+/* 可登记工序表的限高与最小宽度只经标准表框变量给出（表框规则优先级更高，直接写 max-height / min-width 不生效）；第二道键列贴在 52px 宽的勾选列右侧。 */
 .outsourcing-live .os-pick-scroll { --wb-table-max-height: 248px; --wb-table-min: 570px; }
 body.aps-workbench .outsourcing-live .wb-table-frame .wb-col-actions { white-space: normal; }
 body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > table.wb-table .os-operation-key { left: 52px; }
@@ -57,6 +56,10 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
 .outsourcing-live .os-facts .wb-ref { max-width: 100%; }
 .outsourcing-live .os-heading > *, .outsourcing-live .os-tools > * { min-width: 0; max-width: 100%; }
 .outsourcing-live .os-tools label { display: flex; align-items: center; gap: var(--space-2); }
+.outsourcing-live .os-tools .os-search { margin: 0; }
+.outsourcing-live .os-tools .os-search input { width: 220px; }
+.outsourcing-live .os-field-group { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.outsourcing-live .os-field-tools { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; margin-top: var(--space-1); }
 @media(max-width:650px) {
   .plana .cal-preview-scroll { --wb-table-max-height: 45vh; }
   .outsourcing-live .os-register-scroll { --wb-table-max-height: 48vh; }

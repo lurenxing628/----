@@ -32,10 +32,10 @@
     .dashboard-live .dy-tab[aria-selected=true] {border-bottom-color:var(--ui-primary);color:var(--ui-info-text);font-weight:600;}
     .dashboard-live .dy-panel {padding:20px;min-width:0;} .dashboard-live .dy-filters {display:flex;align-items:flex-end;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-4);}
     .dashboard-live .dy-filters label {display:flex;flex-direction:column;gap:var(--space-1);min-width:130px;} .dashboard-live .dy-filters .dy-search {flex:1;min-width:200px;}
-    .dashboard-live .dy-scroll {max-width:100%;overflow:auto;max-height:calc(100vh - 290px);min-height:0;} .dashboard-live table {border-collapse:collapse;width:100%;font-size:var(--font-size-2);text-align:left;}
+    .dashboard-live table {border-collapse:collapse;width:100%;font-size:var(--font-size-2);text-align:left;}
     .dashboard-live th {background:var(--ui-surface-muted);color:var(--ui-info-muted);font-weight:500;} .dashboard-live th,.dashboard-live td {padding:var(--wb-table-cell-py) var(--wb-table-cell-px);border-bottom:1px solid var(--ui-border);vertical-align:top;overflow-wrap:anywhere;}
-    .dashboard-live .dy-table {table-layout:fixed;min-width:720px;} .dashboard-live .dy-table th:first-child {width:26%;} .dashboard-live .dy-table th:nth-child(2) {width:27%;}
-    .dashboard-live .dy-table th:last-child {width:92px;} .dashboard-live tr[data-selected=true] {background:var(--ui-primary-soft);}
+    .dashboard-live .dy-table {table-layout:fixed;--wb-table-min:720px;} .dashboard-live .dy-table th:first-child {width:26%;} .dashboard-live .dy-table th:nth-child(2) {width:27%;}
+    .dashboard-live .dy-table th:last-child {width:92px;}
     .dashboard-live .dy-badge {display:inline-flex;align-items:center;gap:var(--space-1);padding:2px 7px;border-radius:var(--wb-radius-control);font-size:var(--font-size-1);white-space:normal;}
     .dashboard-live .dy-badge.danger {color:var(--ui-danger-text);background:var(--ui-danger-bg);} .dashboard-live .dy-badge.warning {color:var(--ui-warning-text);background:var(--ui-warning-bg);}
     .dashboard-live .dy-badge.info {color:var(--ui-info-text);background:var(--ui-primary-soft);} .dashboard-live .dy-badge.success {color:var(--ui-success-text);background:var(--ui-success-bg);}
@@ -54,7 +54,7 @@
     .dashboard-live .modal {display:flex;flex-direction:column;max-height:calc(100vh - 40px);color:var(--ui-text);background:var(--ui-card-bg);}
     .dashboard-live .modal-head {flex:none;background:var(--ui-surface-soft);} .dashboard-live .modal-f {flex:none;background:var(--ui-surface-muted);}
     .dashboard-live .dy-meter {width:110px;max-width:100%;height:7px;overflow:hidden;background:var(--ui-surface-muted);margin-top:6px;} .dashboard-live .dy-meter i {display:block;height:100%;background:var(--ui-info-text);}
-    .dashboard-live .dy-meter.hot i {background:var(--ui-danger-text);} .dashboard-live .dy-resource {min-width:860px;}
+    .dashboard-live .dy-meter.hot i {background:var(--ui-danger-text);} .dashboard-live .dy-resource {--wb-table-min:860px;}
     .dashboard-live .dy-footer {display:flex;justify-content:space-between;gap:var(--space-3);flex-wrap:wrap;color:var(--ui-info-muted);font-size:var(--font-size-1);margin-top:var(--space-3);}
     .dashboard-live :focus-visible {outline:2px solid var(--ui-primary);outline-offset:2px;}
     .dashboard-live .dy-sort-asc svg {transform:rotate(180deg);}
@@ -79,7 +79,7 @@
     .dashboard-live .dy-tradeoff-details[open] > summary {margin-bottom:var(--space-2);}
     .dashboard-live .dy-comparison-metrics > h3 {margin-bottom:var(--space-2);}
     .dashboard-live .dy-comparison-metrics > .dy-scroll + .dy-scroll {margin-top:var(--space-3);}
-    .dashboard-live .dy-analysis-table {min-width:650px;} .dashboard-live .dy-analysis-table small {display:block;color:var(--ui-info-muted);}
+    .dashboard-live .dy-analysis-table {--wb-table-min:650px;} .dashboard-live .dy-analysis-table small {display:block;color:var(--ui-info-muted);}
     .dashboard-live .dy-timeline-board {position:relative;overflow:auto;max-width:100%;border:1px solid var(--ui-border);background:var(--ui-card-bg);}
     .dashboard-live .dy-timeline-inner {position:relative;}
     .dashboard-live .dy-timeline-axis {position:sticky;top:0;z-index:var(--wb-z-sticky);display:flex;height:48px;background:var(--ui-surface-soft);border-bottom:1px solid var(--ui-border);}
@@ -93,10 +93,8 @@
     .dashboard-live .dy-timeline-track {position:relative;flex-shrink:0;}
     .dashboard-live .dy-timeline-grid {position:absolute;top:0;bottom:0;border-left:1px solid var(--ui-border);pointer-events:none;}
     .dashboard-live .dy-downtime-window {position:absolute;top:2px;bottom:2px;background:var(--ui-danger-bg);border:1px dashed var(--ui-danger-text);}
-    .dashboard-live .dy-analysis-bar {position:absolute;top:14px;height:28px;padding:0 6px;border:1px solid var(--ui-info-text);border-radius:3px;background:var(--ui-primary-soft);color:var(--ui-text);cursor:pointer;overflow:hidden;white-space:nowrap;text-align:left;}
+    .dashboard-live .dy-analysis-bar {position:absolute;padding:0 6px;border:1px solid var(--ui-info-text);border-radius:3px;background:var(--ui-primary-soft);color:var(--ui-text);cursor:pointer;overflow:hidden;white-space:nowrap;text-align:left;}
     .dashboard-live .dy-analysis-bar span {display:block;overflow:hidden;text-overflow:ellipsis;}
-    .dashboard-live .dy-analysis-bar.selected {background:var(--ui-info-text);color:var(--ui-card-bg);border-color:var(--ui-primary);box-shadow:inset 3px 0 var(--ui-card-bg);}
-    .dashboard-live .dy-analysis-bar.point {height:10px;top:22px;padding:0;transform:rotate(45deg);border-radius:0;}
     .dashboard-live .dy-analysis-tooltip {position:fixed;z-index:var(--wb-z-popup);width:360px;max-width:calc(100vw - 16px);max-height:210px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px var(--space-3);background:var(--ui-card-bg);color:var(--ui-text);border:1px solid var(--ui-border);box-shadow:0 4px 16px var(--ui-border);font-size:var(--font-size-1);pointer-events:none;}
     .dashboard-live .dy-run-picker {display:flex;align-items:center;gap:var(--space-2);margin:var(--space-3) 0;} .dashboard-live .dy-run-picker select {max-width:100%;min-width:0;flex:1;}
     .dashboard-live .dy-candidate-options {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-2);padding:var(--space-3) 0;border:0;max-height:240px;overflow:auto;margin:0 0 var(--space-3);}
@@ -178,15 +176,17 @@
       /* 切回本页后的“资料可能已更新”提示：保留当前页与选中项，由用户决定何时刷新。 */
       .master-overview .mo-stale {display:flex;align-items:center;gap:var(--space-3);flex-wrap:wrap;padding:var(--space-2) var(--space-3);margin:var(--space-2) 0;border-left:3px solid var(--ui-warning);background:var(--ui-surface-muted);color:var(--ui-text);}
       .master-overview button:focus-visible,.master-overview input:focus-visible,.master-overview select:focus-visible,.master-overview .mo-detail:focus-visible {outline:2px solid var(--ui-info-text);outline-offset:2px;}
-      @media(max-width:1280px){.master-overview .mo-workspace {grid-template-columns:minmax(0,1fr);}.master-overview .mo-detail {border-left:0;border-top:1px solid var(--ui-border);padding:var(--space-4) 0 0;}.master-overview .mo-workspace.wb-detail-layout {grid-template-columns:minmax(0,1fr);}}
+      .master-overview .mo-workspace.wb-detail-layout[data-detail-stacked="true"] {grid-template-columns:minmax(0,1fr);}
+      .master-overview .mo-workspace.wb-detail-layout[data-detail-stacked="true"] .mo-detail {border-left:0;border-top:1px solid var(--ui-border);padding:var(--space-4) 0 0;}
       @media(max-width:1280px){.master-overview .mo-heading>.mo-actions {width:100%;}.master-overview .mo-filter-band input {width:100%;}}
       /* four-column row border overrides for .mo-domains>.wb-metric (901px to 1280px) live in 20-controls.css per the style contract. */
 
 /* 2026-09-21 B2：原“Supported workbench viewports”尾段对上面同名选择器的整体覆盖已并回各自首次定义
    （.dy-work / .dy-metric / .dy-table th:last-child / .dy-scroll / .dy-detail / .dy-meter / .mo-domains / .mo-tools / .mo-filter-band input），
    合并后每个选择器的级联结果与合并前逐属性一致；下面只剩尾段独有的规则与媒体查询（媒体块之间保持原有先后顺序）。 */
-.dashboard-live .dy-scroll thead th {position:sticky;top:0;z-index:var(--wb-z-sticky);background:var(--ui-surface-muted);color:var(--ui-text);}
-.dashboard-live .dy-table .wb-col-actions {position:sticky;right:0;background:var(--ui-card-bg);z-index:var(--wb-z-sticky);}
+/* 值班台各滚动表格（.dy-scroll）都是标准表框 .wb-table-frame[data-sticky-head]，处置清单与到期待办另带 data-sticky-actions：
+   表头吸顶、键列与操作列固定和释放全由 21-table-frame.css 负责，表头底色与字色由 20-controls.css 的 table.wb-table thead th 给出（同为 surface-muted / ui-text），
+   限高同样按表框统一的 --wb-table-max-height；本文件不再自写 sticky 定位与滚动框，最小宽度经 --wb-table-min 交给表框。 */
 .dashboard-live .wb-detail .dy-facts {grid-template-columns:minmax(0,1fr);}
 .dashboard-live .dy-source-facts {margin:var(--space-2) 0;display:grid;gap:var(--space-2);}
 .dashboard-live .dy-source-facts>div {min-width:0;padding-bottom:6px;border-bottom:1px solid var(--ui-border);}

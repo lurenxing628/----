@@ -141,6 +141,11 @@
 #aps-decision .d-field input,#aps-decision .d-field select {height:36px;}
 #aps-decision .d-field textarea {min-height:65px;resize:vertical;}
 #aps-decision .d-form-error {color:var(--d-red);font-size:var(--font-size-1);margin-top:10px;}
+.dashboard-live .dy-form .req {color:var(--ui-danger);margin-left:2px;}
+.dashboard-live .dy-form label.err :is(input,select,textarea) {border-color:var(--ui-danger);}
+.dashboard-live .dy-external-due {margin-top:var(--space-3);}
+.dashboard-live .dy-external-due h4 {margin:0 0 var(--space-1);font-size:var(--font-size-2);font-weight:600;}
+.dashboard-live .dy-external-due p {margin:0 0 var(--space-2);}
 #aps-decision .d-confirm {font-size:var(--font-size-2);line-height:1.85;}
 
 #aps-decision .d-input-source {font-size:var(--font-size-1);color:var(--d-muted);margin-top:5px;}

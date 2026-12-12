@@ -5,100 +5,155 @@ import T from './WorkbenchTerms.js';
 import { Button, Modal, ErrorBox, Issues, Icon, Field } from './ResourceControls.jsx';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import { display, rawDateEntry } from './BatchControls.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
+import { useImportFlow } from './shared/session/useImportFlow.js';
+import { ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { Feedback } from './ResourceForms.jsx';
-import { usePublishedPreview } from './shared/session/preview-session.js';
+import { usePublishedPreview, useOneStepExport, useIssueSheet } from './shared/session/preview-session.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
-import { failure } from './shared/contract/kit.js';
-import { pickFiles, dropFiles } from './shared/ui/file-input.js';
 
 // 类型、魔数与带正确后缀的文件名都已由 transport.download 校验（BatchAPI 只收 XLSX），这里直接按后端文件名存盘。
 const save = download => { APSWorkbenchTransport.saveBlob(download.filename, download.blob); return download.filename; };
+const PURGE = 'deleted_materials_purged';
+// 预检不能提交只来自两处：文件行本身没过检查，或清除重导时库内有无法清除的批次。顶栏、确认原因与问题区共用同一份说明。
+function importIssueSummary(hasRowErrors, hasDeleteErrors) {
+  if (hasRowErrors && hasDeleteErrors) {
+    return {
+      status: '存在未通过检查的行，且库内存在无法清除的批次',
+      reason: '文件存在未通过检查的行，且库内存在无法清除的批次，请先处理后再重新预检。',
+      title: '文件行和库内待删批次都有未通过检查的项',
+      detail: '可以下载问题清单，先处理库内无法清除的批次并修改文件，再点「更换文件」重新选择。',
+    };
+  }
+  if (hasDeleteErrors) {
+    return {
+      status: '文件行已通过，但库内存在无法清除的批次',
+      reason: '库内存在无法清除的批次，请先处理后再重新预检。',
+      title: '库内存在无法清除的批次',
+      detail: '当前文件行已通过检查，但库内有批次无法清除。可以下载问题清单逐批处理后再点「重新预检」，或改用其他导入模式。',
+    };
+  }
+  return {
+    status: '存在未通过检查的行，请修正',
+    reason: '存在未通过检查的行，请修正后重新预检。',
+    title: '这份文件有未通过检查的行',
+    detail: '可以下载问题清单对照修改，改好后点「更换文件」重新选择。',
+  };
+}
+// business_code 是这一行定下的批次号：表里填了就是填的值，留空时是按“计划号-图号”生成的值，两项都没填时为空。
+// 新增行的 will_generate_operations 说明导入时会不会按零件工艺自动生成工序。
+// 齐套列导入的是维护齐套标记（与模板表头同名）；更新行改了数量或维护齐套标记时后端给出 readiness：
+// 确认后详情与列表显示的有效齐套（display_ready_status，null 显示“待核对”），以及物料需求要不要逐行复核。
 function PreviewRow({ row }) {
-  const names = { quantity: '数量', due_date: '交期', priority: '优先级', ready_status: '齐套', ready_date: '齐套日期', remark: '备注' };
-  return <tr><td>{row.row} · {row.business_code}</td><td>{({ create: '新增', update: '更新', unchanged: '不变', skipped: '跳过', rejected: '拒绝' })[row.action]}</td>
+  const names = { quantity: '数量', due_date: '交期', priority: '优先级', ready_status: '维护齐套标记', ready_date: '齐套日期', remark: '备注' };
+  const readiness = row.readiness;
+  return <tr><td><div>{row.row} · {row.business_code === null ? '批次号未定' : row.business_code}</div>{row.plan_code !== null && <div className="muted">计划号 {row.plan_code}</div>}</td>
+    <td><div>{({ create: '新增', update: '更新', unchanged: '不变', skipped: '跳过', rejected: '拒绝' })[row.action]}</div>
+      {row.action === 'create' && <div className="muted">{row.will_generate_operations ? '导入时自动生成工序' : '零件工艺未齐，导入后不生成工序'}</div>}</td>
     <td>{row.errors.length ? row.errors.join('；') : row.input && <div>{B.fields.filter(key => key in row.input.fields).map(key => {
       const beforeVal = row.before && row.before.fields[key], rawEntry = rawDateEntry(key, beforeVal);
       return <div key={key}>{names[key]}：{display(key, beforeVal)} → {display(key, row.input.fields[key])}{rawEntry && <WorkbenchReference label="原值" entries={rawEntry} />}</div>;
-    })}</div>}</td></tr>;
+    })}{readiness !== null && <div>确认后页面显示：{B.readyLabel(readiness.display_ready_status)}</div>}
+      {readiness !== null && readiness.material_review_required && <div>改了数量，这个批次的物料需求要逐行复核需求量，复核前齐套显示待核对。</div>}</div>}</td></tr>;
 }
 // scope 是宿主开窗时固定的查看范围，ticket 是宿主的批次列表读票：导入预检与导出都按这份范围用它签票；确认被判过期时由宿主给它记待续，
 // 关窗重开本窗后首次上传就先续票。导出窗开着时宿主锁住背景勾选，selected 就是开窗时的所选批次（含页外勾选）。
+function batchImportSummary(receipt) {
+  const data = receipt.data;
+  const committedCount = data.items.filter(item => item.result === 'committed').length;
+  const unchangedCount = data.items.filter(item => item.result === 'unchanged').length;
+  const skippedCount = data.items.filter(item => item.result === 'skipped').length;
+  const parts = [];
+  if (committedCount) parts.push('写入 ' + committedCount + ' 个批次');
+  if (data.deleted_count) parts.push('清除 ' + data.deleted_count + ' 个批次');
+  if (unchangedCount) parts.push('不变 ' + unchangedCount + ' 个批次');
+  if (skippedCount) parts.push('跳过 ' + skippedCount + ' 个批次');
+  return parts.length ? '批次导入已完成：' + parts.join('，') + '。' : '批次导入结果已确认。';
+}
 function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose, onCommitted }) {
   const [mode, setMode] = React.useState('overwrite'), [file, setFile] = React.useState(null), [acknowledged, setAcknowledged] = React.useState(false);
   const [selection, setSelection] = React.useState(selected.length ? 'selected' : 'filtered');
   const [busy, setBusy] = React.useState(false), [error, setError] = React.useState(null), [notice, setNotice] = React.useState('');
-  const [now, setNow] = React.useState(() => Date.now());
-  const alive = React.useRef(true), seen = React.useRef(null), controller = React.useRef(null), form = React.useId(), guardId = React.useId();
-  // 导入预检有未通过的行时（can_confirm 为 false）不签确认票，write_context 为 null。
+  const alive = React.useRef(true), controller = React.useRef(null), form = React.useId(), guardId = React.useId();
+  // 不可确认预检（can_confirm 为 false）不签确认票，write_context 为 null，但顶层 expires_at 仍标明这份预检与问题清单的有效期。
+  // 导入是文件型预检：重检任何失败都撤下旧预检。
   const previewSession = usePublishedPreview({ intent: command, guardOwner: guardId, getSubject: () => scope,
-    tokenOf: value => value.can_confirm ? value.write_context.write_token : null });
+    tokenOf: value => value.can_confirm ? value.write_context.write_token : null, withdrawOnAnyFailure: true });
   const preview = previewSession.value;
-  const activeBusy = busy || previewSession.loading;
+  const exporter = useOneStepExport(), sheet = useIssueSheet({
+    onStale: previewRef => {
+      if (previewSession.withdraw(value => value.preview_ref === previewRef)) setAcknowledged(false);
+    }
+  });
+  const activeBusy = busy || previewSession.loading || exporter.busy;
   const importing = operation === 'import', done = command.phase === 'done', locked = command.busy || activeBusy || done, editLocked = locked || command.unconfirmed;
-  // 已选文件、已有预检结果或存在未确认提交都算没做完：关闭前先确认，避免误关丢掉状态或未核对结果。
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: importing && !done && (!!file || previewSession.loading || !!preview || command.busy || command.unconfirmed),
-    message: '批次导入还没有完成，离开会放弃已选文件、预检结果或未确认的提交。' });
-  const expiresAt = preview && preview.write_context && preview.write_context.expires_at;
-  React.useEffect(() => {
-    if (!expiresAt) return undefined;
-    const remaining = Date.parse(expiresAt) - Date.now();
-    if (remaining <= 0) { setNow(Date.now()); return undefined; }
-    const timer = setTimeout(() => setNow(Date.now()), Math.min(remaining + 1, 2147483647));
-    return () => clearTimeout(timer);
-  }, [expiresAt]);
-  const expired = Boolean(expiresAt && now >= Date.parse(expiresAt));
+  const flow = useImportFlow({
+    formats: ['xlsx'],
+    command,
+    preview: previewSession,
+    expiresAt: preview !== null ? preview.expires_at : null,
+    dirty: importing && !!file,
+    guardId,
+    guardMessage: '批次导入还没有完成，离开会放弃已选文件、预检结果或未确认的提交。',
+    unconfirmedMessage: '上次批次导入提交结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。',
+    onCommitted: importing ? onCommitted : undefined,
+    onClose,
+    onCleanup: () => {
+      exporter.cancel();
+      sheet.reset();
+      if (controller.current) { controller.current.abort(); controller.current = null; }
+    }
+  });
+  const { expired, checkExpired, guardOwner } = flow;
   React.useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; if (controller.current) { controller.current.abort(); controller.current = null; } };
   }, []);
-  React.useEffect(() => {
-    if (!importing || !done || seen.current === command.result.receipt_ref) return;
-    seen.current = command.result.receipt_ref; onCommitted(command.result);
-  }, [done, command.result]);
-  async function invalidate() {
-    if (command.unconfirmed) {
-      if (!await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return false;
-      command.abandon();
-    } else command.clearRejection({ includeStale: true });
-    previewSession.clear();
+  function invalidate() {
+    command.clearRejection({ includeStale: true });
+    previewSession.clear(); sheet.reset();
     if (controller.current) { controller.current.abort(); controller.current = null; }
     setError(null); setAcknowledged(false);
-    return true;
   }
-  async function changeMode(value) { if (await invalidate()) setMode(value); }
-  async function chooseFile(files) {
-    if (!await invalidate()) return;
-    if (files.length > 1) {
-      setFile(null);
-      setError(failure('一次只能选择一个 XLSX 文件。'));
+  function changeMode(value) { if (editLocked) return; invalidate(); setMode(value); }
+  function chooseFile(files) {
+    const picked = flow.acceptFiles(files);
+    if (!picked.accepted) {
+      if (picked.error) setError(picked.error);
       return;
     }
-    setFile(files[0] || null);
+    invalidate();
+    setFile(picked.file);
   }
-  async function close(detail) {
-    if (command.busy || activeBusy) return;
-    if (!done && !(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
-    previewSession.cancel();
-    if (controller.current) { controller.current.abort(); controller.current = null; }
-    if (command.unconfirmed) command.abandon();
-    onClose();
+  function close(detail) {
+    return flow.requestClose(detail, { locked: activeBusy });
   }
   async function work(action) {
     if (locked) return;
     if (action === 'preview') {
       if (!file) return;
-      // 上一笔确认的拒绝留到新预检发布成功才结束（预检会话负责），开始重检只清本窗自己的错误与通知。
+      // 上一笔确认的拒绝留到新预检发布成功才结束（预检会话负责），开始重检只清本窗自己的错误、通知与旧问题清单下载。
       await previewSession.run(async (signal, { isCurrent }) => {
-        setError(null); setNotice('');
+        setError(null); setNotice(''); sheet.reset();
         const raw = await ticket.withFresh(snap => APSBatchAPI.importPreview(file, mode, scope, snap, signal), { isAlive: isCurrent, signal });
         return raw ? raw.data : undefined;
       }, {
-        onCommit: () => {
-          setAcknowledged(false);
-          setNow(Date.now());
-        }
+        onCommit: () => setAcknowledged(false)
+      });
+      return;
+    }
+    if (action === 'export') {
+      // 点击时冻结导出范围：一次点击导出预检加下载，过期由列表读票续票重取一次，存盘成功才关窗交给宿主提示。
+      const frozen = { selection, refs: selected };
+      setError(null); setNotice('');
+      await exporter.start({
+        ticket,
+        attempt: async (snap, signal) => {
+          const result = await APSBatchAPI.exportPreview(frozen.selection, { ...scope, snapshot_ref: snap }, frozen.refs, signal);
+          return { download: await APSBatchAPI.downloadExport(result.data.export_ref, signal), count: result.data.count };
+        },
+        save,
+        onDone: onClose
       });
       return;
     }
@@ -108,20 +163,8 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
     setBusy(true); setError(null); previewSession.clearError(); setNotice('');
     const isAlive = () => alive.current && controller.current === activeController && !activeController.signal.aborted;
     try {
-      if (action === 'template') {
-        const download = await APSBatchAPI.downloadTemplate(activeController.signal);
-        if (isAlive()) setNotice(T.download_started(save(download)));
-      } else {
-        const out = await ticket.withFresh(async snap => {
-          const result = await APSBatchAPI.exportPreview(selection, { ...scope, snapshot_ref: snap }, selected, activeController.signal);
-          if (!isAlive()) return undefined;
-          const download = await APSBatchAPI.downloadExport(result.data.export_ref, activeController.signal);
-          return { result, download };
-        }, { isAlive, signal: activeController.signal });
-        if (!out || !isAlive()) return;
-        const name = save(out.download);
-        setNotice(T.download_started(name) + '（共 ' + WorkbenchFormat.number(out.result.data.count, { digits: 0 }) + ' 个批次）');
-      }
+      const download = await APSBatchAPI.downloadTemplate(activeController.signal);
+      if (isAlive()) setNotice(T.download_started(save(download)));
     } catch (error) { if (isAlive() && error.name !== 'AbortError') setError(error); }
     finally {
       if (controller.current === activeController) {
@@ -130,11 +173,27 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
       }
     }
   }
-  // 「先清除全部批次再重导」会删掉表格以外的所有批次：主按钮按危险动作着色，且必须先核对勾选。
-  const replacing = mode === 'replace', replaceReason = expired ? '当前预检已过期，请重新预检后再确认。' : replacing && !acknowledged ? '请先核对将删除的全部批次，并勾选确认。' : '';
+  // 「先清除全部批次再重导」会删掉表格以外的所有批次：主按钮按危险动作着色，整批能提交时还要先核对勾选。
+  // 确认的禁用原因按先后只给一条：有文件行错或待删批次受阻 → 预检已过期 → 还没勾选核对；整批不能提交时原因不随勾选变化。
+  const replacing = mode === 'replace';
+  const hasRowErrors = preview !== null && preview.rows.some(row => row.errors.length > 0);
+  const hasDeleteErrors = preview !== null && preview.deleted.some(item => item.errors.length > 0);
+  const problemCopy = preview !== null && !preview.can_confirm ? importIssueSummary(hasRowErrors, hasDeleteErrors) : null;
+  const importReason = preview === null ? '' : problemCopy !== null ? problemCopy.reason
+    : expired ? '当前预检已过期，请重新预检后再确认。' : replacing && !acknowledged ? '请先核对将删除的全部批次，并勾选确认。' : '';
   // 「确认导入」按钮与发送函数读同一份条件：只看当前已发布的预检；未决时只按原键重放。
-  const importBlocked = command.unconfirmed ? locked : (locked || preview === null || !preview.can_confirm || expired || (replacing && !acknowledged));
-  const shownError = error || previewSession.error;
+  const importBlocked = command.unconfirmed ? locked : (locked || preview === null || Boolean(importReason));
+  const shownError = error || previewSession.error || exporter.error || sheet.error;
+  // 清除重导要删的批次里有物料需求时，后端带一条清料提醒（与批量删除同一条）：放在核对勾选旁边，不在提示列表里重复。
+  const purge = preview === null ? null : preview.warnings.find(item => item.code === PURGE);
+  // 问题清单看整份预检的问题项：行错误，或整批替换时库里删不掉的批次；按钮与发送函数共用同一份过期与锁条件。
+  const issues = importing && !done && (hasRowErrors || hasDeleteErrors);
+  const issuesBlocked = locked || preview === null || expired;
+  function downloadIssues() {
+    if (issuesBlocked) return;
+    if (checkExpired()) return;
+    return sheet.download('entities/batch/import-errors', preview.preview_ref);
+  }
   function replayImport() {
     if (locked || !command.unconfirmed) return;
     setError(null); previewSession.clearError();
@@ -143,44 +202,56 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
   function confirmImport() {
     if (importBlocked) return;
     if (command.unconfirmed) { replayImport(); return; }
+    if (checkExpired()) return;
     setError(null); previewSession.clearError();
     command.submit('batch', 'import_confirm', preview.preview_ref, preview.write_context, { preview_ref: preview.preview_ref });
   }
+  const hasRecheck = Boolean(preview || previewSession.error || sheet.error || command.phase === 'rejected');
   return <div className={'plana rm-actions' + (preview ? ' rm-wide' : '')}>
     <Modal title={importing ? '批量导入批次' : '导出批次清单'} icon="box" locked={command.busy || activeBusy} guardOwner={guardOwner} onClose={close} footer={<>
       <Button onClick={() => close()} disabled={command.busy || activeBusy}>{done ? '关闭' : '取消'}</Button>
-      {importing ? !done && <>{!preview ? <Button transfer="import" disabled={editLocked || !file} onClick={() => work('preview')}>开始预检</Button>
-        : <Button transfer="import" className={'btn ' + (replacing ? 'danger' : 'primary')} disabled={importBlocked} reason={command.unconfirmed ? '' : replaceReason}
-          onClick={confirmImport}>确认导入</Button>}</>
+      {importing ? !done && <>
+        <Button icon={hasRecheck ? 'refresh-cw' : undefined} transfer={hasRecheck ? undefined : 'import'} disabled={editLocked || !file} onClick={() => work('preview')}>{hasRecheck ? '重新预检' : '开始预检'}</Button>
+        {preview && <Button transfer="import" className={'btn ' + (replacing ? 'danger' : 'primary')} disabled={importBlocked} reason={command.unconfirmed ? '' : importReason}
+          onClick={confirmImport}>确认导入</Button>}
+      </>
         : <Button transfer="export" disabled={locked || selection === 'selected' && !selected.length} onClick={() => work('export')}>下载批次清单</Button>}
     </>}><div className="modal-b form"><ErrorBox error={shownError} />{notice && <p role="status">{notice}</p>}
       {importing ? <>
-        <div className="tmpl-row"><span className="tmpl-ico"><Icon name="file-input" /></span><div><div className="tmpl-t">批次导入模板</div><div className="tmpl-s">空白表头模板，不含示例批次</div></div><Button className="mini" transfer="template" disabled={locked} onClick={() => work('template')}>下载模板</Button></div>
+        <ImportTemplateRow title="批次导入模板" subtitle="空白表头模板，不含示例批次" disabled={locked} onDownload={() => work('template')} />
         <div className="batch-fields" style={{ marginTop: 16 }}><Field label="导入模式"><select value={mode} disabled={editLocked} onChange={event => changeMode(event.target.value)}>
           <option value="overwrite">已有批次就更新，没有的就新增</option><option value="append">只新增没有的批次（已有的跳过）</option><option value="replace">先清除全部批次，再按表格重导</option>
         </select></Field></div>
-        {!preview && <div className={'drop rm-upload' + (file ? ' has' : '')} aria-disabled={editLocked} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); if (!editLocked) chooseFile(dropFiles(event)); }}>
-          <div className="di"><Icon name="file-input" /></div><div className="dt">{file ? file.name : '选择 XLSX 文件'}</div>
-          <div className="ds">{file ? WorkbenchFormat.number(file.size, { digits: 0 }) + ' 字节 · 只接受 .xlsx 文件' : '只接受 .xlsx 文件，也可以把文件拖到这里'}</div>
-          <input type="file" aria-label="选择文件" accept=".xlsx" disabled={editLocked} onChange={event => { if (!editLocked) chooseFile(pickFiles(event)); }} /></div>}
-        {!preview && file && !done && <div className="tmpl-row"><span className="tmpl-ico"><Icon name="file-input" /></span>
-          <div><div className="tmpl-t">{file.name}</div><div className="tmpl-s">{command.revoked ? '上次预检已失效，请重新预检或更换文件' : WorkbenchFormat.number(file.size, { digits: 0 }) + ' 字节 · 已选待预检'}</div></div>
-          <Button icon="refresh-cw" onClick={() => work('preview')} disabled={locked}>重新预检</Button>
-          <Button icon="file-input" onClick={() => chooseFile([])} disabled={locked}>更换文件</Button></div>}
-        <p className="iohint">新批次导入后需生成工序；更新时空白单元格保留原值。状态和当前有效齐套只供核对，不导入。</p>
-        {preview && <><div className="tmpl-row"><span className="tmpl-ico"><Icon name="file-input" /></span><div><div className="tmpl-t">{file && file.name}</div>
-            <div className="tmpl-s">{WorkbenchFormat.number(preview.count, { digits: 0 })} 行 · {preview.can_confirm ? '全部核对通过，一起保存' : '存在未通过检查的行，请修正'}</div></div>
-          <Button icon="refresh-cw" onClick={() => work('preview')} disabled={locked}>重新预检</Button>
-          <Button icon="file-input" onClick={() => chooseFile([])} disabled={locked}>更换文件</Button></div>
+        {!done && <ImportFilePicker
+          fileName={file && file.name}
+          subtitle={preview
+            ? WorkbenchFormat.number(preview.count, { digits: 0 }) + ' 行 · ' + (problemCopy === null ? '全部核对通过，一起保存' : problemCopy.status)
+            : (command.revoked || sheet.error !== null ? '上次预检已失效，请重新预检或更换文件' : file ? WorkbenchFormat.number(file.size, { digits: 0 }) + ' 字节 · 已选待预检' : undefined)}
+          accept=".xlsx"
+          ariaLabel="选择文件"
+          dropTitle="选择 XLSX 文件"
+          dropSubtitle="只接受 .xlsx 文件，也可以把文件拖到这里"
+          disabled={editLocked}
+          onFiles={chooseFile} />}
+        <p className="iohint">批次号留空时按“计划号-图号”生成，只填了空格不算留空；零件工艺齐全的新批次导入时自动生成工序，工艺未齐的补齐后在批次列表点「批量生成工序」。更新时空白单元格保留原值。状态和当前有效齐套只供核对，不导入。</p>
+        {preview && <>
           <div className="batch-preview wb-table-frame" data-sticky-head><table className="tbl wb-table" aria-label="批次导入预检"><caption className="wb-visually-hidden">批次导入预检</caption><thead><tr><th scope="col">行号 / 批次</th><th scope="col">操作</th><th scope="col">核对内容</th></tr></thead><tbody>
             {preview.rows.map(row => <PreviewRow key={row.row} row={row} />)}
           </tbody></table></div>
-          {preview.deleted.length > 0 && <div><h3>将删除的全部批次</h3>{preview.deleted.map(row => <div key={row.entity_ref}>{row.before.business_code} · {row.before.operation_count} 道工序{row.errors.length ? ' · ' + row.errors.join('；') : ''}</div>)}</div>}
-          <Issues issues={preview.warnings} />
-          {replacing && !done && <label className="rm-check"><input type="checkbox" checked={acknowledged} disabled={editLocked || expired} onChange={event => setAcknowledged(event.target.checked)} /><span>已核对将删除的全部批次和导入明细，确认先清除再重导。</span></label>}</>}
+          {preview.deleted.length > 0 && <div><h3>将删除的全部批次</h3><p>批次的工序随批次一起删除，工序上的设备、人员指定一并删除。</p>
+            {preview.deleted.map(row => <div key={row.entity_ref}>{[row.before.business_code, row.before.operation_count + ' 道工序',
+              row.before.material_requirement_count + ' 条物料需求'].join(' · ')}{row.errors.length ? ' · ' + row.errors.join('；') : ''}</div>)}</div>}
+          <Issues issues={preview.warnings.filter(item => item.code !== PURGE)} />
+          {issues && <div className="tmpl-row"><span className="tmpl-ico"><Icon name="file-input" /></span>
+            <div><div className="tmpl-t">{problemCopy.title}</div><div className="tmpl-s">{problemCopy.detail}</div></div>
+            <Button className="mini" transfer="export" busy={sheet.busy} disabled={issuesBlocked} reason={expired ? '当前预检已过期，请重新预检。' : ''} onClick={downloadIssues}>下载问题清单</Button></div>}
+          {sheet.name && <p role="status">{T.download_started(sheet.name)}</p>}
+          {purge && <Issues issues={[purge]} />}
+          {replacing && preview.can_confirm && !done && <label className="rm-check"><input type="checkbox" checked={acknowledged} disabled={editLocked || expired} onChange={event => setAcknowledged(event.target.checked)} /><span>已核对将删除的全部批次和导入明细，确认先清除再重导。</span></label>}</>}
       </> : <div className="batch-value-list"><p>“当前有效齐套（只读）”与当前列表和筛选一致；“维护齐套标记”保留原维护值，原样回导不会覆盖按物料计算的有效状态。</p><label><input type="radio" name={form} checked={selection === 'selected'} disabled={locked || !selected.length} onChange={() => setSelection('selected')} />导出选中 {selected.length} 个批次（含隐藏选中项）</label>
         <label><input type="radio" name={form} checked={selection === 'filtered'} disabled={locked} onChange={() => setSelection('filtered')} />导出当前筛选全部批次</label></div>}
       <Feedback command={command} onReplay={replayImport} />
+      {done && importing && command.result && <p role="status">{batchImportSummary(command.result)}</p>}
     </div></Modal></div>;
 }
 

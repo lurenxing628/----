@@ -23,7 +23,21 @@ function confirmationTime(text) {
   return WorkbenchFormat.instant(text, { seconds: true });
 }
 function Confirmation({ record }) {
-  return <span className="process-confirmation">{record.state === 'confirmed' ? <>已确认<time dateTime={record.confirmed_at} title={record.confirmed_at}>{confirmationTime(record.confirmed_at)}</time></> : '未人工确认'}</span>;
+  return <span className="process-confirmation">{record.state === 'confirmed' ? <>已齐 · 齐全时间 <time dateTime={record.confirmed_at} title={record.confirmed_at}>{confirmationTime(record.confirmed_at)}</time></> : '待补'}</span>;
+}
+// 一道工序待选原因的醒目标识；文案与色调只取 ProcessContract。sourceFirst 只由归属页传，见 P.pendingText。
+function Pending({ pending, sourceFirst = false }) {
+  return <span className={'pill ' + P.pendingTone(pending.code)} data-process-pending={pending.code}><span className="dot" />{P.pendingText(pending, sourceFirst)}</span>;
+}
+// 已停用的历史工序只留序号、名称、原值和“已停用工序”：不做当前诊断（缺项、待选、补选提示、确认章），也没有编辑控件。
+// 工艺详情各只读页与归属页按工序、工种、归属、供应商、状态五列排；hours 为真时在供应商后多排换型、单件、外协周期三列原值。
+const original = item => item === null ? '—' : String(item);
+function HistoryRow({ row, hours }) {
+  return <tr data-process-location={row.ref}><td><b>{row.sequence}</b> {row.label}</td><td>{original(row.op_type_label)}</td>
+    <td>{row.source === null ? '—' : P.sourceLabel(row.source)}</td><td>{row.source === 'internal' ? '不适用' : original(row.supplier_label)}</td>
+    {hours && <><td>{row.source === 'internal' ? original(row.setup_hours) : '不适用'}</td><td>{row.source === 'internal' ? original(row.unit_hours) : '不适用'}</td>
+      <td>{row.source === 'external' ? original(row.external_days) : '不适用'}</td></>}
+    <td>已停用工序</td></tr>;
 }
 function location(stage, operationRef, groupRef) {
   if (stage != null && !['route', 'source', 'hours'].includes(stage) || operationRef != null && !ref48(operationRef) || groupRef != null && !ref48(groupRef))
@@ -103,7 +117,7 @@ function changes(before, after) {
   }
   function confirmation(label, previous, current, key) {
     field(label + '状态', previous.state, current.state, item => P.workflowStateLabel(key, item));
-    field(label + '时间', previous.confirmed_at, current.confirmed_at, confirmationTime);
+    field(label + '齐全时间', previous.confirmed_at, current.confirmed_at, confirmationTime);
   }
   after.operations.forEach(row => {
     const previous = old.get(row.ref); old.delete(row.ref);
@@ -116,8 +130,8 @@ function changes(before, after) {
       relation(prefix + '工种', previous.op_type_ref, row.op_type_ref, previous.op_type_label, row.op_type_label);
       relation(prefix + '供应商', previous.supplier_ref, row.supplier_ref, previous.supplier_label, row.supplier_label);
       relation(prefix + '外协组', previous.external_group_ref, row.external_group_ref, range(oldGroups.get(previous.external_group_ref)), range(newGroups.get(row.external_group_ref)));
-      confirmation(prefix + '归属确认', previous.confirmation.source, row.confirmation.source, 'source');
-      confirmation(prefix + '工时确认', previous.confirmation.hours, row.confirmation.hours, 'hours');
+      confirmation(prefix + '归属', previous.confirmation.source, row.confirmation.source, 'source');
+      confirmation(prefix + '工时', previous.confirmation.hours, row.confirmation.hours, 'hours');
     }
   });
   old.forEach(row => result.push({ label: '工序 ' + row.sequence, previous: row.label, current: '已移除' }));
@@ -130,20 +144,20 @@ function changes(before, after) {
     relation(prefix + '供应商', previous && previous.supplier_ref, current && current.supplier_ref, previous && previous.supplier_label, current && current.supplier_label);
   });
   field('当前阶段', before.workflow.stage, after.workflow.stage, stage);
-  ['route', 'source', 'hours'].forEach(key => confirmation(stage(key) + ' · 确认', before.workflow[key], after.workflow[key], key));
+  ['route', 'source', 'hours'].forEach(key => confirmation(stage(key), before.workflow[key], after.workflow[key], key));
   return result;
 }
 function Review({ before, after, onAccept, disabled }) {
   const rows = React.useMemo(() => changes(before, after), [before, after]), paging = usePage(rows);
   return <section className="match-note is-block" role="status">
-    <p>最新资料已读取，草稿没有被替换。差异 {rows.length} 项，请核对下表和当前草稿。点「{WorkbenchTerms.accept_latest}」后：已改过且仍适用的项保留，其余按最新值；有变化的工序要重新确认，已移除的工序不再提交。</p>
+    <p>最新资料已读取，草稿没有被替换。差异 {rows.length} 项，请核对下表和当前草稿。点「{WorkbenchTerms.accept_latest}」后：已改过且仍适用的项保留，其余按最新值；有变化的工序请核对并补齐，已移除的工序不再提交。</p>
     {!!rows.length && <><div className="card-scroll"><table className="tbl wb-table" aria-label="最新资料差异" style={{ tableLayout: 'fixed', width: '100%' }}><caption className="wb-visually-hidden">{'最新资料差异'}</caption><thead><tr><th scope="col">项目</th><th scope="col">编辑前资料</th><th scope="col">最新资料</th></tr></thead>
       <tbody>{paging.rows.map((row, index) => <tr key={index}><td>{row.label}</td><td style={{ overflowWrap: 'anywhere' }}>{row.previous}</td><td style={{ overflowWrap: 'anywhere' }}>{row.current}</td></tr>)}</tbody></table></div><Pager paging={paging} disabled={disabled} /></>}
     <Button icon="check" disabled={disabled} onClick={onAccept}>{WorkbenchTerms.accept_latest}</Button>
   </section>;
 }
 // 阶段草稿：base 是草稿依据的那次详情读取（开窗时取宿主现值），basis 是 ProcessDetail 持有的这道零件的权威详情读取。
-// 宿主每发布一份新读取（current），只在它到达时决定一次：草稿未改、不是本页主动刷新来的、本页消费的票也没被判过期，
+// 每份新读取（宿主发布的 current，或本页主动刷新读到的）只在它到达时决定一次（arrive）：草稿未改、本页消费的票也没被判过期，
 // 就自动接纳——依据换成它、按它 build 一次草稿；否则记成待核对（checked），这时才 reconcile 并挂差异表，等用户采用。
 // 决定与这次读取绑定：之后用户把草稿改回原值，核对照旧保留，直到采用或下一份新读取到达。
 // 归属、工时、外协段三页都在这里决定，页面隐藏时也一样。token(read) 取本页提交所消费的那张票（预检消费读快照票，工时直写消费详情写票）。
@@ -159,17 +173,22 @@ function useDraft({ basis, command, token, stage, build, reconcile, onDirty, sam
   const review = current !== base && current === record.checked ? current : null;
   const preview = React.useMemo(() => review ? reconcile(draft, base.data, review.data, baseline) : null, [review, draft, base.data, baseline, reconcile]);
   React.useEffect(() => { onDirty(stage, !retired && dirty); }, [dirty, stage, retired, onDirty]);
+  // 返回真表示直接接纳了这份读取。
+  function arrive(read) {
+    if (dirty || stale) { setRecord(prev => ({ ...prev, checked: read })); return false; }
+    const nextBaseline = build(read.data);
+    setRecord({ base: read, baseline: nextBaseline, checked: null }); setDraft(nextBaseline); setError(null);
+    return true;
+  }
   React.useLayoutEffect(() => {
-    if (current === base || current === record.checked) return;
-    if (dirty || stale) { setRecord(prev => ({ ...prev, checked: current })); return; }
-    const nextBaseline = build(current.data);
-    setRecord({ base: current, baseline: nextBaseline, checked: null }); setDraft(nextBaseline); setError(null);
+    if (current !== base && current !== record.checked) arrive(current);
   }, [current]);
   function edit(next) { setDraft(next); setError(null); }
-  // 本页主动刷新读到的资料一律先核对再采用：随宿主发布一起记成待核对。
+  // 本页主动刷新读到的资料与宿主发布的同一条规则：零冲突直接接纳，不再多点一次「已核对，继续编辑」。
+  // 返回真表示依据已换新，调用方据此清掉上次被拒的反馈（与 accept 同口径）。
   function commitReload(fresh) {
-    setRecord(prev => ({ ...prev, checked: fresh }));
     setError(null);
+    return arrive(fresh) && advancedDetail(base, fresh);
   }
   // 采用最新资料；返回真表示依据已换新（或原依据的票已被判过期），调用方据此清掉上次过期拒绝的反馈。
   function accept() {
@@ -200,11 +219,11 @@ function reason(model, stage) {
   const entity = model.base.data;
   return model.busy ? '正在读取最新资料。' : model.loadFailed ? '最新资料尚未刷新成功，请再次刷新或取消关闭。' : model.review ? '请先核对最新资料。'
     : model.stale ? '当前零件资料已变化，请先刷新并采用最新资料后再保存。'
-    : entity.workflow[stage === 'source' ? 'route' : 'source'].state !== 'confirmed' ? (stage === 'source' ? '请先确认路线。' : '请先确认归属。')
-    : entity.workflow.route.state !== 'confirmed' ? '请先确认路线。'
+    : entity.workflow[stage === 'source' ? 'route' : 'source'].state !== 'confirmed' ? (stage === 'source' ? '请先保存路线。' : '请先补齐归属。')
+    : entity.workflow.route.state !== 'confirmed' ? '请先保存路线。'
     : stage === 'hours' ? C.missingContext(entity.write_context) : '';
 }
-const ProcessStageEditor = { active, groupMembers, advancedDetail, value, Confirmation, usePage, Pager, Search, Groups, Review, useDraft, snapshotOf, errorPage, Feedback, reason, location, locate, useFocus };
+const ProcessStageEditor = { active, groupMembers, advancedDetail, value, Confirmation, Pending, HistoryRow, usePage, Pager, Search, Groups, Review, useDraft, snapshotOf, errorPage, Feedback, reason, location, locate, useFocus };
 
 export {
   ProcessStageEditor,
@@ -213,6 +232,8 @@ export {
   advancedDetail,
   value,
   Confirmation,
+  Pending,
+  HistoryRow,
   usePage,
   Pager,
   Search,

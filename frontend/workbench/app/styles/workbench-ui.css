@@ -6,8 +6,6 @@
 }
 html[data-theme="dark"] .aps-workbench input[type="date"],html[data-theme="dark"] .aps-workbench input[type="datetime-local"],html[data-theme="dark"] .aps-workbench input[type="time"] {color-scheme:dark;}
 html[data-theme="light"] .aps-workbench input[type="date"],html[data-theme="light"] .aps-workbench input[type="datetime-local"],html[data-theme="light"] .aps-workbench input[type="time"] {color-scheme:light;}
-.wb-control {border-radius:var(--wb-radius-control)!important;box-shadow:none!important;font-size:var(--font-size-2)!important;line-height:20px!important;letter-spacing:0!important;}
-.wb-control:focus-visible {outline:2px solid var(--ui-info-text);outline-offset:2px;}
 .wb-region {min-width:0;border:0;border-radius:var(--wb-radius-surface);background:transparent;box-shadow:none;}
 /* The existing DS and native table helpers both mount these menus in body. */
 .aps-workbench .aps-filter-pop {border-radius:var(--wb-radius-overlay)!important;}
@@ -28,7 +26,6 @@ html[data-theme="light"] .aps-workbench input[type="date"],html[data-theme="ligh
 .wb-action:disabled {background:var(--ui-surface-muted)!important;color:var(--ui-info-muted)!important;border-color:var(--ui-border)!important;opacity:1!important;cursor:default;}
 .wb-action:focus-visible {outline:2px solid var(--ui-info-text);outline-offset:2px;}
 .wb-action .wb-transfer-icon {width:16px!important;height:16px!important;flex:none;margin:0!important;}
-.wb-action-label {display:inline-flex;align-items:center;gap:6px;color:inherit;}
 .wb-actions {display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-left:auto;max-width:100%;}
 
 .wb-metrics {
@@ -66,8 +63,6 @@ table.wb-table {width:100%;border-collapse:collapse!important;background:var(--u
 table.wb-table thead th {padding:9px 8px!important;border-top:1px solid var(--ui-border)!important;border-bottom:1px solid var(--ui-border)!important;background:var(--ui-surface-muted)!important;color:var(--ui-info-muted)!important;font:500 var(--font-size-2)/20px var(--font-family)!important;letter-spacing:0!important;vertical-align:middle;}
 table.wb-table tbody tr {background:var(--ui-card-bg)!important;}
 table.wb-table tbody td {padding:9px 8px!important;border-bottom:1px solid var(--ui-border)!important;vertical-align:top!important;font-size:var(--font-size-2)!important;line-height:20px!important;letter-spacing:0!important;}
-table.wb-table tbody tr:hover {background:var(--ui-surface-muted)!important;}
-table.wb-table tbody tr[aria-selected="true"],table.wb-table tbody tr[aria-current="true"],table.wb-table tbody tr[data-selected="true"],table.wb-table tbody tr.selected,table.wb-table tbody tr.is-selected {background:var(--ui-info-bg)!important;}
 body.aps-workbench table.wb-table thead th[data-selected="true"] {background:var(--ui-info-bg)!important;color:var(--ui-info-text)!important;}
 table.wb-table .aps-th-resize {height:100%;}
 table.wb-table a {color:var(--ui-info-text)!important;}

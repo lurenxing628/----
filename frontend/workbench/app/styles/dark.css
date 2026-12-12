@@ -32,6 +32,7 @@ html[data-theme="dark"] {
   --ui-danger-bg: #450a0a;  --ui-danger-border: #b91c1c;  --ui-danger-text: #fecaca;  --ui-danger-muted: #fca5a5;
 
   --ui-table-head-bg: #1e293b; --ui-table-row-hover-bg: #334155; --ui-table-row-even-bg: #162032;
+  --ui-scroll-shadow: rgba(2, 6, 23, 0.36);
 
   /* Sidebar in dark mode (light spec re-mapped to slate) */
   --sidebar-bg: #111827; --sidebar-border: #334155;

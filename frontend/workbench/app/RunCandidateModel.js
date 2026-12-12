@@ -4,13 +4,13 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import PointContract from './PointContract.js';
 import PointGanttModel, { instant } from './PointGanttModel.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
+import ArrangementExecutor from './ArrangementExecutor.js';
 
 // The candidate DTO preserves integers above MAX_SAFE_INTEGER as exact decimal text.
 // Comparison metrics keep up to three decimals; a one-decimal summary would make distinct candidates look identical.
 const number = value => typeof value === 'string' ? WorkbenchFormat.integerText(value) : WorkbenchFormat.number(value, { digits: 3, trim: true });
 // A real change below the three shown decimals must not read as "增加 0".
-const tiny = value => typeof value === 'number' && Number(Math.abs(value).toFixed(3)) === 0;
-const signedChange = value => value === 0 ? '不变' : (value > 0 ? '增加' : '减少') + (tiny(value) ? '不到 0.001' : ' ' + number(Math.abs(value)));
+const signedChange = value => WorkbenchFormat.directionalDelta(value, { digits: 3, trim: true, positive: '增加', negative: '减少', zero: '不变' });
 const kindLabels = { machine: '设备', operator: '人员', batch: '批次' };
 const executionLabels = { target_quantity: '目标数量', known_completed_quantity: '已知完成数量', remaining_quantity: '剩余数量', execution_state: '执行状态', data_quality: '数据质量', target_basis: '数量计算方式',
   first_actual_start: '最早实际开工时间', confirmed_finish: '确认完工时间', unknown_record_count: '完成数量缺失记录数', records_complete: '报工记录资料', quantity_complete: '完成数量资料', completion_basis: '完成依据' };
@@ -38,36 +38,63 @@ function quantityLabel(task, key = 'quantity') {
     ? ['quantity', 'execution_at_generation.target_quantity', 'execution_at_generation.target_basis', 'execution_at_generation', 'piece_id']
     : ['batch_quantity', 'batch'];
   const problem = fields.map(field => task.data_gaps.find(item => item.field === field)).find(Boolean);
-  return problem ? problem.message : key === 'quantity' ? '生成时工序目标量缺少依据。' : '生成时整批量缺少依据。';
+  return problem ? problem.message : key === 'quantity' ? '生成时工序目标量缺少依据。' : '归档整批量缺少依据。';
 }
 const pieceLabel = t => t.piece_id === null ? t.data_gaps.some(g => g.field === 'piece_id') ? '分件未记录' : '共同工序' : '分件 ' + t.piece_id;
 const operationSearchTerms = row => [row.operation_ref, row.batch_ref, row.batch_label, row.part_label, row.sequence, row.process_label, pieceLabel(row)];
-const sideSearchTerms = side => side ? [side.row_ref, side.machine && side.machine.label, side.operator && side.operator.label, side.supplier && side.supplier.label,
-  ...side.occupied_segments.flatMap(seg => [seg.machine.label, seg.operator.label])] : [];
+// 一侧安排（候选或原安排）的搜索词：执行主体经 ArrangementExecutor（外协按这一侧冻结的外协供应商名、自制按设备人员名），另加各实占段的设备人员名。
+const sideSearchTerms = side => side ? [side.row_ref,
+  ...ArrangementExecutor.searchWords(side.source, { supplier: side.supplier && side.supplier.label, machine: side.machine && side.machine.label, operator: side.operator && side.operator.label }),
+  ...side.occupied_segments.flatMap(seg => [seg.machine && seg.machine.label, seg.operator && seg.operator.label])] : [];
 const searchText = t => [...operationSearchTerms(t), ...sideSearchTerms(t), t.reason && t.reason.message].filter(v => v != null).join(' ').toLocaleLowerCase();
-function matches(item, needle, operationRefs, focus) {
-  return (!needle || item.search.includes(needle)) && (!operationRefs || operationRefs.has(item.task.operation_ref)) && resourceMatches(item.task, focus);
+function matchesQuery(fact, query) {
+  return SegmentLaneModel.matchesSearchTerms(fact.search, SegmentLaneModel.normalizeQuery(query));
+}
+// 一道安排的甘特事实 fact 是否列入：搜索词、只看变化的工序集合 operationRefs（不筛为 null），以及资源焦点 focus 下它在显式日期窗 range
+// （完整视图为 null）内占用聚焦资源（occupies）。任务表、泳道与对照列表都按这一个判断，聚焦资源时列出的工序就是泳道上画得出条的工序。
+function matches(fact, needle, operationRefs, focus, range) {
+  return SegmentLaneModel.matchesSearchTerms(fact.search, needle) && (!operationRefs || operationRefs.has(fact.task.operation_ref)) && (!focus || occupies(fact, fact.task, focus, range));
 }
 function matching(prepared, query, focus, unplanned) {
-  const needle = query.trim().toLocaleLowerCase();
-  return (unplanned ? prepared.unplanned : prepared.items).filter(item => matches(item, needle, null, focus)).map(item => item.task);
+  const needle = SegmentLaneModel.normalizeQuery(query);
+  if (!unplanned) return prepared.items.filter(item => matches(item, needle, null, focus, prepared.range)).map(item => item.task);
+  // 未安排的工序没有时间与实占段，按它不占用的资源（occupied_*_refs 为空）判断焦点。
+  return prepared.unplanned.filter(item => SegmentLaneModel.matchesSearchTerms(item.search, needle) && (!focus || resourceMatches(item.task, focus))).map(item => item.task);
 }
 const resource = (t, mode) => mode === 'batch' ? { ref: t.batch_ref, label: t.batch_label } : t[mode];
-function resourceMatches(task, focus) {
-  if (!focus) return true;
-  const occupied = focus.kind === 'machine' ? task.occupied_machine_refs : task.occupied_operator_refs;
+// 安排一侧（候选任务、原安排行或对照的候选一侧）自己占用的资源里有没有聚焦资源 focus：occupied_*_refs 是后端按实占段（没有展开段时是
+// 安排行自己的设备、人员；外协与零工时点不占资源）给出的占用。
+function resourceMatches(side, focus) {
+  const occupied = focus.kind === 'machine' ? side.occupied_machine_refs : side.occupied_operator_refs;
   return occupied.includes(focus.ref);
 }
-// 记下的资源都带永久编号和归档名称（候选任务、原安排与实占段同一口径）。工序标签同理：批号、工序名、零件名取自归档的
-// Batches.batch_id、BatchOperations.op_type_name 与 Parts.part_name，表约束与写入口保证非空（facts/candidate_facts.py 的 _operation_labels_from），各处直读；
+// 资源焦点 focus 下这道安排（甘特事实 fact，side 是它的安排一侧）在显式日期窗 range（完整视图为 null）内是否占用聚焦资源：有实占段的看
+// 各段（SegmentLaneModel.entryShown，与泳道上画出的段同一取法；指定段序号 segIndex 时只核验该段）；没有展开段的整道安排看它在窗内且自己占用这台资源（resourceMatches）。
+function occupies(fact, side, focus, range, segIndex = null) {
+  if (fact.segments) {
+    if (segIndex !== null) {
+      const entry = fact.segments.entries[segIndex];
+      return Boolean(entry && SegmentLaneModel.entryShown(entry, range, focus));
+    }
+    return fact.segments.entries.some(entry => SegmentLaneModel.entryShown(entry, range, focus));
+  }
+  return SegmentLaneModel.inWindow(fact.span, range) && resourceMatches(side, focus);
+}
+// 当前侧选中的任务（含可选段序号 segIndex）在 mode 维度、显式日期窗内是否存在未筛选甘特条（区分被筛选遮挡与窗外/未排）。
+function hasWindowBar(prepared, task, segIndex, mode) {
+  const fact = task && task.row_ref !== null ? prepared.taskIndex.get(task.row_ref) : null;
+  return Boolean(fact && SegmentLaneModel.bars(fact, mode, prepared.range, null).some(item => SegmentLaneModel.barPicked(segIndex, item)));
+}
+// 记下的资源都带永久编号和归档名称（候选任务、原安排与实占段同一口径）。工序标签同理，各处直读：候选侧取受理归档的
+// 批次、工序与零件（facts/candidate_facts.py 的 base_operation_labels），正式侧取该版本的批次头与 Schedule 行快照（同文件的 baseline_operation_labels）；
 // 批次交付行的零件名另取自 Batches.part_name，可以缺（facts/delivery_projection.py 的 part_label_missing）。
+// 外协供应商位置与本厂设备、人员位置的说法都经 ArrangementExecutor（supplierSlot / slot）：自制工序没有外协供应商、外协工序不占本厂设备人员，
+// 都写“不适用”；外协没记供应商写“未指定外协供应商”。还没安排、也没记资源的一边写“尚未安排”。
 function resourceLabelValue(side, kind, value) {
+  if (!value && ['unscheduled', 'skipped'].includes(side.status)) return '尚未安排';
+  if (kind === 'supplier') return ArrangementExecutor.supplierSlot(side.source, value && value.label);
   if (value) return value.label;
-  if (['unscheduled', 'skipped'].includes(side.status)) return '尚未安排';
-  if (kind === 'supplier' && side.source === 'internal') return '不适用（自制工序）';
-  if (kind !== 'supplier' && side.source === 'external') return '不适用（外协工序）';
-  if (kind !== 'supplier' && PointContract.isPoint(side)) return '不占用（零工时工序）';
-  return '未指定';
+  return ArrangementExecutor.slot(side.source, PointContract.isPoint(side) ? '不占用（零工时工序）' : '未指定');
 }
 function resourceLabel(side, kind) {
   return resourceLabelValue(side, kind, side[kind]);
@@ -89,66 +116,62 @@ function title(t, segIndex = null) {
   const machine = seg ? segmentResourceLabel(t, seg, 'machine') : resourceLabel(t, 'machine');
   const operator = seg ? segmentResourceLabel(t, seg, 'operator') : resourceLabel(t, 'operator');
   return [t.batch_label, number(t.sequence) + ' · ' + t.process_label, pieceLabel(t),
-    '本工序目标量：' + quantityLabel(t) + ' · 生成时整批量：' + quantityLabel(t, 'batch_quantity'),
-    (seg ? SegmentLaneModel.segmentOrdinal(segIndex, t.occupied_segments.length) : '') + timeLabel(start) + ' 至 ' + timeLabel(end),
+    '本工序目标量：' + quantityLabel(t) + ' · 归档整批量：' + quantityLabel(t, 'batch_quantity'),
+    (seg ? SegmentLaneModel.segmentOrdinal(segIndex, t.occupied_segments.length, seg) : '') + timeLabel(start) + ' 至 ' + timeLabel(end),
     seg ? '整道工序：' + timeLabel(t.start) + ' 至 ' + timeLabel(t.end) : null,
     PointContract.isPoint(t) ? '零工时工序 · 不占设备人员' : null,
-    t.locked ? '保存时锁定标记' : null,
-    '设备：' + machine, '人员：' + operator,
-    t.source === 'external' ? '供应商：' + resourceLabel(t, 'supplier') : null].filter(Boolean).join('\n');
-}
-function push(heap, item) {
-  let i = heap.length; heap.push(item);
-  while (i > 0) { const p = (i - 1) >> 1; if (heap[p].end <= item.end) break; heap[i] = heap[p]; i = p; }
-  heap[i] = item;
-}
-function pop(heap) {
-  const first = heap[0], last = heap.pop(); if (!heap.length) return first;
-  let i = 0;
-  while (i * 2 + 1 < heap.length) {
-    let c = i * 2 + 1; if (c + 1 < heap.length && heap[c + 1].end < heap[c].end) c++;
-    if (heap[c].end >= last.end) break; heap[i] = heap[c]; i = c;
-  }
-  heap[i] = last; return first;
+    WorkbenchTerms.is_retained(t) ? '保留原因：' + WorkbenchTerms.retention_reasons[t.retention_reason] : null,
+    ArrangementExecutor.summary(t.source, t.supplier && t.supplier.label, '设备：' + machine + '\n人员：' + operator)].filter(Boolean).join('\n');
 }
 function tracks(items) {
-  const heap = [], lanes = [];
-  let furthest = null;
-  items.sort((a, b) => a.start - b.start || a.end - b.end || a.task.row_ref.localeCompare(b.task.row_ref));
-  for (const item of items) {
-    if (furthest && item.start < furthest.end) { furthest.overlap = true; item.overlap = true; }
-    if (!furthest || item.end > furthest.end) furthest = item;
-    const lane = heap.length && heap[0].end <= item.start ? pop(heap).lane : lanes.length;
-    if (!lanes[lane]) lanes[lane] = [];
-    lanes[lane].push(item); push(heap, { end: item.end, lane });
-  }
-  return lanes;
+  return SegmentLaneModel.packLanes(items, {
+    tieBreak: (a, b) => a.task.row_ref.localeCompare(b.task.row_ref),
+    onOverlap: (a, b) => { a.overlap = true; b.overlap = true; },
+  });
 }
+function specialLaneLabel(id, mode) {
+  if (id === 'external') return ArrangementExecutor.terms.supplier;
+  if (id === 'zero') return '零工时工序（不占' + kindLabels[mode] + '）';
+  return '未指定' + kindLabels[mode];
+}
+// range 是显式日期窗（time_scope.range_start 非空时的读取范围 [start, end)，完整视图为 null）：带日期窗时时间轴锁定在它上面，
+// 不被安排跨度或原安排撑宽，窗外的条与段不上轴（SegmentLaneModel.bars）。span 是安排跨度 task_span（没有安排时为 null），
+// hasPoints 记有没有零工时点：完整视图的时间轴由 RunBaselineModel.selectPrepared 并入原安排后统一留白。
 function prepare(data) {
-  const P = PointContract, G = PointGanttModel;
-  const items = data.tasks.map(task => ({
-    task, start: instant(task.start), end: instant(task.end), segments: SegmentLaneModel.parse(task.occupied_segments), search: searchText(task), point: P.isPoint(task)
-  }));
-  const bounds = G.bounds(data.task_span ? instant(data.task_span.start) : null, data.task_span ? instant(data.task_span.end) : null, items.some(item => item.point));
-  const rangeStart = data.time_scope.range_start === null ? null : instant(data.time_scope.range_start);
-  const rangeEnd = data.time_scope.range_end === null ? null : instant(data.time_scope.range_end);
+  const items = data.tasks.map(task => SegmentLaneModel.laneFact(task, { task, search: searchText(task), point: PointContract.isPoint(task) }));
+  const range = data.time_scope.range_start === null ? null : { start: instant(data.time_scope.range_start), end: instant(data.time_scope.range_end) };
+  const span = data.task_span ? { start: instant(data.task_span.start), end: instant(data.task_span.end) } : null;
   return { items, unplanned: data.unplanned_operations.map(task => ({ task, search: searchText(task) })),
-    taskIndex: new Map(items.map(item => [item.task.row_ref, item])), start: bounds.start, end: bounds.end, rangeStart, rangeEnd };
+    taskIndex: new Map(items.map(item => [item.task.row_ref, item])), range, span, hasPoints: items.some(item => item.point) };
 }
-function groupPrepared(prepared, mode) {
+// focus 是资源焦点（候选页按资源收窄，不聚焦为 null）：分组时只让在窗内占用聚焦资源的工序（occupies，与 selectPrepared 同一判断）排轨，
+// 且只出显示在甘特上的段（SegmentLaneModel.bars）；不占用这台资源的整道条不进泳道，免得把同组工序挤出假重叠子行。焦点记在结果上供
+// selectPrepared 按同一焦点筛工序。
+function groupPrepared(prepared, mode, focus) {
   const raw = new Map(), groups = new Map(), G = PointGanttModel;
   function pushItem(id, label, item) {
     if (!raw.has(id)) raw.set(id, { id, label, items: [] });
     raw.get(id).items.push(item);
   }
   // Overlap belongs to this resource grouping, while parsed time/search facts belong to the data.
-  // 实占段条落到这一段资源的泳道（SegmentLaneModel.bars），整道条落到安排行自己的资源。
-  for (const fact of prepared.items) for (const item of SegmentLaneModel.bars(fact, mode)) {
-    if (item.seg) { pushItem(item.seg[mode].ref, segmentResourceLabel(item.task, item.seg, mode), item); continue; }
-    const task = item.task, r = resource(task, mode), id = r ? r.ref : 'missing:' + task.row_ref;
-    pushItem(id, mode === 'batch' ? r.label : resourceLabel(task, mode), item);
+  // 分段条落到这一段资源的泳道（SegmentLaneModel.bars），整道条落到安排行自己的资源；无资源工序统一按
+  // SegmentLaneModel.laneGroup 归入 external / zero / unbound，不再按行号裂变泳道。
+  for (const fact of prepared.items) {
+    if (focus && !occupies(fact, fact.task, focus, prepared.range)) continue;
+    for (const item of SegmentLaneModel.bars(fact, mode, prepared.range, focus)) {
+      const task = item.task;
+      const r = item.seg ? item.seg[mode] : resource(task, mode);
+      const id = SegmentLaneModel.laneGroup(mode, {
+        batchId: task.batch_ref,
+        resourceRef: mode === 'batch' ? null : (r && r.ref),
+        external: task.source === 'external',
+        zero: item.point,
+      });
+      const label = mode === 'batch' ? task.batch_label : r ? r.label : specialLaneLabel(id, mode);
+      pushItem(id, label, item);
+    }
   }
-  for (const [id, group] of raw) {
+  for (const [id, group] of SegmentLaneModel.orderLaneGroups(raw, mode)) {
     groups.set(id, {
       id: group.id,
       label: group.label,
@@ -156,28 +179,18 @@ function groupPrepared(prepared, mode) {
       points: G.prepareTracks(group.items.filter(item => item.point)),
     });
   }
-  return { ...prepared, mode, groups };
+  return { ...prepared, mode, focus, groups };
 }
-function selectPrepared(prepared, query, operationRefs, focus) {
-  const needle = query.trim().toLocaleLowerCase(), groups = new Map(), tasks = [], taskOrder = new Map();
-  for (const fact of prepared.items) if (matches(fact, needle, operationRefs, focus)) {
+// 条已按资源焦点分好（groupPrepared），这里只按入选的工序（matches）留条。
+function selectPrepared(prepared, query, operationRefs) {
+  const needle = SegmentLaneModel.normalizeQuery(query), groups = new Map(), tasks = [], taskOrder = new Map();
+  for (const fact of prepared.items) if (matches(fact, needle, operationRefs, prepared.focus, prepared.range)) {
     taskOrder.set(fact.task.row_ref, tasks.length); tasks.push(fact.task);
   }
   for (const [id, group] of prepared.groups) {
+    const normal = group.normal.map(lane => lane.filter(item => taskOrder.has(item.task.row_ref)));
     let count = 0;
-    const normal = group.normal.map(lane => {
-      const kept = [];
-      for (const item of lane) {
-        if (!taskOrder.has(item.task.row_ref)) continue;
-        if (focus && item.seg && item.seg[focus.kind].ref !== focus.ref) continue;
-        const shownItem = focus && !item.seg && item.segments
-          ? { ...item, focusedSegments: item.segments.entries.filter(entry => entry.seg[focus.kind].ref === focus.ref).map(entry => entry.segIndex) }
-          : item;
-        kept.push(shownItem);
-        count++;
-      }
-      return kept;
-    });
+    for (const lane of normal) count += lane.length;
     const shownPoints = new Set();
     for (const item of group.points) {
       if (taskOrder.has(item.task.row_ref)) { shownPoints.add(item); count++; }
@@ -201,8 +214,8 @@ function groupRows(group, start, end, width) {
 // 一次选中解析成 pick = { baseline, owner, segIndex }：候选条按安排行，原安排叠层按工序（每道工序至多一条原安排行，可展开为多段实占）。
 function picks(pick, item, baseline) {
   return !!pick && pick.baseline === baseline && (baseline ? item.comparison.operation_ref : item.task.row_ref) === pick.owner
-    && SegmentLaneModel.segmentPicked(pick.segIndex, item.segIndex);
+    && SegmentLaneModel.barPicked(pick.segIndex, item);
 }
-const RunCandidateModel = { timeLabel, number, signedChange, visibleRows, matching, prepare, groupPrepared, selectPrepared, groupRows, picks, title, laneLabel, pieceLabel, operationSearchTerms, sideSearchTerms, quantityLabel, resourceLabel, segmentResourceLabel, resourceMatches, kindLabels, executionLabels, executionValue, executionField };
-export { RunCandidateModel, timeLabel, number, signedChange, visibleRows, matching, prepare, groupPrepared, selectPrepared, groupRows, picks, title, laneLabel, pieceLabel, operationSearchTerms, sideSearchTerms, quantityLabel, resourceLabel, segmentResourceLabel, resourceMatches, kindLabels, executionLabels, executionValue, executionField };
+const RunCandidateModel = { timeLabel, number, signedChange, visibleRows, matchesQuery, matching, prepare, groupPrepared, selectPrepared, groupRows, picks, title, laneLabel, specialLaneLabel, pieceLabel, operationSearchTerms, sideSearchTerms, quantityLabel, resourceLabel, segmentResourceLabel, resourceMatches, occupies, hasWindowBar, kindLabels, executionLabels, executionValue, executionField };
+export { RunCandidateModel, timeLabel, number, signedChange, visibleRows, matchesQuery, matching, prepare, groupPrepared, selectPrepared, groupRows, picks, title, laneLabel, specialLaneLabel, pieceLabel, operationSearchTerms, sideSearchTerms, quantityLabel, resourceLabel, segmentResourceLabel, resourceMatches, occupies, hasWindowBar, kindLabels, executionLabels, executionValue, executionField };
 export default RunCandidateModel;

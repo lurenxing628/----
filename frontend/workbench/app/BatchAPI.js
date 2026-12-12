@@ -31,9 +31,18 @@ const APSBatchAPI = {
   exportPreview(selection, scope, refs, signal) { return api.preview(root + '/export-preview', { selection, scope, ...(selection === 'selected' ? { refs } : {}) }, signal); },
   downloadTemplate(signal) { return api.download(root + '/template', {}, signal, xlsx); },
   downloadExport(exportRef, signal) { return api.download(root + '/export', { export_ref: exportRef }, signal, xlsx); },
+  pin(ref, pinned, requestKey) {
+    return api.execute(entity(ref) + '/pin', { request_key: requestKey, input: { pinned: Boolean(pinned) } });
+  },
+  pinActions(batchRefs, signal) {
+    if (!Array.isArray(batchRefs) || batchRefs.length > 100 || !batchRefs.every(ref48)) {
+      throw failure('批次编号无效，请刷新页面后重试。');
+    }
+    return api.preview(root + '/pin-actions', { batch_refs: batchRefs }, signal);
+  },
   preview(action, ref, input, scope, snapshot, signal) {
     if (action === 'bulk') return api.preview(root + '/bulk-preview', { input, scope, snapshot_ref: snapshot }, signal);
-    if (['sync', 'split'].includes(action)) return api.preview(entity(ref) + '/' + action + '-preview', { input, snapshot_ref: snapshot }, signal);
+    if (['sync', 'split', 'unsplit'].includes(action)) return api.preview(entity(ref) + '/' + action + '-preview', { input, snapshot_ref: snapshot }, signal);
     throw failure('批次预检操作不正确。');
   },
   async command(kind, action, ref, body) {
@@ -44,7 +53,7 @@ const APSBatchAPI = {
       path = root + '/create';
     } else if (['bulk_confirm', 'import_confirm'].includes(action)) {
       path = root + (action === 'bulk_confirm' ? '/bulk-confirm' : '/import-confirm');
-    } else path = entity(ref) + '/' + (['sync_confirm', 'split_confirm'].includes(action) ? action.replace('_', '-') : action);
+    } else path = entity(ref) + '/' + (action.endsWith('_confirm') ? action.replace('_', '-') : action);
     return api.execute(path, body);
   }
 };

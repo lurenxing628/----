@@ -30,7 +30,6 @@
 .rd-workspace .rd-process-line{stroke-width:2.5}
 .rd-workspace .rd-process-line[data-sampled=true]{stroke-dasharray:5 4}
 .rd-workspace .rd-process-guide{stroke:var(--ui-info-muted);stroke-width:1;opacity:.5}
-.rd-workspace .rd-process-attempt-point{fill:var(--ui-info-muted);opacity:.5}
 .rd-workspace .rd-process-chart-legend{line-height:var(--wb-line-relaxed)}
 .rd-workspace .rd-process-chart-legend>span:before{display:none}
 .rd-workspace .rd-process-chart-legend>span:first-child:before{display:inline-block;width:18px;height:3px;background:var(--ui-primary);border:0;border-radius:1px}

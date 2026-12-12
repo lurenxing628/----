@@ -29,11 +29,11 @@ function processText(item) {
   if (!item || item.status === 'unavailable') return { lead: '工艺阶段暂无数据', pending: '', lines: [] };
   if (item.status === 'zero') return { lead: '暂无零件', pending: '', lines: [] };
   const counts = item.counts;
-  return { lead: '已确认 ' + counts.ready + ' / ' + counts.total + ' 项',
+  return { lead: '已就绪 ' + counts.ready + ' / ' + counts.total + ' 项',
     pending: [['route', '待路线'], ['source', '待归属'], ['hours', '待工时']]
       .filter(([key]) => counts[key] > 0).map(([key, label]) => label + ' ' + counts[key]).join(' · '), lines: [
-    '待路线 ' + counts.route + ' / 待归属 ' + counts.source + ' / 待工时 ' + counts.hours,
-    '已确认：路线 ' + counts.route_confirmed + ' / 归属 ' + counts.source_confirmed + ' / 工时 ' + counts.hours_confirmed] };
+    '待补：路线 ' + counts.route + ' / 归属 ' + counts.source + ' / 工时 ' + counts.hours,
+    '已齐：路线 ' + counts.route_confirmed + ' / 归属 ' + counts.source_confirmed + ' / 工时 ' + counts.hours_confirmed] };
 }
 function itemLines(items, key) {
   if (!items || key === 'process' || key === 'material' || key === 'calendar') return [];
@@ -151,8 +151,8 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
       <CalendarSummary value={calendar} loading={summary.loading} error={readError} node={node} disabled={disabled} onNode={onNode} />
     </div></div>
     <div className="rail-foot"><div className="hb-r-top">
-      {(process.lines.length > 0 || calendar) && <details className="rail-details"><summary>确认记录与日历规则</summary><div className="rail-detail-content">
-        {process.lines.length > 0 && <div><strong>工艺确认记录</strong>{process.lines.map(line => <p key={line}>{line}</p>)}</div>}
+      {(process.lines.length > 0 || calendar) && <details className="rail-details"><summary>工艺资料进度与日历规则</summary><div className="rail-detail-content">
+        {process.lines.length > 0 && <div><strong>工艺资料进度</strong>{process.lines.map(line => <p key={line}>{line}</p>)}</div>}
         {calendar && <div><strong>工作日历规则</strong><p>{calendar.basis}</p><p>工厂日期 {calendar.factory_today} · 按班次起始日统计</p>
           <p>折算标准工时按许可时段乘以效率计算。普通件和急件可共用同一时段，两项不能相加。</p>
           <p>假期录入默认效率：{calendar.holiday_default_efficiency.status === 'known' ? amount(calendar.holiday_default_efficiency.value * 100) + '%' : labels[calendar.holiday_default_efficiency.status]}。{calendar.holiday_default_efficiency.basis}</p></div>}

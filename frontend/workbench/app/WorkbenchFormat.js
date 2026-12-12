@@ -1,4 +1,5 @@
 const unknown = '未知';
+const notApplicable = '不适用';
 const empty = value => value === null || value === undefined || value === '';
 const pad = value => String(value).padStart(2, '0');
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -103,9 +104,9 @@ function instant(value, { seconds = false } = {}) {
 function numberOptions(options, kind) {
   const source = options === undefined ? {} : typeof options === 'number' ? { digits: options } : options;
   if (source === null || typeof source !== 'object') return invalid(kind);
-  const { digits = 1, trim = false, exact = false } = source;
-  if (!Number.isInteger(digits) || digits < 0 || digits > 20 || typeof trim !== 'boolean' || typeof exact !== 'boolean') return invalid(kind);
-  return { digits, trim, exact };
+  const { digits = 1, trim = false } = source;
+  if (!Number.isInteger(digits) || digits < 0 || digits > 20 || typeof trim !== 'boolean') return invalid(kind);
+  return { source, digits, trim };
 }
 
 function signedZero(value, digits) {
@@ -114,8 +115,8 @@ function signedZero(value, digits) {
 }
 
 const formatters = new Map();
-function formatNumber(value, { digits, trim, exact }, percent = false) {
-  if (exact && !percent) return String(value === 0 ? 0 : value);
+function formatNumber(value, { digits, trim, exact = false }, percent = false) {
+  if (exact) return String(value === 0 ? 0 : value);
   const key = (percent ? 'percent:' : 'number:') + digits + ':' + trim;
   let formatter = formatters.get(key);
   if (!formatter) {
@@ -127,9 +128,11 @@ function formatNumber(value, { digits, trim, exact }, percent = false) {
 
 function number(value, options) {
   if (empty(value)) return unknown;
-  const parsed = numberOptions(options, '数值');
+  const { source, digits, trim } = numberOptions(options, '数值');
+  const { exact = false, magnitude } = source;
+  if (typeof exact !== 'boolean' || magnitude !== undefined) return invalid('数值');
   if (typeof value !== 'number' || !Number.isFinite(value)) return invalid('数值');
-  return formatNumber(value, parsed);
+  return formatNumber(value, { digits, trim, exact });
 }
 
 function integerText(value) {
@@ -142,16 +145,59 @@ function integerText(value) {
 
 function percent(ratio, options) {
   if (empty(ratio)) return unknown;
-  const parsed = numberOptions(options, '百分比');
+  const { source, digits, trim } = numberOptions(options, '百分比');
+  if (source.exact !== undefined || source.magnitude !== undefined) return invalid('百分比');
   if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return invalid('百分比');
-  return formatNumber(ratio, parsed, true);
+  return formatNumber(ratio, { digits, trim }, true);
 }
 
 function hours(value, options) {
   if (empty(value)) return unknown;
-  const parsed = numberOptions(options, '工时');
+  const { source, digits, trim } = numberOptions(options, '工时');
+  const { exact = false, magnitude = false } = source;
+  if (typeof exact !== 'boolean' || typeof magnitude !== 'boolean') return invalid('工时');
   if (typeof value !== 'number' || !Number.isFinite(value)) return invalid('工时');
-  return formatNumber(value, parsed) + HOURS_UNIT;
+  if (magnitude && !exact) {
+    const part = magnitudeParts(value, { digits, trim });
+    return (value < 0 ? '-' : '') + part.text + HOURS_UNIT;
+  }
+  return formatNumber(value, { digits, trim, exact }) + HOURS_UNIT;
+}
+
+// 非零量级与差值共用同一舍入判定：有限非零值按目标 digits 舍入为 0 时写“不到 <最小步长>”，避免真实变化显示成 0。
+function magnitudeParts(value, parsed) {
+  const abs = Math.abs(value);
+  if (value !== 0 && Number(abs.toFixed(parsed.digits)) === 0) {
+    const step = formatNumber(Math.pow(10, -parsed.digits), { digits: parsed.digits, trim: true });
+    return { tiny: true, step, text: '不到 ' + step };
+  }
+  return { tiny: false, text: formatNumber(abs, parsed) };
+}
+
+function magnitude(value, { digits = 1, trim = false } = {}) {
+  if (empty(value)) return unknown;
+  const parsed = numberOptions({ digits, trim }, '数值');
+  if (typeof value !== 'number' || !Number.isFinite(value)) return invalid('数值');
+  return magnitudeParts(value, parsed).text;
+}
+
+function directionalDelta(value, { digits = 2, trim = false, positive = '增加', negative = '减少', zero = '持平', unit = '' } = {}) {
+  if (empty(value)) return unknown;
+  const parsed = numberOptions({ digits, trim }, '差值');
+  if (typeof value !== 'number' || !Number.isFinite(value)) return invalid('差值');
+  if (value === 0) return zero;
+  const part = magnitudeParts(value, parsed);
+  return (value > 0 ? positive : negative) + (part.tiny ? '' : ' ') + part.text + unit;
+}
+
+function signedDelta(value, { digits = 2, trim = false, compact = false } = {}) {
+  if (empty(value)) return unknown;
+  const parsed = numberOptions({ digits, trim }, '差值');
+  if (typeof value !== 'number' || !Number.isFinite(value)) return invalid('差值');
+  if (value === 0) return '0';
+  const part = magnitudeParts(value, parsed);
+  if (compact && part.tiny) return (value > 0 ? '+' : '−') + '<' + part.step;
+  return (value > 0 ? '+' : '-') + part.text;
 }
 
 // 当前报工的一项（现场当前与已撤销报工、撤销确认、报表报工记录、校准当前报工、实际甘特色块共用）：用户没填
@@ -162,7 +208,8 @@ function currentReportValue(value, formatKnown = String) { return empty(value) ?
 // 数量、有效工时写原精度、不带单位，没有值写“未知”，其余一项（备注）原样，空串也原样。
 const REVISION_TIMES = new Set(['actual_start', 'actual_end']);
 const REVISION_NUMBERS = new Set(['completed_quantity', 'effective_processing_hours']);
-function reportRevisionValue(key, value) {
+function reportRevisionValue(key, value, { hoursApplicable }) {
+  if (key === 'effective_processing_hours' && hoursApplicable === false) return notApplicable;
   if (value === null) return unknown;
   if (REVISION_TIMES.has(key)) return dateTime(value, { seconds: true });
   if (REVISION_NUMBERS.has(key)) return number(value, { exact: true });
@@ -173,6 +220,17 @@ function reportRevisionValue(key, value) {
 // 用“；”连接；核过没有缺项写“无”。
 function issueText(messages) { return messages.length ? messages.join('；') : '无'; }
 
-const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, currentReportValue, reportRevisionValue, issueText });
-export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, currentReportValue, reportRevisionValue, issueText, WorkbenchFormat };
+// 资源展示统一为“编码 · 名称”，按完整编码前缀去重，避免 M1 误吞 M10。
+function resourceLabel(code, label) {
+  if (empty(code)) return empty(label) ? unknown : label;
+  if (empty(label) || label === code) return code;
+  if (label.startsWith(code)) {
+    const match = /^(?:\s*·\s*|\s+)(\S[\s\S]*)$/.exec(label.slice(code.length));
+    if (match) return code + ' · ' + match[1];
+  }
+  return code + ' · ' + label;
+}
+
+const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel });
+export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel, WorkbenchFormat };
 export default WorkbenchFormat;

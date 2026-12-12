@@ -59,7 +59,7 @@ function useCommands(onReceipt, currentTargetKey) {
     }
     // 回执已确立，命令忙态与去重已先结算；父回调直接执行。
     if (live.current && (intent.action === 'create' || activeKey.current === originKey)) {
-      callback.current(receipt);
+      callback.current(receipt, intent);
     }
     return true;
   }

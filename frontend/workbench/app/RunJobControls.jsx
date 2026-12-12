@@ -6,6 +6,7 @@ import RunPresentation from './RunPresentation.js';
 import RunGenerationContract from './RunGenerationContract.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
+import { Reasons } from './PreflightControls.jsx';
 
 function Progress({ run }) {
   const [now, setNow] = React.useState(Date.now);
@@ -40,20 +41,14 @@ function RunOptions({ value, timeBudget = value.time_budget_seconds }) {
 }
 function Scope({ preview, effective, operationCount, timeBudget }) {
   const value = preview.normalized_input;
-  return <dl className="rj-scope"><div><dt>本次范围</dt><dd>{value.batch_refs.length} 批{operationCount !== undefined && ' · ' + operationCount + ' 道工序'}</dd></div>
+  const hasTriplet = Array.isArray(preview.chassis_batch_refs) && Array.isArray(preview.selected_batch_refs);
+  return <dl className="rj-scope"><div><dt>本次范围</dt><dd>{value.batch_refs.length} 批{operationCount !== undefined && ' · ' + operationCount + ' 道工序'}{hasTriplet && '（在用计划自动带入 ' + preview.chassis_batch_refs.length + ' 批 · 新增手选 ' + preview.selected_batch_refs.length + ' 批）'}</dd></div>
     <div><dt>排产日期</dt><dd>{value.start_date} 至 {value.end_date}</dd></div>
     <div><dt>物料齐套规则</dt><dd>{WorkbenchTerms.material_strategy(value.material_strategy, value.ready_check)}</dd></div><div><dt>齐套检查</dt><dd>{value.ready_check ? '开启' : '关闭'}</dd></div>
     <div><dt>缺资源工序</dt><dd>{WorkbenchTerms.missing_resource_policies[value.missing_resource_policy]}</dd></div>
     <div><dt>不重排时段</dt><dd data-hold-window>{holdText(value, effective)}</dd></div>
     <div><dt>已有报工</dt><dd>{WorkbenchTerms.completed_policies[value.completed_policy]}</dd></div>
     {preview.run_options && <RunOptions value={preview.run_options} timeBudget={timeBudget} />}</dl>;
-}
-function Reasons({ rows }) {
-  const groups = new Map();
-  rows.forEach(row => { const id = row.code + '\n' + row.message, group = groups.get(id); if (group) group.count += 1; else groups.set(id, { ...row, count: 1 }); });
-  return <div className="rj-notice" role="status">{Array.from(groups.values()).slice(0, 20).map((row, index) => <div key={index}>
-    {row.message}{row.count > 1 ? '（' + row.count + ' 项）' : ''}
-  </div>)}{groups.size > 20 && <div>另有 {groups.size - 20} 类原因，请返回排产检查核对。</div>}</div>;
 }
 function BatchNames({ rows }) {
   const [page, setPage] = React.useState(1), pages = Math.max(1, Math.ceil(rows.length / 20));
@@ -112,7 +107,8 @@ function Budget({ value, disabled, hasPreview, unconfirmed, onChange, onEditing 
     {error && <span role="alert">{error}</span>}</div>;
 }
 function Confirmation({ preview, preflight, effective, batches, operationCount, timeBudget, onBudgetChange, onEditingBudget, guardOwner, busy, submitting, unconfirmed, error, onConfirm, onReplay, onClose, onRetry }) {
-  const [page, setPage] = React.useState(1), [editingBudget, setEditingBudget] = React.useState(false), values = preflight.normalized_input.batch_refs, pages = Math.max(1, Math.ceil(values.length / 20));
+  const [page, setPage] = React.useState(1), [editingBudget, setEditingBudget] = React.useState(false), values = preflight.effective_batch_refs, pages = Math.max(1, Math.ceil(values.length / 20));
+  const currentPage = Math.min(page, pages);
   const labels = new Map(batches.map(row => [row.batch_ref, row])), warnings = preview ? preview.warnings : preflight.warnings;
   const updateEditing = next => { setEditingBudget(next); onEditingBudget(next); };
   return <Modal title="确认本次候选排产" icon="play" onClose={onClose} guardOwner={guardOwner} locked={submitting} footer={<>
@@ -126,10 +122,10 @@ function Confirmation({ preview, preflight, effective, batches, operationCount, 
       <WorkbenchError error={error} />
       {unconfirmed && !busy && <Button icon="refresh-cw" className="btn primary" onClick={onReplay}>重试核对上次结果</Button>}
       <p className="rj-muted">计算完成后可比较候选方案，再选择是否采用为正式计划。</p>
-      <h3>本次选中的批次</h3><ol className="rj-confirm-batches" start={(page - 1) * 20 + 1}>
-        {values.slice((page - 1) * 20, page * 20).map(value => <li key={value}>{labels.get(value).batch_id}</li>)}</ol>
-      {values.length > 20 && <Pager page={page} pages={pages} total={values.length} size={20} unit="批" label="批次" onPage={setPage} />}
-      {!!warnings.length && <Reasons rows={warnings} />}</div>
+      <h3>本次排产批次</h3><ol className="rj-confirm-batches" start={(currentPage - 1) * 20 + 1}>
+        {values.slice((currentPage - 1) * 20, currentPage * 20).map(value => <li key={value}>{labels.get(value).batch_id}</li>)}</ol>
+      {values.length > 20 && <Pager page={currentPage} pages={pages} total={values.length} size={20} unit="批" label="批次" onPage={setPage} />}
+      {!!warnings.length && <Reasons key={'confirm-reasons-' + (preview ? preview.input_ref : preflight.input_ref)} rows={warnings} data={preflight} className="rj-notice" />}</div>
   </Modal>;
 }
 function Record({ run, paused, retryPaused, checking, verified, actions, navigation, onNavigate }) {
@@ -153,6 +149,6 @@ function Record({ run, paused, retryPaused, checking, verified, actions, navigat
     </p>
   </section>;
 }
-const RunJobControls = { Button, Confirmation, Scope, Reasons, Record };
-export { RunJobControls, Button, Confirmation, Scope, Reasons, Record };
+const RunJobControls = { Button, Confirmation, Scope, Record };
+export { RunJobControls, Button, Confirmation, Scope, Record };
 export default RunJobControls;

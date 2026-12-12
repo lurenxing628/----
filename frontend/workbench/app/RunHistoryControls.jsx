@@ -41,15 +41,15 @@ function Filters({ value, busy, onApply }) {
 function Status({ run }) {
   const tone = ['partial', 'interrupted'].includes(run.state) ? 'rh-warning' : run.state === 'failed' ? 'rh-danger' : run.state === 'complete' ? 'rh-success' : '';
   return <div><strong className={'rh-state ' + tone}>{WorkbenchTerms.run_status(run.state)}</strong>
-    <small>{{ queued: '尚未开始计算', running: '排产尚未结束', complete: '计算结束，约束未核验',
-      partial: '保留部分结果，须查看候选', failed: '未保存可用候选', interrupted: '排产中断，未自动重跑' }[run.state]}</small>
+    <small>{{ queued: '尚未开始计算', running: '排产尚未结束', complete: '候选已通过发布复核，采用前还需核对现场',
+      partial: '已保存部分结果，能否采用请看候选的采用前核对', failed: '未保存可用候选', interrupted: '排产中断，未自动重跑' }[run.state]}</small>
     {run.error && <small className="rh-danger">{run.error.message}</small>}</div>;
 }
 function ScopeSummary({ value }) {
   const options = value.run_options;
   return <div><span>{value.start_date} 至 {value.end_date}</span>
     <small>物料齐套规则：{WorkbenchTerms.material_strategy(value.material_strategy, value.ready_check)}</small>
-    <small>选批 {number(value.batch_count)} 批 · 齐套{value.ready_check ? '开启' : '关闭'}</small>
+    <small>排产范围 {number(value.batch_count)} 批 · 齐套{value.ready_check ? '开启' : '关闭'}</small>
     <small>主目标：{RunGenerationContract.objectiveLabel(options.primary_objective)}</small>
     <small>同时探索：{options.target_objectives.map(RunGenerationContract.objectiveLabel).join(' · ')}</small>
     <small>总计算预算：{number(options.time_budget_seconds)} 秒 · {WorkbenchTerms.condition_value('algo_mode', options.algo_mode)}</small>
@@ -57,8 +57,9 @@ function ScopeSummary({ value }) {
       <small data-hold-window>不重排时段：{WorkbenchTerms.hold_window(value.hold_window)}</small>
       <small>图分析：{WorkbenchTerms.condition_value('graph_analysis_mode', options.graph_analysis_mode)}</small></details></div>;
 }
-function Table({ runs, onOpen }) {
-  return <div className="rh-table wb-table-frame" data-sticky-head data-sticky-actions tabIndex={0} aria-label="排产记录表格滚动区域"><table className="wb-table" aria-label="排产记录"><caption className="wb-visually-hidden">排产记录</caption>
+// busy：重读期间照画上一次读回的列表（标 aria-busy），「查看」锁住，只在当前读取落定后可用。
+function Table({ runs, busy, onOpen }) {
+  return <div className="rh-table wb-table-frame" data-sticky-head data-sticky-actions data-wb-scroll-key="run-history-table" tabIndex={0} aria-label="排产记录表格滚动区域" aria-busy={busy || undefined}><table className="wb-table" aria-label="排产记录"><caption className="wb-visually-hidden">排产记录</caption>
     <colgroup>{['submitted', 'state', 'scope', 'times', 'candidates', 'tasks', 'actions'].map(key => <col key={key} className={'rh-col-' + key} />)}</colgroup>
     <thead><tr><th scope="col" className="wb-col-key">提交时间</th><th scope="col">排产状态</th><th scope="col">排产范围</th><th scope="col">开始 / 结束时间</th><th scope="col" className="rh-num">候选数</th><th scope="col" className="rh-num">安排数</th><th scope="col" className="wb-col-actions">操作</th></tr></thead>
     <tbody>{runs.map(run => <tr key={run.run_ref} data-run-ref={run.run_ref} data-run-state={run.state}>
@@ -67,7 +68,7 @@ function Table({ runs, onOpen }) {
         <small>{run.finished_at === null ? '尚未结束' : timeLabel(run.finished_at)}</small></td>
       <td className={'rh-num' + (run.counts_final && run.candidate_count > 0 ? ' rh-accent' : '')}>{number(run.candidate_count)}{!run.counts_final && <small>非最终</small>}</td>
       <td className="rh-num">{number(run.task_count)}{!run.counts_final && <small>非最终</small>}</td>
-      <td className="wb-col-actions"><Button icon="arrow-right" aria-label={'查看 ' + timeLabel(run.accepted_at) + ' 提交的排产记录'} onClick={() => onOpen(run)} /></td>
+      <td className="wb-col-actions"><Button icon="arrow-right" aria-label={'查看 ' + timeLabel(run.accepted_at) + ' 提交的排产记录'} disabled={busy} onClick={() => onOpen(run)} /></td>
     </tr>)}</tbody></table></div>;
 }
 function Pager({ page, busy, onChange }) {

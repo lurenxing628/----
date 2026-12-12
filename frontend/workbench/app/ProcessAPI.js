@@ -42,6 +42,8 @@ const APSProcessAPI = {
     return base.query(facetPath(kind, request, true), { ...query, scope: JSON.stringify(scope) }, signal);
   },
   bulkPreview(body, signal) { return base.preview('process/parts/bulk-preview', body, signal); },
+  reassignSupplierPreview(body, signal) { return base.preview('process/parts/reassign-supplier-preview', body, signal); },
+  matchOpTypesPreview(body, signal) { return base.preview('process/parts/match-op-types-preview', body, signal); },
   filePreview(kind, mode, body, signal) {
     if (!['import', 'export'].includes(mode)) throw failure('工艺文件操作不正确。');
     return base.preview(filePath(kind, mode === 'import' ? 'preview' : 'export-preview'), body, signal);
@@ -69,6 +71,10 @@ const APSProcessAPI = {
     if (kind === 'process' && action === 'create' && ref === null) return base.execute('process/parts/create', body);
     if (kind === 'process_bulk' && action === 'confirm' && token32(ref))
       return base.execute('process/parts/bulk-confirm', body);
+    if (kind === 'process_bulk' && action === 'reassign_supplier' && token32(ref))
+      return base.execute('process/parts/reassign-supplier-confirm', body);
+    if (kind === 'process_bulk' && action === 'match_op_types' && token32(ref))
+      return base.execute('process/parts/match-op-types-confirm', body);
     if (['process_route_import', 'process_hours_import'].includes(kind) && action === 'confirm' && token32(ref))
       return base.execute(filePath(kind === 'process_route_import' ? 'route' : 'hours', 'confirm'), body);
     part('part', ref);

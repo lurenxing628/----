@@ -32,14 +32,16 @@ function Pattern({ value, defaultPeriods, onChange, disabled, error, onValidatio
       resize(length);
     } catch (failure) { onValidationError(failure); }
   }
+  // 工作日改休息时记下这一天的工作时段草稿，用户明确清空的 [] 也照记，切回工作原样带回；
+  // 还没有工作草稿的一天（原本休息或刚生成未选）第一次切工作才带默认时段。工作日空时段由保存校验指在这一天。
   function rowChange(index, key, next) {
     const rows = value.pattern.slice(), row = { ...rows[index] }; rows[index] = row; row[key] = next;
     if (key === 'is_rest' && next === true) {
-      if (row.periods.length) priorPeriods.current[index] = row.periods;
+      if (value.pattern[index].is_rest === false) priorPeriods.current[index] = row.periods;
       row.periods = [];
     }
-    if (key === 'is_rest' && next === false && !row.periods.length) {
-      row.periods = priorPeriods.current[index] || defaultPeriods;
+    if (key === 'is_rest' && next === false) {
+      row.periods = index in priorPeriods.current ? priorPeriods.current[index] : defaultPeriods;
     }
     onChange('pattern', rows);
   }
@@ -50,7 +52,7 @@ function Pattern({ value, defaultPeriods, onChange, disabled, error, onValidatio
       <p>将移除第 {trim + 1} 至第 {value.pattern.length} 天，共 {value.pattern.length - trim} 天。其余日期保持原值。</p>
       <div className="rowact"><Button disabled={disabled} onClick={() => { onChange('cycle_days', String(value.pattern.length)); setTrim(null); }}>保留原周期</Button>
         <Button icon="minus" disabled={disabled} onClick={() => { resize(trim); setTrim(null); }}>确认移除末尾 {value.pattern.length - trim} 天</Button></div></div>}
-    {!value.pattern.length ? <EmptyState kind="empty" title="尚未登记逐日规则" hint="填写轮换天数后，生成并核对每一天的工作安排。" /> : <div className="wb-table-frame rc-pattern-scroll" data-sticky-head data-sticky-actions><table className="tbl wb-table rc-pattern-table"><caption className="wb-visually-hidden">班次档逐日轮换规则</caption><thead><tr>
+    {!value.pattern.length ? <EmptyState kind="empty" title="尚未登记逐日规则" hint="填写轮换天数后，生成并核对每一天的工作安排。" /> : <div className="wb-table-frame rc-pattern-scroll" data-sticky-head><table className="tbl wb-table rc-pattern-table"><caption className="wb-visually-hidden">班次档逐日轮换规则</caption><thead><tr>
       <th scope="col" className="wb-col-key">轮换日</th><th scope="col">工作 / 休息</th><th scope="col">开始</th><th scope="col">结束</th><th scope="col">跨夜</th></tr></thead><tbody>
       {value.pattern.map((row, index) => <tr key={index}>
         <td className="wb-col-key">第 {index + 1} 天</td><td className="field"><FieldCell path={dayPath(index)} error={error}><select aria-label={'第 ' + (index + 1) + ' 天工作安排'} value={row.is_rest === null ? '' : row.is_rest ? 'rest' : 'work'} disabled={disabled || trim !== null}
@@ -65,16 +67,15 @@ function Facts({ kind, entity }) {
   return <section className="rc-facts"><div className="rc-section-head"><b>{entity.business_code} · {entity.label}</b><span>{entity.status === 'active' ? '启用' : '停用'}</span></div>
     <p>已关联{kind === 'machine_group' ? '设备' : '人员'}：{M.memberCount(kind, entity)}</p>
     {kind === 'shift_profile' && <><p>周期起始日期：{WorkbenchFormat.date(entity.fields.anchor_date)} · 轮换天数：{entity.fields.cycle_days}</p>
-      <div className="wb-table-frame rc-pattern-scroll" data-sticky-head data-sticky-actions><table className="tbl wb-table"><caption className="wb-visually-hidden">班次档现有逐日轮换规则</caption><thead><tr><th scope="col" className="wb-col-key">轮换日</th><th scope="col">工作 / 休息</th><th scope="col">开始</th><th scope="col">结束</th></tr></thead><tbody>
+      <div className="wb-table-frame rc-pattern-scroll" data-sticky-head><table className="tbl wb-table"><caption className="wb-visually-hidden">班次档现有逐日轮换规则</caption><thead><tr><th scope="col" className="wb-col-key">轮换日</th><th scope="col">工作 / 休息</th><th scope="col">开始</th><th scope="col">结束</th></tr></thead><tbody>
         {entity.fields.pattern.map(row => <tr key={row.day_offset}><td className="wb-col-key">第 {row.day_offset + 1} 天</td><td>{row.is_rest ? '休息' : '工作'}</td><td colSpan={2}>{APSWorkPeriods.describe(row.periods)}</td></tr>)}</tbody></table></div></>}
     <p className="rc-wrap">备注：{entity.fields.remark || '未填写'}</p></section>;
 }
 // base：草稿所依据的那条记录（新增时为 null），由目录维护窗按当前读取给出。
-function ResourceCatalogEditor({ kind, editor, base, disabled, error, onChange, onValidationError, onAcknowledge }) {
+function ResourceCatalogEditor({ kind, editor, base, disabled, error, onChange, onValidationError }) {
   const { draft: value, action } = editor;
-  // Deleting takes the same checkbox confirmation as the other delete paths; the host turns an unchecked box into the confirm button's reason.
-  if (action === 'delete') return <><p>确认删除该{M.names[kind]}？系统会再次核对关联关系，已被使用的记录不能删除。</p><Facts kind={kind} entity={base} />
-    <label className="rm-check"><input type="checkbox" checked={!!editor.acknowledged} disabled={disabled} onChange={event => onAcknowledge(event.target.checked)} />我已核对要删除的资料及其关联关系</label></>;
+  // 单条删除只由宿主危险色的「确认删除」按钮确认。
+  if (action === 'delete') return <><p>确认删除该{M.names[kind]}？系统会再次核对关联关系，已被使用的记录不能删除。</p><Facts kind={kind} entity={base} /></>;
   const field = (name, label, options = {}) => <Field name={name} label={label} required={options.required} error={error} full={options.full}>
     {options.area ? <textarea value={value[name]} disabled={disabled} onChange={event => onChange(name, event.target.value)} /> :
       <input type={options.type || 'text'} value={value[name]} disabled={disabled} readOnly={options.readOnly} min={options.type === 'number' ? 1 : undefined}

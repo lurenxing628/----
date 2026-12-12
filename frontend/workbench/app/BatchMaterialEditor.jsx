@@ -1,4 +1,5 @@
 import React from './shared/runtime/react.js';
+import B from './BatchContract.js';
 import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
@@ -6,20 +7,20 @@ import { isEntityNotFound, subjectGuardDirty } from './shared/session/subject-li
 import { Button, Modal, ErrorBox, Field, FieldCell, Pager, Issues } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { Feedback } from './ResourceForms.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { failure, parseDecimalText, sameNumText, sameTrimText, sameMultiset } from './shared/contract/kit.js';
 
+// 需求量与已有到料按批次详情同一种写法（B.amount）放进输入框。
 const toRows = entity => entity.materials.requirements.map(row => ({ ...row,
-  required_quantity: row.required_quantity == null ? '' : String(row.required_quantity),
-  available_quantity: row.available_quantity == null ? '' : String(row.available_quantity),
-  keep_unbound_stage: row.operation_ref === null && !!row.stage_operation_label,
+  required_quantity: B.amount(row.required_quantity),
+  available_quantity: B.amount(row.available_quantity),
   unit_review_required: false,
   material_deleted: false,
   material_inactive: false }));
-// stage_operation_label 仅作显示诊断，不混入绑定语义：省略 operation_ref（keep_unbound_stage）表保留原绑定，显式 null 才解除。
-const stageBinding = row => row.keep_unbound_stage ? '__keep__' : (row.operation_ref || '');
-const effectiveStageKey = row => row.keep_unbound_stage ? '__keep__:' + (row.row_key || '') : (row.operation_ref || '');
-const materialStageKey = row => row.material_ref + '\0' + effectiveStageKey(row);
+// 用料工序：operation_ref 是本批的一道工序，为 null 是开工前用料；保存时每行都按当前选择提交。
+const stageBinding = row => row.operation_ref || '';
+const materialStageKey = row => row.material_ref + '\0' + stageBinding(row);
 function findDuplicateStageRows(rows) {
   const firstIndex = new Map(), duplicateIndexes = new Set(), duplicateRows = [];
   rows.forEach((row, index) => {
@@ -47,10 +48,12 @@ function sameMaterialRow(a, b) {
 // 批次读到就发布给持有者（兄弟窗下次打开拿到新票、新工序和新物料），物料核实也成功才可以采用；
 // 核实失败只让本窗不能采用、不能保存，不弃未决命令，也不把整个批次标成读取失败；新选物料 404 只把该行标成已删除。
 // 批次本身没读到时交给宿主的 onReadFailure（整批 404 由宿主退役批次，结论经 subjectRetired 传回）。
-function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, onCommitted, onClose }) {
+// settlement 是宿主对这次回执的写后读结算：重读进行中锁住全部关闭入口，读到后宿主关窗，读不到窗口留着给「刷新保存结果」。
+function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, onClose, settlement }) {
   const [base, setBase] = React.useState(() => basis.current);
   const entity = base.data;
   const baseRows = React.useMemo(() => toRows(entity), [entity]);
+  const baseByKey = React.useMemo(() => new Map(baseRows.map(row => [row.row_key, row])), [baseRows]);
   const [rows, setRows] = React.useState(baseRows);
   const [removed, setRemoved] = React.useState([]), [error, setError] = React.useState(null);
   // 最近一次核实结果：哪份批次读取上的新增物料状态（已删除 / 停用 / 计量单位）。
@@ -63,23 +66,18 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
   const locked = command.busy || command.refreshing || done || reread.loading, editLocked = locked || command.unconfirmed || !!review || subjectRetired || basis.loadFailed;
   const operationOptions = React.useMemo(() => entity.operations.filter(op => op.ref && !op.piece_id).map(op => <option key={op.ref} value={op.ref}>{op.sequence} · {op.label}</option>), [entity.operations]);
   const duplicateIndexes = React.useMemo(() => findDuplicateStageRows(rows).duplicateIndexes, [rows]);
-  const seen = React.useRef(null);
   const changed = React.useMemo(
     () => removed.length > 0 || rows.length !== baseRows.length || rows.some((row, index) => !sameMaterialRow(row, baseRows[index])),
     [rows, baseRows, removed]
   );
   // 本地检查的错误优先；否则是上次保存被拒的错误。改动任何一格都会把两者一起清掉，标红不会指错行。
   const shownError = error || command.error;
-  const owner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: subjectGuardDirty(subjectRetired, changed, { done, busy: command.busy || reread.loading, unconfirmed: command.unconfirmed }), message: '物料需求有尚未保存的修改或待核对提交。' });
+  const owner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: subjectGuardDirty(subjectRetired, changed, { done, busy: command.busy, unconfirmed: command.unconfirmed }), message: '物料需求有尚未保存的修改或待核对提交。' });
   const choices = useQuery(signal => APSBatchAPI.materialChoices(scope, signal), [scope]);
   const data = choices.result && choices.result.data;
   const selectedItem = data && selected ? data.entities.find(row => row.ref === selected) || null : null;
-  React.useEffect(() => {
-    if (!done || seen.current === command.result.receipt_ref) return;
-    seen.current = command.result.receipt_ref; onCommitted(command.result);
-  }, [done, command.result]);
   async function close(detail) {
-    if (command.busy || reread.loading) return;
+    if (command.busy || reread.loading || settlement.loading) return;
     if (!(detail && detail.guardConfirmed === true && detail.guardOwner === owner) && !await WorkbenchGuards.confirmLeave({ owner })) return;
     if (command.unconfirmed) command.abandon();
     onClose();
@@ -91,10 +89,12 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
   function add() {
     clearError();
     setRows(rows.concat({ row_key: null, material_ref: selectedItem.ref, business_code: selectedItem.business_code, label: selectedItem.label,
-      unit: selectedItem.fields.unit, required_quantity: '', available_quantity: '0', operation_ref: null, stage_operation_label: null, keep_unbound_stage: false, unit_review_required: false, material_deleted: false, material_inactive: false, issues: [], arrivals: [] }));
+      unit: selectedItem.fields.unit, required_quantity: '', available_quantity: '0', operation_ref: null, unit_review_required: false, material_deleted: false, material_inactive: false, issues: [], arrivals: [] }));
     setSelected('');
   }
   function patch(index, change) { if (editLocked) return; clearError(); setRows(old => old.map((row, i) => i === index ? { ...row, ...change } : row)); }
+  // 移除已有需求会连带删掉它的初始到料和分日到料：按开窗时的现值点名登记过到料的那些。
+  const removedSupplies = entity.materials.requirements.filter(row => removed.includes(row.row_key) && (row.available_quantity > 0 || row.arrivals.length > 0));
   const hasDeletedMaterial = rows.some(row => row.material_deleted);
   const hasInactiveMaterial = rows.some(row => row.material_inactive);
   const hasDuplicateConflict = duplicateIndexes.size > 0;
@@ -126,16 +126,21 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
           if (parsed === null) reject(at(key), '请填写有效的需求量和到料量，未到料请填 0。');
           return parsed;
         });
-        // 数量的取值范围由后端校验；这里只确认每次到料都填了日期和能解析的十进制数量。
-        const arrivals = row.arrivals.map((item, n) => {
-          const quantity = parseDecimalText(item.quantity);
-          if (!item.arrival_date) reject(at('arrivals.' + n + '.arrival_date'), '请填写每次到料日期和数量。');
-          if (quantity === null) reject(at('arrivals.' + n + '.quantity'), '请填写每次到料日期和数量。');
-          return { arrival_date: item.arrival_date, quantity };
-        });
-        const item = { row_key: row.row_key, material_ref: row.material_ref, unit: row.unit == null ? null : row.unit, required_quantity: values[0], available_quantity: values[1], arrivals };
-        if (!row.keep_unbound_stage) item.operation_ref = row.operation_ref;
-        return item;
+        const entry = {
+          row_key: row.row_key, material_ref: row.material_ref, unit: row.unit,
+          required_quantity: values[0], available_quantity: values[1], operation_ref: row.operation_ref,
+        };
+        const baseRow = row.row_key === null ? null : baseByKey.get(row.row_key);
+        if (baseRow === null || !sameArrivals(row.arrivals, baseRow.arrivals)) {
+          // 数量的取值范围由后端校验；这里只确认每次到料都填了日期和能解析的十进制数量。
+          entry.arrivals = row.arrivals.map((item, n) => {
+            const quantity = parseDecimalText(item.quantity);
+            if (!item.arrival_date) reject(at('arrivals.' + n + '.arrival_date'), '请填写每次到料日期和数量。');
+            if (quantity === null) reject(at('arrivals.' + n + '.quantity'), '请填写每次到料日期和数量。');
+            return { arrival_date: item.arrival_date, quantity };
+          });
+        }
+        return entry;
       });
       setError(null); await command.submit('batch', 'materials_update', entity.ref, entity.write_context, { rows: input, removed_keys: removed });
     } catch (e) { setError(e); }
@@ -168,7 +173,6 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     if (locked || !review) return;
     const freshEntity = review.read.data;
     const materialStates = review.materialStates;
-    const prevByKey = new Map(baseRows.map(row => [row.row_key, row]));
     const freshRows = toRows(freshEntity);
     const freshByKey = new Map(freshRows.map(row => [row.row_key, row]));
     const currentByKey = new Map(rows.filter(row => row.row_key).map(row => [row.row_key, row]));
@@ -176,7 +180,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     const validOpRefs = new Set(freshEntity.operations.filter(op => op.ref && !op.piece_id).map(op => op.ref));
     const conflicts = [];
     for (const key of removedSet) {
-      const prev = prevByKey.get(key), fresh = freshByKey.get(key);
+      const prev = baseByKey.get(key), fresh = freshByKey.get(key);
       const remoteEdited = !sameTrimText(fresh.unit, prev.unit)
         || !sameNumText(fresh.required_quantity, prev.required_quantity)
         || !sameAllocation(fresh, prev)
@@ -189,7 +193,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
       }
     }
     for (const [key, local] of currentByKey.entries()) {
-      const prev = prevByKey.get(key);
+      const prev = baseByKey.get(key);
       if (!freshByKey.has(key) && prev) {
         const localEdited = !sameNumText(local.required_quantity, prev.required_quantity)
           || !sameAllocation(local, prev)
@@ -198,7 +202,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
       }
     }
     const mergedExisting = freshRows.filter(row => !removedSet.has(row.row_key)).map(fresh => {
-      const local = currentByKey.get(fresh.row_key), prev = prevByKey.get(fresh.row_key);
+      const local = currentByKey.get(fresh.row_key), prev = baseByKey.get(fresh.row_key);
       if (!local || !prev) return fresh;
       const name = fresh.business_code || fresh.label || '未知物料';
       const unitChanged = !sameTrimText(fresh.unit, prev.unit);
@@ -226,17 +230,17 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
       }
       const localStage = stageBinding(local), prevStage = stageBinding(prev), freshStage = stageBinding(fresh);
       const stageLocalChanged = localStage !== prevStage, stageFreshChanged = freshStage !== prevStage;
-      let stagePatch = { operation_ref: fresh.operation_ref, keep_unbound_stage: fresh.keep_unbound_stage, stage_operation_label: fresh.stage_operation_label };
+      let operation_ref = fresh.operation_ref;
       if (stageLocalChanged && !stageFreshChanged) {
-        stagePatch = { operation_ref: local.operation_ref, keep_unbound_stage: local.keep_unbound_stage, stage_operation_label: fresh.stage_operation_label };
+        operation_ref = local.operation_ref;
       } else if (stageLocalChanged && stageFreshChanged && localStage !== freshStage) {
         conflicts.push(name + ' 使用工序');
       }
-      if (!stagePatch.keep_unbound_stage && stagePatch.operation_ref && !validOpRefs.has(stagePatch.operation_ref)) {
-        stagePatch = { ...stagePatch, operation_ref: null, keep_unbound_stage: false };
+      if (operation_ref && !validOpRefs.has(operation_ref)) {
+        operation_ref = null;
         conflicts.push(name + ' 所选使用工序在最新资料中已失效');
       }
-      return { ...fresh, required_quantity, available_quantity, ...stagePatch, arrivals, unit_review_required: unitChanged || Boolean(local.unit_review_required) };
+      return { ...fresh, required_quantity, available_quantity, operation_ref, arrivals, unit_review_required: unitChanged || Boolean(local.unit_review_required) };
     });
     const mergedNew = rows.filter(row => !row.row_key).map(row => {
       let nextRow = row;
@@ -254,9 +258,9 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
           conflicts.push(name + ' 计量单位已变更为「' + (state.unit || '未填写') + '」，请按新单位重新核对数量');
         }
       }
-      if (!nextRow.keep_unbound_stage && nextRow.operation_ref && !validOpRefs.has(nextRow.operation_ref)) {
+      if (nextRow.operation_ref && !validOpRefs.has(nextRow.operation_ref)) {
         conflicts.push(name + ' 所选使用工序在最新资料中已失效');
-        nextRow = { ...nextRow, operation_ref: null, keep_unbound_stage: false };
+        nextRow = { ...nextRow, operation_ref: null };
       }
       return nextRow;
     });
@@ -281,8 +285,8 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     }
     setError(notices.length ? failure(notices.join(' ')) : null);
   }
-  return <Modal title={'物料需求 · ' + entity.business_code} icon="box" onClose={close} guardOwner={owner} locked={command.busy || reread.loading}
-    footer={<><Button onClick={close} disabled={command.busy || reread.loading}>{done || subjectRetired ? '关闭' : '取消'}</Button>{!done && <Button form={form} type="submit" className="btn primary" disabled={saveBlocked} reason={saveBlockReason}>核对并保存需求</Button>}</>}>
+  return <Modal title={'物料需求 · ' + entity.business_code} icon="box" onClose={close} guardOwner={owner} locked={command.busy || reread.loading || settlement.loading}
+    footer={<><Button onClick={close} disabled={command.busy || reread.loading || settlement.loading}>{done || subjectRetired ? '关闭' : '取消'}</Button>{!done && <Button form={form} type="submit" className="btn primary" disabled={saveBlocked} reason={saveBlockReason}>核对并保存需求</Button>}</>}>
     <form id={form} className="modal-b form" onSubmit={save}>
       <p className="muted">当前批次数量：<strong>{entity.fields.quantity == null ? '未填写' : entity.fields.quantity}</strong>{entity.fields.quantity == null ? '' : ' 件'}</p>
       <p>已有到料量与下方逐次到料分别累计，请勿重复登记。选择使用工序后，前面的工序可按本次排产选项先开工；未选工序的物料必须在开工前齐套。</p>
@@ -294,6 +298,8 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
         onPage={page => setScope({ ...scope, page, snapshot_ref: choices.result.meta.snapshot_ref })} />}
       <div className="wb-table-frame"><table className="tbl wb-table" aria-label="维护批次物料需求"><thead><tr><th>物料</th><th>需求量</th><th>已有到料量</th><th>单位</th><th>操作</th></tr></thead><tbody>
         {rows.map((row, index) => { const at = key => 'rows.' + index + '.' + key;
+          const baseRow = row.row_key === null ? null : baseByKey.get(row.row_key);
+          const arrivalLimit = Math.max(200, baseRow ? baseRow.arrivals.length : 0);
           return <React.Fragment key={row.row_key || row.material_ref + index}><tr><td>{row.business_code} · {row.label}<Issues issues={row.issues} />
             {row.material_deleted && <div role="alert">该物料基础资料已删除，请点击「移除需求」后再保存。</div>}
             {row.material_inactive && <div role="alert">该物料基础资料已停用，无法新增需求，请点击「移除需求」后再保存。</div>}
@@ -304,9 +310,8 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
           {['required_quantity', 'available_quantity'].map((key, column) => <td key={key}><FieldCell path={at(key)} error={shownError}><input aria-label={row.business_code + (column ? '到料量' : '需求量')} inputMode="decimal" value={row[key]} disabled={editLocked}
             onChange={e => patch(index, { [key]: e.target.value })} /></FieldCell></td>)}
           <td>{row.unit || '未填写'}</td><td><Button disabled={editLocked} onClick={() => { clearError(); setRows(rows.filter((_, i) => i !== index)); if (row.row_key) setRemoved(removed.concat(row.row_key)); }}>移除需求</Button></td></tr><tr><td colSpan="5"><div className="fgrid">
-          <Field label={row.business_code + '使用工序'}><select aria-label={row.business_code + '使用工序'} value={row.keep_unbound_stage ? '__keep_stage__' : (row.operation_ref || '')} disabled={editLocked}
-            onChange={e => patch(index, e.target.value === '__keep_stage__' ? { operation_ref: null, keep_unbound_stage: true } : { operation_ref: e.target.value || null, keep_unbound_stage: false })}>
-            {row.stage_operation_label && <option value="__keep_stage__">{row.stage_operation_label}（当前绑定）</option>}
+          <Field label={row.business_code + '使用工序'}><select aria-label={row.business_code + '使用工序'} value={stageBinding(row)} disabled={editLocked}
+            onChange={e => patch(index, { operation_ref: e.target.value || null })}>
             <option value="">开工前用料</option>
             {operationOptions}</select></Field>
           <div><FieldCell path={at('arrivals')} error={shownError}><strong>分次到料（按填写日期可用）</strong></FieldCell>{row.arrivals.map((item, n) => <div className="toolbar" key={n}>
@@ -315,12 +320,14 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             <FieldCell path={at('arrivals.' + n + '.quantity')} error={shownError}><input inputMode="decimal" aria-label={row.business_code + '第' + (n + 1) + '次到料数量'} value={item.quantity} disabled={editLocked}
               onChange={e => patch(index, { arrivals: row.arrivals.map((a, j) => j === n ? { ...a, quantity: e.target.value } : a) })} /></FieldCell>
             <Button disabled={editLocked} onClick={() => patch(index, { arrivals: row.arrivals.filter((_, j) => j !== n) })}>移除到料</Button></div>)}
-            <Button disabled={editLocked || row.arrivals.length >= 200} onClick={() => patch(index, { arrivals: row.arrivals.concat({ arrival_date: '', quantity: '' }) })}>新增一次到料</Button></div>
+            <Button disabled={editLocked || row.arrivals.length >= arrivalLimit} onClick={() => patch(index, { arrivals: row.arrivals.concat({ arrival_date: '', quantity: '' }) })}>新增一次到料</Button></div>
         </div></td></tr></React.Fragment>; })}
       </tbody></table></div>
       {!rows.length && <p>当前没有物料需求。保存后保持未齐套；没有用料要求的批次可在基础信息中明确确认齐套。</p>}
-      {removed.length > 0 && <p role="status">本次将移除 {removed.length} 条已有需求，请核对后保存。</p>}
-      <ErrorBox error={error || choices.error} /><Feedback command={command} />
+      {removed.length > 0 && <p role="status">本次将移除 {removed.length} 条已有需求，请核对后保存。
+        {removedSupplies.length > 0 && <>其中{removedSupplies.map(row => '“' + row.business_code + ' · ' + row.label + '”').join('、')}已登记到料，移除后{removedSupplies.length > 1 ? '这些需求' : '这条需求'}的初始到料和分日到料会一并删除。</>}</p>}
+      <ErrorBox error={error || choices.error} /><Feedback command={command} settlement={settlement} />
+      {done && <SavedResult settlement={settlement} />}
       {!done && <Button onClick={reload} disabled={locked || subjectRetired}>{WorkbenchTerms.refresh_latest}</Button>}
       {review && <div role="status"><p>已读到最新资料。采用后会按项合并您已修改或新增的物料行，并刷新未改动项的最新资料。</p><Button disabled={locked} onClick={accept}>采用最新资料并保留编辑</Button></div>}
     </form>

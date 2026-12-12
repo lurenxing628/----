@@ -13,7 +13,7 @@ html[data-theme="dark"] .gb { --gb-subline: rgb(51 65 85 / .42); --gb-today-wash
 
 .gb-main { letter-spacing: 0; }
 .gb-main *, .gb-main *::before, .gb-main *::after { letter-spacing: 0; }
-.gb-main .wb-control, .gb-main .wb-action { border-radius: var(--wb-gantt-radius-control) !important; }
+.gb-main .wb-action { border-radius: var(--wb-gantt-radius-control) !important; }
 .gb-main [data-status="normal"] { --gb-fill: var(--wb-gantt-normal-fill); --gb-edge: var(--wb-gantt-normal-edge); --gb-ink: var(--wb-gantt-normal-ink); --gb-progress: var(--wb-gantt-normal-progress); }
 .gb-main [data-status="primary"] { --gb-fill: var(--wb-gantt-primary-fill); --gb-edge: var(--wb-gantt-primary-edge); --gb-ink: var(--wb-gantt-primary-ink); --gb-progress: var(--wb-gantt-primary-progress); }
 .gb-main [data-status="urgent"] { --gb-fill: var(--wb-gantt-urgent-fill); --gb-edge: var(--wb-gantt-urgent-edge); --gb-ink: var(--wb-gantt-urgent-ink); --gb-progress: var(--wb-gantt-urgent-progress); }

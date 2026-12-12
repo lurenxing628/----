@@ -1,13 +1,13 @@
 import React from './shared/runtime/react.js';
-import { ControlButton } from './shared/ui/Button.jsx';
 import { MetricStrip, Metric } from './shared/ui/Metric.jsx';
 import { SMIcon } from './shared/ui/icons.jsx';
-import { SMStatus, SMUnavailable, SMExport } from './shell/SystemManagementScreen.jsx';
+import { SMStatus, SMUnavailable } from './shell/SystemManagementScreen.jsx';
 import { inspectEnvironment } from './shared/runtime/environment.js';
 import APSWorkbenchTheme from './shared/runtime/theme.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
 import SystemMaintenanceWorkspace from './SystemMaintenanceWorkspace.jsx';
+import { Button } from './SystemMaintenanceControls.jsx';
 import WorkbenchDensity from './WorkbenchDensity.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
@@ -18,12 +18,15 @@ import { useQuery } from './shared/session/query.js';
 
 const READ_FAILED = '本机状态读取失败，请重试。', EXPORT_FAILED = '页面诊断导出失败，请重试。';
 
-function SystemLive({ boot, theme, initialContext }) {
+function SystemLive({ boot, theme, initialContext, onNavigate }) {
   const [revision, refresh] = React.useReducer(value => value + 1, 0);
   const [start] = React.useState(() => SystemMaintenanceAPI.pageContext(initialContext));
   const [tab, setTab] = React.useState(start.tab);
   // 页面诊断导出的结果：{ text } 是已开始下载的提示，{ error } 是导出失败的原错误对象，上屏文案由 WorkbenchError 判定。
   const [notice, setNotice] = React.useState(null), [pageSize, setPageSize] = React.useState(start.page_size);
+  // 侧栏记住所在页签、每页条数与各清单的浏览位置：用户切页签、改每页条数时解除当前条目的侧栏锁。
+  const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
+  const changePageSize = size => { unlockSidebar(); setPageSize(size); };
   const [density, setDensity] = React.useState(() => WorkbenchDensity.get());
   React.useEffect(() => WorkbenchDensity.subscribe(setDensity), []);
   const compact = density.density === 'compact', setCompact = value => WorkbenchDensity.set(value ? 'compact' : 'comfortable');
@@ -44,7 +47,10 @@ function SystemLive({ boot, theme, initialContext }) {
   WorkbenchPageContext.useSnapshot({ tab, page_size: pageSize, records: recordContexts }, read.result !== null);
   const tabs = [['overview', '概况'], ['backups', '备份恢复'], ['logs', '运行日志'], ['config', '配置']];
   const onTab = async next => {
-    if (next !== tab && !await WorkbenchGuards.confirmLeave()) return;
+    if (next !== tab) {
+      if (!await WorkbenchGuards.confirmLeave()) return;
+      unlockSidebar();
+    }
     setTab(next); setNotice(null); document.getElementById('sm-tab-' + next).focus();
   };
   const diagnosticName = '页面诊断.json';
@@ -57,8 +63,8 @@ function SystemLive({ boot, theme, initialContext }) {
   const stateLabel = state => ({ available: '可读取', empty: '暂无记录', partial: '需核对', missing: '文件夹不存在', error: '读取失败', not_read: '未读取' }[state] || '未知');
   return <div className={'sm-workbench' + (compact ? ' sm-compact' : '')} data-source="current" data-live="true">
     <header className="sm-header"><div><h2 className="wb-page-title">系统管理</h2><p className="wb-page-context">本机备份恢复、日志与自动维护</p></div><div className="sm-actions">
-      <ControlButton className="sm-button sm-icon-button" size="sm" title="重新检查" aria-label="重新检查" disabled={loading || readSuspended} onClick={() => { refresh(); setNotice(null); }}><SMIcon name="refresh-cw" /></ControlButton>
-      <SMExport disabled={read.result === null} onClick={exportDiagnostic}>导出页面诊断</SMExport>
+      <Button icon="refresh-cw" aria-label="重新检查" disabled={loading || readSuspended} onClick={() => { refresh(); setNotice(null); }} />
+      <Button transfer="export" disabled={read.result === null} onClick={exportDiagnostic}>导出页面诊断</Button>
     </div></header>
     <div className="sm-source-bar"><span className="sm-source-note">{boot.instance_label + (payload ? ' · ' + WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(payload.meta.as_of)) : ' · 尚未完成读取')}</span></div>
     <MetricStrip columns={4} className="sm-metrics"><Metric label="当前页面检查" value={ready + ' / ' + local.checks.length} helper="仅页面依赖与资源" />
@@ -67,7 +73,7 @@ function SystemLive({ boot, theme, initialContext }) {
       <Metric label="备份校验" value="未校验" helper={data && data.backups.count != null ? data.backups.count + ' 个备份文件' : '尚未校验'} />
     </MetricStrip>
     {notice && (notice.error ? <WorkbenchError error={notice.error} fallback={EXPORT_FAILED} /> : <p className="sm-notice" role="status">{notice.text}</p>)}
-    {error && <div className="sm-notice sm-tone-danger" role="alert"><WorkbenchError error={error} fallback={READ_FAILED} /><ControlButton size="sm" onClick={refresh}>重试</ControlButton></div>}
+    {error && <div className="sm-notice sm-tone-danger" role="alert"><WorkbenchError error={error} fallback={READ_FAILED} /><Button onClick={refresh}>重试</Button></div>}
     <div className="sm-tabs" role="tablist" aria-label="系统管理页签">{tabs.map(([key, label], index) => <button type="button" className={'sm-tab' + (tab === key ? ' sm-active' : '')}
       key={key} id={'sm-tab-' + key} role="tab" aria-selected={tab === key} aria-controls={'sm-panel-' + key} tabIndex={tab === key ? 0 : -1} onClick={() => onTab(key)} onKeyDown={event => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return; event.preventDefault();
@@ -75,8 +81,9 @@ function SystemLive({ boot, theme, initialContext }) {
       }}><SMIcon name={{ overview: 'circle-check', backups: 'folder-open', logs: 'history', config: 'square-pen' }[key]} />{label}</button>)}</div>
     <div className="sm-tab-panel" id={'sm-panel-' + tab} role="tabpanel" aria-labelledby={'sm-tab-' + tab}>
       <SystemMaintenanceWorkspace tab={tab} theme={theme} onSetTheme={value => APSWorkbenchTheme.set(value)}
-        pageSize={pageSize} onPageSize={setPageSize} compact={compact} onCompact={setCompact} revision={revision}
-        onChanged={refresh} onReadSuspendedChange={onReadState} recordContexts={recordContexts} onRecordContext={recordContext}>
+        pageSize={pageSize} onPageSize={changePageSize} compact={compact} onCompact={setCompact} revision={revision}
+        onChanged={refresh} onReadSuspendedChange={onReadState} recordContexts={recordContexts} onRecordContext={recordContext}
+        onNavigate={onNavigate}>
         {loading && <p role="status" className="sm-note">正在读取本机状态…</p>}
         <SystemLiveOverview data={data} report={local} ready={ready} onTab={onTab} loading={loading} />
       </SystemMaintenanceWorkspace>

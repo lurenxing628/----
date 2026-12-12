@@ -1,4 +1,21 @@
 import React from '../runtime/react.js';
+import { pendingRequests } from '../network/transport.js';
+
+// 在途读取：已挂载、正在读的 useQuery 与按需分片（useResultSlice）各占一个登记，加上传输层还没返回的读取请求。
+// 壳层滚动恢复只按 hasPendingReads 判断页面数据是否已读完。登记在提交阶段（布局 effect）同步完成：父读取落定、
+// 子读取开始读的那次提交里，父撤销登记和子登记同时发生，中间没有空档。
+const pendingReads = new Set();
+function usePendingRead(active) {
+  React.useLayoutEffect(() => {
+    if (!active) return undefined;
+    const token = {};
+    pendingReads.add(token);
+    return () => { pendingReads.delete(token); };
+  }, [active]);
+}
+function hasPendingReads() {
+  return pendingReads.size > 0 || pendingRequests() > 0;
+}
 
 // result 只是当前读取身份的结果：身份一变就是 null，导出、写入和按结果身份做的事都只读它。
 // shown 是展示保留值：传了 keep 时，同一个 keep 的新一轮读取进行中继续给上一次结果，免得整块清空闪烁；
@@ -31,6 +48,7 @@ function useQuery(load, dependencies, { enabled = true, keep } = {}) {
     if (next) next.reject(new DOMException('读取已取消', 'AbortError'));
   }, []);
   const current = state.identity === identity ? state : { loading: enabled, result: null, error: null };
+  usePendingRead(enabled && current.loading);
   if (current.result !== null) kept.current = keep === undefined ? null : { keep, result: current.result };
   else if (!current.loading || kept.current && kept.current.keep !== keep) kept.current = null;
   return {
@@ -91,5 +109,4 @@ function useSnapshotTicket(snapshot, refreshSnapshot) {
   return React.useMemo(() => ({ markStale, withFresh }), [markStale, withFresh]);
 }
 
-export { useQuery, useSnapshotTicket };
-export default { useQuery, useSnapshotTicket };
+export { useQuery, useSnapshotTicket, usePendingRead, hasPendingReads };

@@ -1,9 +1,9 @@
 import React from './shared/runtime/react.js';
-import { iconNodes } from './shared/ui/icons.jsx';
+import { getIconNodes } from './shared/ui/icons.jsx';
 
 // name 只取下面 ICONS 里的固定图标名。
 function iconURL(name, color) {
-  const nodes = iconNodes[name];
+  const nodes = getIconNodes(name);
   const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
   Object.entries({ viewBox: '0 0 24 24', fill: 'none', stroke: color, 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })
     .forEach(([key, value]) => svg.setAttribute(key, value));

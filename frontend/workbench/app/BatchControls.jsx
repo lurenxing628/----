@@ -25,18 +25,20 @@ function display(key, value) {
 }
 function BaseFields({ value, setValue, disabled, entity, choices, error }) {
   const set = (key, next) => setValue(current => ({ ...current, [key]: next }));
-  const path = key => key === 'business_code' ? key : 'fields.' + key;
-  const input = (key, label, type = 'text') => {
+  const path = key => key === 'business_code' || key === 'plan_code' ? key : 'fields.' + key;
+  const input = (key, label, type = 'text', hint) => {
     const rawEntry = entity ? rawDateEntry(key, entity.fields[key]) : null;
-    const field = <Field key={key} label={label} path={path(key)} error={error} required={key === 'business_code' || key === 'quantity'}><input type={type} value={value[key]} disabled={disabled}
+    const field = <Field key={key} label={label} path={path(key)} error={error} hint={hint} required={key === 'quantity'}><input type={type} value={value[key]} disabled={disabled}
       min={type === 'number' ? 1 : undefined} step={type === 'number' ? 1 : undefined} onChange={event => set(key, event.target.value)} /></Field>;
     return rawEntry ? <div key={key}>{field}<WorkbenchReference label="原值" entries={rawEntry} /></div> : field;
   };
   const select = (key, label, options) => <Field label={label} path={path(key)} error={error}><select value={value[key]} disabled={disabled} onChange={event => set(key, event.target.value)}>
     {options.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>;
   return <div className="fgrid batch-fields">
-    {entity ? <><Field label="批次号"><input readOnly value={entity.business_code} /></Field><Field label="图号"><input readOnly value={entity.relationships.part_no + ' · ' + entity.label} /></Field></>
-      : <>{input('business_code', '批次号')}<Field label="图号" path="part_ref" error={error} required><select value={value.part_ref} disabled={disabled || !choices} onChange={event => set('part_ref', event.target.value)}>
+    {/* 计划号只在新增时填写，建好后不能修改。 */}
+    {entity ? <><Field label="批次号"><input readOnly value={entity.business_code} /></Field><Field label="计划号"><input readOnly value={B.label('plan_code', entity.plan_code)} /></Field>
+      <Field label="图号"><input readOnly value={entity.relationships.part_no + ' · ' + entity.label} /></Field></>
+      : <>{input('business_code', '批次号', 'text', '留空将按“计划号-图号”生成')}{input('plan_code', '计划号')}<Field label="图号" path="part_ref" error={error} required><select value={value.part_ref} disabled={disabled || !choices} onChange={event => set('part_ref', event.target.value)}>
         <option value="">请选择图号</option>{choices && choices.parts.map(row => <option key={row.ref} value={row.ref}>{row.business_code} · {row.label}</option>)}</select></Field></>}
     {input('quantity', '数量', 'number')}{input('due_date', '交期', 'date')}{select('priority', '优先级', B.priority)}
     {entity && entity.relationships.material_requirement_count > 0

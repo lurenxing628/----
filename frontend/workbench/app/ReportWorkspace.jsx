@@ -45,20 +45,19 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
   const [revision, refresh] = React.useReducer(value => value + 1, 0), [selected, setSelected] = React.useState(initialContext.selected === undefined ? null : initialContext.selected),
     [format, setFormat] = React.useState('csv'),
     [catalog, setCatalog] = React.useState(!!initialContext.catalogOpen), [chartsOpen, setChartsOpen] = React.useState(!!initialContext.chartsOpen);
-  // 导出归属绑查询身份：范围（每次提交、刷新都换新对象）、专题与刷新次数，任一项换了就放弃在途导出并撤下提示；
+  // 导出归属绑查询身份：范围（每次提交都换新对象）、专题与刷新次数，任一项换了就放弃在途导出并撤下提示；
   // 翻页、排序不改导出范围，在途导出照常结束。
   const exported = useExport([scope, state.topic, revision]);
-  const root = React.useRef(null), restored = React.useRef(false);
-  const [scroll, setScroll] = React.useState(initialContext.scroll === undefined ? {} : initialContext.scroll);
   const [resourceView, setResourceView] = React.useState(initialResourceView);
   const [detailView, setDetailView] = React.useState(initialDetailView);
   const [lastChoices, setLastChoices] = React.useState({});
-  const lastScope = React.useRef(initialScope);
-  const hasPlanIdentity = React.useRef(Boolean(initialScope.plan_ref));
+  // 改变侧栏记忆键（范围、专题、查看状态、所选工序、图表与目录开合、资源工时与详情分页）的用户操作同步解开本条目的侧栏锁。
+  const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const input = { ...scope, ...state };
   const settled = React.useRef(null);
   const inputKey = JSON.stringify(input);
-  // 换页、排序、刷新期间已打开的工序详情继续按上一次读到的快照显示；换范围时 changeScope 先收起详情。
+  // 同一专题内翻页、排序、改筛选、刷新的读取期间，主表、指标条和已展开的图表继续显示上一次读回的结果（request.shown），
+  // 已打开的工序详情按它的快照票继续显示；换专题清空上一专题的画面。换范围时 changeScope 先收起详情。
   const request = useQuery(async signal => {
     if (settled.current && settled.current.scope === scope && settled.current.key === inputKey && settled.current.revision === revision) {
       const hit = settled.current.response;
@@ -79,76 +78,53 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
       setState(nextState);
     }
     return response;
-  }, [scope, inputKey, revision], { keep: 'read' });
-  const response = request.result, data = response && response.data, shown = request.shown;
-  const boundScope = data ? ReportAPI.requestScope(data.scope) : null;
-  if (boundScope) { lastScope.current = boundScope; hasPlanIdentity.current = true; }
-  const activeScope = boundScope || lastScope.current;
-  // 其他报表子表绑这张票：同票翻页、排序时 state 钉住上一张票，读取期间 result 暂空，沿用保留结果的同一张票，同票读回后子表不再重查；
-  // 换范围、刷新放弃旧票，保留值也随读取失败断开，这些时候不沿用。
-  const catalogTicket = response ? response.meta.snapshot_ref : shown && state.snapshot_ref === shown.meta.snapshot_ref ? shown.meta.snapshot_ref : undefined;
-  const captionPlan = !request.loading && !request.error && data && data.plan;
+  }, [scope, inputKey, revision], { keep: state.topic });
+  // response / data 是当前读取身份的结果：翻页、排序、换专题、导出、钻取、行详情、资源工时筛选与翻页都只消费它，
+  // 读取进行中或还没有结果（locked）时一律禁用。view 只给静态画面显示用。
+  const response = request.result, data = response && response.data, shown = request.shown, view = shown && shown.data;
+  const locked = request.loading || !response;
+  // 其他报表绑主表最近一次落定的读取（所读范围与快照票），不跟专题保留值走：只切专题、翻页、排序或原地刷新的读取期间
+  // 沿用上一次落定的那次，目录不卸载、画面原地不动，只随 parentBusy 锁住动作；读取失败或换范围（changeScope）时放弃。
+  // 当前结果就是最新的落定读取，渲染时就地取用；状态只把它记下，供下一轮读取期间沿用。
+  const [catalogRead, setCatalogRead] = React.useState(null);
+  const catalogBasis = response || (request.error ? null : catalogRead);
+  if (catalogBasis !== catalogRead) setCatalogRead(catalogBasis);
+  const captionPlan = data && data.plan;
   WorkbenchCaption.useCaption(captionPlan ? {
     reference: captionPlan.plan_ref, label: mode === 'review' ? '复盘计划' : '报表计划', name: captionPlan.display_name, status: WorkbenchTerms.current_official,
     version: Number.isSafeInteger(captionPlan.version) ? WorkbenchTerms.plan_version(captionPlan.version) : undefined,
     range: data.scope.plan_finish_date_from && data.scope.plan_finish_date_to ? '计划完工 ' + data.scope.plan_finish_date_from + ' 至 ' + data.scope.plan_finish_date_to : undefined
   } : null);
-  // 跟随当前正式计划进入时（scope.plan_ref 为空）不在页面快照、标签切换或刷新时锁死旧计划版本；明确带计划版本进入时保留显式 plan_ref。
-  function savedScope() {
-    if (scope.plan_ref) return boundScope;
-    const { plan_ref: _planRef, ...followScope } = boundScope;
-    return followScope;
-  }
-  function pageContext(currentScroll = scroll) {
+  // 页面快照、切换视图与钻取只带筛选条件，不带所读计划版本：再次进入照样跟随最新正式计划。
+  const savedScope = () => ReportAPI.filterScope(data.scope);
+  // 报表主表滚动由壳层按 data-wb-scroll-key="report-primary-table" 记录与恢复，不进页面状态。
+  function pageContext() {
     return {
       scope: savedScope(), topic: data.topic,
       table: {
         topic: data.topic, page: data.page.number, size: data.page.size, sort: data.page.sort[0].field,
         direction: data.page.sort[0].direction
       }, selected, chartsOpen,
-      catalogOpen: catalog, scroll: currentScroll, resourceView, detailView,
+      catalogOpen: catalog, resourceView, detailView,
       ...(initialContext.return_to !== undefined ? { return_to: initialContext.return_to } : {})
     };
   }
-  WorkbenchPageContext.useSnapshot(data ? pageContext() : null, !!data && !request.loading && !request.error);
-  React.useEffect(() => {
-    let frame = 0;
-    const remember = event => {
-      const node = root.current, main = document.querySelector('.main-content'), table = node && (node.querySelector('.rw-primary-table') || node.querySelector('.rw-table-scroll'));
-      if (event.target !== document && event.target !== window && event.target !== main && (!table || event.target !== table)) return;
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const current = root.current; if (!current) return;
-        const activeMain = document.querySelector('.main-content'), activeTable = current.querySelector('.rw-primary-table') || current.querySelector('.rw-table-scroll');
-        const next = {
-          mainTop: activeMain ? activeMain.scrollTop : 0, windowTop: pageYOffset,
-          tableLeft: activeTable ? activeTable.scrollLeft : 0, tableTop: activeTable ? activeTable.scrollTop : 0
-        };
-        setScroll(old => old && old.mainTop === next.mainTop && old.windowTop === next.windowTop && old.tableLeft === next.tableLeft && old.tableTop === next.tableTop ? old : next);
-      });
-    };
-    document.addEventListener('scroll', remember, true);
-    return () => { cancelAnimationFrame(frame); document.removeEventListener('scroll', remember, true); };
-  }, []);
+  WorkbenchPageContext.useSnapshot(data ? pageContext() : null, !!data);
   React.useEffect(() => { if (data) setLastChoices(data.choices); }, [response]);
-  React.useEffect(() => {
-    if (!data || restored.current) return;
-    restored.current = true;
-    if (!initialContext.scroll) return;
-    const frame = requestAnimationFrame(() => {
-      const node = root.current; if (!node) return;
-      const table = node.querySelector('.rw-primary-table') || node.querySelector('.rw-table-scroll');
-      if (table) { table.scrollLeft = initialContext.scroll.tableLeft || 0; table.scrollTop = initialContext.scroll.tableTop || 0; }
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [response]);
-  const changeScope = next => { setScope(next); setState(old => ({ ...old, page: 1, snapshot_ref: undefined })); setSelected(null); setCatalog(false); };
-  const changePage = patch => { setState(old => ({ ...old, ...patch, snapshot_ref: response ? response.meta.snapshot_ref : old.snapshot_ref })); setSelected(null); };
+  const changeScope = next => { unlockSidebar(); setScope(next); setState(old => ({ ...old, page: 1, snapshot_ref: undefined })); setSelected(null); setCatalog(false); setCatalogRead(null); };
+  const changePage = patch => { unlockSidebar(); setState(old => ({ ...old, ...patch, snapshot_ref: response.meta.snapshot_ref })); setSelected(null); };
+  const selectOperation = ref => { unlockSidebar(); setSelected(ref); if (ref !== null) setDetailView({ page: 1, size: 10 }); };
+  const toggleCharts = open => { unlockSidebar(); setChartsOpen(open); };
+  const changeResourceView = next => { unlockSidebar(); setResourceView(next); };
+  // 目录开合的 toggle 事件在 open 由渲染设定时（恢复展开、换范围收起）也会触发，只有与当前状态不同的才是用户点开或收起。
+  const toggleCatalog = event => { const open = event.currentTarget.open; if (open !== catalog) { unlockSidebar(); setCatalog(open); } };
   const changeTopic = topic => changePage({ topic, sort: ReportAPI.sorts[topic][0], page: 1 });
-  function reload() { setScope(current => ({ ...current })); setState(old => ({ ...old, page: 1, snapshot_ref: undefined })); refresh(); }
-  function download() {
+  function reload() { setState(old => ({ ...old, page: 1, snapshot_ref: undefined })); refresh(); }
+  // 导出按当前结果读回的范围（requestScope，含所读计划）绑定所读版本；工序详情绑屏上那次结果（shown）的范围与票，
+  // 其他报表绑最近一次落定的读取（catalogBasis）。
+  function download(exportFormat) {
     const total = data.page.total;
-    return exported.run(signal => ReportAPI.download(data.exports.url, { ...boundScope, ...state, topic: data.topic, snapshot_ref: response.meta.snapshot_ref, format }, signal),
+    return exported.run(signal => ReportAPI.download(data.exports.url, { ...ReportAPI.requestScope(data.scope), ...state, topic: data.topic, snapshot_ref: response.meta.snapshot_ref, format: exportFormat }, signal),
       result => WorkbenchTerms.download_started(result.filename) + '（当前筛选全部 ' + total + ' 项）。');
   }
   // 执行复盘以图表分析为主体：图表直接展开放最前，不显示报表子页签和导出范围，表格放在后面；报表中心保持原样。
@@ -159,17 +135,20 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
     const tab = document.getElementById('analytics-view-' + mode);
     if (tab && !tab.disabled) { tab.focus(); pendingViewFocus = null; }
   }, [mode, !!data]);
-  function currentContext() {
-    const node = root.current, main = document.querySelector('.main-content'), table = node && (node.querySelector('.rw-primary-table') || node.querySelector('.rw-table-scroll'));
-    return pageContext({ mainTop: main ? main.scrollTop : 0, windowTop: pageYOffset, tableLeft: table ? table.scrollLeft : 0, tableTop: table ? table.scrollTop : 0 });
-  }
   const go = (target, resume = false) => {
     if (!resume && initialContext.return_to && initialContext.return_to.view === target) return onNav(target, initialContext.return_to.context);
     const context = { scope: savedScope(), topic: state.topic };
-    onNav(target, { ...context, return_to: { view: mode, context: currentContext() } }, resume);
+    onNav(target, { ...context, return_to: { view: mode, context: pageContext() } }, resume);
   };
   function drill(topic, patch) {
-    onNav('reports', { topic, scope: { ...savedScope(), ...patch }, return_to: { view: mode, context: currentContext() } });
+    onNav('reports', { topic, scope: ReportAPI.scope({ ...savedScope(), ...patch }), return_to: { view: mode, context: pageContext() } });
+  }
+  function drillActualResource(patch) {
+    if (review) {
+      changeScope(ReportAPI.scope({ ...savedScope(), ...patch }));
+      return;
+    }
+    drill('records', patch);
   }
   // 工序详情只在本页读回当前结果、详情也读回之后才放开跳转。
   function navigateOperation(operationRef, row, target, reportRef = null) {
@@ -178,13 +157,15 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
     // 报表按计划基准筛的完工日期和资源不带过去；原报表筛选完整留在 return_to 里，返回时照原样恢复。
     const targetPlanRef = row.task_plan_ref;
     const targetScope = target === 'fieldgantt' ? { plan_ref: targetPlanRef, task_ref: row.task_ref } : { plan_ref: targetPlanRef };
-    onNav(target, {
+    const nextContext = {
       plan_ref: targetPlanRef, task_ref: row.task_ref, operation_ref: operationRef, scope: targetScope,
-      ...(reportRef ? { report_ref: reportRef } : {}), return_to: { view: mode, context: currentContext() }
-    });
+      ...(reportRef ? { report_ref: reportRef } : {}), return_to: { view: mode, context: pageContext() }
+    };
+    if (target === 'fieldgantt') onNav(target, nextContext, { locateBoard: true });
+    else onNav(target, nextContext);
   }
-  return <section ref={root} className={review ? 'er-workbench rw-workbench' : 'rw-workbench'} aria-label={title} data-source="production" data-ready={!!data}>
-    <header className="rw-header"><div><h2 className="wb-page-title">{title}</h2><p className="wb-page-context">{data ? data.plan.display_name + ' · 当前正式计划与报工记录' : '当前正式计划'}{response && <span className="rw-asof">{WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(response.meta.as_of))}</span>}</p></div>
+  return <section className={review ? 'er-workbench rw-workbench' : 'rw-workbench'} aria-label={title} data-source="production" data-ready={!!data}>
+    <header className="rw-header"><div><h2 className="wb-page-title">{title}</h2><p className="wb-page-context">{view ? view.plan.display_name + ' · 当前正式计划与报工记录' : '当前正式计划'}{shown && <span className="rw-asof">{WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(shown.meta.as_of))}</span>}</p></div>
       <div className="rw-actions">{initialContext.return_to && initialContext.return_to.view === 'calib' && <Button icon="arrow-left"
         onClick={() => go('calib')}>返回工时校准</Button>}
         {initialContext.return_to && ['reports', 'review'].includes(initialContext.return_to.view) && <Button icon="arrow-left"
@@ -202,30 +183,33 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
     </div>
       <Scope value={scope} onChange={changeScope} choices={lastChoices} busy={request.loading} /></div>
     <div id="analytics-view-panel" role="tabpanel" aria-labelledby={'analytics-view-' + mode}>
-      {review && <ReviewCharts data={data} loading={request.loading && !data} expanded resourceView={resourceView} onResourceView={setResourceView} onDrill={drill} />}
+      {review && <ReviewCharts data={view} loading={request.loading && !view} disabled={locked} expanded resourceView={resourceView} onResourceView={changeResourceView} onDrill={drill} onActualResource={drillActualResource} />}
       <div className="rw-results wb-surface">
-        {!review && <Tabs topic={state.topic} onChange={changeTopic} />}
+        {!review && <Tabs topic={state.topic} onChange={changeTopic} disabled={locked} />}
         <ErrorBox error={request.error || exported.error} />{(request.error || exported.stale) && <Button icon="refresh-cw" onClick={reload}>刷新报表数据</Button>}
         {exported.notice && <p className="rw-notice" role="status">{exported.notice}</p>}
-        {request.loading && <EmptyState kind="loading" title="正在读取当前范围" />}
+        {request.loading && !shown && <EmptyState kind="loading" title="正在读取当前范围" />}
         <div id="report-topic-panel" role={review ? undefined : 'tabpanel'} aria-labelledby={review ? undefined : 'report-tab-' + state.topic}>
-          {data && <div className="rw-summary"><Metrics summary={data.summary} topic={state.topic} />
-            <NoFeedback summary={data.summary} /></div>}
-          <div className="rw-table-heading wb-surface-row wb-surface-divider"><div className="rw-table-title"><h3>{state.topic === 'records' ? '逐次报工记录' : ['machines', 'people'].includes(state.topic) ? '实际资源记录' : '范围内工序'}</h3>{data && <span>{data.page.total} 项</span>}</div>
-            <div className="rw-filters"><Sort topic={state.topic} state={state} onChange={changePage} />
-              {!review && <><label>格式<select aria-label="导出格式" value={format} disabled={request.loading || !data || exported.busy} onChange={event => { if (!exported.busy) setFormat(event.target.value); }}><option value="csv">CSV</option><option value="xlsx">XLSX</option></select></label>
-                <Button transfer="export" busy={exported.busy} disabled={request.loading || !data || exported.stale} reasonDisplay="inline" reason={exported.stale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={download}>导出范围</Button></>}</div></div>
+          {view && <div className="rw-summary"><Metrics summary={view.summary} topic={view.topic} />
+            <NoFeedback summary={view.summary} /></div>}
+          <div className="rw-table-heading wb-surface-row wb-surface-divider"><div className="rw-table-title"><h3>{state.topic === 'records' ? '逐次报工记录' : ['machines', 'people'].includes(state.topic) ? '实际资源记录' : '范围内工序'}</h3>{view && <span>{view.page.total} 项</span>}</div>
+            <div className="rw-filters"><Sort topic={state.topic} state={state} onChange={changePage} disabled={locked} />
+              {!review ? <><label>格式<select aria-label="导出格式" value={format} disabled={locked || exported.busy} onChange={event => { if (!exported.busy) setFormat(event.target.value); }}><option value="csv">CSV</option><option value="xlsx">XLSX</option></select></label>
+                <Button transfer="export" busy={exported.busy} disabled={locked || exported.stale} reasonDisplay="inline" reason={exported.stale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download(format)}>导出范围</Button></>
+                : <Button transfer="export" busy={exported.busy} disabled={locked || exported.stale} reasonDisplay="inline" reason={exported.stale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download('xlsx')}>导出 XLSX</Button>}</div></div>
           <div className={'rw-result-content' + (selected && shown ? ' wb-detail-layout' : '')}><div className="rw-list-pane">
-            {data && <Table data={data} title={data.topic === 'records' ? '逐次报工记录' : '当前筛选范围的' + ReportAPI.topicLabels[data.topic]} onDetail={ref => { setSelected(ref); setDetailView({ page: 1, size: 10 }); }} busy={request.loading} primary />}
-            <Page page={data ? data.page : { number: state.page, size: state.size }} onChange={changePage} busy={request.loading || !data} /></div>
-            {selected && shown && <ReportDetail operationRef={selected} input={{ ...activeScope, ...state, topic: data ? data.topic : state.topic, snapshot_ref: shown.meta.snapshot_ref }} busy={request.loading || !data} onClose={() => setSelected(null)}
+            {view && <Table data={view} title={view.topic === 'records' ? '逐次报工记录' : '当前筛选范围的' + ReportAPI.topicLabels[view.topic]} onDetail={selectOperation} busy={locked} primary />}
+            <Page page={view ? view.page : { number: state.page, size: state.size }} onChange={changePage} busy={locked} /></div>
+            {selected && shown && <ReportDetail operationRef={selected} input={{ ...ReportAPI.requestScope(view.scope), topic: view.topic, snapshot_ref: shown.meta.snapshot_ref }} busy={locked} onClose={() => selectOperation(null)}
               view={detailView} onView={setDetailView} onOpenOperation={navigateOperation} />}</div>
         </div>
       </div>
-      {!review && <ReviewCharts data={data} loading={request.loading && !data} open={chartsOpen} onChange={setChartsOpen} resourceView={resourceView} onResourceView={setResourceView} onDrill={drill} />}
-      <div className="rw-support"><details className="rw-limitations"><summary>统计说明与待补资料</summary>{data ? <ul>{data.data_gaps.map(text => <li key={text}>{text}</li>)}</ul> : <p className="rw-muted">正在读取统计说明与待补资料。</p>}</details>
-        <details className="rw-catalog" open={catalog} onToggle={event => setCatalog(event.currentTarget.open)}><summary>其他报表</summary>
-          {catalog && (hasPlanIdentity.current ? <ReportCatalog scope={activeScope} snapshot={catalogTicket} /> : <p className="rw-muted" role="status">正在读取当前正式计划…</p>)}</details></div>
+      {!review && <ReviewCharts data={view} loading={request.loading && !view} disabled={locked} open={chartsOpen} onChange={toggleCharts} resourceView={resourceView} onResourceView={changeResourceView} onDrill={drill} onActualResource={drillActualResource} />}
+      <div className="rw-support"><details className="rw-limitations"><summary>统计说明与待补资料</summary>{view ? <ul>{view.data_gaps.map(text => <li key={text}>{text}</li>)}</ul>
+          : <p className="rw-muted">{request.loading ? '正在读取统计说明与待补资料。' : '报表读取失败，统计说明与待补资料暂无法显示。'}</p>}</details>
+        <details className="rw-catalog" open={catalog} onToggle={toggleCatalog}><summary>其他报表</summary>
+          {catalog && (catalogBasis ? <ReportCatalog scope={ReportAPI.requestScope(catalogBasis.data.scope)} snapshot={catalogBasis.meta.snapshot_ref} parentBusy={locked} />
+            : request.loading ? <p className="rw-muted" role="status">正在读取当前正式计划…</p> : <p className="rw-muted">当前正式计划读取失败，其他报表暂无法打开；请先刷新报表数据。</p>)}</details></div>
     </div>
   </section>;
 }

@@ -1,7 +1,7 @@
-// Generated local Lucide subset. See lucide-LICENSE.
+// Generated local Lucide subset + workbench semantic icons. Single authoritative registry. See lucide-LICENSE.
 import React from '../runtime/react.js';
 
-const iconNodes = {
+const ICON_NODES = Object.freeze({
   'calendar-days': [
     ['path', { d: 'M8 2v4' }],
     ['path', { d: 'M16 2v4' }],
@@ -17,6 +17,7 @@ const iconNodes = {
   'chevron-left': [['path', { d: 'm15 18-6-6 6-6' }]],
   'chevron-right': [['path', { d: 'm9 18 6-6-6-6' }]],
   'chevron-down': [['path', { d: 'm6 9 6 6 6-6' }]],
+  'chevron-up': [['path', { d: 'm6 15 6-6 6 6' }]],
   'clock-3': [
     ['circle', { cx: '12', cy: '12', r: '10' }],
     ['path', { d: 'M12 6v6h4' }]
@@ -24,11 +25,6 @@ const iconNodes = {
   search: [
     ['path', { d: 'm21 21-4.34-4.34' }],
     ['circle', { cx: '11', cy: '11', r: '8' }]
-  ],
-  upload: [
-    ['path', { d: 'M12 3v12' }],
-    ['path', { d: 'm17 8-5-5-5 5' }],
-    ['path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }]
   ],
   download: [
     ['path', { d: 'M12 15V3' }],
@@ -44,10 +40,6 @@ const iconNodes = {
     ['path', { d: 'M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z' }]
   ],
   check: [['path', { d: 'M20 6 9 17l-5-5' }]],
-  'check-check': [
-    ['path', { d: 'M18 6 7 17l-5-5' }],
-    ['path', { d: 'm22 10-7.5 7.5L13 16' }]
-  ],
   x: [
     ['path', { d: 'M18 6 6 18' }],
     ['path', { d: 'm6 6 12 12' }]
@@ -122,25 +114,18 @@ const iconNodes = {
   'arrow-left': [
     ['path', { d: 'm12 19-7-7 7-7' }],
     ['path', { d: 'M19 12H5' }]
-  ]
-};
-
-const RESOURCE_CONTROL_ICONS = {
-  machine: ['M3 20h18', 'M5 20V9l5 3V9l5 3V6l4 2v12'],
-  wrench: ['M15 5.2a3.6 3.6 0 00-4.7 4.6L4 16.1 7.9 20l6.3-6.3A3.6 3.6 0 0018.8 9l-2.2 2.2-2-2L16.8 7z'],
-  truck: ['M3 6h11v9H3z', 'M14 9h3.5L21 12.2V15h-7z'],
-  'arrow-right': ['M5 12h13M13 6l6 6-6 6'],
-  'chevron-up': ['m6 15 6-6 6 6'],
-  'trash-2': ['M3 6h18', 'M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6', 'M8 6V3h8v3', 'M10 10v7M14 10v7'],
-  files: ['M15 3H8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7l-4-4Z', 'M15 3v4h4M3 8v11a2 2 0 0 0 2 2h9'],
-  'list-checks': ['m3 6 2 2 3-4M11 6h10m-18 8 2 2 3-4M11 14h10M11 21h10'],
-  lock: ['M5 10h14v11H5Z', 'M8 10V6a4 4 0 0 1 8 0v4M12 14v3'],
-  'git-compare-arrows': ['M3 3h5v5H3Zm13 13h5v5h-5Z', 'M8 5h8a3 3 0 0 1 3 3v4m-3-3 3 3 3-3M16 19H8a3 3 0 0 1-3-3v-4m-3 3 3-3 3 3'],
-  eye: ['M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z', 'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0'],
-  'rotate-ccw': ['M3 3v6h6', 'M3 9a9 9 0 1 1 .7 8']
-};
-
-const SM_TOOL_ICONS = {
+  ],
+  'arrow-right': [['path', { d: 'M5 12h13M13 6l6 6-6 6' }]],
+  'panel-right-open': [
+    ['rect', { width: '18', height: '18', x: '3', y: '3', rx: '2' }],
+    ['path', { d: 'M15 3v18' }],
+    ['path', { d: 'm10 15-3-3 3-3' }]
+  ],
+  'panel-right-close': [
+    ['rect', { width: '18', height: '18', x: '3', y: '3', rx: '2' }],
+    ['path', { d: 'M15 3v18' }],
+    ['path', { d: 'm8 9 3 3-3 3' }]
+  ],
   'refresh-cw': [
     ['path', { d: 'M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8' }],
     ['path', { d: 'M21 3v5h-5' }],
@@ -150,54 +135,150 @@ const SM_TOOL_ICONS = {
   'rotate-ccw': [
     ['path', { d: 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }],
     ['path', { d: 'M3 3v5h5' }]
+  ],
+  machine: [
+    ['path', { d: 'M3 20h18' }],
+    ['path', { d: 'M5 20V9l5 3V9l5 3V6l4 2v12' }]
+  ],
+  wrench: [['path', { d: 'M15 5.2a3.6 3.6 0 00-4.7 4.6L4 16.1 7.9 20l6.3-6.3A3.6 3.6 0 0018.8 9l-2.2 2.2-2-2L16.8 7z' }]],
+  truck: [
+    ['path', { d: 'M3 6h11v9H3z' }],
+    ['path', { d: 'M14 9h3.5L21 12.2V15h-7z' }],
+    ['circle', { cx: '7', cy: '18', r: '1.9' }],
+    ['circle', { cx: '17', cy: '18', r: '1.9' }]
+  ],
+  'trash-2': [
+    ['path', { d: 'M3 6h18' }],
+    ['path', { d: 'M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6' }],
+    ['path', { d: 'M8 6V3h8v3' }],
+    ['path', { d: 'M10 10v7M14 10v7' }]
+  ],
+  files: [
+    ['path', { d: 'M15 3H8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7l-4-4Z' }],
+    ['path', { d: 'M15 3v4h4M3 8v11a2 2 0 0 0 2 2h9' }]
+  ],
+  'list-checks': [['path', { d: 'm3 6 2 2 3-4M11 6h10m-18 8 2 2 3-4M11 14h10M11 21h10' }]],
+  lock: [
+    ['path', { d: 'M5 10h14v11H5Z' }],
+    ['path', { d: 'M8 10V6a4 4 0 0 1 8 0v4M12 14v3' }]
+  ],
+  'git-compare-arrows': [
+    ['path', { d: 'M3 3h5v5H3Zm13 13h5v5h-5Z' }],
+    ['path', { d: 'M8 5h8a3 3 0 0 1 3 3v4m-3-3 3 3 3-3M16 19H8a3 3 0 0 1-3-3v-4m-3 3 3-3 3 3' }]
+  ],
+  eye: [
+    ['path', { d: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z' }],
+    ['path', { d: 'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0' }]
+  ],
+  box: [
+    ['path', { d: 'M3 7l9-4 9 4v10l-9 4-9-4V7z' }],
+    ['path', { d: 'M3 7l9 4 9-4M12 11v10' }]
+  ],
+  database: [
+    ['ellipse', { cx: '12', cy: '5', rx: '8', ry: '3' }],
+    ['path', { d: 'M4 5v14c0 1.6 3.6 3 8 3s8-1.4 8-3V5' }],
+    ['path', { d: 'M4 12c0 1.6 3.6 3 8 3s8-1.4 8-3' }]
+  ],
+  play: [
+    ['circle', { cx: '12', cy: '12', r: '9' }],
+    ['path', { d: 'M10 8.5l6 3.5-6 3.5v-7z' }]
+  ],
+  home: [
+    ['path', { d: 'M3 11l9-7 9 7' }],
+    ['path', { d: 'M5 10v10h14V10' }]
+  ],
+  gantt: [['path', { d: 'M4 7h10M4 12h15M4 17h7' }]],
+  chart: [
+    ['path', { d: 'M4 5v15h16' }],
+    ['path', { d: 'M7 14l4-4 3 3 5-6' }]
+  ],
+  users: [
+    ['circle', { cx: '9', cy: '8', r: '3' }],
+    ['path', { d: 'M3 20c0-3.3 3-5 6-5s6 1.7 6 5' }],
+    ['path', { d: 'M16 5.5a3 3 0 010 6M21.5 20c0-2.2-1.2-3.6-3.2-4.3' }]
+  ],
+  clipboard: [
+    ['rect', { x: '6', y: '4', width: '12', height: '17', rx: '2' }],
+    ['path', { d: 'M9.5 4V3.2h5V4' }],
+    ['path', { d: 'M9 10.5h6M9 14.5h4' }]
+  ],
+  file: [
+    ['path', { d: 'M7 3h7l5 5v13H7z' }],
+    ['path', { d: 'M14 3v5h5' }],
+    ['path', { d: 'M10 13h6M10 17h6' }]
+  ],
+  grid: [
+    ['rect', { x: '4', y: '4', width: '7', height: '7', rx: '1.2' }],
+    ['rect', { x: '13', y: '4', width: '7', height: '7', rx: '1.2' }],
+    ['rect', { x: '4', y: '13', width: '7', height: '7', rx: '1.2' }],
+    ['rect', { x: '13', y: '13', width: '7', height: '7', rx: '1.2' }]
+  ],
+  settings: [
+    ['path', { d: 'M4 7h9M18 7h2M4 17h2M11 17h9' }],
+    ['circle', { cx: '15', cy: '7', r: '2.2' }],
+    ['circle', { cx: '8', cy: '17', r: '2.2' }]
+  ],
+  scale: [
+    ['path', { d: 'M12 4v16M7 21h10' }],
+    ['path', { d: 'M5 8h14M12 4l7 4M12 4L5 8' }],
+    ['path', { d: 'M5 8l-2.6 5h5.2zM19 8l-2.6 5h5.2z' }]
   ]
-};
+});
+
+function getIconNodes(name) {
+  const nodes = Object.prototype.hasOwnProperty.call(ICON_NODES, name) ? ICON_NODES[name] : undefined;
+  if (!nodes) throw new TypeError('Unknown workbench icon: ' + name);
+  return nodes;
+}
 
 const renderIconNodes = nodes => nodes.map(([tag, attrs], index) => React.createElement(tag, { ...attrs, key: index }));
 
+function WorkbenchIcon({ name, className }) {
+  const nodes = getIconNodes(name);
+  return (
+    <svg className={className} data-wb-icon={name} viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+      strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {renderIconNodes(nodes)}
+    </svg>
+  );
+}
+
 function Ico({ name }) {
-  const P = {
-    box: <><path d="M3 7l9-4 9 4v10l-9 4-9-4V7z" /><path d="M3 7l9 4 9-4M12 11v10" /></>,
-    database: <><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 1.6 3.6 3 8 3s8-1.4 8-3V5" /><path d="M4 12c0 1.6 3.6 3 8 3s8-1.4 8-3" /></>,
-    play: <><circle cx="12" cy="12" r="9" /><path d="M10 8.5l6 3.5-6 3.5v-7z" /></>,
-    home: <><path d="M3 11l9-7 9 7" /><path d="M5 10v10h14V10" /></>,
-    gantt: <><path d="M4 7h10M4 12h15M4 17h7" /></>,
-    chart: <><path d="M4 5v15h16" /><path d="M7 14l4-4 3 3 5-6" /></>,
-    users: <><circle cx="9" cy="8" r="3" /><path d="M3 20c0-3.3 3-5 6-5s6 1.7 6 5" /><path d="M16 5.5a3 3 0 010 6M21.5 20c0-2.2-1.2-3.6-3.2-4.3" /></>,
-    clipboard: <><rect x="6" y="4" width="12" height="17" rx="2" /><path d="M9.5 4V3.2h5V4" /><path d="M9 10.5h6M9 14.5h4" /></>,
-    file: <><path d="M7 3h7l5 5v13H7z" /><path d="M14 3v5h5" /><path d="M10 13h6M10 17h6" /></>,
-    grid: <><rect x="4" y="4" width="7" height="7" rx="1.2" /><rect x="13" y="4" width="7" height="7" rx="1.2" /><rect x="4" y="13" width="7" height="7" rx="1.2" /><rect x="13" y="13" width="7" height="7" rx="1.2" /></>,
-    settings: <><path d="M4 7h9M18 7h2M4 17h2M11 17h9" /><circle cx="15" cy="7" r="2.2" /><circle cx="8" cy="17" r="2.2" /></>,
-    scale: <><path d="M12 4v16M7 21h10" /><path d="M5 8h14M12 4l7 4M12 4L5 8" /><path d="M5 8l-2.6 5h5.2zM19 8l-2.6 5h5.2z" /></>
-  };
-  const nodes = !P[name] && (SM_TOOL_ICONS[name] || iconNodes[name]);
+  const nodes = getIconNodes(name);
   return (
     <svg className="nav-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
-      strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{P[name] || (nodes ? renderIconNodes(nodes) : null)}</svg>
+      strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {renderIconNodes(nodes)}
+    </svg>
   );
 }
 
 function SMIcon({ name }) {
-  const nodes = SM_TOOL_ICONS[name] || iconNodes[name];
-  if (!nodes) return null;
+  const nodes = getIconNodes(name);
   return (
-    <svg className="sm-icon" data-sm-icon={name} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg className="sm-icon" data-sm-icon={name} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       {renderIconNodes(nodes)}
     </svg>
   );
 }
 
 // kind 只由按钮写死的 import / export / template 给出。
-const transferIcons = { import: 'file-input', export: 'file-output', template: 'file-down' };
+const transferIcons = Object.freeze(Object.assign(Object.create(null), {
+  import: 'file-input',
+  export: 'file-output',
+  template: 'file-down',
+}));
 
 function TransferIcon({ kind }) {
-  const name = transferIcons[kind], nodes = iconNodes[name];
+  const name = transferIcons[kind];
+  const nodes = getIconNodes(name);
   return (
-    <svg className="lucide wb-transfer-icon" data-wb-icon={name} viewBox="0 0 24 24" width={16} height={16} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden={true}>
-      {nodes.map(([tag, attributes], index) => React.createElement(tag, { ...attributes, key: index }))}
+    <svg className="lucide wb-transfer-icon" data-wb-icon={name} viewBox="0 0 24 24" width={16} height={16} fill="none" stroke="currentColor"
+      strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden={true}>
+      {renderIconNodes(nodes)}
     </svg>
   );
 }
 
-export { iconNodes, Ico, SM_TOOL_ICONS, SMIcon, TransferIcon, RESOURCE_CONTROL_ICONS };
-export default { iconNodes, Ico, SM_TOOL_ICONS, SMIcon, TransferIcon, RESOURCE_CONTROL_ICONS };
+export { getIconNodes, WorkbenchIcon, Ico, SMIcon, TransferIcon };

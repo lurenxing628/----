@@ -15,16 +15,25 @@ import { ref48 } from './shared/contract/kit.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
 
 // 「排产记录」总是回到记录列表专题：列表条件取返回链上最近的排产记录页（含本页），去掉快照钉。
+// 给出的是一次完整的 onNavigate(view, context, options)：找到的记录页在本页的严格祖先链上（任意钻取深度）且就是记录列表专题时，
+// 这一跳是规范化过的页内返回：带上那一页自己的返回链（回到它的深度、留着它继续返回上游的入口），options 声明 returnBack，
+// 壳层恢复列表离开时的滚动并锁侧栏；本页自己就是排产记录、链上没有排产记录，或找到的是历史走势专题（换专题）都不是返回。
 function runHistoryDestination(context) {
   const found = WorkbenchNavigation.origin(context, value => value.source === 'run_history');
-  return { view: 'analysis', context: { source: 'run_history', history_topic: 'run_catalog',
-    history_query: RunHistoryAPI.returnContext(RunHistoryAPI.scope(found ? found.history_query : undefined)) } };
+  const returning = found !== null && found !== context && found.history_topic !== 'decision_history';
+  return { view: 'analysis', context: { ...(returning && found.return_to !== undefined ? { return_to: found.return_to } : {}), source: 'run_history', history_topic: 'run_catalog',
+    history_query: RunHistoryAPI.returnContext(RunHistoryAPI.scope(found ? found.history_query : undefined)) }, options: { returnBack: returning } };
 }
 // 试调的返回信封 back 是打开试调的页面及其当前状态，由调用方给出。
-function trialAction(onNavigate, { planRef, candidateRef, scope, query, disabled, taskOrigin, back, label = '试调' }) {
-  const display = { query };
+// 带入的显示范围只写来源页实际生效的筛选：读取时间窗、指定批次、候选页按资源收窄的 resourceFocus。
+// 正式甘特顶栏、正式工序详情、候选甘特顶栏都经这里：搜索词来自来源页限长的搜索框或已准入的页面定位（kit.isSearchText），
+// 非空白时原样带去初始化试调搜索框，纯空白省略；单独的搜索词不构成「原显示范围」。
+function trialAction(onNavigate, { planRef, candidateRef, scope, query, resourceFocus, disabled, taskOrigin, back, label = '试调' }) {
+  const display = {};
+  if (query.trim()) display.query = query;
   if (scope.range_start && scope.range_end) { display.range_start = scope.range_start; display.range_end = scope.range_end; }
   if (scope.batch_ref) display.batch_refs = [scope.batch_ref];
+  if (resourceFocus) { display.resource_type = resourceFocus.kind; display.resource_ref = resourceFocus.ref; }
   return <U.Button icon="square-pen" disabled={disabled} onClick={() => onNavigate('trial', {
     base: candidateRef ? { candidate_ref: candidateRef } : { plan_ref: planRef }, scope: display,
     ...(taskOrigin ? { task_origin: taskOrigin } : {}), return_to: back,
@@ -77,7 +86,7 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
   }, [runRef, revision]);
   const historyReturn = <HistoryReturn context={initialContext} onNavigate={onNavigate} />;
   const newRun = <U.Button icon="plus" onClick={() => onNavigate('run', {})}>新排产</U.Button>;
-  const navigation = <Navigation>{historyReturn}<U.Button icon="history" onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context)}>排产记录</U.Button>{newRun}</Navigation>;
+  const navigation = <Navigation>{historyReturn}<U.Button icon="history" onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)}>排产记录</U.Button>{newRun}</Navigation>;
   if (record && verified && record.result_persisted && record.candidates.length > 0) return <RunCandidateWorkspace view="analysis"
     initialContext={{ ...initialContext, run_ref: runRef }} onNavigate={onNavigate} runHistoryReturn={runHistoryReturn} navigation={<Navigation>{historyReturn}{newRun}</Navigation>} headerTitle="本次排产结果" runStatus={record.state} runTiming={record}
     renderAdoption={(candidateRef, metadata) => <RunAdoptionAction candidateRef={candidateRef} {...metadata} onNavigate={onNavigate} />}
@@ -97,11 +106,12 @@ function HistoryReturn({ context, onNavigate }) {
   const found = DecisionHistoryAPI.historyOrigin(context);
   return found ? <U.Button icon="chevron-left" onClick={() => onNavigate('analysis', found)}>返回历史走势</U.Button> : null;
 }
-function RunWorkspace({ variant, onNavigate, initialContext }) {
-  const runHistoryReturn = runHistoryDestination(initialContext);
-  const history = <><HistoryReturn context={initialContext} onNavigate={onNavigate} /><U.Button icon="history" onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context)}>排产记录</U.Button></>;
+function RunWorkspace({ variant, onNavigate, initialContext, resumed = false }) {
+  const runHistoryReturn = runHistoryDestination(initialContext), back = initialContext.return_to;
+  // 从批次详情「去排产」进来时回到原批次和原列表筛选。
+  const history = <>{back && back.view === 'batches' && <U.Button icon="chevron-left" onClick={() => onNavigate(back.view, back.context)}>返回批次</U.Button>}<HistoryReturn context={initialContext} onNavigate={onNavigate} /><U.Button icon="history" onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)}>排产记录</U.Button></>;
   return variant === 'candidate' ? <ReadRun key={initialContext.run_ref} runRef={initialContext.run_ref} initialContext={initialContext} onNavigate={onNavigate} runHistoryReturn={runHistoryReturn} /> :
-    <PreflightWorkspace initialContext={initialContext} onNavigate={onNavigate} actions={history}
+    <PreflightWorkspace initialContext={initialContext} resumed={resumed} onNavigate={onNavigate} actions={history}
       renderRunPanel={(data, continuation) => <RunJobPanel preflight={data} onNavigate={onNavigate} onRecheck={continuation.onRecheck} preflightOwner={continuation.confirmationOwner} />} />;
 }
 // variant 是导航准入按受控声明选出的状态变体：candidate 候选与方案对比，history 排产记录，plan 正式计划。
@@ -110,12 +120,15 @@ function PlanCenterWorkspace({ view, variant, onNavigate, initialContext }) {
   let formal = null, formalError = null;
   if (variant === 'plan') { try { formal = APSPlanNavigation.accept(context); } catch (error) { formalError = error; } }
   const runHistoryReturn = runHistoryDestination(context);
+  // 排产记录（两个专题）带着上游返回链时（如从值班台进来），回到那一页；页内「返回正式计划」另是回到计划版本，含义不变。
+  const historyBack = history ? context.return_to : undefined;
   function renderTrial(value) { return trialAction(onNavigate, value); }
   const navigation = <Navigation>
     {formal && formal.return_to && <U.Button icon="chevron-left" onClick={() => onNavigate(formal.return_to.view, formal.return_to.context)}>返回</U.Button>}
+    {historyBack && <U.Button icon="chevron-left" onClick={() => onNavigate(historyBack.view, historyBack.context)}>{historyBack.view === 'dashboard' ? '返回值班台' : '返回'}</U.Button>}
     {!history && <HistoryReturn context={context} onNavigate={onNavigate} />}
     <U.Button icon="files" aria-pressed={!candidate && !history} onClick={() => onNavigate(view, {})}>计划版本</U.Button>
-    {!candidate && <U.Button icon="history" aria-pressed={history} onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context)}>排产记录</U.Button>}
+    {!candidate && <U.Button icon="history" aria-pressed={history} onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)}>排产记录</U.Button>}
   </Navigation>;
   return candidate ? <RunCandidateWorkspace view={view} initialContext={initialContext} onNavigate={onNavigate} runHistoryReturn={runHistoryReturn} navigation={navigation}
     renderAdoption={(candidateRef, metadata) => <RunAdoptionAction candidateRef={candidateRef} {...metadata} onNavigate={onNavigate} />} renderTrial={renderTrial} /> : history ?

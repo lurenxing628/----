@@ -9,6 +9,7 @@ import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Feedback } from './ResourceForms.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { failure, parseDecimalText, sameNumText, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 
 const sameField = (key, a, b) => key.endsWith('_ref') ? a === b : sameNumText(a, b);
@@ -19,7 +20,8 @@ const missingBatch = '该批次已不存在，请关闭后返回批次列表。'
 // 刷新读到的整份批次详情一律发布给持有者（兄弟窗下次打开就拿到新票和新工序）；读到的批次里已没有这道工序、
 // 或工序候选读到 404 时，只退役这道工序，保留未决命令，原键仍可重放核对结果。
 // 整批详情读取失败交给宿主的 onReadFailure（整批 404 由宿主退役批次，结论经 subjectRetired 传回）。
-function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetired, command, onCommitted, onClose }) {
+// settlement 是宿主对这次回执的写后读结算：重读进行中锁住全部关闭入口，读到后宿主关窗，读不到窗口留着给「刷新保存结果」。
+function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetired, command, onClose, settlement }) {
   const [base, setBase] = React.useState(() => basis.current);
   const entity = base.data, operation = entity.operations.find(op => op.ref === operationRef);
   const operationLifecycle = useSubjectLifecycle(entity.ref + ':' + operationRef);
@@ -27,16 +29,16 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
   const internal = operation.source === 'internal', merged = Boolean(operation.external_group && operation.external_group.merge_mode === 'merged');
   const keys = internal ? ['machine_ref', 'operator_ref', 'setup_hours', 'unit_hours'] : ['supplier_ref'].concat(merged ? [] : ['external_days']);
   const original = React.useMemo(() => Object.fromEntries(keys.map(key => [key, operation[key] == null ? '' : String(operation[key])])), [operation, internal, merged]);
-  const [draft, setDraft] = React.useState(original), [error, setError] = React.useState(null), seen = React.useRef(null);
+  const [draft, setDraft] = React.useState(original), [error, setError] = React.useState(null);
   const form = React.useId(), guardId = React.useId(), done = command.phase === 'done';
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity.ref });
   const locked = command.busy || command.refreshing || done || reread.loading, editLocked = locked || command.unconfirmed || retired || basis.loadFailed;
   const formElement = React.useRef(null), paths = keys.map(key => 'fields.' + key), currentError = error || command.error;
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: subjectGuardDirty(retired, keys.some(key => !sameField(key, draft[key], original[key])), { done, busy: command.busy || reread.loading, unconfirmed: command.unconfirmed }),
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: subjectGuardDirty(retired, keys.some(key => !sameField(key, draft[key], original[key])), { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: '批次工序补充资料尚未保存或存在待核对提交，离开会丢失本次填写。' });
   React.useEffect(() => { if (currentError) focusFirstInvalid(formElement.current); }, [currentError]);
   async function close(detail) {
-    if (command.busy || reread.loading) return;
+    if (command.busy || reread.loading || settlement.loading) return;
     if (!(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
     if (command.unconfirmed) command.abandon();
     onClose();
@@ -80,10 +82,6 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
     if (!row) return names[key] + '：当前候选已不存在，请重新选择或清空。';
     return !row.eligible ? names[key] + '：' + row.unavailable_reason : null;
   }).filter(Boolean) : [];
-  React.useEffect(() => {
-    if (!done || seen.current === command.result.receipt_ref) return;
-    seen.current = command.result.receipt_ref; onCommitted(command.result);
-  }, [done, command.result]);
   const latest = !done && basis.current !== null && basis.current !== base ? basis.current : null;
   const freshOperation = latest && latest.data.operations.find(op => op.ref === operationRef);
   const review = freshOperation && !reread.loading && !basis.loadFailed && !retired ? freshOperation : null;
@@ -163,8 +161,8 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
     setDraft(current => ({ ...current, [key]: value })); setError(null);
     command.clearRejection();
   }
-  return <Modal title={'工序 ' + operation.sequence + ' · ' + operation.label} icon="wrench" guardOwner={guardOwner} locked={command.busy || reread.loading} onClose={close}
-    footer={<><Button onClick={close} disabled={command.busy || reread.loading}>{done || merged || retired ? '关闭' : '取消'}</Button>{!done && !merged && <Button form={form} type="submit" icon="check" className="btn primary"
+  return <Modal title={'工序 ' + operation.sequence + ' · ' + operation.label} icon="wrench" guardOwner={guardOwner} locked={command.busy || reread.loading || settlement.loading} onClose={close}
+    footer={<><Button onClick={close} disabled={command.busy || reread.loading || settlement.loading}>{done || merged || retired ? '关闭' : '取消'}</Button>{!done && !merged && <Button form={form} type="submit" icon="check" className="btn primary"
       disabled={saveBlocked} reason={command.unconfirmed ? '' : submitReason}>保存工序</Button>}</>}>
     <form id={form} ref={formElement} className="modal-b form" onSubmit={submit} noValidate><div className="fgrid batch-fields">
       {keys.map(key => <Field key={key} label={names[key]} path={'fields.' + key} error={currentError}>{key.endsWith('_ref') ? <select value={draft[key]} disabled={editLocked || !catalogs || merged} onChange={event => updateField(key, event.target.value)}>
@@ -180,7 +178,8 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
       <p>合并外协段不能逐道更换供应商。请在工艺资料中整段改派，再到批次中预检工序更新。</p></>}
       {allowedSet && <p style={mismatch ? { color: 'var(--ui-danger-text)' } : undefined}>{mismatch ? '所选人员未获设备操作授权。' : '设备授权人员：'}{allowedOperatorLabels.join('、') || '无'}</p>}
       {unsuitable.length > 0 && <p role="status">{unsuitable.join('；')}</p>}
-      <ErrorBox error={error} excludePaths={paths} /><ErrorBox error={choices.error} /><Feedback command={command} excludePaths={error ? [] : paths} />
+      <ErrorBox error={error} excludePaths={paths} /><ErrorBox error={choices.error} /><Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
+      {done && <SavedResult settlement={settlement} />}
       {!done && !merged && <Button icon="refresh-cw" disabled={locked || retired} onClick={reload}>{WorkbenchTerms.refresh_latest}</Button>}
       {review && <div role="status"><p>已读到最新工序资料，未覆盖您已填写的项。</p><Button onClick={acceptReview} disabled={locked}>{WorkbenchTerms.accept_latest}</Button></div>}
     </form>

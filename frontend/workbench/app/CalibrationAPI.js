@@ -10,7 +10,7 @@ function input(value = {}) {
   if (!object(value) || Object.keys(value).some(key => !(key in defaults) && key !== 'snapshot_ref')) throw failure('筛选条件不受支持，未切换到其他范围。');
   const result = { ...defaults, ...value };
   if (typeof result.query !== 'string' || result.query.length > 200 || result.query.includes('\0') || result.part_ref !== null && !ref48(result.part_ref)
-    || ![null, 'internal', 'external', 'unknown'].includes(result.source) || !['all', 'suggested', 'insufficient_data'].includes(result.status)
+    || ![null, 'internal', 'external', 'unknown'].includes(result.source) || !['all', 'suggested', 'collecting', 'has_samples', 'insufficient_data'].includes(result.status)
     || !['all', 'over_20_percent'].includes(result.deviation) || !(result.sort in sorts) || !['asc', 'desc'].includes(result.direction)
     || !Number.isInteger(result.page) || result.page < 1 || result.page > 1000000 || !Number.isInteger(result.size) || result.size < 1 || result.size > 200
     || result.snapshot_ref !== undefined && (typeof result.snapshot_ref !== 'string' || !result.snapshot_ref)) throw failure('筛选或记录编号无效，请核对后重试。');
@@ -29,8 +29,11 @@ function initial(value) {
   return input({ ...value.scope, ...value.table });
 }
 
-async function readView(value, signal) {
+// checkSuggestionRef 是要后端核对“还在不在当前筛选结果里”的已选建议（不核对时传 null）：它只换回 checked_suggestion，
+// 不进筛选范围，也不进快照票绑定。它是宿主当前的选择，来源已准入（页面上下文经 initial 核对，或取自列表行的 suggestion_ref）。
+async function readView(value, signal, checkSuggestionRef) {
   const wanted = input(value);
+  if (checkSuggestionRef !== null) wanted.check_suggestion_ref = checkSuggestionRef;
   return APSWorkbenchTransport.read(base, encode(wanted), { signal });
 }
 
@@ -45,7 +48,7 @@ const bindingFields = ['template_operation_ref', 'template_revision', 'template_
   'old_unit_hours', 'suggested_unit_hours', 'sample_count', 'eligible_sample_count', 'candidate_count', 'excluded_count', 'sample_refs', 'sample_revisions', 'exclusion_reasons', 'method_version'];
 
 function exportReason(data, format) {
-  if (!data.summary.total) return '当前筛选没有可导出的记录。';
+  if (!data.page.total) return '当前筛选没有可导出的记录。';
   if (!data.exports.formats.includes(format)) return '当前来源不支持此导出格式。';
   return '';
 }
@@ -53,12 +56,13 @@ function exportReason(data, format) {
 async function download(result, value, format, signal) {
   const query = input(value), reason = exportReason(result.data, format);
   if (reason) throw failure(reason);
-  const file = await APSWorkbenchTransport.download(base + '/export', encode({ ...query, format }), { signal, types: [APSWorkbenchTransport.types[format]] });
+  query.format = format;
+  const file = await APSWorkbenchTransport.download(base + '/export', encode(query), { signal, types: [APSWorkbenchTransport.types[format]] });
   if (file.header('X-Workbench-Snapshot-Ref') !== result.meta.snapshot_ref || file.header('X-Workbench-As-Of') !== result.meta.as_of
-    || file.header('X-Workbench-Row-Count') !== String(result.data.summary.total)) throw failure('导出的数据版本或总行数不一致，文件没有保存，请刷新后重试。', { code: 'snapshot_stale' });
+    || file.header('X-Workbench-Row-Count') !== String(result.data.page.total)) throw failure('导出的数据版本或总行数不一致，文件没有保存，请刷新后重试。', { code: 'snapshot_stale' });
   if (signal.aborted) throw failure('导出已取消，文件未保存。');
   APSWorkbenchTransport.saveBlob(file.filename, file.blob);
-  return { rows: result.data.summary.total };
+  return { rows: result.data.page.total };
 }
 
 // column_filters 已由 input() 规范成对象；空对象不上送。

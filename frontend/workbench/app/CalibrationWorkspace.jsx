@@ -9,7 +9,6 @@ import { EmptyState } from './ResourceControls.jsx';
 import CalibrationDetail from './CalibrationDetail.jsx';
 import { ProcessDetailView } from './ProcessDetail.jsx';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
-import { isEntityNotFound } from './shared/session/subject-lifecycle.js';
 
 const isStale = err => Boolean(err && (err.code === 'snapshot_stale' || err.code === 'calibration_source_changed'));
 
@@ -18,11 +17,15 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   const { Button, ErrorBox } = C;
   const [part, setPart] = React.useState(null);
   const [input, setInput] = React.useState(initialInput);
+  const [queryDraft, setQueryDraft] = React.useState(initialInput.query);
   const [widths, setWidths] = React.useState(initialContext.table_widths || {});
   const [selected, setSelected] = React.useState(initialContext.selected || null), [sampleRef, setSample] = React.useState(initialContext.sample_ref || null);
   const [format, setFormat] = React.useState('csv');
   const [notice, setNotice] = React.useState(''), [error, setError] = React.useState(null), [downloading, setDownloading] = React.useState(false);
   const [stale, setStale] = React.useState(false);
+  // 改变侧栏记忆键（筛选、排序、分页、所选建议与完工记录、列宽）的用户操作同步解开本条目的侧栏锁；
+  // 读回后退选、采用后刷新等由读取结算触发的改动不解锁。
+  const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const [listState, setListState] = React.useState({ loading: true, result: null, error: null });
   const [detailState, setDetailState] = React.useState({ loading: false, result: null, error: null });
   const downloadAbort = React.useRef(null), listAbortRef = React.useRef(null), detailAbortRef = React.useRef(null);
@@ -84,9 +87,10 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     setInput(nextInput);
     setListState({ loading: true, result: null, error: null });
     setDetailState({ loading: false, result: null, error: null });
+    const targetSelected = selectedRef.current;
     let nextList;
     try {
-      nextList = await A.readView(nextInput, controller.signal);
+      nextList = await A.readView(nextInput, controller.signal, targetSelected);
     } catch (listErr) {
       if (mountedRef.current && listGenRef.current === listGen && !controller.signal.aborted) {
         listAbortRef.current = null;
@@ -100,8 +104,11 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     pageRef.current = nextList.data.page.number;
     listResultRef.current = nextList;
     setListState({ loading: false, result: nextList, error: null });
-    const targetSelected = selectedRef.current;
-    if (!targetSelected || staleRef.current) return;
+    // 读取期间关掉了详情就按现在的选择，不再动它。
+    if (targetSelected === null || selectedRef.current !== targetSelected) return;
+    // 所选建议已离开当前筛选（后端按完整筛选结果核对）：和新列表一起当场退选、收起详情，不发详情读取。
+    if (!nextList.data.checked_suggestion.in_scope) { selectTemplate(null); return; }
+    if (staleRef.current) return;
     await loadDetail(targetSelected, nextList, nextInput);
   }
   function selectTemplate(value) {
@@ -137,51 +144,39 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     );
     let nextList;
     try {
-      nextList = await A.readView(nextInput, signal);
+      nextList = await A.readView(nextInput, signal, targetSelected);
     } catch (listErr) {
       if (isCurrentStage() && isStale(listErr)) { staleRef.current = true; setStale(true); }
       throw listErr;
     }
     if (!isCurrentStage()) return undefined;
     const committedInput = { ...baseInput, page: nextList.data.page.number };
+    // 落到页面：换上新列表；所选建议仍在当前筛选里就同时换上同票读到的新详情，已离开就退选、收起详情。
+    const land = nextDetail => {
+      if (!isCurrentStage()) return false;
+      cancelDownload();
+      inputRef.current = committedInput;
+      pageRef.current = nextList.data.page.number;
+      listResultRef.current = nextList;
+      staleRef.current = false;
+      setInput(committedInput);
+      setListState({ loading: false, result: nextList, error: null });
+      if (nextDetail === null) selectTemplate(null);
+      else setDetailState({ loading: false, result: nextDetail, error: null });
+      setError(null); setNotice(''); setStale(false);
+      return true;
+    };
+    if (targetSelected === null || !nextList.data.checked_suggestion.in_scope) return { inScope: false, commit: () => land(null) };
     const nextBound = { ...committedInput, snapshot_ref: nextList.meta.snapshot_ref };
     let nextDetail;
     try {
       nextDetail = await A.detail(targetSelected, nextBound, signal);
     } catch (detailErr) {
-      if (isCurrentStage()) {
-        if (isEntityNotFound(detailErr)) {
-          cancelDownload();
-          inputRef.current = committedInput;
-          pageRef.current = nextList.data.page.number;
-          listResultRef.current = nextList;
-          staleRef.current = false;
-          setInput(committedInput);
-          setListState({ loading: false, result: nextList, error: null });
-          setDetailState({ loading: false, result: null, error: detailErr });
-          setError(null); setNotice(''); setStale(false);
-          throw Object.assign(detailErr, { templateNotFound: true });
-        }
-        if (isStale(detailErr)) { staleRef.current = true; setStale(true); }
-      }
+      if (isCurrentStage() && isStale(detailErr)) { staleRef.current = true; setStale(true); }
       throw detailErr;
     }
     if (!isCurrentStage()) return undefined;
-    return {
-      commit() {
-        if (!isCurrentStage()) return false;
-        cancelDownload();
-        inputRef.current = committedInput;
-        pageRef.current = nextList.data.page.number;
-        listResultRef.current = nextList;
-        staleRef.current = false;
-        setInput(committedInput);
-        setListState({ loading: false, result: nextList, error: null });
-        setDetailState({ loading: false, result: nextDetail, error: null });
-        setError(null); setNotice(''); setStale(false);
-        return true;
-      }
-    };
+    return { inScope: true, commit: () => land(nextDetail) };
   }
   React.useEffect(() => {
     mountedRef.current = true;
@@ -200,6 +195,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     loadWorkspace(nextInput, true);
   }
   function change(patch) {
+    unlockSidebar();
     cancelDownload();
     const nextInput = A.input({ ...inputRef.current, ...patch, page: 1, snapshot_ref: undefined });
     selectedRef.current = null;
@@ -208,10 +204,14 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   }
   function page(patch) {
     if (patch.size !== undefined) return change(patch);
+    unlockSidebar();
     const nextInput = { ...inputRef.current, ...patch, snapshot_ref: result.meta.snapshot_ref };
     setNotice('');
     loadWorkspace(nextInput, false);
   }
+  function pickTemplate(value) { unlockSidebar(); selectTemplate(value); }
+  function pickSample(value) { unlockSidebar(); setSample(value); }
+  function resizeColumn(key, value) { unlockSidebar(); setWidths(old => ({ ...old, [key]: value })); }
   async function download() {
     if (downloading || !result || stale) return;
     if (downloadAbort.current) downloadAbort.current.abort();
@@ -233,13 +233,22 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   return <section className="calib-workbench calibration-live" aria-label="工时定额校准" data-ready={!!data} data-source="production" data-stale={stale}>
     <header className="ca-heading"><div><h2 className="wb-page-title">工时定额校准</h2><p className="ca-muted wb-page-context">模板定额与实际加工记录{result ? ' · ' + WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(result.meta.as_of)) : ''}</p></div>
       <div className="ca-actions"><Button icon="refresh-cw" aria-label="刷新校准数据" busy={listState.loading} disabled={downloading} onClick={reload} />
-        <CalibrationAdoptionAction selected={selected} detail={detailState.result && detailState.result.data} loading={listState.loading || detailState.loading} detailError={detailState.error} stale={stale} onStageRefresh={stageRefresh} onCommitted={reload} />
+        <CalibrationAdoptionAction selected={selected} detail={detailState.result && detailState.result.data} loading={listState.loading || detailState.loading} stale={stale} onStageRefresh={stageRefresh} />
         <Button icon="arrow-right" disabled={!data || disabled} onClick={() => onNavigate('review', { return_to: { view: 'calib', context: remembered } })}>执行复盘</Button></div></header>
     <div className="ca-overview">
-      <C.Filters value={input} onChange={change} disabled={disabled} />
+      <C.Filters value={input} queryDraft={queryDraft} onQueryDraftChange={setQueryDraft}
+        onSearch={() => change({ query: queryDraft })}
+        onClear={() => { setQueryDraft(''); change({ query: '', source: null, status: 'all', deviation: 'all', column_filters: {} }); }}
+        onChange={change} disabled={disabled} />
       {input.part_ref && <p className="ca-muted">已限定零件来源 <Button icon="x" aria-label="清除零件限定" disabled={disabled} onClick={() => change({ part_ref: null })} /></p>}
-      {data && <div className="ca-metrics">{[['模板工序', 'total'], ['绝对偏差 > 20%', 'over_20_percent'], ['已有建议', 'suggested'], ['数据不足', 'insufficient_data']].map(([label, key]) =>
-        <div className="ca-metric" key={key}><span>{label}</span><strong>{data.summary[key]}</strong></div>)}</div>}
+      {data && <div className="ca-metrics" role="group" aria-label="校准底集概览">{[
+        { key: 'total', label: '模板工序', active: input.status === 'all', onClick: () => change({ status: 'all' }) },
+        { key: 'suggested', label: '已有建议', active: input.status === 'suggested', onClick: () => change({ status: input.status === 'suggested' ? 'all' : 'suggested' }) },
+        { key: 'collecting', label: '积累中', active: input.status === 'collecting', onClick: () => change({ status: input.status === 'collecting' ? 'all' : 'collecting' }) },
+        { key: 'insufficient_data', label: '数据不足', active: input.status === 'insufficient_data', onClick: () => change({ status: input.status === 'insufficient_data' ? 'all' : 'insufficient_data' }) },
+        { key: 'over_20_percent', label: '绝对偏差 > 20%', active: input.deviation === 'over_20_percent', onClick: () => change({ deviation: input.deviation === 'over_20_percent' ? 'all' : 'over_20_percent' }) }
+      ].map(card => <button type="button" className="ca-metric" key={card.key} data-metric={card.key} aria-pressed={card.active} disabled={disabled}
+        onClick={card.onClick}><span>{card.label}</span><strong>{data.summary[card.key]}</strong></button>)}</div>}
     </div>
     <ErrorBox error={staleOnly ? null : shownError} />
     {stale && <p className="ca-note" role="alert">{WorkbenchTerms.outcomes.stale}</p>}
@@ -247,18 +256,18 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     {listState.loading && <EmptyState kind="loading" title="正在读取校准记录" />}{notice && <p role="status">{notice}</p>}
     <div className={selected ? 'wb-detail-layout' : ''}><div className="ca-list-pane">
       {data && data.source_constraints.map(item => <p className="ca-note" key={item.code}>{item.message}</p>)}
-      <div className="ca-tools"><h3>校准明细</h3><label>排序<select aria-label="排序列" disabled={disabled} value={input.sort} onChange={event => change({ sort: event.target.value })}>
+      <div className="ca-tools"><h3>校准明细{data ? '（' + data.page.total + ' 项）' : ''}</h3><label>排序<select aria-label="排序列" disabled={disabled} value={input.sort} onChange={event => change({ sort: event.target.value })}>
         {Object.entries(A.sorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <label>顺序<select aria-label="排序方向" disabled={disabled} value={input.direction} onChange={event => change({ direction: event.target.value })}><option value="asc">升序</option><option value="desc">降序</option></select></label>
         <div className="ca-actions ca-actions-end"><label>格式<select aria-label="导出格式" value={format} disabled={disabled || !data} onChange={event => setFormat(event.target.value)}><option value="csv">CSV</option><option value="xlsx">XLSX</option></select></label>
           <Button transfer="export" busy={downloading} disabled={disabled || !data} reasonDisplay="tooltip" reason={data ? A.exportReason(data, format) : ''} onClick={download}>导出全部筛选</Button></div></div>
-      <C.Table rows={data ? data.items : []} hasResult={Boolean(data)} loading={listState.loading && !data} selected={selected} disabled={disabled} onPart={setPart} onSelect={selectTemplate}
-        scope={bound} widths={widths} total={data ? data.summary.total : undefined} onResize={(key, value) => setWidths(old => ({ ...old, [key]: value }))}
+      <C.Table rows={data ? data.items : []} hasResult={Boolean(data)} loading={listState.loading && !data} selected={selected} disabled={disabled} onPart={setPart} onSelect={pickTemplate}
+        scope={bound} widths={widths} total={data ? data.page.total : undefined} onResize={resizeColumn}
         onSort={(sort, direction) => change({ sort: direction ? sort : 'part_no', direction: direction || 'asc' })}
         onFilter={(key, rule) => { const filters = { ...input.column_filters }; if (rule === null) delete filters[key]; else filters[key] = rule; change({ column_filters: filters }); }} />
       <C.Page page={data ? data.page : { number: currentPage, size: input.size }} onChange={page} disabled={disabled || !data} />
-    </div>{selected && <CalibrationDetail result={detailState.result} busy={detailState.loading || listState.loading} error={detailState.error} stale={stale} selected={selected} sampleRef={sampleRef} onSample={setSample}
-      onClose={() => selectTemplate(null)} onRefresh={reload} />}</div>
+    </div>{selected && <CalibrationDetail result={detailState.result} busy={detailState.loading || listState.loading} error={detailState.error} stale={stale} selected={selected} sampleRef={sampleRef} onSample={pickSample}
+      onClose={() => pickTemplate(null)} onRefresh={reload} />}</div>
     {part && <ProcessDetailView partRef={part.part_ref} initialStage="hours" templateOperationRef={part.template_operation_ref} onClose={() => setPart(null)} />}
   </section>;
 }

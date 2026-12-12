@@ -14,7 +14,13 @@ const sameConfig = (a, b) => A.fields.every(field => sameFieldValue(fieldKind(fi
 
 function SystemMaintenanceConfig({ revision, command, active, tab, ...preferences }) {
   const [draft, setDraft] = React.useState(null), [validated, setValidated] = React.useState(false);
-  const [base, setBase] = React.useState(null), [replace, setReplace] = React.useState(false), [mergeError, setMergeError] = React.useState(null);
+  // base 是接纳的那次配置读取，写票只认它。saved 是唯一已确认的已存值（八项与默认项）：接纳配置读取时取读取的八项；
+  // 配置保存确收（committed / unchanged）的回执一到就取回执带回的八项，草稿不等重读回来才不算未保存。
+  // 回执只在到达时记一次：之后「确认结果」清掉反馈横幅、自动重读还没落定或切走页签，saved 都稳在确收值，不退回旧读取。
+  const [base, setBase] = React.useState(null), [saved, setSaved] = React.useState(null), [seenReceipt, setSeenReceipt] = React.useState(null);
+  const configReceipt = command.result && command.result.kind === 'config' ? command.result : null;
+  if (configReceipt && configReceipt !== seenReceipt) { setSeenReceipt(configReceipt); setSaved(configReceipt.command.data.config); }
+  const [replace, setReplace] = React.useState(false), [mergeError, setMergeError] = React.useState(null);
   const mounted = React.useRef(true);
   React.useEffect(() => {
     mounted.current = true;
@@ -23,7 +29,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
   const request = useQuery(signal => A.read('config', {}, signal), [revision], { enabled: active }), incoming = request.result && request.result.data;
   // 配置读取持有写入依据：保存送出的票被明确判过期后，「确认结果」只清本次反馈，重新读到八项配置才恢复保存资格。
   const basis = useWriteBasis(command.ledger, request.result);
-  const validation = A.normalize(draft || {}), changed = Boolean(base && draft && !sameConfig(draft, base.values));
+  const validation = A.normalize(draft || {}), changed = Boolean(base && draft && !sameConfig(draft, saved.values));
   const onConfigTab = tab === 'config';
   const configBusy = Boolean(command.busy && command.intent && command.intent.action === 'config');
   const configRefreshing = command.configRefreshing;
@@ -31,7 +37,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
   const configError = command.intent && command.intent.action === 'config' ? command.error : null;
   const baseRejected = Boolean(base) && !basis.usable(base.write_context.write_token);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
-    dirty: Boolean(changed || configBusy || configRefreshing || command.configUnconfirmed),
+    dirty: Boolean(changed || configBusy || command.configUnconfirmed),
     message: configBusy
       ? '配置正在保存中，结果尚未确认；离开将放弃本次保存核对，确认离开吗？'
       : command.configUnconfirmed
@@ -41,20 +47,22 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
   React.useEffect(() => {
     if (!onConfigTab && !command.busy && !configRefreshing) {
       if (command.configUnconfirmed) command.abandonConfig();
-      if (base) { setDraft({ ...base.values }); setValidated(false); setReplace(false); setMergeError(null); }
+      if (base) { setDraft({ ...saved.values }); setValidated(false); setReplace(false); setMergeError(null); }
     }
-  }, [onConfigTab, base, command.configUnconfirmed, command.busy, configRefreshing]);
+  }, [onConfigTab, saved, command.configUnconfirmed, command.busy, configRefreshing]);
+  // 接纳一次配置读取：保存确收会触发重读、确收前发出的旧读取不会晚到，所以接纳时已到的回执都早于这次读取，已存值换成读到的八项。
+  function adopt(read) { setBase(read); setSaved(read); }
   React.useEffect(() => {
     if (!incoming) return;
-    // A receipt or revision alone cannot settle a draft; all eight read-back values must match.
+    // 只有八项配置值能结算草稿：保存回执带回的八项（见 saved）或这里重读到的八项；单凭回执编号或版本号不算。
     const matchesDraft = Boolean(draft && sameConfig(draft, incoming.values));
-    const matchesBase = Boolean(base && sameConfig(base.values, incoming.values));
+    const matchesBase = Boolean(base && sameConfig(saved.values, incoming.values));
     // 新读到的配置晚于已有的过期拒绝，接纳它之后那条过期反馈就不再成立。
     if (!changed || matchesDraft) {
-      setBase(incoming); setDraft({ ...incoming.values }); setValidated(false); setMergeError(null);
+      adopt(incoming); setDraft({ ...incoming.values }); setValidated(false); setMergeError(null);
       if (stale(configError)) command.clearConfigRejection();
     } else if (matchesBase) {
-      setBase(incoming); setMergeError(null);
+      adopt(incoming); setMergeError(null);
       if (stale(configError)) command.clearConfigRejection();
     }
   }, [incoming]);
@@ -62,7 +70,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
   const [rejectedDraft, setRejectedDraft] = React.useState(null);
   React.useEffect(() => { setRejectedDraft(configError ? draft : null); }, [configError]);
   const rejected = rejectedDraft !== null && rejectedDraft === draft ? fieldErrors(configError) : [];
-  const remoteChanged = Boolean(incoming && base && !sameConfig(base.values, incoming.values));
+  const remoteChanged = Boolean(incoming && base && !sameConfig(saved.values, incoming.values));
   const needsMerge = Boolean(remoteChanged && changed && !sameConfig(draft, incoming.values));
   const ready = Boolean(incoming && base && !needsMerge);
   const reason = command.locked ? command.lockedReason
@@ -76,7 +84,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
   const reread = useGuardedRun({ intent: command.configSession, guardOwner, getSubject: () => 'system-config' });
   function replaceDraft(res) {
     command.clearConfigRejection();
-    setBase(res.data); setDraft({ ...res.data.values }); setValidated(false);
+    adopt(res.data); setDraft({ ...res.data.values }); setValidated(false);
   }
   async function refreshConfig({ discardDraft }) {
     setMergeError(null);
@@ -92,9 +100,9 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
       command.abandonConfig();
     } else command.clearConfigRejection();
     const specs = A.fields.map(field => ({ key: field.key, label: field.label, kind: fieldKind(field) }));
-    const merged = reconcileDraft(draft, base.values, incoming.values, specs);
+    const merged = reconcileDraft(draft, saved.values, incoming.values, specs);
     const notice = reconcileNotice(merged);
-    setBase(incoming);
+    adopt(incoming);
     setDraft(merged.draft);
     setValidated(false);
     setMergeError(notice ? failure(notice) : null);
@@ -129,12 +137,12 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               <input id={'sm-maintenance-' + field.key} type="number" step={1} value={draft[field.key]} disabled={editLocked} aria-invalid={!!problem}
                 aria-describedby={'sm-maintenance-help-' + field.key} onChange={event => updateField(field.key, event.target.value)} /><span>{field.unit}</span></div>}
             <small id={'sm-maintenance-help-' + field.key} className={problem ? 'sm-error' : 'sm-meta'}>{problem || (field.switch ? '正式配置' : '填写整数，单位：' + field.unit)}</small>
-            {base.defaulted_fields.includes(field.key) ? <small className="sm-meta">默认值，尚未保存</small> : <small className="sm-meta">已存值：{field.switch ? base.values[field.key] === 'yes' ? '已开启' : '已关闭' : base.values[field.key]}</small>}
+            {saved.defaulted_fields.includes(field.key) ? <small className="sm-meta">默认值，尚未保存</small> : <small className="sm-meta">已存值：{field.switch ? saved.values[field.key] === 'yes' ? '已开启' : '已关闭' : saved.values[field.key]}</small>}
           </div>
         </div>; })}
       </fieldset>)}</div>
-        <div className="sm-form-footer"><span className="sm-meta">{changed ? '有未保存修改' : base.defaulted_fields.length ? '含默认项，还需核对后保存' : '当前值已读取'}</span><div className="sm-actions">
-          <C.Button icon="rotate-ccw" disabled={command.configUnconfirmed ? (command.busy || configRefreshing) : (!!reason || configRefreshing || !changed)} onClick={requestDiscard}>放弃草稿</C.Button><C.Button icon="save" type="submit" className="btn primary" disabled={command.configUnconfirmed ? (command.busy || command.configReplayLocked || configRefreshing) : (!!reason || configRefreshing)} reason={command.configUnconfirmed ? command.configReplayReason : reason}>保存维护配置</C.Button>
+        <div className="sm-form-footer"><span className="sm-meta">{changed ? '有未保存修改' : saved.defaulted_fields.length ? '含默认项，还需核对后保存' : '当前值已读取'}</span><div className="sm-actions">
+          <C.Button icon="rotate-ccw" disabled={command.configUnconfirmed ? (command.busy || configRefreshing) : (!!reason || configRefreshing || !changed)} onClick={requestDiscard}>放弃草稿</C.Button><C.Button icon="check" type="submit" className="btn primary" disabled={command.configUnconfirmed ? (command.busy || command.configReplayLocked || configRefreshing) : (!!reason || configRefreshing)} reason={command.configUnconfirmed ? command.configReplayReason : reason}>保存维护配置</C.Button>
         </div></div>{validated && !validation.valid && <p className="sm-error" role="alert">有几项填得不对，配置没有保存。请修正标红的项。</p>}
       </form>}
       <details className="sm-rules sm-config-help"><summary>生效范围与自动维护规则</summary>

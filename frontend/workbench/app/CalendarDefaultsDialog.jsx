@@ -8,12 +8,13 @@ import { Button, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.j
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
 import { Feedback } from './ResourceForms.jsx';
-import { RefreshResult } from './CalendarFields.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { failure, samePeriods } from './shared/contract/kit.js';
 
 // 默认工作时间每次开窗自己读，写入依据持有者留在窗内：latest 是本窗最近一次读取（重读进行中或失败时为空），
 // base 是草稿所依据的那次读取。重读到的新读取不覆盖草稿，派生成待核对，由用户选择保留草稿还是采用最新设置。
-function CalendarDefaultsDialog({ command, onClose, refreshState, onRefresh }) {
+// settlement 是宿主对这次回执的写后读结算：重读进行中锁住全部关闭入口，读回本月宿主就关窗，读不回窗口留着给「刷新保存结果」。
+function CalendarDefaultsDialog({ command, onClose, settlement }) {
   const request = useQuery(signal => APSResourceAPI.forNamespace('calendar').calendarDefaults(signal), []);
   const basis = useWriteBasis(command.ledger, request.result), latest = basis.current;
   const [base, setBase] = React.useState(null), [periods, setPeriods] = React.useState(null), [error, setError] = React.useState(null);
@@ -35,7 +36,7 @@ function CalendarDefaultsDialog({ command, onClose, refreshState, onRefresh }) {
     message: '默认工作时间有尚未保存的修改或待核对提交。' });
   const reread = useGuardedRun({ intent: command, guardOwner: owner, getSubject: () => 'calendar-defaults' });
   async function close(detail) {
-    if (command.busy) return;
+    if (command.busy || settlement.loading) return;
     if (!(detail && detail.guardConfirmed === true && detail.guardOwner === owner) && !await WorkbenchGuards.confirmLeave({ owner })) return;
     if (command.unconfirmed) command.abandon();
     onClose();
@@ -80,14 +81,14 @@ function CalendarDefaultsDialog({ command, onClose, refreshState, onRefresh }) {
     setPeriods(next); setError(null);
     command.clearRejection();
   }
-  return <Modal title="修改默认工作时间" icon="calendar-days" onClose={close} guardOwner={owner} locked={command.busy}
-    footer={<><Button disabled={command.busy} onClick={close}>{done ? '关闭' : '取消'}</Button>
+  return <Modal title="修改默认工作时间" icon="calendar-days" onClose={close} guardOwner={owner} locked={command.busy || settlement.loading}
+    footer={<><Button disabled={command.busy || settlement.loading} onClick={close}>{done ? '关闭' : '取消'}</Button>
       {!done && <Button type="submit" form={formId} className="btn primary" disabled={command.unconfirmed ? disabled : (disabled || !!review)} reason={command.unconfirmed ? '' : reason}>保存默认工作时间</Button>}</>}>
     <form id={formId} ref={formRef} className="modal-b form scroll" onSubmit={save} noValidate>
       <p>保存后，所有未单独设置的工作日使用这些时段；已有单日班表和个人班表按各自设置执行，周末默认休息。</p>
       {periods && <WorkPeriodFields value={periods} path="periods" error={error || command.error} onChange={updatePeriods} disabled={editLocked} label="默认工作时段" />}
       {request.loading && <p role="status">正在读取默认工作时间…</p>}
-      <ErrorBox error={request.error} /><ErrorBox error={error} excludePaths={periods ? ['periods'] : []} /><Feedback command={command} excludePaths={error || !periods ? [] : ['periods']} />
+      <ErrorBox error={request.error} /><ErrorBox error={error} excludePaths={periods ? ['periods'] : []} /><Feedback command={command} excludePaths={error || !periods ? [] : ['periods']} settlement={settlement} />
       {!done && (request.error || stale || command.phase === 'rejected') && <div className="wb-actions">
         {stale && <Button disabled={command.busy || request.loading} icon="refresh-cw" onClick={() => reload(false)}>刷新最新设置（保留草稿）</Button>}
         <Button disabled={command.busy || request.loading} icon="refresh-cw" onClick={() => reload(true)}>采用最新设置，重新填写</Button></div>}
@@ -100,7 +101,7 @@ function CalendarDefaultsDialog({ command, onClose, refreshState, onRefresh }) {
           {showDraftChoice && <Button disabled={disabled} onClick={() => acceptReview(false)}>{hasConflict ? '保留我的草稿（将覆盖最新设置）' : '保留草稿并采用最新设置'}</Button>}
           <Button disabled={disabled} onClick={() => acceptReview(true)}>{showDraftChoice ? '采用最新默认时段（放弃草稿）' : '采用最新默认时段'}</Button>
         </div></div>}
-      {done && <RefreshResult state={refreshState} onRefresh={onRefresh} />}
+      {done && <SavedResult settlement={settlement} subject="工作日历" />}
     </form>
   </Modal>;
 }

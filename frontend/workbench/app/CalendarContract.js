@@ -11,18 +11,20 @@ function displayNumber(value) {
   const tidy = Number(value.toPrecision(15));
   return String(Math.abs(value - tidy) <= Math.abs(value) * Number.EPSILON * 2 ? tidy : value);
 }
-function draft(value) {
-  if (Array.isArray(value)) return { type: 'work',
-    periods: value, defaultPeriods: value,
-    eff: '100', allowNormal: 'yes', allowUrgent: 'yes', note: '' };
-  return { type: value.fields.type, allowNormal: value.fields.allowNormal, allowUrgent: value.fields.allowUrgent,
-    defaultPeriods: value.default_periods,
-    periods: value.fields.periods,
-    eff: displayNumber(value.fields.eff), note: value.fields.note ?? '' };
+// 一天草稿里的上班安排（工作时段与两项许可），全局与个人日历的草稿共用这一份。
+// 上班 / 休息来回切换只换 type，这份安排原样保留，含用户明确清空的空时段和手动改的许可。
+// 原本休息、自己没存工作时段的一天，先放默认工作时段，普通件和急件都可以，第一次改上班就用它；
+// 自己存着时段的休息日（全局日历文件导入的假期带工时）用它自己存的时段和许可。
+function workPart(rest, periods, allowNormal, allowUrgent, defaultPeriods) {
+  if (rest && !periods.length) return { periods: defaultPeriods, allowNormal: 'yes', allowUrgent: 'yes' };
+  return { periods, allowNormal, allowUrgent };
 }
-function switchType(value, type) {
-  if (type !== 'work' || value.type !== 'rest' || value.periods.length) return { ...value, type };
-  return { ...value, type, periods: value.defaultPeriods, allowNormal: 'yes', allowUrgent: 'yes' };
+function draft(value) {
+  if (Array.isArray(value)) return { type: 'work', periods: value, eff: '100', allowNormal: 'yes', allowUrgent: 'yes', note: '' };
+  const fields = value.fields;
+  return { type: fields.type,
+    ...workPart(fields.type === 'rest', fields.periods, fields.allowNormal, fields.allowUrgent, value.default_periods),
+    eff: displayNumber(fields.eff), note: fields.note ?? '' };
 }
 function effNumber(value) {
   const result = parseDecimalText(value);
@@ -63,11 +65,12 @@ function reconcile(local, beforeDay, afterDay) {
         { key: 'note', label: '备注', kind: 'trim' }
       ];
   const merged = reconcileDraft(local, previous, fresh, specs);
-  merged.draft.defaultPeriods = fresh.defaultPeriods;
   return { ...merged, notice: reconcileNotice(merged) };
 }
+// 原来就登记为休息日的一天（范围设置没有原行）。仍选休息时原样保存：不发时段，已登记的时段和许可都不变。
+const storedRest = original => Boolean(original && original.explicit && original.fields.type === 'rest');
 function input(value, original) {
-  const keepExistingRestPeriods = Boolean(original && original.explicit && original.fields.type === 'rest' && value.type === 'rest');
+  const keepExistingRestPeriods = storedRest(original) && value.type === 'rest';
   const periods = value.type === 'rest' ? [] : value.periods;
   const issue = APSWorkPeriods.validate(periods);
   if (issue) throw failure(issue, { fields: [{ path: 'fields.periods', message: issue }] });
@@ -109,6 +112,6 @@ function tag(row) {
   }
   return { tone, text };
 }
-const APSCalendarContract = { path, draft, sameWorkdaySchedule, sameDraft, reconcile, switchType, input, tag, displayNumber };
-export { APSCalendarContract, path, draft, sameWorkdaySchedule, sameDraft, reconcile, switchType, input, tag, displayNumber };
+const APSCalendarContract = { path, workPart, draft, sameWorkdaySchedule, sameDraft, reconcile, storedRest, input, tag, displayNumber };
+export { APSCalendarContract, path, workPart, draft, sameWorkdaySchedule, sameDraft, reconcile, storedRest, input, tag, displayNumber };
 export default APSCalendarContract;

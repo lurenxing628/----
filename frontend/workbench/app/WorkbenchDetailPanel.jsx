@@ -1,10 +1,13 @@
 import React from './shared/runtime/react.js';
 import ResourceControls from './ResourceControls.jsx';
+import { useDetailStack } from './shared/ui/detail-stack.js';
 
 function WorkbenchDetailPanel({ title, subtitle, actions, onClose, children, detailKey, triggerRef, autoFocus = true, className = '' }) {
   const panel = React.useRef(null), heading = React.useRef(null), trigger = React.useRef(document.activeElement);
   const movedFocus = React.useRef(false);
   const id = React.useId();
+  // 抽屉都挂在 .wb-detail-layout 里：并排 / 堆叠由共享并排预算按容器实测决定；这条测量先于下面的聚焦与滚入执行。
+  const isStacked = useDetailStack(panel, '.wb-detail-layout');
   React.useLayoutEffect(() => {
     if (!autoFocus) return;
     const active = triggerRef && triggerRef.current || document.activeElement;
@@ -13,7 +16,7 @@ function WorkbenchDetailPanel({ title, subtitle, actions, onClose, children, det
     movedFocus.current = true;
     const rect = heading.current.getBoundingClientRect(), shell = document.querySelector('.top-header');
     const top = shell ? shell.getBoundingClientRect().bottom : 0;
-    if (window.matchMedia('(max-width: 1279px)').matches || rect.top < top || rect.bottom > innerHeight) panel.current.scrollIntoView({ block: 'start', inline: 'nearest' });
+    if (isStacked() || rect.top < top || rect.bottom > innerHeight) panel.current.scrollIntoView({ block: 'start', inline: 'nearest' });
   }, [detailKey, autoFocus]);
   React.useLayoutEffect(() => () => {
     if (!movedFocus.current) return;

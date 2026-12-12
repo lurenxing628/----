@@ -1,6 +1,6 @@
 import RunGenerationContract from './RunGenerationContract.js';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
-import { object, ref48, isDate, localTime, moveDay, today, failure } from './shared/contract/kit.js';
+import { object, ref48, isDate, localTime, moveDay, failure } from './shared/contract/kit.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
 // 本文件另外保证：排产检查结果对应本次范围与规则。
@@ -56,19 +56,29 @@ function admit(value, normalizeHold) {
 function admitDraft(value) {
   return admit(value, true);
 }
-function defaults() {
-  // “今天”取本机日期；结束日在它上面按日历加 6 天。
-  const start = today();
-  return { batch_refs: [], start_date: start, end_date: moveDay(start, 6), ready_check: true, material_strategy: 'strict', missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals' };
+const QUICK_WINDOW_PRESETS = Object.freeze([
+  ['7d', '近7天', 6],
+  ['1m', '近1月', 29],
+  ['3m', '近3月', 89],
+  ['6m', '近半年', 179],
+]);
+function windowEndForPreset(start, offsetDays) {
+  return moveDay(start, offsetDays);
+}
+function defaults(defaultWindow) {
+  // 默认 7 天起止窗口由后端偏好首读按服务端工厂日期单一交付，浏览器不再各自推算“今日”。
+  const start_date = defaultWindow ? defaultWindow.start_date : '';
+  const end_date = defaultWindow ? defaultWindow.end_date : '';
+  return { batch_refs: [], start_date, end_date, ready_check: true, material_strategy: 'strict', missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals' };
 }
 // 键集、范围与单批定位的互斥、return_to 已由 WorkbenchNavigation.admit 按受控导航声明准入；这里核对取值并规整成排产输入。
 // return_to 不进排产输入，由页面原样记住。
-function initialState(context) {
+function initialState(context, defaultWindow) {
   if (context === undefined) {
-    const value = defaults();
+    const value = defaults(defaultWindow);
     return { value, bounds: holdBounds(value.start_date, value.end_date) };
   }
-  const value = defaults();
+  const value = defaults(defaultWindow);
   fields.concat(['hold_window', 'time_budget_seconds']).forEach(key => { if (own(context, key)) value[key] = context[key]; });
   if (context.scope !== undefined) {
     const scope = context.scope;
@@ -84,6 +94,6 @@ function initialState(context) {
   if (admitted.error) throw admitted.error;
   return { value: admitted.input, bounds: admitted.bounds };
 }
-const PreflightContract = { admitDraft, initialState };
-export { PreflightContract, admitDraft, initialState };
+const PreflightContract = { admitDraft, initialState, windowEndForPreset, QUICK_WINDOW_PRESETS };
+export { PreflightContract, admitDraft, initialState, windowEndForPreset, QUICK_WINDOW_PRESETS };
 export default PreflightContract;

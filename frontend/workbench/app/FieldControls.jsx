@@ -1,11 +1,8 @@
 import React from './shared/runtime/react.js';
-import ResourceControls, { Icon, ErrorBox, Modal, Issues } from './ResourceControls.jsx';
+import { Button, ErrorBox, Modal, Issues } from './ResourceControls.jsx';
 import FieldContract from './FieldContract.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
-import WorkbenchTerms from './WorkbenchTerms.js';
 
-const iconAliases = { 'arrow-left': 'chevron-left', 'file-spreadsheet': 'file-input', 'file-plus': 'plus', info: 'history', 'chevron-up': 'fold-vertical' };
-function Button({ icon, ...props }) { return <ResourceControls.Button {...props} icon={iconAliases[icon] || icon} />; }
 function State({ value }) { return <span className={'field-state ' + value}>{FieldContract.states[value] || '未读取'}</span>; }
 function Conflicts({ rows = [] }) {
   const C = FieldContract;
@@ -17,14 +14,15 @@ function Conflicts({ rows = [] }) {
       '定额采用编号': item.adoption_ref, '模板工序编号': item.template_operation_ref, '约束编号': item.code }} />
   </li>)}</ul></section> : null;
 }
-function Feedback({ command, onDone, excludePaths = [] }) {
+// 一笔现场命令的在途与失败反馈：错误、冲突明细、结果未知时的重放入口。确收后由宿主收口（内嵌报工、撤销由 FieldWorkspace 收起编辑器并重读，
+// 文件导入由 FieldFiles 的写后读结算关窗），这里不再给第二个“刷新已确认结果”入口。
+function Feedback({ command, excludePaths = [] }) {
   return <div aria-live="polite"><ErrorBox error={command.error} excludePaths={excludePaths} />
     {command.unconfirmed && !command.busy && <Button icon="refresh-cw" className="btn primary" disabled={Boolean(command.refreshing)} onClick={command.replay}>重试核对上次结果</Button>}
     <Conflicts rows={command.error ? command.error.conflicts : undefined} />
     {command.busy && <div className="field-note">正在保存，请稍候…</div>}
-    {command.phase === 'done' && <div className="field-note">{command.result.result === 'unchanged' ? '内容没有变化，已确认。' : WorkbenchTerms.outcomes.done('保存')} <Button icon="check" onClick={onDone}>刷新已确认结果</Button></div>}
   </div>;
 }
-const FieldControls = { Button, Icon, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
-export { FieldControls, Button, Icon, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
+const FieldControls = { Button, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
+export { FieldControls, Button, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
 export default FieldControls;

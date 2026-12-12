@@ -26,6 +26,18 @@ function completionSummary(scope) {
   return items.join('；');
 }
 
+// 比较一侧没有对应安排时的说法：批次影响、工序安排、值班台与候选分析的“比较基准缺失”同一个词；与后端 DECISION_ARRANGEMENT_STATE_LABELS 同字。
+const arrangementStates = Object.freeze({ deferred: '待料未排', closed_out: '已结案退出', missing: '未安排', unavailable: '比较基准缺失' });
+// 逐批差值格（拖期变化、批次末端变化）：候选分析、值班台与方案对比批次详情同一优先级。没有比较基准写“比较基准缺失”；
+// 两侧交付依据或实绩时间不同（后端批次行 delivery_comparable 为 false）写这一句；有差值按各页格式写数；缺值时交期已清空
+// （dueMissing，只用于拖期）写“未记录交期”，其余写各页自己的待确认词。未指定交期的写法由各页先判。
+function batchDeltaText(value, { baselineAvailable, comparable, dueMissing }, pending, format) {
+  if (!baselineAvailable) return arrangementStates.unavailable;
+  if (comparable === false) return '交付依据或实绩时间不同';
+  if (value !== null) return format(value);
+  return dueMissing ? '未记录交期' : pending;
+}
+
 const materialStrategies = Object.freeze({ strict: '等整批物料齐套', stage: '按工序物料齐套' });
 // 排产输入的缺设备人员规则与执行记录规则（PreflightContract 准入的取值）：排产检查、排产任务、排产记录、候选方案、值班台和历史条件共用。
 const missingResourcePolicies = Object.freeze({ auto_assign: '自动分配', exclude: '暂不排' });
@@ -44,12 +56,27 @@ const primaryMachine = Object.freeze({ no: '否', yes: '是' });
 // 报工执行状态：现场记录、实际甘特、报表、校准、排产候选、试调和值班台共用；与后端导出的“排产时报工状态”一致。
 const executionStates = Object.freeze({ unreported: '待报工', started: '已开工', partial: '部分完成', complete: '已完工' });
 const effortQuantityBases = Object.freeze({ piece: '分件工序数量', batch: '批次目标数量', unknown: '数量依据待确认' });
+// 一条安排的保留原因（候选任务与正式计划行的 retention_reason，取值由表结构 CHECK 约束）：候选甘特、工序详情与方案对比共用；
+// 与后端 workbench_terms.RETENTION_REASON_LABELS 同字。none 是按本次排产重新安排，不画保留标记。
+const retentionReasons = Object.freeze({ none: '无', report_protected: '报工保护', group_derived: '合并外协组推导',
+  wip_continuation: '在制续占', hold_window: '不重排时段保留', batch_pinned: '批次钉死', baseline_fill: '沿用原计划' });
+// 变更影响颜色档、差值归因、影响原因与策略卡角色：方案决策、值班台与试调共用；与后端 workbench_terms 同字。
+const planImpactColorTiers = Object.freeze({
+  red: '新增超期', orange: '超期加剧', yellow: '顺延或换设备', green: '无变化或提前', neutral: '不可比或待排齐'
+});
+const planImpactAttributions = Object.freeze({ site_deviation: '现场偏差', plan_difference: '方案差' });
+const planImpactReasons = Object.freeze({ original_infeasible: '原安排已不成立' });
+const strategyRoles = Object.freeze({
+  insert_only: 'A 原计划不动·见缝插针',
+  rush_minimal_shift: 'B 急单按期·最小顺延（推荐）',
+  global_reoptimize: 'C 全厂重新统筹'
+});
 
 const deliveryIssues = Object.freeze({
   no_admission_baseline: '排产时没有正式计划可供对比', saved_plan_incomplete: '保存的工序安排记录不完整',
-  operations_unscheduled: '尚有工序未安排', material_deferred: '工序因缺料暂未安排', operations_missing: '排产时工序资料未记录',
+  operations_unscheduled: '尚有工序未安排', material_deferred: '工序因缺料暂未安排',
   due_date_missing: '交期未记录', due_date_invalid: '交期无效', part_label_missing: '图号或零件名称未填写',
-  deferred_operation_source_missing: '待料工序的来源批次未知', trial_constraints_blocked: '试调安排有约束冲突'
+  trial_constraints_blocked: '试调安排有约束冲突'
 });
 
 const yesNo = Object.freeze({ yes: '是', no: '否' });
@@ -103,12 +130,26 @@ const runStatuses = Object.freeze({ queued: '等待计算', running: '正在计�
 // 试调来源列表共用；词表外的码显示“其他状态”，不显示原文。兜底的来源：候选目录读的是保存的
 // summary.catalog.status，读取只核身份和安排数、不准入状态取值（run/decision_source.py 的 _load_candidate_models、saved_candidate_catalog）。
 const candidateStatuses = Object.freeze({ completed: '计算完成', partial: '工序未排齐' });
-// 试调草稿状态：草稿表的 status 有枚举 CHECK，保存的试调方案只写 saved（trial/service.py 的 save、trial/catalog.py）。
-const trialDraftStatuses = Object.freeze({ editing: '可继续试调', saved: '已保存', discarded: '已放弃' });
+// 试调草稿状态：草稿表的 status 有枚举 CHECK（仅 editing / discarded）；已保存方案的状态走 trial_scenario_status。
+const trialDraftStatuses = Object.freeze({ editing: '可继续试调', discarded: '已放弃' });
+const trialScenarioStatus = '已保存';
 // 试调约束检查结果（validation.constraints_status）：唯一写者是 core/models/workbench_trial.py 的 validation()；
 // 草稿头、调整记录（WorkbenchTrialChanges.validation_json）与试调方案快照存的都是它的结果。
 const trialConstraintStatuses = Object.freeze({ valid: '通过', warning: '有提示', blocked: '有冲突，不能采用' });
 const processFlags = Object.freeze({ first_valid: '首次有效结果', first_expected_complete: '本次计算范围首次排齐', final: '最终记录', strict_improvement: '评分改善', segment_start: '开始新的比较' });
+
+const deltaStates = Object.freeze({ comparable: '可比较', different_coverage: '比较范围不同', unavailable: '资料待确认', not_applicable: '本范围不适用' });
+// 非工时 different_coverage 差值文案：固定保留状态主词“比较范围不同”，有具体原因时拼接原因原文；方案对比与候选分析共用。
+function differentCoverageText(reason) {
+  return deltaStates.different_coverage + (reason && reason.message ? ' · ' + reason.message : '');
+}
+// 共同排齐子集差值未覆盖全部批次时的括号说明：推荐摘要/取舍卡与值班台候选收益/代价共用。
+function partialCommonBatchNote(item, totalBatchCount) {
+  if (item.scope === 'common_completed_batches' && item.compared_batch_count < totalBatchCount) {
+    return '（双方共同排齐 ' + countText(item.compared_batch_count) + ' 批内）';
+  }
+  return '';
+}
 
 const deliveryRisks = Object.freeze({ overdue: '预计超期', on_time: '预计按期', unknown: '交付待确认', not_applicable: '未指定交期' });
 const actualDeliveryRisks = Object.freeze({ overdue: '实际超期', on_time: '实际按期' });
@@ -140,24 +181,28 @@ const WorkbenchTerms = Object.freeze({
     peak_utilization: '单日最高占用比例', balance_cv: '资源占用差异', unknown_days: '班表待确认天数'
   }),
   resource_states: Object.freeze({ complete: '资料齐全', partial: '部分资料缺失', unavailable: '资料待确认', not_applicable: '不适用' }),
-  // 工时资料状态（准备需求的完整性、工时与归档标准状态）：外协不按工时计，写“外协按周期”；与后端 workbench_terms.EFFORT_STATE_LABELS 同字。
-  effort_states: Object.freeze({ complete: '完整', partial: '部分', unavailable: '缺少资料', not_applicable: '外协按周期' }),
+  // 工时资料状态（准备需求的完整性、工时与归档标准状态）：外协写“外协按周期”，在制续占写“按预计完工续占，本次不计标准工时”；与后端 workbench_terms.EFFORT_STATE_LABELS 同字。
+  effort_states: Object.freeze({ complete: '完整', partial: '部分', unavailable: '缺少资料', not_applicable: '外协按周期', retained_continuation: '按预计完工续占，本次不计标准工时' }),
   // 指标统计范围（指标定义与差值的 scope）：方案对比、值班台候选取舍、推荐说明与历史走势共用；与后端 workbench_terms.METRIC_SCOPE_LABELS 同字。
   metric_scopes: Object.freeze({
-    full_admission: '本次选中的全部批次和工序', full_candidate: '整份候选安排', completed_batches_only: '工序已排齐的批次',
+    full_admission: '本次选中的全部批次和工序', selected_batch: '当前查看批次的工序', full_candidate: '本次排产涉及的全部已排工序（自最早开工至最晚完工）', completed_batches_only: '工序已排齐的批次',
     saved_algorithm_batches: '计算时比较的批次', candidate_search: '本次候选搜索', saved_schedule_resources: '计算时保存的时间范围和资源',
     fixed_resource_window: '当前时间范围和设备、人员', fixed_changeover_window: '后一段实占开始时间在当前范围内的设备工种切换',
     common_completed_batches: '两份安排都已排齐工序的批次'
   }),
   // 差值状态与变化方向（指标差值的 state、direction）：推荐说明、方案对比与准备需求的差值依据共用；与后端 RECOMMENDATION_STATE_LABELS、
   // DECISION_DIRECTION_LABELS 同字。
-  delta_states: Object.freeze({ comparable: '可比较', different_coverage: '比较范围不同', unavailable: '资料待确认', not_applicable: '本范围不适用' }),
+  delta_states: deltaStates,
+  different_coverage_text: differentCoverageText,
+  partial_common_batch_note: partialCommonBatchNote,
   delta_directions: Object.freeze({ better: '改善', worse: '增加代价', equal: '持平', neutral: '变化' }),
-  // 比较一侧没有对应安排时的说法：批次影响、工序安排、值班台与候选分析的“比较基准缺失”同一个词；与后端 DECISION_ARRANGEMENT_STATE_LABELS 同字。
-  arrangement_states: Object.freeze({ deferred: '待料未排', closed_out: '已结案退出', missing: '未安排', unavailable: '比较基准缺失' }),
+  arrangement_states: arrangementStates,
+  batch_delta_text: batchDeltaText,
   // 试调原来源的名称：正式计划带版本（正式采用方案 · v3），排产候选写候选名称；身份由后端 plan/projection.py 与 trial/base.py 交付。
   trial_source_label: identity => identity.kind === 'official' ? identity.display_name + ' · v' + identity.version : identity.display_name,
   changeover_count: '工种切换次数', algorithm_changeover_count: '算法工种切换',
+  // 试调换型事件、试调与候选准备页设备重叠的设备、工种名称由后端按该侧来源或保存时资源给出；没有名称时界面写这两句，导出对应格留空。
+  changeover_name_missing: Object.freeze({ machine: '设备名称未保存', type: '工种名称未保存' }),
   operation_effort_labels: Object.freeze({
     setup_standard_hours: '准备标准工时', processing_standard_hours: '加工标准工时', required_standard_hours: '所需标准工时',
     unit_standard_hours: '保存的单件加工定额', standard_total_hours: '保存的总标准工时', target_quantity: '排产目标量', execution_target_quantity: '报工目标量', remaining_quantity: '报工剩余量',
@@ -177,16 +222,31 @@ const WorkbenchTerms = Object.freeze({
   current_official: '当前正式', historical_official: '历史正式',
   baseline_plan: '排产时的正式计划', initial_plan: '初始计划',
   batch_priorities: batchPriorities, batch_statuses: batchStatuses, ready_statuses: readyStatuses,
+  // 批次在当前正式计划里的状态（详情的 plan_membership.state，后端 PlanMemberships）与拆批层级（split_lineage.tier）。
+  plan_memberships: Object.freeze({ in_plan: '在当前正式计划里', withdrawn: '已从当前正式计划撤出', not_in_plan: '不在当前正式计划里' }),
+  split_tiers: Object.freeze({ main: '主批', sub: '分卡', child: '子卡' }),
+  // 按工艺更新工序：逐道判定类别（changes[].outcome，只用于分组）、确认后的处置（changes[].disposition 与 disposition_counts，
+  // pending 是由你选择而还没选的工序）与由你选择的工序的两种选择（后端 template_sync.SyncStep、CHOICES）。
+  sync_outcomes: Object.freeze({ keep: '不变', keep_batch: '保留批次修改', replace: '按新工艺替换', choose: '由你选择', remove: '删除', add: '新增' }),
+  sync_dispositions: Object.freeze({ kept: '保留', replaced: '按新工艺替换', added: '新增', removed: '删除', pending: '待选择' }),
+  sync_choices: Object.freeze({ use_template: '用新工艺', keep_batch: '保留批次现状' }),
+  // 批量生成工序的三组（后端 bulk._GENERATION_GROUPS）。
+  generation_groups: Object.freeze({ generate: '将生成工序', has_operations: '已有工序，跳过', template_incomplete: '工艺未齐，跳过' }),
   operation_sources: operationSources, resource_statuses: resourceStatuses,
+  // 一道安排的执行主体（ArrangementExecutor 唯一消费）：外协工序由外协供应商承接，没记供应商写 unassigned_supplier；
+  // 外协工序不占本厂设备与人员，设备、人员位置写 not_applicable；自制工序没有外协供应商，供应商位置同样写 not_applicable。
+  // 与后端 core/services/report/plan_labels.py 的 NOT_APPLICABLE_LABEL、UNSPECIFIED_SUPPLIER_LABEL 同字（实际甘特导出的执行主体三格同用这两个常量）。
+  arrangement_executors: Object.freeze({ supplier: '外协供应商', unassigned_supplier: '未指定外协供应商', not_applicable: '不适用' }),
   missing_resource_policies: missingResourcePolicies, completed_policies: completedPolicies,
   // 排产记录状态与候选方案状态：值班台、执行排产、排产记录、试调列表共用同一套叫法。
   run_statuses: runStatuses,
   run_status: code => runStatuses[code],
   candidate_statuses: candidateStatuses,
   candidate_status: code => candidateStatuses[code] || '其他状态',
-  // 试调草稿状态与约束检查结果：试调列表、试调页、试调结果与试调导出共用同一套叫法。
+  // 试调草稿状态、方案状态与约束检查结果：试调列表、试调页、试调结果与试调导出共用同一套叫法。
   trial_draft_statuses: trialDraftStatuses,
   trial_draft_status: code => trialDraftStatuses[code],
+  trial_scenario_status: trialScenarioStatus,
   trial_constraint_status: code => trialConstraintStatuses[code],
   material_strategies: materialStrategies,
   yes_no: yesNo,
@@ -204,6 +264,12 @@ const WorkbenchTerms = Object.freeze({
   hold_window: value => value === undefined ? '未记录（按当时的交付设置）' : value === null ? '不设'
     : value.start.replace('T', ' ') + ' 至 ' + value.end.replace('T', ' '),
   execution_states: executionStates,
+  retention_reasons: retentionReasons,
+  plan_impact_color_tiers: planImpactColorTiers,
+  plan_impact_attributions: planImpactAttributions,
+  plan_impact_reasons: planImpactReasons,
+  strategy_roles: strategyRoles,
+  is_retained: row => row.retention_reason !== 'none',
   downtime_reasons: Object.freeze({ maintenance: '计划维护', breakdown: '故障停机', power: '停电/能耗', tooling: '换刀/工装', other: '其他' }),
   // 报工记录的数据完整性：与后端报表、实际甘特导出的叫法一致。complete 在这里是“完整”，不是执行状态的“已完工”。
   data_quality: Object.freeze({ complete: '完整', incomplete: '不完整', invalid: '需复核' }),
@@ -217,9 +283,9 @@ const WorkbenchTerms = Object.freeze({
     status: '工序安排', planned_finish: '预计完工', partial_finish: '已安排工序预计结束',
     complete: '工序已排齐', unplanned: '未安排', other_unplanned: '其他未安排', deferred: '缺料未安排'
   }),
-  // 逐批交付的原因码（后端 facts/delivery_projection.py 的批次原因，加上 plan/delivery.py 的范围原因与 trial/projection.py 的试调约束原因）：
-  // 计划详情、候选方案、方案决策共用一张表；不认识的码不显示原文。
-  delivery_issue: code => deliveryIssues[code] || '原因说明缺失',
+  // 逐批交付的原因码只有这八个（后端 facts/delivery_projection.py 的批次原因与 trial/delivery.py 的试调约束原因）：
+  // 计划详情、候选方案、方案决策共用一张表。
+  delivery_issue: code => deliveryIssues[code],
   delivery_completion_states: deliveryCompletionStates,
   missing_arrangements: missingArrangements,
   completion_summary: completionSummary,
@@ -234,7 +300,7 @@ const WorkbenchTerms = Object.freeze({
   ready_date: value => value === null || value === undefined || value === '' ? '未知' : isDate(value) ? value : '齐套日期无效',
   delivery_coverage: summary => '明确交期 ' + summary.due_eligible_count + ' 批 · 已知 ' + summary.known_due_count +
     ' 批 · 未知 ' + summary.unknown_due_count + ' 批 · 未指定交期排除 ' + summary.excluded_due_count +
-    ' 批 · 交期无效 ' + summary.invalid_due_count + ' 批' +
+    ' 批 · 交期缺失或无效 ' + summary.invalid_due_count + ' 批' +
     (summary.closed_out_batch_count > 0 ? ' · 含已结案实绩 ' + countText(summary.closed_out_batch_count) + ' 批' : '') +
     (summary.completed_actual_batch_count > 0 ? ' · 含已完工实绩 ' + countText(summary.completed_actual_batch_count) + ' 批' : ''),
   // 页头身份标签允许 v3；句子里写“第 3 版”。

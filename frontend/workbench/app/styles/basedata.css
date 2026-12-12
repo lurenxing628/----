@@ -13,7 +13,6 @@
 .calib-workbench .table-tools {justify-content:flex-start;align-items:center;gap:8px 12px;}
 .calib-workbench .table-tools h3 {margin:0;font-size:var(--font-size-4);line-height:24px;font-weight:600;white-space:nowrap;}
 .calib-workbench .table-tools .tool-input {height:32px;min-height:32px;width:300px;max-width:100%;font-size:var(--font-size-2);}
-.calib-workbench .table-tools .wb-control,
 .calib-workbench .table-tools .wb-action {height:32px!important;min-height:32px!important;}
 .calib-workbench .dash-note {font-size:var(--font-size-2);line-height:20px;}
 .calib-workbench .eyebrow {font-size:var(--font-size-1);letter-spacing:0;}
@@ -424,15 +423,6 @@ code.bd-code { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, mon
 .bd-chain-note .cn-bar { width: 3px; align-self: stretch; border-radius: var(--wb-radius-control); flex: none; }
 .bd-chain-note.tone-internal .cn-bar { background: var(--ui-primary); }
 .bd-chain-note.tone-external .cn-bar { background: var(--ui-warning); }
-
-/* ---- skill matrix (人员 ↔ 工种 多对多) ---- */
-.bd-matrix-scroll { overflow-x: auto; border: 1px solid var(--ui-border); border-radius: var(--wb-radius-surface); }
-.bd-matrix { border-collapse: separate; border-spacing: 0; width: 100%; font-size: var(--font-size-2); }
-.bd-matrix th, .bd-matrix td { padding: 9px 10px; border-bottom: 1px solid var(--ui-row-border, #eef2f7); text-align: center; white-space: nowrap; }
-.bd-matrix thead th { background: var(--ui-surface-muted); color: var(--ui-table-head, #475569); font-weight: 600; position: sticky; top: 0; }
-.bd-matrix tbody th { text-align: left; font-weight: 600; background: var(--ui-card-bg); position: sticky; left: 0; z-index: 1; }
-.bd-matrix .mx-on { color: var(--ui-primary); font-weight: 700; }
-.bd-matrix .mx-off { color: var(--ui-border); }
 
 /* ============================================================
    产能链主线 · 中心枢纽（CapacityChainHub / 方案 3）— scoped under .caphub

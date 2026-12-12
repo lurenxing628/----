@@ -5,6 +5,7 @@ import WorkbenchGuards from './WorkbenchGuards.js';
 import { useIntentKey, useRefreshLock, NO_FAILURE, commandFailure } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
+import { Reasons } from './PreflightControls.jsx';
 
 function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const [confirming, setConfirming] = React.useState(false);
@@ -13,12 +14,16 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const [submitting, setSubmitting] = React.useState(false);
   const [failure, setFailure] = React.useState(NO_FAILURE);
   const [acceptedRun, setAcceptedRun] = React.useState(null);
+  // 预览答复这份检查结果已经开始过排产（409 input_already_used）时记下它：这张检查票不能再核对，只能重新排产检查换新票。
+  const [usedInput, setUsedInput] = React.useState(null);
   const runKey = useIntentKey('run');
   const alive = React.useRef(false), locked = React.useRef(false), budgetSeq = React.useRef(0);
   const refreshLock = useRefreshLock(locked);
   const confirmationSession = React.useRef(null), activeInput = React.useRef(null);
   const inputRef = preflight ? preflight.input_ref : null;
+  const hasBlockers = Boolean(preflight && preflight.blockers.length > 0);
   const acceptedRunRef = acceptedRun && acceptedRun.inputRef === inputRef ? acceptedRun.runRef : null;
+  const inputUsed = inputRef !== null && usedInput === inputRef;
   activeInput.current = inputRef;
   const unconfirmed = runKey.unconfirmed;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
@@ -83,14 +88,13 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     if (preflightOwner) { if (confirmationSession.current !== preflightOwner) clearConfirmation(); return; }
     if (!inputRef && confirmationSession.current && confirmationSession.current.rechecking) return;
     clearConfirmation();
-    if (inputRef) inspect();
   }, [inputRef, preflightOwner]);
 
   function applyPreviewValue(value) {
     setConfirming(value.write_context.capabilities['scheduling.run']);
   }
   async function inspect() {
-    if (locked.current || refreshLock.isRefreshing() || previewSession.loading || !inputRef || acceptedRunRef || runKey.isUnconfirmed()) return;
+    if (locked.current || refreshLock.isRefreshing() || previewSession.loading || !inputRef || hasBlockers || acceptedRunRef || inputUsed || runKey.isUnconfirmed()) return;
     const owner = { preflight, rechecking: false };
     confirmationSession.current = owner;
     if (preview && preview.input_ref !== inputRef) previewSession.clear();
@@ -99,6 +103,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     setConfirming(false);
     await previewSession.run(signal => A.preview(preflight.input_ref, signal), {
       onCommit: applyPreviewValue,
+      onError: problem => { if (problem.code === 'input_already_used') setUsedInput(preflight.input_ref); },
     });
   }
   function handleEditingBudget(next) {
@@ -117,9 +122,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     const outcome = await previewSession.run(async (signal, { isCurrent }) => {
       owner.rechecking = true;
       const baseInput = owner.preflight.normalized_input;
-      const nextInput = baseInput.time_budget_seconds !== seconds
-        ? { ...baseInput, time_budget_seconds: seconds }
-        : baseInput;
+      const nextInput = { ...baseInput, batch_refs: owner.preflight.selected_batch_refs, time_budget_seconds: seconds };
       const recheck = await onRecheck(nextInput, signal, owner);
       if (!recheck || budgetSeq.current !== seq || !isCurrent()) return undefined;
       const nextPreview = await A.preview(recheck.data.input_ref, signal);
@@ -176,22 +179,27 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     return dispatchRun(runKey.frozen());
   }
 
-  const selected = preflight && preflight.normalized_input && preflight.normalized_input.batch_refs;
+  const effectiveRefs = preflight && preflight.effective_batch_refs;
   const matchedPreview = preview && preview.input_ref === inputRef ? preview : null;
+  const previewReasons = React.useMemo(
+    () => matchedPreview ? matchedPreview.write_context.blocked_reasons.concat(matchedPreview.warnings) : [],
+    [matchedPreview]
+  );
   const unavailable = matchedPreview && !matchedPreview.write_context.capabilities['scheduling.run']
     ? matchedPreview.write_context.blocked_reasons[0].message : '';
   const effective = matchedPreview ? preflight.effective_config : null;
-  const reason = !inputRef ? '请先完成排产检查。' : selected && !selected.length ? '请先选择要排产的批次。' : acceptedRunRef ? '本次排产已受理，请查看排产进度或重新排产检查。' : unavailable;
+  const reason = !inputRef ? '请先完成排产检查。' : effectiveRefs && !effectiveRefs.length ? '请先选择要排产的批次。' : hasBlockers ? preflight.blockers[0].message : acceptedRunRef ? '本次排产已受理，请查看排产进度或重新排产检查。'
+    : inputUsed ? '这份检查结果已经开始过排产，请点「重新检查」后再开始下一次。' : unavailable;
   return <section className="plana run-job-panel" data-run-job-panel="true" aria-label="候选排产">
     <div className="rj-heading"><div><h3>候选排产</h3><p className="rj-muted">选择范围并完成检查后，计算本次候选方案。</p></div></div>
     <div className="rj-actions"><div className="rj-tools">
-      <U.Button icon="play" className={inputRef && selected && selected.length && !acceptedRunRef ? 'btn primary' : 'btn'} reason={reason} reasonDisplay="tooltip" busy={effectiveBusy} onClick={inspect}>核对并开始排产</U.Button>
+      <U.Button icon="play" className={inputRef && effectiveRefs && effectiveRefs.length && !hasBlockers && !acceptedRunRef && !inputUsed ? 'btn primary' : 'btn'} reason={reason} reasonDisplay="tooltip" busy={effectiveBusy} onClick={inspect}>核对并开始排产</U.Button>
       {unavailable && !acceptedRunRef && <U.Button icon="refresh-cw" busy={effectiveBusy} onClick={inspect}>重新核对排产条件</U.Button>}
     </div>{reason && <p className="rj-muted rj-action-reason">{reason}</p>}</div>
     {acceptedRunRef && <div className="rj-notice" role="status"><p>本次排产已受理（排产记录编号：{acceptedRunRef}）。</p>
       <U.Button icon="arrow-right" className="btn primary" onClick={() => onNavigate('run', { run_ref: acceptedRunRef })}>查看本次排产进度</U.Button></div>}
     <WorkbenchError error={error} />
-    {matchedPreview && !confirming && <><U.Scope preview={matchedPreview} effective={effective} /><U.Reasons rows={matchedPreview.write_context.blocked_reasons} /></>}
+    {matchedPreview && !confirming && <><U.Scope preview={matchedPreview} effective={effective} />{previewReasons.length > 0 && <Reasons key={'run-reasons-' + matchedPreview.input_ref} rows={previewReasons} data={preflight} className="rj-notice" />}</>}
     {confirming && confirmationData && <U.Confirmation preview={preview} preflight={confirmationData} effective={confirmationData.effective_config}
       batches={confirmationData.included_batches.concat(confirmationData.excluded_batches)} operationCount={confirmationData.counts.selected_tasks}
       timeBudget={timeBudget} onBudgetChange={recheckBudget} onEditingBudget={handleEditingBudget} guardOwner={guardOwner} busy={effectiveBusy} submitting={submitting} unconfirmed={unconfirmed} error={error}

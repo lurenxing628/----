@@ -17,40 +17,47 @@ function Records({ value, result }) {
     {result && <><div>结果编号：{result.receipt_ref}</div><div>新正式计划编号：{result.data.official_plan.plan_ref}</div></>}
   </details>;
 }
-function Fields({ draft, onChange, consent, onConsent, busy, canConsent, error }) {
+function Fields({ draft, onChange, busy, error }) {
   const memoryHint = WorkbenchHandlerMemory.useHint(draft.declared_operator);
-  return <div className="ra-fields"><Field label="采用原因" path="reason" error={error}>
+  return <div className="ra-fields"><Field label="采用原因（选填）" path="reason" error={error}>
     <textarea rows={3} value={draft.reason} disabled={busy}
       onChange={e => onChange({ ...draft, reason: e.target.value })} /></Field>
     <Field label={WorkbenchTerms.handler} path="declared_operator" error={error} hint={memoryHint}><input value={draft.declared_operator}
-      disabled={busy} onChange={e => onChange({ ...draft, declared_operator: e.target.value })} /></Field>
-    <label className="ra-consent"><input type="checkbox" checked={consent} disabled={busy || !canConsent} onChange={e => onConsent(e.target.checked)} />
-      <span>确认将完整候选方案正式采用。</span></label></div>;
+      disabled={busy} onChange={e => onChange({ ...draft, declared_operator: e.target.value })} /></Field></div>;
+}
+function issueSubject(item) {
+  if (item.batch_id && item.operation_code) return `批次 ${item.batch_id} · ${item.operation_code}`;
+  if (item.batch_id) return `批次 ${item.batch_id}`;
+  return null;
 }
 function IssueRows({ rows }) {
-  return <div className="ra-notice" role="status">{rows.map((item, index) => <div key={index}>{item.batch_id && <><strong>批次 {item.batch_id}</strong>：</>}{item.message}</div>)}</div>;
+  return <div className="ra-notice" role="status">{rows.map((item, index) => {
+    const subject = issueSubject(item);
+    return <div key={index}>{subject && <><strong>{subject}</strong>：</>}{item.message}</div>;
+  })}</div>;
 }
-function Dialog({ value, result, preview, candidateDisplay, draft, consent, busy, unconfirmed, error, canStart, guardOwner, onChange, onConsent, onClose, onPreview, onConfirm, onReplay, onNavigate }) {
+function Dialog({ value, result, committedInput, memoryNotice, preview, candidateDisplay, draft, busy, unconfirmed, externalLocked = false, error, canStart, guardOwner, onChange, onClose, onPreview, onConfirm, onReplay, onNavigate }) {
   const valid = preview && preview.validation.can_adopt === true;
-  const canConfirm = canStart && valid && consent && draft.reason.trim() && draft.declared_operator.trim();
-  const editLocked = busy || unconfirmed;
+  const canConfirm = canStart && valid;
+  const editLocked = busy || unconfirmed || externalLocked;
   return <Modal title={result ? '正式采用结果' : '确认正式采用'} icon="check" locked={busy} guardOwner={guardOwner} onClose={onClose}
     footer={<><Button disabled={busy} onClick={() => onClose()}>{result ? '完成' : '取消'}</Button>
       {result ? <Button icon="arrow-right" className="btn primary"
-        onClick={() => onNavigate('analysis', { plan_ref: result.data.official_plan.plan_ref })}>进入正式计划</Button>
-        : <><Button icon="refresh-cw" busy={busy} disabled={!canStart} onClick={onPreview}>重新预检</Button><Button icon="check" className="btn primary" busy={busy}
-          disabled={unconfirmed ? busy : !canConfirm} onClick={unconfirmed ? onReplay : onConfirm}>确认正式采用</Button></>}</>}>
+        onClick={() => onNavigate('analysis', {})}>进入正式计划</Button>
+        : <><Button icon="refresh-cw" busy={busy} disabled={!canStart || externalLocked} onClick={onPreview}>重新预检</Button><Button icon="check" className="btn primary" busy={busy}
+          disabled={externalLocked || (unconfirmed ? busy : !canConfirm)} onClick={unconfirmed ? onReplay : onConfirm}>确认正式采用</Button></>}</>}>
     <div className="modal-body ra-body">
       {/* 采用原因与经办人就地认领后端 422 的字段错误，总错误框不再重复这两项。 */}
       <ErrorBox error={error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
-      {unconfirmed && !busy && <Button icon="refresh-cw" className="btn primary" onClick={onReplay}>重试核对上次结果</Button>}
+      {unconfirmed && !busy && <Button icon="refresh-cw" className="btn primary" disabled={externalLocked} onClick={onReplay}>重试核对上次结果</Button>}
       {result && <div className="ra-result" role="status">已确认：本次生成第 {result.data.official_plan.version} 版正式计划，共 {result.data.row_count} 道工序。
         <p>当前正式计划可在计划列表查看。</p></div>}
       {value.baseline ? <Scope value={value} candidateDisplay={candidateDisplay} /> : candidateDisplay && <div className="ra-target"><strong>目标方案：{candidateDisplay.label}</strong>{candidateDisplay.batch_count !== undefined && candidateDisplay.operation_count !== undefined && <p>本次排产 {candidateDisplay.batch_count} 批 / {candidateDisplay.operation_count} 道工序</p>}</div>}
       {preview && !valid && <IssueRows rows={preview.validation.issues} />}
       {!preview && error && error.conflicts && error.conflicts.length > 0 && <IssueRows rows={error.conflicts} />}
-      {!result && <Fields draft={draft} onChange={onChange} consent={consent} onConsent={onConsent} busy={editLocked} canConsent={Boolean(canStart && valid)} error={error} />}
-      {result && <dl className="ra-scope"><div><dt>采用原因</dt><dd>{draft.reason}</dd></div><div><dt>{WorkbenchTerms.handler}</dt><dd>{draft.declared_operator}</dd></div></dl>}
+      {!result && <Fields draft={draft} onChange={onChange} busy={editLocked} error={error} />}
+      {result && <dl className="ra-scope"><div><dt>采用原因</dt><dd>{RunAdoptionAPI.reasonText(committedInput)}</dd></div><div><dt>{WorkbenchTerms.handler}</dt><dd>{committedInput.declared_operator}</dd></div></dl>}
+      {result && memoryNotice && <p className="ra-note" role="status">{memoryNotice}</p>}
       <Records value={value} result={result} />
     </div></Modal>;
 }

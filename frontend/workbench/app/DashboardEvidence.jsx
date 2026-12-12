@@ -27,17 +27,18 @@ const labels = {
 // 按所在层登记：来源本身（交付、齐套、执行、停机、外协），交付评估，物料需求，数据缺口，外协回执。
 const referenceLabels = {
   plan_ref: '正式计划编号', batch_ref: '批次编号', task_ref: '安排编号', operation_ref: '工序编号', downtime_ref: '停机编号',
-  machine_ref: '设备编号', supplier_ref: '供应商编号', material_ref: '物料编号', report_ref: '报工编号', report_refs: '全部报工编号',
+  machine_ref: '设备编号', supplier_ref: '外协供应商编号', material_ref: '物料编号', report_ref: '报工编号', report_refs: '全部报工编号',
   outsourcing_ref: '外协登记编号', latest_fact_ref: '最新登记编号', operation_refs: '登记工序编号', batch_id: '批次号',
   code: '检查规则', time_basis: '时间计算方式', due_boundary: '交期截止计算方式', ready_date: '齐套日期',
   readiness_issues: '齐套问题', completion_basis: '完工依据', risk_codes: '风险类型', known_overlap_hours: '已知停机重叠（小时）',
-  grouping_basis: '合并发出依据', part: '零件', batch: '批次', supplier: '供应商', operations: '外协工序',
+  grouping_basis: '合并发出依据', part: '零件', batch: '批次', supplier: '外协供应商', operations: '外协工序',
   target_kind: '登记类型', tracking_basis: '跟踪依据',
-  part_no: '图号', part_label: '零件名称', priority: '优先级', task_count: '已安排条数',
+  part_no: '图号', part_label: '零件名称', priority: '优先级',
   delivery_deadline_exclusive: '交期截止时刻', completeness: '安排完整性', issues: '相关问题', fields: '缺填项',
   ...receiptLabels, target: '登记的批次与工序', state_label: '状态说明', confirmed_at: '确认时间',
   declared_operator: T.handler, local_operator: T.recorder, history_count: '登记次数', awaiting_return: '是否待回厂',
-  overdue: '是否超时', source_state: '来源状态', execution: '报工衔接说明', can_preview: '可否预检'
+  overdue: '是否超时', source_state: '来源状态', execution: '报工衔接说明', can_preview: '可否预检',
+  known_effective_processing_hours: '已知有效加工小计（小时）', unknown_hour_reports: '待补工时报工数'
 };
 // 证据里的受控取值与日期时间格式均按项显式登记，生产方是 core/services/workbench/dashboard 的 projection.py（交付、齐套）、downtime.py、
 // execution.py 与 external_handling.py。同一个取值在不同项里意思不同：齐套的 partial 是“部分齐套”，报工的 partial 是“部分完成”；执行状态的
@@ -47,7 +48,9 @@ const fieldValues = {
   kind: { planned_delivery: '正式计划交付推算', batch_readiness: '批次齐套检查', outsourcing_receipt: '外协物流登记',
     registered_downtime_overlap: '已登记停机与正式安排重叠', execution_projection: '现场报工记录' },
   basis: { batch_material_requirements_not_stock: '按批次物料需求判断，不看库存', union_of_registered_downtime_intersections: '已登记有效停机与安排重叠时段合并计算',
-    not_currently_evaluated: '现在没有评估', complete_report_processing_hours_vs_operation_unit_hours_times_target: '完整报工加工工时与单件定额乘以目标数量对照' },
+    not_currently_evaluated: '现在没有评估',
+    reported_processing_hours_vs_frozen_plan_quota: '累计有效加工工时与计划定额对照',
+    complete_report_processing_hours_vs_operation_unit_hours_times_target: '完整报工加工工时与单件定额乘以目标数量对照' },
   ready_status: T.ready_statuses, execution_state: T.execution_states, data_quality: T.data_quality, risk: T.delivery_risks,
   delivery_source: Object.freeze({ planned: '计划安排', completed_actual: '已完工固定', closed_out_actual: '已结案退出' }),
   due_state: T.due_states, due_issue: T.due_issues, completion_state: T.delivery_completion_states,
@@ -70,14 +73,34 @@ const dateTimeKeys = new Set([
   'overlap_start', 'overlap_end', 'recorded_at'
 ]);
 
+const hasUnknownEffectiveHours = (value, key, context) => (
+  key === 'effective_processing_hours'
+  && value === null
+  && Boolean(context)
+  && context.basis !== 'not_currently_evaluated'
+  && context.unknown_hour_reports > 0
+);
+
 function display(value, key, context) {
   if (key === 'due_date') return T.due_date(value, context && context.due_state, context && context.due_issue);
   if (context && context.due_state === 'unspecified' && ['is_overdue', 'delay_hours', 'delay_days'].includes(key)) return '不适用';
+  if (context && context.basis === 'not_currently_evaluated' && ['effective_processing_hours', 'quota_processing_hours', 'overrun'].includes(key)) return '不适用';
+  if (hasUnknownEffectiveHours(value, key, context)) {
+    const known = context.known_effective_processing_hours;
+    if (known !== null && known !== undefined) {
+      return '已知小计 ' + F.magnitude(known, { digits: Number.isInteger(known) ? 0 : 2 }) + ' 小时（另有 ' + context.unknown_hour_reports + ' 条待补）';
+    }
+    return '未知（另有 ' + context.unknown_hour_reports + ' 条待补）';
+  }
   if (key === 'due_issue' && value === null) return '无';
   if (key === 'reason' && (value === null || value === undefined || value === '')) return '未填写';
   if (value === null || value === undefined || value === '') return '未知';
   if (typeof value === 'boolean') return value ? '是' : '否';
-  if (typeof value === 'number') return F.number(value, quantityKey(key) ? { digits: 20, trim: true } : { digits: Number.isInteger(value) ? 0 : 2 });
+  if (typeof value === 'number') {
+    if (quantityKey(key)) return F.number(value, { digits: 20, trim: true });
+    if (Number.isInteger(value)) return F.number(value, { digits: 0 });
+    return (value < 0 ? '-' : '') + F.magnitude(value, { digits: 2 });
+  }
   if (dateTimeKeys.has(key)) return F.dateTime(value, { seconds: true, fractions: true });
   if (key === 'risk' && context && context.delivery_source) return T.delivery_risk_label(value, context.delivery_source) || '其他取值';
   if (key === 'completion_state' && context && context.delivery_source) return T.delivery_completion_label({ completion_state: value, delivery_source: context.delivery_source }) || '其他取值';
@@ -95,21 +118,31 @@ const actualDeliveryLabels = Object.freeze({
 const fieldLabel = (key, context) => context && T.is_actual_delivery(context) && own(actualDeliveryLabels, key)
   ? actualDeliveryLabels[key] : labels[key];
 
+const exactNumberTitle = item => typeof item === 'number' && Number.isFinite(item) ? String(item) : undefined;
+function displayTitle(value, key, context) {
+  if (hasUnknownEffectiveHours(value, key, context)) {
+    return exactNumberTitle(context.known_effective_processing_hours);
+  }
+  return exactNumberTitle(value);
+}
+
 // field：这个值所在的项，按项取词和数量精度；列表里的每一项沿用列表所在的项。
 function Structure({ value, title, field, context }) {
   if (Array.isArray(value)) return <>{title && <h4>{title}</h4>}{value.length ? <ol className="dy-source-list">{value.map((item, index) => <li key={index}><Structure value={item} field={field} context={context} /></li>)}</ol> : <span>无记录</span>}</>;
-  if (!value || typeof value !== 'object') return referenceField(field, value) ? <WorkbenchReference value={value} /> : <span>{display(value, field, context)}</span>;
+  if (!value || typeof value !== 'object') return referenceField(field, value) ? <WorkbenchReference value={value} /> : <span title={displayTitle(value, field, context)}>{display(value, field, context)}</span>;
   // Only keys in labels become visible facts. Opaque references, diagnostics and other keys fold into the
   // reference summary under their Chinese names, so a raw key never reads as a label on screen.
   const refs = {}, fields = [];
   let others = 0;
   const hasCompletionState = own(value, 'completion_state');
+  const hasEffectiveHours = own(value, 'effective_processing_hours');
   Object.entries(value).forEach(([key, item]) => {
     if (key === 'schedule_complete' && hasCompletionState) return;
+    if ((key === 'known_effective_processing_hours' || key === 'unknown_hour_reports') && hasEffectiveHours) return;
     if (own(labels, key) && !referenceField(key, item)) fields.push([key, item]);
     else refs[own(labels, key) ? fieldLabel(key, value) : own(referenceLabels, key) ? referenceLabels[key] : '其他记录项 ' + (++others)] = technical(item);
   });
-  return <>{title && <h4>{title}</h4>}<dl className="dy-source-facts">{fields.map(([key, item]) => <div key={key}><dt>{fieldLabel(key, value)}</dt><dd>{item && typeof item === 'object' ? <Structure value={item} field={key} context={value} /> : <span>{display(item, key, value)}</span>}</dd></div>)}</dl>
+  return <>{title && <h4>{title}</h4>}<dl className="dy-source-facts">{fields.map(([key, item]) => <div key={key}><dt>{fieldLabel(key, value)}</dt><dd>{item && typeof item === 'object' ? <Structure value={item} field={key} context={value} /> : <span title={displayTitle(item, key, value)}>{display(item, key, value)}</span>}</dd></div>)}</dl>
     {Object.keys(refs).length > 0 && <WorkbenchReference entries={refs} />}</>;
 }
 
@@ -117,7 +150,7 @@ function Evidence({ source }) {
   const e = source.evaluation;
   const timeline = Object.fromEntries(['planned_start', 'planned_end', 'first_actual_start', 'confirmed_finish', 'finish_deviation_minutes', 'overlap_hours', 'delay_after_reschedule_hours'].filter(key => own(source, key)).map(key => [key, source[key]]));
   return <><WorkbenchReference entries={{ [referenceLabels.plan_ref]: source.plan_ref, [referenceLabels.batch_ref]: source.batch_ref }} />
-    {source.kind === 'outsourcing_receipt' && <><h4>物流登记记录</h4>{source.receipt ? <div className="outsourcing-live"><OutsourcingControls.Facts facts={source.receipt} /></div> : <div className="dy-note warning">物流登记读取失败，请刷新重试。</div>}</>}
+    {source.kind === 'outsourcing_receipt' && <><h4>物流登记记录</h4>{source.receipt ? <div className="outsourcing-live"><OutsourcingControls.Facts facts={source.receipt} total={source.receipt.target_quantity} /></div> : <div className="dy-note warning">物流登记读取失败，请刷新重试。</div>}</>}
     {source.requirements && <Structure title="物料需求" value={source.requirements} />}
     {e && <Structure title="交付评估" value={e} />}
     {source.execution_state && <div className="dy-note">执行状态：{display(source.execution_state, 'execution_state')} · {labels.data_quality}：{display(source.data_quality, 'data_quality')}</div>}
@@ -128,7 +161,7 @@ function Evidence({ source }) {
     <details className="dy-evidence"><summary>完整来源依据</summary><Structure value={source} /></details></>;
 }
 
-const DashboardEvidence = { Evidence, Structure, display };
+const DashboardEvidence = { Evidence };
 
-export { DashboardEvidence, Evidence, Structure, display };
+export { DashboardEvidence, Evidence };
 export default DashboardEvidence;

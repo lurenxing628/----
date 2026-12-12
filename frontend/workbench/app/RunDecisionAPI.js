@@ -8,9 +8,10 @@ const queryKeys = ['selected_candidate_ref', 'reference_candidate_ref', 'compari
 // 各 *Scope 只保留填了值的筛选（空串、null、undefined 都不进 q）。
 function scope(runRef, query) {
   check(ref48(runRef), '请从排产记录打开方案对比。');
-  const value = { comparison_mode: 'candidates', resource_view: 'selected_batches' };
+  const value = { resource_view: 'selected_batches' };
   queryKeys.forEach(key => { if (query[key] !== undefined && query[key] !== null && query[key] !== '') value[key] = query[key]; });
-  check(['candidates', 'admission_official'].includes(value.comparison_mode), '请选择本次排产的方案或排产时的正式计划进行比较。');
+  if (value.comparison_mode === undefined && value.reference_candidate_ref !== undefined) value.comparison_mode = 'candidates';
+  check(value.comparison_mode === undefined || ['candidates', 'admission_official'].includes(value.comparison_mode), '请选择本次排产的方案或排产时的正式计划进行比较。');
   check(['selected_batches', 'full_candidate'].includes(value.resource_view), '请选择资源统计范围。');
   check(value.comparison_mode !== 'admission_official' || value.reference_candidate_ref === undefined, '比较方式与比较基准不匹配，请从排产记录重新打开方案对比。');
   ['selected_candidate_ref', 'reference_candidate_ref'].forEach(key => check(value[key] === undefined || ref48(value[key]), '方案选择已失效，请重新选择。'));
@@ -44,17 +45,21 @@ function processScope(runRef, query) {
   check(Number.isInteger(value.page) && value.page > 0 && [20, 50].includes(value.size), '优化过程每页支持 20 或 50 条，请重新选择页码。');
   return value;
 }
+const colorTiers = ['all', ...Object.keys(WorkbenchTerms.plan_impact_color_tiers)];
 function detailScope(runRef, query, section) {
   const value = { ...scope(runRef, query), page: 1, size: 20, change_kind: 'all', sort: section === 'batches' ? 'worsened' : 'sequence', order: section === 'batches' ? 'desc' : 'asc' };
-  if (section === 'batches') value.delivery_filter = 'all';
-  ['page', 'size', 'change_kind', 'sort', 'order', 'batch_ref', ...(section === 'operations' ? ['resource_ref'] : ['delivery_filter', 'selected_batch_ref'])].forEach(key => {
+  if (section === 'batches') { value.delivery_filter = 'all'; value.color_tier = 'all'; }
+  ['page', 'size', 'change_kind', 'sort', 'order', 'batch_ref', ...(section === 'operations' ? ['resource_ref'] : ['delivery_filter', 'color_tier', 'selected_batch_ref'])].forEach(key => {
     if (query[key] !== undefined && query[key] !== null && query[key] !== '') value[key] = query[key];
   });
   check(ref48(value.selected_candidate_ref), '请选择需要查看的方案。');
   check(Number.isInteger(value.page) && value.page > 0 && [20, 50].includes(value.size), '明细每页支持 20 或 50 条，请重新选择页码。');
   if (value.sort === 'current_priority' && query.order === undefined) value.order = 'asc';
   ['batch_ref', 'resource_ref', 'selected_batch_ref'].forEach(key => check(value[key] === undefined || ref48(value[key]), '明细的批次或资源选择已失效，请重新选择。'));
-  if (section === 'batches') check(['all', 'attention', 'overdue', 'deferred', 'unplanned', 'on_time'].includes(value.delivery_filter), '请选择需要查看的交付问题。');
+  if (section === 'batches') {
+    check(['all', 'attention', 'overdue', 'deferred', 'unplanned', 'on_time'].includes(value.delivery_filter), '请选择需要查看的交付问题。');
+    check(colorTiers.includes(value.color_tier), '请选择需要查看的影响档位。');
+  }
   return value;
 }
 const preparationSorts = ['sequence', 'batch_id', 'after_setup_hours', 'after_required_hours', 'setup_delta_hours'];
@@ -91,7 +96,7 @@ function resourceFilters(query, section = 'resources') {
   if (rangeKeys.some(key => value[key] !== undefined)) check(rangeKeys.every(key => localTime(value[key]))
     && value[rangeKeys[0]] < value[rangeKeys[1]]
     && (section !== 'resources' || value.grain === 'hour'), '时段起止要同时填写，结束时间须晚于开始时间。');
-  if (section === 'resources') check(['all', 'high_pressure', 'zero_capacity', 'conflicts', 'unknown', 'demand_overload'].includes(value.pressure_filter), '请选择资源负荷筛选。');
+  if (section === 'resources') check(['all', 'high_pressure', 'off_shift_actual_work', 'zero_capacity_reservation', 'conflicts', 'unknown', 'demand_overload'].includes(value.pressure_filter), '请选择资源负荷筛选。');
   if (section === 'resource-days') check(ref48(value.resource_ref), '请选择要查看逐日明细的设备或人员。');
   check(Number.isInteger(value.page) && value.page > 0 && [20, 50].includes(value.size), '资源明细每页支持 20 或 50 条，请重新选择。');
   if (section === 'resources') check(Number.isInteger(value.heatmap_page) && value.heatmap_page > 0 && [7, 14, 31].includes(value.heatmap_size), '热力图每页支持 7、14 或 31 天，请重新选择。');

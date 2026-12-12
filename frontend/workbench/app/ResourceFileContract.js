@@ -8,11 +8,10 @@ const labels = { op_type: '工种', machine: '设备', operator: '人员', suppl
 // 提示按资源类型拼：工种没有工种列表这类关联列，不出现那句；设备权限只和设备、人员有关。
 const importHint = '按编号更新已有资料，新增尚未登记的编号。文件里没有的记录保持原样。更新已有资料时，可写项目留空会保留原值。';
 const codeListHint = '工种列表可填多个工种编号，用顿号分开。';
-const authorizationHint = '设备权限需在人员详情设置。';
+const authorizationHint = '设备权限需在人员或设备详情设置。';
 // 人员的“技能已声明”这一格是否为空会参与导入解释；上传前拿不到后端说明，这里写清前提，再指向 Excel 模板的「填写说明」和说明书“人员”一节。
 const operatorImportHint = '原来没登记技能的人，在‘技能工种编号’填‘清除’时，保留‘技能已声明’这一格原样，仍算没登记。清空这一格或删掉这一列再导入，就算明确登记为没有技能。详见 Excel 模板的「填写说明」，或在“帮助”里打开“阅读整本说明书”看“人员”一节。';
 const importHints = {
-  op_type: importHint,
   machine: importHint + codeListHint + authorizationHint,
   operator: importHint + codeListHint + authorizationHint + operatorImportHint,
   supplier: importHint + codeListHint
@@ -39,7 +38,12 @@ function displayValue(key, value) {
     return detailFields[key][field] + '：' + text;
   }).join(' · ')).join('；');
 }
-function create(kind) {
+function opTypeImportHint(category) {
+  const label = WorkbenchTerms.op_type_categories[category];
+  const both = WorkbenchTerms.op_type_categories.both;
+  return importHint + '当前入口归属可填' + label + '或' + both + '（新增留空默认' + label + '）；按每行实际归属决定是否可填外协周期策略。';
+}
+function create(kind, category) {
   if (!C.own(labels, kind)) throw failure('不支持这类基础资料的文件操作。');
   const shared = M.create(kind, labels[kind]);
   return {
@@ -47,7 +51,7 @@ function create(kind) {
     displayValue,
     resourceLabel: value => C.resourceName(kind, value),
     templateHint: templateHint + clearHints[kind],
-    importHint: importHints[kind]
+    importHint: kind === 'op_type' ? opTypeImportHint(category) : importHints[kind]
   };
 }
 const APSResourceFile = { create };

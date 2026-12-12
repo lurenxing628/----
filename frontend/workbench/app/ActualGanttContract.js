@@ -6,10 +6,13 @@ import { object, ref48, isDate, localTime, failure } from './shared/contract/kit
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const scalarKeys = ['range_start', 'range_end', 'plan_finish_date_from', 'plan_finish_date_to', 'resource_type', 'resource_ref', 'task_ref'];
 const allowedKeys = ['plan_ref', 'source', ...scalarKeys, 'batch_ids'];
-function scope(input) {
-  if (!object(input) || Reflect.ownKeys(input).some(key => !allowedKeys.includes(key))) throw failure('现场实际甘特的查询范围里有不认识的项，没有忽略来源条件。');
-  const value = { ...input };
-  if (!ref48(value.plan_ref) || own(value, 'source') && value.source !== 'production') throw failure('请选择有效的生产计划。');
+// 页面查看范围只在这里准入一次（入口与应用范围），准入后原样作为页面范围使用：不带 plan_ref 是跟随当前最新正式计划，带着就是所看的那一版；
+// 来源任务 task_ref 属于某一版计划，只能和 plan_ref 一起出现。读取与导出的请求范围是这份页面范围叠上真实 plan_ref
+// （绑定计划就是它自己的，跟随态取当次读到的最新正式计划），不再重新准入。
+function scope(value) {
+  if (!object(value) || Reflect.ownKeys(value).some(key => !allowedKeys.includes(key))) throw failure('现场实际甘特的查询范围里有不认识的项，没有忽略来源条件。');
+  if (own(value, 'plan_ref') && !ref48(value.plan_ref) || own(value, 'source') && value.source !== 'production') throw failure('请选择有效的生产计划。');
+  if (own(value, 'task_ref') && !own(value, 'plan_ref')) throw failure('来源范围缺少计划，请选择计划。');
   for (const [start, end, dateOnly] of [['range_start', 'range_end', false], ['plan_finish_date_from', 'plan_finish_date_to', true]]) {
     const hasStart = own(value, start), hasEnd = own(value, end);
     if (hasStart !== hasEnd || hasStart && (!(dateOnly ? isDate : localTime)(value[start]) || !(dateOnly ? isDate : localTime)(value[end]) || (dateOnly ? value[start] > value[end] : value[start] >= value[end]))) throw failure('起止范围不完整或时间无效。');

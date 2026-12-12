@@ -50,4 +50,31 @@ function useWriteBasis(ledger, source) {
   return React.useMemo(() => ({ current, loadFailed, publish, fail, usable }), [current, loadFailed, publish, fail, usable]);
 }
 
-export { createBasisLedger, useBasisLedger, useWriteBasis };
+// 写票有效期监控：后端签发 write_context.expires_at（或预检顶层 expires_at）后按本地时钟在到期点自动切换为已过期，
+// 刷新按钮禁用态与到期提示，并在首次发送入口提供实时 checkExpired() 拦截刚到期尚未重绘的点击；
+// 未决命令重放不受此限制（服务端幂等回放不验票）。未签票、空值或无有效期限时不判过期。
+// 期限每次渲染只解析一次，初次判定、到期定时器与点击时的实时判定共用；判定时刻一律取当前 Date.now()。
+function useWriteExpiry(expiresAt) {
+  const [tick, setTick] = React.useState(0);
+  const deadline = expiresAt ? Date.parse(expiresAt) : NaN;
+  const bounded = Number.isFinite(deadline);
+  const expired = bounded && Date.now() >= deadline;
+  React.useEffect(() => {
+    if (!bounded) return undefined;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      if (!expired) setTick(count => count + 1);
+      return undefined;
+    }
+    const timer = setTimeout(() => setTick(count => count + 1), remaining + 1);
+    return () => clearTimeout(timer);
+  }, [deadline, expired, tick]);
+  function checkExpired() {
+    if (!bounded || Date.now() < deadline) return false;
+    setTick(count => count + 1);
+    return true;
+  }
+  return { expired, checkExpired };
+}
+
+export { createBasisLedger, useBasisLedger, useWriteBasis, useWriteExpiry };

@@ -11,21 +11,24 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 
 const ZOOM_MAX = 64;
 
-function TaskBar({ item, model, width, selectedBatch, onSelect, onHover }) {
-  const task = item.task, point = item.point;
+// 一条安排或零工时点；悬浮提示与读屏说明同一 title（DashboardTimelineModel.title）。条按钮不接指针（样式 .dy-timeline-track > .dy-analysis-bar），
+// 悬停与点击由轨道按绘制几何统一命中；按钮保留聚焦提示、读屏与键盘激活，ArrowLeft / ArrowRight / Home / End 交给行内逐条切换（onStep）。
+// 条身的 top / height 取 GanttPresentation.barBody.current，与命中（batchHits）同一份。
+function TaskBar({ item, model, width, selectedBatch, disabled, onSelect, onHover, onStep }) {
+  const task = item.task, point = item.point, key = SegmentLaneModel.barKey(task.task_ref, item.segIndex);
   const delivery = model.deliveries.get(task.batch_ref), risk = delivery && delivery.risk, deliverySource = delivery && delivery.delivery_source;
-  const title = M.title(item, model.labels, risk, deliverySource), scale = width / (model.end - model.start);
-  const geom = V.barGeometry(item.start, item.end, model.start, scale, false), size = geom.rawWidth;
+  const title = M.title(item, risk, deliverySource), scale = width / (model.end - model.start);
+  const geom = V.barGeometry(item.start, item.end, model.start, scale, true), size = geom.rawWidth;
   const selected = selectedBatch === task.batch_ref, choose = () => { onHover(null); onSelect(task.batch_ref); };
   const hover = event => onHover(event, title);
   if (point) return <PointGantt.Marker task={task} x={geom.rawX} top={15} title={title} selected={selected}
-    tone={risk === 'overdue' ? 'critical' : ''} data-analysis-task={task.task_ref} data-analysis-batch={task.batch_ref}
-    onSelect={choose} onHover={hover} onFocus={hover} onBlur={() => onHover(null)} />;
+    tone={risk === 'overdue' ? 'critical' : ''} data-analysis-task={task.task_ref} data-analysis-batch={task.batch_ref} data-analysis-bar={key} disabled={disabled}
+    onSelect={choose} onHover={hover} onFocus={hover} onBlur={() => onHover(null)} onKeyDown={event => onStep(event, item)} />;
   const lines = V.taskLines({ sequence: task.sequence, process: task.process_label, batch: task.batch_id }, 'machine', size);
-  return <button type="button" data-analysis-task={task.task_ref} data-analysis-batch={task.batch_ref}
-    aria-label={title} title={title} aria-pressed={selected} data-delivery-risk={risk}
-    className="dy-analysis-bar" style={{ left: geom.x, width: geom.width }} onClick={choose}
-    onMouseEnter={hover} onMouseLeave={() => onHover(null)} onFocus={hover} onBlur={() => onHover(null)}>
+  return <button type="button" data-analysis-task={task.task_ref} data-analysis-batch={task.batch_ref} data-analysis-bar={key}
+    aria-label={title} title={title} aria-pressed={selected} data-delivery-risk={risk} disabled={disabled}
+    className="dy-analysis-bar" style={{ left: geom.x, width: geom.width, top: V.barBody.current.y, height: V.barBody.current.height }} onClick={choose}
+    onFocus={hover} onBlur={() => onHover(null)} onKeyDown={event => onStep(event, item)}>
     <span className="dy-analysis-bar-face" style={{ borderWidth: size < 4 ? 0 : 1 }}>
       {lines.primary && <><strong>{lines.primary}</strong>{lines.secondary && <small>{lines.secondary}</small>}
         {risk === 'on_time' && <i className="wb-gantt-on-time" title={WorkbenchTerms.delivery_risk_label('on_time', deliverySource)} />}</>}
@@ -34,8 +37,11 @@ function TaskBar({ item, model, width, selectedBatch, onSelect, onHover }) {
 }
 
 // unlocated：这一页来自定位所选批次的读取，答复它在当前正式计划中没有设备工序（整批待料、纯外协）；时间轴照常显示本页其他批次。
-function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, onSelect }) {
+// disabled：值班台列表正在重读，时间轴照常显示；点条、键盘逐条切换、工序下拉与重叠选单四条选批入口都不可用，与交付表、停机表同一门控。
+function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled, onSelect }) {
   const board = React.useRef(null), [zoom, setZoom] = React.useState(1), [hover, setHover] = React.useState(null), [focusTask, setFocusTask] = React.useState('');
+  // focusSegment 是逐条切换到的那一段（整道条为 null），定位落在这一条上；从工序下拉选择时定位整道工序。
+  const [focusSegment, setFocusSegment] = React.useState(null), [pick, setPick] = React.useState(null), focusKey = React.useRef(null);
   const [position, setPosition] = React.useState({ left: 0, top: 0, width: 900, height: 330 });
   const pendingCenter = React.useRef(null), selection = React.useRef(null), labelWidth = position.width < 550 ? 140 : 170;
   const viewport = Math.max(80, position.width - labelWidth), width = viewport * zoom;
@@ -60,30 +66,74 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, onSelect 
     }
     measure();
   }, [width]);
-  React.useEffect(() => { setHover(null); }, [position.left, position.top, mode]);
+  React.useEffect(() => { setHover(null); setPick(null); }, [position.left, position.top, mode, disabled]);
   React.useEffect(() => {
-    if (!selection.current || selection.current.batch !== selectedBatch || selection.current.task !== focusTask)
-      selection.current = { batch: selectedBatch, task: focusTask, located: false };
+    if (!selection.current || selection.current.batch !== selectedBatch || selection.current.task !== focusTask || selection.current.segment !== focusSegment)
+      selection.current = { batch: selectedBatch, task: focusTask, segment: focusSegment, located: false };
     if (selection.current.located) return;
     const focused = picker.byRef.get(focusTask), task = focused && focused.batch_ref === selectedBatch ? focused : picker.firstByBatch.get(selectedBatch);
-    const location = task && model.barLocations.get(SegmentLaneModel.barKey(task.task_ref, null));
+    const location = task && model.barLocations.get(SegmentLaneModel.barKey(task.task_ref, task === focused ? focusSegment : null));
     if (!location || !board.current) return;
     board.current.scrollTop = Math.max(0, location.top - 60);
     const left = (location.item.start - model.start) / (model.end - model.start) * width;
     if (left < position.left || left > position.left + viewport) board.current.scrollLeft = Math.max(0, left - viewport / 3);
     selection.current.located = true;
     // Wait for the selected task's page, then locate once; later data, zoom and resize keep the user's position.
-  }, [selectedBatch, focusTask, picker, model]);
+  }, [selectedBatch, focusTask, focusSegment, picker, model]);
   const axis = React.useMemo(() => V.axis({ start: model.start, end: model.end, width, left: position.left, viewport }), [model.start, model.end, width, position.left, viewport]);
   const visible = React.useMemo(() => {
     const rows = M.visibleRows(model.rows, Math.max(0, position.top - 60), position.top + position.height + 60);
     const scale = width / (model.end - model.start);
     const rangeStart = model.start + position.left / scale, rangeEnd = model.start + (position.left + viewport) / scale;
-    return rows.map(row => ({ row, items: row.point ? PointGanttModel.visible(row.items, rangeStart, rangeEnd, scale) : V.visiblePaintedItems(row.items, position.left, position.left + viewport, model.start, scale) }));
+    return rows.map(row => ({ row, items: row.point ? PointGanttModel.visible(row.items, rangeStart, rangeEnd, scale) : V.visiblePaintedItems(row.items, position.left, position.left + viewport, model.start, scale, true) }));
   }, [model, position.top, position.height, position.left, viewport, width]);
+  // 键盘逐条切换后焦点跟到新选中的条上：定位滚动后它重新渲染出来时聚焦。
+  React.useLayoutEffect(() => {
+    if (!focusKey.current) return;
+    const node = board.current.querySelector('[data-analysis-bar="' + focusKey.current + '"]');
+    if (node) { focusKey.current = null; node.focus({ preventScroll: true }); }
+  }, [selectedBatch, focusTask, focusSegment, visible]);
   function show(event, text) {
     if (!event) { setHover(null); return; }
-    const rect = event.currentTarget.getBoundingClientRect(); setHover({ text, x: rect.left, y: rect.bottom });
+    const rect = event.currentTarget.getBoundingClientRect();
+    setHover(current => current && current.text === text && current.x === rect.left && current.y === rect.bottom ? current : { text, x: rect.left, y: rect.bottom });
+  }
+  // 一行的轨道按绘制几何命中条（GanttPresentation.paintedBarsAt：横坐标与条身纵向几何 barBody 二维命中），命中按选中身份（批次）去重：
+  // 0 条清除条的提示；1 个批次悬停写完整信息、点击直接选中这个批次；多个批次悬停写重叠摘要（只为前三条生成选项）、点击在指针附近列出供选择。
+  // 停机块自己接指针：指针落在条上下方露出的停机阴影上时不归条，保留停机提示、点击也不选批次。
+  const scale = width / (model.end - model.start);
+  function batchHits(event, items) {
+    const box = event.currentTarget.getBoundingClientRect(), batches = new Map();
+    for (const item of V.paintedBarsAt(items, event.clientX - box.left, event.clientY - box.top, V.barBody.current, model.start, scale, true)) {
+      if (!batches.has(item.task.batch_ref)) batches.set(item.task.batch_ref, item);
+    }
+    return Array.from(batches.values());
+  }
+  const pickOption = item => V.pickOption(item.task.batch_ref, item, item.task.batch_id + ' · ' + item.task.sequence + ' ' + item.task.process_label, item.task);
+  function trackPointer(items) {
+    return {
+      onMouseMove: event => {
+        const hits = batchHits(event, items), delivery = hits.length === 1 && model.deliveries.get(hits[0].task.batch_ref);
+        if (hits.length) setHover({ text: hits.length > 1 ? V.overlapText(hits.length, hits.slice(0, 3).map(pickOption)) : M.title(hits[0], delivery && delivery.risk, delivery && delivery.delivery_source), x: event.clientX, y: event.clientY + 8 });
+        else if (!event.target.closest('.dy-downtime-window')) setHover(null);
+      },
+      onMouseLeave: () => setHover(null),
+      ...(disabled ? {} : { onClick: event => {
+        if (event.target !== event.currentTarget && event.target.closest('button')) return;
+        const hits = batchHits(event, items);
+        if (hits.length === 1) { setHover(null); onSelect(hits[0].task.batch_ref); }
+        else if (hits.length > 1) { setHover(null); setPick({ x: event.clientX, y: event.clientY, options: hits.map(pickOption), trigger: board.current }); }
+      } })
+    };
+  }
+  // 键盘在一行的条之间逐条切换（GanttPresentation.stepIndex）：选中它的批次并定位到这一道（定位工序），焦点跟到它的按钮上。
+  function stepKey(event, row, item) {
+    const next = V.stepIndex(event.key, row.items.indexOf(item), row.items.length);
+    if (next === undefined) return;
+    event.preventDefault();
+    const target = row.items[next];
+    focusKey.current = SegmentLaneModel.barKey(target.task.task_ref, target.segIndex); setHover(null);
+    setFocusTask(target.task.task_ref); setFocusSegment(target.segIndex); onSelect(target.task.batch_ref);
   }
   function zoomTo(next) { pendingCenter.current = (position.left + viewport / 2) / width; setZoom(next); }
   function fit() { pendingCenter.current = .5; setZoom(1); if (board.current) { board.current.scrollLeft = 0; measure(); } }
@@ -100,8 +150,8 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, onSelect 
     <div className="dy-heading"><h3>{mode === 'downtime' ? '停机时段与计划安排' : '关联资源计划时间轴'}</h3><div className="dy-tools">
       <TimelineZoom zoom={zoom} max={ZOOM_MAX} scope="分析" onZoom={zoomTo} onFit={fit} />
     </div></div>
-    <label className="dy-run-picker">定位工序<select aria-label="定位分析时间轴中的工序" value={focused && focused.batch_ref === selectedBatch ? focusTask : ''} onChange={event => {
-      const task = picker.byRef.get(event.target.value); setFocusTask(event.target.value); if (task) onSelect(task.batch_ref);
+    <label className="dy-run-picker">定位工序<select aria-label="定位分析时间轴中的工序" disabled={disabled} value={focused && focused.batch_ref === selectedBatch ? focusTask : ''} onChange={event => {
+      const task = picker.byRef.get(event.target.value); setFocusTask(event.target.value); setFocusSegment(null); if (task) onSelect(task.batch_ref);
     }}><option value="">选择需要查看的工序</option>{picker.options}</select></label>
     {unlocated && <p role="status" className="dy-context">所选批次在当前正式计划中没有可显示的设备安排。</p>}
     <div className="dy-timeline-board" ref={board} onScroll={measure} tabIndex={0} style={{ '--dy-label-width': labelWidth + 'px', height: Math.max(120, Math.min(330, model.height + 52)) }}>
@@ -111,15 +161,15 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, onSelect 
         </div></div>
         {visible.map(({ row, items }) => <div key={row.key} className="dy-timeline-row" data-analysis-row-kind={row.point ? 'point' : row.overlap ? 'overlap' : 'task'} style={{ top: row.top + 52, height: row.height, width: labelWidth + width }}>
           <div className="dy-timeline-label"><b>{row.label}</b><small>{row.taskCount} 道{row.point ? '零工时工序' : '安排'}{!row.point && row.overlap > 0 ? ' · 时间重叠分行' : ''}</small></div>
-          <div className="dy-timeline-track" style={{ width }}>{axis.ticks.map(tick => <i className="dy-timeline-grid" key={tick.at} style={{ left: tick.x }} />)}
+          <div className="dy-timeline-track" style={{ width }} {...(row.point ? {} : trackPointer(items))}>{axis.ticks.map(tick => <i className="dy-timeline-grid" key={tick.at} style={{ left: tick.x }} />)}
             {mode === 'downtime' && model.windows.get(row.id).map(stop => {
               const low = Math.max(model.start, stop.startAt), high = Math.min(model.end, stop.endAt);
               const text = ['停机：' + WorkbenchTerms.downtime_reasons[stop.reason_code] + (stop.reason ? ' · ' + stop.reason : ''), WorkbenchFormat.dateTime(stop.start, { seconds: true, fractions: true }) + ' 至 ' + WorkbenchFormat.dateTime(stop.end, { seconds: true, fractions: true }), '登记时间：' + M.timeLabel(stop.recorded_at)].join('\n');
               return <span key={stop.downtime_ref} role="img" tabIndex={0} aria-label={text} title={text} data-downtime-ref={stop.downtime_ref}
                 className="dy-downtime-window" style={{ left: (low - model.start) / (model.end - model.start) * width, width: Math.max(1, (high - low) / (model.end - model.start) * width) }}
-                onMouseEnter={event => show(event, text)} onMouseLeave={() => setHover(null)} onFocus={event => show(event, text)} onBlur={() => setHover(null)} />;
+                onMouseMove={event => show(event, text)} onMouseLeave={() => setHover(null)} onFocus={event => show(event, text)} onBlur={() => setHover(null)} />;
             })}
-            {items.map(item => <TaskBar key={SegmentLaneModel.barKey(item.task.task_ref, item.segIndex)} {...{ item, model, width, selectedBatch, onSelect }} onHover={show} />)}
+            {items.map(item => <TaskBar key={SegmentLaneModel.barKey(item.task.task_ref, item.segIndex)} {...{ item, model, width, selectedBatch, disabled, onSelect }} onHover={show} onStep={(event, target) => stepKey(event, row, target)} />)}
           </div>
         </div>)}
         {!model.rows.length && <EmptyState kind="empty" title="当前读取范围没有可显示的设备安排。" />}
@@ -132,6 +182,7 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, onSelect 
     <div className="dy-context"><span title={'显示范围：' + shownRange.title}>{shownRange.text}</span>
       <span>本页关联 {model.tasks.length} 道计划工序{mode === 'downtime' ? ' · 阴影为已登记停机' : ''}</span></div>
     {hover && <div role="tooltip" className="dy-analysis-tooltip" style={{ left: Math.max(8, Math.min(hover.x, innerWidth - 368)), top: Math.max(8, Math.min(hover.y + 8, innerHeight - 220)) }}>{hover.text}</div>}
+    {pick && <GanttPresentationUI.PickList pick={pick} onClose={() => setPick(null)} onChoose={item => onSelect(item.task.batch_ref)} />}
   </section>;
 }
 

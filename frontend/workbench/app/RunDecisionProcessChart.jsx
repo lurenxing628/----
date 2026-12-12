@@ -8,10 +8,9 @@ const known = value => typeof value === 'number' && Number.isFinite(value);
 const knownDimension = value => value !== null && value !== undefined && value !== '' && value !== 'unknown' && (typeof value !== 'number' || known(value));
 const phaseText = WorkbenchTerms.search_stage;
 const flagsText = point => point.flags.map(WorkbenchTerms.process_flag).join('、');
-const formatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 });
-const number = value => known(value) ? formatter.format(value) : '—';
+const number = value => known(value) ? WorkbenchFormat.number(value, { digits: 3, trim: true }) : '—';
 const elapsed = value => !known(value) ? '—' : value >= 1000 ? number(value / 1000) + ' 秒' : number(value) + ' 毫秒';
-const metricValue = (value, unit) => known(value) ? String(value) + ' ' + unit : '—';
+const metricValue = (value, unit) => known(value) ? number(value) + ' ' + unit : '—';
 const verifiedLabel = point => point.verified ? '已核验' : '未核验';
 const scopeLabels = { all_batches: '本次参与计算的全部批次', completed_batches_only: '本次计算范围内工序已排齐的批次', unknown: '未知' };
 const sameScope = (left, right) => left.scope_ref === right.scope_ref && left.shared_scope.components_known && right.shared_scope.components_known;
@@ -141,11 +140,13 @@ function Chart({ progress: savedProgress, objective, elapsedMs, scopes, sourceEv
     if (found) choose(found.index);
   }
   const selectedPlotted = plotted.find(item => item.index === cursor), selectionText = selected ? pointText(selected, cursor, points.length, definition, value(selected)) : '当前没有保存的过程点。';
+  const finalUnavailable = !final && Boolean(progress.winner_reason_text);
+  const initialValue = value(initial), finalValue = value(final);
   return <figure className="rd-process-chart" data-progress-mode={mode} data-process-metric={definition.key} data-process-window={activeWindow}>
     <div className="rd-process-chart-toolbar"><figcaption className="rd-process-chart-caption" id={id + '-caption'}>{mode === 'curve' ? '保留方案的计算过程' : '已保存过程记录'}</figcaption><label>观察指标<select aria-label="计算过程观察指标" value={definition.key} onChange={event => setMetricKey(event.target.value)}>{definitions.map(field => <option key={field.key} value={field.key}>{field.label + '（' + field.unit + '）'}</option>)}</select></label></div>
-    <div className="rd-process-chart-summary"><div><span>首个有效方案</span><strong>{number(value(initial))}</strong>{' ' + definition.unit}</div><div><span>最终结果</span><strong>{number(value(final))}</strong>{' ' + definition.unit}</div>{hasImprovement && <div data-process-last-improvement-ms={range.lastImprovementElapsedMs}><span>最后一次评分改善</span><strong>{elapsed(range.lastImprovementElapsedMs)}</strong></div>}</div>
+    <div className="rd-process-chart-summary"><div><span>首个有效方案</span><strong title={known(initialValue) ? String(initialValue) : undefined}>{number(initialValue)}</strong>{' ' + definition.unit}</div><div data-process-winner-reason={finalUnavailable ? progress.winner_reason_code : undefined}><span>最终结果</span><strong title={!finalUnavailable && known(finalValue) ? String(finalValue) : undefined}>{finalUnavailable ? progress.winner_reason_text : number(finalValue)}</strong>{!finalUnavailable && ' ' + definition.unit}</div>{hasImprovement && <div data-process-last-improvement-ms={range.lastImprovementElapsedMs}><span>最后一次评分改善</span><strong title={known(range.lastImprovementElapsedMs) ? String(range.lastImprovementElapsedMs) + ' ms' : undefined}>{elapsed(range.lastImprovementElapsedMs)}</strong></div>}</div>
     {mode === 'none' && <p className="rd-process-chart-note">计算进展未保存。</p>}
-    {mode === 'curve' && <div className="rd-process-chart-controls"><div className="rc-tabs" role="group" aria-label="计算过程显示范围">{[['improvements', '改善阶段', range.improvements], ['full', '全过程', range.full]].map(([key, label, end]) => <Button key={key} aria-pressed={activeWindow === key} disabled={key === 'improvements' && !hasImprovement} onClick={() => setWindowMode(key)}>{label} · {key === 'improvements' && !hasImprovement ? '无改善记录' : elapsed(end)}</Button>)}</div></div>}
+    {mode === 'curve' && <div className="rd-process-chart-controls"><div className="rc-tabs" role="group" aria-label="计算过程显示范围">{[['improvements', '改善阶段', range.improvements], ['full', '全过程', range.full]].map(([key, label, end]) => <Button key={key} aria-pressed={activeWindow === key} data-wb-print-value disabled={key === 'improvements' && !hasImprovement} onClick={() => setWindowMode(key)}>{label} · {key === 'improvements' && !hasImprovement ? '无改善记录' : elapsed(end)}</Button>)}</div></div>}
     {mode === 'curve' && <>
       <div className="rd-process-plot">
         <div className="rd-process-y-axis" aria-hidden="true">{yTicks.map(tick => <span key={tick} style={{ top: (8 + (1 - ratio(tick, yDomain)) * 224) / 240 * 100 + '%' }} title={String(tick) + ' ' + definition.unit}>{WorkbenchFormat.number(tick, { digits: 1, trim: true })}</span>)}</div>

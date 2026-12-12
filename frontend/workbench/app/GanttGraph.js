@@ -1,4 +1,4 @@
-import { isBarPaintedInViewport } from './GanttPresentation.js';
+import { barBody, isBarPaintedInViewport } from './GanttPresentation.js';
 
 function create(graph) {
   const nodes = new Map(), operations = new Map(), batchFacts = new Map(), missingPredecessors = new Map();
@@ -93,15 +93,16 @@ function anchorPoint(row, start, end, markTop, markHeight) {
   return { start, end, y: markTop + markHeight / 2, markTop, markBottom: markTop + markHeight, top: row.top, bottom: row.top + row.height };
 }
 // 每道工序的连线端点：in 是真实最早开工段（入边落点），out 是真实最晚完工段（出边起点），split 标出这道工序是否按实占段登记了 segments，
-// boxes 是本画布已绘的全部条。计划与候选的条由 SegmentLaneModel.bars 标出首末段（entry / exit）；批次视图带资源焦点时只登记聚焦资源上的
-// focusedSegments，未拆段的整道回退条（如超报工上限）保持 split 为 false，使资源边仍回退到整道 out / in 不断链。
-// 端点段没绘在当前画布（单资源筛选或其他维度）时对应端为空，这道工序的入边或出边省略，不改连到剩下的其他段。
-// candidate 只决定工序身份读安排行编号（row_ref）还是计划任务编号（task_ref）。
+// boxes 是本画布已绘的全部条。计划与候选的条由 SegmentLaneModel.bars 定型：分段条带自己的段序号，批次视图的整道条带它代表的段序号
+// segIndexes（落在日期窗内、且在资源焦点上的段，可能一段也没有），首末段显示在甘特上时才是 entry / exit；这里直接按条上的段序号登记，
+// 不再从全部实占段推。没有展开段的整道条（如超报工上限回退）segIndexes 为 null，保持 split 为 false，使资源边仍回退到整道 out / in 不断链。
+// 端点段没绘在当前画布（日期窗、单资源筛选或其他维度）时对应端为空，这道工序的入边或出边省略，不改连到剩下的其他段。
+// 条的纵向几何与绘制同一份（GanttPresentation.barBody）；零工时点取菱形上下沿。candidate 只决定工序身份读安排行编号（row_ref）还是计划任务编号（task_ref）。
 function locations(model, { candidate = false } = {}) {
   const result = new Map();
   for (const row of model.rows) {
     if (row.before || row.baseline) continue;
-    const markHeight = row.point ? 14 : 40, markTop = row.top + 27 - markHeight / 2;
+    const markHeight = row.point ? 14 : barBody.current.height, markTop = row.top + (row.point ? 27 - markHeight / 2 : barBody.current.y);
     for (const item of row.items) {
       const ref = item.task[candidate ? 'row_ref' : 'task_ref'], box = anchorPoint(row, item.start, item.end, markTop, markHeight);
       let point = result.get(ref);
@@ -110,8 +111,7 @@ function locations(model, { candidate = false } = {}) {
       if (item.entry) point.in = box;
       if (item.exit) point.out = box;
       if (Number.isInteger(item.segIndex)) { point.split = true; point.segments.set(item.segIndex, box); }
-      else if (item.focusedSegments) { point.split = true; for (const segIndex of item.focusedSegments) point.segments.set(segIndex, box); }
-      else if (item.segments) { point.split = true; for (const entry of item.segments.entries) point.segments.set(entry.segIndex, box); }
+      else if (item.segIndexes) { point.split = true; for (const segIndex of item.segIndexes) point.segments.set(segIndex, box); }
     }
   }
   return result;
@@ -141,7 +141,7 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
   while (low < high) { const mid = (low + high) >> 1; if (prepared.rows[mid].lastBottom <= viewport.top) low = mid + 1; else high = mid; }
   // 一道工序有任一已绘条在视口内就算可见，按工序去重计数；连线只画两端真实端点条都在视口内的边。
   // 实际甘特的 critical 边读冻结端点（criticalIn / criticalOut / criticalSplit / criticalSegments），related 边读实时首尾 in / out；
-  // 计划/候选甘特带段序号的边在未拆段整道回退（!point.split，如超 execution_report_limit）时仅 batch 视图回退整道条，
+  // 计划/候选甘特带段序号的边在未拆段整道回退（!point.split）时仅 batch 视图回退整道条，
   // machine / operator 泳道模式返回 null 省略未展开段边，不把其他资源段错画到整道包络条上。
   for (let row = low; row < prepared.rows.length && prepared.rows[row].top < viewport.top + viewport.height; row++) {
     for (const { ref, box } of prepared.rows[row].entries) {

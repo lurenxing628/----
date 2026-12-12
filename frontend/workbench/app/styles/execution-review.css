@@ -29,13 +29,6 @@
 .er-operations .er-section-heading > div:first-child {display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;}
 .er-table-controls {display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:0;}
 .er-table-controls label,.er-pagination label {display:flex;align-items:center;gap:6px;color:var(--ui-info-muted);font-size:var(--font-size-1);}
-.er-table-scroll {min-width:0;max-width:100%;overflow:auto;}
-.er-table-scroll table.wb-table thead th {border-top:0!important;}
-.er-table-scroll > .wb-table-shell {overflow:visible;}
-.er-table-scroll > .wb-table-shell > div {overflow:visible!important;}
-.er-workbench .er-operation-table {min-width:870px;table-layout:fixed;}
-.er-workbench .er-operation-table td {white-space:normal!important;overflow-wrap:anywhere;vertical-align:top!important;padding:9px 8px!important;}
-.er-workbench .er-operation-table th {padding:9px 8px!important;}
 .er-stack {display:flex;flex-direction:column;gap:3px;min-width:0;overflow-wrap:anywhere;}
 .er-stack strong {font-weight:500;color:var(--ui-text);}
 .er-stack small {font-size:var(--font-size-1);color:var(--ui-info-muted);}

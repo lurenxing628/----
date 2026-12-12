@@ -5,12 +5,12 @@ import { Button, Issues, MetricValue, Pager as BasePager, EmptyState, Modal, Err
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import DashboardEvidence from './DashboardEvidence.jsx';
+import ArrangementExecutor from './ArrangementExecutor.js';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
-import OutsourcingWorkspace from './OutsourcingWorkspace.jsx';
 import { object } from './shared/contract/kit.js';
 
-// 跳转标签与侧栏视图标题保持同名（web/routes/workbench/navigation_metadata.py VIEW_TITLES）；outsourcing 是页内目标，侧栏没有对应条目。
-const navigationLabels = { gantt: '计划甘特', fieldgantt: '现场实际甘特', batches: '批次管理', analysis: '选择排产方案', field: '现场记录', run: '执行排产', outsourcing: '外协物流登记' };
+// 跳转标签与侧栏视图标题保持同名（web/routes/workbench/navigation_metadata.py VIEW_TITLES）；外协收发在侧栏「现场」组里。
+const navigationLabels = { gantt: '计划甘特', fieldgantt: '现场实际甘特', batches: '批次管理', analysis: '选择排产方案', field: '现场记录', run: '执行排产', outsourcing: '外协收发' };
 
 function navigationTarget(n) {
   C.check(object(n) && Object.prototype.hasOwnProperty.call(navigationLabels, n.view)
@@ -32,6 +32,16 @@ function CategoryState({ summary }) {
     {summary.risk_count === null && summary.known_risk_count > 0 && <small>已确认 {summary.known_risk_count} 项风险</small>}</>;
 }
 
+const overviewScopes = {
+  delivery: '当前正式计划',
+  pressure: '当前正式计划',
+  actual: '当前正式计划',
+  external: '当前正式计划 · 已登记外协单',
+  downtime: '当前正式计划',
+  material: '全库活跃批次',
+  pending: '全库活跃',
+};
+
 function Overview({ data, analysis, loading = false, error = null, analysisLoading = false, analysisError = null, onCategory, onAnalysis }) {
   return <div className="dy-metrics" role="region" aria-label="风险概览" aria-busy={loading || analysisLoading}>
     {(loading || analysisLoading) && <span className="wb-visually-hidden" role="status">正在读取风险概览</span>}
@@ -42,6 +52,7 @@ function Overview({ data, analysis, loading = false, error = null, analysisLoadi
         const pressureUnavailable = k === 'pressure' && p && p.state === 'unavailable';
         return <button type="button" className="dy-metric" key={k} aria-busy={pending && !failure} onClick={() => onAnalysis(k === 'pressure' ? 'delivery' : 'material')}>
           <span>{k === 'pressure' ? '资源压力' : '待排批次'}</span><strong><MetricValue pending={pending} error={failure}>{!p ? '未读取' : p.count === null ? '未知' : p.count}</MetricValue></strong>
+          <small data-overview-scope={k}>{overviewScopes[k]}</small>
           <small>{k === 'pressure' ? (pressureUnavailable ? '暂无法计算' : '日峰值占用率 ≥ 90%') : '全部待排批次'}</small>
           {p && k === 'pressure' && !pressureUnavailable && (p.unknown_resources > 0 || p.zero_capacity_resources > 0) && <small>{[p.unknown_resources > 0 && (analysis.issues.some(isCalendarLimitIssue) ? '班表未读取 ' : '可排时间未记录 ') + p.unknown_resources + ' 项', p.zero_capacity_resources > 0 && '没有可排时间 ' + p.zero_capacity_resources + ' 项'].filter(Boolean).join(' · ')}</small>}
         </button>;
@@ -49,7 +60,8 @@ function Overview({ data, analysis, loading = false, error = null, analysisLoadi
       const s = data && data.categories[k], pending = !s && loading, failure = !s && error;
       return <button type="button" className="dy-metric" key={k} aria-busy={pending && !failure} onClick={() => onCategory(k)}><span>{C.categories[k]}</span>
         <strong className={s && s.risk_count > 0 ? 'dy-danger' : 'dy-muted'}><MetricValue pending={pending} error={failure}>{!s ? '未读取' : k === 'delivery' && s.state === 'not_applicable' ? '不适用' : s.risk_count === null ? C.states[s.state] === '已读取' ? '未知' : C.states[s.state] : s.risk_count}</MetricValue></strong>
-        <small><MetricValue pending={pending && !failure} kind="helper">{failure ? '请刷新重试' : !s ? '未读取' : k === 'delivery' && s.due_evaluation_count !== undefined ? s.unknown_count > 0 ? s.unknown_count + ' 批交付待确认' : '' : k === 'external' ? s.awaiting_return_count === null ? '外协风险未读取' : [s.awaiting_return_count > 0 && '待回厂 ' + s.awaiting_return_count, s.overdue_count > 0 && '超期 ' + s.overdue_count, s.awaiting_confirmation_count > 0 && '待确认 ' + s.awaiting_confirmation_count].filter(Boolean).join(' · ') :
+        <small data-overview-scope={k}>{overviewScopes[k]}</small>
+        <small><MetricValue pending={pending && !failure} kind="helper">{failure ? '请刷新重试' : !s ? '未读取' : k === 'delivery' && s.due_evaluation_count !== undefined ? s.unknown_count > 0 ? s.unknown_count + ' 批交付待确认' : '' : k === 'external' ? [s.awaiting_return_count > 0 && '待回厂 ' + s.awaiting_return_count, s.overdue_count > 0 && '超期 ' + s.overdue_count, s.awaiting_confirmation_count > 0 && '待确认 ' + s.awaiting_confirmation_count, s.unregistered_due_count > 0 && '到期未登记 ' + s.unregistered_due_count].filter(Boolean).join(' · ') :
           s.risk_count === null ? s.known_risk_count > 0 ? '已确认风险 ' + s.known_risk_count + ' 项' : '总风险未评估' : s.closed_count > 0 ? '已关闭处置 ' + s.closed_count + ' 项' : ''}</MetricValue></small></button>;
     })}</div>;
 }
@@ -75,13 +87,35 @@ function Pager({ page, busy, onPage, onSize, label = '清单' }) {
   return <BasePager page={page} sizes={[10, 20, 50, 100].concat([page.size]).filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b)} busy={busy} onPage={onPage} onSize={onSize} label={label} sizeLabel="每页条目数" unit="项" />;
 }
 
-function List({ data, selected, onSelect, query, onClear }) {
+// busy：列表正在重读（屏上是上一次读回的清单），这期间不能点开条目。
+function List({ data, selected, busy, onSelect, query, onClear }) {
   const filtered = !!query && (query.query !== '' || query.status !== 'all');
   if (!data.items.length) return <EmptyState kind={filtered ? 'filtered' : 'empty'} title={data.page.total === 0 ? '当前筛选没有条目。' : '当前页没有条目。'} action={filtered ? <Button reasonDisplay="inline" icon="x" onClick={onClear}>清除筛选并查看处置清单</Button> : null} />;
-  return <div className="wb-table-frame dy-scroll" data-sticky-head data-sticky-actions><table className="wb-table dy-table"><caption className="wb-sr-only">值班台风险与处置清单</caption><thead><tr><th scope="col" className="wb-col-key">涉及记录 / 类别</th><th scope="col">风险说明</th><th scope="col">处置状态</th><th scope="col">责任人 / 期限</th><th scope="col" className="wb-col-actions">操作</th></tr></thead><tbody>{data.items.map(row => <tr key={row.item_ref} data-item-ref={row.item_ref} data-category={row.category} data-selected={selected === row.item_ref}>
+  return <div className="wb-table-frame dy-scroll" data-sticky-head data-sticky-actions aria-busy={busy}><table className="wb-table dy-table"><caption className="wb-sr-only">值班台风险与处置清单</caption><thead><tr><th scope="col" className="wb-col-key">涉及记录 / 类别</th><th scope="col">风险说明</th><th scope="col">处置状态</th><th scope="col">责任人 / 期限</th><th scope="col" className="wb-col-actions">操作</th></tr></thead><tbody>{data.items.map(row => <tr key={row.item_ref} data-item-ref={row.item_ref} data-category={row.category} data-selected={selected === row.item_ref}>
     <td className="wb-col-key"><b>{row.subject}</b><div className="dy-muted">{C.categories[row.category]}</div></td><td><Risk risk={row.risk} /><div>{row.risk.message}</div></td>
     <td><Status handling={row.handling} /><div className="dy-muted">历史 {row.handling.history_count} 条</div></td><td>{value(row.handling.owner)}<div className={row.handling.deadline_overdue ? 'dy-danger' : 'dy-muted'}>{dateOnly(row.handling.deadline)}{row.handling.deadline_overdue ? ' · 处置超期' : ''}</div></td>
-    <td className="wb-col-actions"><Button reasonDisplay="inline" className="mini" icon="search" aria-label={'查看 ' + row.subject + ' ' + C.categories[row.category]} onClick={() => onSelect(row.item_ref)}>详情</Button></td></tr>)}</tbody></table></div>;
+    <td className="wb-col-actions"><Button reasonDisplay="inline" className="mini" icon="search" aria-label={'查看 ' + row.subject + ' ' + C.categories[row.category]} disabled={busy} onClick={() => onSelect(row.item_ref)}>详情</Button></td></tr>)}</tbody></table></div>;
+}
+
+function groupEvaluationGaps(items) {
+  const groups = new Map();
+  items.forEach(gap => {
+    const reason = JSON.stringify([gap.code, gap.message]);
+    if (!groups.has(reason)) groups.set(reason, { message: gap.message, items: [] });
+    groups.get(reason).items.push(gap);
+  });
+  return Array.from(groups);
+}
+
+function renderGapReasonGroups(items, label, operations) {
+  return groupEvaluationGaps(items).map(([reason, group]) => <div key={reason} className="dy-gap-group">
+    <p className="dy-gap-reason">{group.message}</p>
+    <div className="dy-gap-table-scroll" tabIndex={0} role="region" aria-label={label + '问题明细'}>
+      <table className="dy-gap-table"><thead><tr>{operations ? <><th scope="col">工序编号</th><th scope="col">工序名称</th></> : <th scope="col">相关记录</th>}</tr></thead>
+        <tbody>{group.items.map(gap => <tr key={gap.source_ref} data-gap-source={gap.source_ref}>
+          {operations ? <><td title={gap.operation.code || undefined}>{gap.operation.code || '—'}</td><td title={gap.operation.name || undefined}>{gap.operation.name || '—'}</td></> : <td title={gap.subject}>{gap.subject}</td>}
+        </tr>)}</tbody></table>
+    </div></div>);
 }
 
 function Gaps({ categories, selected, analysis }) {
@@ -102,24 +136,17 @@ function Gaps({ categories, selected, analysis }) {
   return <><Issues issues={issues} />{count > issues.length && <details className="dy-evidence"><summary>查看各来源读取状态</summary><dl className="dy-facts">{rows.filter(([, summary]) => summary.issues.length).map(([key, summary]) => <div key={key}><dt>{C.categories[key]}</dt><dd><CategoryState summary={summary} /></dd></div>)}</dl></details>}
     {rows.map(([key, summary]) => {
       if (!summary.evaluation_gaps.length) return null;
-      const groups = new Map();
-      summary.evaluation_gaps.forEach(gap => {
-        const reason = JSON.stringify([gap.code, gap.message]);
-        if (!groups.has(reason)) groups.set(reason, { message: gap.message, items: [] });
-        groups.get(reason).items.push(gap);
-      });
-      const operationGaps = summary.evaluation_gaps.every(gap => gap.operation);
-      return <details key={key} className="dy-evidence dy-gap-evidence"><summary>{C.categories[key]}暂无法评估 · {summary.unknown_count} {operationGaps ? '道工序' : '项'}</summary>
-        {Array.from(groups, ([reason, group]) => {
-          const operations = group.items.every(gap => gap.operation);
-          return <div key={reason} className="dy-gap-group"><p className="dy-gap-reason">{group.message}</p>
-            <div className="dy-gap-table-scroll" tabIndex={0} role="region" aria-label={C.categories[key] + '问题明细'}>
-              <table className="dy-gap-table"><thead><tr>{operations ? <><th scope="col">工序编号</th><th scope="col">工序名称</th></> : <th scope="col">相关记录</th>}</tr></thead>
-                <tbody>{group.items.map(gap => <tr key={gap.source_ref} data-gap-source={gap.source_ref}>
-                  {operations ? <><td title={gap.operation.code || undefined}>{gap.operation.code || '—'}</td><td title={gap.operation.name || undefined}>{gap.operation.name || '—'}</td></> : <td title={gap.subject}>{gap.subject}</td>}
-                </tr>)}</tbody></table>
-            </div></div>;
-        })}</details>;
+      if (key === 'external') {
+        const gapGroups = summary.evaluation_gap_groups;
+        const heading = gapGroups.map(group => group.label + ' ' + group.count + ' ' + group.unit).join(' · ');
+        return <details key={key} className="dy-evidence dy-gap-evidence"><summary>{C.categories[key]}暂无法评估 · {heading}</summary>
+          {gapGroups.map(group => <section key={group.kind} data-gap-kind={group.kind}>
+            <h4>{group.label} · {group.count} {group.unit}</h4>
+            {renderGapReasonGroups(summary.evaluation_gaps.filter(gap => gap.kind === group.kind), group.label, group.kind === 'completed_unregistered')}
+          </section>)}</details>;
+      }
+      return <details key={key} className="dy-evidence dy-gap-evidence"><summary>{C.categories[key]}暂无法评估 · {summary.evaluation_gaps.length} 项</summary>
+        {renderGapReasonGroups(summary.evaluation_gaps, C.categories[key], false)}</details>;
     })}</>;
 }
 
@@ -129,12 +156,13 @@ function Facts({ handling }) {
 
 function Evidence({ source }) { return <DashboardEvidence.Evidence source={source} />; }
 
-function Detail({ item, onHandle, onHistory, navigate, onClose }) {
-  return <WorkbenchDetailPanel title="风险条目详情" subtitle={item.subject + ' · ' + C.categories[item.category]} detailKey={item.item_ref} onClose={onClose}><section className="dy-detail" aria-label="条目详情" data-detail-ref={item.item_ref}>
+// busy：列表正在重读，或这条条目换票重读还没读回（屏上是上一次读回的条目），处置、看历史与跳转等读回后再做；关闭照常可用。
+function Detail({ item, busy, onHandle, onHistory, navigate, onClose }) {
+  return <WorkbenchDetailPanel title="风险条目详情" subtitle={item.subject + ' · ' + C.categories[item.category]} detailKey={item.item_ref} onClose={onClose}><section className="dy-detail" aria-label="条目详情" data-detail-ref={item.item_ref} aria-busy={busy}>
     <div className="dy-heading"><h3>{item.subject} · {C.categories[item.category]}</h3><div className="dy-tools"><Risk risk={item.risk} /><Status handling={item.handling} /></div></div>
     <p>{item.risk.message}</p><Facts handling={item.handling} /><Evidence source={item.source} /><div className="dy-tools">
-      <Button reasonDisplay="inline" icon={item.handling.status === 'closed' ? 'refresh-cw' : 'square-pen'} onClick={onHandle}>{item.handling.status === 'closed' ? '重新打开处置' : '登记处置'}</Button>
-      <Button reasonDisplay="inline" icon="history" onClick={onHistory}>查看处置历史</Button>{item.navigation.map((n, i) => <Button reasonDisplay="inline" key={i} icon="arrow-right" onClick={() => navigate(n, item)}>{navigationLabels[n.view]}</Button>)}
+      <Button reasonDisplay="inline" icon={item.handling.status === 'closed' ? 'refresh-cw' : 'square-pen'} disabled={busy} onClick={onHandle}>{item.handling.status === 'closed' ? '重新打开处置' : '登记处置'}</Button>
+      <Button reasonDisplay="inline" icon="history" disabled={busy} onClick={onHistory}>查看处置历史</Button>{item.navigation.map((n, i) => <Button reasonDisplay="inline" key={i} icon="arrow-right" disabled={busy} onClick={() => navigate(n, item)}>{navigationLabels[n.view]}</Button>)}
     </div></section></WorkbenchDetailPanel>;
 }
 
@@ -148,22 +176,56 @@ function NavigationConfirmation({ entry, error, onClose, onConfirm }) {
   </Modal>;
 }
 
-function Candidates({ data, navigate }) {
+function Candidates({ data, busy, navigate }) {
   const c = data.candidate_catalog;
-  return <section aria-label="候选方案列表"><div className="dy-heading"><h3>候选方案列表</h3><div className="dy-tools"><Button reasonDisplay="inline" icon="history" onClick={() => navigate({ view: 'analysis', context: { source: 'run_history' }, enabled: true })}>排产记录</Button>
-    <Button reasonDisplay="inline" icon="play" onClick={() => navigate({ view: 'run', context: {}, enabled: true })}>{navigationLabels.run}</Button></div></div>
+  return <section aria-label="候选方案列表"><div className="dy-heading"><h3>候选方案列表</h3><div className="dy-tools"><Button reasonDisplay="inline" icon="history" disabled={busy} onClick={() => navigate({ view: 'analysis', context: { source: 'run_history' }, enabled: true })}>排产记录</Button>
+    <Button reasonDisplay="inline" icon="play" disabled={busy} onClick={() => navigate({ view: 'run', context: {}, enabled: true })}>{navigationLabels.run}</Button></div></div>
     <Issues issues={c.issues} />
-    {c.state === 'unavailable' ? <EmptyState kind="empty" title="候选方案列表读不到。" hint="请点右上角的「刷新值班台」按钮重试。" /> : !c.runs.length ? <EmptyState kind="empty" title="还没有排产记录。" /> : <><div className="dy-scroll"><table><caption className="wb-sr-only">候选方案排产记录</caption><thead><tr><th scope="col">排产提交时间</th><th scope="col">计算状态</th><th scope="col">候选数量</th><th scope="col">范围</th><th scope="col">操作</th></tr></thead><tbody>{c.runs.map(r => <tr key={r.run_ref} data-run-ref={r.run_ref}><td>{WorkbenchFormat.dateTime(r.accepted_at)}</td><td>{T.run_status(r.state)}</td><td>{r.candidate_count}</td><td>{r.scope_summary ? value(r.scope_summary.batch_count) + ' 个批次' : '范围未知'}</td><td><Button reasonDisplay="inline" icon="arrow-right" onClick={() => navigate({ view: 'analysis', context: { run_ref: r.run_ref }, enabled: true })}>查看候选</Button></td></tr>)}</tbody></table></div>
+    {c.state === 'unavailable' ? <EmptyState kind="empty" title="候选方案列表读不到。" hint="请点右上角的「刷新值班台」按钮重试。" /> : !c.runs.length ? <EmptyState kind="empty" title="还没有排产记录。" /> : <><div className="wb-table-frame dy-scroll" data-sticky-head><table className="wb-table"><caption className="wb-sr-only">候选方案排产记录</caption><thead><tr><th scope="col">排产提交时间</th><th scope="col">计算状态</th><th scope="col">候选数量</th><th scope="col">范围</th><th scope="col">操作</th></tr></thead><tbody>{c.runs.map(r => <tr key={r.run_ref} data-run-ref={r.run_ref}><td>{WorkbenchFormat.dateTime(r.accepted_at)}</td><td>{T.run_status(r.state)}</td><td>{r.candidate_count}</td><td>{r.scope_summary ? value(r.scope_summary.batch_count) + ' 个批次' : '范围未知'}</td><td><Button reasonDisplay="inline" icon="arrow-right" disabled={busy} onClick={() => navigate({ view: 'analysis', context: { run_ref: r.run_ref }, enabled: true })}>查看候选</Button></td></tr>)}</tbody></table></div>
       <div className="dy-pager">排产记录 {c.page.total} 次 · 当前显示 {c.runs.length} 次{c.page.has_more ? ' · 还有更多，请点「排产记录」查看' : ''}</div></>}
   </section>;
 }
 
-function ExternalRegistration({ summary, onUpdated }) {
-  return <>{summary && <section aria-label="外协汇总"><dl className="dy-facts">
+// 外协登记在独立的「外协收发」页办理；值班台展示已登记外协单汇总与当前正式计划到期未登记可跳转待办，来源待核对与已完工未见单归下方缺口区展示。
+// 到期待办的外协供应商是当前正式计划冻结的 supplier_label，经 ArrangementExecutor 展示。
+function dueOperationLabel(row) {
+  return [
+    '工序 ' + row.seq,
+    row.piece_id !== null ? '分件 ' + row.piece_id : null,
+    row.op_type_name,
+    row.op_code,
+  ].filter(Boolean).join(' · ');
+}
+
+function ExternalRegistration({ summary, busy, navigate }) {
+  const dueItems = summary ? summary.unregistered_due_items : [];
+  return <section aria-label="外协汇总">{summary && <><dl className="dy-facts">
     {[['receipt_count', '全部登记'], ['current_receipt_count', '来源未失效的登记'], ['awaiting_return_count', '待回厂'], ['overdue_count', '超期未回'], ['returned_count', '已回厂'],
-      ['awaiting_confirmation_count', '待确认'], ['unregistered_count', '未登记工序'], ['source_gap_count', '来源缺口']].map(([k, label]) => <div key={k}><dt>{label}</dt><dd data-external-count={k}>{summary[k] === null ? '未知' : summary[k]}</dd></div>)}
-  </dl><div className="dy-context">已确认风险 {summary.known_risk_count} 项{summary.risk_count === null ? ' · 总风险未知' : ''}</div></section>}
-    <OutsourcingWorkspace onUpdated={onUpdated} /></>;
+      ['awaiting_confirmation_count', '待确认']].map(([k, label]) => <div key={k}><dt>{label}</dt><dd data-external-count={k}>{summary[k]}</dd></div>)}
+  </dl><div className="dy-context">已确认风险 {summary.known_risk_count} 项{summary.unregistered_due_count > 0 ? ' · 到期未登记 ' + summary.unregistered_due_count + ' 道' : ''}{summary.risk_count === null ? ' · 总风险未知' : ''}</div></>}
+    <Button reasonDisplay="inline" icon="arrow-right" disabled={busy} onClick={() => navigate({ view: 'outsourcing', context: {}, enabled: true })}>去{navigationLabels.outsourcing}</Button>
+    {dueItems.length > 0 && <div className="dy-external-due" data-external-due-group>
+      <h4>到期未见发出登记 · {dueItems.length} 道</h4>
+      <p className="dy-muted">以下外协工序在当前正式计划中已到计划开工时间，但尚未登记外协发出；请前往外协收发新增登记。</p>
+      <div className="wb-table-frame dy-scroll" data-sticky-head data-sticky-actions>
+        <table className="wb-table">
+          <caption className="wb-sr-only">到期未见发出登记外协工序</caption>
+          <thead><tr><th scope="col" className="wb-col-key">批次 / 工序</th><th scope="col">{ArrangementExecutor.terms.supplier}</th><th scope="col">计划开工</th><th scope="col">状态</th><th scope="col" className="wb-col-actions">操作</th></tr></thead>
+          <tbody>{dueItems.map(row => {
+            const operationLabel = dueOperationLabel(row);
+            return <tr key={row.operation_ref} data-unregistered-due={row.operation_ref}>
+              <td className="wb-col-key"><b>{row.batch_code}</b><div className="dy-muted">{operationLabel}</div></td>
+              <td>{ArrangementExecutor.supplierName(row.supplier_label)}</td>
+              <td>{WorkbenchFormat.dateTime(row.planned_start, { seconds: true })}</td>
+              <td><span className={'dy-badge ' + (row.overdue_end ? 'danger' : 'warning')}>{row.overdue_end ? '已过计划完工' : '已到计划开工'}</span></td>
+              <td className="wb-col-actions"><Button reasonDisplay="inline" className="mini" icon="arrow-right"
+                aria-label={'去新增登记 ' + row.batch_code + ' ' + operationLabel} disabled={busy}
+                onClick={() => navigate({ view: 'outsourcing', context: { batch_ref: row.batch_ref, operation_ref: row.operation_ref }, enabled: true })}>去新增登记</Button></td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>
+    </div>}</section>;
 }
 
 function ExternalHandlingState({ summary }) {

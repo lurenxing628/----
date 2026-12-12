@@ -62,10 +62,10 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
     const next = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? Math.min(index + 1, data.entries.length - 1) : event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? Math.max(index - 1, 0) : event.key === 'Home' ? 0 : event.key === 'End' ? data.entries.length - 1 : null;
     if (next !== null) { event.preventDefault(); const entry = data.entries[next]; onSelect(entry, false); frame.current.querySelector('[data-dh-row-choice="' + entry.entry_ref + '"]').focus(); }
   }
-  return <div ref={frame} className="dh-history-table wb-table-frame" data-sticky-head data-sticky-actions tabIndex={0} aria-label="历史数值表滚动区域"><table className="wb-table" aria-label="历史走势数值表"><caption className="wb-visually-hidden">与当前页历史趋势图同源的原始数值</caption>
+  return <div ref={frame} className="dh-history-table wb-table-frame" data-sticky-head data-sticky-actions data-wb-scroll-key="decision-history-table" tabIndex={0} aria-label="历史数值表滚动区域" aria-busy={busy}><table className="wb-table" aria-label="历史走势数值表"><caption className="wb-visually-hidden">与当前页历史趋势图同源的原始数值</caption>
     <thead><tr><th scope="col" className="wb-col-key">发生时间 / 条目</th><th scope="col">来源与状态</th><th scope="col">业务范围</th>{definitions.map(definition => <th key={definition.key} scope="col" className="dh-number" data-metric-key={definition.key} data-active-metric={definition.key === metricKey || undefined}>{definition.label}</th>)}<th scope="col" className="wb-col-actions">对照</th></tr></thead>
     <tbody>{data.entries.map((entry, index) => <tr key={entry.entry_ref} data-history-entry={entry.entry_ref} data-selected={entry.entry_ref === selectedEntryRef || undefined}>
-      <td className="wb-col-key"><C.Button className="btn link dh-row-choice" data-dh-row-choice={entry.entry_ref} aria-pressed={entry.entry_ref === selectedEntryRef} disabled={busy} tabIndex={entry.entry_ref === selectedEntryRef || index === 0 && !data.entries.some(row => row.entry_ref === selectedEntryRef) ? 0 : -1} onKeyDown={event => move(event, index)} onClick={() => onSelect(entry, true)}>{entry.occurred_at ? F.dateTime(entry.occurred_at) : '时间未记录'}<small>{entry.label}</small></C.Button></td>
+      <td className="wb-col-key"><C.Button className="btn link dh-row-choice" data-wb-print-value data-dh-row-choice={entry.entry_ref} aria-pressed={entry.entry_ref === selectedEntryRef} disabled={busy} tabIndex={entry.entry_ref === selectedEntryRef || index === 0 && !data.entries.some(row => row.entry_ref === selectedEntryRef) ? 0 : -1} onKeyDown={event => move(event, index)} onClick={() => onSelect(entry, true)}>{entry.occurred_at ? F.dateTime(entry.occurred_at) : '时间未记录'}<small>{entry.label}</small></C.Button></td>
       <td>{A.sourceLabel(entry)}<small>{A.stateLabel(entry.state)}</small></td>
       <td>{F.number(entry.scope.batch_count, { digits: 0 })} 批 / {F.number(entry.scope.operation_count, { digits: 0 })} 道{marked.includes(entry.entry_ref) && <small className="dh-range-change">统计范围有变化</small>}</td>
       {definitions.map(definition => { const metric = entry.metrics[definition.key]; return <td key={definition.key} className="dh-number" data-metric-key={definition.key} data-metric-value={metric.value === null ? '' : metric.value} data-value-state={metric.state} title={metric.reason ? metric.reason.message : undefined}>
@@ -101,18 +101,27 @@ function Export({ result, query, busy: reading, onRefresh }) {
       <p>条目文件包含当前筛选的全部页面；记录含指标值、范围引用和指标覆盖引用，永久编号按明细行完整保留。生产条件与算法配置对应当前选中条目和明确基准。</p><ErrorBox error={error} /></div></C.Modal>}</>;
 }
 function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
+  const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const [query, setQuery] = React.useState(start.query), [metricKey, setMetricKey] = React.useState(start.metric_key), [revision, refresh] = React.useReducer(value => value + 1, 0), [paused, setPaused] = React.useState(false), [conditionsOpen, setConditionsOpen] = React.useState(false), [missingOpen, setMissingOpen] = React.useState(false);
-  const workspace = React.useRef(null), pendingFocus = React.useRef(null), readingHeight = React.useRef(null), lastDefs = React.useRef([]);
-  const serialized = JSON.stringify(query), scopeKey = JSON.stringify({ ...query, snapshot_ref: null });
-  const read = useQuery(signal => A.read(query, signal), [serialized, revision, paused], { enabled: !paused, keep: scopeKey }), result = read.result, data = result && result.data;
-  // 指标定义比展示保留活得久：出错、取消读取、换范围后指标选择器仍按上一次读到的定义显示。
+  const workspace = React.useRef(null), pendingFocus = React.useRef(null), lastDefs = React.useRef([]);
+  const serialized = JSON.stringify(query);
+  // 同一时间线内翻页、筛选、选记录、换对照和刷新的读取进行中，图、表、详情继续显示上一次结果（read.shown，标 aria-busy）；换时间线清空。
+  // 选记录、用作对照、翻页、导出等依赖当前快照与行身份的动作只认当前读取的 result，读取进行中或没有结果时一律不可用（locked）。
+  const read = useQuery(signal => A.read(query, signal), [serialized, revision, paused], { enabled: !paused, keep: query.timeline }), result = read.result, data = result && result.data;
+  const displayResult = read.shown, displayData = displayResult && displayResult.data, locked = read.loading || !result;
+  // 指标定义比展示保留活得久：出错、取消读取、换时间线后指标选择器仍按上一次读到的定义显示。
   if (data) lastDefs.current = data.metric_definitions;
-  const displayData = read.shown && read.shown.data;
-  const remembered = { query: { ...query, ...(result ? { snapshot_ref: result.meta.snapshot_ref } : {}) }, selected_entry_ref: query.selected_entry_ref, ...(query.reference_run_ref ? { reference_entry_ref: 'run:' + query.reference_run_ref } : {}), metric_key: metricKey, detail_queries: { ...start.detail_queries, conditions: { page: query.condition_page, size: query.condition_size } } };
+  // 页面记忆（历史条目、侧栏记忆与返回链）不存快照票：票 15 分钟就过期，只留在内存的 query 里给同票翻页（change）用，
+  // 隔一阵或重启后回来按最新历史读取。读取落定后才发布，还没读到的时间线和筛选不顶掉已生效的历史走势。
+  const remembered = { query: { ...query, snapshot_ref: null }, selected_entry_ref: query.selected_entry_ref, ...(query.reference_run_ref ? { reference_entry_ref: 'run:' + query.reference_run_ref } : {}), metric_key: metricKey, detail_queries: { ...start.detail_queries, conditions: { page: query.condition_page, size: query.condition_size } } };
   const historyContext = { ...pageContext, source: 'run_history', history_topic: 'decision_history', decision_history_context: remembered };
-  WorkbenchPageContext.useSnapshot(historyContext);
+  WorkbenchPageContext.useSnapshot(historyContext, result !== null);
+  // 最近一次已落定的页面状态：切专题和打开下钻写进新条目与返回链的都是它，在途或读取失败的条件不带出去。首读落定前是进入时准入的条件。
+  const settled = React.useRef(historyContext);
+  if (result !== null) settled.current = historyContext;
+  // 图、表与空态画屏上展示的这份结果（displayData）：重读期间的高亮记录与时间线随它走，与中间的记录详情同源，不抢先显示还没读回的新选择。
+  const shownEntryRef = displayData && displayData.selection.entry ? displayData.selection.entry.entry_ref : null;
   React.useLayoutEffect(() => {
-    if (!read.loading) readingHeight.current = null;
     const intent = pendingFocus.current;
     if (!data || !intent || !workspace.current) return;
     if (intent.source === 'chart') {
@@ -127,27 +136,32 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
     const target = intent.source === 'conditions' ? pager && (intent.label && pager.querySelector('[aria-label="' + intent.label + '"]:not(:disabled)') || pager) : intent.reveal || intent.source === 'detail' ? workspace.current.querySelector('[data-history-detail-title]') : intent.source === 'chart' ? workspace.current.querySelector('.dh-chart-keyboard') : workspace.current.querySelector('[data-dh-row-choice="' + intent.entryRef + '"]');
     if (target) { target.focus({ preventScroll: true }); if (intent.reveal) target.scrollIntoView({ block: 'start' }); pendingFocus.current = null; }
   }, [result, read.loading]);
-  function apply(next, lockHeight = false) { const value = A.scope(next); if (lockHeight) readingHeight.current = workspace.current ? workspace.current.getBoundingClientRect().height : null; if (value.timeline !== query.timeline || value.page !== query.page || value.size !== query.size || !value.metric_keys.includes(metricKey)) { setMissingOpen(false); if (pendingFocus.current && pendingFocus.current.source === 'chart') pendingFocus.current = null; } if (value.selected_entry_ref !== query.selected_entry_ref || value.reference_run_ref !== query.reference_run_ref) { setConditionsOpen(false); if (pendingFocus.current && pendingFocus.current.source === 'conditions') pendingFocus.current = null; } setPaused(false); setQuery(value); if (!value.metric_keys.includes(metricKey)) setMetricKey(value.metric_keys[0]); refresh(); }
-  function change(patch, paging = false, lockHeight = false) { const conditionPaging = paging && ('condition_page' in patch || 'condition_size' in patch); if (conditionPaging) { const trigger = document.activeElement; pendingFocus.current = { source: 'conditions', label: trigger && trigger.getAttribute('aria-label'), reveal: false }; } apply({ ...query, ...patch, snapshot_ref: paging && result ? result.meta.snapshot_ref : null }, lockHeight || conditionPaging); }
+  // 改时间线、筛选、指标列、翻页、选记录与换对照都经 apply：用户改了历史条件，解开回看或钻取进入时锁住的侧栏记忆。
+  function apply(next) { const value = A.scope(next); unlockSidebar(); if (value.timeline !== query.timeline || value.page !== query.page || value.size !== query.size || !value.metric_keys.includes(metricKey)) { setMissingOpen(false); if (pendingFocus.current && pendingFocus.current.source === 'chart') pendingFocus.current = null; } if (value.selected_entry_ref !== query.selected_entry_ref || value.reference_run_ref !== query.reference_run_ref) { setConditionsOpen(false); if (pendingFocus.current && pendingFocus.current.source === 'conditions') pendingFocus.current = null; } setPaused(false); setQuery(value); if (!value.metric_keys.includes(metricKey)) setMetricKey(value.metric_keys[0]); refresh(); }
+  function change(patch, paging = false) { if (paging && ('condition_page' in patch || 'condition_size' in patch)) { const trigger = document.activeElement; pendingFocus.current = { source: 'conditions', label: trigger && trigger.getAttribute('aria-label'), reveal: false }; } apply({ ...query, ...patch, snapshot_ref: paging && result ? result.meta.snapshot_ref : null }); }
+  function chooseMetric(key) {
+    if (key === metricKey) return;
+    unlockSidebar(); setMissingOpen(false); if (pendingFocus.current && pendingFocus.current.source === 'chart') pendingFocus.current = null; setMetricKey(key);
+  }
   function reload() { setPaused(false); setQuery(old => ({ ...old, snapshot_ref: null })); refresh(); }
-  function select(entry, source, reveal = false) { pendingFocus.current = { source, entryRef: entry.entry_ref, reveal, ...(source === 'chart' ? { scrolls: workspace.current ? Array.from(workspace.current.querySelectorAll('.dh-chart-series[data-metric-unit]'), series => ({ unit: series.getAttribute('data-metric-unit'), left: series.querySelector('.dh-chart-scroll').scrollLeft })) : [] } : {}) }; change({ selected_entry_ref: entry.entry_ref, condition_page: 1 }, false, !reveal); }
+  function select(entry, source, reveal = false) { pendingFocus.current = { source, entryRef: entry.entry_ref, reveal, ...(source === 'chart' ? { scrolls: workspace.current ? Array.from(workspace.current.querySelectorAll('.dh-chart-series[data-metric-unit]'), series => ({ unit: series.getAttribute('data-metric-unit'), left: series.querySelector('.dh-chart-scroll').scrollLeft })) : [] } : {}) }; change({ selected_entry_ref: entry.entry_ref, condition_page: 1 }); }
   function reference(entry) { pendingFocus.current = { source: 'detail', reveal: true }; change({ reference_run_ref: entry.identity.run_ref, selected_entry_ref: query.selected_entry_ref === 'run:' + entry.identity.run_ref ? null : query.selected_entry_ref, comparison: 'same_conditions', condition_page: 1 }); }
   function endComparison() { pendingFocus.current = { source: 'detail', reveal: false }; change({ reference_run_ref: null, comparison: 'observed' }); }
-  function open(target) { if (target.enabled) onNavigate(target.view, { ...target.context, return_to: { view: 'analysis', context: historyContext } }); }
-  return <div ref={workspace} className="plana run-history-workspace decision-history-workspace" data-decision-history-workspace aria-busy={read.loading} style={read.loading && readingHeight.current !== null ? { minHeight: readingHeight.current } : undefined}><h2 className="wb-page-title">排产记录</h2><header className="dh-heading scheduling-page-tools">{navigation}<div className="dh-actions">
-    {result && <Export key={result.meta.snapshot_ref} result={result} query={query} busy={read.loading} onRefresh={reload} />}<C.Button icon="refresh-cw" busy={read.loading} aria-label="刷新历史走势" onClick={reload} />{read.loading && <C.Button onClick={() => { readingHeight.current = null; setPaused(true); }}>取消读取</C.Button>}</div></header>
-    {renderTopics(historyContext)}<div id="dh-history-content" role="tabpanel" aria-labelledby="dh-topic-decision_history">
+  function open(target) { if (target.enabled) onNavigate(target.view, { ...target.context, return_to: { view: 'analysis', context: settled.current } }); }
+  return <div ref={workspace} className="plana run-history-workspace decision-history-workspace" data-decision-history-workspace aria-busy={read.loading}><h2 className="wb-page-title">排产记录</h2><header className="dh-heading scheduling-page-tools">{navigation}<div className="dh-actions">
+    {displayResult && <Export key={result ? result.meta.snapshot_ref : 'unavailable'} result={result} query={query} busy={locked} onRefresh={reload} />}<C.Button icon="refresh-cw" busy={read.loading} aria-label="刷新历史走势" onClick={reload} />{read.loading && <C.Button onClick={() => setPaused(true)}>取消读取</C.Button>}</div></header>
+    {renderTopics(settled.current)}<div id="dh-history-content" role="tabpanel" aria-labelledby="dh-topic-decision_history">
     <Filters query={query} busy={read.loading} onApply={apply} />
     <ErrorBox error={read.error} />{read.error && <C.Button icon="refresh-cw" onClick={reload}>刷新当前条件</C.Button>}{paused && <div className="dh-notice" role="status">读取已取消。<C.Button onClick={reload}>继续读取</C.Button></div>}
-    {data && result.warnings.map((warning, index) => <div key={index} className="dh-notice" role="status">{warning.message}</div>)}
-    <MetricControls query={query} definitions={data ? data.metric_definitions : lastDefs.current} metricKey={metricKey} page={data ? { count: data.entries.length, total: data.page.total } : null} busy={read.loading || !data} onMetric={key => { if (key !== metricKey) { setMissingOpen(false); if (pendingFocus.current && pendingFocus.current.source === 'chart') pendingFocus.current = null; } setMetricKey(key); }} onQuery={change} />
-    {data && (data.entries.length ? <DecisionHistoryChart.Chart data={data} metricKey={metricKey} selectedEntryRef={query.selected_entry_ref} onSelect={(entry, reveal) => select(entry, 'chart', reveal)} busy={read.loading} missingOpen={missingOpen} onMissingToggle={setMissingOpen} /> : <EmptyState kind={data.totals[query.timeline] === 0 ? 'empty' : 'filtered'} title={data.totals[query.timeline] === 0 ? '这条时间线尚无记录' : data.page.total === 0 ? '当前筛选没有历史条目' : '当前页没有历史条目'} hint="历史走势读取已经保存的来源。" action={data.page.total > 0 ? <C.Button onClick={() => change({ page: 1 }, true)}>返回第 1 页</C.Button> : data.totals[query.timeline] > 0 ? <C.Button icon="x" onClick={() => change(clearEventFilters)}>清除日期与状态筛选</C.Button> : null} />)}
-    {displayData && <DecisionHistoryDetails.Details data={displayData} onQuery={change} onOpen={open} busy={read.loading} conditionsOpen={conditionsOpen} onConditionsToggle={setConditionsOpen}
+    {displayData && displayResult.warnings.map((warning, index) => <div key={index} className="dh-notice" role="status">{warning.message}</div>)}
+    <MetricControls query={query} definitions={displayData ? displayData.metric_definitions : lastDefs.current} metricKey={metricKey} page={displayData ? { count: displayData.entries.length, total: displayData.page.total } : null} busy={locked} onMetric={chooseMetric} onQuery={change} />
+    {displayData && (displayData.entries.length ? <DecisionHistoryChart.Chart data={displayData} metricKey={metricKey} selectedEntryRef={shownEntryRef} onSelect={(entry, reveal) => select(entry, 'chart', reveal)} busy={locked} missingOpen={missingOpen} onMissingToggle={setMissingOpen} /> : <EmptyState kind={displayData.totals[displayData.filters.timeline] === 0 ? 'empty' : 'filtered'} title={displayData.totals[displayData.filters.timeline] === 0 ? '这条时间线尚无记录' : displayData.page.total === 0 ? '当前筛选没有历史条目' : '当前页没有历史条目'} hint="历史走势读取已经保存的来源。" action={displayData.page.total > 0 ? <C.Button disabled={locked} onClick={() => change({ page: 1 }, true)}>返回第 1 页</C.Button> : displayData.totals[displayData.filters.timeline] > 0 ? <C.Button icon="x" disabled={locked} onClick={() => change(clearEventFilters)}>清除日期与状态筛选</C.Button> : null} />)}
+    {displayData && <DecisionHistoryDetails.Details data={displayData} onQuery={change} onOpen={open} busy={locked} conditionsOpen={conditionsOpen} onConditionsToggle={setConditionsOpen}
       onEndComparison={endComparison} />}
-    {data && data.entries.length > 0 && <><h3 className="dh-list-title">历史记录</h3><Table data={data} metricKey={metricKey} selectedEntryRef={query.selected_entry_ref} onSelect={(entry, reveal) => select(entry, 'table', reveal)} onReference={reference} busy={read.loading} /></>}
-    {read.loading && !data && <EmptyState kind="loading" title="正在读取历史走势" hint="正在读取保存的历史记录。" />}
-    <div className="dh-page"><Pager page={data ? data.page : { number: query.page, size: query.size }} sizes={[20, 50]} unit="条" label="历史条目" sizeLabel="历史每页条数" busy={read.loading || !data} onPage={number => change({ page: number }, true)} onSize={size => change({ page: 1, size }, true)} /></div>
-    <DecisionHistoryDetails.Sources data={data} result={result} /></div></div>;
+    {displayData && displayData.entries.length > 0 && <><h3 className="dh-list-title">历史记录</h3><Table data={displayData} metricKey={metricKey} selectedEntryRef={shownEntryRef} onSelect={(entry, reveal) => select(entry, 'table', reveal)} onReference={reference} busy={locked} /></>}
+    {read.loading && !displayData && <EmptyState kind="loading" title="正在读取历史走势" hint="正在读取保存的历史记录。" />}
+    <div className="dh-page"><Pager page={displayData ? displayData.page : { number: query.page, size: query.size }} sizes={[20, 50]} unit="条" label="历史条目" sizeLabel="历史每页条数" busy={locked} onPage={number => change({ page: number }, true)} onSize={size => change({ page: 1, size }, true)} /></div>
+    <DecisionHistoryDetails.Sources data={displayData} result={displayResult} /></div></div>;
 }
 function Workspace({ initialContext, pageContext, navigation, onNavigate, renderTopics }) {
   let start; try { start = A.context(initialContext); }

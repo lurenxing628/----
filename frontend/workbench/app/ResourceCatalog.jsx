@@ -41,8 +41,8 @@ function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
         onPage={page => setScope({ ...scope, page, snapshot_ref: list.result.meta.snapshot_ref })} /></>}
   </>;
 }
-// 目录维护每次打开编辑器都自己读一次资料，写入依据的持有者就留在窗内：editor.read 是草稿所依据的那次读取，
-// 窗内“刷新最新资料”读到的新资料发布给持有者，用户采用后它成为新的 editor.read。
+// 目录维护开新增窗直接消费宿主已读列表的 create_context，编辑/删除读该记录详情；写入依据的持有者留在窗内：
+// editor.read 是草稿所依据的那次读取，窗内“刷新最新资料”读到的新资料发布给持有者，用户采用后成为新的 editor.read。
 function ResourceCatalog({ kind, onClose, onCommitted }) {
   const api = APSResourceAPI.forNamespace('catalog');
   const [scope, setScope] = React.useState(initialScope), [editor, setEditor] = React.useState(null);
@@ -60,9 +60,9 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
   const base = editor && editor.ref ? editor.read.data : null;
   const context = editor && (editor.ref ? base.write_context : editor.read.data.create_context);
   const review = editor && !reread.loading && !basis.loadFailed && basis.current !== editor.read ? basis.current : null;
-  const draftDirty = Boolean(editor && (editor.action !== 'delete' ? M.isDirty(kind, editor.draft, editor.baseline) : Boolean(editor.acknowledged)));
+  const draftDirty = Boolean(editor && editor.action !== 'delete' && M.isDirty(kind, editor.draft, editor.baseline));
   const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId,
-    dirty: Boolean(editor) && lifecycle.guardDirty(draftDirty, { done, busy: locked, unconfirmed: command.unconfirmed }),
+    dirty: Boolean(editor) && lifecycle.guardDirty(draftDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: M.names[kind] + '有尚未保存的填写内容或待核对提交。' });
   React.useEffect(() => { if (error || command.error) focusFirstInvalid(root.current); }, [error, command.error]);
   const list = useQuery(signal => api.list(kind, scope, signal), [kind, scope], { enabled: showList });
@@ -80,16 +80,15 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
       : { ref: entityRef, deleted: false, business_code: businessCode, label: meta.label, status: meta.status, fields: meta.fields });
   }, [command.phase, command.result]);
   async function open(action, ref = null) {
-    if (locked) return;
+    if (locked || (!ref && !list.result)) return;
     const ticket = ++generation.current; setBusy(true); setError(null);
     try {
-      const result = ref ? await api.detail(kind, ref) :
-        await api.list(kind, { ...scope, page: 1, snapshot_ref: undefined });
+      const result = ref ? await api.detail(kind, ref) : list.result;
       const defaults = kind === 'shift_profile' && action !== 'delete' ? await api.calendarDefaults() : null;
       if (!alive.current || ticket !== generation.current) return;
       const draft = M.draft(ref ? result.data : null);
       setEditor({ action, ref, read: result, defaultPeriods: defaults && defaults.data.periods, draft, baseline: draft,
-        baselineVersion: 0, acknowledged: false });
+        baselineVersion: 0 });
     } catch (problem) {
       if (alive.current && ticket === generation.current) setError(problem);
     }
@@ -116,7 +115,6 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     setEditor(current => ({ ...current, draft: { ...current.draft, [key]: value } })); setError(null);
     command.clearRejection();
   }
-  function acknowledge(value) { setEditor(current => ({ ...current, acknowledged: value })); }
   async function reloadReview() {
     if (locked || lifecycle.retired) return;
     const ref = editor.ref;
@@ -151,8 +149,7 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
         read: review,
         draft: nextDraft,
         baseline: freshDraft,
-        baselineVersion: current.baselineVersion + 1,
-        acknowledged: false
+        baselineVersion: current.baselineVersion + 1
       }));
     } else {
       setEditor(current => ({ ...current, read: review }));
@@ -165,13 +162,10 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     : (reread.loading || basis.loadFailed) ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
     : !basis.usable(context.write_token) ? WorkbenchTerms.outcomes.stale
     : editor.action === 'delete' ? C.blocked(context, kind, 'delete') : '' : '';
-  // Deleting basic data needs the checkbox confirmation, so the unchecked state becomes the confirm button's own reason.
-  const confirmReason = editor && editor.action === 'delete' && !editor.acknowledged ? '请先勾选已核对要删除的资料及其关联关系。' : '';
-  const submitReason = lifecycle.retired ? reason : (reason || confirmReason);
   async function submit(event) {
     event.preventDefault();
     if (command.unconfirmed && !locked && !done) { setError(null); await command.replay(); return; }
-    if (locked || done || !editor || lifecycle.inactive || submitReason) return;
+    if (locked || done || !editor || lifecycle.inactive || reason) return;
     try {
       const input = editor.action === 'delete' ? {} : M.input(kind, editor.draft, base);
       const changeMeta = editor.action === 'delete'
@@ -190,13 +184,13 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
   return <div className="plana resource-catalog" data-resource-catalog={kind} ref={root}>
     <Modal title={title} icon={editor && editor.action === 'delete' ? 'trash-2' : kind === 'shift_profile' ? 'clock-3' : 'folder-open'} locked={locked} guardOwner={guardOwner} onClose={options => requestClose('close', options)}
       footer={<><Button onClick={() => requestClose()} reason={locked ? '正在处理中，请稍候。' : ''} reasonDisplay="tooltip">{lastReceipt || done ? '完成并返回' : '关闭'}</Button>
-          {editor && !done && <><Button onClick={() => requestClose('list')} disabled={locked}>返回列表</Button><Button type="submit" form={formId} className={'btn ' + (editor.action === 'delete' ? 'danger' : 'primary')} icon={editor.action === 'delete' ? 'trash-2' : 'check'} reason={command.unconfirmed ? '' : submitReason} reasonDisplay={reason === WorkbenchTerms.outcomes.stale ? 'tooltip' : 'inline'} disabled={command.unconfirmed ? locked : (locked || lifecycle.inactive)}>
+          {editor && !done && <><Button onClick={() => requestClose('list')} disabled={locked}>返回列表</Button><Button type="submit" form={formId} className={'btn ' + (editor.action === 'delete' ? 'danger' : 'primary')} icon={editor.action === 'delete' ? 'trash-2' : 'check'} reason={command.unconfirmed ? '' : reason} reasonDisplay={reason === WorkbenchTerms.outcomes.stale ? 'tooltip' : 'inline'} disabled={command.unconfirmed ? locked : (locked || lifecycle.inactive)}>
             {editor.action === 'delete' ? '确认删除' : '保存'}</Button></>}
           {done && <Button icon="folder-open" onClick={() => back('list')}>继续维护</Button>}</>}>
       <div className="modal-b form scroll">
         {(busy || reread.loading) && <p role="status">正在读取资料…</p>}
         {showList && <CatalogList kind={kind} list={list} scope={scope} setScope={setScope} onOpen={open} disabled={locked} />}
-        {editor && !done && <form id={formId} onSubmit={submit} noValidate><Editor kind={kind} editor={editor} base={base} error={error || command.error} disabled={editLocked} onChange={change} onValidationError={setError} onAcknowledge={acknowledge} /></form>}
+        {editor && !done && <form id={formId} onSubmit={submit} noValidate><Editor kind={kind} editor={editor} base={base} error={error || command.error} disabled={editLocked} onChange={change} onValidationError={setError} /></form>}
         <ErrorBox error={error} excludePaths={markedPaths} /><Feedback command={command} excludePaths={markedPaths} />
         {command.intent && command.busy && <WorkbenchReference entries={{ '操作编号': command.intent.request_key }} />}
         {editor && !done && !command.busy && <div className="rc-pattern">

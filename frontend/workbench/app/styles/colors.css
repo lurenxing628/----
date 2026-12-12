@@ -54,6 +54,7 @@
   /* ---- Table tokens ---- */
   --ui-table-cell-py: 10px; --ui-table-cell-px: 12px;
   --ui-table-head-bg: #f8fafc; --ui-table-row-hover-bg: #f1f5f9; --ui-table-row-even-bg: #fcfcfc;
+  --ui-scroll-shadow: rgba(15, 23, 42, 0.10);
 
   /* ---- Badge palette (status pills inside tables) ---- */
   --badge-primary-bg: #dbeafe; --badge-primary-text: #1e40af;

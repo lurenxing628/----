@@ -8,6 +8,7 @@ import { Reasons } from './RunReasons.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import RunDecisionAPI from './RunDecisionAPI.js';
 import { useQuery } from './shared/session/query.js';
+import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 
 const queryKeys = ['completion_filter', 'sort', 'order', 'page', 'size', 'snapshot_ref'];
 const filters = [['all', '全部批次'], ['complete', '工序已排齐'], ['closed_out', '已结案退出'], ['unfinished', '工序未排齐'], ['ordinary', '其他未排齐'], ['deferred', '仅因缺料未排齐'], ['unknown', '工序安排待确认']];
@@ -47,7 +48,7 @@ function Summary({ data, definitions, onSupport }) {
   </div>;
 }
 function Table({ data, definitions, onSupport }) {
-  return <div className="rc-table wb-table-frame rd-completion-frame" data-sticky-head data-sticky-key data-sticky-actions data-wb-scroll-key="decision-completion-batches">
+  return <div className="rc-table wb-table-frame rd-completion-frame" data-sticky-head data-sticky-actions data-wb-scroll-key="decision-completion-batches">
     <table className="wb-table rd-completion-table" aria-label="候选方案逐批工序安排"><caption className="wb-visually-hidden">当前方案选中批次的工序安排与未安排工序需求</caption>
       <thead><tr><th scope="col" className="wb-col-key">批次 / 零件</th><th scope="col">工序安排状态</th><th scope="col">工序数量</th><th scope="col">未安排准备与加工</th><th scope="col" className="wb-col-actions">查看明细</th></tr></thead>
       <tbody>{data.items.map(row => {
@@ -70,28 +71,31 @@ function Pane({ result, stale, query, onQuery, onSupport, enabled }) {
     range_start: scope.range_start, range_end: scope.range_end, ...(scope.comparison_mode === 'candidates' ? { reference_candidate_ref: scope.reference.candidate_ref } : {}) };
   const stored = Object.fromEntries(Object.entries(query).filter(([key]) => queryKeys.includes(key)));
   const q = RunDecisionAPI.completionScope(runRef, { ...stored, ...shared }), key = JSON.stringify(q);
+  const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const read = useQuery(signal => RunDecisionAPI.completionBatches(runRef, q, signal), [runRef, key, result.meta.snapshot_ref], { enabled: enabled && !stale, keep: runRef + ':completion:' + q.selected_candidate_ref });
   // detail 是展示值：本面板换筛选的读取进行中继续显示上一次结果。依据跳转、翻页和续票只认 liveDetail——
-  // 方案对比页在过渡展示（stale）或本面板读取进行中（read.result 为 null）时都是 null。
+  // 方案对比页在过渡展示（stale）或本面板读取进行中（read.result 为 null）时都是 null。筛选、顺序与刷新在过渡展示期间同样锁住。
   const detail = read.shown, data = detail && detail.data, liveDetail = stale ? null : read.result, support = liveDetail ? onSupport : null;
-  function update(change, paging = false) {
+  function apply(change, paging = false) {
     const next = { ...q, ...change, page: paging ? change.page : 1 }; delete next.snapshot_ref;
     if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
   }
-  function reload() { update({}); read.reload(); }
+  // 用户改工序安排筛选、批次顺序、翻页或每页条数：明细条件随方案对比页进侧栏记忆，解开侧栏锁；刷新只回第 1 页重读，不解锁。
+  function update(change, paging = false) { unlockSidebar(); apply(change, paging); }
+  function reload() { apply({}); read.reload(); }
   if (!enabled) return null;
   return <section className="rd-completion" aria-label="候选方案批次工序安排" data-completion-anchor={q.selected_candidate_ref}>
     <div className="rd-detail-filters">
-      <label>工序安排<select aria-label="批次工序安排筛选" value={q.completion_filter} onChange={event => update({ completion_filter: event.target.value })}>{filters.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-      <label>批次顺序<select aria-label="工序安排批次顺序" value={q.order} onChange={event => update({ order: event.target.value })}><option value="asc">编号升序</option><option value="desc">编号降序</option></select></label>
-      <div className="rc-tools rd-detail-actions"><Button icon="refresh-cw" aria-label="刷新批次工序安排" disabled={read.loading} onClick={reload} /></div>
+      <label>工序安排<select aria-label="批次工序安排筛选" value={q.completion_filter} disabled={stale || read.loading} onChange={event => update({ completion_filter: event.target.value })}>{filters.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+      <label>批次顺序<select aria-label="工序安排批次顺序" value={q.order} disabled={stale || read.loading} onChange={event => update({ order: event.target.value })}><option value="asc">编号升序</option><option value="desc">编号降序</option></select></label>
+      <div className="rc-tools rd-detail-actions"><Button icon="refresh-cw" aria-label="刷新批次工序安排" disabled={stale || read.loading} onClick={reload} /></div>
     </div>
     <C.ErrorBox error={read.error} />{read.loading && <p className="rc-muted" role="status">正在读取当前方案的批次工序安排。</p>}
     {data && <>
       <Summary data={data} definitions={overview.metric_definitions} onSupport={support} /><Reasons rows={detail.warnings} />
       <p className="rc-muted rd-impact-basis">本表统计排进计划的工序；现场完工进度见现场记录。</p>
-      {data.items.length ? <Table data={data} definitions={overview.metric_definitions} onSupport={support} /> : <div className="rc-empty"><p>{data.page.total > 0 ? '当前页没有批次。' : '当前方案没有符合筛选的批次。'}</p><Button onClick={() => data.page.total > 0 ? update({ page: 1 }, true) : update({ completion_filter: 'all' })}>{data.page.total > 0 ? '返回第 1 页' : '清除筛选'}</Button></div>}
+      {data.items.length ? <Table data={data} definitions={overview.metric_definitions} onSupport={support} /> : <div className="rc-empty"><p>{data.page.total > 0 ? '当前页没有批次。' : '当前方案没有符合筛选的批次。'}</p><Button disabled={!liveDetail} onClick={() => data.page.total > 0 ? update({ page: 1 }, true) : update({ completion_filter: 'all' })}>{data.page.total > 0 ? '返回第 1 页' : '清除筛选'}</Button></div>}
       <div className="rc-heading rd-detail-pages"><span className="rc-muted">当前类别 {data.page.total} 批 · 本页 {data.items.length} 批</span>
         <div className="rc-tools"><label>每页<select aria-label="工序安排批次每页条数" value={q.size} disabled={!liveDetail} onChange={event => update({ size: Number(event.target.value) })}><option value="20">20 批</option><option value="50">50 批</option></select></label><Pager label="工序安排批次" page={data.page.number} pages={data.page.pages} disabled={!liveDetail} onPage={page => update({ page }, true)} /></div></div>
     </>}

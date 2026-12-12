@@ -18,18 +18,16 @@ const source = value => WorkbenchTerms.operation_sources[value] || '未确认';
 const operationSources = Object.entries(WorkbenchTerms.operation_sources);
 const statusText = value => value === 'insufficient_data' ? '数据不足' : '已有建议';
 
-function Filters({ value, onChange, disabled }) {
-  const [query, setQuery] = React.useState(value.query);
-  React.useEffect(() => setQuery(value.query), [value.query]);
-  return <form className="ca-tools" aria-label="校准筛选" onSubmit={event => { event.preventDefault(); onChange({ query }); }}>
-    <label className="ca-search"><input type="search" aria-label="搜索校准明细" placeholder="搜索图号、零件名、工序或序号" maxLength={200} value={query} disabled={disabled} onChange={event => setQuery(event.target.value)} /></label>
+function Filters({ value, queryDraft, onQueryDraftChange, onSearch, onClear, onChange, disabled }) {
+  return <form className="ca-tools" aria-label="校准筛选" onSubmit={event => { event.preventDefault(); onSearch(); }}>
+    <label className="ca-search"><input type="search" aria-label="搜索校准明细" placeholder="搜索图号、零件名、工序或序号" maxLength={200} value={queryDraft} disabled={disabled} onChange={event => onQueryDraftChange(event.target.value)} /></label>
     <Button icon="search" type="submit" aria-label="搜索" className="primary" disabled={disabled} />
-    <label>工序来源<select aria-label="工序来源" disabled={disabled} value={value.source || ''} onChange={event => onChange({ source: event.target.value || null, query })}>
+    <label>工序来源<select aria-label="工序来源" disabled={disabled} value={value.source || ''} onChange={event => onChange({ source: event.target.value || null })}>
       <option value="">全部来源</option>{operationSources.map(([code, label]) => <option key={code} value={code}>{label}</option>)}<option value="unknown">未确认</option></select></label>
-    <label>状态<select aria-label="建议状态" disabled={disabled} value={value.status} onChange={event => onChange({ status: event.target.value, query })}>
-      <option value="all">全部状态</option><option value="suggested">已有建议</option><option value="insufficient_data">数据不足</option></select></label>
-    <label className="ca-check"><input type="checkbox" checked={value.deviation === 'over_20_percent'} disabled={disabled} onChange={event => onChange({ deviation: event.target.checked ? 'over_20_percent' : 'all', query })} />仅看绝对偏差 &gt; 20%</label>
-    <Button icon="x" aria-label="清除筛选" disabled={disabled} onClick={() => { setQuery(''); onChange({ query: '', source: null, status: 'all', deviation: 'all', column_filters: {} }); }} />
+    <label>状态<select aria-label="建议状态" disabled={disabled} value={value.status} onChange={event => onChange({ status: event.target.value })}>
+      <option value="all">全部状态</option><option value="suggested">已有建议</option><option value="collecting">积累中</option><option value="has_samples">已有可用记录</option><option value="insufficient_data">数据不足</option></select></label>
+    <label className="ca-check"><input type="checkbox" checked={value.deviation === 'over_20_percent'} disabled={disabled} onChange={event => onChange({ deviation: event.target.checked ? 'over_20_percent' : 'all' })} />仅看绝对偏差 &gt; 20%</label>
+    <Button icon="x" aria-label="清除筛选" disabled={disabled} onClick={onClear} />
   </form>;
 }
 
@@ -50,18 +48,20 @@ function Table({ rows, hasResult, selected, onSelect, onPart, disabled, scope, o
   ];
   const actionWidth = 60;
   const width = (key, value) => widths[key] || value;
-  return <div className="ca-table-scroll wb-table-frame" tabIndex={0} role="region" aria-label="校准明细滚动区域"><table className="ca-table" aria-label="校准明细" style={{ minWidth: actionWidth + columns.reduce((sum, [key, , value]) => sum + width(key, value), 0) }}><caption className="wb-visually-hidden">当前筛选范围的校准建议；建议不直接修改已有批次定额。</caption><thead><tr>
-    {columns.map(([key, title, value, sortTitle]) => <th key={key} scope="col" style={{ width: width(key, value) }} aria-sort={scope.sort === key ? scope.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
+  // 标准表框固定列：首列“图号 / 零件”是键列（wb-col-key）贴左，“详情”是操作列（wb-col-actions）贴右；
+  // 中间业务列挤到不够读时由壳层 WorkbenchScrollShadows 释放固定，阴影与选中行配色都走 21-table-frame 的共同规则。
+  return <div className="ca-table-scroll wb-table-frame" data-sticky-head data-sticky-actions tabIndex={0} role="region" aria-label="校准明细滚动区域"><table className="ca-table wb-table" aria-label="校准明细" style={{ minWidth: actionWidth + columns.reduce((sum, [key, , value]) => sum + width(key, value), 0) }}><caption className="wb-visually-hidden">当前筛选范围的校准建议；建议不直接修改已有批次定额。</caption><thead><tr>
+    {columns.map(([key, title, value, sortTitle], index) => <th key={key} scope="col" className={index === 0 ? 'wb-col-key' : undefined} style={{ width: width(key, value) }} aria-sort={scope.sort === key ? scope.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
       <ResourceTableHeader column={{ key, title, sortTitle }} kind="calibration" scope={scope} sort={scope.sort} direction={scope.direction} sortActive
         onSort={onSort} onFilter={rule => onFilter(key, rule)} filter={scope.column_filters[key]} matchingCount={total}
         width={width(key, value)} onResize={value => onResize(key, Math.min(16384, value))} disabled={disabled} scopeTransform={CalibrationAPI.facetScope} />
-    </th>)}<th scope="col" className="ca-action" style={{ width: actionWidth }}>详情</th>
+    </th>)}<th scope="col" className="wb-col-actions" style={{ width: actionWidth }}>详情</th>
   </tr></thead><tbody>{rows.map(row => <tr key={row.suggestion_ref} data-ref={row.suggestion_ref} data-selected={selected === row.suggestion_ref}>
-    <td><Button className="lnk" aria-label={'查看零件 ' + row.part_no} disabled={disabled}
+    <td className="wb-col-key"><Button className="lnk" aria-label={'查看零件 ' + row.part_no} disabled={disabled}
       onClick={() => onPart(row)}>{row.part_no}</Button><small>{row.part_name}</small></td><td>{row.sequence} · {row.operation_label}<small>{source(row.source)}</small></td>
-    <td className="ca-number">{amount(row.old_unit_hours, '未填写')}</td><td className="ca-number">{amount(row.suggested_unit_hours, '暂无建议')}</td><td className="ca-number">{row.sample_count}</td>
+    <td className="ca-number">{amount(row.old_unit_hours, '未填写')}</td><td className="ca-number">{amount(row.suggested_unit_hours, '暂无建议')}</td><td className="ca-number">{row.sample_count}{row.missing_sample_count > 0 && <small>还差 {row.missing_sample_count} 条</small>}</td>
     <td className={'ca-number ' + (row.over_20_percent ? 'ca-deviation-over' : 'ca-deviation-within')}>{percent(row.deviation_percent)}</td>
-    <td>{statusText(row.status)}</td><td className="ca-action"><Button icon="arrow-right" className="mini" aria-label={'查看 ' + row.part_no + ' ' + row.sequence + ' ' + row.operation_label}
+    <td>{statusText(row.status)}</td><td className="wb-col-actions"><Button icon="arrow-right" className="mini" aria-label={'查看 ' + row.part_no + ' ' + row.sequence + ' ' + row.operation_label}
       disabled={disabled} onClick={() => onSelect(row.suggestion_ref)} /></td>
   </tr>)}</tbody></table>{!rows.length && (loading || hasResult) && <EmptyState kind={loading ? 'loading' : 'empty'} title={loading ? '正在加载...' : '当前筛选没有记录'} hint={loading ? undefined : '调整图号、工序来源或建议状态后重新查询。'} />}</div>;
 }

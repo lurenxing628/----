@@ -10,35 +10,39 @@ function palette(node) {
     colors[kind] = { fill: style.getPropertyValue('--wb-gantt-' + tone + '-fill').trim(), edge: style.getPropertyValue('--wb-gantt-' + tone + '-edge').trim() };
   colors.selected = style.getPropertyValue('--wb-gantt-gold').trim(); return colors;
 }
-function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, selected, graphActive, onSelect, onHover, renderMark }) {
-  const ref = React.useRef(null), scale = width / (model.end - model.start);
-  const pointerFocus = React.useRef(false), [activeKey, setActiveKey] = React.useState(null), [focused, setFocused] = React.useState(false);
-  const activeIndex = Math.max(0, marks.findIndex(mark => mark.key === activeKey)), active = marks[activeIndex];
+function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, printing = false, cursorMarkKey = null, selected, graphActive, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }) {
+  const ref = React.useRef(null);
+  const pointerFocus = React.useRef(false), [focused, setFocused] = React.useState(false);
+  const activeIndex = Math.max(0, marks.findIndex(mark => mark.key === cursorMarkKey)), active = marks[activeIndex];
   GanttPresentation.useCanvasPaint(ref, (ctx, w, h, colors) => {
+    const paintTrackWidth = printing ? w : width;
+    const paintLeftOffset = printing ? 0 : left;
     const critical = graphActive.critical.has(row.item.task.task_ref), related = graphActive.related.has(row.item.task.task_ref);
     const chosen = selected === row.item.task.task_ref;
     for (const mark of visibleMarks) {
-      const x = (mark.start - model.start) * scale - left, size = (mark.end - mark.start) * scale;
-      if (x > w + 12 || x + size < -12) continue;
+      const box = ActualGanttWindow.markBox(mark, model, paintTrackWidth, paintLeftOffset);
+      const paintX = box.paintLeft - paintLeftOffset, paintW = box.paintWidth;
+      if (!printing && (paintX > w + 12 || paintX + paintW < -12)) continue;
       ctx.save();
       if (graphActive.target && !related && !critical) ctx.globalAlpha = .66;
       ctx.fillStyle = colors[mark.kind].fill; ctx.strokeStyle = chosen || critical || related ? colors.selected : colors[mark.kind].edge;
       ctx.setLineDash([]);
-      if (mark.kind === 'point' || mark.kind === 'plan-point') PointGanttModel.paint(ctx, x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen || critical, related ? 1.5 : 1);
-      else { ctx.fillRect(x, mark.y, size, mark.height); ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, size); ctx.setLineDash(mark.kind === 'plan' ? [3, 2] : []);
-        if (size > 0) ctx.strokeRect(x + ctx.lineWidth / 2, mark.y + ctx.lineWidth / 2, size - ctx.lineWidth, mark.height - ctx.lineWidth);
-        if (critical && mark.kind === 'actual') { ctx.fillStyle = colors.selected; ctx.fillRect(x, mark.y, size, 3); }
+      if (mark.kind === 'point' || mark.kind === 'plan-point') PointGanttModel.paint(ctx, box.x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen || critical, related ? 1.5 : 1);
+      else {
+        ctx.fillRect(paintX, mark.y, paintW, mark.height);
+        ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, paintW);
+        ctx.setLineDash(mark.kind === 'plan' ? [3, 2] : []);
+        ctx.strokeRect(paintX + ctx.lineWidth / 2, mark.y + ctx.lineWidth / 2, paintW - ctx.lineWidth, mark.height - ctx.lineWidth);
+        if (critical && mark.kind === 'actual') { ctx.fillStyle = colors.selected; ctx.fillRect(paintX, mark.y, paintW, 3); }
       }
-      if (focused && mark.key === active.key) {
-        const box = ActualGanttWindow.markBox(mark, model, width, left);
+      if (!printing && focused && mark.key === active.key) {
         ctx.setLineDash([]); ctx.lineWidth = 2; ctx.strokeStyle = colors.selected;
         ctx.strokeRect(box.hitLeft - 2, mark.y - 2, box.hitWidth + 4, mark.height + 4);
       }
       ctx.restore();
     }
-  }, palette, [row, width, viewport, left, selected, graphActive, focused, active && active.key]);
+  }, palette, [row, width, viewport, left, printing, selected, graphActive, focused, active.key], printing);
   function reveal(mark) {
-    if (!mark) return;
     const board = ref.current.closest('[data-actual-scroll]'); if (!board) return;
     const box = ActualGanttWindow.markBox(mark, model, width);
     if (box.hitLeft < board.scrollLeft + 12 || box.hitLeft + box.hitWidth > board.scrollLeft + viewport - 12)
@@ -48,27 +52,36 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, sele
     else if (canvas.bottom > frame.bottom) board.scrollTop += canvas.bottom - frame.bottom;
   }
   function keyDown(event) {
-    if (!active) return;
-    const offsets = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
-    if (event.key in offsets || event.key === 'Home' || event.key === 'End') {
-      event.preventDefault(); event.stopPropagation();
-      const index = event.key === 'Home' ? 0 : event.key === 'End' ? marks.length - 1 : Math.max(0, Math.min(marks.length - 1, activeIndex + offsets[event.key]));
-      setActiveKey(marks[index].key); reveal(marks[index]); onHover(null);
-    } else if (event.key === 'Enter' || event.key === ' ') {
+    if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault(); event.stopPropagation(); reveal(active); onSelect(row.item, active.report);
+      return;
     }
+    onStep(event, row, activeIndex);
   }
-  function hit(event) {
+  function hitsAt(event) {
     const rect = ref.current.getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top;
-    return ActualGanttWindow.hitMark(visibleMarks, model, width, left, x, y);
+    return ActualGanttWindow.hitMarks(visibleMarks, model, width, left, x, y);
   }
-  const label = active ? '第 ' + (activeIndex + 1) + ' / ' + marks.length + ' 个色块；' + M.markTitle(active, row.item, model.labels) + '；方向键切换色块，Home/End 跳到首末，Enter/空格查看详情'
-    : M.describe(row.item, model.labels).join('；') + '；无可选择的时间色块';
-  return <><canvas ref={ref} className="fg-row-canvas" data-actual-canvas data-active-mark={active && active.key} role="button" tabIndex={active ? 0 : -1} aria-disabled={!active} style={{ left, width: viewport }} aria-label={label}
+  const label = '第 ' + (activeIndex + 1) + ' / ' + marks.length + ' 个色块；' + M.markTitle(active, row.item, model.labels) + '；方向键切换色块，Home/End 跳到首末，Enter/空格查看详情';
+  return <><canvas ref={ref} className="fg-row-canvas" data-actual-canvas data-actual-canvas-row={row.key} data-active-mark={active.key} role="button" tabIndex={0} style={{ left, width: viewport }} aria-label={label}
     onMouseDown={() => { pointerFocus.current = true; }} onMouseUp={() => { pointerFocus.current = false; }}
     onFocus={() => { setFocused(true); if (!pointerFocus.current) reveal(active); pointerFocus.current = false; }} onBlur={() => { setFocused(false); onHover(null); }}
-    onClick={e => { const mark = hit(e); if (mark) { setActiveKey(mark.key); onSelect(row.item, mark.report); } }}
-    onMouseMove={e => { const mark = hit(e); onHover(mark ? { item: row.item, report: mark.report, title: M.markTitle(mark, row.item, model.labels), x: e.clientX, y: e.clientY } : null); }} onMouseLeave={() => onHover(null)}
+    onClick={e => {
+      const hits = hitsAt(e);
+      if (hits.length === 1) {
+        onFocusMark(row.key, hits[0].key);
+        onSelect(row.item, hits[0].report);
+      } else if (hits.length >= 2) {
+        onHover(null);
+        onOverlap({ row, marks: hits, x: e.clientX, y: e.clientY, trigger: e.currentTarget });
+      }
+    }}
+    onMouseMove={e => {
+      const hits = hitsAt(e);
+      if (!hits.length) onHover(null);
+      else if (hits.length === 1) onHover({ item: row.item, report: hits[0].report, title: M.markTitle(hits[0], row.item, model.labels), x: e.clientX, y: e.clientY });
+      else onHover({ item: row.item, report: null, row, marks: hits, x: e.clientX, y: e.clientY });
+    }} onMouseLeave={() => onHover(null)}
     onKeyDown={keyDown} />
     {visibleMarks.filter(mark => mark.kind === 'point' || mark.kind === 'plan-point')
       .map(mark => renderMark(mark, true))}</>;

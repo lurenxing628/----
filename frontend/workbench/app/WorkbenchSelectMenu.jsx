@@ -22,7 +22,8 @@ function WorkbenchSelectMenu({ owner, id, menuRef, onCommit }) {
     return () => observer.disconnect();
   }, [owner]);
   React.useEffect(() => () => clearTimeout(expiry.current), []);
-  const filterable = rows.length > FILTER_FROM;
+  const externalSearch = owner.getAttribute('data-wb-select-search') === 'external';
+  const filterable = !externalSearch && rows.length > FILTER_FROM;
   const needle = filterable ? filter.trim().toLocaleLowerCase() : '';
   const listed = needle ? rows.filter(row => row.label.toLocaleLowerCase().includes(needle)) : rows;
   const enabled = listed.filter(row => !row.disabled);

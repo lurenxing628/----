@@ -2,17 +2,24 @@ import React from './shared/runtime/react.js';
 import C from './DashboardContract.js';
 import P from './DashboardPanels.jsx';
 import { Button, Modal, ErrorBox } from './ResourceControls.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { failure, sameSecondText, sameTrimText, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
+import { fieldErrors, fieldMessages } from './resource-contract.js';
 
-function draftFor(item) { return { target_status: item.handling.status, ...Object.fromEntries(C.fields.filter(k => k !== 'evidence_ref').map(k => [k, item.handling[k] || ''])), reason: '' }; }
+const HANDLING_FORM_FIELDS = [
+  'reason', 'target_status', 'owner', 'deadline', 'completed_at',
+  'action', 'remark', 'completion_evidence', 'evidence_reference_text',
+];
+
+// 本次动作说明每次开窗都从空起草，不带入条目上保留的上一次原因说明。
+function draftFor(item) { return { target_status: item.handling.status, ...Object.fromEntries(C.fields.filter(k => k !== 'evidence_ref' && k !== 'remark').map(k => [k, item.handling[k] || ''])), remark: '', reason: '' }; }
 function sameHandlingDraft(a, b, reopen) {
   if (a === b) return true;
-  if (!a || !b) return false;
   if (reopen) return sameTrimText(a.reason, b.reason);
   if (a.target_status !== b.target_status) return false;
   return C.fields.filter(k => k !== 'evidence_ref').every(k =>
@@ -20,47 +27,85 @@ function sameHandlingDraft(a, b, reopen) {
   );
 }
 
-function inputFor(draft, reopen) {
+// 状态转移的退回标记与必填项规则由后端 workbench_dashboard_input.transition_rules 随条目交付，前端直接消费，不按状态顺序自猜。
+function transitionRule(item, targetStatus) {
+  const rules = item.transition_rules;
+  if (item.handling.status === 'closed') return { backward: false, required_fields: rules.reopen.required_fields };
+  return rules.transitions[targetStatus];
+}
+
+function fieldValidationError(fields) {
+  const err = failure(fields.length === 1 ? fields[0].message : '请补齐标有 * 的必填项后再提交。');
+  err.fields = fields;
+  return err;
+}
+
+function inputFor(draft, item) {
   const normalized = text => text.trim() || null;
-  if (reopen) { C.check(normalized(draft.reason), '请填写重开原因。'); return { reason: draft.reason.trim() }; }
+  const reopen = item.handling.status === 'closed';
+  const rule = transitionRule(item, draft.target_status);
+  if (reopen) {
+    const reason = normalized(draft.reason);
+    if (rule.required_fields.includes('reason') && !reason) {
+      throw fieldValidationError([{ path: 'reason', message: '请填写重开原因。' }]);
+    }
+    return { reason };
+  }
   const input = { target_status: draft.target_status, ...Object.fromEntries(C.fields.filter(k => k !== 'evidence_ref').map(k => [k, normalized(draft[k])])) };
   if (input.completed_at && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(input.completed_at)) input.completed_at += ':00';
-  C.check(input.remark, '请填写原因说明。');
-  if (input.target_status !== 'new') C.check(input.owner && input.deadline && input.action, '请填写责任人、期限和处置行动。');
-  if (input.target_status === 'closed') C.check(input.completed_at && input.completion_evidence && input.evidence_reference_text, '关闭前请填写完成时间、具体完成结果和可核对凭据。');
+  const missing = rule.required_fields.filter(k => !input[k]);
+  if (missing.length) {
+    throw fieldValidationError(missing.map(path => ({
+      path,
+      message: path === 'remark' && rule.backward
+        ? '退回到更早的处置状态请填写退回原因。'
+        : '请填写' + C.labels[path] + '。',
+    })));
+  }
   return input;
 }
 
-function Receipt({ saved, onFinish }) {
-  return <><div className="dy-note success" role="status">
-    {WorkbenchTerms.outcomes.done('处置', saved.receipt.result === 'unchanged' ? '内容和原来一样，没有新增历史记录' : '处置和历史都已保存')}</div>
+// 处置回执的结果说明：窗内回执与关窗后值班台上的提示共用这一句。
+function receiptText(saved) {
+  return WorkbenchTerms.outcomes.done('处置', saved.receipt.result === 'unchanged' ? '内容和原来一样，没有新增历史记录' : '处置和历史都已保存');
+}
+// 已确认的回执留在窗内，直到宿主按这次回执读回值班台后关窗；读回进行中或失败由 SavedResult 说明，「刷新保存结果」只重读不重提交。
+function Receipt({ saved, settlement }) {
+  return <><div className="dy-note success" role="status">{receiptText(saved)}</div>
     <p>{saved.subject}</p><WorkbenchReference entries={{ '结果编号': saved.receipt.receipt_ref }} />
     <P.Facts handling={saved.receipt.data.handling} />
-    <Button reasonDisplay="inline" icon="check" onClick={onFinish}>完成</Button></>;
+    <SavedResult settlement={settlement} subject="值班台" /></>;
+}
+
+function renderFieldLabel(text, required) {
+  return <>{text}{required && <span className="req" aria-hidden="true">*</span>}</>;
 }
 
 // basis 是宿主按选中条目及当前筛选持有的条目读取：弹窗开窗时取它的现值作草稿依据，窗内重读向它发布、失败也记在它那里，
-// 关窗重开时直接接着用；能否发起新提交由它按拒绝事实与刷新失败判断。没有选中条目时只查看已确认回执，此时依据为空。
-function Handling({ basis, scope, command, onClose, onFinish }) {
-  // 弹窗自持开窗时的条目依据，列表刷新期间宿主读取暂空不会卸载弹窗或丢弃草稿。
+// 关窗重开时直接接着用；能否发起新提交由它按拒绝事实与刷新失败判断。
+// settlement：宿主对这次回执的写后读结算（useWriteSettlement）：读回成功宿主就关窗并交付回执；读回进行中锁住全部关闭入口；
+// 读回失败时窗口留着回执与「刷新保存结果」，用户关窗由宿主（onClose）经 settlement.dismiss 补交一次。
+function Handling({ basis, scope, command, onClose, settlement }) {
+  // 弹窗自持开窗时的条目依据（宿主只在有当前条目时开窗），列表刷新期间宿主读取暂空不会卸载弹窗或丢弃草稿。
   const [base, setBase] = React.useState(basis.current);
-  const item = base && base.data.item;
-  const [baseDraft, setBaseDraft] = React.useState(() => item ? draftFor(item) : null);
+  const item = base.data.item;
+  const [baseDraft, setBaseDraft] = React.useState(() => draftFor(item));
   const [draft, setDraft] = React.useState(baseDraft);
   const [error, setError] = React.useState(null);
-  const lifecycle = useSubjectLifecycle(item ? item.item_ref : null);
+  const lifecycle = useSubjectLifecycle(item.item_ref);
   const guardId = React.useId();
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => item.item_ref });
   const reading = reread.loading;
-  const saved = command.saved, reopen = item && item.handling.status === 'closed';
-  const dirty = Boolean(item && draft && baseDraft && !sameHandlingDraft(draft, baseDraft, reopen));
+  const saved = command.saved, reopen = item.handling.status === 'closed';
+  const dirty = !sameHandlingDraft(draft, baseDraft, reopen);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
-    dirty: lifecycle.guardDirty(dirty, { done: Boolean(saved), busy: command.busy || reading, unconfirmed: Boolean(command.unconfirmed) }),
+    // 守的是改过的草稿与在途、未决的提交；「刷新最新条目」只是读取，不算未保存内容。条目出域时草稿怎么守由 lifecycle 统一回答。
+    dirty: lifecycle.guardDirty(dirty, { done: Boolean(saved), busy: command.busy, unconfirmed: Boolean(command.unconfirmed) }),
     message: command.unconfirmed ? '上次处置结果尚未确认，离开前请先核对。' : '当前处置填写内容尚未保存，离开会放弃本次填写。'
   });
   async function close(detail) {
-    if (command.busy || reading) return;
+    if (closeLocked) return;
     if (detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner
         || await WorkbenchGuards.confirmLeave({ owner: guardOwner })) {
       if (command.unconfirmed) command.abandon();
@@ -68,15 +113,15 @@ function Handling({ basis, scope, command, onClose, onFinish }) {
       onClose();
     }
   }
-  const action = reopen ? 'reopen' : 'transition', context = item && item.write_context;
-  const revoked = Boolean(context) && !basis.usable(context.write_token);
+  const action = reopen ? 'reopen' : 'transition', context = item.write_context;
+  const revoked = !basis.usable(context.write_token);
   // 待核对是派生值：宿主持有者的最新读取已不是草稿依据，且这次读取成功、条目仍在范围内，就等用户采用。
-  const review = item && !saved && basis.current !== base && !reading && !basis.loadFailed && !lifecycle.inactive ? basis.current.data.item : null;
-  const locked = command.busy || reading || Boolean(command.refreshing);
+  const review = !saved && basis.current !== base && !reading && !basis.loadFailed && !lifecycle.inactive ? basis.current.data.item : null;
+  const locked = command.busy || reading || Boolean(command.refreshing), closeLocked = locked || settlement.loading;
   const editLocked = locked || !!command.unconfirmed || lifecycle.inactive;
   const update = (k, v) => { setDraft(previous => ({ ...previous, [k]: v })); setError(null); if (!revoked) command.clearRejection(); };
   async function reloadItem() {
-    if (locked || !item) return;
+    if (locked) return;
     const { snapshot_ref: _, ...durable } = scope;
     const cleanQuery = { ...durable, page: 1 };
     await reread.run(async (signal, { isCurrent }) => {
@@ -110,14 +155,12 @@ function Handling({ basis, scope, command, onClose, onFinish }) {
     } else if (freshReopen) {
       nextDraft = { ...freshDraft, reason: draft.reason };
     } else {
-      const allowedTarget = review.allowed_transitions.includes(draft.target_status);
       const handlingKeys = ['target_status', ...C.fields.filter(k => k !== 'evidence_ref')];
       const specs = [
         {
           keys: handlingKeys,
           label: '处置状态及处置内容',
-          same: (a, b) => sameHandlingDraft(a, b, false),
-          writable: allowedTarget
+          same: (a, b) => sameHandlingDraft(a, b, false)
         }
       ];
       const merged = reconcileDraft(draft, baseDraft, freshDraft, specs);
@@ -138,29 +181,65 @@ function Handling({ basis, scope, command, onClose, onFinish }) {
   async function submit() {
     if (command.unconfirmed) { await replay(); return; }
     if (locked || review || revoked || lifecycle.inactive) return;
-    try { const input = inputFor(draft, reopen); setError(null); await command.submit(item, action, input); } catch (e) { setError(e); }
+    try { const input = inputFor(draft, item); setError(null); await command.submit(item, action, input); } catch (e) { setError(e); }
   }
   const activeError = error || command.error;
+  const activeFieldErrors = fieldErrors(activeError);
+  const fieldMessage = key => fieldMessages(activeFieldErrors, key).join(' ');
+  const activeRule = saved ? null : transitionRule(item, draft.target_status);
+  const requiredFields = new Set(activeRule ? activeRule.required_fields : []);
+  const isBackward = Boolean(activeRule && activeRule.backward);
   const disabledReason = review ? '已读到最新条目，请先采用最新条目核对后再提交。'
     : lifecycle.outOfScope ? '这条记录在最新列表中已消除或不在当前筛选范围，请关闭后刷新列表查看。'
     : basis.loadFailed ? '最新条目尚未刷新成功，请再次刷新或关闭窗口。'
     : revoked ? '这条记录状态已变化，请点「刷新最新条目」核对，或请关闭后刷新列表重新打开。'
-    : !context || context.capabilities[action] !== true ? '这条记录现在不能处置，请刷新后重试。' : '';
-  return <Modal title={saved ? '处置结果' : reopen ? '重新打开处置' : '登记条目处置'} icon={reopen ? 'refresh-cw' : 'square-pen'} locked={locked} guardOwner={guardOwner} onClose={close}
-    footer={<><Button reasonDisplay="inline" onClick={() => close()} disabled={locked}>关闭</Button>
-      {!saved && item && <Button icon="refresh-cw" busy={reading} disabled={command.busy} onClick={reloadItem}>刷新最新条目</Button>}
+    : context.capabilities[action] !== true ? '这条记录现在不能处置，请刷新后重试。' : '';
+  return <Modal title={saved ? '处置结果' : reopen ? '重新打开处置' : '登记条目处置'} icon={reopen ? 'refresh-cw' : 'square-pen'} locked={closeLocked} guardOwner={guardOwner} onClose={close}
+    footer={<><Button reasonDisplay="inline" onClick={() => close()} disabled={closeLocked}>关闭</Button>
+      {!saved && <Button icon="refresh-cw" busy={reading} disabled={command.busy} onClick={reloadItem}>刷新最新条目</Button>}
       {!saved && <Button reasonDisplay={activeError && activeError.message === disabledReason ? 'tooltip' : 'inline'} icon="check" className="btn primary" busy={locked} disabled={!command.unconfirmed && (lifecycle.inactive || basis.loadFailed)} reason={command.unconfirmed ? '' : disabledReason} onClick={submit}>{reopen ? '确认重新打开' : '提交处置'}</Button>}</>}>
-    <div className="dy-dialog-body"><ErrorBox error={activeError} />
+    <div className="dy-dialog-body"><ErrorBox error={activeError} excludePaths={HANDLING_FORM_FIELDS} />
       {command.unconfirmed && !command.busy && <Button icon="refresh-cw" className="btn primary" disabled={locked} onClick={replay}>重试核对上次结果</Button>}
       {review && <div className="dy-note" role="status">已读到最新条目（当前状态：{C.statuses[review.handling.status]}），您的填写内容未被覆盖。
         <Button icon="check" disabled={locked} onClick={acceptReview}>采用最新条目并保留草稿</Button></div>}
-      {saved ? <Receipt saved={saved} onFinish={onFinish} /> : item && <><h3>{item.subject}</h3><div className="dy-tools"><P.Risk risk={item.risk} /><P.Status handling={item.handling} /></div>
-        {reopen ? <><div className="dy-note">重开后状态变为跟进中，本次填的完成内容会清除。原来的完成时间、结果和凭据都留在历史里。</div><label className="dy-form">重开原因<textarea aria-label="重开原因" value={draft.reason} disabled={editLocked} onChange={e => update('reason', e.target.value)} /></label><P.Facts handling={item.handling} /></> : <form className="dy-form" onSubmit={e => { e.preventDefault(); submit(); }}>
-          <label>目标处置状态<select aria-label="目标处置状态" value={draft.target_status} onChange={e => update('target_status', e.target.value)} disabled={editLocked}>{item.allowed_transitions.map(s => <option key={s} value={s}>{C.statuses[s]}</option>)}</select></label>
-          <label>责任人<input aria-label="责任人" value={draft.owner} onChange={e => update('owner', e.target.value)} disabled={editLocked} /></label>
-          <label>责任期限<input aria-label="责任期限" type="date" value={draft.deadline} onChange={e => update('deadline', e.target.value)} disabled={editLocked} /></label>
-          <label>完成时间<input aria-label="完成时间" type="datetime-local" step="1" value={draft.completed_at} onChange={e => update('completed_at', e.target.value)} disabled={editLocked} /></label>
-          {['action', 'remark', 'completion_evidence', 'evidence_reference_text'].map(k => <label key={k} className="wide">{C.labels[k]}<textarea aria-label={C.labels[k]} value={draft[k]} onChange={e => update(k, e.target.value)} disabled={editLocked} /></label>)}
+      {saved ? <Receipt saved={saved} settlement={settlement} /> : <><h3>{item.subject}</h3><div className="dy-tools"><P.Risk risk={item.risk} /><P.Status handling={item.handling} /></div>
+        {reopen ? <><div className="dy-note">重开后状态变为跟进中，本次填的完成内容会清除。原来的完成时间、结果和凭据都留在历史里。</div>
+          <label className={'dy-form' + (fieldMessage('reason') ? ' err' : '')} data-field-path="reason">
+            <span>{renderFieldLabel('重开原因', requiredFields.has('reason'))}</span>
+            <textarea aria-label="重开原因" aria-required={requiredFields.has('reason') || undefined} aria-invalid={fieldMessage('reason') ? 'true' : undefined} value={draft.reason} disabled={editLocked} onChange={e => update('reason', e.target.value)} />
+            {fieldMessage('reason') && <span className="wb-field-error" role="alert">{fieldMessage('reason')}</span>}
+          </label>
+          <P.Facts handling={item.handling} /></> : <form className="dy-form" onSubmit={e => { e.preventDefault(); submit(); }}>
+          <label className={fieldMessage('target_status') ? 'err' : undefined} data-field-path="target_status">
+            <span>目标处置状态</span>
+            <select aria-label="目标处置状态" aria-invalid={fieldMessage('target_status') ? 'true' : undefined} value={draft.target_status} onChange={e => update('target_status', e.target.value)} disabled={editLocked}>{Object.keys(item.transition_rules.transitions).map(s => <option key={s} value={s}>{C.statuses[s]}</option>)}</select>
+            {fieldMessage('target_status') && <span className="wb-field-error" role="alert">{fieldMessage('target_status')}</span>}
+          </label>
+          <label className={fieldMessage('owner') ? 'err' : undefined} data-field-path="owner">
+            <span>{renderFieldLabel('责任人', requiredFields.has('owner'))}</span>
+            <input aria-label="责任人" aria-required={requiredFields.has('owner') || undefined} aria-invalid={fieldMessage('owner') ? 'true' : undefined} value={draft.owner} onChange={e => update('owner', e.target.value)} disabled={editLocked} />
+            {fieldMessage('owner') && <span className="wb-field-error" role="alert">{fieldMessage('owner')}</span>}
+          </label>
+          <label className={fieldMessage('deadline') ? 'err' : undefined} data-field-path="deadline">
+            <span>{renderFieldLabel('责任期限', requiredFields.has('deadline'))}</span>
+            <input aria-label="责任期限" type="date" aria-required={requiredFields.has('deadline') || undefined} aria-invalid={fieldMessage('deadline') ? 'true' : undefined} value={draft.deadline} onChange={e => update('deadline', e.target.value)} disabled={editLocked} />
+            {fieldMessage('deadline') && <span className="wb-field-error" role="alert">{fieldMessage('deadline')}</span>}
+          </label>
+          <label className={fieldMessage('completed_at') ? 'err' : undefined} data-field-path="completed_at">
+            <span>{renderFieldLabel('完成时间', requiredFields.has('completed_at'))}</span>
+            <input aria-label="完成时间" type="datetime-local" step="1" aria-required={requiredFields.has('completed_at') || undefined} aria-invalid={fieldMessage('completed_at') ? 'true' : undefined} value={draft.completed_at} onChange={e => update('completed_at', e.target.value)} disabled={editLocked} />
+            {fieldMessage('completed_at') && <span className="wb-field-error" role="alert">{fieldMessage('completed_at')}</span>}
+          </label>
+          {['action', 'remark', 'completion_evidence', 'evidence_reference_text'].map(k => {
+            const required = requiredFields.has(k);
+            const label = k !== 'remark' ? C.labels[k] : isBackward ? '退回原因（必填）' : C.labels.remark + '（选填）';
+            const msg = fieldMessage(k);
+            return <label key={k} className={'wide' + (msg ? ' err' : '')} data-field-path={k}>
+              <span>{renderFieldLabel(label, required)}</span>
+              <textarea aria-label={label} aria-required={required || undefined} aria-invalid={msg ? 'true' : undefined} value={draft[k]} onChange={e => update(k, e.target.value)} disabled={editLocked} />
+              {msg && <span className="wb-field-error" role="alert">{msg}</span>}
+            </label>;
+          })}
         </form>}
       </>}
     </div></Modal>;
@@ -168,5 +247,5 @@ function Handling({ basis, scope, command, onClose, onFinish }) {
 
 const DashboardHandling = Handling;
 
-export { DashboardHandling, Handling, draftFor, inputFor };
+export { DashboardHandling, receiptText };
 export default DashboardHandling;

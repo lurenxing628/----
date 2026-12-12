@@ -7,7 +7,6 @@ body.aps-workbench .sm-workbench .sm-tab-panel {padding:var(--space-4);border:1p
 body.aps-workbench .sm-workbench .sm-section-head {margin-bottom:var(--space-3);padding-bottom:var(--space-2);}
 body.aps-workbench .sm-workbench .sm-config-groups {gap:var(--space-4);}
 body.aps-workbench .sm-maintenance-workspace :is(.sm-field,.sm-meta,.sm-note) { font-size: var(--font-size-2); }
-body.aps-workbench .sm-maintenance-workspace .sm-record-table tbody tr:hover { background: var(--ui-surface-muted); }
 body.aps-workbench .sm-maintenance-workspace .sm-record-table tbody tr:focus-visible { outline: 2px solid var(--ui-info-text); outline-offset: -2px; }
 body.aps-workbench .sm-maintenance-workspace .sm-record-table th { text-align: left; }
 body.aps-workbench .sm-maintenance-workspace .sm-record-table th:last-child { text-align: center; }
@@ -26,6 +25,11 @@ body.aps-workbench .sm-field-gap { margin-top: var(--space-4); }
 body.aps-workbench .sm-maintenance-outcome { padding: var(--space-3) 20px; background: var(--ui-card-bg); border-bottom: 1px solid var(--ui-border); overflow-wrap: anywhere; }
 body.aps-workbench .sm-filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
 body.aps-workbench .sm-log-sources { margin-bottom: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--ui-border); }
+body.aps-workbench .sm-view-switch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+body.aps-workbench .sm-log-guidance { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); padding: var(--space-2) var(--space-3); margin-bottom: var(--space-3); background: var(--ui-surface-muted); border: 1px solid var(--ui-border); }
+body.aps-workbench .sm-log-guidance .sm-note { margin: 0; flex: 1 1 320px; }
+body.aps-workbench .sm-log-jumps { justify-content: flex-start; }
+body.aps-workbench .sm-backup-note { color: var(--ui-info-text); }
 body.aps-workbench .sm-source-list { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
 body.aps-workbench .sm-source-item { flex: 1 1 210px; min-width: 0; overflow-wrap: anywhere; font-size: var(--font-size-2); }
 body.aps-workbench .sm-record-row { cursor: pointer; }

@@ -33,8 +33,8 @@ function ExportScope({ value, onChange, disabled, refs = [], error = null }) {
         所以导出的文件原样导回来不会有任何改动。</p>
     </fieldset></>;
 }
-function CalendarFileActions({ kind, month, request, ...props }) {
-  const refs = request.refs;
+function CalendarFileActions({ kind, request, ...props }) {
+  const { refs, month } = request;
   const people = kind === APSCalendarFile.peopleKind;
   const contract = React.useMemo(() => ({
     ...APSCalendarFile.create(kind),

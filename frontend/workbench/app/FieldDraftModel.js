@@ -1,5 +1,5 @@
 import C from './FieldContract.js';
-import { localSecond, reconcileDraft } from './shared/contract/kit.js';
+import { localNow, localSecond, reconcileDraft } from './shared/contract/kit.js';
 
 const COUPLED_GROUPS = [
   { keys: ['actual_start', 'actual_end', 'effective_processing_hours'], label: '实际起止时间与有效工时' },
@@ -28,21 +28,24 @@ function reconcile(draft, baseDraft, fresh, task, record, action) {
       writable: !allReadonly && !hasLockedEdit
     });
   });
-  return reconcileDraft(draft, baseDraft, fresh, specs);
+  const merged = reconcileDraft(draft, baseDraft, fresh, specs);
+  merged.draft.reason = draft.reason;
+  merged.draft.declared_operator = draft.declared_operator;
+  return {
+    ...merged,
+    baseDraft: { ...fresh, reason: baseDraft.reason, declared_operator: baseDraft.declared_operator }
+  };
 }
 
-function localNow(now) {
-  const pad = value => String(value).padStart(2, '0');
-  return now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + 'T' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
-}
 function previous(task) {
   return task.execution.reports.filter(record => record.recorded_against_task_ref === task.task_ref
     && localSecond(record.actual_end) && (record.actual_start === null || localSecond(record.actual_start) && record.actual_start <= record.actual_end))
     .sort((a, b) => b.actual_end.localeCompare(a.actual_end) || b.report_no.localeCompare(a.report_no))[0] || null;
 }
-function initialize({ record, action, retained, previousReport, now = new Date() }) {
-  if (retained) return { draft: retained.draft, initialDraft: retained.initialDraft, suggestions: retained.suggestions };
+// handler 是开窗时读一次的本机经办人记忆：草稿与脏判断基线共用这一个初值，另一个标签页之后再写入也不会让草稿变脏。
+function initialize({ record, action, previousReport, handler, now = new Date() }) {
   const draft = C.draft(record), suggestions = {};
+  draft.declared_operator = handler;
   if (action === 'create' && !record) {
     const current = localNow(now);
     draft.actual_start = previousReport && previousReport.actual_end <= current ? previousReport.actual_end : current;
@@ -50,10 +53,15 @@ function initialize({ record, action, retained, previousReport, now = new Date()
     suggestions.actual_start = previousReport && previousReport.actual_end <= current ? '同任务上一条实际完工' : '本机当前时间';
     suggestions.actual_end = '本机当前时间';
   }
-  return { draft, initialDraft: { ...draft }, suggestions };
+  return { draft, initialDraft: draft, suggestions };
 }
 function copyPrevious(draft, previousReport) {
-  return { ...C.draft(previousReport), reason: draft.reason, declared_operator: draft.declared_operator };
+  const next = C.draft(previousReport);
+  if (previousReport.actual_machine_recordable_now !== true) next.actual_machine_ref = '';
+  if (previousReport.actual_operator_recordable_now !== true) next.actual_operator_ref = '';
+  next.reason = draft.reason;
+  next.declared_operator = draft.declared_operator;
+  return next;
 }
 function continuation(previousContext, task, identity) {
   if (task.task_ref !== identity.taskRef || task.operation_ref !== identity.operationRef) return '原任务或工序已变化，未打开新的报工草稿。';

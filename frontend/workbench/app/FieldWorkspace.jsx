@@ -5,6 +5,7 @@ import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
 import { Button, ErrorBox, Feedback } from './FieldControls.jsx';
 import api from './FieldAPI.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
+import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
@@ -57,6 +58,46 @@ function isEntryInactive(entry) {
   return Boolean(reportRef && entry.retiredReports.has(reportRef));
 }
 
+const PROGRESS_OUTCOME_LABELS = {
+  finish_estimate: '已保存预计完工时间',
+  register_pause: '已登记暂停让机',
+  cancel_pause: '已取消暂停登记',
+};
+
+// 单条报工与撤销确收后的反馈；文件导入的反馈由 FieldFiles 读回现场记录后交回（见 FieldFiles 的 onImported）。
+function classifyCommandOutcome(intent, receipt, hasHandler) {
+  if (intent.action === 'report_void') {
+    return { kind: 'reportVoided', hasHandler };
+  }
+  return { kind: 'reportSaved', grants: receipt.data.machine_permissions_added, hasHandler, continuation: null };
+}
+
+function sameProgressAction(left, right) {
+  return Boolean(left && right && left.operationRef === right.operationRef && left.action === right.action && left.pauseRef === right.pauseRef);
+}
+
+function statusText(feedback, readState) {
+  if (!feedback) return '';
+  if (feedback.kind === 'reportSaved') {
+    if (readState === 'error') return '本次报工已保存，现场记录刷新失败。请刷新现场记录。';
+    if (readState === 'loading') return '已保存，正在自动刷新最新报工。';
+    if (readState === 'checking') return '已保存，正在核对最新数据…';
+    return feedback.continuation || '已保存并刷新最新报工。';
+  }
+  const label = feedback.kind === 'reportVoided'
+    ? '已撤销报工'
+    : feedback.kind === 'fileImported'
+      ? feedback.notice
+      : feedback.kind === 'progressCommitted'
+        ? PROGRESS_OUTCOME_LABELS[feedback.action]
+        : '已放弃上次未确认提交的重试';
+  if (readState === 'error') return label + '，现场记录刷新失败。请刷新现场记录。';
+  if (readState === 'loading') return label + '，正在刷新现场记录。';
+  return feedback.kind === 'abandoned'
+    ? label + '，已刷新最新现场记录。'
+    : label + '，已刷新现场记录。';
+}
+
 function FieldWorkspace({ onNavigate, initialContext }) {
   const [scope, setScope] = React.useState(() => api.initial(initialContext));
   const [querySeq, setQuerySeq] = React.useState(0);
@@ -65,22 +106,113 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const workspaceRef = React.useRef(null);
   const focusReturnTaskRef = React.useRef(null);
   const seenListResultRef = React.useRef(null);
-  const [opened, setOpened] = React.useState(initialContext.task_ref || null), [editor, setEditor] = React.useState(null), [files, setFiles] = React.useState(false), [revision, setRevision] = React.useState(0);
+  const lastSettledRef = React.useRef(null);
+  const [opened, setOpened] = React.useState(initialContext.task_ref || null), [editor, setEditor] = React.useState(null), [files, setFiles] = React.useState(false);
+  // 所看版本分两种：用户在本页主动固定（查看已结案批次的最后排程）才是固定版本（pin），发布 plan_pinned 进侧栏记忆；
+  // 从甘特、值班台、报表钻取带进来的 plan_ref（以及跟随最新时为保住草稿留在原版）只留在当前历史条目，F5、后退照原样恢复，不标“固定版本”。
+  const [pinned, setPinned] = React.useState(initialContext.plan_pinned === true);
+  // 改变侧栏记忆键（筛选、分页、固定版本）的用户操作同步解开本条目的侧栏锁。正看未固定的外来版本（钻取带来或保草稿留在原版）时，
+  // 页内翻页、改筛选不进侧栏记忆，不解锁；主动固定版本或回到当前正式计划那一下解锁。展开任务行只改 task_ref（entry），不解锁。
+  const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
+  const openedRef = React.useRef(opened);
+  openedRef.current = opened;
+  const pendingOpRef = React.useRef(!initialContext.task_ref && initialContext.operation_ref ? initialContext.operation_ref : null);
   const drafts = React.useRef(new Map());
   const [, renderDrafts] = React.useReducer(value => value + 1, 0);
-  const [nextDraft, setNextDraft] = React.useState(null), [notice, setNotice] = React.useState('');
-  const command = S.useCommand(api);
+  const [nextDraft, setNextDraft] = React.useState(null);
+  // 最近一次实际发出命令的结构化反馈（确收结果、本笔授权或明确放弃），与后续现场记录读取正交组合。
+  const [feedback, setFeedback] = React.useState(null);
+  // 现场进度明确未提交拒绝按动作归属原位展示；主动重放收到明确拒绝且原动作已卸载时在工作区会话区一次性展示终态结论。
+  const [progressRejection, setProgressRejection] = React.useState(null);
+  const [progressReplayRejected, setProgressReplayRejected] = React.useState(null);
+  const [progressPendingError, setProgressPendingError] = React.useState(null);
+  const progressHostRef = React.useRef(null);
+  const registerProgressHost = React.useCallback(host => { progressHostRef.current = host; }, []);
+  const clearProgressRejection = React.useCallback((operationRef, action) => {
+    setProgressRejection(current => current && current.operationRef === operationRef && (action === undefined || current.action === action) ? null : current);
+  }, []);
+  function clearWorkspaceProgressRejections() {
+    setProgressRejection(null);
+    setProgressReplayRejected(null);
+  }
+  const memory = WorkbenchHandlerMemory.useFormMemory();
+  const commandApi = React.useMemo(() => ({
+    command(kind, action, ref, body) {
+      setFeedback(null);
+      setProgressRejection(null);
+      setProgressReplayRejected(null);
+      return api.command(kind, action, ref, body);
+    },
+  }), []);
+  const session = S.useCommand(commandApi);
+  function abandonCommand(checkTaskRef = opened) {
+    if (!session.isUnconfirmed() || !session.abandon()) return false;
+    reloadAfterCommand({ kind: 'abandoned' }, { checkTaskRef });
+    return true;
+  }
+  const command = { ...session, abandon: () => abandonCommand() };
+  const progressIntent = S.useIntentKey('field-progress');
+  const [progressBusy, setProgressBusy] = React.useState(false);
+  const [progressDraft, setProgressDraft] = React.useState(null);
+  const progressRunningRef = React.useRef(false);
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+  const progressLocked = progressBusy || progressIntent.unconfirmed;
+  const progressPending = progressIntent.unconfirmed ? progressIntent.frozen() : null;
+  const progressDraftDirty = Boolean(
+    progressDraft && !progressLocked &&
+    (progressDraft.value !== progressDraft.initialValue || progressDraft.operator !== progressDraft.initialOperator)
+  );
   const currentDraft = editor ? drafts.current.get(editor.taskRef) : (opened ? drafts.current.get(opened) : null);
   const editorInactive = isEntryInactive(currentDraft);
+  const currentGuardDirty = !files && subjectGuardDirty(editorInactive, Boolean(currentDraft && currentDraft.retained && currentDraft.retained.dirty), { done: command.phase === 'done', busy: command.busy, unconfirmed: command.unconfirmed });
+  const otherDraftsDirty = Array.from(drafts.current.values()).some(value => Boolean(value.retained && value.retained.dirty) && !isEntryInactive(value) && (!editor || !value.editor || value.editor.taskRef !== editor.taskRef));
   // 报工文件弹窗打开时由 FieldFiles 独占离开守卫，避免父子双守卫叠加；此处只守护单任务编辑草稿与非文件提交。
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ dirty: !files && subjectGuardDirty(editorInactive, Boolean(currentDraft && currentDraft.retained && currentDraft.retained.dirty), { done: command.phase === 'done', busy: command.busy, unconfirmed: command.unconfirmed }),
+  const guardOwner = WorkbenchGuards.useDirtyGuard({ dirty: currentGuardDirty,
     message: command.busy
       ? '当前报工正在保存中，结果尚未确认；离开可能导致无法及时核对结果，确认离开吗？'
       : command.unconfirmed
         ? '上次报工提交结果尚未确认，离开或切换将放弃原提交核对，请先核对最新报工。'
         : '当前报工有未保存草稿，离开页面会丢弃这些内容。' });
-  WorkbenchGuards.useDirtyGuard({ dirty: Array.from(drafts.current.values()).some(value => Boolean(value.retained && value.retained.dirty) && !isEntryInactive(value) && (!editor || !value.editor || value.editor.taskRef !== editor.taskRef)),
+  const otherDraftsGuardOwner = WorkbenchGuards.useDirtyGuard({ dirty: otherDraftsDirty,
     message: '其他任务有临时保留的报工草稿，离开页面会丢弃这些内容。' });
+  const progressGuardOwner = WorkbenchGuards.useDirtyGuard({
+    dirty: progressLocked || progressDraftDirty,
+    message: progressLocked
+      ? '上次现场进度提交结果尚未确认，离开前请先重试核对或放弃本次重试。'
+      : '当前现场进度填写有未保存内容，离开或切换会丢弃这些输入。',
+  });
+  const dirtyStateRef = React.useRef({ hasDirty: false, owners: [guardOwner, otherDraftsGuardOwner, progressGuardOwner] });
+  dirtyStateRef.current = {
+    hasDirty: currentGuardDirty || otherDraftsDirty || progressLocked || progressDraftDirty,
+    owners: [guardOwner, otherDraftsGuardOwner, progressGuardOwner],
+  };
+  function runAfterProgressDraftGuard(action) {
+    if (!progressDraftDirty) {
+      if (progressDraft) setProgressDraft(null);
+      action();
+      return;
+    }
+    return WorkbenchGuards.confirmLeave({ owner: progressGuardOwner }).then(leave => {
+      if (!leave || !aliveRef.current) return;
+      setProgressDraft(null);
+      action();
+    });
+  }
+  function openProgressDraft(nextDraft) {
+    if (progressLocked) return;
+    return runAfterProgressDraftGuard(() => {
+      clearProgressRejection(nextDraft.operationRef);
+      setProgressDraft(nextDraft);
+    });
+  }
+  const updateProgressDraft = React.useCallback(patch => {
+    setProgressDraft(current => (current ? { ...current, ...patch } : current));
+  }, []);
+  function closeProgressDraft() {
+    if (progressLocked) return;
+    setProgressDraft(null);
+  }
   const retainDraft = React.useCallback(retained => {
     if (!editor) return;
     const entry = ensureEntry(drafts.current, editor.taskRef);
@@ -109,30 +241,94 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     renderDrafts();
   }, [editor]);
   function startEditor(nextEditor) {
-    focusReturnTaskRef.current = null;
-    const entry = ensureEntry(drafts.current, nextEditor.taskRef);
-    const sameTarget = Boolean(entry.editor && entry.editor.action === nextEditor.action && entry.editor.reportRef === nextEditor.reportRef);
-    drafts.current.set(nextEditor.taskRef, {
-      ...entry,
-      editor: nextEditor,
-      retained: sameTarget ? entry.retained : null
+    return runAfterProgressDraftGuard(() => {
+      clearWorkspaceProgressRejections();
+      focusReturnTaskRef.current = null;
+      const entry = ensureEntry(drafts.current, nextEditor.taskRef);
+      const sameTarget = Boolean(entry.editor && entry.editor.action === nextEditor.action && entry.editor.reportRef === nextEditor.reportRef);
+      drafts.current.set(nextEditor.taskRef, {
+        ...entry,
+        editor: nextEditor,
+        retained: sameTarget ? entry.retained : null
+      });
+      setEditor(nextEditor);
+      renderDrafts();
     });
-    setEditor(nextEditor);
+  }
+  function resetVersionSession(nextOpened) {
+    drafts.current.clear();
+    pendingOpRef.current = null;
+    focusReturnTaskRef.current = null;
+    session.reset();
+    setFeedback(null);
+    setProgressDraft(null);
+    clearWorkspaceProgressRejections();
+    setOpened(nextOpened);
+    setEditor(null);
+    setNextDraft(null);
     renderDrafts();
   }
   function applyScope(nextOrUpdater) {
     setScope(current => typeof nextOrUpdater === 'function' ? nextOrUpdater(current) : nextOrUpdater);
     setQuerySeq(value => value + 1);
   }
-  // 刷新期间按打开的任务保留上一次读到的任务详情；换了打开的任务就不再保留。
-  const read = useQuery(signal => api.readView(scopeRef.current, signal), [querySeq, revision], { keep: opened });
+  // 同一所看版本内的刷新、翻页、改筛选与写后重读期间，主表、指标与已开详情接着显示上一次读回（shown），换版本才撤下；
+  // 依赖读取身份的动作（翻页、打开工序、导出、钻取）只认这次读取的 result，读取进行中一律禁用。
+  // 跟随最新正式计划态（含解除固定回到当前正式计划）下，跨版升级时在此完成草稿生命周期确认与原子重置，避免旧版 task_ref 草稿滞留导致离开守卫卡死。
+  const read = useQuery(async signal => {
+    const requestScope = scopeRef.current;
+    const fresh = await api.list(requestScope, signal);
+    if (signal.aborted) return fresh;
+    const freshPlanRef = fresh.data && fresh.data.plan ? fresh.data.plan.plan_ref : null;
+    const prev = lastSettledRef.current;
+    const prevPlanRef = prev && prev.data && prev.data.plan ? prev.data.plan.plan_ref : null;
+    if (!requestScope.plan_ref && prevPlanRef && freshPlanRef !== prevPlanRef) {
+      const hadDirty = dirtyStateRef.current.hasDirty;
+      if (hadDirty) {
+        const leave = await WorkbenchGuards.confirmLeave({ owners: dirtyStateRef.current.owners });
+        if (signal.aborted) return fresh;
+        if (!leave) {
+          // 用户选择留下保草稿：按原版读归档读票，留在原版的这条历史条目里；不是页内主动固定，不发布 plan_pinned。
+          const heldScope = {
+            ...prev.data.scope,
+            plan_ref: prevPlanRef,
+            task_ref: undefined,
+            operation_ref: undefined,
+            check_task_ref: openedRef.current || undefined,
+            page: openedRef.current ? undefined : prev.data.page.number,
+            size: prev.data.page.size,
+            snapshot_ref: undefined,
+          };
+          setScope(heldScope);
+          const archived = await api.list(heldScope, signal);
+          if (signal.aborted) return archived;
+          lastSettledRef.current = archived;
+          return archived;
+        }
+      }
+      const prevOpened = openedRef.current;
+      const prevTask = !hadDirty && prevOpened && prev.data && prev.data.tasks.find(task => task.task_ref === prevOpened);
+      const matched = prevTask && prevTask.operation_ref && fresh.data && fresh.data.tasks.find(task => task.operation_ref === prevTask.operation_ref);
+      resetVersionSession(matched ? matched.task_ref : null);
+    }
+    lastSettledRef.current = fresh;
+    return fresh;
+  }, [querySeq], { keep: scope.plan_ref || null });
   const data = read.result && read.result.data, snapshot = read.result && read.result.meta.snapshot_ref;
+  const shownData = read.shown && read.shown.data;
   React.useEffect(() => {
     if (!data || read.loading || read.error) return;
     setScope(current => current.page === data.page.number ? current : { ...current, page: data.page.number });
+    if (pendingOpRef.current) {
+      const matched = data.tasks.find(task => task.operation_ref === pendingOpRef.current);
+      pendingOpRef.current = null;
+      if (matched) setOpened(matched.task_ref);
+    }
   }, [data, read.loading, read.error]);
   const readPlan = React.useRef(scope.plan_ref);
-  if (data && !read.loading && !read.error) readPlan.current = data.scope.plan_ref;
+  if (data && !read.loading && !read.error) {
+    readPlan.current = data.scope.plan_ref;
+  }
   const captionPlan = !read.loading && !read.error && data && data.plan;
   const captionStatus = captionPlan && (captionPlan.is_current_official ? WorkbenchTerms.current_official : WorkbenchTerms.historical_official);
   WorkbenchCaption.useCaption(captionStatus ? {
@@ -141,40 +337,129 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     range: data.scope.plan_finish_date_from && data.scope.plan_finish_date_to ? '计划完工 ' + data.scope.plan_finish_date_from + ' 至 ' + data.scope.plan_finish_date_to : undefined
   } : null);
   const selectedTask = data && data.tasks.find(task => task.task_ref === opened);
-  const displayTask = read.shown && read.shown.data.tasks.find(task => task.task_ref === opened);
+  const displayTask = shownData && shownData.tasks.find(task => task.task_ref === opened);
+  // 筛选器与翻页的范围：跟随当前正式计划进入时（scope.plan_ref 为空）不把本次读到的 plan_ref 反写进筛选器；
+  // 看某一版时保留 plan_ref。按依赖稳定引用，避免打开/收起工序行重置 FieldFilters 未提交输入。
+  const viewScope = React.useMemo(() => {
+    if (!data) return scope;
+    if (scope.plan_ref) return data.scope;
+    const { plan_ref: _planRef, ...followScope } = data.scope;
+    return followScope;
+  }, [data, scope]);
+  // 页面快照：所看版本只放顶层 plan_ref（固定版本另带 plan_pinned），scope 只放筛选，版本专属 task_ref 只在看某一版且真展开了某道工序时带
+  // （没展开就不写这个键：写成空值会被当成钻取定位）。
+  // 侧栏记忆按声明只收 scope、table 与带 plan_pinned 的 plan_ref；钻取带来的版本和定位只留在当前历史条目。
+  const { plan_ref: _memoryPlan, ...memoryScope } = viewScope;
   const pageContext = data ? {
-    plan_ref: data.scope.plan_ref, scope: data.scope,
-    table: { page: data.page.number, size: data.page.size }, task_ref: opened,
+    ...(scope.plan_ref ? { plan_ref: scope.plan_ref } : {}),
+    ...(pinned ? { plan_pinned: true } : {}),
+    scope: memoryScope,
+    table: { page: data.page.number, size: data.page.size },
+    ...(scope.plan_ref && opened ? { task_ref: opened } : {}),
     ...(selectedTask && selectedTask.operation_ref !== undefined ? { operation_ref: selectedTask.operation_ref } : {}),
     ...(initialContext.return_to !== undefined ? { return_to: initialContext.return_to } : {})
   } : null;
-  WorkbenchPageContext.useSnapshot(pageContext, !!data && !read.loading && !read.error && !command.busy && command.phase !== 'done' && (!opened || !!selectedTask));
-  const blocked = command.busy || !!editor || files || !!nextDraft || command.phase === 'done';
-  const rowBlocked = command.busy || files || !!nextDraft || command.phase === 'done';
-  const refreshBlocked = command.busy || command.unconfirmed || files || !!nextDraft || command.phase === 'done';
+  WorkbenchPageContext.useSnapshot(pageContext, !!data && !read.loading && !read.error && !command.busy && command.phase !== 'done' && !progressLocked && (!opened || !!selectedTask));
+  const blocked = command.busy || !!editor || files || !!nextDraft || command.phase === 'done' || progressLocked;
+  const baseRowBlocked = command.busy || files || !!nextDraft || command.phase === 'done' || progressBusy;
+  const rowBlocked = baseRowBlocked || progressIntent.unconfirmed;
+  const canCollapsePending = progressIntent.unconfirmed && !baseRowBlocked && !read.loading;
+  const isRowDisabled = ref => (rowBlocked || read.loading) && !(canCollapsePending && opened === ref);
+  const refreshBlocked = command.busy || command.unconfirmed || files || !!nextDraft || command.phase === 'done' || progressLocked;
   async function openTask(ref) {
-    if (rowBlocked) return;
-    if (command.unconfirmed) {
-      if (!await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
-      command.abandon();
-    } else if (!command.reset()) return;
+    if (isRowDisabled(ref)) return;
+    if (progressIntent.unconfirmed) {
+      setProgressDraft(null);
+      setOpened(null);
+      return;
+    }
     const next = opened === ref ? null : ref, saved = next && drafts.current.get(next);
+    if (session.isUnconfirmed()) {
+      if (!await WorkbenchGuards.confirmLeave({ owner: guardOwner }) || !aliveRef.current) return;
+      if (!abandonCommand(next)) return;
+    } else {
+      if (progressDraftDirty && (!await WorkbenchGuards.confirmLeave({ owner: progressGuardOwner }) || !aliveRef.current)) return;
+      if (!session.reset()) return;
+      setFeedback(null);
+    }
+    setProgressDraft(null);
+    clearWorkspaceProgressRejections();
     setOpened(next); setEditor(saved ? saved.editor : null);
   }
-  // The save notice describes the read that follows a save; any user-initiated read replaces it.
-  function filter(next) { if (blocked) return; setNotice(''); applyScope({ ...next, task_ref: undefined, operation_ref: undefined, check_task_ref: undefined, page: 1, size: scope.size, snapshot_ref: undefined }); setOpened(null); }
+  function reloadScope({ keepPage = false, checkTaskRef = opened } = {}) {
+    applyScope(current => ({ ...current, page: keepPage && !checkTaskRef ? current.page : undefined,
+      check_task_ref: checkTaskRef || undefined, task_ref: undefined, operation_ref: undefined,
+      snapshot_ref: undefined }));
+  }
+  function reloadAfterCommand(nextFeedback, options) {
+    setFeedback(nextFeedback);
+    reloadScope(options);
+  }
+  // 用户主动切换筛选、翻页或改每页条数会清空上次命令反馈（含旧成功提示、授权与进度拒绝错误）；同次读取失败后的重读保留该次结果。
+  function navigateScope(nextScope) {
+    if (blocked) return;
+    const drilled = Boolean(scope.plan_ref) && !pinned;
+    return runAfterProgressDraftGuard(() => {
+      if (!drilled) unlockSidebar();
+      setFeedback(null);
+      clearWorkspaceProgressRejections();
+      applyScope(nextScope);
+      setOpened(null);
+    });
+  }
+  function filter(next) {
+    const clean = { ...next, task_ref: undefined, operation_ref: undefined, check_task_ref: undefined, page: 1, size: scope.size, snapshot_ref: undefined };
+    if (!scope.plan_ref) delete clean.plan_ref;
+    return navigateScope(clean);
+  }
+  function switchVersion(nextScope) {
+    if (refreshBlocked || read.loading) return;
+    const commit = () => {
+      unlockSidebar();
+      resetVersionSession(null);
+      lastSettledRef.current = null;
+      setPinned(true);
+      applyScope({ ...nextScope, task_ref: undefined, operation_ref: undefined, check_task_ref: undefined, page: 1, size: scope.size, snapshot_ref: undefined });
+    };
+    if (!dirtyStateRef.current.hasDirty) {
+      commit();
+      return;
+    }
+    return WorkbenchGuards.confirmLeave({ owners: dirtyStateRef.current.owners }).then(leave => {
+      if (!leave || !aliveRef.current) return;
+      commit();
+    });
+  }
+  function returnToCurrentOfficial() {
+    if (refreshBlocked || read.loading) return;
+    return runAfterProgressDraftGuard(() => {
+      unlockSidebar();
+      clearWorkspaceProgressRejections();
+      setPinned(false);
+      const { plan_ref: _planRef, ...followScope } = data ? data.scope : scope;
+      applyScope({
+        ...followScope,
+        check_task_ref: opened || undefined,
+        task_ref: undefined,
+        operation_ref: undefined,
+        page: opened ? undefined : scope.page,
+        size: scope.size,
+        snapshot_ref: undefined,
+      });
+    });
+  }
   function refresh() {
     if (refreshBlocked) return;
-    setNotice('');
-    applyScope(current => ({ ...current, plan_ref: current.plan_ref || readPlan.current, page: opened ? undefined : current.page,
-      check_task_ref: opened || undefined, task_ref: undefined, operation_ref: undefined,
-      snapshot_ref: undefined }));
-    setRevision(value => value + 1);
+    return runAfterProgressDraftGuard(() => {
+      clearWorkspaceProgressRejections();
+      if (!read.error) setFeedback(null);
+      reloadScope({ keepPage: true });
+    });
   }
   async function refreshSnapshot(frozenScope, signal) {
     const next = { ...frozenScope, plan_ref: frozenScope.plan_ref || readPlan.current, page: 1,
       check_task_ref: undefined, task_ref: undefined, operation_ref: undefined, snapshot_ref: undefined };
-    const fresh = await api.readView(next, signal);
+    const fresh = await api.list(next, signal);
     return fresh.meta.snapshot_ref;
   }
   const checkedOutOfScope = Boolean(opened && data && data.checked_task && data.checked_task.task_ref === opened && !data.checked_task.in_scope);
@@ -206,7 +491,8 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         changed = true;
       }
     }
-    if (viewData.checked_task && !viewData.checked_task.in_scope) {
+    if (viewData.checked_task && !viewData.checked_task.in_scope
+      && (openedRef.current === viewData.checked_task.task_ref || drafts.current.has(viewData.checked_task.task_ref))) {
       const checkedRef = viewData.checked_task.task_ref;
       const entry = ensureEntry(drafts.current, checkedRef);
       if (!entry.taskOutOfScope) {
@@ -220,8 +506,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const editorOutOfScope = Boolean(editor && ((drafts.current.get(editor.taskRef) && drafts.current.get(editor.taskRef).taskOutOfScope) || (data && data.checked_task && data.checked_task.task_ref === editor.taskRef && !data.checked_task.in_scope)));
   async function closeEditor() {
     if (command.busy || !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
-    if (command.unconfirmed) command.abandon();
-    else if (!command.reset()) return;
+    if (!session.reset() && !abandonCommand()) return;
     const closedTaskRef = editor ? editor.taskRef : opened;
     if (editor) drafts.current.delete(editor.taskRef);
     focusReturnTaskRef.current = closedTaskRef;
@@ -234,75 +519,200 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       focusReturnTaskRef.current = null;
     }
   }, [editor, opened, data, read.loading, refreshBlocked]);
+  // 单条报工与撤销确收（详情内嵌编辑器的结算流）：收起编辑器、用这次冻结提交的经办人记一次本机记忆（留空的没有可记的），
+  // 再按回执重读列表，已开详情随新读票重读；「保存并继续」的下一条等新详情读回后由 continueReady 核对再开。
+  // 记忆和写不进去的原因都在结果提示下方显示。文件导入由 FieldFiles 的写后读结算收口，不经这里。
   function done() {
-    const meta = command.meta;
-    if (command.phase !== 'done' || !command.reset()) return;
+    const meta = session.meta, intent = session.intent, receipt = session.result;
+    if (!session.reset()) return;
+    const hasHandler = Boolean(intent.input.declared_operator);
+    if (hasHandler) memory.confirmed(intent.input.declared_operator);
     if (editor) drafts.current.delete(editor.taskRef);
-    setNextDraft(meta && meta.continueAfter ? meta : null); setNotice('已保存，正在自动刷新最新报工。');
-    setEditor(null); setFiles(false); applyScope(current => ({ ...current, plan_ref: current.plan_ref || readPlan.current,
-      page: undefined, check_task_ref: opened || undefined, task_ref: undefined, operation_ref: undefined,
-      snapshot_ref: undefined })); setRevision(value => value + 1);
+    setNextDraft(meta && meta.continueAfter ? meta : null);
+    setEditor(null);
+    reloadAfterCommand(classifyCommandOutcome(intent, receipt, hasHandler));
+  }
+  React.useEffect(() => {
+    if (session.phase === 'done' && !files) done();
+  }, [session.phase, files]);
+  // 报工文件导入确收后的写后读：按回执丢掉旧读票重读现场记录（展开的工序带去核对），读回后 FieldFiles 关窗并交回导入提示。
+  function reloadAfterImport() {
+    reloadScope();
+    return read.reloadAndWait();
+  }
+  function deliverImport(notice, grants) {
+    setFeedback({ kind: 'fileImported', grants, hasHandler: false, notice });
   }
   function continueReady(task) {
     if (!nextDraft || command.busy) return;
     if (!task) {
       setNextDraft(null);
-      setNotice('已保存最新报工，但核对详情失败。请刷新现场记录或详情。');
+      setFeedback(current => current && current.kind === 'reportSaved'
+        ? { ...current, continuation: '已保存最新报工，但核对详情失败。请刷新现场记录或详情。' }
+        : current);
       return;
     }
     const reason = FieldDraftModel.continuation(nextDraft.previousContext, task, nextDraft);
-    setNextDraft(null); setNotice(reason || '已核对最新报工，已打开新的报工草稿。');
+    setNextDraft(null);
+    setFeedback(current => current && current.kind === 'reportSaved'
+      ? { ...current, continuation: reason || '已核对最新报工，已打开新的报工草稿。' }
+      : current);
     if (!reason) startEditor({ taskRef: task.task_ref, action: 'create' });
   }
   React.useEffect(() => {
-    if (checkedOutOfScope && !editor) setOpened(null);
+    if (checkedOutOfScope && !editor) {
+      setProgressDraft(null);
+      clearWorkspaceProgressRejections();
+      setOpened(null);
+    }
   }, [checkedOutOfScope, editor]);
   React.useEffect(() => {
     if (!nextDraft || read.loading) return;
     if (read.error) { setNextDraft(null); return; }
     if (data && !selectedTask) {
       setNextDraft(null);
-      setNotice('已保存最新报工；当前筛选范围已不含该工序，已结束连续报工。');
+      setFeedback(current => current && current.kind === 'reportSaved'
+        ? { ...current, continuation: '已保存最新报工；当前筛选范围已不含该工序，已结束连续报工。' }
+        : current);
     }
   }, [nextDraft, read.loading, read.error, data, selectedTask]);
   const effectiveScope = data ? data.scope : scope;
+  const plan = shownData && shownData.plan;
+  const isHistoricalPlan = Boolean(plan && plan.is_current_official === false);
   const filtered = !!(scope.query || scope.state && scope.state !== 'all' || scope.plan_finish_date_from || scope.plan_finish_date_to || scope.range_start || scope.batch_ids || scope.resource_ref);
   // 返回入口统一是 return_to 信封（值班台、现场实际甘特、报表 / 复盘带过来的），已由 WorkbenchNavigation.admit 准入。
   const returnTarget = initialContext.return_to;
-  const displayTaskRef = displayTask ? displayTask.task_ref : null;
-  const detailEntry = displayTaskRef ? drafts.current.get(displayTaskRef) : null;
+  const detailTaskRef = displayTask
+    ? displayTask.task_ref
+    : (opened && editor && editor.taskRef === opened && (read.loading || read.error) && !editorOutOfScope ? opened : null);
+  const detailEntry = detailTaskRef ? drafts.current.get(detailTaskRef) : null;
   const detailOutOfScope = Boolean(detailEntry && detailEntry.taskOutOfScope);
-  const detailReportRetired = Boolean(detailEntry && editor && editor.taskRef === displayTaskRef && editor.reportRef && detailEntry.retiredReports.has(editor.reportRef));
+  const detailReportRetired = Boolean(detailEntry && editor && editor.taskRef === detailTaskRef && editor.reportRef && detailEntry.retiredReports.has(editor.reportRef));
   const onDetailTaskStatus = React.useCallback(patch => {
-    if (displayTaskRef) updateTaskStatus(displayTaskRef, patch);
-  }, [displayTaskRef, updateTaskStatus]);
+    if (detailTaskRef) updateTaskStatus(detailTaskRef, patch);
+  }, [detailTaskRef, updateTaskStatus]);
+  const progressReplayDisabled = progressBusy || command.busy || read.loading;
+  async function executeProgress(entry, { replay = false } = {}) {
+    progressRunningRef.current = true;
+    setProgressBusy(true);
+    setFeedback(null);
+    clearWorkspaceProgressRejections();
+    setProgressPendingError(null);
+    const { action, operationRef, input, pauseRef } = entry.payload;
+    try {
+      if (action === 'finish_estimate') await api.finishEstimate(operationRef, input, entry.requestKey);
+      else if (action === 'register_pause') await api.registerPause(operationRef, input, entry.requestKey);
+      else await api.cancelPause(operationRef, pauseRef, entry.requestKey);
+      progressIntent.settle(null);
+      if (!aliveRef.current) return;
+      const hasHandler = Boolean(entry.meta.handler);
+      if (hasHandler) memory.confirmed(entry.meta.handler);
+      setProgressDraft(null);
+      reloadAfterCommand({ kind: 'progressCommitted', action, hasHandler }, { keepPage: true });
+    } catch (problem) {
+      progressIntent.settle(problem);
+      if (aliveRef.current) {
+        if (!problem.confirmedUncommitted) {
+          setProgressPendingError(problem);
+        } else {
+          const rejection = {
+            operationRef,
+            action,
+            ...(pauseRef !== undefined ? { pauseRef } : {}),
+            error: problem,
+          };
+          if (!replay || sameProgressAction(progressHostRef.current, rejection)) {
+            setProgressRejection(rejection);
+          } else {
+            setProgressReplayRejected({ label: entry.meta.label, error: problem });
+          }
+        }
+      }
+    } finally {
+      progressRunningRef.current = false;
+      if (aliveRef.current) setProgressBusy(false);
+    }
+  }
+  async function submitProgress(payload, meta) {
+    if (progressRunningRef.current || progressBusy || progressIntent.isUnconfirmed() || command.busy || !!editor || files || !!nextDraft || read.loading) return;
+    const entry = progressIntent.acquire(null, payload, meta);
+    await executeProgress(entry);
+  }
+  async function replayProgress() {
+    if (progressRunningRef.current || progressReplayDisabled || !progressIntent.isUnconfirmed()) return;
+    await executeProgress(progressIntent.frozen(), { replay: true });
+  }
+  function abandonProgress() {
+    if (progressRunningRef.current || progressBusy || !progressIntent.isUnconfirmed()) return;
+    progressIntent.abandon();
+    setProgressPendingError(null);
+    clearWorkspaceProgressRejections();
+    setProgressDraft(null);
+    reloadAfterCommand({ kind: 'abandoned' }, { keepPage: true });
+  }
+  const readState = read.loading ? 'loading' : read.error ? 'error' : nextDraft ? 'checking' : 'ready';
+  const statusMessage = statusText(feedback, readState);
+  const savedGrants = feedback && (feedback.kind === 'reportSaved' || feedback.kind === 'fileImported') ? feedback.grants : null;
+  const progress = {
+    busy: progressBusy,
+    locked: progressLocked,
+    draft: progressDraft,
+    rejectionFor(action) {
+      return sameProgressAction(progressRejection, action) ? progressRejection.error : null;
+    },
+    openDraft: openProgressDraft,
+    updateDraft: updateProgressDraft,
+    closeDraft: closeProgressDraft,
+    submit: submitProgress,
+    clearRejection: clearProgressRejection,
+    registerHost: registerProgressHost,
+    memory,
+  };
   return <section ref={workspaceRef} className="plana field-workspace" data-field-workspace aria-label="现场记录">
-    <div className="field-toolbar"><h2 className="wb-page-title">现场记录</h2><span className="field-note wb-page-context">{data ? data.plan ? data.plan.display_name : '暂无正式计划' : read.loading ? '正在读取计划' : '计划未读取'}</span><span className="field-space" />
+    <div className="field-toolbar"><h2 className="wb-page-title">现场记录</h2><span className="field-note wb-page-context">{shownData ? plan ? plan.display_name : '暂无正式计划' : read.loading ? '正在读取计划' : '计划未读取'}</span>
+      {isHistoricalPlan && <span className="field-note" data-field-plan-status="historical">{'历史版本' + (Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}</span>}
+      {!isHistoricalPlan && pinned && <span className="field-note" data-field-plan-status="pinned">{'固定版本' + (plan && Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}</span>}
+      <span className="field-space" />
+      {(pinned || isHistoricalPlan) && <Button icon="rotate-ccw" data-field-action="follow-latest" disabled={refreshBlocked || read.loading} onClick={returnToCurrentOfficial}>回到当前正式计划</Button>}
       {returnTarget && <Button icon="arrow-left" disabled={blocked} onClick={() => onNavigate(returnTarget.view, returnTarget.context)}>返回</Button>}
       <Button icon="refresh-cw" data-field-refresh="" aria-label="刷新现场记录" disabled={refreshBlocked || read.loading} onClick={refresh} />
-      <Button transfer="import" disabled={blocked || !data} onClick={() => setFiles(true)}>报工文件</Button>
+      <Button transfer="import" disabled={blocked || !data} onClick={() => runAfterProgressDraftGuard(() => { clearWorkspaceProgressRejections(); setFiles(true); })}>报工文件</Button>
     </div>
-    {(!editor || editorInactive) && !files && <Feedback command={command} onDone={done} />}
-    {notice && <p className="field-note field-save-status" role="status">{read.error ? '报工已保存，页面刷新失败。请刷新现场记录。' : read.loading ? notice : nextDraft ? '已保存，正在核对最新数据…' : notice === '已保存，正在自动刷新最新报工。' ? '已保存并刷新最新报工。' : notice}</p>}
-    <FieldFilters scope={effectiveScope} onChange={filter} disabled={blocked || read.loading} summary={data && data.summary} />
+    {(!editor || editorInactive) && !files && <Feedback command={command} />}
+    {progressPending && <div className="field-note" role="status" data-field-progress-pending>
+      <span>上次「{progressPending.meta.label}」提交结果尚未确认，请按上次提交重试核对。</span>
+      <ErrorBox error={progressPendingError} />
+      <Button icon="refresh-cw" className="btn primary" data-field-action="progress-replay" disabled={progressReplayDisabled} onClick={replayProgress}>重试核对上次结果</Button>
+      <Button icon="x" data-field-action="progress-abandon" disabled={progressBusy} onClick={abandonProgress}>放弃本次重试</Button>
+    </div>}
+    {!progressPending && progressReplayRejected && <div className="field-note" role="status" data-field-progress-replay-rejected>
+      <span>上次「{progressReplayRejected.label}」重试核对结果：服务端已明确拒绝，未写入。</span>
+      <ErrorBox error={progressReplayRejected.error} />
+    </div>}
+    {statusMessage && <p className="field-note field-save-status" role="status">{statusMessage}</p>}
+    {savedGrants && savedGrants.length > 0 && <p className="field-note" role="status">{'这次保存同时永久加入了设备授权：' + savedGrants.map(item => item.operator_id + ' 可操作 ' + item.machine_id).join('；') + '。'}</p>}
+    {feedback && feedback.hasHandler && memory.notice && <p className="field-note" role="status">{memory.notice}</p>}
+    <FieldFilters scope={viewScope} onChange={filter} disabled={blocked || read.loading} summary={shownData && shownData.summary} />
     <ErrorBox error={read.error} />
-    {editorOutOfScope && editor && !displayTask && <div className="field-note field-error" role="alert"><p>当前正在编辑的任务已不在当前筛选范围内，暂存编辑无法在当前列表继续。</p>
+    {editorOutOfScope && editor && !detailTaskRef && <div className="field-note field-error" role="alert"><p>当前正在编辑的任务已不在当前筛选范围内，暂存编辑无法在当前列表继续。</p>
       <Button onClick={closeEditor} disabled={command.busy}>取消暂存编辑</Button></div>}
-    {!editorOutOfScope && editor && !displayTask && <div className="field-note" role="status"><span>当前有暂存报工编辑。</span>
+    {!editorOutOfScope && editor && !detailTaskRef && <div className="field-note" role="status"><span>当前有暂存报工编辑。</span>
       <Button onClick={closeEditor} disabled={command.busy}>取消暂存编辑</Button></div>}
-    {/* 查看当前正式计划时，搜到的批次已整批完工结案、退出了本版：转去它最后排入的那版查看，在原报工上维护工时与备注。 */}
-    {data && data.closed_out_batches.length > 0 && <div className="field-note field-closed-out" role="note" aria-label="已结案批次">
-      {data.closed_out_batches.map(item => <p key={item.batch_id} data-field-closed-out={item.batch_id}>
+    {/* 查看当前正式计划时，搜到的批次已整批完工结案、退出了本版：转去它最后排入的那版查看，按工序类型在原报工上维护。 */}
+    {shownData && shownData.closed_out_batches.length > 0 && <div className="field-note field-closed-out" role="note" aria-label="已结案批次">
+      {shownData.closed_out_batches.map(item => <p key={item.batch_id} data-field-closed-out={item.batch_id}>
         <span>批次 {item.batch_id} 已结案，可查看最后排程 v{item.last_version}</span>
-        <Button icon="history" disabled={blocked || read.loading} onClick={() => filter({ plan_ref: item.last_plan_ref, batch_ids: [item.batch_id] })}>查看最后排程 v{item.last_version}</Button></p>)}</div>}
-    <FieldTable tasks={data ? data.tasks : []} loading={read.loading} loaded={!!data} filtered={filtered} onClear={() => filter({ plan_ref: effectiveScope.plan_ref })} error={read.error} onRetry={() => { if (!command.busy) { applyScope(current => ({ ...current, plan_ref: current.plan_ref || readPlan.current, page: opened ? undefined : current.page, check_task_ref: opened || undefined, task_ref: undefined, operation_ref: undefined, snapshot_ref: undefined })); setRevision(value => value + 1); } }} opened={opened} disabled={rowBlocked || read.loading} onOpen={openTask} />
-    <Pager page={data ? data.page : { number: scope.page || 1, size: scope.size }} sizes={[10, 20, 50, 100]} unit="道工序" label="现场" sizeLabel="现场每页数量" disabled={blocked || !data} busy={read.loading}
-      onPage={page => { setNotice(''); applyScope({ ...effectiveScope, check_task_ref: undefined, size: scope.size, page, snapshot_ref: snapshot }); setOpened(null); }}
-      onSize={size => { setNotice(''); applyScope({ ...effectiveScope, check_task_ref: undefined, size, page: 1, snapshot_ref: snapshot }); setOpened(null); }} />
-    {displayTask && <FieldDetail key={displayTask.task_ref} taskRef={displayTask.task_ref} scope={data ? data.scope : read.shown.data.scope} returnContext={pageContext} snapshot={snapshot} parentError={read.error} revision={revision} command={command} editor={editor}
+        <Button icon="history" disabled={refreshBlocked || read.loading} onClick={() => switchVersion({ plan_ref: item.last_plan_ref, batch_ids: [item.batch_id] })}>查看最后排程 v{item.last_version}</Button></p>)}</div>}
+    <FieldTable tasks={shownData ? shownData.tasks : []} loading={read.loading} loaded={!!shownData} filtered={filtered} onClear={() => filter(scope.plan_ref ? { plan_ref: scope.plan_ref } : {})} error={read.error} onRetry={refresh} opened={opened} disabled={rowBlocked || read.loading} canCollapseOpened={canCollapsePending} onOpen={openTask} />
+    <Pager page={shownData ? shownData.page : { number: scope.page || 1, size: scope.size }} sizes={[10, 20, 50, 100]} unit="道工序" label="现场" sizeLabel="现场每页数量" disabled={blocked || !data} busy={read.loading}
+      onPage={page => navigateScope({ ...viewScope, check_task_ref: undefined, size: scope.size, page, snapshot_ref: snapshot })}
+      onSize={size => navigateScope({ ...viewScope, check_task_ref: undefined, size, page: 1, snapshot_ref: snapshot })} />
+    {/* 详情的读票跟屏上列表同源：同一版本的刷新进行中沿用上一次读回的票，已开详情不断开；换版本、读取失败时随列表撤下。 */}
+    {detailTaskRef && <FieldDetail key={detailTaskRef} taskRef={detailTaskRef} scope={shownData ? shownData.scope : effectiveScope} returnContext={pageContext} snapshot={read.shown && read.shown.meta.snapshot_ref} parentError={read.error} command={command} editor={editor}
       retained={detailEntry ? detailEntry.retained : undefined} guardOwner={guardOwner} taskOutOfScope={detailOutOfScope} reportRetired={detailReportRetired} onTaskStatus={onDetailTaskStatus} onDraft={retainDraft} nextDraft={nextDraft} onContinueReady={continueReady} onRefresh={refresh}
-      onEdit={startEditor} onCloseEditor={closeEditor} onDone={done} onNavigate={onNavigate} />}
-    {files && <FieldFiles scope={effectiveScope} snapshot={snapshot} onRefreshSnapshot={refreshSnapshot} command={command} onClose={() => { if (command.phase === 'done') done(); else if (command.reset()) setFiles(false); }} onDone={done} />}
+      isCurrentOfficial={Boolean(plan && plan.is_current_official)} refreshing={read.loading} progress={progress}
+      onEdit={startEditor} onCloseEditor={closeEditor} onNavigate={onNavigate} />}
+    {files && <FieldFiles scope={effectiveScope} snapshot={snapshot} onRefreshSnapshot={refreshSnapshot} command={command} reload={reloadAfterImport} onImported={deliverImport} onClose={() => setFiles(false)} />}
   </section>;
 }
 export { FieldWorkspace };

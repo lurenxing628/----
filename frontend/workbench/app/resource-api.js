@@ -12,9 +12,9 @@ const fileKinds = new Set(['material', 'op_type', 'machine', 'operator', 'suppli
 // 只有增量导入和导出、没有批量删除的文件家族：关联资料与日历，各自的确认路径挂在哪个文件入口下。
 const importOnlyBase = { operator_machine: 'relation-files', work_calendar: 'calendar-files', operator_calendar: 'calendar-files' };
 const importOnlyKinds = new Set(Object.keys(importOnlyBase));
-// 个人日历的三个写入动作；意图里保持 kind=operator，保存后的刷新逻辑才认得出该读哪一页。
+// 个人日历的三个写入动作（单日保存、单日清除、按范围设置或清除）；意图里保持 kind=operator，保存后的刷新逻辑才认得出该读哪一页。
 const calendarActions = new Map([['calendar_upsert', 'upsert'], ['calendar_delete', 'delete'],
-  ['calendar_range_clear', 'range-clear']]);
+  ['calendar_range', 'range-confirm']]);
 // 资源家族的文件只有 CSV 与 XLSX 两种。
 const fileTypes = [T.types.csv, T.types.xlsx];
 // 资源家族沿用相对路径；拼成工作台绝对路径后再交给 transport。
@@ -51,6 +51,8 @@ function commandPath(namespace, kind, action, ref) {
   }
   if (kind === 'machine' && ['downtime_create', 'downtime_update', 'downtime_cancel'].includes(action) && ref !== null)
     return resource(kind, ref) + '/downtimes/' + action.slice(9);
+  if (kind === 'machine' && action === 'operator_permissions' && ref !== null)
+    return resource(kind, ref) + '/operator-permissions/confirm';
   if (kind === 'operator' && action === 'machine_permissions' && ref !== null)
     return resource(kind, ref) + '/machine-permissions/confirm';
   if (kind === 'operator' && calendarActions.has(action) && ref !== null)
@@ -89,8 +91,15 @@ function create(namespace) {
     },
     summary(signal) { return api.query('resources/summary', {}, signal); },
     calendarDefaults(signal) { return api.query('calendar/defaults', {}, signal); },
+    async machinePermissionChoices(ref, signal) {
+      return (await api.query(resource('operator', ref) + '/machine-permissions/choices', {}, signal)).data;
+    },
     async machinePermissionsPreview(ref, body, signal) {
       return (await api.preview(resource('operator', ref) + '/machine-permissions/preview', body, signal)).data;
+    },
+    operatorPermissions(ref, signal) { return api.query(resource('machine', ref) + '/operator-permissions', {}, signal); },
+    async operatorPermissionsPreview(ref, body, signal) {
+      return (await api.preview(resource('machine', ref) + '/operator-permissions/preview', body, signal)).data;
     },
     downtimes(ref, signal) { return api.query(resource('machine', ref) + '/downtimes', {}, signal); },
     command(kind, action, ref, body) { return api.execute(commandPath(namespace, kind, action, ref), body); },

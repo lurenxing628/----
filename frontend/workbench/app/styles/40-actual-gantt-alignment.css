@@ -16,3 +16,11 @@
 .fg-live .fg-detail-panel .fg-chain-step { flex-direction:column;align-items:stretch; }
 .fg-live .fg-detail-panel .fg-chain-node { width:100%;height:auto;min-height:70px; }
 .fg-live .fg-detail-panel .fg-chain-edge-label { min-width:0;white-space:normal;align-items:flex-start; }
+@media print {
+  body.aps-workbench .fg-live .wb-gantt-detail-layout { display:block; }
+  body.aps-workbench .fg-live .fg-board-inner { width:100% !important;height:auto !important; }
+  body.aps-workbench .fg-live .fg-virtual-row { position:relative !important;top:auto !important;width:100% !important;break-inside:avoid;page-break-inside:avoid; }
+  body.aps-workbench .fg-live :is(.fg-ticks,.fg-track) { width:calc(100% - var(--fg-label)) !important; }
+  body.aps-workbench .fg-live .fg-row-canvas { left:0 !important;width:100% !important; }
+  body.aps-workbench .fg-live .wb-gantt-graph-lines { width:calc(100% - var(--fg-label)) !important; }
+}
