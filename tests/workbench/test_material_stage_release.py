@@ -81,7 +81,11 @@ def test_missing_later_material_only_allows_earlier_stage_and_quantity_change_re
     case = run_case
     second = case.operation(seq=2)
     add_requirement(case, second, [])
-    data = PreflightService(case.conn).evaluate_input(case.settings(material_strategy="stage"), material_day=date.today().isoformat()).data
+    data = PreflightService(case.conn).evaluate_input(
+        case.settings(material_strategy="stage"),
+        material_day=date.today().isoformat(),
+        evaluated_at=datetime(2026, 9, 10, 12),
+    ).data
     assert [row["status"] for row in data["tasks"]] == ["eligible", "skipped"]
     prepared = prepare_run_input(case.conn, case.settings(material_strategy="stage"), case.projections())
     assert [op.id for op in prepared.algo_ops] == [case.op_id]
@@ -279,8 +283,8 @@ def test_real_quantity_change_and_partial_review_save_preserve_reviewed_row_stat
                 {
                     "removed_keys": [],
                     "rows": [
-                        {"row_key": None, "material_ref": steel_ref, "required_quantity": 3, "available_quantity": 3},
-                        {"row_key": None, "material_ref": alum_ref, "required_quantity": 3, "available_quantity": 3},
+                        {"row_key": None, "material_ref": steel_ref, "required_quantity": 3, "available_quantity": 3, "operation_ref": None},
+                        {"row_key": None, "material_ref": alum_ref, "required_quantity": 3, "available_quantity": 3, "operation_ref": None},
                     ],
                 }
             ),
@@ -303,6 +307,7 @@ def test_real_quantity_change_and_partial_review_save_preserve_reviewed_row_stat
                             "material_ref": steel_ref,
                             "required_quantity": 5,
                             "available_quantity": 5,
+                            "operation_ref": None,
                         }
                     ],
                 }

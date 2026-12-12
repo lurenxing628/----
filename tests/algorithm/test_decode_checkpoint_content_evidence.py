@@ -45,6 +45,7 @@ from tests._support.schedule_decode import (
     decode_in_session,
     production_decode,
     required_hours_by_op_id,
+    shared_process_ledger,
     unbounded_search_budget,
 )
 from tests._support.shared_schedule_archive import detached_report
@@ -137,10 +138,10 @@ def test_checkpoint_resumes_same_inputs_and_rejects_changed_type_or_prefix():
                 batches=owned["batches"],
                 required_hours_by_op_id=required_hours_by_op_id(owned["operations"], owned["batches"]),
                 seed_results=owned["seed_results"], downtime_map=owned["machine_downtimes"], resource_pool=DISABLED_RESOURCE_POOL,
-                outside_occupancies=(),
+                historical_occupancies=(),
                 graph_ready_context=owned["graph_ready_context"], start_dt=owned["start_dt"], end_date=NO_END_DATE,
-                readiness_gate_enabled=False, clock=perf_counter, started_at=begin, deadline=begin + 10,
-                configured_seconds=10).decode_session
+                readiness_gate_enabled=False,
+                ledger=shared_process_ledger("min_overdue", clock=perf_counter, started_at=begin, deadline=begin + 10)).decode_session
 
         session = new_session(scheduler)
         archive = session.archive
@@ -238,9 +239,9 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
     search.decode_session = open_shared_search(
         objective_name="min_overdue", scheduler=oracle_scheduler, operations=[], batches={},
         required_hours_by_op_id={}, seed_results=[], downtime_map={}, resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None,
-        outside_occupancies=(),
-        start_dt=BASE, end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0,
-        deadline=10.0, configured_seconds=10).decode_session
+        historical_occupancies=(),
+        start_dt=BASE, end_date=NO_END_DATE, readiness_gate_enabled=False,
+        ledger=shared_process_ledger("min_overdue", deadline=10.0)).decode_session
     search.budget = search.decode_session.budget
     search.limits = SimpleNamespace(max_decodes=100)
     search.report = {"objective_name": "min_overdue", "decodes": 0}
@@ -346,10 +347,10 @@ def test_ig_pending_contents_bound_memory_expire_scores_and_verify_full_decode(m
         owner = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=case["seed_results"],
-            outside_occupancies=(),
+            historical_occupancies=(),
             downtime_map=case["machine_downtimes"], resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=context,
-            start_dt=case["start_dt"], end_date=NO_END_DATE, readiness_gate_enabled=False, clock=clock,
-            started_at=started, deadline=started + 10, configured_seconds=10)
+            start_dt=case["start_dt"], end_date=NO_END_DATE, readiness_gate_enabled=False,
+            ledger=shared_process_ledger("min_overdue", clock=clock, started_at=started, deadline=started + 10))
         session = owner.decode_session
         metrics = enrich_graph_ready_v2_metrics(context["node_metrics_by_op_id"],
                                                 operations_by_id=session.operations_by_id,
@@ -511,10 +512,10 @@ def test_shared_preparation_reuses_seed_resource_hours_and_checkpoint_records():
         session = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=hours, seed_results=seeds, downtime_map={}, resource_pool=pool,
-            outside_occupancies=(),
+            historical_occupancies=(),
             graph_ready_context=case["graph_ready_context"], start_dt=case["start_dt"], end_date=NO_END_DATE,
-            readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0, deadline=100.0,
-            configured_seconds=100).decode_session
+            readiness_gate_enabled=False,
+            ledger=shared_process_ledger("min_overdue", deadline=100.0)).decode_session
         # The session takes the run input's standard hours as they are; no decode recomputes them.
         assert session.native_preparation.total_hours_by_op_id == hours
         changes = dict(objective_name="min_overdue", strategy=SortStrategy.FIFO, strategy_params=None,
@@ -624,7 +625,6 @@ def test_seed_resource_segments_belong_to_the_checkpoint_signature():
 
 def test_pool_content_belongs_to_the_checkpoint_signature(schema_conn):
     from core.services.scheduler import resource_pool_builder
-    from core.services.workbench.run.input_runtime import runtime_resource_inputs
     from core.services.workbench.run.preflight_facts import PreflightFacts
 
     conn = schema_conn
@@ -646,7 +646,7 @@ def test_pool_content_belongs_to_the_checkpoint_signature(schema_conn):
         with PreflightFacts.open(conn) as facts:
             return resource_pool_builder.build_resource_pool(
                 cfg=SimpleNamespace(auto_assign_enabled=True), algo_ops=case["operations"],
-                resource_facts=runtime_resource_inputs(facts).resources,
+                resource_facts=facts.capture.resource_facts(),
             )
 
     pool, rebuilt = build_pool(), build_pool()

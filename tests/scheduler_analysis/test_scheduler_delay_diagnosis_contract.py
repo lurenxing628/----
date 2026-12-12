@@ -95,11 +95,11 @@ def _seed_base(conn) -> None:
         11,
         [
             {"id": 110, "op_id": 10, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00", "lock_status": "unlocked"},
+             "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00"},
             {"id": 120, "op_id": 20, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-05-04T10:00:00", "end_time": "2026-05-04T11:00:00", "lock_status": "unlocked"},
+             "start_time": "2026-05-04T10:00:00", "end_time": "2026-05-04T11:00:00"},
             {"id": 140, "op_id": 40, "machine_id": "M2", "operator_id": "O2",
-             "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00", "lock_status": "unlocked"},
+             "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00"},
         ],
     )
 
@@ -149,11 +149,11 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
             11,
             [
                 {"id": 150, "op_id": 50, "machine_id": "M1", "operator_id": "O1",
-                 "start_time": "2026-05-04T12:00:00", "end_time": "2026-05-04T12:00:00", "lock_status": "unlocked"},
+                 "start_time": "2026-05-04T12:00:00", "end_time": "2026-05-04T12:00:00"},
                 {"id": 160, "op_id": 60, "machine_id": "M1", "operator_id": "O1",
-                 "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00", "lock_status": "unlocked"},
+                 "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00"},
                 {"id": 170, "op_id": 70, "machine_id": "M1", "operator_id": "O1",
-                 "start_time": "2026-05-04T15:30:00", "end_time": "2026-05-04T15:30:00", "lock_status": "unlocked"},
+                 "start_time": "2026-05-04T15:30:00", "end_time": "2026-05-04T15:30:00"},
             ],
         )
         conn.commit()

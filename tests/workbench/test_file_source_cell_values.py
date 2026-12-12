@@ -125,15 +125,16 @@ def test_percent_is_read_from_the_active_section(value, number_format, expected)
 
 
 def test_batch_import_preview_rejects_non_string_code_cells_with_200_instead_of_500(batch_client):
-    """累计时长 timedelta 与日期单元格填进批次号列时，导入预检签票正常序列化返回 200 行级拒绝，不把非字符串塞进 business_code。"""
+    """累计时长 timedelta 与日期单元格填进批次号列时，读文件时就按编号格错误拒收，导入预检签票正常序列化返回 200 行级拒绝，
+    不把非字符串塞进 business_code。"""
     book = openpyxl.Workbook()
     sheet = book.worksheets[0]
     sheet.append(list(FILE_HEADERS))
     for row_idx, (raw_val, fmt) in enumerate(((0.5, "[h]:mm"), (46023, "yyyy-mm-dd")), start=2):
         code_cell = sheet.cell(row_idx, 1, raw_val)
         code_cell.number_format = fmt
-        sheet.cell(row_idx, 2, "P1")
-        sheet.cell(row_idx, 3, 5)
+        sheet.cell(row_idx, 3, "P1")
+        sheet.cell(row_idx, 4, 5)
     payload = BytesIO()
     book.save(payload)
 
@@ -156,8 +157,8 @@ def test_batch_import_preview_rejects_non_string_code_cells_with_200_instead_of_
         (3, None, "rejected"),
     ]
     assert [row["errors"] for row in data["rows"]] == [
-        ["请将批次号和图号设为文本格式，保留前导零。"],
-        ["请将批次号和图号设为文本格式，保留前导零。"],
+        ["“批次号”不合法：编号请填文字或整数。"],
+        ["“批次号”不合法：编号请填文字或整数。"],
     ]
 
 
@@ -169,11 +170,11 @@ def test_batch_import_preview_keeps_out_of_bounds_date_serial_as_row_error_inste
     book = openpyxl.Workbook()
     sheet = book.worksheets[0]
     sheet.append(list(FILE_HEADERS))
-    sheet.append(["OVERFLOW-DATE-B1", "P1", 5, 20261124, "普通", "齐套", "", ""])
-    sheet.cell(2, 4).number_format = "yyyy-mm-dd"
-    sheet.append(["OVERFLOW-QTY-B2", "P1", 20261124, "2026-10-20", "普通", "齐套", "", ""])
-    sheet.cell(3, 3).number_format = "yyyy-mm-dd"
-    sheet.append(["VALID-AFTER-OVERFLOW", "P1", 3, "2026-10-20", "普通", "齐套", "", ""])
+    sheet.append(["OVERFLOW-DATE-B1", None, "P1", 5, 20261124, "普通", "齐套", "", ""])
+    sheet.cell(2, 5).number_format = "yyyy-mm-dd"
+    sheet.append(["OVERFLOW-QTY-B2", None, "P1", 20261124, "2026-10-20", "普通", "齐套", "", ""])
+    sheet.cell(3, 4).number_format = "yyyy-mm-dd"
+    sheet.append(["VALID-AFTER-OVERFLOW", None, "P1", 3, "2026-10-20", "普通", "齐套", "", ""])
     payload = BytesIO()
     book.save(payload)
 
@@ -208,14 +209,14 @@ def test_batch_import_preview_rejects_temporal_clock_and_datetime_with_time_in_d
     book = openpyxl.Workbook()
     sheet = book.worksheets[0]
     sheet.append(list(FILE_HEADERS))
-    sheet.append(["CLOCK-NOON-B1", "P1", 5, 46350.5, "普通", "齐套", "", ""])
-    sheet.cell(2, 4).number_format = '[=0]"-";h:mm'
-    sheet.append(["CLOCK-ZERO-B2", "P1", 5, 46350.0, "普通", "齐套", "", ""])
-    sheet.cell(3, 4).number_format = '[=0]"-";h:mm'
-    sheet.append(["DT-TIME-B3", "P1", 5, 46350.5, "普通", "齐套", "", ""])
-    sheet.cell(4, 4).number_format = "yyyy-mm-dd hh:mm"
-    sheet.append(["DATE-OK-B4", "P1", 5, 46350, "普通", "齐套", "", ""])
-    sheet.cell(5, 4).number_format = "yyyy-mm-dd"
+    sheet.append(["CLOCK-NOON-B1", None, "P1", 5, 46350.5, "普通", "齐套", "", ""])
+    sheet.cell(2, 5).number_format = '[=0]"-";h:mm'
+    sheet.append(["CLOCK-ZERO-B2", None, "P1", 5, 46350.0, "普通", "齐套", "", ""])
+    sheet.cell(3, 5).number_format = '[=0]"-";h:mm'
+    sheet.append(["DT-TIME-B3", None, "P1", 5, 46350.5, "普通", "齐套", "", ""])
+    sheet.cell(4, 5).number_format = "yyyy-mm-dd hh:mm"
+    sheet.append(["DATE-OK-B4", None, "P1", 5, 46350, "普通", "齐套", "", ""])
+    sheet.cell(5, 5).number_format = "yyyy-mm-dd"
     payload = BytesIO()
     book.save(payload)
 
@@ -374,7 +375,7 @@ def test_field_report_native_iso_cell_rejects_pre_epoch_serial():
                 xml = xml[:start] + '<c r="E2" t="d"><v>1899-12-31T08:00:00</v></c>' + xml[end:]
                 data = xml.encode("utf-8")
             zout.writestr(item, data)
-    [decoded] = decode_reports(out.getvalue())
+    [decoded] = decode_reports(out.getvalue(), parsed_times={})
     assert any(err["field"] == "actual_start" and "日期时间填得不对" in err["message"] for err in decoded["errors"])
 
 

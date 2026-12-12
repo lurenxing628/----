@@ -1,23 +1,53 @@
 """Decision differences preserve factual coverage and saved selection identities."""
 
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 import pytest
 
+from core.models.batch import parse_stored_due_date
+from core.services.workbench.facts.candidate_delivery import closed_out_delivery
 from core.services.workbench.facts.candidate_facts import GenerationFacts
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.facts.common_completed_delivery import common_completed_delivery_from_maps
+from core.services.workbench.facts.common_completed_delivery import (
+    common_completed_delivery_with_comparability,
+)
 from core.services.workbench.facts.decision_delivery import project_decision_delivery
-from core.services.workbench.facts.decision_metrics import delivery_coverage, metric_definitions
+from core.services.workbench.facts.decision_metrics import delivery_coverage, metric_definitions, metric_difference
 from core.services.workbench.facts.decision_read_models import span_bounds
+from core.services.workbench.facts.delivery_projection import delivery_pair_comparable
+from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
 from core.services.workbench.run.decision import operation_change_metrics_from_sql, read_run_decision
+from core.services.workbench.run.decision_session import decision_read
 from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
-from tests.workbench.run_candidate_support import compute
+from tests.workbench.run_candidate_support import compute, compute_two_objectives
 from tests.workbench.test_material_stage_release import add_requirement
+
+
+def test_saved_hours_differences_subtract_restored_microseconds():
+    """方案对比与历史对照共用的差值：总拖期 41.2 → 40.8 小时、设备班内已占 6.1 → 5.7 小时都按还原的整数微秒相减，
+    严格是 -0.4；资源占用比例按分子/分母工时经 Fraction 精确相减，同班表 6.1/8 → 5.7/8 严格是 -0.05，
+    2.4/6 → 4.8/6 严格是 0.4。"""
+    by_key = {row["key"]: row for row in metric_definitions()}
+    assert metric_difference(by_key["total_tardiness_hours"], {"value": 40.8}, {"value": 41.2}) == -0.4
+    assert metric_difference(by_key["machine_occupied_hours"], {"value": 5.7}, {"value": 6.1}) == -0.4
+    ratio_def = by_key["machine_utilization_ratio"]
+    step = metric_difference(
+        ratio_def,
+        {"value": 5.7 / 8.0, "numerator_hours": 5.7, "denominator_hours": 8.0},
+        {"value": 6.1 / 8.0, "numerator_hours": 6.1, "denominator_hours": 8.0},
+    )
+    assert step == -0.05 and repr(step) == "-0.05"
+    exact_6h = metric_difference(
+        ratio_def,
+        {"value": 4.8 / 6.0, "numerator_hours": 4.8, "denominator_hours": 6.0},
+        {"value": 2.4 / 6.0, "numerator_hours": 2.4, "denominator_hours": 6.0},
+    )
+    assert exact_6h == 0.4 and repr(exact_6h) == "0.4"
 
 
 def test_archive_builder_reuses_its_admission_scope_for_candidate_metrics(candidate_case, monkeypatch):
@@ -41,57 +71,129 @@ def test_archive_builder_reuses_its_admission_scope_for_candidate_metrics(candid
     assert all(scope is scopes[0] for scope in scopes)
 
 
-def test_unspecified_due_is_excluded_while_invalid_due_keeps_delivery_unknown():
-    facts = GenerationFacts.__new__(GenerationFacts)
-    facts.__dict__.update(
-        operations={"op-a": 1, "op-b": 2},
-        entity_refs={("batch", "B1"): "batch-a", ("batch", "B2"): "batch-b"},
-        tables={"BatchOperations": {1: {"id": 1, "batch_id": "B1"}, 2: {"id": 2, "batch_id": "B2"}},
-                "Batches": {"B1": {"batch_id": "B1", "part_no": "P1", "part_name": "零件A", "quantity": 1, "priority": "normal",
-                                   "due_date": "9999-12-31"},
-                            "B2": {"batch_id": "B2", "part_no": "P2", "part_name": "零件B", "quantity": 1, "priority": "normal",
-                                   "due_date": "2026-09-09"}}},
-    )
-    tasks = [{"row_ref": "row-a", "operation_ref": "op-a", "batch_ref": "batch-a", "start": "2026-09-10T08:00:00", "end": "2026-09-10T10:00:00"},
-             {"row_ref": "row-b", "operation_ref": "op-b", "batch_ref": "batch-b", "start": "2026-09-10T08:00:00", "end": "2026-09-10T10:00:00"}]
+def test_admitted_due_dates_and_closed_out_work_are_prepared_once_per_source(candidate_case, monkeypatch):
+    """同一份受理事实里，每个受理批头的交期只由受理事实解析一次：首版排产没有正式基准，受理时的原安排一侧和排队时
+    同次候选比较的空参照都是无基准交付，也走这份缓存。建读模型时结案完工分组在候选循环外只建一次，各候选卡共用。"""
+    from core.services.workbench.facts import candidate_facts, decision_read_model
+
+    parsed, closed_outs, shared = [], [], []
+
+    def counted_parse(module):
+        def parse(raw):
+            parsed.append(module)
+            return parse_stored_due_date(raw)
+
+        return parse
+
+    # 工作台服务层里凡是直接拿这个解析函数的模块都计数，绕开受理事实缓存另行解析的路径也逃不掉。
+    for name, module in tuple(sys.modules.items()):
+        if name.startswith("core.services.workbench.") and vars(module).get("parse_stored_due_date") is parse_stored_due_date:
+            monkeypatch.setattr(module, "parse_stored_due_date", counted_parse(name))
+    build_closed_out, project_delivery = decision_read_model.closed_out_delivery, decision_read_model.project_decision_delivery
+
+    def counted_closed_out(*args, **kwargs):
+        closed_outs.append(build_closed_out(*args, **kwargs))
+        return closed_outs[-1]
+
+    def candidate_delivery(*args, **kwargs):
+        shared.append(kwargs["closed_out"])
+        return project_delivery(*args, **kwargs)
+
+    monkeypatch.setattr(decision_read_model, "closed_out_delivery", counted_closed_out)
+    monkeypatch.setattr(decision_read_model, "project_decision_delivery", candidate_delivery)
+    case = candidate_case
+    _, refs = compute_two_objectives(case)
+    batch_codes = ("B1", "B2", "B3", "B4")
+    once = [candidate_facts.__name__] * len(batch_codes)
+    # 受理与计算各有一份受理事实，各把四个受理批头的交期解析一次；两张候选卡共用一份结案完工分组。
+    assert parsed == once * 2
+    assert len(closed_outs) == 1 and len(shared) == len(refs) == 2
+    assert all(item is closed_outs[0] for item in shared)
+    parsed.clear()
+    queued = case.accept(key="decision-unbased-due-once", settings=case.settings(*batch_codes))["run_ref"]
+    assert parsed == once
+    parsed.clear()
+    with decision_read(case.conn, queued, admitted_query=admit_decision_query()) as source:
+        delivery = source.missing_reference["delivery"]
+    assert [row["batch_ref"] for row in delivery] == source.batch_refs
+    assert all("no_admission_baseline" in row["issues"] for row in delivery)
+    assert parsed == once
+
+
+def test_unspecified_due_is_excluded_while_invalid_due_keeps_delivery_unknown(candidate_case):
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET due_date='9999-12-31' WHERE batch_id='B1'")
+    case.batch("B2", due_date="2026-09-09")
+    op_b2 = case.operation("B2")
+    case.conn.commit()
+    batch_refs = [case.ref("batch", "B1"), case.ref("batch", "B2")]
+
+    def capture_facts() -> GenerationFacts:
+        capture = ProductionFactsCapture(case.conn)
+        capture.bind_scope(resolve_active_scope(case.conn, batch_refs=batch_refs))
+        archive = capture.scoped_archive(batch_refs, baseline_version=None, busy_operation_refs=())
+        return GenerationFacts({"facts": archive, "execution": []})
+
+    facts = capture_facts()
+    op_a_ref, op_b_ref = facts.operation_refs[case.op_id], facts.operation_refs[op_b2]
+    tasks = [
+        {"row_ref": "row-a", "operation_ref": op_a_ref, "batch_ref": batch_refs[0],
+         "start": "2026-09-10T08:00:00", "end": "2026-09-10T10:00:00"},
+        {"row_ref": "row-b", "operation_ref": op_b_ref, "batch_ref": batch_refs[1],
+         "start": "2026-09-10T08:00:00", "end": "2026-09-10T10:00:00"},
+    ]
     intervals = {
         "row-a": (datetime(2026, 9, 10, 8), datetime(2026, 9, 10, 10)),
         "row-b": (datetime(2026, 9, 10, 8), datetime(2026, 9, 10, 10)),
     }
 
-    def evaluate():
-        return delivery_coverage(project_decision_delivery(facts, tasks, ["batch-a", "batch-b"], deferred_ids=frozenset(), intervals=intervals, actual_ids=frozenset()))
+    def project(target_facts):
+        return project_decision_delivery(
+            target_facts, tasks, batch_refs, deferred_refs=frozenset(), incomplete_batch_ids=frozenset(),
+            intervals=intervals, closed_out=closed_out_delivery(target_facts, frozenset()), actual_refs=frozenset(),
+        )
 
-    coverage, values = evaluate()
+    coverage, values = delivery_coverage(project(facts))
     assert coverage["state"] == "complete" and coverage["excluded_due_count"] == 1
     assert values["overdue_count"]["value"] == 1 and values["total_tardiness_hours"]["value"] == 10
-    facts.tables["Batches"]["B2"]["due_date"] = "9999-12-31"
-    _, values = evaluate()
+    case.conn.execute("UPDATE Batches SET due_date='9999-12-31' WHERE batch_id='B2'")
+    case.conn.commit()
+    facts = capture_facts()
+    items = project(facts)
+    _, values = delivery_coverage(items)
     assert values["total_tardiness_hours"]["state"] == "not_applicable"
     assert values["total_tardiness_hours"]["value"] is None
-    items = project_decision_delivery(facts, tasks, ["batch-a", "batch-b"], deferred_ids=frozenset(), intervals=intervals, actual_ids=frozenset())
     by_ref = {row["batch_ref"]: row for row in items}
-    pair = common_completed_delivery_from_maps(by_ref, by_ref)
+    pair = common_completed_delivery_with_comparability(
+        by_ref, by_ref, {ref: delivery_pair_comparable(row, row) for ref, row in by_ref.items()}
+    )
     common = pair["common_delivery"]
     assert common["before"]["excluded_due_count"] == common["after"]["excluded_due_count"] == 2
     assert common["delay_delta_hours"] is common["overdue_delta_count"] is None
-    # 共同排齐的批次全部未填交期：交付差值改成“不适用”，原因只在共同结果里产一次，不进交给批次接口的 common_delivery。
-    assert pair["delta_overrides"] == {"state": "not_applicable", "direction": "neutral", "reason": {
-        "code": "common_due_unspecified", "message": "两份安排都已排齐工序的批次均未填写交期。"}}
-    assert "delta_overrides" not in common
-    facts.tables["Batches"]["B2"]["due_date"] = None
-    coverage, values = evaluate()
+    # 共同排齐的批次全部未填交期：两条交付差值定型为“不适用”，公开摘要带同一原因。
+    unspecified = {"code": "common_due_unspecified", "message": "两份安排都已排齐工序的批次均未填写交期。"}
+    for delta in pair["metric_deltas"].values():
+        assert (delta["state"], delta["value"], delta["direction"], delta["reason"]) == (
+            "not_applicable", None, "neutral", unspecified)
+    assert common["state"] == "not_applicable" and common["reason"] == unspecified
+    # 含已清空交期的批次（排产受理只放行这一种无效交期）：差值的状态与方向照 metric_delta 原样，原因码 common_due_invalid。
+    case.conn.executemany("UPDATE Batches SET due_date=? WHERE batch_id=?", (("9999-12-31", "B1"), (None, "B2")))
+    case.conn.commit()
+    items = project(capture_facts())
+    coverage, values = delivery_coverage(items)
     assert coverage["invalid_due_count"] == coverage["unknown_due_count"] == 1
     assert values["total_tardiness_hours"]["value"] is None
-    items = project_decision_delivery(facts, tasks, ["batch-a", "batch-b"], deferred_ids=frozenset(), intervals=intervals, actual_ids=frozenset())
     by_ref = {row["batch_ref"]: row for row in items}
-    pair = common_completed_delivery_from_maps(by_ref, by_ref)
+    pair = common_completed_delivery_with_comparability(
+        by_ref, by_ref, {ref: delivery_pair_comparable(row, row) for ref, row in by_ref.items()}
+    )
     common = pair["common_delivery"]
     assert common["before"]["invalid_due_count"] == common["after"]["unknown_due_count"] == 1
     assert common["delay_delta_hours"] is common["overdue_delta_count"] is None
-    # 含交期格式有误的批次：只换原因，差值的状态与方向照 metric_delta 原样。
-    assert pair["delta_overrides"] == {"reason": {
-        "code": "common_due_invalid", "message": "两份安排都已排齐工序的批次里有交期格式有误的，无法比较交期。"}}
+    invalid = {"code": "common_due_invalid", "message": "两份安排都已排齐工序的批次里有未记录交期的，无法比较交期。"}
+    for delta in pair["metric_deltas"].values():
+        assert (delta["state"], delta["direction"], delta["reason"]) == ("unavailable", "neutral", invalid)
+    assert common["reason"] == invalid
 
 
 def test_point_operation_compares_and_drills_by_its_saved_instant(candidate_case):
@@ -260,7 +362,11 @@ def test_weighted_tardiness_coverage_excludes_closed_out_batches(candidate_case)
 
 def test_decision_export_skips_arranged_resources_when_resource_filter_absent(candidate_case, monkeypatch):
     from core.models.workbench_command import WorkbenchCommandRejected
-    from core.services.workbench.run.decision_queries import decision_export_items, normalize_filters
+    from core.services.workbench.run.decision_queries import (
+        admit_detail_filters,
+        decision_export_items,
+        normalize_filters,
+    )
 
     case = candidate_case
     run_ref, refs = compute(case)
@@ -279,12 +385,13 @@ def test_decision_export_skips_arranged_resources_when_resource_filter_absent(ca
             return original(view, kinds)
 
         monkeypatch.setattr(source, "arranged_resources", tracked)
-        items, resource = decision_export_items(source, "operations", normalize_filters("operations"))
-        assert len(items) == 1 and resource is None
+        admitted = admit_detail_filters(source, "operations", normalize_filters("operations"))
+        items = decision_export_items(source, admitted)
+        assert len(items) == 1 and admitted.resource is None
         assert called == []
 
         with pytest.raises(WorkbenchCommandRejected) as exc_info:
-            decision_export_items(
+            admit_detail_filters(
                 source,
                 "operations",
                 normalize_filters("operations", resource_ref="0" * 48),

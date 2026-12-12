@@ -9,22 +9,21 @@ from tests._support.gantt_current_js import run_current_js
 from tests.workbench.dashboard_support import api
 from tests.workbench.dashboard_support import dashboard_case as dashboard_case  # noqa: F401
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_decision_support import FIRST_READ
 from tests.workbench.test_run_decision_resource_api import WINDOW, reassigned_run
-from tests.workbench.trial_support import change, create, read_draft, read_scenario, service
+from tests.workbench.trial_support import changed, create, read_draft, service, written_scenario
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 
 
 def trial_contract_and_capacity_panel(data):
     run_current_js(r"""
 const w = h.runtime;
-const TrialViewState = h.module('TrialViewState.js'),
-  TrialResults = h.module('TrialResults.jsx'), WorkbenchTerms = h.module('WorkbenchTerms.js'),
+const TrialResults = h.module('TrialResults.jsx'), WorkbenchTerms = h.module('WorkbenchTerms.js'),
   TrialControls = h.module('TrialControls.jsx');
 const data = sourceData;
 w.history = {state:null};
-const defaultView = TrialViewState.defaults(data);
 h.setStub('TrialViewState.js', {
-  useView: () => ({value:{...defaultView, result_tab:'capacity'}, error:null, pending:false, change:() => true, reload() {}, reset() {}}),
+  useView: () => ({value:{result_tab:'capacity'}, error:null, pending:false, change:() => true, reload() {}, reset() {}}),
 });
 const display = structuredClone(data);
 if (display.capacity.resources.length) {
@@ -55,7 +54,7 @@ def test_old_candidate_comparison_fixed_cohort_and_archived_capacity(candidate_c
     _, candidates = reassigned_run(case, monkeypatch=monkeypatch)
     rows = []
     for candidate in (candidates[0], candidates[-1]):
-        data, *_ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidate, **WINDOW))
+        data, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidate, **WINDOW), **FIRST_READ)
         common = data["resource_common"]
         assert common["source"] == "archived_resource_calendar"
         assert common["cohort_basis"] == "all_saved_candidates_and_admission_official"
@@ -133,7 +132,7 @@ return (async () => {
     case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json='[]'")
     case.conn.execute("UPDATE Machines SET name='Current renamed machine'")
     case.conn.commit()
-    reread, *_ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidates[0], **WINDOW))
+    reread, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidates[0], **WINDOW), **FIRST_READ)
     assert reread["resources"] == rows[0]["resources"]
     assert reread["resource_common"] == rows[0]["resource_common"]
 
@@ -162,17 +161,16 @@ def test_trial_new_permanent_resource_ref_stays_unknown_in_original_archive(tria
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O4','M4')")
     case.conn.commit()
     refreshed = read_draft(case.conn, draft["draft_ref"])
-    changed = change(case, refreshed, machine="M4", operator="O4")["data"]
+    moved = changed(case, refreshed, machine="M4", operator="O4")
     for kind, key in (("machine", "M4"), ("operator", "O4")):
-        resource = next(row for row in changed["capacity"]["resources"] if row["resource_ref"] == case.ref(kind, key))
+        resource = next(row for row in moved["capacity"]["resources"] if row["resource_ref"] == case.ref(kind, key))
         assert resource["window_metrics"]["available_hours"] is None
         assert resource["window_metrics"]["occupied_hours"] is None
         assert resource["window_metrics"]["span_occupied_hours"] == 3
         assert resource["window_metrics"]["issues"][0]["code"] == "resource_missing"
-    assert {item["code"] for item in changed["validation"]["issues"]} == {"trial_facts_changed"}
-    saved = service(case.conn).save(draft["draft_ref"], {"name": "New live assignment"},
-                                   changed["write_context"]["write_token"], "legacy-resource-save-01")["data"]
-    assert read_scenario(case.conn, saved["scenario_ref"])["capacity"] == saved["capacity"]
+    assert moved["validation"]["issues"] == []
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": "New live assignment"},
+                                   moved["write_context"]["write_token"], "legacy-resource-save-01"))
     trial_contract_and_capacity_panel(saved)
 
 

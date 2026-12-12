@@ -16,6 +16,7 @@ from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.plan_transport_support import run_probe
 from tests.workbench.point_downstream_support import ACTUAL, FIELD, adopted, app_for, read, read_body, report
+from tests.workbench.run_decision_support import FIRST_READ
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 
 
@@ -28,9 +29,9 @@ def test_real_point_report_http_retains_intervals_unknowns_and_readback(trial_ca
     assert identity['plan']['plan_ref'] in {row['plan_ref'] for row in catalog}
     scope_reads, require_scope = [], candidate_archive.require_candidate_scope
 
-    def scope_once(run, candidate, *args, **kwargs):
+    def scope_once(candidate, *args, **kwargs):
         scope_reads.append(candidate['candidate_ref'])
-        return require_scope(run, candidate, *args, **kwargs)
+        return require_scope(candidate, *args, **kwargs)
 
     with monkeypatch.context() as point_read:
         point_read.setattr(candidate_archive, 'require_candidate_scope', scope_once)
@@ -123,7 +124,9 @@ def test_candidate_comparison_keeps_original_adopted_point_after_hours_change(tr
     result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted['run_ref'], admit_claim=nullcontext(True))
     assert result['state'] == 'complete', result
     ref = result['candidates'][0]['candidate_ref']
-    data, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(RunCandidateBaselineScope(ref), bind_snapshot=lambda scope, state: state)
+    data, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
+        RunCandidateBaselineScope(ref), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     row, = data['comparisons']
     previous = row['baseline_segment']
     assert previous['event_kind'] == 'point'
@@ -148,7 +151,7 @@ def test_candidate_comparison_keeps_original_adopted_point_after_hours_change(tr
     assert item['change_kinds'] == ['moved']
     assert item['machine_changed'] is item['operator_changed'] is item['supplier_changed'] is False
     assert details['summary']['operation_changes']['machine_change_count']['value'] == 0
-    analysis, _ = read_candidate_analysis(case.conn, ref, bind_snapshot=lambda scope, state: state)
+    analysis, _ = read_candidate_analysis(case.conn, ref, **FIRST_READ)
     assert analysis['operations']['changed_operation_refs'] == [row['operation_ref']]
     assert analysis['metrics']['changed_operation_count']['value'] == 1
     assert analysis['before_metrics']['overdue_count']['unknown_count'] == 0
@@ -168,7 +171,7 @@ def test_held_adopted_point_carries_its_witness_into_runtime_seeds(trial_case):
     window = {'start': point.isoformat(),
               'end': (point + timedelta(hours=1)).isoformat()}
     result = compute_run(case.conn, case.settings(hold_window=window), case.projections())
-    schedule_input: Any = result.schedule_input
+    schedule_input: Any = result.candidate_inputs[result.candidate_comparison.selection.selected_candidate_key]
     assert schedule_input.seeds.frozen_op_ids == {case.op_id}
     seed, = [row for row in schedule_input.seeds.seed_results if row['op_id'] == case.op_id]
     assert seed['seed_source'] == 'freeze_window' and seed['start_time'] == seed['end_time'] == point

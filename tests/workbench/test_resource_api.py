@@ -1,5 +1,6 @@
 """Real Flask resource creation, update, stale-context rejection, replay and deletion."""
 
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -9,9 +10,11 @@ import pytest
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.services.workbench.facts.table_columns import sql_order
+from core.services.workbench.resource.metrics import _BASIS
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from core.shared.local_datetime import datetime_to_us
 from core.shared.strict_json import canonical_json
+from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_resource_metrics_repo import WorkbenchResourceMetricsRepository
 from data.repositories.workbench_resource_query_repo import WorkbenchResourceQueryRepository
 from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
@@ -71,6 +74,8 @@ _CREATED_ROWS = {
 @pytest.mark.parametrize('kind', ['op_type', 'machine', 'operator', 'supplier', 'machine_group', 'shift_profile'])
 def test_update_delete_and_replay_are_real_for_each_kind(app_client, db_path, kind):
     fields = {"default_days": 3} if kind == "supplier" else {}
+    if kind == "supplier":
+        _create(app_client, "supplier", "KEEP", fields={"default_days": 2})
     if kind == "shift_profile":
         fields = {"anchor_date": "2026-09-09", "cycle_days": 1,
                   "pattern": [{"day_offset": 0, "is_rest": False,
@@ -96,18 +101,18 @@ def test_update_delete_and_replay_are_real_for_each_kind(app_client, db_path, ki
     assert "已失效" in malformed.get_json()["error"]["message"]
 
 
-def test_operator_calendar_month_offers_single_day_actions_and_range_preview_offers_range_clear(app_client):
-    # 范围清除只认范围预检签发的令牌：月读不再声称有这项能力。
+def test_operator_calendar_month_offers_single_day_actions_and_range_preview_offers_range_action(app_client):
+    # 范围设置与清除只认范围预检签发的令牌：月读不声称有这项能力。
     ref, _ = _create(app_client, "operator", "CAL-OP")
     month = app_client.get(BASE + "operator/" + ref + "/calendar/month", query_string={"year": 2026, "month": 10})
     assert month.status_code == 200, month.get_json()
     assert month.get_json()["data"]["write_context"]["capabilities"] == {
         "operator.calendar_delete": True, "operator.calendar_upsert": True}
-    preview = app_client.post(BASE + "operator/" + ref + "/calendar/range-preview",
-                              json={"input": {"start_date": "2026-10-01", "end_date": "2026-10-07"}})
+    preview = app_client.post(BASE + "operator/" + ref + "/calendar/range-preview", json={"input": {
+        "start_date": "2026-10-01", "end_date": "2026-10-07", "scope": "all", "operation": "delete"}})
     assert preview.status_code == 200, preview.get_json()
     context = preview.get_json()["data"]["write_context"]
-    assert context["capabilities"] == {"operator.calendar_range_clear": True} and context["write_token"]
+    assert context["capabilities"] == {"operator.calendar_range": True} and context["write_token"]
 
 
 def test_supplier_default_days_writes_admit_the_external_days_range(app_client):
@@ -224,7 +229,6 @@ def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_stat
     conn.commit()
     group, shift = create_catalog(conn, "machine_group"), create_catalog(conn, "shift_profile")
     op_type = identity_for(conn, "op_type")
-    assert op_type is not None
     for code in ("M1", "M2"):
         run_resource(conn, "machine", "update", {"relationships": {"group_ref": group.ref}}, code=code)
     for code in ("O1", "O2"):
@@ -324,7 +328,6 @@ def test_resource_import_captures_one_batch_and_applies_without_current_row_rere
     from collections import Counter
 
     from core.services.workbench.resource.files import WorkbenchResourceFileService
-    from data.repositories.workbench_resource_file_repo import WorkbenchResourceFileRepository
     from tests.workbench.resource_file_support import confirm, file_bytes
 
     conn = resource_conn
@@ -337,31 +340,75 @@ def test_resource_import_captures_one_batch_and_applies_without_current_row_rere
     category = 'internal' if kind == 'op_type' else None
     preview = service.preview_import(content, file_format='csv', mode='upsert', category=category)
     assert preview.as_dict()['summary']['rejected'] == 0, preview.as_dict()
-    fact_reads, reference_reads = [], []
+    fact_reads, count_reads = [], []
     original_facts = WorkbenchResourceMetricsRepository.facts
-    original_references = WorkbenchResourceFileRepository.references_many
+    original_counts = WorkbenchResourceTableRepository.assigned_counts
 
     def captured(repo, names):
         fact_reads.extend(names)
         return original_facts(repo, names)
 
-    def references(repo, selected_kind, codes):
-        reference_reads.append((selected_kind, tuple(codes)))
-        return original_references(repo, selected_kind, codes)
+    def counts(repo, selected_kind, codes, **kwargs):
+        count_reads.append((selected_kind, tuple(codes)))
+        return original_counts(repo, selected_kind, codes, **kwargs)
 
     monkeypatch.setattr(WorkbenchResourceMetricsRepository, 'facts', captured)
-    monkeypatch.setattr(WorkbenchResourceFileRepository, 'references_many', references)
+    monkeypatch.setattr(WorkbenchResourceTableRepository, 'assigned_counts', counts)
     result = confirm(conn, kind, preview)
     assert result['result'] == 'committed'
-    assert reference_reads == [(kind, tuple(sorted([code, other])))]
+    # 确认时整批已有资源的引用计数一次取完，不逐条重读。
+    assert count_reads == [(kind, tuple(sorted([code, other])))]
     assert all(amount == 1 for amount in Counter(fact_reads).values())
     rows = {row[key]: row['name'] for row in conn.execute('SELECT * FROM ' + table)}
     assert (rows[code], rows[other]) == ('prepared-first', 'prepared-second')
 
 
+def test_resource_import_ticket_binds_reference_counts_not_referencing_row_contents(resource_conn):
+    """导入预检的写票只绑引用条数：引用这台设备的停机记录改了备注，旧预检照常写入；停机记录多了一条，旧预检作废。"""
+    from core.services.workbench.resource.files import WorkbenchResourceFileService
+    from tests.workbench.resource_file_support import confirm, file_bytes
+
+    conn = resource_conn
+
+    def add_downtime(day):
+        start, end = datetime(2026, 10, day, 8), datetime(2026, 10, day, 10)
+        return conn.execute(
+            "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code)"
+            " VALUES ('M1', ?, ?, ?, ?, 'maintenance')",
+            (start.isoformat(), end.isoformat(), datetime_to_us(start), datetime_to_us(end)),
+        ).lastrowid
+
+    downtime = add_downtime(1)
+    conn.commit()
+    service = WorkbenchResourceFileService(conn, 'machine')
+
+    def preview(label):
+        prepared = service.preview_import(file_bytes([('M1', label)], headers=('编号', '名称')),
+                                          file_format='csv', mode='upsert', category=None)
+        assert prepared.as_dict()['summary']['rejected'] == 0, prepared.as_dict()
+        return prepared
+
+    first = preview('renamed-once')
+    count = first.as_dict()['rows'][0]['reference_count']
+    conn.execute("UPDATE MachineDowntimes SET reason_detail = '更换刀具' WHERE id = ?", (downtime,))
+    conn.commit()
+    assert confirm(conn, 'machine', first)['result'] == 'committed'
+
+    second = preview('renamed-twice')
+    assert second.as_dict()['rows'][0]['reference_count'] == count
+    add_downtime(2)
+    conn.commit()
+    with pytest.raises(WorkbenchCommandRejected) as stale:
+        confirm(conn, 'machine', second)
+    assert stale.value.code == 'stale_write'
+    assert conn.execute("SELECT name FROM Machines WHERE machine_id = 'M1'").fetchone()[0] == 'renamed-once'
+
+
 @pytest.mark.parametrize('kind,special', [('operator', 'leave'), ('supplier', 'pending_review')])
 def test_reasoned_status_changes_preserve_explicit_reason_then_become_unchanged(app_client, kind, special):
     fields = {'default_days': 2.5} if kind == 'supplier' else {}
+    if kind == 'supplier':
+        _create(app_client, 'supplier', 'KEEP', fields={'default_days': 2})
     ref, _body = _create(app_client, kind, 'REASONED', fields=fields)
     response = _command(app_client, kind, ref, 'update', {'fields': {'status': special}}, key='resource-reason-special-' + kind)
     assert response.status_code == 200, response.get_json()
@@ -376,7 +423,7 @@ def test_reasoned_status_changes_preserve_explicit_reason_then_become_unchanged(
 
 def test_resource_bulk_delete_prepares_one_current_set_and_keeps_rejected_selection_rows(resource_conn):
     from core.services.workbench.resource.bulk import WorkbenchResourceBulkService
-    from tests.workbench.resource_file_support import confirm, ref
+    from tests.workbench.resource_file_support import confirm
 
     conn = resource_conn
     for code in ('DELETE-ONE', 'DELETE-TWO'):
@@ -386,7 +433,7 @@ def test_resource_bulk_delete_prepares_one_current_set_and_keeps_rejected_select
     with service.reader.read_snapshot():
         rejected = service.preview_delete(['f' * 48], scope=ResourcePageRequest(kind='machine')).as_dict()
     assert rejected['summary']['rejected'] == 1 and rejected['rows'][0]['entity_ref'] == 'f' * 48
-    refs = [ref(conn, 'machine', code) for code in ('DELETE-ONE', 'DELETE-TWO')]
+    refs = [identity_for(conn, 'machine', code).ref for code in ('DELETE-ONE', 'DELETE-TWO')]
     with service.reader.read_snapshot():
         preview = service.preview_delete(refs, scope=ResourcePageRequest(kind='machine'))
     assert preview.as_dict()['summary']['rejected'] == 0
@@ -541,7 +588,6 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
     insert_row(conn, table, {key: code, "name": code})
     conn.commit()
     target = identity_for(conn, kind, code)
-    assert target is not None
 
     op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs LIMIT 1").fetchone()[0]
     task_row = conn.execute(
@@ -587,6 +633,7 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
                 "previous_revision_ref": None,
                 "action": "create",
                 "values": report_values,
+                "temporary_cover": False,
                 "reason": "initial",
                 "local_operator": "admin",
                 "declared_operator": "admin",
@@ -605,7 +652,7 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
     revision_sql_queries = []
 
     def trace_sql(sql):
-        if "FROM WorkbenchProductionReports" in sql:
+        if re.search(r"\bWorkbenchProductionReports\b", sql):
             report_sql_queries.append(sql)
         if "WorkbenchProductionReportRevisions" in sql:
             revision_sql_queries.append(sql)
@@ -646,7 +693,7 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
     assert preview_after_void["summary"]["rejected"] == 0
     deleted = run_resource(conn, kind, "delete", {}, code=code)
     assert deleted["result"] == "committed"
-    assert identity_for(conn, kind, code) is None
+    assert code not in WorkbenchIdentityRepository(conn).active_map(kind, [code])
 
 
 def test_unexpected_table_read_failure_logs_the_request_ref_shown_to_the_user(app_client, monkeypatch, caplog):
@@ -736,7 +783,6 @@ def test_plain_non_op_type_pages_push_down_scalar_counts_without_facts_or_toolba
     group_a = create_catalog(conn, "machine_group")
     run_resource(conn, "machine_group", "create", {"business_code": "G2", "label": "G2", "fields": {}})
     group_b = identity_for(conn, "machine_group", "G2")
-    assert group_b is not None
     insert_row(conn, "Machines", {"machine_id": "M-ACT", "name": "active lathe", "status": "active", "category": "turning"})
     insert_row(conn, "Machines", {"machine_id": "M-MAINT", "name": "maint lathe", "status": "maintain", "category": "turning"})
     insert_row(conn, "Machines", {"machine_id": "M-IDLE", "name": "idle mill", "status": "inactive", "category": "milling"})
@@ -952,3 +998,100 @@ def test_column_filtered_operator_page_and_multi_skill_machine_metrics_stay_boun
     om_queries = [sql for sql in traced_sql if "OperatorMachine" in sql]
     assert om_queries and all("WHERE" in sql.upper() for sql in om_queries), om_queries
 
+
+def test_resource_table_facets_match_table_empty_labels_for_operator_shift_and_op_type_merge_mode(app_client):
+    """A16：未配班次人员列筛选分面与主表统一为「跟随全局工作日历」，未配默认周期规则的外协工种统一为「未填写」，按显示词搜索即命中。"""
+    _create_rows(app_client, "operator", [("OP-GLOBAL-SHIFT", {"status": "active"})])
+    shift_facets = app_client.post(
+        BASE + "operator/facets",
+        json={"scope": {"query": "OP-GLOBAL-SHIFT"}, "column": "shift_profile_ref", "query": "跟随全局工作日历"},
+    )
+    assert shift_facets.status_code == 200, shift_facets.get_data(as_text=True)
+    shift_options = shift_facets.get_json()["data"]["options"]
+    assert [(opt["label"], opt["count"]) for opt in shift_options] == [("跟随全局工作日历", 1)]
+    shift_key = shift_options[0]["key"]
+    assert shift_key == canonical_json({"type": "relations", "value": []})
+    shift_filtered = app_client.post(
+        BASE + "operator/query",
+        json={"query": "OP-GLOBAL-SHIFT", "column_filters": {"shift_profile_ref": {"mode": "include", "values": [shift_key]}}},
+    )
+    assert shift_filtered.status_code == 200
+    assert [row["business_code"] for row in shift_filtered.get_json()["data"]["entities"]] == ["OP-GLOBAL-SHIFT"]
+
+    _create_rows(app_client, "op_type", [("OT-EXT-NOMODE", {"category": "external"})])
+    mode_facets = app_client.post(
+        BASE + "op_type/facets",
+        json={"scope": {"query": "OT-EXT-NOMODE", "category": "external"}, "column": "default_merge_mode", "query": "未填写"},
+    )
+    assert mode_facets.status_code == 200, mode_facets.get_data(as_text=True)
+    mode_options = mode_facets.get_json()["data"]["options"]
+    assert [(opt["label"], opt["count"]) for opt in mode_options] == [("未填写", 1)]
+    mode_key = mode_options[0]["key"]
+    assert mode_key == canonical_json({"type": "text", "value": None})
+    mode_filtered = app_client.post(
+        BASE + "op_type/query",
+        json={
+            "query": "OT-EXT-NOMODE",
+            "category": "external",
+            "column_filters": {"default_merge_mode": {"mode": "include", "values": [mode_key]}},
+        },
+    )
+    assert mode_filtered.status_code == 200
+    assert [row["business_code"] for row in mode_filtered.get_json()["data"]["entities"]] == ["OT-EXT-NOMODE"]
+
+    # 跨语言对账：后端 workbench_terms 与前端 resource-contract.js 共享同一套空关系/默认班次/表单空值文案。
+    import json
+    from pathlib import Path
+
+    from core.models.workbench_terms import (
+        DEFAULT_SHIFT_PROFILE_LABEL,
+        EMPTY_FIELD_LABEL,
+        EMPTY_RELATION_LABEL,
+    )
+    from tests._support.node_runtime_support import run_node
+
+    fe_result = run_node(
+        ["-"],
+        input="""
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const vm = require('node:vm');
+        const { compile } = require('./scripts/workbench/compile.cjs');
+        const appDir = path.join(process.cwd(), 'frontend/workbench/app');
+        const readSrc = name => ({ path: name, code: fs.readFileSync(path.join(appDir, name), 'utf8') });
+        const ctx = vm.createContext({
+          console, Object, Array, String, Number, Boolean, Date, JSON, RegExp, Error, Set, Map,
+          __wbStubs: { 'WorkbenchTerms.js': { op_type_categories: {}, merge_modes: {} } },
+        });
+        const compiled = compile({ sources: ['shared/contract/kit.js', 'resource-contract.js'].map(readSrc), check_combined: false });
+        for (const out of compiled.outputs) vm.runInContext(out.code, ctx, { filename: out.path });
+        const C = ctx.__wbRuntime.getModule('resource-contract.js');
+        console.log(JSON.stringify({
+          shiftLabel: C.emptyRelationLabel('shift_profile_ref'),
+          otherLabel: C.emptyRelationLabel('group_ref'),
+          emptyMode: C.fieldValue('op_type', 'default_merge_mode', null),
+        }));
+        """,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+    assert json.loads(fe_result.stdout) == {
+        "shiftLabel": DEFAULT_SHIFT_PROFILE_LABEL,
+        "otherLabel": EMPTY_RELATION_LABEL,
+        "emptyMode": EMPTY_FIELD_LABEL,
+    }
+
+
+def test_resource_metric_basis_only_explains_counts_the_metrics_return(resource_conn):
+    """统计卡口径说明按计数键登记：每类统计只带自己实际返回、且需要说明的计数键（页面按计数键取说明）。"""
+    bases = {}
+    for kind in ("op_type", "machine", "operator", "supplier"):
+        reader = WorkbenchResourceQueryService(resource_conn, kind)
+        with reader.read_snapshot() as scope:
+            _, page = scope.page(ResourcePageRequest(kind, size=1))
+        metrics = page["metrics"]
+        assert set(metrics["basis"]) == set(metrics["counts"]) & set(_BASIS), kind
+        bases[kind] = metrics["basis"]
+    assert set(bases["op_type"]) == {"linked_machines", "available_operators", "without_machines", "available_suppliers"}
+    assert set(bases["machine"]) == {"groups"}
+    assert set(bases["operator"]) == {"skills"}
+    assert bases["supplier"] == {}

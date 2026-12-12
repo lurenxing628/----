@@ -223,7 +223,7 @@ def test_parts_keep_switches_and_can_be_recovered_without_password_manifest(tmp_
 def test_mismatched_v50_volumes_and_missing_marker_are_rejected_without_residue(tmp_path, monkeypatch):
     tools = _prepare_delivery_tools_and_packaging(tmp_path, monkeypatch)
 
-    # 1) payload 为当前 v51，而分卷由旧版 v50 schema.sql 打包而成 -> 必须拒绝且零残留。
+    # 1) payload 带当前 schema.sql，而分卷由旧版（SchemaVersion=50）schema.sql 打包而成 -> 必须拒绝且零残留。
     payload = fixture_payload(tmp_path / "current")
     stale_stage = tmp_path / "stale"
     stale_payload = fixture_payload(stale_stage)
@@ -240,7 +240,7 @@ def test_mismatched_v50_volumes_and_missing_marker_are_rejected_without_residue(
     assert not output_stale.exists()
     assert list(tmp_path.glob("aps_portable_delivery_*")) == []
 
-    # 2) payload 为 v51，分卷内单个文件内容与 payload 不一致 -> 必须拒绝且零残留。
+    # 2) payload 带当前 schema.sql，分卷内单个文件内容与 payload 不一致 -> 必须拒绝且零残留。
     drifted_stage = tmp_path / "drifted"
     drifted_payload = fixture_payload(drifted_stage)
     (drifted_payload / "aps-launcher.ps1").write_bytes(b"drifted launcher script")

@@ -19,6 +19,17 @@ class _StubCalendarService:
     def add_effective_hours(self, start: datetime, hours: float, priority=None, operator_id: Optional[str] = None) -> datetime:
         return start + timedelta(hours=float(hours))  # round the clock at efficiency 1.0
 
+    def advance_effective_hours(
+        self, start: datetime, hours: float, *, priority=None, operator_id: Optional[str] = None, finish_by=None
+    ):
+        slot_start = self.adjust_to_working_time(start, priority=priority, operator_id=operator_id)
+        if finish_by is not None and (slot_start > finish_by if hours == 0.0 else slot_start >= finish_by):
+            return (slot_start, slot_start, "deadline_exceeded") if hours == 0.0 else (None, None, "deadline_exceeded")
+        slot_end = self.add_effective_hours(slot_start, hours, priority=priority, operator_id=operator_id)
+        if finish_by is not None and slot_end > finish_by:
+            return slot_start, slot_end, "deadline_exceeded"
+        return slot_start, slot_end, None
+
     def working_hours_between(self, start: datetime, end: datetime, priority=None, operator_id: Optional[str] = None) -> float:
         return (end - start).total_seconds() / 3600.0
 
@@ -102,7 +113,7 @@ def test_auto_assign_keeps_machine_hours_qualification_failure_order(failure):
     batches = {"B1": batch}
     preparation = prepare_native_schedule_inputs({}, scheduler=scheduler, operations=[op], batches=batches,
                                                  required_hours_by_op_id=required_hours_by_op_id([op], batches),
-                                                 seed_results=[], outside_occupancies=(), resource_pool=pool,
+                                                 seed_results=[], historical_occupancies=(), resource_pool=pool,
                                                  graph_ready_context=None)
     fallback_counts = {}
     attempt = auto_assign_internal_resources_attempt(

@@ -57,6 +57,7 @@ def _unreported_snapshot():
         target_quantity=3, target_basis="batch", known_completed_quantity=0, quantity_complete=True,
         unknown_record_count=0, records_complete=True, first_actual_start=None, confirmed_finish=None,
         execution_state="unreported", completion_basis=None, data_quality="complete", remaining_quantity=3,
+        open_pause=None, finish_estimate=None, has_effective_pause=False,
     ).to_dict()
 
 

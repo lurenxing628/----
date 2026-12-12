@@ -8,7 +8,7 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.resource.calendars import WorkbenchCalendarService
 from tests.workbench.plan_catalog_support import insert_schedule_rows
-from tests.workbench.trial_support import change, create, official, read_draft, trial_case
+from tests.workbench.trial_support import change, changed, create, official, read_draft, trial_case
 
 __all__ = ["trial_case"]
 
@@ -47,7 +47,7 @@ def test_point_event_keeps_point_contract_across_public_create_and_edit(trial_ca
     assert (task["event_kind"], task["occupies_resources"]) == ("point", False)
     assert blockers == set()
 
-    moved = change(
+    moved = changed(
         case,
         draft,
         task=point_idx,
@@ -55,7 +55,7 @@ def test_point_event_keeps_point_contract_across_public_create_and_edit(trial_ca
         machine="M1",
         operator="O1",
         key="trial-point-move-0001",
-    )["data"]
+    )
     moved_task, moved_blockers = _task(read_draft(case.conn, draft["draft_ref"]), row_ref)
     assert (moved_task["start"], moved_task["end"]) == ("2026-09-09T13:00:00", "2026-09-09T13:00:00")
     assert (moved_task["event_kind"], moved_task["occupies_resources"]) == ("point", False)
@@ -154,7 +154,7 @@ def test_positive_work_zero_span_never_becomes_point_event_and_duration_mismatch
 
     # 公开编辑按真实日历重算时长后，calendar_duration_conflict 消除且依旧不是点事件。
     b1_idx = next(idx for idx, row in enumerate(draft["tasks"]) if row["batch_id"] == "B1")
-    fixed = change(
+    fixed = changed(
         case,
         draft,
         task=b1_idx,
@@ -162,7 +162,7 @@ def test_positive_work_zero_span_never_becomes_point_event_and_duration_mismatch
         machine="M1",
         operator="O1",
         key="trial-positive-fix-0001",
-    )["data"]
+    )
     fixed_task, fixed_blockers = _task(read_draft(case.conn, draft["draft_ref"]), by_batch["B1"]["row_ref"])
     assert "event_kind" not in fixed_task
     assert (fixed_task["start"], fixed_task["end"]) == ("2026-09-10T08:00:00", "2026-09-10T12:00:00")
@@ -215,8 +215,9 @@ def test_official_point_event_preserves_original_point_dto_and_t1_remaining_quan
     assert point_task["execution"]["remaining_quantity"] == 0
 
 
-def test_closed_out_anchor_reuses_projection_bounds_and_first_occupied_segment(trial_case, monkeypatch):
-    """结案实绩锚直接复用 ExecutionProjection 的起止字符串；自制优先取首段正时长实占资源，真零时长完工回退 report_segments，外协不解析报工段。"""
+def test_closed_out_anchor_reuses_projection_bounds_and_report_timeline_resources(trial_case, monkeypatch):
+    """结案实绩锚直接复用 ExecutionProjection 的起止字符串；自制按工序取报工时间线的主报工资源（首段正时长实占，真零时长
+    完工取首条报工），外协不解析报工时间线。"""
     from core.services.workbench.trial import execution_anchors
     from tests.workbench.trial_adoption_support import external_operation
 
@@ -253,8 +254,7 @@ def test_closed_out_anchor_reuses_projection_bounds_and_first_occupied_segment(t
         ),
         (
             case.task(1, ext_op),
-            case.values(3, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T18:00:00",
-                        effective_processing_hours=2.0, actual_machine_ref=None, actual_operator_ref=None),
+            case.external_values(3, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T18:00:00"),
         ),
         (
             case.task(1, int_op),
@@ -278,18 +278,12 @@ def test_closed_out_anchor_reuses_projection_bounds_and_first_occupied_segment(t
         assert case.command("create", task_ref, payload)["ok"] is True
     refs_by_op = dict(case.conn.execute("SELECT op_id, operation_ref FROM Schedule WHERE version=1"))
 
-    occupied_calls, fallback_calls = [], []
-    orig_occupied_segments = execution_anchors.occupied_segments
-    orig_report_segments = execution_anchors.report_segments
+    timeline_calls = []
+    orig_timeline = execution_anchors.execution_report_timeline
     monkeypatch.setattr(
         execution_anchors,
-        "occupied_segments",
-        lambda proj: occupied_calls.append(proj.operation_ref) or orig_occupied_segments(proj),
-    )
-    monkeypatch.setattr(
-        execution_anchors,
-        "report_segments",
-        lambda proj: fallback_calls.append(proj.operation_ref) or orig_report_segments(proj),
+        "execution_report_timeline",
+        lambda proj: timeline_calls.append(proj.operation_ref) or orig_timeline(proj),
     )
 
     draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="trial-closed-anchor-reuse-01")
@@ -321,5 +315,4 @@ def test_closed_out_anchor_reuses_projection_bounds_and_first_occupied_segment(t
         "basis": "completed_actuals",
         "message": closed_msg,
     }
-    assert set(occupied_calls) == {refs_by_op[case.op_id], refs_by_op[int_op], refs_by_op[pt_op]}
-    assert set(fallback_calls) == {refs_by_op[pt_op]}
+    assert set(timeline_calls) == {refs_by_op[case.op_id], refs_by_op[int_op], refs_by_op[pt_op]}

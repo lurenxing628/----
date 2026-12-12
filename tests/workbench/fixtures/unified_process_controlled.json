@@ -793,7 +793,7 @@
       "policy": "elapsed_equal_width_bucket_end_best_v1",
       "point_budget": 200,
       "event_total_count": 3,
-      "retained_point_count": 2,
+      "retained_point_count": 3,
       "bucket_count": 198,
       "bucket_width_ms": 5.05050505050505,
       "mandatory": [
@@ -804,9 +804,10 @@
     },
     "retained_point_elapsed_ms": [
       10,
+      999,
       1000
     ],
-    "expected_frontend_path": "strict RunDecisionAPI.processDetails then RunDecisionProcessChart; last improvement stays 999ms although the 999ms point was sampled out",
+    "expected_frontend_path": "strict RunDecisionAPI.processDetails then RunDecisionProcessChart; within POINT_BUDGET all 3 points (10ms, 999ms strict_improvement, 1000ms final) are retained",
     "wrapper_shape_donor": "/Users/lurenxing/GitHub/----/evidence/unified-scheduling-optimization/2026-10-14/u4/process-api/controlled-improvement/process-min_overdue.json",
     "test_case_source": "tests/workbench/test_unified_process_projection.py existing real collector 10ms/999ms/runtime1000ms boundary",
     "producer": "build_shared_process",
@@ -1225,6 +1226,37 @@
           "primary_value": 3.0
         },
         {
+          "elapsed_ms": 999,
+          "entry_id": 2,
+          "source_event_id": 2,
+          "search_objective": "min_overdue",
+          "origin": "controlled_sampled_real_arrangement",
+          "score": [
+            0,
+            0.0,
+            0.0,
+            0.0,
+            3.0,
+            1.0
+          ],
+          "field_order": [
+            "failed_ops",
+            "overdue_count",
+            "weighted_tardiness_hours",
+            "total_tardiness_hours",
+            "makespan_hours",
+            "changeover_count"
+          ],
+          "scope_ref": "1",
+          "segment": 0,
+          "flags": [
+            "strict_improvement"
+          ],
+          "phase": "improve",
+          "verified": true,
+          "primary_value": 0.0
+        },
+        {
           "elapsed_ms": 1000,
           "entry_id": 2,
           "source_event_id": 2,
@@ -1260,7 +1292,7 @@
         "policy": "elapsed_equal_width_bucket_end_best_v1",
         "point_budget": 200,
         "event_total_count": 3,
-        "retained_point_count": 2,
+        "retained_point_count": 3,
         "bucket_count": 198,
         "bucket_width_ms": 5.05050505050505,
         "mandatory": [
@@ -1445,6 +1477,37 @@
         "primary_value": 3.0
       },
       {
+        "elapsed_ms": 999,
+        "entry_id": 2,
+        "source_event_id": 2,
+        "search_objective": "min_overdue",
+        "origin": "controlled_sampled_real_arrangement",
+        "score": [
+          0,
+          0.0,
+          0.0,
+          0.0,
+          3.0,
+          1.0
+        ],
+        "field_order": [
+          "failed_ops",
+          "overdue_count",
+          "weighted_tardiness_hours",
+          "total_tardiness_hours",
+          "makespan_hours",
+          "changeover_count"
+        ],
+        "scope_ref": "1",
+        "segment": 0,
+        "flags": [
+          "strict_improvement"
+        ],
+        "phase": "improve",
+        "verified": true,
+        "primary_value": 0.0
+      },
+      {
         "elapsed_ms": 1000,
         "entry_id": 2,
         "source_event_id": 2,
@@ -1479,7 +1542,7 @@
     "page": {
       "number": 1,
       "size": 20,
-      "total": 2,
+      "total": 3,
       "pages": 1,
       "has_more": false
     },

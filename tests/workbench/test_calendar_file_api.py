@@ -1,13 +1,15 @@
 """全局工作日历导入预检保持只读，确认写入一次并复用回执。"""
 
+import csv
 import json
 import sqlite3
 from contextlib import closing
-from io import BytesIO
+from io import BytesIO, StringIO
 
 import pytest
 
 from tests.workbench.calendar_file_support import HEADERS, file_bytes
+from tests.workbench.resource_entity_support import WRITE_NOW
 
 BASE = "/api/workbench/v1/calendar-files"
 PERIOD_HEADERS = ["工作时段数"] + ["第" + str(index) + "段" + field for index in range(2, 9) for field in ("开始", "结束", "开始日期")]
@@ -114,7 +116,7 @@ def test_zero_hour_workday_preview_notes_the_fact_and_requires_confirmation(clie
     )["rows"]
     assert row["result"] == "new" and row["requires_confirmation"] is True
     assert [note for note in row["notes"] if "可排工时是 0" in note] == [
-        "这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要上班请填班次起止或工作时段；要休息请把类型填成「假期」。"]
+        "这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。"]
     worked, = preview_ok(client, [(OTHER, "工作日", "08:00", "16:00", "", "是", "是", "")])["rows"]
     assert not any("可排工时是 0" in note for note in worked["notes"])
 
@@ -312,7 +314,7 @@ def test_operator_zero_hour_workday_roundtrip_and_fullwidth_clock_rejected(clien
     assert create_prev["rows"][0]["after"]["shift_hours"] == "0"
     assert create_prev["rows"][0]["requires_confirmation"] is True
     assert [note for note in create_prev["rows"][0]["notes"] if "可排工时是 0" in note] == [
-        "这一天是工作日，但可排工时是 0，排产时这个人一道工序也排不进来。要上班请填班次起止或工作时段；要休息请把类型填成「假期」。"]
+        "这一天是工作日，但可排工时是 0，排产时这个人一道工序也排不进来。要上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。"]
     confirmed_create = client.post(
         BASE + "/operator_calendar/confirm",
         json={
@@ -423,7 +425,10 @@ def test_operator_zero_hour_workday_roundtrip_and_fullwidth_clock_rejected(clien
         content_type="multipart/form-data",
     )
     filled_row, = filled_resp.get_json()["data"]["rows"]
-    assert filled_row["result"] == "update" and filled_row["after"]["shift_hours"] == "8"
+    assert filled_row["result"] == "update"
+    # 两项许可留空保持原来的「否」：时段照所填存下，但这一天排不了产，可排工时是 0。
+    assert (filled_row["after"]["shift_start"], filled_row["after"]["shift_end"], filled_row["after"]["shift_hours"]) == (
+        "09:00", "17:00", "0")
 
     new_work_without_periods_resp = client.post(
         BASE + "/operator_calendar/preview",
@@ -770,7 +775,7 @@ def test_operator_calendar_file_preserves_internal_whitespace_without_touching_s
             with TransactionManager(conn).transaction():
                 prep = op_reader.preparation_for("create", norm)
                 change = op_reader.domain.prepare("create", norm, None, prep)
-                op_reader.domain.apply_prepared(change)
+                op_reader.domain.apply_prepared(change, now=WRITE_NOW)
         conn.commit()
 
     seed_bytes = file_bytes(
@@ -876,7 +881,7 @@ def test_operator_calendar_file_preserves_internal_whitespace_without_touching_s
     assert [(r["errors"][0]["field"], r["errors"][0]["message"]) for r in missing_prev["rows"]] == [
         ("operator_code", "工号不能有首尾空格，请修正后重新导入。"),
         ("operator_code", "工号不能有首尾空格，请修正后重新导入。"),
-        ("operator_code", "系统里找不到这个工号，这一行没有导入。请先在人员资料里维护好再导入。"),
+        ("operator_code", "系统里找不到这个工号，这一行没有导入。请先在「基础资料 → 人员」维护好再导入。"),
         ("date", "日期必须填成 2026-10-01 或 2026/10/1 这样的年月日。"),
     ]
     from datetime import date
@@ -1428,3 +1433,246 @@ def test_global_calendar_import_configured_note_update_ignores_unrelated_default
     assert OTHER not in days(client)
 
 
+SATURDAY, SUNDAY, MONDAY = "2026-10-17", "2026-10-18", "2026-10-19"
+MORNING = [{"start": "09:00", "end": "12:00", "day_offset": 0}]
+
+
+def calendar_day(client, day):
+    response = client.get("/api/workbench/v1/calendar/month", query_string={"year": int(day[:4]), "month": int(day[5:7])})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    return next(item for item in response.get_json()["data"]["days"] if item["date"] == day)
+
+
+def exported_rows(client, kind, start, end):
+    prepared = client.post(BASE + "/" + kind + "/export-preview", json={"range": {"start_date": start, "end_date": end}})
+    assert prepared.status_code == 200, prepared.get_data(as_text=True)
+    exported = client.get(BASE + "/" + kind + "/export",
+                          query_string={"export_ref": prepared.get_json()["data"]["export_ref"], "format": "csv"})
+    assert exported.status_code == 200, exported.get_data(as_text=True)
+    return exported.data, list(csv.DictReader(StringIO(exported.data.decode("utf-8-sig"))))
+
+
+def confirm_operator(client, preview):
+    return client.post(BASE + "/operator_calendar/confirm", json={
+        "request_key": "operator-calendar-schedulable-hours", "write_token": preview["write_context"]["write_token"],
+        "input": {"preview_ref": preview["preview_ref"]}})
+
+
+def test_registered_day_type_opens_the_edit_form_and_schedulability_stays_effective(client):
+    """编辑类型取登记的类型：文件导入的假期带工时（急件可排）仍按休息日打开，能不能排产由 effective 回答；
+    登记的工作日即使两类都不可排也按工作日打开；没登记的日子按默认规则的类型。"""
+    preview = preview_ok(client, [(SATURDAY, "假期", "09:00", "12:00", "", "否", "是", ""),
+                                  (MONDAY, "工作日", "08:00", "16:00", "", "否", "否", "")])
+    assert confirm(client, preview, key="calendar-file-registered-type").status_code == 200
+
+    holiday = calendar_day(client, SATURDAY)
+    assert holiday["effective"]["day_type"] == "holiday" and holiday["effective"]["is_working"] is True
+    assert holiday["fields"]["type"] == "rest"
+    assert (holiday["fields"]["periods"], holiday["fields"]["allowNormal"], holiday["fields"]["allowUrgent"]) == (
+        MORNING, "no", "yes")
+    stopped = calendar_day(client, MONDAY)
+    assert stopped["effective"]["is_working"] is False and stopped["fields"]["type"] == "work"
+    assert [calendar_day(client, day)["fields"]["type"] for day in (SUNDAY, OTHER)] == ["rest", "work"]
+
+
+def test_permission_note_carries_the_weekend_default_only_for_an_unregistered_weekend_left_blank(client):
+    """有工时却两项都不允许时，预检只对没登记过、类型留空的周末附上周末默认规则；
+    填了类型或已登记过的日子，两项都否来自文件或原记录，只说把要排的那一类许可填「是」。"""
+    from core.models.workbench_calendar_file import PERMISSION_REMEDY, WEEKEND_DEFAULT_RULE
+
+    def blocked_note(row):
+        (note,) = [note for note in row["notes"] if "普通件和急件都不允许" in note]
+        return note
+
+    preview = preview_ok(client, [(SATURDAY, "", "09:00", "12:00", "", "", "", ""),
+                                  (SUNDAY, "假期", "09:00", "12:00", "", "否", "否", ""),
+                                  (MONDAY, "工作日", "09:00", "12:00", "", "否", "否", "")])
+    weekend, holiday, workday = (blocked_note(row) for row in preview["rows"])
+    assert weekend.endswith(WEEKEND_DEFAULT_RULE)
+    for note in (holiday, workday):
+        assert note.endswith(PERMISSION_REMEDY) and WEEKEND_DEFAULT_RULE not in note
+    assert confirm(client, preview, key="calendar-file-permission-note").status_code == 200
+
+    (registered,) = preview_ok(client, [(SATURDAY, "", "08:00", "12:00", "", "", "", "")])["rows"]
+    note = blocked_note(registered)
+    assert note.endswith(PERMISSION_REMEDY) and WEEKEND_DEFAULT_RULE not in note
+
+
+def test_calendar_files_report_schedulable_hours_by_whether_the_day_can_be_scheduled(client):
+    """周六只填时段（类型留空按默认存成假期、两类都否）排不了产：预检不说会显示成可排产，可排工时是 0；
+    假期带工时且急件可排才是可排的 3 小时。导出照常带出登记的时段，原样回导不变。"""
+    preview = preview_ok(client, [(SATURDAY, "", "09:00", "12:00", "", "", "", ""),
+                                  (SUNDAY, "假期", "09:00", "12:00", "", "否", "是", "")])
+    blocked, urgent = preview["rows"]
+    assert (blocked["after"]["day_type"], blocked["after"]["shift_hours"]) == ("假期", "0")
+    assert not any("可排产" in note and "显示" in note for note in blocked["notes"])
+    assert any("普通件和急件都不允许" in note for note in blocked["notes"])
+    assert urgent["after"]["shift_hours"] == "3"
+    assert any("日历页上这一天显示为可排产" in note for note in urgent["notes"])
+    assert not any("都不允许" in note for note in urgent["notes"])
+    assert confirm(client, preview, key="calendar-file-schedulable-hours").status_code == 200
+
+    # 导出的 CSV 文本格带前导单引号（Excel 按文本读）。
+    data, rows = exported_rows(client, KIND, SATURDAY, SUNDAY)
+    assert [(row["日期"], row["班次开始"], row["班次结束"], row["可排工时（小时）（只读）"]) for row in rows] == [
+        ("'" + SATURDAY, "'09:00", "'12:00", "'0"), ("'" + SUNDAY, "'09:00", "'12:00", "'3")]
+    response = client.post(BASE + "/" + KIND + "/preview", content_type="multipart/form-data",
+                           data={"file": (BytesIO(data), "calendar.csv"), "format": "csv", "mode": "upsert"})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    assert [row["result"] for row in response.get_json()["data"]["rows"]] == ["unchanged", "unchanged"]
+
+    with database(client) as conn:
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-HRS','王五')")
+        conn.commit()
+    content = file_bytes([("OP-HRS", SATURDAY, "工作日", "09:00", "12:00", "否", "否"),
+                          ("OP-HRS", SUNDAY, "工作日", "09:00", "12:00", "是", "否")],
+                         headers=("工号", "日期", "类型", "班次开始", "班次结束", "允许普通件", "允许急件"))
+    response = client.post(BASE + "/operator_calendar/preview", content_type="multipart/form-data",
+                           data={"file": (BytesIO(content), "operator_calendar.csv"), "format": "csv", "mode": "upsert"})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    operator_preview = response.get_json()["data"]
+    assert [row["after"]["shift_hours"] for row in operator_preview["rows"]] == ["0", "3"]
+    assert confirm_operator(client, operator_preview).status_code == 200
+    _, rows = exported_rows(client, "operator_calendar", SATURDAY, SUNDAY)
+    assert [(row["日期"], row["班次开始"], row["可排工时（小时）（只读）"]) for row in rows] == [
+        ("'" + SATURDAY, "'09:00", "'0"), ("'" + SUNDAY, "'09:00", "'3")]
+
+
+TWO_PERIOD_HEADERS = HEADERS + ("工作时段数", "第2段开始", "第2段结束")
+
+
+def upload(client, kind, rows, headers, fmt="csv", number_formats=()):
+    response = client.post(BASE + "/" + kind + "/preview", content_type="multipart/form-data", data={
+        "file": (BytesIO(file_bytes(rows, fmt, headers=headers, number_formats=number_formats)), "calendar." + fmt),
+        "format": fmt, "mode": "upsert"})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    return response.get_json()["data"]
+
+
+def commit(client, kind, preview, key):
+    response = client.post(BASE + "/" + kind + "/confirm", json={
+        "request_key": key, "write_token": preview["write_context"]["write_token"],
+        "input": {"preview_ref": preview["preview_ref"]}})
+    assert response.status_code == 200, response.get_data(as_text=True)
+
+
+def test_period_columns_save_as_one_set_in_both_calendar_files(client):
+    """PERIOD_SET_RULE：时段各列有一格有内容，这一天就只按本行写出的时段保存。已有两段的日子只填改后的上午、
+    段数和第 2 段留空，确认后只剩上午一段；时段各列全部留空才保持原有时段。全局与个人同一口径。"""
+    with database(client) as conn:
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-SET','周七')")
+        conn.commit()
+    for kind, lead, lead_headers in ((KIND, (), ()), ("operator_calendar", ("OP-SET",), ("工号",))):
+        headers = lead_headers + TWO_PERIOD_HEADERS
+        seed = upload(client, kind, [lead + (MONDAY, "工作日", "09:00", "12:00", "", "", "", "", "2", "13:00", "17:00")], headers)
+        commit(client, kind, seed, kind + "-two-periods-seed")
+        note = upload(client, kind, [lead + (MONDAY, "", "", "", "", "", "", "只改备注", "", "", "")], headers)
+        commit(client, kind, note, kind + "-two-periods-note")
+        morning = upload(client, kind, [lead + (MONDAY, "", "10:00", "12:00", "", "", "", "", "", "", "")], headers)
+        commit(client, kind, morning, kind + "-two-periods-morning")
+    for kind in (KIND, "operator_calendar"):
+        (row,) = exported_rows(client, kind, MONDAY, MONDAY)[1]
+        assert (row["班次开始"], row["工作时段数"], row["第2段开始"], row["可排工时（小时）（只读）"], row["备注"]) == (
+            "'10:00", "'1", "", "'2", "'只改备注")
+
+
+def test_clearing_a_multi_period_holiday_needs_every_period_column_blank(client):
+    """清除假期的时段：导出一行两段的假期，只擦段数、或再擦班次起止都不导入（第 2 段还有内容就必须填段数）；
+    时段各列全部擦掉，或者其余擦掉、只在工作时段数填 0，才清成 0 工时。"""
+    seed = upload(client, KIND, [(SATURDAY, "假期", "09:00", "12:00", "", "否", "是", "", "2", "13:00", "17:00")],
+                  TWO_PERIOD_HEADERS)
+    commit(client, KIND, seed, "holiday-two-periods-seed")
+    _, (exported,) = exported_rows(client, KIND, SATURDAY, SATURDAY)
+    period_columns = ["班次开始", "班次结束"] + PERIOD_HEADERS
+    for erased in (["工作时段数"], ["工作时段数", "班次开始", "班次结束"]):
+        edited = {**exported, **dict.fromkeys(erased, "")}
+        preview = upload(client, KIND, [tuple(edited.values())], tuple(edited))
+        assert preview["can_confirm"] is False
+        assert [err["field"] for err in preview["rows"][0]["errors"]] == ["period_count"]
+    for count in ("", "0"):
+        edited = {**exported, **dict.fromkeys(period_columns, ""), "工作时段数": count}
+        preview = upload(client, KIND, [tuple(edited.values())], tuple(edited))
+        commit(client, KIND, preview, "holiday-two-periods-clear-" + (count or "blank"))
+        assert days(client)[SATURDAY] == ("holiday", 0.0)
+        commit(client, KIND, upload(client, KIND, [tuple(exported.values())], tuple(exported)), "holiday-two-periods-back-" + (count or "blank"))
+        assert days(client)[SATURDAY] == ("holiday", 7.0)
+
+
+def test_only_uppercase_backslash_n_clears_a_calendar_remark(client):
+    """备注只认大写 \\N 清除：小写 \\n、“清除”按文字保存并盖掉原备注，只填空格的格子不导入。"""
+    with database(client) as conn:
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-NOTE','钱八')")
+        conn.commit()
+    for kind, lead, lead_headers, table in ((KIND, (), (), "WorkCalendar"),
+                                            ("operator_calendar", ("OP-NOTE",), ("工号",), "OperatorCalendar")):
+        headers = lead_headers + ("日期", "类型", "班次开始", "班次结束", "备注")
+        commit(client, kind, upload(client, kind, [lead + (DAY, "工作日", "08:00", "16:00", "年检")], headers), kind + "-remark-seed")
+        for index, (typed, stored) in enumerate((("\\n", "\\n"), ("清除", "清除"), ("\\N", None))):
+            commit(client, kind, upload(client, kind, [lead + (DAY, "", "", "", typed)], headers), kind + "-remark-" + str(index))
+            with database(client) as conn:
+                assert conn.execute("SELECT remark FROM " + table + " WHERE date = ?", (DAY,)).fetchone()[0] == stored
+        blank = upload(client, kind, [lead + (DAY, "", "", "", "  ")], headers)
+        assert blank["can_confirm"] is False and [err["field"] for err in blank["rows"][0]["errors"]] == ["remark"]
+
+
+def test_calendar_file_span_counts_both_end_days(client):
+    """跨度两头都算：最早到最晚正好 MAX_RANGE_DAYS 天能导入，多一天整份文件 422；拒绝提示用通用规则的同一句口径。"""
+    from datetime import date, timedelta
+
+    from core.models.workbench_calendar_file import FILE_SPAN_TEXT, MAX_RANGE_DAYS
+
+    first = date(2024, 1, 1)
+    last = first + timedelta(days=MAX_RANGE_DAYS - 1)
+    rows = [(first.isoformat(), "假期", "", "", "", "", "", ""), (last.isoformat(), "假期", "", "", "", "", "", "")]
+    assert preview_ok(client, rows)["can_confirm"] is True
+    rows[1] = ((last + timedelta(days=1)).isoformat(),) + rows[1][1:]
+    response = client.post(BASE + "/" + KIND + "/preview", content_type="multipart/form-data", data={
+        "file": (BytesIO(file_bytes(rows)), "calendar.csv"), "format": "csv", "mode": "upsert"})
+    assert response.status_code == 422
+    assert response.get_json()["error"]["message"].startswith(FILE_SPAN_TEXT + "超过 " + str(MAX_RANGE_DAYS) + " 天")
+
+
+def test_backslash_n_is_rejected_in_writable_columns_and_ignored_in_readonly_ones(client):
+    """NULL_ONLY_FOR_REMARK：\\N 只有备注能清除；可填写的列填了这一行不导入，只读列导入时不看，填了照常导入。"""
+    from core.models.workbench_calendar_file import NULL_ONLY_FOR_REMARK
+
+    with database(client) as conn:
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-RO','吴十')")
+        conn.commit()
+    for kind, lead, lead_headers, readonly in (
+            (KIND, (), (), ("可排工时（小时）（只读）",)),
+            ("operator_calendar", ("OP-RO",), ("工号",), ("人员姓名（只读）", "可排工时（小时）（只读）"))):
+        headers = lead_headers + ("日期", "类型", "班次开始", "班次结束", "备注")
+        commit(client, kind, upload(client, kind, [lead + (DAY, "工作日", "08:00", "16:00", "年检")], headers), kind + "-null-seed")
+        readonly_null = upload(client, kind, [lead + (DAY, "", "", "", "改备注") + ("\\N",) * len(readonly)], headers + readonly)
+        commit(client, kind, readonly_null, kind + "-null-readonly")
+        (row,) = exported_rows(client, kind, DAY, DAY)[1]
+        assert (row["班次开始"], row["可排工时（小时）（只读）"], row["备注"]) == ("'08:00", "'8", "'改备注")
+        for field, cells in (("day_type", ("\\N", "", "")), ("shift_start", ("", "\\N", ""))):
+            (rejected,) = upload(client, kind, [lead + (DAY,) + cells + ("",)], headers)["rows"]
+            assert [(err["field"], err["message"].startswith(NULL_ONLY_FOR_REMARK)) for err in rejected["errors"]] == [
+                (field, True)]
+
+
+def test_excel_cells_import_by_their_actual_value_in_both_calendar_files(client):
+    """Excel 原生格按格子里的实际值读：显示成 00:00 的日期时间格、显示成 08:00:00 的时间格能导入，实际 99.5%、只显示成 100%
+    的效率按 99.5 保存；日期里的时间不是 0 点、时刻的秒数不是 0、实际 200.4% 只显示成 200% 的效率都不导入。"""
+    from datetime import datetime, time
+
+    with database(client) as conn:
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-XL','郑一')")
+        conn.commit()
+    formats = (("日期", "yyyy-mm-dd hh:mm"), ("班次开始", "hh:mm:ss"), ("效率（%）", "0%"))
+    for kind, lead, lead_headers in ((KIND, (), ()), ("operator_calendar", ("OP-XL",), ("工号",))):
+        headers = lead_headers + ("日期", "类型", "班次开始", "班次结束", "效率（%）")
+        shown = upload(client, kind, [lead + (datetime(2026, 10, 1), "工作日", time(8, 0, 0), "16:00", 0.995)], headers,
+                       fmt="xlsx", number_formats=formats)
+        commit(client, kind, shown, kind + "-native-cells")
+        (row,) = exported_rows(client, kind, DAY, DAY)[1]
+        assert (row["班次开始"], row["效率（%）"]) == ("'08:00", "'99.5")
+        rejected = upload(client, kind, [lead + (datetime(2026, 10, 2, 8, 0), "工作日", time(8, 0), "16:00", 1.0),
+                                         lead + (datetime(2026, 10, 3), "工作日", time(8, 0, 30), "16:00", 1.0),
+                                         lead + (datetime(2026, 10, 4), "工作日", time(8, 0), "16:00", 2.004)], headers,
+                          fmt="xlsx", number_formats=formats)
+        assert [[err["field"] for err in item["errors"]] for item in rejected["rows"]] == [
+            ["date"], ["shift_start"], ["efficiency"]]

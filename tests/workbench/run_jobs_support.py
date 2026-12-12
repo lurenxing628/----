@@ -36,11 +36,11 @@ def service(conn, enabled=True, *, clock=lambda: RUN_NOW):
 
 
 class JobCase(RunCase):
-    def preflight(self, settings=None, ttl=900):
+    def preflight(self, settings=None, ttl=900, *, evaluated_at=RUN_NOW):
         prepared = PreflightService(self.conn).evaluate_input(
-            settings or self.settings(), material_day=date.today().isoformat()
+            settings or self.settings(), material_day=date.today().isoformat(), evaluated_at=evaluated_at
         )
-        return issue_preflight_input_token(prepared.run_input, prepared.fingerprint, ttl_seconds=ttl)[0]
+        return issue_preflight_input_token(prepared, ttl_seconds=ttl)[0]
 
     def intent(self, settings=None):
         ref = self.preflight(settings)
@@ -59,7 +59,7 @@ def job_case(schema_conn, tmp_path):
     conn = connection(path)
     schema_conn.backup(conn)
     conn.execute("PRAGMA journal_mode=WAL")
-    # Existing candidate/locked-plan fixtures use an explicit 08:00-16:00 shift.
+    # Existing candidate and retained-plan fixtures use an explicit 08:00-16:00 shift.
     conn.execute("INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
                  ('[{"start":"08:00","end":"16:00","day_offset":0}]',))
     conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")

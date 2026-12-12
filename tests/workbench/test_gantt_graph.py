@@ -233,7 +233,11 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
         normalize_preparation_filters,
         preparation_export_items,
     )
-    from core.services.workbench.run.decision_queries import decision_export_items, normalize_filters
+    from core.services.workbench.run.decision_queries import (
+        admit_detail_filters,
+        decision_export_items,
+        normalize_filters,
+    )
     from core.services.workbench.run.decision_source import DecisionSource
 
     case = trial_case
@@ -293,29 +297,33 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
         graph_third, _, _ = service_three.gantt_graph(context, PlanReadScope(plan_ref))
     assert graph_third == graph_expected
 
-    base_first, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(RunCandidateReadScope(candidate_ref), bind_snapshot=lambda scope, state: state)
+    base_first, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
+        RunCandidateReadScope(candidate_ref), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     base_expected = deepcopy(base_first)
     base_first["generation"]["input"]["batch_refs"].append("polluted")
     base_first["generation"]["input"]["polluted"] = True
-    base_second, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(RunCandidateReadScope(candidate_ref), bind_snapshot=lambda scope, state: state)
+    base_second, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
+        RunCandidateReadScope(candidate_ref), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     assert base_second == base_expected
 
     preparation = normalize_preparation_filters("preparation")
     decision_one = DecisionSource(CandidateStore(case.conn), run_ref)
-    prep_impacts_first, _machine = preparation_export_items(decision_one, preparation)
+    prep_impacts_first = preparation_export_items(decision_one, preparation)
     prep_impacts_expected = deepcopy(prep_impacts_first)
     prep_impacts_first[0]["after"]["evidence_source"]["run_ref"] = "POLLUTED"
     prep_impacts_first[0]["after"]["data_gaps"].append({"field": "runtime_requirement", "code": "polluted", "message": "POLLUTED"})
     prep_impacts_first[0]["after"]["standard"]["evidence_source"]["run_ref"] = "POLLUTED"
-    assert preparation_export_items(DecisionSource(CandidateStore(case.conn), run_ref), preparation)[0] == prep_impacts_expected
+    assert preparation_export_items(DecisionSource(CandidateStore(case.conn), run_ref), preparation) == prep_impacts_expected
 
     operations = normalize_filters("operations")
-    impacts_first, _resource = decision_export_items(decision_one, "operations", operations)
+    impacts_first = decision_export_items(decision_one, admit_detail_filters(decision_one, "operations", operations))
     impacts_expected = deepcopy(impacts_first)
     impacts_first[0]["constraints"]["reasons"].append({"code": "polluted"})
     impacts_first[0]["after"]["data_gaps"].append({"code": "polluted"})
     decision_two = DecisionSource(CandidateStore(case.conn), run_ref)
-    assert decision_export_items(decision_two, "operations", operations)[0] == impacts_expected
+    assert decision_export_items(decision_two, admit_detail_filters(decision_two, "operations", operations)) == impacts_expected
 
 
 def test_cross_machine_multi_segment_execution_seed_aligns_candidate_official_and_reference_graphs(trial_case):
@@ -557,26 +565,12 @@ def test_external_and_point_execution_seeds_freeze_entry_and_exit_report_refs(tr
     ext_r1 = case.command(
         "create",
         case.task(v1_version, ext_op),
-        case.values(
-            1,
-            actual_start="2026-09-09T08:00:00",
-            actual_end="2026-09-09T10:00:00",
-            effective_processing_hours=2,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(1, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T10:00:00"),
     )
     ext_r2 = case.command(
         "create",
         case.task(v1_version, ext_op),
-        case.values(
-            2,
-            actual_start="2026-09-09T10:00:00",
-            actual_end="2026-09-09T12:00:00",
-            effective_processing_hours=2,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(2, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T12:00:00"),
     )
     assert ext_r1["result"] == "committed" and ext_r2["result"] == "committed"
 

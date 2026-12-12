@@ -23,7 +23,7 @@ def test_trial_candidate_base_validates_completeness_once_without_metrics_or_bus
     candidate_ref = intent["base"]["candidate_ref"]
 
     calls = Counter()
-    # Completeness is computed where the trial base and the adoption scope proof call it.
+    # Completeness is computed once, for the base's identity; drafting does not run the adoption scope proof.
     for module, name in (
         (trial_base, "candidate_completeness"),
         (candidate_archive, "candidate_completeness"),
@@ -38,11 +38,10 @@ def test_trial_candidate_base_validates_completeness_once_without_metrics_or_bus
 
         monkeypatch.setattr(module, name, tracked)
 
-    rows, source, _all_ops, issues = _candidate(case.conn, candidate_ref)
+    rows, source = _candidate(case.conn, candidate_ref)
 
     identity = source.document["identity"]
     assert len(rows) == 1
-    assert issues == []
     assert identity == {
         "candidate_ref": candidate_ref,
         "kind": "candidate",

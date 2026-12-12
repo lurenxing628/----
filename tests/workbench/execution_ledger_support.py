@@ -7,6 +7,7 @@ import pytest
 
 from core.infrastructure.database import ensure_schema
 from core.models.content import content_text
+from core.models.enums import RetentionReason
 from core.models.workbench_command import WorkbenchCommandOutcome
 from core.services.execution.ledger_reader import project_loaded_operation
 from core.services.execution.projection import correction_view
@@ -79,8 +80,8 @@ def _source_candidate(rows, op_by_id, *, candidate_ref, run_ref, version, batch_
     )
     # 夹具安排都有正时长，没有零工时见证可核。
     payload = build_validated_schedule_payload(
-        results, operations=[], operation_sources={row.op_id: row.source for row in results},
-        allowed_op_ids={row.op_id for row in results}, missing_internal_resource_op_ids=set(),
+        results, operation_sources={row.op_id: row.source for row in results},
+        allowed_op_ids={row.op_id for row in results},
         point_validator=lambda row: None,
     )
     records = {"sort_strategy": plan.used_strategy.value, "target_objectives": ["balanced"],
@@ -91,6 +92,7 @@ def _source_candidate(rows, op_by_id, *, candidate_ref, run_ref, version, batch_
         "candidate_ref": candidate_ref,
         "key": plan.candidate_key,
         "sequence": plan.sequence,
+        "strategy_role": plan.strategy_role,
         "artifact": {name: records[name] if name in records else durable_value(getattr(plan, name))
                      for name in ARTIFACT_FIELDS},
         "tasks": [
@@ -103,7 +105,7 @@ def _source_candidate(rows, op_by_id, *, candidate_ref, run_ref, version, batch_
                 "operator_id": row.operator_id,
                 "start_time": row.start_time,
                 "end_time": row.end_time,
-                "locked": False,
+                "retention_reason": RetentionReason.NONE.value,
             }
             for ordinal, row in enumerate(payload.schedule_rows)
         ],
@@ -112,7 +114,8 @@ def _source_candidate(rows, op_by_id, *, candidate_ref, run_ref, version, batch_
 
 def _record_candidate_adoption_source(conn, version, rows, *, candidate_ref, run_ref, previous, adopted_at, batches):
     from core.models.workbench_preflight import normalize_preflight_input
-    from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
+    from core.services.workbench.facts.production_capture import ProductionFactsCapture, scope_at_version
+    from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
     from data.repositories.workbench_run_repo import WorkbenchRunRepository
     from data.repositories.workbench_run_result_repo import WorkbenchRunResultRepository, encode_candidate_rows
 
@@ -156,8 +159,9 @@ def _record_candidate_adoption_source(conn, version, rows, *, candidate_ref, run
             ).by_ref.values()
         ]
     capture = ProductionFactsCapture(conn)
-    capture.bind_scope(resolve_active_scope(
-        conn, batch_refs=batch_refs.values(), extra_versions=() if previous is None else (previous,)))
+    capture.bind_scope(scope_at_version(
+        conn, WorkbenchActiveScopeRepository(conn).latest_version(), batch_refs=batch_refs.values(),
+        extra_versions=() if previous is None else (previous,)))
     revisions = capture.revisions_record()
     busy_refs = [item.operation_ref for item in projections if item.execution_state in ("partial", "started")]
     scoped_facts = capture.scoped_archive(
@@ -220,10 +224,12 @@ def _record_candidate_adoption_source(conn, version, rows, *, candidate_ref, run
     WorkbenchRunResultRepository(conn).save(run_ref, encode_candidate_rows([source]))
 
 
-def publish_official_plan(conn, version, rows, *, adopted_at=START, operator="local-os-user", record_source=False):
+def publish_official_plan(conn, version, rows, *, adopted_at=START, operator="local-os-user", record_source=False,
+                          deferred_op_ids=()):
     """Publish an official version as a candidate adoption does: version, header, rows and receipt.
 
-    ``rows`` are Schedule rows (op_id, machine_id, operator_id, start_time, end_time). Unless
+    ``rows`` are Schedule rows (op_id, machine_id, operator_id, start_time, end_time); ``deferred_op_ids`` are the
+    version's material-deferred operations (``ensure_history_head``). Unless
     ``record_source=True`` is requested, the adopted candidate is omitted so readers record the
     legal archived-source gap for it. The caller owns the transaction.
     """
@@ -277,20 +283,15 @@ def publish_official_plan(conn, version, rows, *, adopted_at=START, operator="lo
         baseline_captured_at=adopted_at,
         baseline_captured_task_count=baseline_task_count,
         material_policy=material_policy,
-        deferred_operation_ids=[],
+        deferred_op_ids=deferred_op_ids,
         operation_effort={"effort_basis": "runtime_requirement_v1", "items": []} if record_source else None,
     )
-    schedule_items = (
-        rows
-        if record_source
-        else [{**row, "op_type_ref": None, "op_type_label": None} for row in rows]
-    )
-    insert_schedule_rows(conn, version, schedule_items, sync_history=True)
+    insert_schedule_rows(conn, version, rows)
     official = {"plan_ref": plan_ref, "version": version, "kind": "official", "is_current_official": True,
                 "baseline_ref": baseline_ref, "source_run_ref": run_ref}
     WorkbenchCommandRepository(conn).insert(
         request_key=request_key, receipt_ref=format(0xB0000000 + version, "032x"), action="scheduling.candidate.adopt",
-        context_ref=candidate_ref, input_json=content_text({"confirm": True, **PLAN_INTENT}, json_input=True),
+        context_ref=candidate_ref, input_json=content_text(PLAN_INTENT, json_input=True),
         outcome=WorkbenchCommandOutcome("committed", {"candidate_ref": candidate_ref, "run_ref": run_ref,
                                                       "official_plan": official, "row_count": len(rows)}))
     return plan_ref
@@ -354,6 +355,10 @@ class LedgerCase:
         return {"actual_start": START, "actual_end": END, "completed_quantity": quantity,
                 "effective_processing_hours": 1.5, "actual_machine_ref": self.ref("machine", "M1"),
                 "actual_operator_ref": self.ref("operator", "O1"), "remark": "", **patch}
+
+    def external_values(self, quantity=1, **patch):
+        """外协报工只填起止与数量，不带实际设备、实际人员和有效工时。"""
+        return {"actual_start": START, "actual_end": END, "completed_quantity": quantity, "remark": "", **patch}
 
     def command(self, action, ref, payload, *, key=None, admit_context=None):
         from types import SimpleNamespace

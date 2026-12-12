@@ -9,7 +9,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_process_route import normalize_route_preview_input
 from core.services.process.template_hours import ProcessTemplateHours
-from core.services.process.workflow_state import stamp_stage_confirmation
+from core.services.process.workflow_settlement import settle_part_workflows
 from core.services.workbench.process.file_codec import encode_process_file
 from core.services.workbench.process.files import WorkbenchProcessFileService
 from core.services.workbench.process.queries import WorkbenchProcessQueryService
@@ -24,12 +24,11 @@ from core.services.workbench.process.stage_apply import (
     source_catalog,
     source_op_updates,
 )
-from data.repositories.part_repo import PartRepository
 from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
-from tests.workbench.calibration_adoption_support import INTENT, KEY, PREVIEW_INTENT, service, snapshot, token
+from tests.workbench.calibration_adoption_support import INTENT, KEY, service, snapshot, token
 from tests.workbench.calibration_adoption_support import adoption_case as _adoption_case  # noqa: F401
 from tests.workbench.calibration_adoption_support import ready_adoption_case as _ready_case  # noqa: F401
-from tests.workbench.process_commands_support import CONFIRMED_AT
+from tests.workbench.process_commands_support import SETTLED_NOW
 from tests.workbench.template_lineage_support import completed, create
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
@@ -45,10 +44,8 @@ def current(case):
 
 
 def confirm_hours(case):
-    with TransactionManager(case.conn).transaction():
-        PartRepository(case.conn).set_stage_confirmed_at('P1', 'route', CONFIRMED_AT)
-        for stage in ('source', 'hours'):
-            stamp_stage_confirmation(case.conn, 'P1', stage, confirmed_at=CONFIRMED_AT)
+    with TransactionManager(case.conn).transaction(begin_immediate=True):
+        settle_part_workflows(case.conn, ['P1'], now=SETTLED_NOW)
 
 
 def import_hours(case, value, fmt):
@@ -61,7 +58,7 @@ def import_hours(case, value, fmt):
     assert 'skipped_count' not in extra
     assert body['rows'][0]['changes']['unit_hours']['after'] == value
     with TransactionManager(case.conn).transaction(begin_immediate=True):
-        result = files.confirm_import(preview, discard_group_refs=[], confirm_zero_unit_hours=False, confirmed_at=CONFIRMED_AT)
+        result = files.confirm_import(preview, discard_group_refs=[], now=SETTLED_NOW)
     assert result.result == 'committed'
     assert result.data['rows'][0]['result'] == 'committed'
     assert current(case)['unit_hours'] == value
@@ -70,6 +67,7 @@ def import_hours(case, value, fmt):
 def test_all_writers_preserve_existing_batches_and_plans_after_adoption(ready_adoption_case):
     case = ready_adoption_case
     adopt(case)
+    assert current(case)['hours_confirmed_at'] is not None
     before = snapshot(case.conn)
     assert not schema_contract_issues(SchemaStructure(case.conn))
     ref, revision = case.template_ref, current(case)['revision']
@@ -78,21 +76,19 @@ def test_all_writers_preserve_existing_batches_and_plans_after_adoption(ready_ad
         ProcessTemplateHours(case.conn).revise_current(old, {'setup_hours': 0, 'unit_hours': 4.5})
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
-        with WorkbenchProcessQueryService(case.conn, part_ref=case.ref('part', 'P1')).read_snapshot() as scope:
-            workflow = scope.workflows()
         prepared = prepare_hours({'operations': [{'ref': ref, 'setup_hours': 0, 'unit_hours': 5.5}],
-                                  'groups': [], 'confirm_zero_unit_hours': False}, [old], [], workflow=workflow)
-        apply_prepared_hours(case.conn, prepared, op_changes=hours_op_changes(prepared[0]))
+                                  'groups': []}, [old], [])
+        apply_prepared_hours(case.conn, hours_op_changes(prepared[0]), prepared[1])
         assert current(case)['unit_hours'] == 5.5
     confirm_hours(case)
     import_hours(case, 6.5, 'csv')
     import_hours(case, 7.5, 'xlsx')
     assert current(case)['ref'] == ref and current(case)['revision'] == revision + 4
+    assert current(case)['hours_confirmed_at'] is not None
     latest = service(case.conn).repo.latest_adoption(ref)
     assert latest is not None and latest['new_unit_hours'] == 3
     for table in ('WorkbenchCalibrationAdoptions', 'WorkbenchCommandReceipts', 'BatchOperations', 'Schedule', 'ScheduleHistory'):
         assert snapshot(case.conn)[table] == before[table]
-    confirm_hours(case)
     new_id = create(case, 'AFTER-REVISION')
     assert case.conn.execute('SELECT unit_hours FROM BatchOperations WHERE id=?', (new_id,)).fetchone()[0] == 7.5
 
@@ -101,7 +97,7 @@ def test_repeated_adoption_uses_fresh_samples_of_the_current_version(ready_adopt
     case = ready_adoption_case
     first = adopt(case)['data']
     assert first['old_unit_hours'] == 1 and first['new_unit_hours'] == 3
-    blocked = service(case.conn).preview(case.template_ref, PREVIEW_INTENT)
+    blocked = service(case.conn).preview(case.template_ref)
     assert not blocked['validation']['can_adopt']
     assert [row['code'] for row in blocked['validation']['issues']] == ['insufficient_samples']
     completed(case, [2, 4, 6, 8, 10], prefix='SECOND', version=3)
@@ -198,11 +194,11 @@ def test_import_rejects_preview_made_stale_by_a_newer_import_without_a_file_hash
     changed = encode_process_file('hours', [{'business_code': 'P1', 'sequence': 1, 'unit_hours': 6}], 'csv').content
     other, _ = files.preview_import('hours', changed, file_format='csv', mode='upsert', target_ref=None)
     with TransactionManager(case.conn).transaction(begin_immediate=True):
-        files.confirm_import(other, discard_group_refs=[], confirm_zero_unit_hours=False, confirmed_at=CONFIRMED_AT)
+        files.confirm_import(other, discard_group_refs=[], now=SETTLED_NOW)
     assert current(case)['unit_hours'] == 6
     with pytest.raises(WorkbenchCommandRejected) as rejected:
         with TransactionManager(case.conn).transaction(begin_immediate=True):
-            files.confirm_import(preview, discard_group_refs=[], confirm_zero_unit_hours=False, confirmed_at=CONFIRMED_AT)
+            files.confirm_import(preview, discard_group_refs=[], now=SETTLED_NOW)
     assert rejected.value.code == 'stale_write'
     assert current(case)['unit_hours'] == 6
 
@@ -236,3 +232,26 @@ def test_calibration_median_uses_exact_decimal_ratios(adoption_case):
     row = facts['rows'][0]
     assert '_raw_suggested_unit_hours' not in row
     assert row['suggested_unit_hours'] == 0.667
+
+
+def test_calibration_adoption_freezes_settled_hours_stamp_and_uses_one_clock(ready_adoption_case):
+    """校准采纳在同事务用单次时钟结算并把真实 hours_confirmed_at 写入审计快照。"""
+    import json
+    from datetime import datetime
+
+    case = ready_adoption_case
+    fixed = datetime(2026, 10, 20, 8, 30, 0)
+    svc = service(case.conn, clock=lambda: fixed)
+    outcome = svc.confirm(case.template_ref, token(case), KEY, INTENT)
+    assert outcome['result'] == 'committed'
+    row = case.conn.execute(
+        'SELECT adopted_at, template_after FROM WorkbenchCalibrationAdoptions WHERE adoption_ref=?',
+        (outcome['data']['adoption_ref'],),
+    ).fetchone()
+    template_after = json.loads(row['template_after'])
+    op_stamp = case.conn.execute(
+        "SELECT hours_confirmed_at FROM PartOperations WHERE part_no='P1' AND seq=1"
+    ).fetchone()[0]
+    assert row['adopted_at'] == '2026-10-20T08:30:00'
+    assert op_stamp is not None
+    assert template_after['hours_confirmed_at'] == ['text', op_stamp]

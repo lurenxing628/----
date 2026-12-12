@@ -10,6 +10,7 @@ import pytest
 from flask import Blueprint
 
 from tests.workbench.material_actions_api_support import database, expire_contexts, snapshot, without_startup_logs
+from tests.workbench.resource_entity_support import WRITE_NOW, identity_for
 from tests.workbench.resource_file_support import exported, file_bytes
 
 BASE = "/api/workbench/v1"
@@ -123,6 +124,27 @@ def test_resource_import_rejects_english_column_names(client, kind):
     assert response.status_code == 422, response.get_json()
     error = response.get_json()["error"]
     assert error["code"] == "invalid_input" and error["fields"][0]["path"] == "headers"
+    assert snapshot(client) == before
+
+
+def test_resource_csv_saved_in_gb18030_imports_and_unreadable_bytes_stay_rejected(client):
+    """中文版 Excel 另存的普通 CSV 是 GB18030（GBK）编码：先按 UTF-8 读，读不出再严格按 GB18030 读；
+    两种都读不出的字节照旧整份拒收，提示里不再要求“UTF-8”。"""
+    def preview(content):
+        return client.post(BASE + "/imports/machine/preview", data={
+            "file": (BytesIO(content), "input.csv"), "format": "csv", "mode": "upsert"}, content_type="multipart/form-data")
+
+    response = preview("编号,名称,状态\r\nGB-M1,车床一号,可用\r\n".encode("gb18030"))
+    assert response.status_code == 200, response.get_data(as_text=True)
+    rows = response.get_json()["data"]["rows"]
+    assert [(row["business_code"], row["result"], row["after"]["label"], row["errors"]) for row in rows] == [
+        ("GB-M1", "new", "车床一号", [])]
+    before = snapshot(client)
+    rejected = preview("编号,名称,状态\r\nGB-M2,".encode("gb18030") + b"\xff\r\n")
+    assert rejected.status_code == 422, rejected.get_data(as_text=True)
+    error = rejected.get_json()["error"]
+    assert error["code"] == "invalid_input" and error["fields"][0]["path"] == "file"
+    assert "UTF-8" not in error["message"]
     assert snapshot(client) == before
 
 
@@ -325,9 +347,9 @@ def test_filtered_export_without_column_filters_preserves_toolbar_sort_order(cli
 
 def test_operator_export_reference_columns_read_like_the_preview_page_and_reimport_unchanged(client):
     """只读参考列按导入预检页面同一格写：明细逐条逐项写“项目：值”（创建时间换算成工厂本地时间），技能级别、是否主要、
-    停用原因、是否写中文，空明细写“未选”，没有值写“未填写”；只读文本不做回导编码（前导反斜线不加倍），CSV 照旧每个文本格加撇，
-    XLSX 照旧是文本格。“技能已声明”写“否”仍是非空格：CSV、XLSX 原样导回都判未改（空技能列表保持不变）；
-    把这一格清空再导回“清除”，才是明确声明没有技能。"""
+    停用原因、是否写中文，空明细写“未选”，没有值写“未填写”；只读文本不做回导编码（前导反斜线不加倍），CSV 非空文本格加撇，
+    XLSX 非空文本格是文本格。人员技能按三态导出：未声明写真正空格子（CSV 为空串、XLSX 为 None），明确无技能写“清除”，
+    有技能写编号列表；CSV、XLSX 原样导回均判未改；将未声明人员清空“技能已声明”并填“清除”，才是明确声明没有技能。"""
     import openpyxl
 
     with database(client) as conn:
@@ -358,28 +380,42 @@ def test_operator_export_reference_columns_read_like_the_preview_page_and_reimpo
         files[fmt] = result.data
     raw_csv = list(csv.reader(StringIO(files["csv"].decode("utf-8-sig"))))
     headers = raw_csv[0]
+    skill_col = headers.index("技能工种编号")
     book = openpyxl.load_workbook(BytesIO(files["xlsx"]))
     sheet = book.worksheets[0]
     assert [cell.value for cell in sheet[1]] == headers
-    assert all(value.startswith("'") for row in raw_csv[1:] for value in row)
-    assert all(cell.data_type == "s" for row in sheet.iter_rows(min_row=2) for cell in row)
+    # 未声明人员 OP-RF-1 的“技能工种编号”是真正空格子（不加撇、不为 \N）；其余每个格子均带防公式前缀 / 文本类型。
+    assert all(
+        value == "" if row[0] == "'OP-RF-1" and idx == skill_col else value.startswith("'")
+        for row in raw_csv[1:]
+        for idx, value in enumerate(row)
+    )
+    assert all(
+        cell.value is None if row[0].value == "OP-RF-1" and idx == skill_col else cell.data_type == "s"
+        for row in sheet.iter_rows(min_row=2)
+        for idx, cell in enumerate(row)
+    )
     read_back = {
-        "csv": {row[0][1:]: dict(zip(headers, (value[1:] for value in row))) for row in raw_csv[1:]},
+        "csv": {row[0][1:]: dict(zip(headers, (value[1:] if value.startswith("'") else value for value in row))) for row in raw_csv[1:]},
         "xlsx": {row[0].value: dict(zip(headers, (cell.value for cell in row))) for row in sheet.iter_rows(min_row=2)},
     }
     book.close()
-    reference = ("技能工种编号", "备注（只读）", "停用原因（只读）", "原班组编号（只读）", "技能已声明（只读）",
+    # “备注”是可写列，按回导编码写：空写 \N，反斜杠开头的再转义一次；只读参考列照页面写法，空写“未填写”。
+    reference = ("技能工种编号", "备注", "停用原因（只读）", "原班组编号（只读）", "技能已声明（只读）",
                  "原技能明细（只读）", "原设备授权（只读）")
-    expected = {
-        "OP-RF-1": ("清除", "未填写", "未填写", "未填写", "否", "未选", "未选"),
+    expected_common = {
         "OP-RF-2": ("清除", "=1+1", "请假", "未填写", "是", "未选", "未选"),
-        "OP-RF-3": ("OT-RA、OT-RB", "\\现场备注", "未填写", "未填写", "是",
+        "OP-RF-3": ("OT-RA、OT-RB", "\\\\现场备注", "未填写", "未填写", "是",
                     "工种编号：OT-RA · 技能级别：普通 · 是否主要：否 · 创建时间：2026-09-13 08:30:00；"
                     "工种编号：OT-RB · 技能级别：普通 · 是否主要：否 · 创建时间：2026-09-13 09:00:00",
                     "设备编号：MC-RF · 工号：OP-RF-3 · 技能级别：熟练 · 是否主要：是 · 创建时间：2026-09-13 10:00:00"),
     }
+    expected_by_fmt = {
+        "csv": {"OP-RF-1": ("", "\\N", "未填写", "未填写", "否", "未选", "未选"), **expected_common},
+        "xlsx": {"OP-RF-1": (None, "\\N", "未填写", "未填写", "否", "未选", "未选"), **expected_common},
+    }
     for fmt, rows in read_back.items():
-        assert {code: tuple(row[key] for key in reference) for code, row in rows.items()} == expected, fmt
+        assert {code: tuple(row[key] for key in reference) for code, row in rows.items()} == expected_by_fmt[fmt], fmt
         assert not any(value == r"\N" for row in rows.values() for key, value in row.items() if "只读" in key), fmt
 
     def preview(content, fmt):
@@ -388,17 +424,28 @@ def test_operator_export_reference_columns_read_like_the_preview_page_and_reimpo
         assert response.status_code == 200, response.get_data(as_text=True)
         return {row["business_code"]: (row["result"], row["errors"], row["changes"]) for row in response.get_json()["data"]["rows"]}
 
-    unchanged = dict.fromkeys(expected, ("unchanged", [], {}))
+    unchanged = dict.fromkeys(expected_by_fmt["csv"], ("unchanged", [], {}))
     declared = dict(unchanged, **{"OP-RF-1": ("update", [], {"skills_declared": {"before": False, "after": True}})})
     column = headers.index("技能已声明（只读）")
     assert preview(files["csv"], "csv") == unchanged
+    # 将未声明人员的只读占位清空并把技能列填成“清除”→ 明确声明没有任何技能。
+    def _patch_csv_row(row):
+        if row[0] != "'OP-RF-1":
+            return row
+        updated = list(row)
+        updated[skill_col] = "'清除"
+        updated[column] = ""
+        return updated
+
     blanked = StringIO(newline="")
-    csv.writer(blanked).writerows([row[:column] + [""] + row[column + 1:] if row[0] == "'OP-RF-1" else row for row in raw_csv])
+    csv.writer(blanked).writerows([_patch_csv_row(row) for row in raw_csv])
     assert preview(blanked.getvalue().encode("utf-8-sig"), "csv") == declared
     assert preview(files["xlsx"], "xlsx") == unchanged
     book = openpyxl.load_workbook(BytesIO(files["xlsx"]))
     sheet = book.worksheets[0]
-    next(row for row in sheet.iter_rows(min_row=2) if row[0].value == "OP-RF-1")[column].value = None
+    target_row = next(row for row in sheet.iter_rows(min_row=2) if row[0].value == "OP-RF-1")
+    target_row[skill_col].value = "清除"
+    target_row[column].value = None
     blanked_xlsx = BytesIO()
     book.save(blanked_xlsx)
     book.close()
@@ -433,7 +480,7 @@ def test_resource_work_type_errors_use_the_same_kind_specific_column_label(clien
     assert column_label(kind, "op_type_codes") == label
     assert next(column["label"] for column in public_columns(kind) if column["key"] == "op_type_codes") == label
     assert column_label("operator", "shift_profile_code") == "班次编号"
-    assert column_label("machine", "remark") == "备注（只读）"
+    assert column_label("machine", "remark") == "备注"
     headers = ["business_code", "label", "status", "op_type_codes"]
     values = ["T20-MISSING", "Missing work type", "可用", "T20-UNKNOWN-TYPE"]
     if kind == "supplier":
@@ -487,6 +534,46 @@ def test_op_type_import_marks_in_file_duplicate_labels_across_existing_and_confl
         ), row
 
 
+def test_rows_rejected_as_in_file_duplicates_no_longer_ask_for_extra_review(client):
+    # 同一编号在文件里出现两次、都改了状态：两行按重复拒绝，不会写入，也就不再要求额外核对；单独一行时停用仍要核对。
+    assert command(client, "supplier", new_preview(client, "supplier")).status_code == 200
+    twice = upload(client, "supplier", [("R1", "Resource 1", "停用"), ("R1", "Resource 1", "停用")])
+    assert twice.status_code == 200, twice.get_json()
+    assert [(row["result"], row["errors"][-1]["code"], row["requires_confirmation"]) for row in twice.get_json()["data"]["rows"]] == [
+        ("rejected", "duplicate_entry", False), ("rejected", "duplicate_entry", False)]
+    once = upload(client, "supplier", [("R1", "Resource 1", "停用")])
+    assert [(row["result"], row["requires_confirmation"]) for row in once.get_json()["data"]["rows"]] == [("update", True)]
+
+
+@pytest.mark.parametrize("kind", ("op_type", "machine", "operator", "supplier"))
+def test_resource_import_reference_count_is_unknown_only_for_a_row_that_names_no_record(client, kind):
+    # 漏了编号的行认不出是哪一条：关联数未知（null，页面显示“—”）；新编号没有任何关联，是真实的 0。
+    response = upload(client, kind, [("", "只有名称"), ("NEW-1", "新编号")],
+                      category="external" if kind == "op_type" else None, headers=("business_code", "label"))
+    assert response.status_code == 200, response.get_json()
+    assert [(row["business_code"], row["reference_count"]) for row in response.get_json()["data"]["rows"]] == [
+        (None, None), ("NEW-1", 0)]
+
+
+def test_resource_bulk_delete_count_is_unknown_for_a_selected_record_already_deleted(client):
+    # 选中的两台设备里 R1 已在别处删掉：失效那一行认不出是哪一条，关联数未知（null，页面显示“—”，与物料批删一致）；
+    # 认得出的 R2 照常给真实数。
+    def bulk_preview(refs):
+        listed = client.get(BASE + "/entities/machine").get_json()
+        response = client.post(BASE + "/entities/machine/bulk-preview", json={
+            "action": "delete", "refs": refs, "scope": {}, "snapshot_ref": listed["meta"]["snapshot_ref"]})
+        assert response.status_code == 200, response.get_json()
+        return response.get_json()["data"]
+
+    assert command(client, "machine", new_preview(client, "machine")).status_code == 200
+    refs = {row["business_code"]: row["ref"] for row in client.get(BASE + "/entities/machine").get_json()["data"]["entities"]}
+    deleted = command(client, "machine", bulk_preview([refs["R1"]]), key="resource-api-request-00002", operation="bulk")
+    assert deleted.status_code == 200, deleted.get_json()
+    rows = bulk_preview([refs["R1"], refs["R2"]])["rows"]
+    assert [(row["business_code"], row["result"], row["reference_count"]) for row in rows] == [
+        (None, "rejected", None), ("R2", "delete", 0)]
+
+
 def test_op_type_import_rejects_label_owned_by_another_saved_code_as_row_duplicate(client):
     # 名称已被库里另一个编号占用：新增行和改名行都按行级重复报错，不让整份文件变成 409。
     assert command(client, "op_type", new_preview(client, "op_type", "external")).status_code == 200
@@ -526,7 +613,7 @@ def test_resource_import_matches_saved_records_by_exact_business_code_and_reject
             with TransactionManager(conn).transaction():
                 prep = grp_reader.preparation_for("create", norm)
                 change = grp_reader.domain.prepare("create", norm, None, prep)
-                grp_reader.domain.apply_prepared(change)
+                grp_reader.domain.apply_prepared(change, now=WRITE_NOW)
         conn.commit()
     mach_seed = upload(
         client,
@@ -711,8 +798,7 @@ def test_relation_counts_and_supplier_relation_count_skip_unused_profile_joins_a
 
         reader = WorkbenchResourceQueryService(conn, "operator")
         rel_service = WorkbenchRelationFileService(conn, "operator_machine", reader=reader)
-        op_identity = reader.identities.find_active("operator", "OP-REL-1")
-        assert op_identity is not None
+        op_identity = identity_for(conn, "operator", "OP-REL-1")
         monkeypatch.setattr(
             WorkbenchRelationFileService,
             "_links_for",
@@ -762,7 +848,7 @@ def test_resource_import_new_row_collects_padded_code_and_status_errors_without_
     )
     assert bad_supplier.status_code == 200, bad_supplier.get_data(as_text=True)
     supplier_row, = bad_supplier.get_json()["data"]["rows"]
-    assert {err["field"] for err in supplier_row["errors"]} == {"business_code", "fields.default_days"}
+    assert {err["field"] for err in supplier_row["errors"]} == {"business_code", "default_days"}
 
     text_calls = []
     decoded_calls = []
@@ -1156,6 +1242,84 @@ def test_unordered_index_relation_export_shared_maps_and_single_pass_import_rela
             assert prev["can_confirm"] is True
             conf = command(client, kind_name, prev, key=f"r6-od-12-reuse-{idx:03d}")
             assert conf.status_code == 200 and conf.get_json()["result"] == "committed"
+
+
+def test_op_type_category_descriptor_template_instructions_and_workbench_terms_contracts(client):
+    """契约 2 & 契约 4b：工种模板与预检提示按 internal/external 分流且保持 file_stem='工种'；词表新增路径与快筛映射。"""
+    import openpyxl
+
+    from core.models.workbench_resource_file import INSTRUCTIONS, instructions_for, table_descriptor
+    from core.models.workbench_table_descriptor import INSTRUCTION_SHEET
+    from core.models.workbench_terms import (
+        ACTUAL_GANTT_FEEDBACK_FILTER_LABELS,
+        CALIBRATION_STATUS_FILTER_LABELS,
+        MAINTENANCE_ENTRY_PATHS,
+    )
+
+    general = table_descriptor("op_type")
+    internal = table_descriptor("op_type", category="internal")
+    external = table_descriptor("op_type", category="external")
+    assert (general["display_name"], general["file_stem"]) == ("工种", "工种")
+    assert (internal["display_name"], internal["file_stem"]) == ("自制工种", "工种")
+    assert (external["display_name"], external["file_stem"]) == ("外协工种", "工种")
+    assert instructions_for("op_type") == INSTRUCTIONS["op_type"]
+    assert "自制工种" in instructions_for("op_type", "internal")
+    assert "外协工种" in instructions_for("op_type", "external")
+    assert internal["sample_rows"] != external["sample_rows"]
+
+    internal_cat = next(c for c in internal["columns"] if c["key"] == "category")
+    external_cat = next(c for c in external["columns"] if c["key"] == "category")
+    internal_merge = next(c for c in internal["columns"] if c["key"] == "default_merge_mode")
+    external_merge = next(c for c in external["columns"] if c["key"] == "default_merge_mode")
+    assert internal_cat["enum"] == ("自制", "自制和外协都可")
+    assert "自制或自制和外协都可" in internal_cat["value_hint"] and "自制、外协" not in internal_cat["value_hint"]
+    assert "自制、自制和外协都可" in internal_cat["error_hint"] and "三种" not in internal_cat["error_hint"]
+    assert "按每行实际归属决定" in internal_merge["value_hint"] and "自制和外协都可" in internal_merge["value_hint"]
+    assert "归属为自制时留空" in internal_merge["value_hint"]
+    assert "对归属为自制的行填写了外协周期策略" in internal_merge["error_hint"]
+    assert external_cat["enum"] == ("外协", "自制和外协都可")
+    assert "外协或自制和外协都可" in external_cat["value_hint"] and "自制、外协" not in external_cat["value_hint"]
+    assert "外协、自制和外协都可" in external_cat["error_hint"] and "三种" not in external_cat["error_hint"]
+    assert "按每行实际归属决定" in external_merge["value_hint"] and "外协或自制和外协都可" in external_merge["value_hint"]
+
+    for category, title_prefix, filename_prefix, expected_hint in (
+        ("internal", "自制工种导入填写说明", "自制工种导入模板.xlsx", "自制或自制和外协都可"),
+        ("external", "外协工种导入填写说明", "外协工种导入模板.xlsx", "外协或自制和外协都可"),
+    ):
+        tpl = client.get(BASE + f"/templates/op_type?format=xlsx&category={category}")
+        assert tpl.status_code == 200
+        disposition = tpl.headers.get("Content-Disposition", "")
+        assert "自制自制" not in disposition and "外协外协" not in disposition
+        wb = openpyxl.load_workbook(BytesIO(tpl.data), read_only=True)
+        try:
+            sheet_rows = list(wb[INSTRUCTION_SHEET].iter_rows(values_only=True))
+        finally:
+            wb.close()
+        first_cell = sheet_rows[0][0]
+        assert first_cell == title_prefix, (category, filename_prefix)
+        cat_sheet_row = next(r for r in sheet_rows if r and r[0] == "归属")
+        cat_row_text = " ".join(str(cell or "") for cell in cat_sheet_row)
+        assert expected_hint in cat_row_text and "自制、外协或自制和外协都可" not in cat_row_text
+        merge_sheet_row = next(r for r in sheet_rows if r and r[0] == "外协周期策略")
+        merge_row_text = " ".join(str(cell or "") for cell in merge_sheet_row)
+        assert "按每行实际归属决定" in merge_row_text and "自制和外协都可" in merge_row_text
+
+        prev = upload(
+            client,
+            "op_type",
+            [("CAT-" + category.upper(), "类别测试", "自制" if category == "internal" else "外协")],
+            category=category,
+        )
+        assert prev.status_code == 200
+        assert prev.get_json()["data"]["instructions"] == instructions_for("op_type", category)
+
+    assert MAINTENANCE_ENTRY_PATHS["op_type_internal"] == "基础资料 → 自制工种"
+    assert MAINTENANCE_ENTRY_PATHS["machine_group"] == "基础资料 → 设备 → 维护设备组"
+    assert MAINTENANCE_ENTRY_PATHS["shift_profile"] == "基础资料 → 人员 → 维护班次"
+    assert MAINTENANCE_ENTRY_PATHS["part"] == "基础资料 → 工艺"
+    assert CALIBRATION_STATUS_FILTER_LABELS["collecting"] == "积累中"
+    assert CALIBRATION_STATUS_FILTER_LABELS["has_samples"] == "已有可用记录"
+    assert ACTUAL_GANTT_FEEDBACK_FILTER_LABELS == {"all": "全部工序", "reported": "有报工", "unreported": "待报工"}
 
 
 

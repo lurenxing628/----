@@ -30,6 +30,7 @@ from core.services.scheduler.run.schedule_input_contracts import (
     SolverResources,
 )
 from core.services.workbench.facts.piece_scope import build_piece_adoption_scope
+from core.services.workbench.facts.retention import RetentionSource
 from tests._support.algo_operations import make_algo_op
 from tests._support.schedule_decode import NO_END_DATE, required_hours_by_op_id
 
@@ -62,7 +63,8 @@ def _solver_input(algo_ops: List[Any], batches: Dict[str, Batch], config: Schedu
         seed_results=[],
         freeze=FreezeWindowOutcome(disabled_reason="config_disabled"),
         to_schedule=list(algo_ops),
-        outside_occupancies=(), unscheduled_external_seed_by_op={},
+        historical_occupancies=(), unscheduled_external_seed_by_op={},
+        retention_source_by_op_id={op.id: RetentionSource.NONE for op in algo_ops},
     )
     return SolverInput(
         batches=batches,

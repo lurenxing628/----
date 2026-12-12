@@ -6,12 +6,13 @@ from contextlib import contextmanager
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
-from data.repositories.part_repo import PartRepository
+from core.services.process.workflow_settlement import settle_part_workflows
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.plan_catalog_support import insert_schedule_row
-from tests.workbench.process_commands_support import CONFIRMED_AT
+from tests.workbench.process_commands_support import SETTLED_NOW
 from tests.workbench.process_query_support import ref_for, seed_process
 from tests.workbench.process_route_support import all_table_snapshot
+from tests.workbench.trial_support import record_template_births
 
 BASE = "/api/workbench/v1"
 PART = "PROC-001"
@@ -24,20 +25,20 @@ def seed_history(conn, *, scheduled=True):
     conn.execute("""INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,setup_hours,unit_hours)
         VALUES ('STAGE-API-OLD','PROC-B',10,'original batch operation','internal',7.5,8.25)""")
     key = conn.execute("SELECT id FROM BatchOperations WHERE op_code='STAGE-API-OLD'").fetchone()[0]
+    record_template_births(conn, "PROC-B")
     if scheduled:
         insert_schedule_row(conn, 1, key, "2026-10-01T08:00:00", "2026-10-01T09:00:00")
     conn.commit()
 
 
-def seed_stage_scale(conn, code, count, *, confirmed_route=True):
-    conn.execute("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES (?,?,?,'yes')",
-                 (code, "Stage scale " + str(count), "existing route"))
-    conn.executemany("""INSERT INTO PartOperations(part_no,seq,op_type_name,op_type_id,source,setup_hours,unit_hours)
-        VALUES (?,?,'Turning','PROC-IN','internal',0,1)""", [(code, seq) for seq in range(1, count + 1)])
-    conn.commit()
-    if confirmed_route:
-        with TransactionManager(conn).transaction(begin_immediate=True):
-            PartRepository(conn).set_stage_confirmed_at(code, "route", CONFIRMED_AT)
+def seed_stage_scale(conn, code, count):
+    """另一件 ``count`` 道自制工序的零件：先写真实工序，再像生产写入那样结算它的确认章。"""
+    with TransactionManager(conn).transaction(begin_immediate=True):
+        conn.execute("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES (?,?,?,'yes')",
+                     (code, "Stage scale " + str(count), "existing route"))
+        conn.executemany("""INSERT INTO PartOperations(part_no,seq,op_type_name,op_type_id,source,setup_hours,unit_hours)
+            VALUES (?,?,'Turning','PROC-IN','internal',0,1)""", [(code, seq) for seq in range(1, count + 1)])
+        settle_part_workflows(conn, [code], now=SETTLED_NOW)
 
 
 @pytest.fixture(name="stage_api")
@@ -121,7 +122,7 @@ class StageAPI:
 
     def source(self, code=PART):
         return {"operations": [{"ref": row["ref"], "source": row["source"], "op_type_ref": row["op_type_ref"],
-                                "supplier_ref": row["supplier_ref"], "confirmed": True}
+                                "supplier_ref": row["supplier_ref"]}
                                for row in self.detail(code)["data"]["operations"] if row["status"] == "active"],
                 "discard_group_refs": []}
 
@@ -132,7 +133,7 @@ class StageAPI:
         return {"operations": [{"ref": row["ref"], **({"setup_hours": row["setup_hours"], "unit_hours": row["unit_hours"]}
                   if row["source"] == "internal" else {"external_days": row["external_days"]})} for row in active],
                 "groups": [{"ref": row["ref"], "total_days": row["total_days"]} for row in entity["external_groups"]
-                           if row["ref"] in groups and row["merge_mode"] == "merged"], "confirm_zero_unit_hours": True}
+                           if row["ref"] in groups and row["merge_mode"] == "merged"]}
 
     def preview(self, action, payload, code=PART):
         detail = self.detail(code)

@@ -57,19 +57,20 @@ def _read(case, scope_range, monkeypatch):
     schedule_rows = PlanReadContext.schedule_rows
     read_summary = SchedulePlanQueryRepository.read_baseline_summary
     page_pairs = SchedulePlanQueryRepository.page_baseline_pairs
-    project_frozen = baseline_mod.project_frozen_tasks
+    project_tasks = baseline_mod.project_tasks
+    base_ref = case.plan_ref(2)
 
     def tracked_rows(context, version):
         whole_versions.append(version)
         return schedule_rows(context, version)
 
-    def tracked_summary(repo, *, base_version, selected_version, window):
+    def tracked_summary(repo, *, base_version, selected_version, window, **kwargs):
         summary_versions.append((base_version, selected_version))
         return read_summary(
-            repo, base_version=base_version, selected_version=selected_version, window=window
+            repo, base_version=base_version, selected_version=selected_version, window=window, **kwargs
         )
 
-    def tracked_pairs(repo, *, base_version, selected_version, window, offset, limit):
+    def tracked_pairs(repo, *, base_version, selected_version, window, offset, limit, **kwargs):
         paged_versions.append((base_version, selected_version))
         return page_pairs(
             repo,
@@ -78,16 +79,18 @@ def _read(case, scope_range, monkeypatch):
             window=window,
             offset=offset,
             limit=limit,
+            **kwargs,
         )
 
-    def tracked_frozen(plan_ref, rows, seed_segments):
-        frozen_projections.append(len(rows))
-        return project_frozen(plan_ref, rows, seed_segments)
+    def tracked_projection(plan_ref, rows, seed_segments, *, efforts=None):
+        if plan_ref == base_ref:
+            frozen_projections.append(len(rows))
+        return project_tasks(plan_ref, rows, seed_segments, efforts=efforts)
 
     monkeypatch.setattr(PlanReadContext, "schedule_rows", tracked_rows)
     monkeypatch.setattr(SchedulePlanQueryRepository, "read_baseline_summary", tracked_summary)
     monkeypatch.setattr(SchedulePlanQueryRepository, "page_baseline_pairs", tracked_pairs)
-    monkeypatch.setattr(baseline_mod, "project_frozen_tasks", tracked_frozen)
+    monkeypatch.setattr(baseline_mod, "project_tasks", tracked_projection)
     reader = WorkbenchPlanQueryService(case.conn)
     scope = PlanReadScope(case.plan_ref(3), *scope_range)
     with reader.read_snapshot() as context:
@@ -164,8 +167,8 @@ def test_frozen_resource_entries_preserve_four_tier_priority_and_pre_dedupe(ledg
     # v2 原安排：
     # - closed_1 / closed_2 两道工序同用历史独有 M2/O2（测试冻结项前置去重）
     # - moved 用 M1/O1（v3 挪到窗外，测试第 3 级窗外当前安排优先于第 4 级冻结项）
-    # - seed 用 M3/O3（v3 为窗内 execution_seed，实占段跑在 M3/O3，测试第 2 级实占段优先于冻结项）
-    # - in_scope 用 M4/O4（v3 仍在窗内，测试第 1 级窗内当前安排优先于冻结项）
+    # - seed 用 M3/O3（v3 为窗内 execution_seed，主资源与 in_scope 同在 M3/O3，测试第 1 级窗内当前安排优先于冻结项）
+    # - in_scope 用 M4/O4（v3 改排到 M3/O3，M4/O4 只剩 seed 的后段实占，测试第 2 级实占段优先于冻结项）
     mid = "2026-09-09T09:00:00"
     publish_official_plan(
         conn,
@@ -180,8 +183,9 @@ def test_frozen_resource_entries_preserve_four_tier_priority_and_pre_dedupe(ledg
     )
     conn.commit()
     # B1 两道工序按先后顺序在 M2/O2 完工并整批结案退出 v3；
-    # B3（数量 2）的 seed 工序登记真实两段正时长报工（前段 M3/O3、后段 M4/O4），使两段均经执行种子分段路径进入目录，
-    # 且 v3 任务行自身落于末段资源 M4/O4（M3/O3 仅由第 2 级执行种子实占段登记）。
+    # B3（数量 2）的 seed 工序登记真实两段正时长报工（前段 M3/O3、后段 M4/O4），使两段均经执行种子分段路径进入目录；
+    # v3 执行种子行与正式落库同规则以最早正时长报工段 M3/O3 为主资源，in_scope 排在 M3/O3 的后半段，
+    # M4/O4 仅由第 2 级执行种子实占段登记。
     for op_key, start_ts, end_ts in (("closed_1", START, mid), ("closed_2", mid, END)):
         outcome = case.command(
             "create",
@@ -218,11 +222,11 @@ def test_frozen_resource_entries_preserve_four_tier_priority_and_pre_dedupe(ledg
         3,
         [
             row("moved", "M1", "O1", start=MOVED_START, end=MOVED_END),
-            row("seed", "M4", "O4", basis_kind="execution_seed"),
-            row("in_scope", "M4", "O4"),
+            row("seed", "M3", "O3", basis_kind="execution_seed"),
+            row("in_scope", "M3", "O3", start=mid, end=END),
         ],
     )
-    # 全部设备改名：只有历史独有的 M2 应保留原安排冻结名，其余三层均保留最新实时名。
+    # 全部设备改名：四层均严格显示该版采用时冻结的名称，不被活表改名覆盖。
     conn.execute("UPDATE Machines SET name='Lathe Live' WHERE machine_id='M1'")
     conn.execute("UPDATE Machines SET name='Mill Renamed' WHERE machine_id='M2'")
     conn.execute("UPDATE Machines SET name='Grinder Live' WHERE machine_id='M3'")
@@ -250,9 +254,9 @@ def test_frozen_resource_entries_preserve_four_tier_priority_and_pre_dedupe(ledg
         ("operator", "O2"),
     ]
     directory = {(entry["kind"], entry["business_code"]): entry["label"] for entry in workspace["resources"]}
-    assert directory[("machine", "M4")] == "Drill Live"
-    assert directory[("machine", "M3")] == "Grinder Live"
-    assert directory[("machine", "M1")] == "Lathe Live"
+    assert directory[("machine", "M4")] == "Drill Old"
+    assert directory[("machine", "M3")] == "Grinder Old"
+    assert directory[("machine", "M1")] == "Lathe"
     assert directory[("machine", "M2")] == "Mill Old"
 
 
@@ -366,21 +370,23 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
     v2 = adopt_run("seg-v2")
     reader = WorkbenchPlanQueryService(conn)
     graph_reads = []
-    orig_gantt_graph = PlanReadContext.gantt_graph
+    read_document = SchedulePlanQueryRepository.get_history_document_column
 
-    def tracked_graph(ctx, version):
-        graph_reads.append(version)
-        return orig_gantt_graph(ctx, version)
+    def tracked_document(repo, version, column):
+        if column == "gantt_graph_json":
+            graph_reads.append(version)
+        return read_document(repo, version, column)
 
-    monkeypatch.setattr(PlanReadContext, "gantt_graph", tracked_graph)
+    monkeypatch.setattr(SchedulePlanQueryRepository, "get_history_document_column", tracked_document)
     scope_v2 = PlanReadScope(v2["plan_ref"])
     with reader.read_snapshot() as context:
         reader.workspace(context, scope_v2)
-    assert graph_reads == []
+    assert graph_reads == [v2["version"]]
 
+    graph_reads.clear()
     with reader.read_snapshot() as context:
         detail_v2, _, _ = reader.baseline_comparison(context, scope_v2)
-    assert graph_reads == [v2["version"]]
+    assert sorted(graph_reads) == [v1["version"], v2["version"]]
     op_ref = conn.execute(
         "SELECT operation_ref FROM Schedule WHERE version=? AND op_id=?", (v2["version"], case.op_id)
     ).fetchone()[0]
@@ -405,8 +411,9 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
     scope_v3 = PlanReadScope(v3["plan_ref"])
     with reader.read_snapshot() as context:
         reader.workspace(context, scope_v3)
-    assert graph_reads == []
+    assert graph_reads == [v3["version"]]
 
+    graph_reads.clear()
     with reader.read_snapshot() as context:
         detail_v3, _, _ = reader.baseline_comparison(context, scope_v3)
     assert sorted(graph_reads) == [v2["version"], v3["version"]]
@@ -445,14 +452,22 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
 
 
 def test_ordered_resources_merges_adjacent_duplicates_and_preserves_non_adjacent_revisits():
+    from core.services.workbench.facts.history_documents import FrozenSegment
+    from core.services.workbench.plan.occupancy import VersionOccupancy
+
     row = {"operation_ref": "op1", "source": "internal", "basis_kind": "execution_seed", "is_point_event": 0}
-    segs = [
-        {"machine_ref": "m1", "machine_label": "M1", "operator_ref": "o1", "operator_label": "O1"},
-        {"machine_ref": "m1", "machine_label": "M1", "operator_ref": "o1", "operator_label": "O1"},
-        {"machine_ref": "m2", "machine_label": "M2", "operator_ref": "o2", "operator_label": "O2"},
-        {"machine_ref": "m1", "machine_label": "M1", "operator_ref": "o1", "operator_label": "O1"},
-    ]
-    ordered = baseline_mod._ordered_resources(row, segments_by_op={"op1": segs}, live_resources=None)
+    t0, t1 = datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 9, 0)
+    segs = tuple(
+        FrozenSegment(t0, t1, t0.isoformat(), t1.isoformat(), m_ref, m_lbl, o_ref, o_lbl, f"rep-{idx}")
+        for idx, (m_ref, m_lbl, o_ref, o_lbl) in enumerate((
+            ("m1", "M1", "o1", "O1"),
+            ("m1", "M1", "o1", "O1"),
+            ("m2", "M2", "o2", "O2"),
+            ("m1", "M1", "o1", "O1"),
+        ))
+    )
+    occ = VersionOccupancy({"op1": segs}, {}, {"machine": {}, "operator": {}}, {})
+    ordered = baseline_mod._ordered_resources(row, occupancy=occ)
     assert ordered["machine"] == [
         {"ref": "m1", "label": "M1"},
         {"ref": "m2", "label": "M2"},
@@ -460,9 +475,9 @@ def test_ordered_resources_merges_adjacent_duplicates_and_preserves_non_adjacent
     ]
 
 
-def test_project_frozen_tasks_exposes_frozen_supplier_and_resource_labels_across_adoptions(candidate_case):
-    """R6-MIN02：原安排任务 DTO 直接携带冻结的 machine_label / operator_label / supplier_label，
-    两次正式采用间修改供应商与设备/人员名称时，原安排保留旧版冻结名、当前版展示新名。"""
+def test_plan_tasks_expose_each_versions_frozen_supplier_and_resource_labels_across_adoptions(candidate_case):
+    """R6-MIN02 / R11：原安排与当前版任务同一份任务 DTO，都直接携带本版冻结的 machine_label / operator_label /
+    supplier_label；两次正式采用间修改供应商与设备/人员名称时，原安排保留旧版冻结名、当前版展示新名。"""
     case, conn = candidate_case, candidate_case.conn
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','表面处理','external')")
     conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','外协一厂旧名',1)")
@@ -515,7 +530,55 @@ def test_project_frozen_tasks_exposes_frozen_supplier_and_resource_labels_across
     assert by_op[ext_op_ref]["before"]["supplier_label"] == "外协一厂旧名"
     assert by_op[ext_op_ref]["before"]["machine_label"] is None
     assert by_op[ext_op_ref]["before"]["operator_label"] is None
+    # 同一家供应商只是改名：供应商永久编号没变，不算安排变化。
+    assert "supplier_ref" not in by_op[ext_op_ref]["changed_fields"]
+    current = {task["operation_ref"]: task for task in workspace["tasks"]}
+    assert current[ext_op_ref]["supplier_ref"] == by_op[ext_op_ref]["before"]["supplier_ref"] is not None
+    assert current[ext_op_ref]["supplier_label"] == "外协一厂新名"
+    assert current[int_op_ref]["supplier_ref"] is None and current[int_op_ref]["supplier_label"] is None
     directory = {(entry["kind"], entry["business_code"]): entry["label"] for entry in workspace["resources"]}
     assert directory[("supplier", "S1")] == "外协一厂新名"
     assert directory[("machine", "M1")] == "主设备新名"
     assert directory[("operator", "O1")] == "操作员新名"
+
+
+def test_baseline_compares_outsourcing_supplier_by_each_versions_frozen_ref(candidate_case):
+    """R11：原安排对照把外协供应商纳入比较字段：两次正式采用间工序换了外协供应商，按两版各自冻结的供应商永久编号
+    判为变化；原安排与当前版任务各带本版冻结的供应商名称。"""
+    case, conn = candidate_case, candidate_case.conn
+    conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','表面处理','external')")
+    conn.executemany("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES (?,?,1)",
+                     (("S1", "外协一厂"), ("S2", "外协二厂")))
+    conn.executemany("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES (?,'T_EXT')", (("S1",), ("S2",)))
+    conn.execute(
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
+        "VALUES ('P1',2,'T_EXT','表面处理','external','S1',1)"
+    )
+    ext_op_id = case.operation(seq=2, op_code="OP-EXT", op_type_id="T_EXT", op_type_name="表面处理", source="external",
+                               supplier_id="S1", ext_days=1, machine_id=None, operator_id=None)
+    conn.commit()
+    _adopt(case, "supplier-switch-v1", "B1", start_date="2026-09-09", end_date="2026-09-14")
+    conn.execute("UPDATE BatchOperations SET supplier_id='S2' WHERE id=?", (ext_op_id,))
+    conn.commit()
+    v2 = _adopt(case, "supplier-switch-v2", "B1", start_date="2026-09-09", end_date="2026-09-14")
+    ext_op_ref, int_op_ref = (
+        conn.execute("SELECT operation_ref FROM Schedule WHERE version=? AND op_id=?", (v2["version"], op_id)).fetchone()[0]
+        for op_id in (ext_op_id, case.op_id)
+    )
+
+    reader = WorkbenchPlanQueryService(conn)
+    scope = PlanReadScope(v2["plan_ref"])
+    with reader.read_snapshot() as context:
+        workspace, _ = reader.workspace(context, scope)
+    with reader.read_snapshot() as context:
+        detail, _, _ = reader.baseline_comparison(context, scope)
+
+    assert "supplier_ref" in detail["compared_fields"]
+    by_op = {item["operation_ref"]: item for item in detail["items"]}
+    assert "supplier_ref" in by_op[ext_op_ref]["changed_fields"] and by_op[ext_op_ref]["change"] == "changed"
+    assert "supplier_ref" not in by_op[int_op_ref]["changed_fields"]
+    current = {task["operation_ref"]: task for task in workspace["tasks"]}
+    assert (by_op[ext_op_ref]["before"]["supplier_ref"], by_op[ext_op_ref]["before"]["supplier_label"]) == (
+        case.ref("supplier", "S1"), "外协一厂")
+    assert (current[ext_op_ref]["supplier_ref"], current[ext_op_ref]["supplier_label"]) == (
+        case.ref("supplier", "S2"), "外协二厂")

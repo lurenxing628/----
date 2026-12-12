@@ -17,6 +17,7 @@ from core.services.workbench.history.export import write_history_export
 from core.services.workbench.history.queries import read_history_all
 from core.services.workbench.run.decision_export import read_decision_export, write_run_decision_export
 from tests.workbench.decision_history_support import exported_history_references, four_source_case
+from tests.workbench.run_decision_support import FIRST_READ
 
 
 @pytest.fixture(scope="module")
@@ -25,7 +26,7 @@ def materialized_exports(tmp_path_factory):
     with four_source_case(tmp_path_factory.mktemp("decision-export-process")) as case:
         refs = case.history_refs
         run, _snapshot = read_decision_export(case.conn, refs["run_ref"], "overview",
-            bind_snapshot=lambda scope, state: state, selected_candidate_ref=refs["candidate_ref"])
+            **FIRST_READ, selected_candidate_ref=refs["candidate_ref"])
         history, _scope = read_history_all(case.conn, {
             "timeline": "official", "selected_entry_ref": "adoption:" + refs["trial_receipt_ref"],
             "reference_run_ref": refs["run_ref"],

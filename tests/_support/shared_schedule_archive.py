@@ -11,12 +11,22 @@ from core.models.enums import SortStrategy
 from core.models.objective import target_objectives_for
 from core.services.scheduler.run.optimizer.multi_start import _evaluate_multi_start_candidate
 from core.services.scheduler.run.optimizer.search_report import OptimizationSearchReportState
-from core.services.scheduler.run.optimizer.shared_archive import CandidateArchiveRef, SharedScheduleArchive
+from core.services.scheduler.run.optimizer.shared_archive import (
+    CandidateArchiveRef,
+    SharedArchiveIdentities,
+    SharedScheduleArchive,
+)
 from core.services.scheduler.run.optimizer.shared_decode import decode_and_metrics
 from core.services.scheduler.run.schedule_shared_search import open_shared_search
 from tests._support.algo_operations import make_algo_op, make_batch
 from tests._support.optimizer_graph_ready_benchmark import ContinuousCalendar
-from tests._support.schedule_decode import NO_END_DATE, config_snapshot, prepared_metrics, required_hours_by_op_id
+from tests._support.schedule_decode import (
+    NO_END_DATE,
+    config_snapshot,
+    prepared_metrics,
+    required_hours_by_op_id,
+    shared_process_ledger,
+)
 
 START = datetime(2026, 10, 13, 20)
 OPERATIONS = tuple(make_algo_op(id=index, batch_id=f"B{index}") for index in (1, 2, 3))
@@ -65,9 +75,11 @@ def _candidate(results, *, objective="min_tardiness", failures=(), fixed_seed=()
     }
 
 
-def _archive(primary="min_tardiness", *, limit=64):
+def _archive(primary="min_tardiness", *, limit=64, identities=None):
     return SharedScheduleArchive(
-        primary, target_objectives_for(primary), {1, 2, 3}, set(BATCHES), retention_limit=limit,
+        primary, target_objectives_for(primary), {1, 2, 3}, set(BATCHES),
+        identities=SharedArchiveIdentities() if identities is None else identities,
+        retention_limit=limit,
     )
 
 
@@ -104,9 +116,18 @@ def arrangement_search(primary="min_tardiness", *, batches=BATCHES, clock=lambda
     return open_shared_search(
         objective_name=primary, scheduler=ArrangementScheduler(), operations=list(OPERATIONS), batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(OPERATIONS, batches), seed_results=[], downtime_map={},
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None, start_dt=START, end_date=NO_END_DATE,
-        readiness_gate_enabled=False, clock=clock, started_at=0.0, deadline=deadline, configured_seconds=deadline)
+        readiness_gate_enabled=False,
+        ledger=shared_process_ledger(primary, clock=clock, started_at=0.0, deadline=deadline, configured_seconds=deadline))
+
+
+def search_winner_event_ids(search):
+    return {
+        target: search.evidence_event_ids.get(selected_id) if selected_id is not None else None
+        for target in search.archive.target_objectives
+        for selected_id in (search.archive.selected_entry(target),)
+    }
 
 
 def observe_arrangement(search, objective, rows, *, order, origin, elapsed_ms, failures=(), trial=False):

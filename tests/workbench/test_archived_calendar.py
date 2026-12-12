@@ -38,7 +38,7 @@ def scoped_archive(conn, batch_refs=()):
     """A run archive captured as admission captures it: bound to the selected batches' active closure first."""
     capture = ProductionFactsCapture(conn)
     capture.bind_scope(resolve_active_scope(conn, batch_refs=batch_refs))
-    return capture.scoped_archive(batch_refs)
+    return capture.scoped_archive(batch_refs, baseline_version=None, busy_operation_refs=())
 
 
 def downtime(start, end, status="active"):

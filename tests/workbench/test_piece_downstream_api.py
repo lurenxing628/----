@@ -16,11 +16,13 @@ FIELDS = ('piece_id', 'quantity', 'batch_quantity', 'quantity_basis', 'quantity_
 
 
 def _listed(task):
-    """The part of a task its list row carries: no write contexts, correction history, voided reports or detail-only plan relation."""
+    """The part of a task its list row carries: no write contexts, correction history, voided reports or detail-only plan relation / resource business codes."""
     execution = {key: value for key, value in task['execution'].items() if key not in ('write_context', 'voided_reports')}
     execution['reports'] = [
         {key: value for key, value in report.items()
-         if key not in ('write_context', 'correction_history', 'recorded_plan_relation')}
+         if key not in ('write_context', 'correction_history', 'recorded_plan_relation',
+                        'actual_machine_business_code', 'actual_operator_business_code',
+                        'actual_machine_recordable_now', 'actual_operator_recordable_now')}
         for report in execution['reports']
     ]
     return dict(task, execution=execution)
@@ -57,11 +59,31 @@ def verify_chain(client, case, plan):
     actual = read_body(client, ACTUAL, plan_ref=plan['plan_ref'])
     assert formal['gantt_graph']['nodes_complete'] is False
     assert formal['gantt_graph']['node_count'] == len(formal_graph['nodes'])
-    assert actual['data']['gantt_graph'] == {
+    actual_graph = actual['data']['gantt_graph']
+    actual_items = {i['task']['task_ref']: i for i in actual['data']['items']}
+    expected_nodes = {n['task_ref']: n for n in formal_graph['nodes']}
+    assert len(actual_graph['nodes']) == len(formal_graph['nodes'])
+    stripped_nodes = []
+    for node in actual_graph['nodes']:
+        task_ref = node['task_ref']
+        item_task = actual_items[task_ref]['task']
+        if node['basis_kind'] == 'planned' and node['start'] != node['end']:
+            assert node['reservation'] == {
+                'start': item_task['start'],
+                'end': item_task['end'],
+                'machine_ref': item_task['machine_ref'],
+                'operator_ref': item_task['operator_ref'],
+                'retention_reason': item_task['retention_reason'],
+            }, task_ref
+        else:
+            assert 'reservation' not in node, task_ref
+        stripped = {k: v for k, v in node.items() if k != 'reservation'}
+        assert stripped == expected_nodes[task_ref], task_ref
+        stripped_nodes.append(stripped)
+    assert {**actual_graph, 'nodes': stripped_nodes} == {
         k: v for k, v in formal_graph.items() if k not in ('node_count', 'nodes_complete')
     }
     original = {t['task_ref']: t for t in formal['tasks']}
-    actual_items = {i['task']['task_ref']: i for i in actual['data']['items']}
     assert set(original) == set(actual_items) == {t['task_ref'] for t in field['data']['tasks']}
     for task in field['data']['tasks']:
         source, item = original[task['task_ref']], actual_items[task['task_ref']]

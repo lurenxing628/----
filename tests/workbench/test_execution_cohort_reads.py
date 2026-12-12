@@ -52,7 +52,7 @@ def test_bounded_cohort_matches_single_load_with_revisions_voids_and_legacy(ledg
         assert [len(group) for group in reads] == [2, 1]
         assert len(clocks) == 1
     with case.ledger.read_snapshot() as scope:
-        window = case.ledger.workspace_window(scope, case.plan_ref(2), refs, include_history=True,
+        window = case.ledger.workspace_window(scope, refs, comparison_plan_ref=case.plan_ref(2), include_history=True,
                                               event_limit=ReportEventLimit(100, "too many", effective_reports=False))
     # 读快照里只装事实和资源身份；投影在快照外做，只投有效报工和它们的更正链，不构造已撤销报工。
     workspace = window.project()
@@ -64,7 +64,13 @@ def test_bounded_cohort_matches_single_load_with_revisions_voids_and_legacy(ledg
     with case.ledger.read_snapshot() as scope:
         single = case.ledger.load(scope, refs, comparison_plan_ref=case.plan_ref(2))
         expected = list(project_loaded_fact_map(single).by_ref.values())
-    assert content_text(facts) == content_text(single)
+    # 带历史的装载与只读有效报工的装载同形：全量装载的 active_loaded 是空集、active_reports 是空表。
+    assert facts["active_loaded"] == single["active_loaded"] == set() and facts["active_reports"] == {}
+    assert facts["effective_paused"] == single["effective_paused"] == set()
+    assert (
+        content_text({**facts, "active_loaded": None, "effective_paused": None})
+        == content_text({**single, "active_loaded": None, "effective_paused": None})
+    )
     assert [row.to_dict() for row in projected] == [row.to_dict() for row in expected]
     assert len(workspace["projections"][refs[1]]["reports"][0]["correction_history"]) == 2
     assert len(history_view(projected[2], facts["reports"][refs[2]], facts["voids"])["voided_reports"]) == 1
@@ -99,7 +105,7 @@ def test_window_event_budget_counts_revisions_and_void_events_before_projecting(
     def window(include_history, limit, *, effective_reports=False):
         with case.ledger.read_snapshot() as scope:
             loaded = case.ledger.workspace_window(
-                scope, case.plan_ref(2), refs, include_history=include_history,
+                scope, refs, comparison_plan_ref=case.plan_ref(2), include_history=include_history,
                 event_limit=ReportEventLimit(limit, _TOO_MANY, effective_reports=effective_reports))
         return loaded.project()
 
@@ -195,7 +201,6 @@ def test_chunked_active_cohort_reads_each_chunk_within_the_remaining_report_budg
 
 def test_large_cohort_reads_each_plan_task_map_once_for_all_chunks(ledger_case, monkeypatch):
     from core.services.execution import ledger_reader
-    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 
     case = ledger_case
     ids = three_operations(case)
@@ -205,26 +210,29 @@ def test_large_cohort_reads_each_plan_task_map_once_for_all_chunks(ledger_case, 
     headers = case.ledger.repo.task_headers(tasks)
     refs = [headers[task]["operation_ref"] for task in tasks[:-1]]
     plan_ref = case.plan_ref(3)
-    calls = []
-    original = WorkbenchExecutionRepository.task_rows
-
-    def task_rows(repo, selected, selected_plan):
-        calls.append((list(selected), selected_plan))
-        return original(repo, selected, selected_plan)
-
-    monkeypatch.setattr(WorkbenchExecutionRepository, "task_rows", task_rows)
+    statements = []
     monkeypatch.setattr(ledger_reader, "MAX_OPERATIONS", 2)
-    with case.ledger.read_snapshot() as scope:
-        loaded = case.ledger.load(scope, refs)
-        assert set(loaded["current_tasks"]) == set(refs)
-        assert set(scope.task_maps[plan_ref]) == set(refs)
-        assert case.ledger.load(scope, refs)["current_tasks"] == loaded["current_tasks"]
-        # 整个同批每个计划只预读一次，分块装载都复用它，不按分块重查计划。
-        assert calls == [(refs, plan_ref)]
-    # A fresh snapshot reads again, only the operations it asks for.
-    with case.ledger.read_snapshot() as scope:
-        case.ledger.load(scope, refs[:2])
-    assert calls[1:] == [(refs[:2], plan_ref)]
+    case.conn.set_trace_callback(statements.append)
+    try:
+        with case.ledger.read_snapshot() as scope:
+            loaded = case.ledger.load(scope, refs, comparison_plan_ref=plan_ref)
+            assert set(loaded["current_tasks"]) == set(loaded["comparison_tasks"]) == set(refs)
+            assert set(scope.in_use_tasks[plan_ref]) == set(scope.archived_tasks[plan_ref]) == set(refs)
+            first_plan_reads = [stmt for stmt in statements if "FROM Schedule s" in stmt]
+            # 整批跨 2 个分块但只预读一次在用与归档任务表，且仅命中请求的 3 道工序。
+            assert len(first_plan_reads) == 2
+            statements.clear()
+            again = case.ledger.load(scope, refs, comparison_plan_ref=plan_ref)
+            assert (again["current_tasks"], again["comparison_tasks"]) == (loaded["current_tasks"], loaded["comparison_tasks"])
+            assert [stmt for stmt in statements if "FROM Schedule s" in stmt] == []
+        # 新快照按实际请求重新读库；不传对照计划时不读归档任务。
+        statements.clear()
+        with case.ledger.read_snapshot() as scope:
+            fresh = case.ledger.load(scope, refs[:2])
+        assert set(fresh["current_tasks"]) == set(refs[:2]) and fresh["comparison_tasks"] == {}
+        assert len([stmt for stmt in statements if "FROM Schedule s" in stmt]) == 1
+    finally:
+        case.conn.set_trace_callback(None)
 
 
 def test_field_visible_finish_dates_narrow_before_ledger_and_keep_inclusive_days(ledger_case, monkeypatch):

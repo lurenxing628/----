@@ -11,6 +11,7 @@ import pytest
 from openpyxl import load_workbook
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.batch import parse_stored_due_date
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_plan_scope import PlanReadScope
 from core.models.workbench_run_candidate import RunCandidateReadScope
@@ -21,7 +22,7 @@ from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.facts.delivery_projection import (
     DeliveryBatch,
     DeliveryTask,
-    delivery_batch_delta,
+    delivery_batch_comparison,
     delivery_pair_comparable,
     delivery_summary,
     known_delivery_batch_refs,
@@ -35,15 +36,18 @@ from tests.workbench.dashboard_support import dashboard_case as _dashboard_case 
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_candidate_support import compute
+from tests.workbench.run_decision_support import FIRST_READ
+from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
+from tests.workbench.trial_support import written_scenario
 
 
 def batch_delivery(due: Any = "2026-10-13", *, finish="2026-10-13T12:00:00", missing=False,
                    deferred=False, part_name: Optional[str] = "零件"):
     batch = {"batch_id": "B1", "part_no": "P1", "part_name": part_name, "due_date": due,
              "quantity": 3, "priority": "urgent"}
-    item = DeliveryBatch(batch, "batch-ref", frozenset({1, 2} if missing else {1}),
-                         (DeliveryTask(1, datetime.fromisoformat(finish)),), False, ())
-    return project_delivery_batch(item, deferred_operation_ids=frozenset({2} if deferred else ()), scope_issues=())
+    item = DeliveryBatch(batch, parse_stored_due_date(due), "batch-ref", frozenset({"op-1", "op-2"} if missing else {"op-1"}),
+                         (DeliveryTask("op-1", datetime.fromisoformat(finish)),), False, ())
+    return project_delivery_batch(item, deferred_operation_refs=frozenset({"op-2"} if deferred else ()))
 
 
 @pytest.mark.parametrize("due,state,risk,issue", [
@@ -91,6 +95,8 @@ def test_due_coverage_excludes_unspecified_and_keeps_invalid_in_unknown():
 def test_dashboard_unspecified_due_is_excluded_from_evaluation_gaps(dashboard_case):
     case = dashboard_case
     case.conn.execute("UPDATE Batches SET due_date='9999-12-31' WHERE batch_id='DB1'")
+    # 交期改动随下一版正式计划发布进入版本批头；值班台按当前正式版的批头判定。
+    case.plan(2)
     case.conn.commit()
     _, data = case.read()
     summary = data["categories"]["delivery"]
@@ -115,10 +121,12 @@ def test_legal_material_deferral_is_distinct_from_ordinary_omission():
 def test_delivery_difference_uses_only_whole_batch_finishes_and_unrounded_tardiness():
     before = batch_delivery(finish="2026-10-14T00:00:00.000001")
     after = batch_delivery()
-    change = delivery_batch_delta(before, after)
+    comparable, change = delivery_batch_comparison(before, after)
+    assert comparable is True
     assert change["delay_delta_hours"] < 0 and change["finish_delta_hours"] < 0
     assert change["change_kinds"] == ["earlier", "relieved_overdue"]
-    partial = delivery_batch_delta(after, batch_delivery(missing=True))
+    comparable_partial, partial = delivery_batch_comparison(after, batch_delivery(missing=True))
+    assert comparable_partial is True
     assert partial["finish_delta_hours"] is partial["delay_delta_hours"] is None
     assert partial["change_kinds"] == ["completion_worsened"]
 
@@ -135,7 +143,7 @@ def test_unspecified_candidate_analysis_and_adopted_plan_share_projection(candid
     )
     assert workspace["delivery_risks"]["items"][0]["risk"] == "not_applicable"
     assert workspace["delivery_risks"]["summary"]["state"] == "not_applicable"
-    analysis, _ = read_candidate_analysis(case.conn, candidate, bind_snapshot=lambda scope, state: state)
+    analysis, _ = read_candidate_analysis(case.conn, candidate, **FIRST_READ)
     for key in ("overdue_count", "total_tardiness_hours"):
         assert analysis["metrics"][key]["state"] == "not_applicable" and analysis["metrics"][key]["value"] is None
     assert json.loads(saved) == json.loads(case.conn.execute("SELECT artifact_json FROM WorkbenchRunCandidates WHERE candidate_ref=?", (candidate,)).fetchone()[0])
@@ -205,10 +213,16 @@ def test_stage_adoption_keeps_deferred_operation_evidence(candidate_case):
     assert preview["validation"]["can_adopt"], preview
     result = adopter.adopt(refs[0], preview["write_context"]["write_token"], "delivery-stage-adoption", INTENT)
     plan = result["data"]["official_plan"]
-    deferred_ids = json.loads(
-        case.conn.execute("SELECT deferred_operation_ids_json FROM ScheduleHistory WHERE version=?", (plan["version"],)).fetchone()[0]
-    )
-    assert deferred_ids == [second, third]
+    deferred = case.conn.execute(
+        "SELECT d.operation_ref, d.batch_id, d.reason FROM ScheduleDeferredOperations d"
+        " WHERE d.version=? ORDER BY d.batch_id", (plan["version"],)
+    ).fetchall()
+    live_ref = {operation_id: case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1", (str(operation_id),)
+    ).fetchone()[0] for operation_id in (second, third)}
+    assert [tuple(row) for row in deferred] == [
+        (live_ref[second], "B1", "material_not_ready"), (live_ref[third], "B2", "material_not_ready"),
+    ]
     reader = WorkbenchPlanQueryService(case.conn)
     with reader.read_snapshot() as context:
         data, _ = reader.workspace(context, PlanReadScope(plan["plan_ref"]))
@@ -216,7 +230,8 @@ def test_stage_adoption_keeps_deferred_operation_evidence(candidate_case):
     assert {batch["batch_id"] for batch in items} == {"B1", "B2"}
     assert all(batch["completion_state"] == "deferred" and batch["risk"] == "unknown" for batch in items)
     assert all(batch["planned_finish"] is batch["delay_hours"] is None for batch in items)
-    assert next(batch for batch in items if batch["batch_id"] == "B2")["task_count"] == 0
+    b2_delivery = next(batch for batch in items if batch["batch_id"] == "B2")
+    assert b2_delivery["scheduled_operation_count"] == 0 and "task_count" not in b2_delivery
     # 导出的交付风险、工序安排与计划详情同一格同词：待料批次写“因缺料暂未安排”，不并成“有工序未安排”。
     snapshot = {"snapshot_ref": "stage-plan-export", "as_of": "2026-09-10T12:00:00"}
     rows = list(csv.DictReader(StringIO(write_plan_export(data, snapshot, "csv").content.decode("utf-8-sig"))))
@@ -230,7 +245,8 @@ def test_stage_adoption_keeps_deferred_operation_evidence(candidate_case):
         batch["batch_ref"] for batch in items}
 
 
-def test_plan_workspace_delivery_marks_blob_and_non_utf8_due_dates_invalid(candidate_case):
+def test_plan_workspace_delivery_reads_the_due_date_the_version_published(candidate_case):
+    """已发布版本的交付风险按发布时冻结的版本批头交期判定：发布后批次改了交期，回看这一版仍是发布时的交期与风险。"""
     case = candidate_case
     case.conn.execute("UPDATE Batches SET due_date='2026-10-13',part_name='零件' WHERE batch_id='B1'")
     case.conn.commit()
@@ -238,54 +254,80 @@ def test_plan_workspace_delivery_marks_blob_and_non_utf8_due_dates_invalid(candi
     adopter = service(case.conn)
     preview = adopter.preview(refs[0])
     assert preview["validation"]["can_adopt"]
-    adopted = adopter.adopt(refs[0], preview["write_context"]["write_token"], "delivery-blob-due-adopt", INTENT)
+    adopted = adopter.adopt(refs[0], preview["write_context"]["write_token"], "delivery-due-change-adopt", INTENT)
     plan_ref = adopted["data"]["official_plan"]["plan_ref"]
     reader = WorkbenchPlanQueryService(case.conn)
-    for raw_due in (b"2026-10-13", b"\xff\xfe", "   ", "2026-10-13 12:30:00"):
-        case.conn.execute("UPDATE Batches SET due_date=? WHERE batch_id='B1'", (raw_due,))
-        case.conn.commit()
-        with reader.read_snapshot() as context:
-            plan, _ = reader.workspace(context, PlanReadScope(plan_ref))
-        projection = plan["projections"]["delivery_risks"]
-        item = projection["items"][0]
-        assert (item["due_date"], item["due_state"], item["due_issue"], item["risk"], item["is_overdue"]) == (
-            None, "invalid", "due_date_invalid", "unknown", None,
-        )
-        assert "due_date_invalid" in item["issues"]
-        assert projection["state"] == projection["summary"]["state"] == "unavailable"
-        assert projection["summary"]["invalid_due_count"] == 1
+    with reader.read_snapshot() as context:
+        published, _ = reader.workspace(context, PlanReadScope(plan_ref))
+    expected = published["projections"]["delivery_risks"]
+    assert expected["items"][0]["due_date"] == "2026-10-13" and expected["items"][0]["due_state"] == "specified"
+    case.conn.execute("UPDATE Batches SET due_date='2026-12-31' WHERE batch_id='B1'")
+    case.conn.commit()
+    with reader.read_snapshot() as context:
+        plan, _ = reader.workspace(context, PlanReadScope(plan_ref))
+    assert plan["projections"]["delivery_risks"] == expected
 
 
-def test_delivery_source_tri_state_comparability_and_scope_issues_preservation():
+def test_plan_delivery_of_a_range_without_tasks_reads_nothing_more(candidate_case):
+    """时间范围里没有任务时，交付不取任何批次，也不再查这一版的批次头、计划行和待料工序。"""
+    from core.services.workbench.plan.delivery import admit_plan_delivery
+
+    case = candidate_case
+    _, refs = compute(case)
+    adopter = service(case.conn)
+    preview = adopter.preview(refs[0])
+    assert preview["validation"]["can_adopt"]
+    adopted = adopter.adopt(refs[0], preview["write_context"]["write_token"], "delivery-empty-range-adopt", INTENT)
+    plan_ref = adopted["data"]["official_plan"]["plan_ref"]
+    reader = WorkbenchPlanQueryService(case.conn)
+    scope = PlanReadScope(plan_ref, range_start="2027-01-04T00:00:00", range_end="2027-01-05T00:00:00")
+    statements = []
+    with reader.read_snapshot() as context:
+        entry, _ = context.selected(plan_ref)
+        rows = context.scoped_rows(entry, scope)
+        case.conn.set_trace_callback(statements.append)
+        try:
+            admission = admit_plan_delivery(context, entry, scope, scoped_rows=rows)
+        finally:
+            case.conn.set_trace_callback(None)
+    assert rows == []
+    assert (admission.batches, admission.deferred_operation_refs, list(admission.rows), admission.items()) == (
+        (), frozenset(), [], [])
+    assert statements == []
+
+
+def test_delivery_source_tri_state_comparability():
     batch = {"batch_id": "B1", "part_no": "P1", "part_name": "零件", "due_date": "2026-10-13",
              "quantity": 3, "priority": "normal"}
-    t1 = (DeliveryTask(1, datetime(2026, 10, 14, 10, 0)),)
-    t2 = (DeliveryTask(1, datetime(2026, 10, 14, 12, 0)),)
-    planned = project_delivery_batch(DeliveryBatch(batch, "b1", frozenset({1}), t1, False, ()),
-                                     deferred_operation_ids=frozenset(), scope_issues=())
+    t1 = (DeliveryTask("op-1", datetime(2026, 10, 14, 10, 0)),)
+    t2 = (DeliveryTask("op-1", datetime(2026, 10, 14, 12, 0)),)
+    due = parse_stored_due_date(batch["due_date"])
+    planned = project_delivery_batch(DeliveryBatch(batch, due, "b1", frozenset({"op-1"}), t1, False, ()),
+                                     deferred_operation_refs=frozenset())
     completed = project_delivery_batch(
-        DeliveryBatch(batch, "b1", frozenset({1}), t1, False, (), actual_operation_ids=frozenset({1})),
-        deferred_operation_ids=frozenset(), scope_issues=(),
+        DeliveryBatch(batch, due, "b1", frozenset({"op-1"}), t1, False, (), actual_operation_refs=frozenset({"op-1"})),
+        deferred_operation_refs=frozenset(),
     )
     completed_changed = project_delivery_batch(
-        DeliveryBatch(batch, "b1", frozenset({1}), t2, False, (), actual_operation_ids=frozenset({1})),
-        deferred_operation_ids=frozenset(), scope_issues=(),
+        DeliveryBatch(batch, due, "b1", frozenset({"op-1"}), t2, False, (), actual_operation_refs=frozenset({"op-1"})),
+        deferred_operation_refs=frozenset(),
     )
-    closed_under_scope_issue = project_delivery_batch(
-        DeliveryBatch(batch, "b2", frozenset({1}), t1, False, (), closed_out_operation_ids=frozenset({1})),
-        deferred_operation_ids=frozenset(), scope_issues=("deferred_operation_source_missing",),
+    closed_out = project_delivery_batch(
+        DeliveryBatch(batch, due, "b2", frozenset({"op-1"}), t1, False, (), closed_out_operation_refs=frozenset({"op-1"})),
+        deferred_operation_refs=frozenset(),
     )
     assert planned["delivery_source"] == "planned"
     assert completed["delivery_source"] == "completed_actual"
-    assert closed_under_scope_issue["delivery_source"] == "closed_out_actual"
-    summary = delivery_summary([planned, completed, closed_under_scope_issue])
+    assert closed_out["delivery_source"] == "closed_out_actual"
+    summary = delivery_summary([planned, completed, closed_out])
     assert summary["complete_batch_count"] == 2
     assert summary["completed_actual_batch_count"] == 1
     assert summary["closed_out_batch_count"] == 1
     assert delivery_pair_comparable(planned, completed) is False
-    assert delivery_batch_delta(planned, completed) == {
-        "finish_delta_hours": None, "delay_delta_hours": None, "change_kinds": ["unknown"],
-    }
+    assert delivery_batch_comparison(planned, completed) == (
+        False,
+        {"finish_delta_hours": None, "delay_delta_hours": None, "change_kinds": ["unknown"]},
+    )
     assert delivery_pair_comparable(completed, completed) is True
     assert delivery_pair_comparable(completed, completed_changed) is False
 
@@ -345,3 +387,54 @@ def test_official_plan_delivery_and_export_mark_completed_actual_execution_seed(
         assert xlsx_rows["B2"]["交付风险"] == "预计按期"
     finally:
         workbook.close()
+
+
+def test_a10_delivery_summary_and_trial_comparison_use_order_invariant_fsum(trial_case):
+    """A10：三笔同交期订单次日 08:06、08:12、08:18 完工（延误 8.1/8.2/8.3h），
+    任意排列的 delivery_summary 与草稿 GET、保存回执、方案重开的 total_delay_hours / before_delivery_summary 均位级恒等于 24.6。"""
+    import itertools
+
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.trial_support import create, read_draft
+    from tests.workbench.trial_support import service as trial_service
+
+    # 1. 纯函数任意排列位级稳定为 24.6。
+    sample_rows = [
+        batch_delivery("2026-09-09", finish="2026-09-10T08:06:00"),
+        batch_delivery("2026-09-09", finish="2026-09-10T08:12:00"),
+        batch_delivery("2026-09-09", finish="2026-09-10T08:18:00"),
+    ]
+    for perm in itertools.permutations(sample_rows):
+        summary = delivery_summary(list(perm))
+        assert summary["total_tardiness_hours"] == 24.6
+        assert summary["known_tardiness_hours"] == 24.6
+
+    # 2. 端到端试调：三笔同交期订单分别于次日 08:06、08:12、08:18 完工，草稿 GET / 保存 / 重开位级恒等于 24.6。
+    case = trial_case
+    case.conn.execute("UPDATE Batches SET due_date='2026-09-09', quantity=1 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET setup_hours=0, unit_hours=0.1 WHERE id=?", (case.op_id,))
+    case.batch("B2", due_date="2026-09-09", quantity=1)
+    case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=0.2)
+    case.batch("B3", due_date="2026-09-09", quantity=1)
+    case.operation("B3", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=0.3)
+    case.conn.commit()
+
+    accepted = case.accept(key="a10-fsum-run-0001", settings=case.settings("B1", "B2", "B3", start_date="2026-09-10"))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    cand_ref = run["candidates"][0]["candidate_ref"]
+    adopter = service(case.conn)
+    checked = adopter.preview(cand_ref)
+    assert checked["validation"]["can_adopt"] is True, checked["validation"]
+    v1 = adopter.adopt(cand_ref, checked["write_context"]["write_token"], "a10-fsum-adopt-0001", INTENT)["data"]["official_plan"]
+
+    draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="a10-fsum-trial-create")
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = written_scenario(trial_service(case.conn), trial_service(case.conn).save(
+        reread["draft_ref"], {"name": "A10 fsum"}, reread["write_context"]["write_token"], "a10-fsum-trial-save"
+    ))
+
+    for label, view in (("draft_get", reread), ("scenario_get", saved)):
+        comp = view["comparison"]
+        assert comp["total_delay_hours"] == 24.6, (label, comp)
+        assert comp["delivery_summary"]["total_tardiness_hours"] == 24.6, (label, comp)
+        assert comp["before_delivery_summary"]["total_tardiness_hours"] == 24.6, (label, comp)

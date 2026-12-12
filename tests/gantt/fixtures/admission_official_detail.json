@@ -399,7 +399,7 @@
           "target_quantity": 7,
           "unknown_record_count": 0
         },
-        "locked": false,
+        "retention_reason": "none",
         "machine": {
           "label": "数控车床",
           "ref": "73e0d4c2bb29e6de6e1d095e6b914932cc021601cc6cb4af"

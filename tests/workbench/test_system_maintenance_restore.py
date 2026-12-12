@@ -20,6 +20,7 @@ import pytest
 from werkzeug.test import EnvironBuilder
 
 from core.infrastructure.backup import BackupManager
+from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.models.content import same
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench import messages
@@ -411,14 +412,14 @@ def test_a_backup_that_fails_admission_is_rejected_before_any_record_and_keeps_t
         conn.execute("INSERT INTO SystemConfig(config_key,config_value) VALUES('admission_marker','original')")
     original = _database_dump(system_api)
     if backup_kind == "previous-version":
-        # 上一版程序做的备份：SchemaVersion 停在 51 且表结构已与 v52 不同（版本优先于结构判定）。
+        # 上一版程序做的备份：SchemaVersion 停在上一版且表结构已与当前版不同（版本优先于结构判定）。
         with closing(sqlite3.connect(system_api.backup())) as conn, conn:
-            conn.execute("UPDATE SchemaVersion SET version = 51 WHERE id = 1")
+            conn.execute("UPDATE SchemaVersion SET version = ? WHERE id = 1", (CURRENT_SCHEMA_VERSION - 1,))
             conn.execute("DROP TABLE WorkCalendar")
     elif backup_kind == "newer-version":
-        # 更高版本程序做的备份：SchemaVersion 为 53 且表结构已与 v52 不同（版本优先于结构判定）。
+        # 更高版本程序做的备份：SchemaVersion 高一版且表结构已与当前版不同（版本优先于结构判定）。
         with closing(sqlite3.connect(system_api.backup())) as conn, conn:
-            conn.execute("UPDATE SchemaVersion SET version = 53 WHERE id = 1")
+            conn.execute("UPDATE SchemaVersion SET version = ? WHERE id = 1", (CURRENT_SCHEMA_VERSION + 1,))
             conn.execute("DROP TABLE WorkCalendar")
     elif backup_kind == "damaged-schema-text":
         # 备份里一段结构注释含非 UTF-8 字节：integrity_check 照样报 ok，读结构时才出错（不依赖 writable_schema）。
@@ -450,10 +451,12 @@ def test_a_backup_that_fails_admission_is_rejected_before_any_record_and_keeps_t
     )
     message = response.get_json()["error"]["message"]
     if backup_kind == "previous-version":
-        assert "v51 旧版数据" in message and "v52" in message and "不支持旧版升级迁移" in message
+        assert f"v{CURRENT_SCHEMA_VERSION - 1} 旧版数据" in message and f"v{CURRENT_SCHEMA_VERSION}" in message
+        assert "不支持旧版升级迁移" in message
         assert "_" not in message and "Error" not in message and "Exception" not in message
     elif backup_kind == "newer-version":
-        assert "v53 新版数据" in message and "v52" in message and "不支持降级恢复" in message
+        assert f"v{CURRENT_SCHEMA_VERSION + 1} 新版数据" in message and f"v{CURRENT_SCHEMA_VERSION}" in message
+        assert "不支持降级恢复" in message
         assert "_" not in message and "Error" not in message and "Exception" not in message
     else:
         assert "所选备份无法读取、文件损坏或结构不完整" in message
@@ -530,7 +533,8 @@ def test_an_unreadable_journal_record_stops_the_host_and_runtime_entries_answer_
     # The response boundary logs the reference shown to the user with the unreadable record as its cause.
     logged, = [item for item in caplog.records
                if item.getMessage().endswith("request_ref=" + payload["error"]["request_ref"])]
-    assert isinstance(logged.exc_info[1].__cause__, PermissionError)
+    cause = logged.exc_info[1] if entry == "job_result" else logged.exc_info[1].__cause__
+    assert isinstance(cause, PermissionError)
     assert stopped == "recovery_required"
     answered = transported.get_json()
     assert transported.status_code == 503 and answered["committed"] is False
@@ -898,13 +902,13 @@ def test_recovery_host_logs_corrupt_journal_to_files_without_stderr_or_database(
     assert connects == [] and not database.exists()
 
 
-def test_job_result_reads_v2_file_over_collection_capacity_and_checks_database(tmp_path, monkeypatch):
+def test_job_result_reads_v2_file_over_collection_capacity_and_checks_database(system_api, monkeypatch):
     from werkzeug.test import Client
     from werkzeug.wrappers import Response
 
     from web.bootstrap.workbench_system_restore import make_workbench_system_restore_recovery_app
 
-    api = SystemTestAPI(tmp_path)
+    api = system_api
     created = api.file_action("create").get_json()["data"]["operation"]
     original = api.journal().lookup_job(created["job_ref"])
     assert original is not None
@@ -927,7 +931,10 @@ def test_job_result_reads_v2_file_over_collection_capacity_and_checks_database(t
         return scandir(path)
     monkeypatch.setattr(SystemMaintenanceJournal, "_read_bytes", captured_read_bytes)
     monkeypatch.setattr(os, "scandir", captured_scandir)
-    response = api.get("/jobs/" + created["job_ref"])
+    # 温态按号查询走外层 RestoreStatusTransport 单文件直读，绝不进 Flask 开库门禁（即使持维护锁也返 200）。
+    from core.infrastructure.maintenance_lock import maintenance_window
+    with maintenance_window(str(api.database), logger=logging.getLogger(__name__), action="test_lock"):
+        response = api.get("/jobs/" + created["job_ref"])
     assert response.status_code == 200 and response.get_json()["data"]["operation"]["state"] == "succeeded"
     assert opened == [str(api.journal_dir / (created["job_ref"] + ".json"))] and not enumerated
     response = api.get("/backups")
@@ -951,10 +958,10 @@ def test_job_result_reads_v2_file_over_collection_capacity_and_checks_database(t
     assert opened == [str(api.journal_dir / (created["job_ref"] + ".json"))] and enumerated == [str(api.journal_dir)]
     invalid = recovery.get("/", query_string={"reference": "not-a-maintenance-reference"})
     assert invalid.status_code == 400
-    # A job reference with no record file is answered as not recorded on both entries, whatever the list capacity.
+    # A job reference with no record file is answered as not_recorded on BOTH warm and cold transport.
     missing = format(2000, "032x")
     response = api.get("/jobs/" + missing)
-    assert response.status_code == 404 and response.get_json()["error"]["code"] == "entity_not_found"
+    assert response.status_code == 200 and response.get_json()["data"]["kind"] == "not_recorded"
     result = recovery.get("/api/workbench/v1/system/jobs/" + missing)
     assert result.status_code == 200 and result.json["data"]["kind"] == "not_recorded"
 
@@ -3999,3 +4006,850 @@ def test_backup_create_and_delete_terminal_events_visible_and_filterable_in_main
     filtered_delete = system_api.read("/backups", type="backup_delete")["data"]["rows"]
     assert [row["event_ref"] for row in filtered_create] == [created_op["job_ref"]]
     assert [row["event_ref"] for row in filtered_delete] == [deleted_op["job_ref"]]
+
+
+def test_operation_log_labels_cover_scheduling_module_and_all_workbench_actions():
+    """契约 2：操作日志模块与动作词表覆盖 scheduling 与全部 7 个工作台审计动作码。"""
+    from core.models.operation_log_labels import ACTION_LABELS, MODULE_LABELS, operation_log_summary
+
+    assert MODULE_LABELS["scheduling"] == "排产设置"
+    expected_actions = {
+        "adopt_run_candidate": "正式采用排产候选",
+        "adopt_trial_scenario": "正式采用试调方案",
+        "workbench_config_save": "保存维护设置",
+        "workbench_create": "新增备份",
+        "workbench_delete": "删除备份",
+        "workbench_restore": "恢复备份",
+        "workbench_scheduling_preferences_save": "保存排产偏好",
+    }
+    for code, label in expected_actions.items():
+        assert ACTION_LABELS[code] == label
+    assert operation_log_summary("scheduling", "workbench_scheduling_preferences_save") == "排产设置 · 保存排产偏好"
+    assert operation_log_summary("scheduler", "adopt_run_candidate") == "排产管理 · 正式采用排产候选"
+    assert operation_log_summary("system", "workbench_restore") == "系统管理 · 恢复备份"
+
+
+def test_backup_create_accepts_client_job_ref_and_note_with_idempotency_and_signature_isolation(system_api):
+    """提交前定号 job_ref 与备注写入外部 SystemMaintenanceJournal，幂等重放不重复生成，备注不混入备份令牌签名。"""
+    from web.routes.workbench.system_context import admit_system_token
+
+    def post_file(path, payload, token):
+        return system_api.client.post("/api/workbench/v1/system" + path, json={"write_token": token, "input": payload})
+
+    client_job_ref = "a1b2c3d4" * 4
+    page = system_api.read("/backups")["data"]
+    create_token = page["create_context"]["write_token"]
+
+    # 1) 参数校验：非法 job_ref 返 400；超长/含 NUL/非字符串 note 返 422。
+    bad_ref = post_file("/backups/create", {"job_ref": "not-hex"}, create_token)
+    assert bad_ref.status_code == 400 and bad_ref.get_json()["error"]["code"] == "invalid_input"
+    for bad_note in ("x" * 201, "abc\x00def", 123, None):
+        bad = post_file("/backups/create", {"note": bad_note}, create_token)
+        assert bad.status_code == 422 and bad.get_json()["error"]["code"] == "invalid_input"
+
+    # 2) 携带前置 job_ref 与带首尾空白的 note 成功创建备份并落盘 journal。
+    created = post_file(
+        "/backups/create",
+        {"job_ref": client_job_ref, "note": "  排产v2采用前留档  "},
+        create_token,
+    )
+    assert created.status_code == 200, created.get_data(as_text=True)
+    op = created.get_json()["data"]["operation"]
+    assert op["job_ref"] == client_job_ref
+    assert op["note"] == "排产v2采用前留档"
+    assert op["state"] == "succeeded"
+
+    # 3) 按精确 job_ref 可直接查询结果且带 note。
+    looked = system_api.read("/jobs/" + client_job_ref)["data"]
+    assert looked["kind"] == "file_operation"
+    assert looked["operation"]["job_ref"] == client_job_ref
+    assert looked["operation"]["note"] == "排产v2采用前留档"
+
+    # 4) 幂等重放：相同 (job_ref, note) 返回同一结果，不新建第二个备份文件。
+    replayed = post_file(
+        "/backups/create",
+        {"job_ref": client_job_ref, "note": "排产v2采用前留档"},
+        create_token,
+    )
+    assert replayed.status_code == 200, replayed.get_data(as_text=True)
+    assert replayed.get_json()["data"]["operation"] == op
+    assert len(list(system_api.backups.glob("aps_backup_*.db"))) == 1
+
+    # 5) 同 job_ref 改 note 触发 409 request_key_conflict。
+    conflict = post_file(
+        "/backups/create",
+        {"job_ref": client_job_ref, "note": "换了一条备注"},
+        create_token,
+    )
+    assert conflict.status_code == 409 and conflict.get_json()["error"]["code"] == "request_key_conflict"
+
+    # 6) maintenance_records 关联投影 note 到 backup_file 行并纳入关键词搜索，且 backup_ref 签名不含 note。
+    listed = system_api.read("/backups", page_size=25)["data"]
+    (file_row,) = [row for row in listed["rows"] if row["record_kind"] == "backup_file"]
+    (event_row,) = [row for row in listed["rows"] if row["record_kind"] == "backup_create_event"]
+    assert file_row["note"] == "排产v2采用前留档"
+    assert event_row["note"] == "排产v2采用前留档"
+    with system_api.app.app_context():
+        backup_ticket = admit_system_token("backup", file_row["backup_ref"])
+    assert set(backup_ticket.payload["value"].keys()) == {"filename", "signature"}
+    assert "note" not in backup_ticket.payload["value"]["signature"]
+
+    searched = system_api.read("/backups", query="采用前留档")["data"]["rows"]
+    assert {row["record_kind"] for row in searched} == {"backup_file", "backup_create_event"}
+
+    # 7) 历史无 note 键的 v2 journal 文件在读边界自动归一为 ""。
+    legacy_ref = "b2c3d4e5" * 4
+    legacy_path = Path(system_api.journal().directory) / (legacy_ref + ".json")
+    raw_current = json.loads((Path(system_api.journal().directory) / (client_job_ref + ".json")).read_text("utf-8"))
+    raw_legacy = {key: value for key, value in raw_current.items() if key != "note"}
+    raw_legacy["job_ref"] = legacy_ref
+    raw_legacy["target"] = {"filename": "aps_backup_20261010_080000_manual_legacy.db"}
+    legacy_path.write_text(json.dumps(raw_legacy, ensure_ascii=False), encoding="utf-8")
+    legacy_looked = system_api.read("/jobs/" + legacy_ref)["data"]["operation"]
+    assert legacy_looked["note"] == ""
+
+    # 8) 删除备份支持前置 job_ref 且重放幂等；使用已存在的 create job_ref 删除报 409 冲突。
+    del_conflict = post_file(
+        "/backups/delete",
+        {"backup_ref": file_row["backup_ref"], "job_ref": client_job_ref},
+        file_row["write_context"]["write_token"],
+    )
+    assert del_conflict.status_code == 409 and del_conflict.get_json()["error"]["code"] == "request_key_conflict"
+
+    del_ref = "c3d4e5f6" * 4
+    deleted = post_file(
+        "/backups/delete",
+        {"backup_ref": file_row["backup_ref"], "job_ref": del_ref},
+        file_row["write_context"]["write_token"],
+    )
+    assert deleted.status_code == 200 and deleted.get_json()["data"]["operation"]["job_ref"] == del_ref
+    deleted_replay = post_file(
+        "/backups/delete",
+        {"backup_ref": file_row["backup_ref"], "job_ref": del_ref},
+        file_row["write_context"]["write_token"],
+    )
+    assert deleted_replay.status_code == 200 and deleted_replay.get_json()["data"]["operation"]["job_ref"] == del_ref
+
+
+def test_backup_note_survives_database_restore(system_api):
+    """跨数据库恢复后重新列出备份，原带备注的备份文件仍从外部 SystemMaintenanceJournal 关联展示 note。"""
+    from core.services.workbench.system.maintenance_records import maintenance_records
+
+    enable_restore(system_api)
+    page = system_api.read("/backups")["data"]
+    first = system_api.client.post(
+        "/api/workbench/v1/system/backups/create",
+        json={"write_token": page["create_context"]["write_token"], "input": {"job_ref": "d4e5f6a1" * 4, "note": "跨恢复留存备注"}},
+    )
+    assert first.status_code == 200
+    first_filename = first.get_json()["data"]["operation"]["filename"]
+
+    (file_row,) = system_api.read("/backups", record_kind="backup_file", page_size=25)["data"]["rows"]
+    restored = system_api.file_action("restore", file_row)
+    assert restored.status_code == 200 and restored.get_json()["data"]["operation"]["state"] == "succeeded"
+
+    # 模拟重启后从恢复后的数据库 + 外部维护目录重新列出备份，原带备注的备份文件仍完整保留 note。
+    restarted_journal = system_api.journal()
+    records = restarted_journal.collection()
+    with closing(system_api.connect()) as conn:
+        rows, _sources = maintenance_records(conn, str(system_api.backups), restarted_journal, journal_records=records)
+    matched = [row for row in rows if row["record_kind"] == "backup_file" and row["filename"] == first_filename]
+    assert len(matched) == 1 and matched[0]["note"] == "跨恢复留存备注"
+
+
+def test_backups_server_side_record_kind_pagination_exit_type_and_log_labels(system_api):
+    """服务端先按 record_kind 过滤再计算总数与分页，识别 exit 自动备份，并验证 navigation_boot 兼容与操作日志标签。"""
+    from core.infrastructure.backup import BackupManager
+    from core.infrastructure.operation_logging import OperationLogger
+    from web.routes.workbench.navigation_boot import _system_restore_context
+
+    # 生成 11 个备份文件（含 manual、auto、exit）以及至少 2 条维护事件，确保混排跨页。
+    for idx in range(2):
+        resp = system_api.file_action("create")
+        assert resp.status_code == 200
+    mgr = BackupManager(str(system_api.database), str(system_api.backups), logger=system_api.app.logger)
+    for idx in range(7):
+        mgr.backup_named(f"aps_backup_2026101{idx}_090000_auto.db")
+    mgr.backup_named("aps_backup_20261018_180000_exit.db")
+    mgr.backup_named("aps_backup_20261019_180000_exit.db")
+
+    # 1) record_kind=backup_file 在服务端先滤后分页：第 1 页满 10 条且全为 backup_file，第 2 页 1 条。
+    p1 = system_api.read("/backups", record_kind="backup_file", page=1, page_size=10)
+    assert p1["data"]["page"] == {"number": 1, "size": 10, "total": 11, "pages": 2}
+    assert len(p1["data"]["rows"]) == 10
+    assert all(row["record_kind"] == "backup_file" for row in p1["data"]["rows"])
+    p2 = system_api.read(
+        "/backups",
+        record_kind="backup_file",
+        page=2,
+        page_size=10,
+        snapshot_ref=p1["meta"]["snapshot_ref"],
+    )
+    assert p2["data"]["page"] == {"number": 2, "size": 10, "total": 11, "pages": 2}
+    assert len(p2["data"]["rows"]) == 1 and p2["data"]["rows"][0]["record_kind"] == "backup_file"
+
+    # 2) record_kind=maintenance_event 仅返回事件，total 与分页完全匹配。
+    ev = system_api.read("/backups", record_kind="maintenance_event", page=1, page_size=10)["data"]
+    assert ev["page"]["total"] == 2 and len(ev["rows"]) == 2
+    assert all(row["record_kind"] != "backup_file" for row in ev["rows"])
+
+    # 3) 退出自动备份被识别为 type="exit"（不再是 unknown），且支持 type=exit 筛选。
+    exit_rows = system_api.read("/backups", type="exit", page_size=10)["data"]["rows"]
+    assert len(exit_rows) == 2
+    assert all(row["type"] == "exit" and row["record_kind"] == "backup_file" for row in exit_rows)
+
+    # 4) /logs 拒绝非空 record_kind；navigation_boot 兼容新旧 system 上下文。
+    bad_logs = system_api.client.get("/api/workbench/v1/system/logs?record_kind=backup_file")
+    assert bad_logs.status_code == 400 and bad_logs.get_json()["error"]["code"] == "invalid_input"
+    _system_restore_context({
+        "tab": "backups",
+        "page_size": 10,
+        "records": {
+            "backups": {"filters": {"record_kind": "backup_file", "type": "exit"}, "page": 1, "selection": None},
+            "logs": {"filters": {"query": ""}, "page": 1, "selection": None},
+        },
+    })
+    _system_restore_context({
+        "tab": "backups",
+        "page_size": 10,
+        "records": {
+            "backups": {"filters": {"query": ""}, "page": 1, "selection": None},
+            "logs": {"filters": {"query": ""}, "page": 1, "selection": None},
+        },
+    })
+
+    # 5) 操作日志页消费 operation_log_labels 展示 scheduling 与工作台动作中文摘要。
+    with closing(system_api.connect()) as conn:
+        op_logger = OperationLogger(conn, system_api.app.logger)
+        op_logger.info(module="scheduling", action="workbench_scheduling_preferences_save", target_type="config", detail={})
+        op_logger.info(module="scheduler", action="adopt_run_candidate", target_type="plan", detail={})
+    log_rows = system_api.read("/logs", file="OperationLogs", page_size=25)["data"]["rows"]
+    summaries = {row["summary"] for row in log_rows}
+    assert "排产设置 · 保存排产偏好" in summaries
+    assert "排产管理 · 正式采用排产候选" in summaries
+
+
+def test_restore_view_and_frontend_system_contracts_align_verification_copy_job_ref_and_log_jumps(tmp_path, monkeypatch):
+    """冷热恢复共用 system_journal 单源投影；写准入单次扫盘不重读；窄视角按需装配；前端 not_recorded 非终态正交机与状态清滤。"""
+    from werkzeug.test import Client
+    from werkzeug.wrappers import Response
+
+    from core.services.workbench.facts.system_journal import operation_origin_label, operation_source_facts
+    from core.services.workbench.system import maintenance_records as mr_mod
+    from tests._support.node_runtime_support import run_node
+    from web.bootstrap.workbench_system_restore import make_workbench_system_restore_recovery_app
+
+    # 1) 单源投影：create / delete / restore 的 action_origin、source_facts、note 在冷页 HTML 与冷诊断 JSON 同步呈现。
+    db_file = tmp_path / "cold.db"
+    jdir = tmp_path / "cold.db.system-journal"
+    jdir.mkdir()
+    j = SystemMaintenanceJournal(str(jdir), str(db_file))
+    scope = j.admission()
+    created_row = j.begin("create", database_scope=scope, now=datetime(2026, 10, 10, 8, 0, 0), note="冷页核对备注")
+    j.record(
+        created_row,
+        "succeeded",
+        now=datetime(2026, 10, 10, 8, 1, 0),
+        code="backup_verified",
+        message="备份已新增并通过完整性检查；还没有做过恢复演练。",
+        target={"filename": "aps_backup_20261010_080000_manual_1234567890ab.db"},
+        source_verification={"basis": "file_signature_and_sqlite", "target": "verified", "protection": "not_checked", "sqlite_integrity": "passed"},
+    )
+    pub_create = j.public(created_row)
+    assert pub_create["note"] == "冷页核对备注"
+    assert pub_create["state_label"] == "已完成"
+    assert "不适用" in pub_create["action_origin"]
+    assert all("保护副本" not in item["label"] for item in pub_create["source_facts"])
+    assert operation_origin_label("delete", "unconfirmed") == "不适用（删除备份不改动当前数据库）"
+    assert [item["label"] for item in operation_source_facts("restore", "a.db", {"target": "verified", "protection": "captured", "sqlite_integrity": "passed"})] == [
+        "所选备份文件", "保护副本文件", "数据库完整性检查"
+    ]
+
+    cold_client = Client(
+        make_workbench_system_restore_recovery_app(str(db_file), str(jdir), logging.getLogger(__name__), job_ref=None),
+        Response,
+    )
+    cold_html = cold_client.get("/", query_string={"reference": created_row["job_ref"]}).get_data(as_text=True)
+    assert "冷页核对备注" in cold_html
+    assert "不适用（新增备份不改动当前数据库）" in cold_html
+    assert "新增备份文件" in cold_html and "已生成并核对文件信息" in cold_html
+    assert "不适用（仅恢复操作生成保护副本）" in cold_html
+    cold_diag = cold_client.get("/", query_string={"reference": created_row["job_ref"], "download": "diagnostic"}).json
+    assert cold_diag["action_origin"] == pub_create["action_origin"]
+    assert cold_diag["source_facts"] == pub_create["source_facts"]
+
+    # 2) 写准入单次扫盘带出同 job_ref，绝不触发第二次 lookup_job；窄视角 maintenance_records 跳过无关投影。
+    narrow_root = tmp_path / "narrow"
+    narrow_root.mkdir()
+    api = SystemTestAPI(narrow_root)
+    lookup_calls = []
+    orig_lookup = SystemMaintenanceJournal.lookup_job
+    def track_lookup(self, ref):
+        lookup_calls.append(ref)
+        return orig_lookup(self, ref)
+    monkeypatch.setattr(SystemMaintenanceJournal, "lookup_job", track_lookup)
+    page = api.read("/backups")["data"]
+    create_ref = "e1f2a3b4" * 4
+    first_create = api.post_file("/backups/create", {"job_ref": create_ref, "note": "单次扫盘"}, page["create_context"]["write_token"])
+    assert first_create.status_code == 200
+    replay_create = api.post_file("/backups/create", {"job_ref": create_ref, "note": "单次扫盘"}, page["create_context"]["write_token"])
+    assert replay_create.status_code == 200
+    assert lookup_calls == [], "Write admission & replay must reuse single readiness pass without lookup_job"
+
+    dir_calls, audit_calls = [], []
+    orig_backup_records, orig_cleanup_audits = mr_mod.backup_records, mr_mod._cleanup_audits
+    monkeypatch.setattr(mr_mod, "backup_records", lambda d: (dir_calls.append(d), orig_backup_records(d))[1])
+    monkeypatch.setattr(mr_mod, "_cleanup_audits", lambda c: (audit_calls.append(True), orig_cleanup_audits(c))[1])
+    only_files = api.read("/backups", record_kind="backup_file")["data"]["rows"]
+    assert len(only_files) == 1 and len(dir_calls) == 1 and audit_calls == []
+    dir_calls.clear()
+    audit_calls.clear()
+    only_events = api.read("/backups", record_kind="maintenance_event")["data"]["rows"]
+    assert len(only_events) == 1 and dir_calls == [] and len(audit_calls) == 1
+
+    script = r"""
+const { pubCreate } = sourceData;
+const w = h.runtime;
+const SystemRestoreStatus = h.module('SystemRestoreStatus.js').default;
+const SystemMaintenanceAPI = h.module('SystemMaintenanceAPI.js');
+const SystemMaintenanceWorkspace = h.module('SystemMaintenanceWorkspace.jsx').SystemMaintenanceWorkspace;
+const SystemLive = h.module('SystemLive.jsx').SystemLive;
+const { Confirm } = h.module('SystemMaintenanceControls.jsx');
+
+const clone = value => JSON.parse(JSON.stringify(value));
+const btn = (tree, label) => h.walk(tree).find(n => n.type === 'button' && h.text(n) === label);
+const click = node => { assert(node && node.props && typeof node.props.onClick === 'function'); return node.props.onClick({ preventDefault() {}, stopPropagation() {} }); };
+
+// 1) SystemRestoreStatus 不再平行拼装 actionOrigin / sourceFacts，直接消费后端单源投影
+assert.strictEqual('actionOrigin' in SystemRestoreStatus, false);
+assert.strictEqual('sourceFacts' in SystemRestoreStatus, false);
+assert.strictEqual('actionLabels' in SystemRestoreStatus, false);
+const desc = SystemRestoreStatus.describe({ state: 'ready', job_ref: null }, pubCreate, pubCreate, null);
+assert.strictEqual(desc.origin, pubCreate.action_origin);
+assert.strictEqual(desc.state, pubCreate.state_label);
+
+// 2) SystemMaintenanceAPI.pageContext 支持 record_kind 且拒绝 logs 非空 record_kind
+const restoredCtx = SystemMaintenanceAPI.pageContext({ tab: 'backups', records: { backups: { filters: { record_kind: 'backup_file' }, page: 1 } } });
+assert.strictEqual(restoredCtx.records.backups.filters.record_kind, 'backup_file');
+assert.throws(() => SystemMaintenanceAPI.pageContext({ tab: 'logs', records: { logs: { filters: { record_kind: 'backup_file' }, page: 1 } } }));
+
+// 3) Confirm 弹窗包含备份备注输入
+const confirmTree = h.render(Confirm, { action: 'create', onClose() {}, onConfirm() {} });
+assert(h.text(confirmTree).includes('备份备注（选填）'));
+
+// 4) 真实挂载 SystemMaintenanceWorkspace：
+//    - 切换 record_kind 自动清除不兼容的 status 筛选项；
+//    - 超时后查号返回 not_recorded 或 terminal=false 保持 pending（按钮禁用、展示进行中/未查到提示）；
+//    - 再次核对查回 terminal=true 且宿主 ready 时触发维护列表重读（保留当前筛选、清除先前错误）并解锁确认。
+const origCrypto = w.crypto;
+let fillByte = 0xab;
+w.crypto = { getRandomValues: bytes => { bytes.fill(fillByte); return bytes; } };
+const journal = payload => ({ ok: true, schema_version: 1, data: payload, meta: { source: 'production', result_source: 'external_maintenance_journal' } });
+const readyHost = { state: 'ready', restart_required: false, operations_available: true, job_ref: null };
+const asOf = { as_of: '2026-10-10T08:00:00', snapshot_ref: 's'.repeat(32) };
+const backupRow = {
+  key: 'k-exit', record_kind: 'backup_file', backup_ref: h.reference(1),
+  filename: 'aps_backup_20261010_080000_exit.db', type: 'exit', status: 'unverified',
+  time: '2026-10-10T08:00:00', size_bytes: 2048, summary: 'aps_backup_20261010_080000_exit.db',
+  body: '', note: '自动留档备注', write_context: { write_token: 'f'.repeat(32) },
+};
+let lookupMode = 'not_recorded', failBackupsOnce = false;
+const sentCreateBodies = [], queriedBackupParams = [], queriedJobs = [];
+const served = h.serve({
+  'GET /api/workbench/v1/system/restore-host': () => journal({ kind: 'restore_host', host: readyHost }),
+  'GET /api/workbench/v1/system/overview': () => h.route.envelope({
+    database: { state: 'available' },
+    backups: { state: 'available', count: 1, message: '' },
+    logs: { state: 'available', operation_record_count: 1, message: '' },
+    config: { state: 'available', values: null, message: '' },
+    maintenance: { jobs: [] },
+  }, asOf),
+  'GET /api/workbench/v1/system/backups': call => {
+    queriedBackupParams.push({ ...call.query });
+    if (failBackupsOnce) {
+      failBackupsOnce = false;
+      return h.route.json(h.route.failure('busy', '数据库正在维护中，请稍后重试。'), 503);
+    }
+    return h.route.envelope({
+      capabilities: { create: true, delete: true, restore: true, blocked_reason: '', restore_reason: '' },
+      create_context: { write_token: 'c'.repeat(32) },
+      rows: [backupRow],
+      sources: [],
+      page: { number: 1, size: 10, total: 1, pages: 1 },
+    }, asOf);
+  },
+  'GET /api/workbench/v1/system/logs': () => h.route.envelope({
+    rows: [], sources: [], page: { number: 1, size: 10, total: 0, pages: 1 },
+  }, asOf),
+  'POST /api/workbench/v1/system/backups/create': call => {
+    sentCreateBodies.push(call.body);
+    return h.route.json(h.route.failure('timeout', '响应超时', { retryable: true }), 504);
+  },
+  'GET /api/workbench/v1/system/jobs/*': call => {
+    const jobRef = call.path.split('/').at(-1);
+    queriedJobs.push(jobRef);
+    if (lookupMode === 'not_recorded') {
+      return journal({
+        kind: 'not_recorded',
+        host: readyHost,
+        message: '外部维护记录里暂未查到这次操作，操作可能仍在排队或尚未写入记录，不能就此认定没有执行。请稍后再次核对结果。',
+      });
+    }
+    if (lookupMode === 'checking') {
+      return journal({
+        kind: 'file_operation',
+        host: readyHost,
+        operation: {
+          ...pubCreate,
+          job_ref: jobRef, state: 'checking', state_label: '检查中', terminal: false, code: 'checking',
+          message: '正在检查备份。', filename: 'aps_backup_exact.db', note: '提交前定号备注',
+        },
+      });
+    }
+    return journal({
+      kind: 'file_operation',
+      host: readyHost,
+      operation: {
+        ...pubCreate,
+        job_ref: jobRef, state: 'succeeded', state_label: '已完成', terminal: true, code: 'backup_verified',
+        message: '备份已新增并通过完整性检查', updated_at: '2026-10-10T08:01:00', audit_persisted: true,
+        filename: 'aps_backup_exact.db', note: '提交前定号备注',
+      },
+    });
+  },
+});
+void served;
+
+function StatefulWorkspace(props) {
+  const [rev, bump] = w.React.useReducer(value => value + 1, 0);
+  return w.React.createElement(SystemMaintenanceWorkspace, { ...props, revision: rev, onChanged: bump });
+}
+const ws = h.mount(StatefulWorkspace, {
+  tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+  onReadSuspendedChange() {},
+  recordContexts: SystemMaintenanceAPI.pageContext({}).records, onRecordContext() {}, onNavigate() {}, children: null,
+});
+let tree = await ws.settle();
+assert(h.text(tree).includes('退出自动备份') && h.text(tree).includes('备注：自动留档备注'));
+
+// 选中状态 succeeded 后切换至「备份文件」视角 -> 自动清除不兼容的 status 筛选项
+const statusSelect = h.walk(tree).find(n => n.type === 'select' && n.props['aria-label'] === '记录状态');
+assert(statusSelect);
+statusSelect.props.onChange({ target: { value: 'succeeded' } });
+tree = ws.update();
+click(btn(tree, '备份文件'));
+tree = await ws.settle();
+assert.strictEqual(queriedBackupParams.at(-1).record_kind, 'backup_file');
+assert.strictEqual(queriedBackupParams.at(-1).status, undefined, 'Incompatible status must be cleared when switching to backup_file');
+
+// 切换「维护事件」并选中 status=unverified 不兼容项清除
+const statusSelect2 = h.walk(tree).find(n => n.type === 'select' && n.props['aria-label'] === '记录状态');
+statusSelect2.props.onChange({ target: { value: 'unverified' } });
+tree = ws.update();
+click(btn(tree, '维护事件'));
+tree = await ws.settle();
+assert.strictEqual(queriedBackupParams.at(-1).record_kind, 'maintenance_event');
+assert.strictEqual(queriedBackupParams.at(-1).status, undefined, 'Incompatible status must be cleared when switching to maintenance_event');
+click(btn(tree, '全部'));
+tree = await ws.settle();
+assert.strictEqual(queriedBackupParams.at(-1).record_kind, undefined);
+
+// 打开新增备份确认弹窗、填入备注并提交 -> 超时后查号依次经历 not_recorded -> checking(non-terminal) -> succeeded(terminal)
+click(btn(tree, '新增备份'));
+tree = ws.update();
+const noteInput = h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '备份备注');
+assert(noteInput);
+noteInput.props.onChange({ target: { value: '  提交前定号备注  ' } });
+tree = ws.update();
+failBackupsOnce = true;
+click(btn(tree, '确认新增'));
+tree = await ws.settle();
+const expectedJobRef = 'ab'.repeat(16);
+assert.strictEqual(sentCreateBodies.length, 1);
+assert.strictEqual(sentCreateBodies[0].input.job_ref, expectedJobRef);
+assert.strictEqual(sentCreateBodies[0].input.note, '提交前定号备注');
+assert.deepStrictEqual(queriedJobs, [expectedJobRef], 'Timeout must verify via exact GET /jobs/<job_ref>');
+assert(h.text(tree).includes('外部维护记录里暂未查到这次操作'), 'not_recorded message shown');
+assert(h.text(tree).includes('数据库正在维护中'), 'prior lock failure shown before terminal reload');
+assert.strictEqual(btn(tree, '已核对维护记录').props.disabled, true, 'not_recorded is NEVER terminal');
+
+// 查回非终态 checking -> 展示进行中提示，仍保持 pending 与按钮禁用
+lookupMode = 'checking';
+click(btn(tree, '再次核对结果'));
+tree = await ws.settle();
+assert(h.text(tree).includes('该维护编号尚未结束，请稍后再次核对结果。'), 'non-terminal in-progress hint must be visible');
+assert.strictEqual(btn(tree, '已核对维护记录').props.disabled, true, 'non-terminal keeps acknowledge disabled');
+
+// 查回真实终态 succeeded -> 宿主 ready 时自动重读列表清掉先前锁错误并解锁确认
+const readsBeforeTerminal = queriedBackupParams.length;
+lookupMode = 'succeeded';
+click(btn(tree, '再次核对结果'));
+tree = await ws.settle();
+assert(queriedBackupParams.length > readsBeforeTerminal, 'terminal verified in ready state reloads backup list');
+assert(!h.text(tree).includes('数据库正在维护中'), 'successful reload after terminal clears prior lock failure');
+assert(h.text(tree).includes('aps_backup_exact.db'), 'Rendered exact verified filename');
+assert(h.text(tree).includes('提交前定号备注'), 'Rendered backup note');
+const ackBtn = btn(tree, '已核对维护记录');
+assert(ackBtn && !ackBtn.props.disabled);
+click(ackBtn);
+tree = await ws.settle();
+ws.unmount();
+
+// 5) SystemLive 透传 onNavigate 给日志页一键跳转按钮（field / outsourcing）
+const navTargets = [];
+const liveWithNav = h.mount(SystemLive, {
+  boot: { overview_url: '/api/workbench/v1/system/overview', instance_label: '本机' },
+  theme: 'light',
+  initialContext: { tab: 'logs' },
+  onNavigate: (view, ctx) => navTargets.push([view, ctx]),
+});
+const navTree = await liveWithNav.settle();
+assert(h.text(navTree).includes('现场报工与外协收发各自保存独立的业务记录与更正历史'));
+click(btn(navTree, '查看现场报工记录'));
+click(btn(navTree, '查看外协收发记录'));
+assert.deepStrictEqual(clone(navTargets), [['field', {}], ['outsourcing', {}]]);
+liveWithNav.unmount();
+
+w.crypto = origCrypto;
+"""
+    root = Path(__file__).resolve().parents[2]
+    run_node(
+        [root / "tests/_support/gantt_current_runtime.cjs"],
+        input=json.dumps({"root": str(root), "program": script, "data": {"pubCreate": pub_create}}),
+        cwd=root,
+    )
+
+
+def test_pre_publish_503_emits_admission_rejected_header_while_post_publish_omits_it(system_api, monkeypatch):
+    """D7.1：受理前 503（维护窗门禁、停机宿主、JournalPrePublishError、MaintenanceWindowError、admit_readiness）均签发
+    X-Workbench-Maintenance-Admission: rejected；受理后落盘失败 maintenance_unconfirmed 与 500 绝不签发该头；
+    前端 SystemMaintenanceWorkspace 收到确证头后立即清 inFlight、0 次查号并可发起新维护。"""
+    from core.infrastructure import maintenance_lock
+    from core.services.workbench.facts.system_journal import JournalPrePublishError
+    from tests._support.node_runtime_support import run_node
+    from web.runtime_host import MAINTENANCE_ADMISSION_HEADER, MAINTENANCE_ADMISSION_REJECTED
+
+    enable_restore(system_api)
+    page = system_api.read("/backups")["data"]
+    token = page["create_context"]["write_token"]
+
+    # 1) factory 维护窗口门禁 503 -> 签发确证头
+    with maintenance_lock.maintenance_window(str(system_api.database), logger=system_api.app.logger, action="test_gate"):
+        gate_resp = system_api.post_file("/backups/create", {}, token)
+    assert gate_resp.status_code == 503
+    assert gate_resp.get_json()["error"]["code"] == "service_unavailable"
+    assert gate_resp.headers.get(MAINTENANCE_ADMISSION_HEADER) == MAINTENANCE_ADMISSION_REJECTED
+
+    # 2) JournalPrePublishError（journal.begin 发布前失败）-> 签发确证头，宿主保持 ready
+    orig_begin = SystemMaintenanceJournal.begin
+    monkeypatch.setattr(
+        SystemMaintenanceJournal,
+        "begin",
+        lambda *_a, **_kw: (_ for _ in ()).throw(JournalPrePublishError(errno.ENOSPC, "no space")),
+    )
+    pre_pub_resp = system_api.post_file("/backups/create", {}, token)
+    assert pre_pub_resp.status_code == 503
+    assert pre_pub_resp.get_json()["error"]["code"] == "maintenance_unavailable"
+    assert pre_pub_resp.headers.get(MAINTENANCE_ADMISSION_HEADER) == MAINTENANCE_ADMISSION_REJECTED
+    assert system_api.get("/restore-host").get_json()["data"]["host"]["state"] == "ready"
+    monkeypatch.setattr(SystemMaintenanceJournal, "begin", orig_begin)
+
+    # 3) system_context 抢维护窗锁失败（MaintenanceWindowError("busy")）-> 签发确证头
+    def busy_mw(*_a, **_kw):
+        raise maintenance_lock.MaintenanceWindowError("busy", "数据库正在维护中，请稍后重试。")
+
+    from core.services.workbench.system import files as files_mod
+    monkeypatch.setattr(files_mod, "maintenance_window", busy_mw)
+    busy_resp = system_api.post_file("/backups/create", {}, token)
+    assert busy_resp.status_code == 503
+    assert busy_resp.get_json()["error"]["code"] == "busy"
+    assert busy_resp.headers.get(MAINTENANCE_ADMISSION_HEADER) == MAINTENANCE_ADMISSION_REJECTED
+    monkeypatch.setattr(files_mod, "maintenance_window", maintenance_lock.maintenance_window)
+
+    # 4) 受理后（journal.begin 已发布 accepted）后续 record 失败 -> 503 maintenance_unconfirmed，绝不签发确证头！
+    orig_record = SystemMaintenanceJournal.record
+
+    def fail_after_accepted(self, row, state, *args, **kwargs):
+        if state != "accepted":
+            raise OSError(errno.EIO, "disk write failed after accept")
+        return orig_record(self, row, state, *args, **kwargs)
+
+    monkeypatch.setattr(SystemMaintenanceJournal, "record", fail_after_accepted)
+    post_pub_resp = system_api.post_file("/backups/create", {}, token)
+    assert post_pub_resp.status_code == 503
+    assert post_pub_resp.get_json()["error"]["code"] == "maintenance_unconfirmed"
+    assert MAINTENANCE_ADMISSION_HEADER not in post_pub_resp.headers
+    monkeypatch.setattr(SystemMaintenanceJournal, "record", orig_record)
+
+    # 5) 宿主已停机 -> 外层 WSGI 短路 503 system_restore_stopped，签发确证头
+    stopped_resp = system_api.post_file("/backups/create", {}, token)
+    assert stopped_resp.status_code == 503
+    assert stopped_resp.get_json()["error"]["code"] == "system_restore_stopped"
+    assert stopped_resp.headers.get(MAINTENANCE_ADMISSION_HEADER) == MAINTENANCE_ADMISSION_REJECTED
+
+    # 6) 前端 SystemMaintenanceWorkspace：确证头 503 清 inFlight、0 次查号、直接展示原因并允许新请求；无头 503 仍进未决锁护
+    script = r"""
+const w = h.runtime;
+const SystemMaintenanceWorkspace = h.module('SystemMaintenanceWorkspace.jsx').SystemMaintenanceWorkspace;
+const SystemMaintenanceAPI = h.module('SystemMaintenanceAPI.js');
+const btn = (tree, label) => h.walk(tree).find(n => n.type === 'button' && h.text(n) === label);
+const click = node => { assert(node && node.props && typeof node.props.onClick === 'function'); return node.props.onClick({ preventDefault() {}, stopPropagation() {} }); };
+const origCrypto = w.crypto;
+let fillByte = 0x11;
+w.crypto = { getRandomValues: bytes => { bytes.fill(fillByte++); return bytes; } };
+const readyHost = { state: 'ready', restart_required: false, operations_available: true, job_ref: null };
+const journal = payload => ({ ok: true, schema_version: 1, data: payload, meta: { source: 'production', result_source: 'external_maintenance_journal' } });
+const asOf = { as_of: '2026-10-10T08:00:00', snapshot_ref: 's'.repeat(32) };
+let createMode = 'pre_publish_503';
+const jobQueries = [];
+h.serve({
+  'GET /api/workbench/v1/system/restore-host': () => journal({ kind: 'restore_host', host: readyHost }),
+  'GET /api/workbench/v1/system/backups': () => h.route.envelope({
+    rows: [], sources: [], page: { number: 1, size: 10, total: 0, pages: 1 },
+    capabilities: { create: true, delete: true, restore: true, blocked_reason: '', restore_reason: '' },
+    create_context: { write_token: 'c'.repeat(32) },
+  }, asOf),
+  'POST /api/workbench/v1/system/backups/create': () => {
+    if (createMode === 'pre_publish_503') {
+      return new Response(JSON.stringify(h.route.failure('service_unavailable', '自动维护进行中，这次新增备份未受理。')), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json', 'X-Workbench-Maintenance-Admission': 'rejected' },
+      });
+    }
+    return h.route.json(h.route.failure('service_unavailable', '未知 503'), 503);
+  },
+  'GET /api/workbench/v1/system/jobs/*': call => {
+    jobQueries.push(call.path);
+    return journal({ kind: 'not_recorded', host: readyHost, message: '未查到记录。' });
+  },
+});
+function Host(props) {
+  const [rev, bump] = w.React.useReducer(v => v + 1, 0);
+  return w.React.createElement(SystemMaintenanceWorkspace, { ...props, revision: rev, onChanged: bump });
+}
+const ws = h.mount(Host, {
+  tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+  onReadSuspendedChange() {}, recordContexts: SystemMaintenanceAPI.pageContext({}).records, onRecordContext() {}, onNavigate() {},
+});
+let tree = await ws.settle();
+click(btn(tree, '新增备份'));
+tree = await ws.settle();
+click(btn(tree, '确认新增'));
+tree = await ws.settle();
+assert.strictEqual(jobQueries.length, 0, 'Pre-publish 503 with admission header must issue 0 /jobs/<job_ref> polls');
+assert(h.text(tree).includes('自动维护进行中，这次新增备份未受理。'), 'Displays exact server rejection reason');
+assert(!h.text(tree).includes('待核对维护编号'), 'Must not enter unconfirmed lock on pre-publish rejection');
+// 可直接再次发起新维护（无头 503 则进入未决锁护并查号）
+createMode = 'unconfirmed_503';
+click(btn(tree, '新增备份'));
+tree = await ws.settle();
+click(btn(tree, '确认新增'));
+tree = await ws.settle();
+assert.strictEqual(jobQueries.length, 1, '503 without admission header must enter unconfirmed and poll /jobs/<job_ref>');
+assert(h.text(tree).includes('待核对维护编号'));
+ws.unmount();
+w.crypto = origCrypto;
+"""
+    root = Path(__file__).resolve().parents[2]
+    run_node([root / "tests/_support/gantt_current_runtime.cjs"], input=json.dumps({"root": str(root), "program": script, "data": {}}), cwd=root)
+
+
+def test_system_reads_and_downloads_admit_args_and_tokens_before_scanning_journal(tmp_path, system_api, monkeypatch):
+    """D7.3 & A14：/backups、/backups/<ref>/download、/logs/export 与冷恢复页轻量参数和票据准入前移，
+    拒绝时零扫描 .system-journal；日志续页只解析一次暂存票，热恢复面板在途状态、活动单与导出错误严格同源隔离。"""
+    from werkzeug.test import Client
+    from werkzeug.wrappers import Response
+
+    from web.bootstrap.workbench_system_restore import make_workbench_system_restore_recovery_app
+
+    api = SystemTestAPI(tmp_path)
+    created = api.file_action("create")
+    assert created.status_code == 200
+    page = api.read("/backups")
+    backup_row = next(row for row in page["data"]["rows"] if row["record_kind"] == "backup_file")
+    backup_ref = backup_row["backup_ref"]
+    snap_ref = page["meta"]["snapshot_ref"]
+
+    scans = []
+    orig_json_paths = SystemMaintenanceJournal._json_paths
+
+    def tracked_json_paths(self):
+        scans.append(self.directory)
+        return orig_json_paths(self)
+
+    monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", tracked_json_paths)
+
+    # 非法筛选参数 -> 400，零 journal 扫描
+    bad_list = api.get("/backups", page="bad")
+    assert bad_list.status_code == 400 and scans == []
+    # 过期/非法 snapshot_ref -> 409，零 journal 扫描
+    stale_list = api.get("/backups", snapshot_ref="x" * 32)
+    assert stale_list.status_code == 409 and scans == []
+    # 下载缺 snapshot_ref / 错 backup_ref -> 409，零 journal 扫描
+    assert api.get(f"/backups/{backup_ref}/download").status_code == 409 and scans == []
+    assert api.get("/backups/invalid-backup-ref/download", snapshot_ref=snap_ref).status_code == 409 and scans == []
+    assert api.get("/logs/export/csv", snapshot_ref="x" * 32).status_code == 409 and scans == []
+
+    # A14 & R5-A9 冷恢复页：非法十六进制编号与非 reference 类 400 查询参数（如 ?view=dashboard&download=csv）
+    # 均在扫盘前返回 400、零扫描 .system-journal，顶栏显示各自具体 query_error，历史区统一显示中性未读文案。
+    recovery = Client(
+        make_workbench_system_restore_recovery_app(str(api.database), str(api.journal_dir), logging.getLogger(__name__), job_ref=None),
+        Response,
+    )
+    bad_recovery = recovery.get("/", query_string={"reference": "not-hex"})
+    assert bad_recovery.status_code == 400 and scans == []
+    bad_html = bad_recovery.get_data(as_text=True)
+    assert "这个维护记录编号无效，请重新打开维护页。" in bad_html
+    assert "尚未读取最近维护记录。" in bad_html
+    assert "本次查询编号格式不正确，尚未读取最近维护记录。" not in bad_html
+    assert "暂无维护记录，当前维护结果待确认。" not in bad_html
+    bad_download = recovery.get("/", query_string={"view": "dashboard", "download": "csv"})
+    assert bad_download.status_code == 400 and scans == []
+    bad_download_html = bad_download.get_data(as_text=True)
+    assert "这一页只能查看，查询条件不对，没有执行任何操作。" in bad_download_html
+    assert "尚未读取最近维护记录。" in bad_download_html
+    assert "本次查询编号格式不正确" not in bad_download_html
+    assert "暂无维护记录，当前维护结果待确认。" not in bad_download_html
+    assert recovery.get("/", query_string={"reference": ""}).status_code == 503 and len(scans) == 1
+    assert recovery.get("/").status_code == 503 and len(scans) == 2
+    valid_ref = created.get_json()["data"]["operation"]["job_ref"]
+    assert recovery.get("/", query_string={"reference": valid_ref}).status_code == 503 and len(scans) == 3
+    empty_journal_dir = tmp_path / "empty-recovery-journal"
+    empty_journal_dir.mkdir()
+    empty_recovery = Client(
+        make_workbench_system_restore_recovery_app(str(api.database), str(empty_journal_dir), logging.getLogger(__name__), job_ref=None),
+        Response,
+    )
+    empty_resp = empty_recovery.get("/")
+    assert empty_resp.status_code == 503 and len(scans) == 4
+    empty_html = empty_resp.get_data(as_text=True)
+    assert "暂无维护记录，当前维护结果待确认。" in empty_html
+    assert "尚未读取最近维护记录" not in empty_html
+
+    # R5-A9 真实恢复后停止的热宿主：同样覆盖非法 reference 与 ?view=dashboard&download=csv，400 + 具体顶栏错 + 中性历史区 + 零扫盘
+    hot_created = system_api.file_action("create")
+    assert hot_created.status_code == 200
+    hot_backup_row = next(
+        row for row in system_api.read("/backups")["data"]["rows"] if row["record_kind"] == "backup_file"
+    )
+    enable_restore(system_api)
+    restored = system_api.file_action("restore", hot_backup_row)
+    assert restored.status_code == 200, restored.get_json()
+    hot_scans_before = len(scans)
+    hot_client = system_api.app.test_client()
+    hot_bad_ref = hot_client.get("/workbench", query_string={"reference": "not-hex"})
+    assert hot_bad_ref.status_code == 400 and len(scans) == hot_scans_before
+    hot_bad_ref_html = hot_bad_ref.get_data(as_text=True)
+    assert "这个维护记录编号无效，请重新打开维护页。" in hot_bad_ref_html
+    assert "尚未读取最近维护记录。" in hot_bad_ref_html
+    assert "本次查询编号格式不正确，尚未读取最近维护记录。" not in hot_bad_ref_html
+    hot_bad_query = hot_client.get("/workbench", query_string={"view": "dashboard", "download": "csv"})
+    assert hot_bad_query.status_code == 400 and len(scans) == hot_scans_before
+    hot_bad_query_html = hot_bad_query.get_data(as_text=True)
+    assert "这一页只能查看，查询条件不对，没有执行任何操作。" in hot_bad_query_html
+    assert "尚未读取最近维护记录。" in hot_bad_query_html
+    assert "本次查询编号格式不正确" not in hot_bad_query_html
+
+    # A14 前端热恢复面板：1) 恢复 POST 在途锁定并导出在途 jobRef；2) 停止态查历史保留活动单；3) 导出异常不覆盖查询错误
+    script = r"""
+const w = h.runtime;
+const reactMod = h.module('shared/runtime/react.js');
+h.setStub('shared/runtime/react.js', { ...reactMod, createPortal: x => x });
+const SystemRestorePanel = h.module('SystemRestorePanel.jsx').SystemRestorePanel;
+const T = h.module('shared/network/transport.js').default;
+const btn = (tree, label) => h.walk(tree).find(n => n.type === 'button' && h.text(n) === label);
+const click = node => node.props.onClick({ currentTarget: {}, preventDefault() {}, stopPropagation() {} });
+const input = tree => h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '查询编号');
+const form = tree => h.walk(tree).find(n => n.type === 'form');
+const downloads = [];
+let downloadThrows = false;
+const origDownloadJSON = T.downloadJSON;
+T.downloadJSON = (name, payload) => {
+  if (downloadThrows) throw new Error('浏览器拦截了诊断文件下载');
+  downloads.push({ name, payload: JSON.parse(JSON.stringify(payload)) });
+};
+try {
+  // 1) 恢复 POST 在途：host 仍是提交前 ready，但面板锁定展示在途 jobRef，绝不显示“系统运行中”，诊断导出带在途编号与 in_flight
+  const inFlightRef = 'a'.repeat(32);
+  const inFlightCmd = {
+    host: { state: 'ready', restart_required: false, operations_available: true, job_ref: null },
+    inFlightRestore: { action: 'restore', summary: '恢复所选备份', filename: 'bk-1.db', jobRef: inFlightRef, note: '' },
+    selection: { filename: 'bk-1.db' },
+    busy: true, hostBusy: false, result: null, error: null, hostError: null,
+    inspectHost() {}, syncLookup() {},
+  };
+  const m1 = h.mount(SystemRestorePanel, { command: inFlightCmd, theme: 'light', onSetTheme() {} });
+  let tree = await m1.settle();
+  const txt1 = h.text(tree);
+  assert(txt1.includes('正在提交恢复请求'), txt1);
+  assert(!txt1.includes('可返回工作台继续使用'), txt1);
+  assert.strictEqual(input(tree).props.value, inFlightRef, '在途编号立即预填到查询框并绑定观测');
+  assert(!txt1.includes('没有读到维护记录编号'), '在途提交已有编号，不显示缺失编号文案');
+  click(btn(tree, '导出维护诊断'));
+  tree = await m1.settle();
+  assert.strictEqual(downloads.length, 1);
+  assert.strictEqual(downloads[0].payload.query.reference, inFlightRef);
+  assert.strictEqual(downloads[0].payload.in_flight.job_ref, inFlightRef);
+  assert.strictEqual(downloads[0].payload.host.state, 'ready');
+  m1.unmount();
+
+  // 2) 停止态按号查历史：保留已读当前宿主活动单，诊断 JSON 同时含 active_result 与 result；导出抛错不覆盖查询错误
+  const activeRef = 'b'.repeat(32), historyRef = 'c'.repeat(32), missingRef = 'd'.repeat(32);
+  const makeOp = (jobRef, msg) => ({
+    job_ref: jobRef, action: 'restore', state: 'succeeded', state_label: '已完成', terminal: true,
+    code: 'verified', message: msg, filename: 'bk.db', protection_filename: 'prot.db',
+    database_origin: 'selected_backup', action_origin: '来自所选备份', audit_persisted: true,
+    updated_at: '2026-10-10T08:05:00',
+    history: [{ time: '2026-10-10T08:05:00', state: 'succeeded', label: '已完成' }],
+    source_verification: { target: 'verified', protection: 'captured', sqlite_integrity: 'passed' },
+    source_facts: [{ label: '所选备份文件', value: '文件信息未变' }],
+  });
+  const stoppedHost = { state: 'restart_required', restart_required: true, operations_available: false, job_ref: activeRef };
+  const journal = data => ({ ok: true, schema_version: 1, data, meta: { source: 'production', result_source: 'external_maintenance_journal' } });
+  h.serve({
+    ['GET /api/workbench/v1/system/jobs/' + historyRef]: () => journal({ kind: 'file_operation', host: stoppedHost, operation: makeOp(historyRef, '历史完成') }),
+    ['GET /api/workbench/v1/system/jobs/' + missingRef]: () => h.route.json(h.route.failure('maintenance_unconfirmed', '历史记录查询失败'), 503),
+  });
+  const stoppedCmd = {
+    host: stoppedHost,
+    inFlightRestore: null,
+    busy: false, hostBusy: false,
+    result: { kind: 'file_operation', host: stoppedHost, operation: makeOp(activeRef, '本次活动单完成') },
+    error: null, hostError: null,
+    inspectHost() {}, syncLookup() {},
+  };
+  const m2 = h.mount(SystemRestorePanel, { command: stoppedCmd, theme: 'light', onSetTheme() {} });
+  tree = await m2.settle();
+  input(tree).props.onChange({ target: { value: historyRef } });
+  tree = await m2.settle();
+  await form(tree).props.onSubmit({ preventDefault() {} });
+  tree = await m2.settle();
+  click(btn(tree, '导出维护诊断'));
+  tree = await m2.settle();
+  assert.strictEqual(downloads.length, 2);
+  assert.strictEqual(downloads[1].payload.query.reference, historyRef);
+  assert.strictEqual(downloads[1].payload.result.operation.job_ref, historyRef);
+  assert.strictEqual(downloads[1].payload.active_result.operation.job_ref, activeRef);
+
+  // 3) 手动查询失败后，再点「导出维护诊断」抛错：只写下载反馈，绝不覆盖手动查询错误！
+  input(tree).props.onChange({ target: { value: missingRef } });
+  tree = await m2.settle();
+  await form(tree).props.onSubmit({ preventDefault() {} });
+  tree = await m2.settle();
+  assert(h.text(tree).includes('历史记录查询失败'));
+  downloadThrows = true;
+  click(btn(tree, '导出维护诊断'));
+  tree = await m2.settle();
+  const txt3 = h.text(tree);
+  assert(txt3.includes('历史记录查询失败'), '导出异常绝不能覆盖手动查询错误');
+  const dlErr = h.walk(tree).find(n => n.props && n.props['data-restore-download-error']);
+  assert(dlErr && h.text(dlErr).includes('维护诊断导出失败，请重试。'), '导出异常独立展示下载反馈');
+  m2.unmount();
+} finally {
+  T.downloadJSON = origDownloadJSON;
+}
+"""
+    from tests._support.node_runtime_support import run_node
+
+    root = Path(__file__).resolve().parents[2]
+    run_node([root / "tests/_support/gantt_current_runtime.cjs"], input=json.dumps({"root": str(root), "program": script, "data": {}}), cwd=root)

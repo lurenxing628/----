@@ -22,6 +22,15 @@ class FixedEfficiencyCalendar:
     def add_effective_hours(self, start, hours, **kwargs):
         return start + timedelta(hours=hours / 0.5)  # every window works at efficiency 0.5
 
+    def advance_effective_hours(self, start, hours, *, priority=None, operator_id=None, finish_by=None):
+        slot_start = self.adjust_to_working_time(start, priority=priority, operator_id=operator_id)
+        if finish_by is not None and (slot_start > finish_by if hours == 0.0 else slot_start >= finish_by):
+            return (slot_start, slot_start, "deadline_exceeded") if hours == 0.0 else (None, None, "deadline_exceeded")
+        slot_end = self.add_effective_hours(slot_start, hours, priority=priority, operator_id=operator_id)
+        if finish_by is not None and slot_end > finish_by:
+            return slot_start, slot_end, "deadline_exceeded"
+        return slot_start, slot_end, None
+
     def add_calendar_days(self, value, days):
         return value + timedelta(days=days)
 
@@ -42,7 +51,7 @@ def test_effort_matches_slot_and_keeps_standard_hours_before_efficiency(piece, s
     op = make_algo_op(piece_id=piece, setup_hours=setup, unit_hours=unit)
     batch = make_batch(quantity=quantity)
     work = operation_batch(op, batch)
-    effort = internal_operation_effort(op, batch, remaining_quantity=work.quantity)
+    effort = internal_operation_effort(op, batch, remaining_quantity=work.quantity, slot_quantity=work.quantity)
     assert effort.required_standard_hours is not None
     start = datetime(2026, 10, 13, 8)
     slot = estimate_internal_slot(
@@ -100,7 +109,13 @@ def test_sgs_scoring_of_an_external_operation_builds_no_piece_batch(monkeypatch)
     from core.algorithms.greedy import schedule_preparation as prep_module
     from core.algorithms.greedy.scheduler import GreedyScheduler
     from core.services.scheduler.run.schedule_shared_search import open_shared_search
-    from tests._support.schedule_decode import NO_END_DATE, config_snapshot, decode_in_session, required_hours_by_op_id
+    from tests._support.schedule_decode import (
+        NO_END_DATE,
+        config_snapshot,
+        decode_in_session,
+        required_hours_by_op_id,
+        shared_process_ledger,
+    )
 
     copied = MagicMock(side_effect=operation_batch)
     monkeypatch.setattr(prep_module, "operation_batch", copied)
@@ -114,10 +129,9 @@ def test_sgs_scoring_of_an_external_operation_builds_no_piece_batch(monkeypatch)
     session = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=[op], batches=batches,
         required_hours_by_op_id=required_hours_by_op_id([op], batches), seed_results=[], downtime_map={},
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None, start_dt=datetime(2026, 10, 13, 8), end_date=NO_END_DATE,
-        readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0, deadline=float("inf"),
-        configured_seconds=float("inf")).decode_session
+        readiness_gate_enabled=False, ledger=shared_process_ledger("min_overdue")).decode_session
     decode_calls = MagicMock(wraps=session.native_preparation.operation_batch)
     monkeypatch.setattr(session.native_preparation, "operation_batch", decode_calls)
     decoded = decode_in_session(session, dispatch_mode="sgs")
@@ -145,7 +159,7 @@ def test_graph_node_projection_and_effort_use_scalar_piece_quantity_without_batc
         setup_hours=0.0, unit_hours=0.0, ext_merge_mode="merged", ext_group_id="G1", ext_group_total_days=3.0,
     )
     ext_nodes = input_adapter.build_operation_nodes_from_rows(
-        [ext_single, ext_merged], batches={"B1": batch}, resource_pool=DISABLED_RESOURCE_POOL, frozen_op_ids=frozenset())
+        [ext_single, ext_merged], required_hours_by_op_id={}, resource_pool=DISABLED_RESOURCE_POOL, frozen_op_ids=frozenset())
     assert copy_calls.call_count == 0
     assert [node.duration_minutes for node in ext_nodes] == [2 * 24 * 60, 3 * 24 * 60]
     assert [node.op_id for node in ext_nodes] == [1, 2]
@@ -153,13 +167,17 @@ def test_graph_node_projection_and_effort_use_scalar_piece_quantity_without_batc
     internal_piece = make_algo_op(
         id=3, batch_id="B1", piece_id="P1", source="internal", setup_hours=2.0, unit_hours=0.5,
     )
+    int_effort = internal_operation_effort(internal_piece, batch, remaining_quantity=1, slot_quantity=1)
     internal_nodes = input_adapter.build_operation_nodes_from_rows(
-        [internal_piece], batches={"B1": batch}, resource_pool=DISABLED_RESOURCE_POOL, frozen_op_ids=frozenset())
+        [internal_piece],
+        required_hours_by_op_id={3: float(int_effort.required_standard_hours)},
+        resource_pool=DISABLED_RESOURCE_POOL,
+        frozen_op_ids=frozenset(),
+    )
     assert copy_calls.call_count == 0
     assert internal_nodes[0].duration_minutes == 150
     assert batch.quantity == 20
 
-    int_effort = internal_operation_effort(internal_piece, batch, remaining_quantity=1)
     ext_effort = external_operation_effort(ext_merged, batch, remaining_quantity=1)
     assert copy_calls.call_count == 0
     assert int_effort.target_quantity == 1 and int_effort.required_standard_hours == 2.5

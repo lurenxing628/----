@@ -7,6 +7,7 @@ from flask import Blueprint, Flask, g
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_query import ResourcePageRequest
+from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
 from core.services.workbench.facts import file_writer
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from core.services.workbench.resource.relation_files import files as module
@@ -49,7 +50,6 @@ def test_relation_export_in_read_snapshot_reuses_loaded_table_facts(resource_con
     reader = WorkbenchResourceQueryService(conn, "operator")
     service = module.WorkbenchRelationFileService(conn, "operator_machine", reader=reader)
     operator = identity_for(conn, "operator")
-    assert operator is not None
 
     statements = []
     conn.set_trace_callback(statements.append)
@@ -179,6 +179,7 @@ def test_relation_xlsx_roundtrip_keeps_crlf_in_reference_labels(monkeypatch):
             "machine_label": "设\r\n备",
             "skill_level": "掌握",
             "is_primary": "是",
+            "action": "",
         }],
         "xlsx",
     )
@@ -252,5 +253,118 @@ def test_relation_import_preserves_internal_whitespace_without_touching_sibling(
     assert [(r["errors"][0]["field"], r["errors"][0]["message"]) for r in missing_preview["rows"]] == [
         ("operator_code", "编号不能有首尾空格，请修正后重新导入。"),
         ("machine_code", "编号不能有首尾空格，请修正后重新导入。"),
-        ("operator_code", "系统里找不到这个编号，这一行没有导入。请先在基础资料里维护好再导入。"),
+        ("operator_code", "系统里找不到这个编号，这一行没有导入。请先在「基础资料 → 人员」维护好再导入。"),
     ]
+
+
+_HEADERS = ("工号", "设备编号", "技能等级", "主操设备", "操作")
+
+
+def _relation_rows(conn):
+    return [tuple(row) for row in conn.execute(
+        "SELECT operator_id, machine_id, skill_level, is_primary FROM OperatorMachine ORDER BY operator_id, machine_id")]
+
+
+def test_relation_import_delete_rows_remove_only_the_named_links_and_count_as_deletions(resource_conn):
+    conn = resource_conn
+    for code in ("M2", "M3"):
+        insert_row(conn, "Machines", {"machine_id": code, "name": code})
+    insert_row(conn, "OperatorMachine", {"operator_id": "O1", "machine_id": "M2", "skill_level": "beginner", "is_primary": "no"})
+    conn.commit()
+    service = module.WorkbenchRelationFileService(conn, "operator_machine")
+    # 删除行只认工号和设备编号：从导出文件改来的删除行带着原属性，照样删除，不导入这两列。
+    content = file_bytes([("O1", "M2", "初级", "否", "删除"), ("O1", "M3", "普通", "", "")], headers=_HEADERS)
+    preview = service.preview_import(content, file_format="csv", mode="upsert")
+    body = preview.as_dict()
+    assert body["summary"] == {"new": 1, "update": 0, "unchanged": 0, "delete": 1, "rejected": 0}
+    deleted, added = body["rows"]
+    assert (deleted["action"], deleted["result"], deleted["after"], deleted["changes"]) == ("delete", "delete", None, {})
+    assert deleted["before"] == {"operator_code": "O1", "machine_code": "M2", "skill_level": "beginner", "is_primary": "no"}
+    assert (added["action"], added["result"]) == ("upsert", "new")
+    with service.tx.transaction():
+        outcome = service.confirm_import(preview)
+    assert outcome.result == "committed" and outcome.data["summary"]["delete"] == 1
+    # 文件里没写的 O1 / M1 不动。
+    assert _relation_rows(conn) == [("O1", "M1", "expert", "yes"), ("O1", "M3", "normal", "no")]
+
+
+def test_relation_import_rejects_unknown_action_absent_deletion_and_delete_plus_update_of_one_pair(resource_conn):
+    conn = resource_conn
+    for code in ("M2", "M3", "M4"):
+        insert_row(conn, "Machines", {"machine_id": code, "name": code})
+    insert_row(conn, "OperatorMachine", {"operator_id": "O1", "machine_id": "M2", "skill_level": "beginner", "is_primary": "no"})
+    conn.commit()
+    service = module.WorkbenchRelationFileService(conn, "operator_machine")
+    content = file_bytes([("O1", "M1", "", "", "停用"), ("O1", "M3", "", "", "删除"), ("O1", "M4", "", "", r"\N"),
+                          ("O1", "M2", "", "", "删除"), ("O1", "M2", "熟练", "", "")], headers=_HEADERS)
+    body = service.preview_import(content, file_format="csv", mode="upsert").as_dict()
+    assert body["summary"]["rejected"] == 5
+    errors = [(row["errors"][-1]["field"], row["errors"][-1]["message"]) for row in body["rows"]]
+    assert errors[0] == ("action", "“操作”只能留空或填“删除”。")
+    assert errors[1] == ("action", "系统里没有这条关系，不能删除。请核对工号和设备编号。")
+    assert errors[2] == ("action", "“操作”只能留空或填“删除”。")
+    assert all(field == "machine_code" and "重复的工号和设备编号组合" in message for field, message in errors[3:])
+    assert _relation_rows(conn) == [("O1", "M1", "expert", "yes"), ("O1", "M2", "beginner", "no")]
+
+
+def test_relation_import_delete_rows_skip_attribute_cells_while_upsert_rows_still_decode_them(resource_conn):
+    conn = resource_conn
+    for code in ("M2", "M3"):
+        insert_row(conn, "Machines", {"machine_id": code, "name": code})
+    insert_row(conn, "OperatorMachine", {"operator_id": "O1", "machine_id": "M2", "skill_level": "beginner", "is_primary": "no"})
+    conn.commit()
+    service = module.WorkbenchRelationFileService(conn, "operator_machine")
+    # 删除行只认工号和设备编号：技能等级、主操设备格是真正的 Excel 公式或只填了空格，都不看，照样删除。
+    xlsx = file_bytes([("O1", "M1", "=1+1", " ", "删除"), ("O1", "M2", " ", "=1+1", "删除")], fmt="xlsx", headers=_HEADERS)
+    preview = service.preview_import(xlsx, file_format="xlsx", mode="upsert")
+    body = preview.as_dict()
+    assert body["summary"] == {"new": 0, "update": 0, "unchanged": 0, "delete": 2, "rejected": 0}
+    assert not any(row["errors"] for row in body["rows"])
+    csv_body = service.preview_import(file_bytes([("O1", "M2", " ", " ", "删除")], headers=_HEADERS),
+                                      file_format="csv", mode="upsert").as_dict()
+    assert csv_body["summary"]["delete"] == 1 and not csv_body["rows"][0]["errors"]
+    with service.tx.transaction():
+        outcome = service.confirm_import(preview)
+    assert outcome.result == "committed" and outcome.data["summary"]["delete"] == 2
+    assert _relation_rows(conn) == []
+    # 新增或更新行照旧解码填了的属性格：公式和只填空格都拒绝，错误指向那一格。
+    upserting = file_bytes([("O1", "M3", "=1+1", "", ""), ("O1", "M2", "", " ", "")], fmt="xlsx", headers=_HEADERS)
+    rejected = service.preview_import(upserting, file_format="xlsx", mode="upsert").as_dict()
+    assert rejected["summary"]["rejected"] == 2
+    assert [[error["field"] for error in row["errors"]] for row in rejected["rows"]] == [["skill_level"], ["is_primary"]]
+
+
+def test_relation_import_rejected_rows_read_the_recognized_person_and_pair_as_they_stand(resource_conn):
+    # O1 已授权 M1（熟练、主操）。被拒的行照样按认出的工号给真实授权数、按认出的编号对给原关系；
+    # 同一个人在同一屏不能一行 0 项一行 1 项。工号没认出的行关联数未知。
+    conn = resource_conn
+    insert_row(conn, "Machines", {"machine_id": "M2", "name": "M2"})
+    conn.commit()
+    service = module.WorkbenchRelationFileService(conn, "operator_machine")
+    original = {"operator_code": "O1", "machine_code": "M1", "skill_level": "expert", "is_primary": "yes"}
+    mixed = file_bytes([("O1", "M1", "高手", "", ""), ("O1", "M2", "", "", "删除"), ("", "M1", "", "", "")], headers=_HEADERS)
+    rows = service.preview_import(mixed, file_format="csv", mode="upsert").as_dict()["rows"]
+    assert [row["result"] for row in rows] == ["rejected"] * 3
+    assert [row["reference_count"] for row in rows] == [1, 1, None]
+    assert [row["before"] for row in rows] == [original, None, None]
+    # 同一对上传两次：两行按重复整对拒绝，仍显示这个人的授权数与这条原关系。
+    twice = file_bytes([("O1", "M1", "", "", ""), ("O1", "M1", "普通", "", "")], headers=_HEADERS)
+    repeated = service.preview_import(twice, file_format="csv", mode="upsert").as_dict()["rows"]
+    assert [(row["result"], row["errors"][-1]["code"]) for row in repeated] == [("rejected", "duplicate_entry")] * 2
+    assert [(row["reference_count"], row["before"]) for row in repeated] == [(1, original)] * 2
+    assert _relation_rows(conn) == [("O1", "M1", "expert", "yes")]
+
+
+def test_relation_import_whitespace_action_cell_is_not_read_as_adding_the_link(resource_conn):
+    # O1 尚未授权 M2：“操作”只填了空格，不能当成留空去新增；提示只让人删空格、按本列说明填，动作未识别。
+    conn = resource_conn
+    insert_row(conn, "Machines", {"machine_id": "M2", "name": "M2"})
+    conn.commit()
+    service = module.WorkbenchRelationFileService(conn, "operator_machine")
+    content = file_bytes([("O1", "M2", "", "", " "), ("O1", "M1", " ", "", "")], headers=_HEADERS)
+    action_cell, skill_cell = service.preview_import(content, file_format="csv", mode="upsert").as_dict()["rows"]
+    assert (action_cell["action"], action_cell["result"], action_cell["after"]) == (None, "rejected", None)
+    assert [(error["field"], error["message"]) for error in action_cell["errors"]] == [("action", WHITESPACE_ONLY_CELL_MESSAGE)]
+    assert (skill_cell["action"], skill_cell["result"]) == ("upsert", "rejected")
+    assert (skill_cell["errors"][0]["field"], skill_cell["errors"][0]["message"]) == ("skill_level", WHITESPACE_ONLY_CELL_MESSAGE)
+    assert _relation_rows(conn) == [("O1", "M1", "expert", "yes")]

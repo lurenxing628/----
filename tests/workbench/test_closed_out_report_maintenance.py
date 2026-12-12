@@ -9,14 +9,42 @@ import pytest
 from openpyxl import load_workbook
 
 from core.infrastructure.transaction import TransactionManager
+from core.services.personnel.operator_machine_changes import prepare_operator_machine_changes
 from core.services.personnel.operator_machine_service import OperatorMachineService
-from core.services.workbench.execution.production_report_validation import ReportResourceValidator
+from core.services.workbench.execution.production_report_resources import ReportResourceValidator
 from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
 from tests.workbench.field_workspace_support import BASE, FieldAPI, _ledger_fixture, success  # noqa: F401
 
-VOID_BLOCKED = '这批已完工结案，不能撤销报工；仅可补齐或更正有效工时与备注。'
-CREATE_BLOCKED = '这批已完工结案，不能新增报工；如需维护工时或备注，请在原报工记录上点「补齐」或「更正」。'
-LOCKED_MESSAGE = '已结案批次仅允许补齐或更正有效工时和备注，数量、实际起止时间与实际设备人员不能修改。'
+VOID_BLOCKED = (
+    '这批已完工结案，不能撤销报工。已结案原单仅可「补齐」空备注；'
+    '自制工序修改有效工时或备注请在原单点「更正」，外协工序不填有效工时，仅可维护备注。'
+)
+CREATE_BLOCKED = (
+    '这批已完工结案，不能新增报工。已结案原单仅可「补齐」空备注；'
+    '自制工序修改有效工时或备注请在原单点「更正」，外协工序不填有效工时，仅可维护备注。'
+)
+CLOSED_OUT_FILE_CREATE_BLOCKED = (
+    '这批已完工结案，不能通过文件新增报工。请删掉这一行；如需给原单补空备注，请保留原报工编号；'
+    '自制工序修改有效工时或备注请到「现场记录」打开原单点「更正」，外协工序不填有效工时。'
+)
+FORM_INTERNAL_LOCKED_MESSAGE = (
+    '已结案批次的自制原单仅可补齐空备注，或点「更正」修改有效工时与备注；'
+    '数量、实际起止时间、实际设备人员与临时顶班不能修改，也不能加设备授权。'
+)
+FORM_EXTERNAL_LOCKED_MESSAGE = (
+    '已结案批次的外协原单仅可维护备注，不填有效工时；'
+    '数量、实际起止时间、实际设备人员与临时顶班不能修改，也不能加设备授权。'
+)
+FILE_INTERNAL_LOCKED_MESSAGE = (
+    '已结案批次不能修改数量、实际起止时间与实际设备人员。'
+    '请恢复锁定列原值；保留原报工编号仅可补齐空备注，'
+    '自制工序修改有效工时或已填备注请到「现场记录」打开原单点「更正」。'
+)
+FILE_EXTERNAL_LOCKED_MESSAGE = (
+    '已结案批次不能修改数量、实际起止时间与实际设备人员。'
+    '请恢复锁定列原值；保留原报工编号仅可补齐空备注，'
+    '修改已填备注请到「现场记录」打开原单点「更正」，外协工序不填有效工时。'
+)
 ENTITIES = '/api/workbench/v1/entities/'
 # v2 的排产窗口从 B1 完工（09-09 10:00）之后的 09-10 开始。
 V2_START, V2_END = '2026-09-10T08:00:00', '2026-09-10T10:00:00'
@@ -63,7 +91,7 @@ def _preview(api, reading, book):
     content = BytesIO()
     book.save(content)
     book.close()
-    return success(api.upload(content.getvalue(), reading))['data']
+    return success(api.upload(content.getvalue()))['data']
 
 
 def test_closed_out_task_detail_keeps_only_hours_and_remark_maintenance(ledger_case):
@@ -83,16 +111,17 @@ def test_closed_out_task_detail_keeps_only_hours_and_remark_maintenance(ledger_c
     assert context['capabilities'] == {'correct': True, 'supplement': True, 'report_void': False}
     assert context['blocked_reasons'] == [{'code': 'batch_closed_out', 'message': VOID_BLOCKED}]
 
-    # 数量、实际起止、实际设备人员不能改；有效工时不能清空（改完要仍是完整完工记录）。
+    # 数量、实际起止、实际设备人员与临时顶班标志不能改，也不能借更正加设备授权；有效工时不能清空（改完要仍是完整完工记录）。
     case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Lathe 2')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
     case.conn.commit()
     before = all_rows(case.conn)
     for patch in ({'completed_quantity': 9}, {'actual_start': '2026-09-09T08:30:00'},
                   {'actual_end': '2026-09-09T09:30:00'}, {'actual_machine_ref': case.ref('machine', 'M2')},
-                  {'actual_operator_ref': None}):
+                  {'actual_operator_ref': None}, {'temporary_cover': True},
+                  {'remark': '补记', 'grant_machine_permission': True}):
         error = _rejected(_correct(api, record, patch), 409, 'closed_out_field_locked')
-        assert error['message'] == LOCKED_MESSAGE
+        assert error['message'] == FORM_INTERNAL_LOCKED_MESSAGE
     _rejected(_correct(api, record, {'effective_processing_hours': None}), 409, 'closed_out_field_locked')
     assert all_rows(case.conn) == before
 
@@ -206,7 +235,7 @@ def test_closed_out_hours_survive_a_retired_resource(ledger_case, monkeypatch):
     permissions = OperatorMachineService(case.conn)
     with TransactionManager(case.conn).transaction():
         current = permissions.repo.list_simple_rows_for_operators(['O1'])
-        permissions.apply_changes(permissions.prepare_changes(current, [], removed=[('O1', 'M2')]))
+        permissions.apply_changes(prepare_operator_machine_changes(current, {('O1', 'M2'): None}))
     entity = api.client.get(ENTITIES + 'machine/' + machine)
     assert entity.status_code == 200, entity.get_data(as_text=True)
     retired = api.body(entity.get_json()['data']['write_context'], {'fields': {'status': 'inactive'}})
@@ -251,13 +280,13 @@ def test_closed_out_excel_fills_remark_on_the_existing_report_number(ledger_case
     confirmed = success(api.client.post(BASE + '/files/confirm', json=api.confirm_body({'data': preview})))
     confirm_sql = api.app.ak_statements[start_sql:]
     assert confirmed['result'] == 'committed'
-    # 结案 Excel 补备注确认在单次读快照内复用 plan_context 与 ledger_scope：最新计划与各版历史头均只查 1 次。
-    assert sum('SELECT version FROM ScheduleHistory WHERE version > 0 ORDER BY version DESC LIMIT 1' in stmt for stmt in confirm_sql) == 1, confirm_sql
+    # 结案 Excel 补备注确认在单次读快照内复用 plan_context 与 ledger_scope：当前正式计划只查 1 次；导入不看文件
+    # 来自哪一版、页面看的哪一版，不按版本查计划头。
+    assert sum('FROM ScheduleHistory WHERE version > 0 ORDER BY version DESC LIMIT 1' in stmt for stmt in confirm_sql) == 1, confirm_sql
     assert sum(
         f"FROM ScheduleHistory WHERE plan_ref = '{case.plan_ref(1)}'" in stmt for stmt in confirm_sql
-    ) == 1, confirm_sql
-    assert sum('FROM ScheduleHistory WHERE version = 1' in stmt for stmt in confirm_sql) == 0, confirm_sql
-    assert sum('FROM ScheduleHistory WHERE version = 2' in stmt for stmt in confirm_sql) == 1, confirm_sql
+    ) == 0, confirm_sql
+    assert sum('FROM ScheduleHistory WHERE version = ' in stmt for stmt in confirm_sql) == 0, confirm_sql
     report = _detail(api, case.plan_ref(1), v1_task)['execution']['reports'][0]
     assert (report['remark'], report['effective_processing_hours'], report['completed_quantity']) == ('结案后补记', 1.5, 10)
     assert (report['actual_start'], report['actual_end']) == ('2026-09-09T08:00:00', '2026-09-09T10:00:00')
@@ -295,7 +324,7 @@ def test_closed_out_excel_change_is_judged_like_the_form(ledger_case, column, va
     error = preview['rows'][0]['errors'][0]
     assert error['code'] == code
     if code == 'closed_out_field_locked':
-        assert error['message'] == LOCKED_MESSAGE
+        assert error['message'] == FILE_INTERNAL_LOCKED_MESSAGE
     assert all_rows(case.conn) == before
 
 
@@ -381,7 +410,7 @@ def test_closed_out_supplement_capability_only_issued_for_blank_remark(ledger_ca
         {
             'code': 'nothing_to_supplement',
             'action': 'supplement',
-            'message': '这条已结案报工的有效工时和备注都已填写，无需补齐；如需修改请点「更正」',
+            'message': '这条已结案报工没有可补齐的空项；如需修改请点「更正」',
         },
     ]
     # 仍可通过「更正」修改有效工时或清空备注；一旦把备注更正为空，详情重新签发 supplement 能力。
@@ -404,7 +433,7 @@ def test_adopted_seed_hours_only_correction_skips_dependency_preparation(ledger_
     publish_official_plan(case.conn, 2, [
         {'op_id': case.op_id, 'machine_id': 'M1', 'operator_id': 'O1',
          'start_time': '2026-09-09T08:00:00', 'end_time': '2026-09-09T10:00:00',
-         'lock_status': 'locked', 'basis_kind': 'execution_seed'},
+         'retention_reason': 'report_protected', 'basis_kind': 'execution_seed'},
         {'op_id': second, 'machine_id': 'M1', 'operator_id': 'O1',
          'start_time': '2026-09-10T08:00:00', 'end_time': '2026-09-10T10:00:00'},
     ])
@@ -432,3 +461,137 @@ def test_adopted_seed_hours_only_correction_skips_dependency_preparation(ledger_
     rejected = _rejected(_correct(api, fresh_record, {'effective_processing_hours': None}), 409, 'constraint_conflict')
     assert {item['code'] for item in rejected['conflicts']} >= {'adopted_completion_required'}
     assert len(prepared_ops) == 1 and len(prepared_ops[0]) == 1
+
+
+def test_closed_out_file_create_and_workbook_instructions_state_real_source_rules(ledger_case):
+    """rep-3 ⑤ & rep-4：结案后传新单的提示与 CSV 同源且只给文件可做动作；模板/导出/归档说明按自制与外协如实写清规则。"""
+    import csv
+    from io import StringIO
+
+    case = ledger_case
+    _close_out_b1(case)
+    api = FieldAPI(case)
+    # 1. 结案后传新单（改动原单号为新号）：文件预检与 CSV 同源，给出真实可做动作。
+    reading, book = _exported(api, case)
+    book.worksheets[0].cell(2, 1, 'BG-NEW-AFTER-CLOSE')
+    preview = _preview(api, reading, book)
+    assert preview['can_confirm'] is False
+    [error] = preview['rows'][0]['errors']
+    assert error['code'] == 'plan_not_writable'
+    assert error['message'] == CLOSED_OUT_FILE_CREATE_BLOCKED
+    csv_resp = api.client.get(BASE + '/files/errors', query_string={'preview_ref': preview['preview_ref']})
+    assert csv_resp.status_code == 200
+    csv_rows = list(csv.DictReader(StringIO(csv_resp.data.decode('utf-8-sig'))))
+    assert [row['问题说明'] for row in csv_rows] == [CLOSED_OUT_FILE_CREATE_BLOCKED]
+
+    # 2. 模板、普通导出（当前版）、归档导出（结案旧版）三处工作簿说明书同源，如实区分自制与外协。
+    current_reading = api.read()
+    archived_reading = api.read(plan_ref=case.plan_ref(1))
+    downloads = [
+        api.client.post(BASE + '/files/template', json={**current_reading['data']['scope'],
+                                                        'snapshot_ref': current_reading['meta']['snapshot_ref']}),
+        api.client.post(BASE + '/files/export', json={**current_reading['data']['scope'],
+                                                      'snapshot_ref': current_reading['meta']['snapshot_ref']}),
+        api.client.post(BASE + '/files/export', json={**archived_reading['data']['scope'],
+                                                      'snapshot_ref': archived_reading['meta']['snapshot_ref']}),
+    ]
+    for resp in downloads:
+        assert resp.status_code == 200
+        wb = load_workbook(BytesIO(resp.data))
+        try:
+            text = '\n'.join(
+                str(cell.value)
+                for row in wb['填写说明'].iter_rows()
+                for cell in row
+                if cell.value is not None
+            )
+        finally:
+            wb.close()
+        assert '只能按原报工编号补齐空备注' in text
+        assert '自制工序已填的有效工时要到「现场记录」打开原单点「更正」' in text
+        assert '外协工序始终不填有效工时' in text
+        assert '仍可按原报工编号补齐工时和备注' not in text
+
+
+def test_closed_out_locked_field_rejection_distinguishes_entry_and_source(ledger_case):
+    """b4r2-rep 2：结案锁定项拒绝按真实入口（表单/文件）与工序来源（自制/外协）四组合如实出词，问题 CSV 同源。"""
+    import csv
+    from io import StringIO
+
+    case = ledger_case
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协一厂')")
+    ext_op_id = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)"
+    ).lastrowid
+    publish_official_plan(case.conn, 2, [
+        {'op_id': case.op_id, 'machine_id': 'M1', 'operator_id': 'O1',
+         'start_time': '2026-09-09T08:00:00', 'end_time': '2026-09-09T10:00:00'},
+        {'op_id': ext_op_id, 'machine_id': None, 'operator_id': None, 'supplier_id': 'S1',
+         'start_time': '2026-09-09T10:00:00', 'end_time': '2026-09-09T12:00:00'},
+    ])
+    case.conn.commit()
+    int_task = case.task(2, case.op_id)
+    ext_task = case.task(2, ext_op_id)
+    case.command('create', int_task, case.values(10, source='excel', report_no='BG-CL-INT-01'))
+    case.command('create', ext_task, {
+        'source': 'excel',
+        'report_no': 'BG-CL-EXT-01',
+        'actual_start': '2026-09-09T10:00:00',
+        'actual_end': '2026-09-09T12:00:00',
+        'completed_quantity': 10,
+    })
+
+    # 结案前保留真实 create 写票，随后 v3 只排 B2 使 B1 整批结案退出。
+    api = FieldAPI(case)
+    v2_ref = case.plan_ref(2)
+    case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',5)")
+    case.plan(3, [case.op('OP_B2', batch='B2')], start=V2_START, end=V2_END)
+
+    int_record = _detail(api, v2_ref, int_task)['execution']['reports'][0]
+    ext_record = _detail(api, v2_ref, ext_task)['execution']['reports'][0]
+    before = all_rows(case.conn)
+
+    # 1. 表单 × 自制 / 表单 × 外协：保留 409 closed_out_field_locked 与实际 fields，分别给出自制/外协可做动作。
+    int_form_err = _rejected(_correct(api, int_record, {'completed_quantity': 9}), 409, 'closed_out_field_locked')
+    assert [item['path'] for item in int_form_err['fields']] == ['completed_quantity']
+    assert int_form_err['message'] == FORM_INTERNAL_LOCKED_MESSAGE
+
+    ext_form_err = _rejected(_correct(api, ext_record, {'completed_quantity': 9}), 409, 'closed_out_field_locked')
+    assert [item['path'] for item in ext_form_err['fields']] == ['completed_quantity']
+    assert ext_form_err['message'] == FORM_EXTERNAL_LOCKED_MESSAGE
+
+    # 2. 文件 × 自制 / 文件 × 外协：预检与问题 CSV 同源给出文件恢复指引并按自制/外协区分工时说明。
+    for target_task, expected_msg in (
+        (int_task, FILE_INTERNAL_LOCKED_MESSAGE),
+        (ext_task, FILE_EXTERNAL_LOCKED_MESSAGE),
+    ):
+        reading = api.read(plan_ref=v2_ref)
+        exported = api.client.post(BASE + '/files/export', json={
+            **reading['data']['scope'],
+            'snapshot_ref': reading['meta']['snapshot_ref'],
+        })
+        assert exported.status_code == 200
+        book = load_workbook(BytesIO(exported.data))
+        sheet = book.worksheets[0]
+        row_by_task = {sheet.cell(r, 11).value: r for r in range(2, sheet.max_row + 1)}
+        sheet.cell(row_by_task[target_task], 4, '9')
+        preview = _preview(api, reading, book)
+        assert preview['can_confirm'] is False
+        rejected_rows = [row for row in preview['rows'] if row['result'] == 'rejected']
+        assert len(rejected_rows) == 1
+        [error] = rejected_rows[0]['errors']
+        assert error['code'] == 'closed_out_field_locked'
+        assert error['message'] == expected_msg
+        csv_resp = api.client.get(BASE + '/files/errors', query_string={'preview_ref': preview['preview_ref']})
+        assert csv_resp.status_code == 200
+        csv_rows = list(csv.DictReader(StringIO(csv_resp.data.decode('utf-8-sig'))))
+        assert [row['问题说明'] for row in csv_rows] == [expected_msg]
+
+    assert all_rows(case.conn) == before
+
+    # 3. 外协已结案原单仅维护备注仍正常提交。
+    ext_saved = success(_correct(api, ext_record, {'remark': '外协结案补记'}))
+    assert ext_saved['result'] == 'committed'
+    assert _detail(api, v2_ref, ext_task)['execution']['reports'][0]['remark'] == '外协结案补记'

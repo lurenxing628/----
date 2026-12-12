@@ -10,7 +10,7 @@ from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.source_revisions import BATCH_SOURCE_KEYS, read_source_revisions
 from data.repositories.external_group_repo import ExternalGroupRepository
 from data.repositories.part_operation_repo import PartOperationRepository
-from data.repositories.workbench_batch_facts_repo import WorkbenchBatchFactsRepository
+from data.repositories.workbench_batch_membership_repo import WorkbenchBatchMembershipRepository
 from tests.workbench.batch_support import batch_database, ref_for
 
 _batch_fixture = batch_database
@@ -178,5 +178,6 @@ def test_single_batch_template_detail_scales_past_sqlite_variable_limit_and_reta
         )
     ] == [0, 1]
 
-    facts_repo = WorkbenchBatchFactsRepository(conn)
-    assert facts_repo.plan_reference_counts([31, *range(100000, 134000)]) == {31: 1}
+    facts_repo = WorkbenchBatchMembershipRepository(conn)
+    memberships = facts_repo.plan_memberships(["B1", *(f"ABSENT-{number}" for number in range(34000))])
+    assert memberships.states == {"B1": "in_plan"}

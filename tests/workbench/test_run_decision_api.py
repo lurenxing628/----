@@ -24,14 +24,17 @@ from core.models.workbench_terms import (
 )
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.decision_read_models import ALL_RESOURCE_METRIC_KEYS
 from core.services.workbench.run.decision import CORE_COVERAGE, CORE_METRIC_KEYS
 from core.services.workbench.run.decision_export import write_run_decision_export
 from core.services.workbench.run.decision_queries import normalize_filters
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
+from tests.workbench.dashboard_support import api as dashboard_api
 from tests.workbench.decision_export_oracle_support import check_overview_export_rows
 from tests.workbench.run_candidate_support import BASE, api, compute, compute_two_objectives
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_decision_support import FIRST_READ
 from tests.workbench.test_material_stage_release import add_requirement
 from web.routes.workbench.navigation_boot import WorkbenchNavigationInvalid, read_navigation
 
@@ -52,7 +55,7 @@ def decision_summary(client, run_ref, **query):
 
 def _assert_summary_matches_full(summary, full):
     shared = ("run", "scope", "capture_ref", "catalog_complete", "metric_definitions", "selection_basis",
-              "recommendation", "difference_summary", "resource_cohort")
+              "reference_attributions", "recommendation", "difference_summary", "resource_cohort", "replan_input")
     assert set(summary) == set(shared) | {"candidates", "baseline"}
     assert "completion_groups" not in full
     assert "selection_basis" not in summary["recommendation"]
@@ -120,7 +123,7 @@ def test_all_real_candidates_share_reference_and_preserve_saved_selection(candid
     assert comparison["viewed_candidate_ref"] == refs[0]
     assert comparison["reference"]["candidate_ref"] == refs[-1]
     assert comparison["state"] == "available"
-    assert len(comparison["all_differences"]) == len(compared["metric_definitions"]) == 52
+    assert len(comparison["all_differences"]) == len(compared["metric_definitions"]) == 54
     assert len(comparison["benefits"]) <= 3 and len(comparison["costs"]) <= 3
     assert recommendation["axes"]["preflight"] == {"state": "not_checked", "source": "existing_adoption_preview"}
     saved_recommended = next(row for row in compared["candidates"] if row["candidate_ref"] == recommendation["candidate_ref"])
@@ -195,7 +198,7 @@ def test_candidate_scope_and_window_errors_are_rejected_before_comparison(candid
 
 
 def _check_overview_words(data, rows):
-    """方案总览的代号写页面同一格的词：候选状态、指标范围与来源、差值状态与变化方向（没有差值写“完整差值待确认”）。"""
+    """方案总览的代号写页面同一格的词：候选状态、指标范围与来源、差值状态与变化方向（两侧都不适用写“本范围不适用”，其余没有差值写“完整差值待确认”）。"""
     definitions = {item["label"]: item for item in data["metric_definitions"]}
     candidates = {item["candidate_ref"]: item for item in data["candidates"]}
     for row in rows:
@@ -204,8 +207,9 @@ def _check_overview_words(data, rows):
         assert (row["搜索状态"], row["指标范围"], row["指标计算方式"], row["差值状态"], row["变化方向"]) == (
             CANDIDATE_STATUS_LABELS[candidate["status"]], METRIC_SCOPE_LABELS[metric["scope"]],
             METRIC_SOURCE_LABELS[definition["source"]], RECOMMENDATION_STATE_LABELS[delta["state"]],
-            "完整差值待确认" if delta["value"] is None else DECISION_DIRECTION_LABELS[delta["direction"]])
-    assert {"持平", "完整差值待确认"} <= {row["变化方向"] for row in rows}
+            RECOMMENDATION_STATE_LABELS["not_applicable"] if delta["state"] == "not_applicable" else "完整差值待确认" if delta["value"] is None else DECISION_DIRECTION_LABELS[delta["direction"]])
+    # 完整班表下正常跨午休/跨夜计划预约的双信号均为确定 False，所有指标均有完整差值。
+    assert {"持平", "改善", "增加代价"} <= {row["变化方向"] for row in rows}
 
 
 def test_overview_exports_require_the_screen_reference_snapshot(candidate_case):
@@ -247,13 +251,7 @@ def test_overview_exports_require_the_screen_reference_snapshot(candidate_case):
     from core.services.workbench.run.decision_export import read_decision_export
 
     exported_overview, _ = read_decision_export(
-        candidate_case.conn,
-        run_ref,
-        "overview",
-        bind_snapshot=lambda scope, state: state,
-        reference_candidate_ref=refs[-1],
-        selected_candidate_ref=refs[0],
-    )
+        candidate_case.conn, run_ref, "overview", **FIRST_READ, reference_candidate_ref=refs[-1], selected_candidate_ref=refs[0])
     boundaries = deepcopy(exported_overview)
     numeric_ref = "0" * 47 + "1"
     boundaries["candidates"][0].update(candidate_ref=numeric_ref, label="=1+1")
@@ -565,6 +563,12 @@ def test_explicit_navigation_return_to_admits_target_restore_state():
         {"view": "analysis", "context": {"source": "run_history", "history_topic": "run_catalog", "history_query": {"page": None}}},
         {"view": "analysis", "context": {"plan_ref": "d" * 48, "gantt_mode": "supplier"}},
         {"view": "analysis", "context": {"plan_ref": "d" * 48, "projection_page": "1"}},
+        {"view": "analysis", "context": {"follow_latest": False}},
+        {"view": "analysis", "context": {"follow_latest": 1}},
+        {"view": "analysis", "context": {"follow_latest": "true"}},
+        {"view": "analysis", "context": {"follow_latest": True, "plan_ref": "d" * 48}},
+        {"view": "analysis", "context": {"follow_latest": True, "selected_task_ref": "a" * 48}},
+        {"view": "analysis", "context": {"follow_latest": True, "resource_kind": "machine", "resource_ref": "a" * 48, "selected_task_ref": "b" * 48}},
         {"view": "run", "context": {"start_date": "2026-09-15", "end_date": "2026-09-09"}},
         {"view": "run", "context": {"entity_ref": "bad-ref"}},
         {"view": "process", "context": {"source": "production", "kind": "part", "entity_ref": "bad-ref"}},
@@ -578,18 +582,26 @@ def test_explicit_navigation_return_to_admits_target_restore_state():
         {"view": "field", "context": {"table": {"page": "2"}}},
         {"view": "field", "context": {"scope": {"unknown_key": 1}}},
         {"view": "fieldgantt", "context": {"scope": {"range_start": "2026-09-09T08:00:00", "range_end": None}}},
-        {"view": "fieldgantt", "context": {"scope": {"range_start": "2026-09-09T08:00:00", "range_end": "2026-09-10T08:00:00"}}},
-        {"view": "fieldgantt", "context": {"scope": {"plan_finish_date_from": "2026-09-09", "plan_finish_date_to": "2026-09-10"}}},
-        {"view": "fieldgantt", "context": {"scope": {"batch_ids": []}}},
+        {"view": "fieldgantt", "context": {"scope": {"plan_finish_date_from": "2026-09-10", "plan_finish_date_to": "2026-09-09"}}},
+        {"view": "fieldgantt", "context": {"scope": {"resource_type": "machine"}}},
+        {"view": "fieldgantt", "context": {"scope": {"batch_ids": ["B1", "B1"]}}},
+        {"view": "fieldgantt", "context": {"scope": {"task_ref": "e" * 48}}},
         {"view": "fieldgantt", "context": {"task_ref": "e" * 48}},
         {"view": "fieldgantt", "context": {"plan_ref": "d" * 48, "scope": {"plan_ref": "d" * 48, "baseline_ref": "e" * 48}}},
         {"view": "fieldgantt", "context": {"actual_view": {"late_filter": "invalid"}}},
         {"view": "fieldgantt", "context": {"actual_view": {"local_query": "", "late_filter": "all", "selected_task_ref": None}}},
         {"view": "fieldgantt", "context": {"actual_view": {
-            "view": {"mode": "machine", "query": "", "selected": None, "report": None, "late": "all",
+            "view": {"mode": "machine", "query": "", "late": "all",
                      "collapsed": {}, "onlySelected": False, "details": False, "chain": False},
             "zoom": 1,
             "position": {"top": 0, "windowSpan": 0, "centerAt": 1000},
+        }}},
+        # 查看状态不存所选工序与报工（它们是顶层 entry 键 task_ref / report_ref）。
+        {"view": "fieldgantt", "context": {"actual_view": {
+            "view": {"mode": "machine", "query": "", "selected": None, "report": None, "late": "all",
+                     "collapsed": {}, "onlySelected": False, "details": False, "chain": False},
+            "zoom": 1,
+            "position": {"top": 0, "windowSpan": 3600000, "centerAt": 1000},
         }}},
     ):
         rejected("gantt", dict(plan, return_to=bad_nested))
@@ -605,8 +617,6 @@ def test_explicit_navigation_return_to_admits_target_restore_state():
                     "view": {
                         "mode": "machine",
                         "query": "B1",
-                        "selected": "e" * 48,
-                        "report": "f" * 48,
                         "late": late_value,
                         "collapsed": {"unbound": True},
                         "onlySelected": False,
@@ -620,12 +630,22 @@ def test_explicit_navigation_return_to_admits_target_restore_state():
         }
         round_trip_nav = {"version": 1, "view": "gantt", "context": dict(plan, return_to=valid_fieldgantt_return)}
         assert read_navigation("gantt", MultiDict({"nav": json.dumps(round_trip_nav)})) == round_trip_nav
-    unscoped_fieldgantt_nav = {
-        "version": 1,
-        "view": "gantt",
-        "context": dict(plan, return_to={"view": "fieldgantt", "context": {"scope": {"source": "production", "query": ""}}}),
-    }
-    assert read_navigation("gantt", MultiDict({"nav": json.dumps(unscoped_fieldgantt_nav)})) == unscoped_fieldgantt_nav
+    for follow_scope in (
+        {"source": "production", "query": ""},
+        {"range_start": "2026-09-09T08:00:00", "range_end": "2026-09-10T08:00:00"},
+        {"plan_finish_date_from": "2026-09-09", "plan_finish_date_to": "2026-09-10"},
+        {"batch_ids": []},
+        {"batch_ids": ["B1"], "resource_type": "machine", "resource_ref": "c" * 48, "query": "B1"},
+    ):
+        unscoped_fieldgantt_nav = {
+            "version": 1,
+            "view": "gantt",
+            "context": dict(plan, return_to={"view": "fieldgantt", "context": {"scope": follow_scope}}),
+        }
+        assert read_navigation("gantt", MultiDict({"nav": json.dumps(unscoped_fieldgantt_nav)})) == unscoped_fieldgantt_nav
+
+    read("gantt", dict(plan, return_to={"view": "analysis", "context": {"follow_latest": True}}))
+    read("gantt", dict(plan, return_to={"view": "analysis", "context": {"follow_latest": True, "return_to": dashboard}}))
 
     incomplete_msg = "页面地址里的定位内容不完整或有不支持的项，页面没有打开，也没有丢掉任何条件。请从侧栏重新进入。"
     for top_view, top_only_restore in (
@@ -638,6 +658,7 @@ def test_explicit_navigation_return_to_admits_target_restore_state():
         ("reports", {"scope": None}),
         ("trial", {"kind": "scenario", "draft_ref": "c" * 48}),
         ("analysis", {"run_ref": "a" * 48, "candidate_ref": "b" * 48, "query": 123}),
+        ("analysis", {"follow_latest": True}),
         ("gantt", {"plan_ref": "d" * 48, "projection_page": "1"}),
         ("analysis", {"source": "run_history", "history_topic": "run_catalog", "history_query": {"page": "2"}}),
     ):
@@ -646,10 +667,48 @@ def test_explicit_navigation_return_to_admits_target_restore_state():
         assert str(top_rejected.value) == incomplete_msg
 
 
+def test_outsourcing_view_and_batch_create_part_navigation_restore_contract():
+    from werkzeug.datastructures import MultiDict
+
+    def nav(view, context):
+        return MultiDict({"nav": json.dumps({"version": 1, "view": view, "context": context})})
+
+    def read(view, context):
+        assert read_navigation(view, nav(view, context)) == {"version": 1, "view": view, "context": context}
+
+    def rejected(view, context, message=None):
+        with pytest.raises(WorkbenchNavigationInvalid) as error:
+            read_navigation(view, nav(view, context))
+        if message is not None:
+            assert str(error.value) == message
+
+    from web.routes.workbench.navigation_metadata import navigation_groups
+
+    # 侧栏“现场”组有独立的“外协收发”入口。
+    field_group = next(group for group in navigation_groups() if group["title"] == "现场")
+    assert {"id": "outsourcing", "label": "外协收发", "icon": "truck"} in field_group["items"]
+    plan = {"plan_ref": "d" * 48}
+    dashboard = {"view": "dashboard", "context": {"scope": {"category": "external"}, "tab": "items", "item_ref": "e" * 48}}
+    # 外协收发：定位登记带 outsourcing_ref，回值班台条目带 return_to；不接受地址定位，只能作为页面记忆或返回链。
+    read("gantt", dict(plan, return_to={"view": "outsourcing", "context": {"outsourcing_ref": "a" * 48, "return_to": dashboard}}))
+    read("gantt", dict(plan, return_to={"view": "outsourcing", "context": {}}))
+    rejected("gantt", dict(plan, return_to={"view": "outsourcing", "context": {"outsourcing_ref": "bad-ref"}}))
+    rejected("gantt", dict(plan, return_to={"view": "outsourcing", "context": {"item_ref": "e" * 48}}))
+    rejected("outsourcing", {"outsourcing_ref": "a" * 48},
+             "这个页面还不支持用网址定位，页面没有打开，也没有丢掉传入的条件。请从侧栏重新进入。")
+    # 用零件新建批次：create_part_ref 只作页面状态，与打开批次、恢复查看互斥；地址不能直接带它。
+    read("gantt", dict(plan, return_to={"view": "batches", "context": {"create_part_ref": "c" * 48}}))
+    for bad in ({"create_part_ref": "bad-ref"}, {"create_part_ref": "c" * 48, "entity_ref": "b" * 48},
+                {"create_part_ref": "c" * 48, "batch_ref": "b" * 48},
+                {"create_part_ref": "c" * 48, "read_view": {"scope": {}, "selected_refs": [], "entity_ref": None}}):
+        rejected("gantt", dict(plan, return_to={"view": "batches", "context": bad}))
+    rejected("batches", {"create_part_ref": "c" * 48})
+
+
 def test_report_navigation_scope_admits_request_keys_and_rejects_derived_finish_days():
     from werkzeug.datastructures import MultiDict
 
-    scope = {"kind": "execution_analysis", "source": "production", "plan_ref": "d" * 48,
+    scope = {"kind": "execution_analysis", "source": "production",
              "plan_finish_date_from": "2026-09-09", "plan_finish_date_to": "2026-09-12", "batch_ref": "e" * 48,
              "resource_type": "machine", "resource_ref": "f" * 48, "query": "A", "focus": "unreported"}
     for view in ("reports", "review"):
@@ -660,6 +719,38 @@ def test_report_navigation_scope_admits_request_keys_and_rejects_derived_finish_
         with pytest.raises(WorkbenchNavigationInvalid) as rejected:
             read_navigation(view, MultiDict({"nav": json.dumps(derived)}))
         assert str(rejected.value) == "页面地址里的定位内容不完整或有不支持的项，页面没有打开，也没有丢掉任何条件。请从侧栏重新进入。"
+        # 报表与复盘只读当前正式计划：地址里的计划版本同样按不支持的项明确拒绝，不悄悄丢掉。
+        pinned = {"version": 1, "view": view, "context": {"scope": dict(scope, plan_ref="d" * 48)}}
+        with pytest.raises(WorkbenchNavigationInvalid) as rejected:
+            read_navigation(view, MultiDict({"nav": json.dumps(pinned)}))
+        assert str(rejected.value) == "页面地址里的定位内容不完整或有不支持的项，页面没有打开，也没有丢掉任何条件。请从侧栏重新进入。"
+    # 不带计划版本的报表与复盘冷链接跟随最新正式计划（后端 plan_ref=None 即读最新正式版），照常打开。
+    for view, context in (("reports", {"scope": {"source": "production", "query": "A"}, "topic": "records"}),
+                          ("reports", {"catalogOpen": True}), ("review", {"scope": {"focus": "unreported"}})):
+        navigation = {"version": 1, "view": view, "context": context}
+        assert read_navigation(view, MultiDict({"nav": json.dumps(navigation)})) == navigation
+
+
+def test_pinned_plan_navigation_admits_plan_pinned_only_as_true_with_its_plan_ref():
+    from werkzeug.datastructures import MultiDict
+
+    # 经计划甘特的返回链准入：现场记录与计划中心的 plan_pinned 是用户在页内主动固定版本的标记，只能是 true、跟着具体 plan_ref；
+    # 现场实际甘特没有页内固定版本的操作，不收这个键。
+    def nav(target):
+        context = {"plan_ref": "d" * 48, "return_to": target}
+        return MultiDict({"nav": json.dumps({"version": 1, "view": "gantt", "context": context})})
+
+    for view in ("field", "analysis", "gantt", "delay"):
+        pinned = {"view": view, "context": {"plan_ref": "a" * 48, "plan_pinned": True}}
+        assert read_navigation("gantt", nav(pinned))["context"]["return_to"] == pinned
+        for bad in ({"plan_ref": "a" * 48, "plan_pinned": False}, {"plan_ref": "a" * 48, "plan_pinned": 1},
+                    {"plan_pinned": True}, {"plan_ref": None, "plan_pinned": True}):
+            with pytest.raises(WorkbenchNavigationInvalid):
+                read_navigation("gantt", nav({"view": view, "context": bad}))
+    with pytest.raises(WorkbenchNavigationInvalid):
+        read_navigation("gantt", nav({"view": "analysis", "context": {"follow_latest": True, "plan_pinned": True}}))
+    with pytest.raises(WorkbenchNavigationInvalid):
+        read_navigation("gantt", nav({"view": "fieldgantt", "context": {"plan_ref": "a" * 48, "plan_pinned": True}}))
 
 
 def test_unsaved_recommendation_does_not_invent_missing_saved_selection_evidence():
@@ -861,8 +952,8 @@ def test_unchosen_candidate_reference_is_projected_on_demand_from_the_admitted_w
         assert source.saved_projection("reference", "preparation") == official["preparation"]
         completion = source.saved_projection("reference", "completion")
         assert completion["state"] == "unavailable" and completion == {key: official["completion"][key] for key in completion}
-        # 没有安排的参照不预存换型；按当前窗口现算，与无安排的结果一致。
-        assert source.precomputed_changeovers("reference") is None and source.precomputed_resource_cohort("reference") is None
+        # 没有安排的参照不预存资源摘要；换型按无安排读出未知。
+        assert source.precomputed_resource_cohort("reference", metric_keys=ALL_RESOURCE_METRIC_KEYS) is None
         assert all(item["state"] == "unavailable" for item in source.changeovers.metrics("reference").values())
 
 
@@ -1211,9 +1302,7 @@ def test_closed_out_late_batch_excluded_from_common_delivery_costs_and_exports_c
     from core.models.workbench_run_candidate import RunCandidateReadScope
     from core.services.workbench.run.candidate_comparison import read_candidate_comparison
 
-    comparison_data, *_ = read_candidate_comparison(
-        case.conn, RunCandidateReadScope(cands[0])
-    )
+    comparison_data, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(cands[0]), **FIRST_READ)
     assert comparison_data["machine_changes"]["unknown_count"] == 0
     assert b1_op_ref not in comparison_data["machine_changes"]["operation_refs"]
 
@@ -1265,6 +1354,7 @@ def test_completed_actual_batch_gates_cross_source_delivery_comparison_end_to_en
     assert common["batch_count"] == 2
     assert common["delay_delta_hours"] is None
     assert common["overdue_delta_count"] is None
+    assert common["reason"] == {"code": "delivery_basis_changed", "message": "交付依据或实绩时间不同"}
     for entry in rec["current_comparison"]["all_differences"]:
         if entry["metric_key"] in ("overdue_count", "total_tardiness_hours"):
             assert entry["state"] == "different_coverage"
@@ -1289,10 +1379,37 @@ def test_completed_actual_batch_gates_cross_source_delivery_comparison_end_to_en
         & set(by_batch[b1_ref]["change_kinds"])
     )
     assert by_batch[b2_ref]["after"]["delivery_source"] == "planned"
+    # 逐批交付是否可比较由影响账单交出：B1 报工完工换了交付依据，B2 两侧同为计划。
+    assert (by_batch[b1_ref]["delivery_comparable"], by_batch[b2_ref]["delivery_comparable"]) == (False, True)
+    # 交付不可比不吞掉已知的工序变化：B1 的工序按报工实绩移动，账单照记“工序安排变化”，两种变化筛选及同筛选 CSV 都含 B1。
+    assert by_batch[b1_ref]["operation_change_count"] > 0
+    assert by_batch[b1_ref]["change_kinds"] == ["operation_changed"]
+    batch_query = {"selected_candidate_ref": cands[0], "comparison_mode": "admission_official"}
+    for change_kind in ("changed", "operation_changed"):
+        filtered = client.get(f"{BASE}/runs/{run_ref}/decision/batches",
+                              query_string={**batch_query, "change_kind": change_kind}).get_json()
+        assert b1_ref in {row["batch_ref"] for row in filtered["data"]["items"]}, change_kind
+        filtered_csv = client.get(f"{BASE}/runs/{run_ref}/decision/export", query_string={
+            **batch_query, "change_kind": change_kind, "section": "batches", "format": "csv",
+            "snapshot_ref": filtered["meta"]["snapshot_ref"]})
+        assert filtered_csv.status_code == 200, filtered_csv.get_data(as_text=True)
+        exported = {row["批次编号"]: row for row in csv.DictReader(io.StringIO(filtered_csv.data.decode("utf-8-sig")))}
+        assert exported["B1"]["变化类型"] == "工序安排变化", change_kind
+        assert exported["B1"]["拖期变化（小时）"] == ""
+    basis_changed = {"code": "delivery_basis_changed", "message": "交付依据或实绩时间不同"}
 
     analysis = client.get(f"{BASE}/candidates/{cands[0]}/analysis").get_json()["data"]
     assert analysis["metrics"]["overdue_count"]["completed_actual_batch_count"] == 1
-    assert analysis["delivery_deltas"] == {"overdue_count": None, "total_tardiness_hours": None}
+    for key in ("overdue_count", "total_tardiness_hours"):
+        delta = analysis["delivery_metric_deltas"][key]
+        assert (delta["state"], delta["value"], delta["direction"], delta["reason"]) == (
+            "different_coverage", None, "neutral", basis_changed)
+    rows = {row["batch_ref"]: row for row in analysis["batches"]}
+    assert (rows[b1_ref]["delivery_comparable"], rows[b1_ref]["delay_delta_hours"]) == (False, None)
+    assert rows[b2_ref]["delivery_comparable"] is True
+    dashboard = dashboard_api(case).get(f"/api/workbench/v1/dashboard/candidates/{cands[0]}/comparison").get_json()["data"]
+    rows = {row["batch_ref"]: row for row in dashboard["batches"]}
+    assert (rows[b1_ref]["delivery_comparable"], rows[b2_ref]["delivery_comparable"]) == (False, True)
 
     rec_meta = decision_summary(client, run_ref, selected_candidate_ref=cands[0], comparison_mode="admission_official")["meta"]
     rec_csv = client.get(
@@ -1320,6 +1437,99 @@ def test_completed_actual_batch_gates_cross_source_delivery_comparison_end_to_en
     assert rec_rows["B2"]["交付状态"] == "预计按期"
 
 
+def test_cleared_due_after_adoption_compares_the_same_common_batch_but_not_its_due(candidate_case):
+    """正式采用后清空交期再排产：推荐与值班台的交付差值都比较双方工序都已排齐的同 1 批，说明无法比较交期。"""
+    from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
+
+    case = candidate_case
+    _, first = compute(case, case.settings("B1"))
+    service(case.conn).adopt(first[0], preview(case, first[0]), "decision-due-cleared-v1", INTENT)
+    case.conn.execute("UPDATE Batches SET due_date=NULL WHERE batch_id='B1'")
+    case.conn.commit()
+    accepted = case.accept(key="decision-due-cleared-run-02", settings=case.settings("B1"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, cands = result["run_ref"], [row["candidate_ref"] for row in result["candidates"]]
+    client, _ = api(case)
+    invalid = {"code": "common_due_invalid", "message": "两份安排都已排齐工序的批次里有未记录交期的，无法比较交期。"}
+    overview = decision(client, run_ref, selected_candidate_ref=cands[0], comparison_mode="admission_official")["data"]
+    comparison = overview["recommendation"]["current_comparison"]
+    common = comparison["common_completed_delivery"]
+    assert (common["batch_count"], common["reason"]) == (1, invalid)
+    dashboard = dashboard_api(case).get(f"/api/workbench/v1/dashboard/candidates/{cands[0]}/comparison").get_json()["data"]
+    for differences in (comparison["all_differences"], dashboard["tradeoffs"]["all_differences"]):
+        entries = [row for row in differences if row["metric_key"] in ("overdue_count", "total_tardiness_hours")]
+        assert len(entries) == 2
+        for entry in entries:
+            assert (entry["compared_batch_count"], entry["state"], entry["value"], entry["reason"]) == (
+                1, "unavailable", None, invalid)
+            assert entry["sample_compared_batch_refs"] == [case.ref("batch", "B1")]
+
+
+def equal_tardiness_regrouped_run(case):
+    """总拖期相同、拆分不同的真实重排：B1 交期 09-07、B2 交期 09-08（次日零点起超期），各一道 24 分钟工序同在 M1，
+    09-09 08:00 开工。正式采用的首次排产 B1→B2 拖期 32.4 + 8.8；B2 经批次服务改为急件后重排，原计划不动的候选仍是
+    B1→B2，推荐的急单候选换成 B2→B1，拖期 8.4 + 32.8。两种拆分的总拖期同为 41.2 小时，逐批相加的浮点尾差不同。
+    返回 ``(run_ref, kept_ref, rushed_ref)``。"""
+    from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
+    from tests.workbench.trial_support import batch_command
+
+    case.conn.execute("UPDATE Batches SET quantity=1,due_date='2026-09-07' WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.4 WHERE id=?", (case.op_id,))
+    case.batch("B2", quantity=1, due_date="2026-09-08")
+    case.operation("B2", unit_hours=0.4)
+    case.conn.commit()
+    _, first = compute(case, case.settings("B1", "B2"))
+    service(case.conn).adopt(first[0], preview(case, first[0]), "equal-tardiness-official-v1", INTENT)
+    batch_command(case, "B2", priority="urgent")
+    accepted = case.accept(key="equal-tardiness-rush-run-02", settings=case.settings("B1", "B2"))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    by_role = {row["strategy_role"]: row for row in result["candidates"]}
+    kept, rushed = by_role["insert_only"]["candidate_ref"], by_role["rush_minimal_shift"]["candidate_ref"]
+    assert by_role["rush_minimal_shift"]["selected"] is True
+    dashboard = dashboard_api(case)
+
+    def delays(ref):
+        rows = dashboard.get(f"/api/workbench/v1/dashboard/candidates/{ref}/comparison").get_json()["data"]["batches"]
+        return {row["batch_id"]: (row["before"]["delay_hours"], row["after"]["delay_hours"]) for row in rows}
+
+    assert delays(kept) == {"B1": (32.4, 32.4), "B2": (8.8, 8.8)}
+    assert delays(rushed) == {"B1": (32.4, 32.8), "B2": (8.8, 8.4)}
+    return result["run_ref"], kept, rushed
+
+
+def test_equal_total_tardiness_split_differently_compares_exactly_equal_everywhere(candidate_case):
+    """正式计划 B1→B2（拖期 32.4 + 8.8）对照急件重排的推荐候选 B2→B1（8.4 + 32.8）：两侧总拖期都是 41.2 小时，方案总览、
+    共同排齐、推荐、值班台与候选分析的总拖期差值严格为 0、方向为相同，不进推荐的主要收益或代价；逐批拖期差值是整 0.4 小时。"""
+    case = candidate_case
+    run_ref, _, rushed = equal_tardiness_regrouped_run(case)
+    client, _ = api(case)
+    query = {"selected_candidate_ref": rushed, "comparison_mode": "admission_official"}
+    batches = client.get(f"{BASE}/runs/{run_ref}/decision/batches", query_string=query).get_json()["data"]["items"]
+    assert {row["batch_ref"]: row["delay_delta_hours"] for row in batches} == {
+        case.ref("batch", "B1"): 0.4, case.ref("batch", "B2"): -0.4}
+
+    overview = decision(client, run_ref, **query)["data"]
+    (row,) = [row for row in overview["candidates"] if row["candidate_ref"] == rushed]
+    rec = overview["recommendation"]
+    comparison = rec["current_comparison"]
+    common = comparison["common_completed_delivery"]
+    assert rec["candidate_ref"] == rushed
+    assert (common["batch_count"], common["before"]["total_tardiness_hours"], common["after"]["total_tardiness_hours"],
+            common["delay_delta_hours"]) == (2, 41.2, 41.2, 0.0)
+    analysis = client.get(f"{BASE}/candidates/{rushed}/analysis").get_json()["data"]
+    tradeoffs = dashboard_api(case).get(f"/api/workbench/v1/dashboard/candidates/{rushed}/comparison").get_json()["data"]["tradeoffs"]
+    recommended = [entry for entry in comparison["all_differences"] if entry["metric_key"] == "total_tardiness_hours"]
+    on_duty = [entry for entry in tradeoffs["all_differences"] if entry["metric_key"] == "total_tardiness_hours"]
+    assert len(recommended) == len(on_duty) == 1
+    for delta in (row["deltas"]["total_tardiness_hours"], recommended[0], on_duty[0],
+                  analysis["delivery_metric_deltas"]["total_tardiness_hours"]):
+        assert (delta["reference_value"], delta["selected_value"]) == (41.2, 41.2)
+        assert (delta["state"], delta["direction"], delta["value"]) == ("comparable", "equal", 0.0)
+    for listing in (rec["costs"], rec["benefits"], comparison["costs"], comparison["benefits"],
+                    tradeoffs["costs"], tradeoffs["benefits"]):
+        assert "total_tardiness_hours" not in {entry["metric_key"] for entry in listing}
+
+
 def test_admit_generation_facts_rejects_execution_ref_outside_archived_operations(candidate_case):
     """归档准入边界验证每条 execution.operation_ref 属于已归档工序，下游直接下标访问。"""
     from core.models.workbench_command import WorkbenchCommandRejected
@@ -1330,7 +1540,7 @@ def test_admit_generation_facts_rejects_execution_ref_outside_archived_operation
     batch_refs = [candidate_case.ref("batch", "B1")]
     capture = ProductionFactsCapture(candidate_case.conn)
     capture.bind_scope(resolve_active_scope(candidate_case.conn, batch_refs=batch_refs))
-    archive = capture.scoped_archive(batch_refs)
+    archive = capture.scoped_archive(batch_refs, baseline_version=None, busy_operation_refs=())
     facts = admit_generation_facts({"facts": archive, "execution": []})
     assert facts.operations
     outside_row = ExecutionProjection(
@@ -1350,14 +1560,17 @@ def test_admit_generation_facts_rejects_execution_ref_outside_archived_operation
         completion_basis=None,
         data_quality="complete",
         remaining_quantity=3,
+        open_pause=None,
+        finish_estimate=None,
+        has_effective_pause=False,
     ).to_dict()
     with pytest.raises(WorkbenchCommandRejected) as exc:
         admit_generation_facts({"facts": archive, "execution": [outside_row]})
     assert exc.value.code == "candidate_artifact_invalid"
 
 
-def test_default_window_changeover_summary_skips_arrangements_json_read(candidate_case):
-    """OD-20：默认窗口仅消费换型计数/摘要时零读取 arrangements_json，延迟到事件明细消费时才按需读取。"""
+def test_default_window_changeover_summary_and_events_read_only_the_saved_occupancy(candidate_case):
+    """OD-20：默认窗口的换型计数、摘要与事件明细都只切候选保存的紧凑占用，全程零读取 arrangements_json。"""
     from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 
     case = candidate_case
@@ -1385,17 +1598,17 @@ def test_default_window_changeover_summary_skips_arrangements_json_read(candidat
             summary = source.changeovers.public_summary()
             assert metrics["type_changeover_count"]["value"] == 1
             assert summary["after"]["type_changeover_count"]["value"] == 1
-            assert not any("arrangements_json" in sql for sql in sql_log)
+            assert any("occupancy_json" in sql for sql in sql_log)
 
-            # 进入事件明细消费时才按需读取 arrangements_json 并产出完整事件行。
+            # 事件明细与钻取同样读保存占用里每道安排的标签与边界。
             events, total = source.changeovers.paged_impacts(
                 {"event_side": "selected", "machine_ref": None, "sort": "next_start", "order": "asc"},
                 offset=0,
                 size=10,
             )
             assert total == 1 and len(events) == 1
-            assert events[0]["event_ref"].startswith("selected:")
-            assert any("arrangements_json" in sql for sql in sql_log)
+            assert events[0]["event_ref"].startswith("selected:") and events[0]["drill"]["next"] is not None
+            assert not any("arrangements_json" in sql for sql in sql_log)
         finally:
             case.conn.set_trace_callback(None)
 
@@ -1675,8 +1888,11 @@ def test_reference_workspace_rejects_malformed_batch_ref_with_zero_sql(candidate
 
 
 def test_single_batch_decision_comparison_pushes_batch_scope_into_cte_before_aggregation(candidate_case):
-    """R4-OD-9：单批筛选下 page_side_batches / side_batch_rows / page_side_operations / side_operation_rows
-    均在聚合前按 (run_ref, batch_ref) 与 (run_ref, side_key, batch_ref) 索引收窄，且结果与整轮切片完全一致。"""
+    """R4-OD-9 + T4-3：单批筛选下，批次影响由 WorkbenchPlanImpacts 主键点查、工序变化在聚合前按
+    idx_wb_run_op_cat_batch 索引收窄，且结果与整轮切片完全一致。"""
+    from core.models.enums import PlanImpactReferenceKind, PlanImpactTargetKind
+    from data.repositories.workbench_plan_impacts_repo import WorkbenchPlanImpactsRepository
+
     case = candidate_case
     case.batch("B2")
     case.operation("B2", seq=1, unit_hours=1.0, machine_id="M1", operator_id="O1")
@@ -1684,18 +1900,42 @@ def test_single_batch_decision_comparison_pushes_batch_scope_into_cte_before_agg
     run_ref, refs = compute(case, case.settings("B1", "B2"))
     b1_ref = case.ref("batch", "B1")
     repo = WorkbenchRunRepository(case.conn)
+    impacts_repo = WorkbenchPlanImpactsRepository(case.conn)
 
     all_batch_filters = normalize_filters("batches")
     one_batch_filters = normalize_filters("batches", batch_ref=b1_ref)
-    all_batches, all_batch_total = repo.page_side_batches(
-        run_ref, "official", refs[0], ref_avail=False, filters=all_batch_filters, offset=0, limit=20
+    all_batches, all_batch_total, all_impact_summary = impacts_repo.page_impacts(
+        target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+        target_ref=refs[0],
+        reference_kind=PlanImpactReferenceKind.NONE.value,
+        reference_ref="",
+        filters=all_batch_filters,
+        offset=0,
+        limit=20,
+        exclude_reference_only=True,
     )
     assert all_batch_total == 2
-    paged_b1, b1_total = repo.page_side_batches(
-        run_ref, "official", refs[0], ref_avail=False, filters=one_batch_filters, offset=0, limit=20
+    assert all_impact_summary == {"red": 0, "orange": 0, "yellow": 0, "green": 0, "neutral": 2}
+    paged_b1, b1_total, b1_impact_summary = impacts_repo.page_impacts(
+        target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+        target_ref=refs[0],
+        reference_kind=PlanImpactReferenceKind.NONE.value,
+        reference_ref="",
+        filters=one_batch_filters,
+        offset=0,
+        limit=20,
+        exclude_reference_only=True,
     )
-    exported_b1 = repo.side_batch_rows(run_ref, "official", refs[0], ref_avail=False, filters=one_batch_filters)
+    exported_b1 = impacts_repo.list_impacts(
+        target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+        target_ref=refs[0],
+        reference_kind=PlanImpactReferenceKind.NONE.value,
+        reference_ref="",
+        filters=one_batch_filters,
+        exclude_reference_only=True,
+    )
     assert b1_total == 1
+    assert b1_impact_summary == {"red": 0, "orange": 0, "yellow": 0, "green": 0, "neutral": 1}
     assert paged_b1 == exported_b1 == [row for row in all_batches if row["batch_ref"] == b1_ref]
 
     all_op_filters = normalize_filters("operations")
@@ -1711,13 +1951,37 @@ def test_single_batch_decision_comparison_pushes_batch_scope_into_cte_before_agg
     assert b1_op_total == 1
     assert paged_ops == exported_ops == [row for row in all_ops if row["batch_ref"] == b1_ref]
 
-    captured_sql = []
-    case.conn.set_trace_callback(captured_sql.append)
+    batch_sql, op_sql = [], []
+    case.conn.set_trace_callback(batch_sql.append)
     try:
-        repo.page_side_batches(
-            run_ref, "official", refs[0], ref_avail=False, filters=one_batch_filters, offset=0, limit=20
+        impacts_repo.page_impacts(
+            target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+            target_ref=refs[0],
+            reference_kind=PlanImpactReferenceKind.NONE.value,
+            reference_ref="",
+            filters=one_batch_filters,
+            offset=0,
+            limit=20,
+            exclude_reference_only=True,
         )
-        repo.side_batch_rows(run_ref, "official", refs[0], ref_avail=False, filters=one_batch_filters)
+        impacts_repo.list_impacts(
+            target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+            target_ref=refs[0],
+            reference_kind=PlanImpactReferenceKind.NONE.value,
+            reference_ref="",
+            filters=one_batch_filters,
+            exclude_reference_only=True,
+        )
+    finally:
+        case.conn.set_trace_callback(None)
+
+    assert len(batch_sql) == 3
+    for sql in batch_sql:
+        plan_details = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert any("WorkbenchPlanImpacts" in detail and "batch_ref=?" in detail for detail in plan_details), plan_details
+
+    case.conn.set_trace_callback(op_sql.append)
+    try:
         repo.page_side_operations(
             run_ref, "official", refs[0], ref_avail=False, filters=one_op_filters, offset=0, limit=20
         )
@@ -1725,8 +1989,8 @@ def test_single_batch_decision_comparison_pushes_batch_scope_into_cte_before_agg
     finally:
         case.conn.set_trace_callback(None)
 
-    assert len(captured_sql) == 6
-    for sql in captured_sql:
+    assert len(op_sql) == 3
+    for sql in op_sql:
         plan_details = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql)]
         assert any("idx_wb_run_op_cat_batch" in detail and "batch_ref=?" in detail for detail in plan_details), plan_details
 
@@ -1761,9 +2025,7 @@ def test_admit_decision_query_and_export_reject_malformed_candidate_refs_with_ze
             ("batches", {"reference_candidate_ref": "C1"}),
         ):
             with pytest.raises(WorkbenchCommandRejected) as exc_info:
-                read_decision_export(
-                    case.conn, run_ref, section, bind_snapshot=lambda scope, state: state, **kwargs
-                )
+                read_decision_export(case.conn, run_ref, section, **FIRST_READ, **kwargs)
             assert exc_info.value.status == 400
             assert exc_info.value.code == "invalid_input"
     finally:
@@ -1835,8 +2097,13 @@ def test_decision_first_reads_413_zero_tokens_out_of_range_pages_skip_order_by_a
         assert over_page.status_code == 200, (section, over_page.get_json())
         body = over_page.get_json()["data"]
         assert body["items"] == [] and body["page"]["total"] >= 1, (section, body["page"])
-        hit_sql = [s for s in statements if "WorkbenchRunOperationCatalog" in s]
-        assert hit_sql and all("ORDER BY" not in s.upper() for s in hit_sql), (section, hit_sql)
+        if section == "batches":
+            impact_sql = [s for s in statements if "WorkbenchPlanImpacts" in s]
+            assert impact_sql and all("ORDER BY" not in s.upper() for s in impact_sql), (section, impact_sql)
+            assert not any("WorkbenchRunOperationCatalog" in s for s in statements), (section, statements)
+        else:
+            hit_sql = [s for s in statements if "WorkbenchRunOperationCatalog" in s]
+            assert hit_sql and all("ORDER BY" not in s.upper() for s in hit_sql), (section, hit_sql)
 
     # 3. R6-OD-26：bucket_window 与窗口端点以准入时刻直传资源引擎与投影（引擎与投影只收时刻）。
     bucket_q = {
@@ -1857,3 +2124,815 @@ def test_decision_first_reads_413_zero_tokens_out_of_range_pages_skip_order_by_a
         query_string={**bucket_q, "section": "resource-days", "format": "csv", "snapshot_ref": days_snap},
     )
     assert exp_resp.status_code == 200, exp_resp.get_data(as_text=True)
+
+
+def test_frozen_occupancies_excludes_planned_tail_segments_and_overview_exposes_reference_attributions(candidate_case):
+    """B5-C7/C10：_frozen_occupancies 只收 role='actual' 历史段不重复计入计划尾段；概览输出真实 reference_attributions。"""
+    from core.services.workbench.facts.decision_read_model import _frozen_occupancies
+    from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
+    from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
+
+    m1 = {"ref": "1" * 48, "label": "M1"}
+    o1 = {"ref": "2" * 48, "label": "O1"}
+    wip_row = {
+        "row_ref": "a" * 48,
+        "operation_ref": "b" * 48,
+        "source": "internal",
+        "basis_kind": "planned",
+        "retention_reason": "wip_continuation",
+        "machine": m1,
+        "operator": o1,
+        "start": "2026-09-09T13:00:00",
+        "end": "2026-09-09T17:00:00",
+        "occupied_segments": [
+            {"role": "actual", "start": "2026-09-09T08:00:00", "end": "2026-09-09T12:00:00", "machine": m1, "operator": o1},
+            {"role": "planned", "start": "2026-09-09T13:00:00", "end": "2026-09-09T17:00:00", "machine": m1, "operator": o1},
+        ],
+    }
+    actual_occ = _frozen_occupancies([wip_row])
+    assert actual_occ == {
+        wip_row["row_ref"]: (
+            (datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 12, 0), m1, o1),
+        )
+    }
+    occ_tasks, occ_intervals, actual_refs = expand_resource_tasks(
+        [wip_row],
+        build_segments_by_row(
+            [wip_row],
+            {wip_row["row_ref"]: (datetime(2026, 9, 9, 13, 0), datetime(2026, 9, 9, 17, 0))},
+            actual_occ,
+        ),
+    )
+    assert len(occ_tasks) == 2
+    assert actual_refs == frozenset({(wip_row["row_ref"], 0)})
+    assert occ_intervals[(wip_row["row_ref"], 0)] == (datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 12, 0))
+    assert occ_intervals[(wip_row["row_ref"], None)] == (datetime(2026, 9, 9, 13, 0), datetime(2026, 9, 9, 17, 0))
+
+    # 策略卡概览返回真实 reference_attributions：A 对正式为 site_deviation，B/C 对正式及卡间互比为 plan_difference。
+    case = candidate_case
+    _, v1_refs = compute(case, case.settings("B1"))
+    service(case.conn).adopt(v1_refs[0], preview(case, v1_refs[0]), "ref-attr-v1-adopt", INTENT)
+    case.batch("R1", priority="critical", due_date="2026-09-09")
+    case.operation("R1", unit_hours=1.0)
+    case.conn.commit()
+    accepted = case.accept(key="ref-attr-v2-run-001", settings=case.settings("B1", "R1"))
+    out = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref = out["run_ref"]
+    client, _ = api(case)
+    ov_b = decision(client, run_ref)["data"]
+    by_role = {row["strategy_role"]: row["candidate_ref"] for row in ov_b["candidates"]}
+    b_ref, a_ref, c_ref = by_role["rush_minimal_shift"], by_role["insert_only"], by_role["global_reoptimize"]
+    assert ov_b["reference_attributions"] == {
+        "admission_official": "plan_difference",
+        a_ref: "plan_difference",
+        b_ref: None,
+        c_ref: "plan_difference",
+    }
+    ov_a = decision(client, run_ref, selected_candidate_ref=a_ref, comparison_mode="admission_official")["data"]
+    assert ov_a["reference_attributions"] == {
+        "admission_official": "site_deviation",
+        a_ref: None,
+        b_ref: "plan_difference",
+        c_ref: "plan_difference",
+    }
+
+
+def test_cross_run_candidate_rejects_before_candidate_models_and_export_shares_anchor_free_snapshot(
+    candidate_case, monkeypatch
+):
+    """跨轮 candidate_ref 在解码候选读模型前即 422 拒绝；导出带 selected_batch_ref 复用纯筛选快照，非法锚在总览组装前即 404。"""
+    import core.services.workbench.run.decision_export as decision_export_mod
+    from web.read_cache import get_read_cache
+
+    case = candidate_case
+    case.batch("B2", due_date="2026-09-25")
+    case.operation("B2", unit_hours=1.0)
+    case.conn.commit()
+    run1, refs1 = compute(case, case.settings("B1", "B2"))
+    accepted2 = case.accept(key="cross-run-second-001", settings=case.settings("B1", "B2"))
+    out2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted2["run_ref"], admit_claim=nullcontext(True))
+    refs2 = [row["candidate_ref"] for row in out2["candidates"]]
+    b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
+    client, statements = api(case)
+
+    # 1. 跨轮 candidate_ref 在读取 context_json / memberships_json 与 WorkbenchRunCandidateReadModels 之前即 422 拒绝
+    get_read_cache(client.application).clear()
+    statements.clear()
+    cross = client.get(
+        f"{BASE}/runs/{run1}/decision",
+        query_string={"selected_candidate_ref": refs2[0]},
+    )
+    assert cross.status_code == 422, cross.get_json()
+    assert any("WorkbenchRunCandidates" in s for s in statements), statements
+    assert not any("context_json" in s or "memberships_json" in s for s in statements), statements
+    assert not any("WorkbenchRunCandidateReadModels" in s for s in statements), statements
+
+    # 2. /decision/batches 与导出共享去锚快照票据，带不同 selected_batch_ref 导出不报 snapshot_stale
+    batches_resp = client.get(
+        f"{BASE}/runs/{run1}/decision/batches",
+        query_string={
+            "selected_candidate_ref": refs1[0],
+            "reference_candidate_ref": refs1[-1],
+            "selected_batch_ref": b1_ref,
+        },
+    )
+    assert batches_resp.status_code == 200, batches_resp.get_json()
+    snap_ref = batches_resp.get_json()["meta"]["snapshot_ref"]
+    for section in ("batches", "all"):
+        q = {
+            "selected_candidate_ref": refs1[0],
+            "reference_candidate_ref": refs1[-1],
+            "section": section,
+            "format": "csv" if section == "batches" else "xlsx",
+            "selected_batch_ref": b2_ref,
+            "snapshot_ref": snap_ref,
+        }
+        if section == "all":
+            q["filter_section"] = "batches"
+        exp = client.get(f"{BASE}/runs/{run1}/decision/export", query_string=q)
+        assert exp.status_code == 200, (section, exp.get_json())
+
+    # 3. 整份导出遇到不在归档范围的 selected_batch_ref，在进入 bind_snapshot/source.state()/decision_overview 之前即 404 拒绝且 0 正式归档读取
+    official_batches = client.get(
+        f"{BASE}/runs/{run1}/decision/batches",
+        query_string={
+            "selected_candidate_ref": refs1[0],
+            "comparison_mode": "admission_official",
+        },
+    )
+    assert official_batches.status_code == 200, official_batches.get_json()
+    official_snap_ref = official_batches.get_json()["meta"]["snapshot_ref"]
+    called_overview = []
+
+    def _fail_overview(*args, **kwargs):
+        called_overview.append(True)
+        raise AssertionError("decision_overview should not run for invalid selected_batch_ref")
+
+    monkeypatch.setattr(decision_export_mod, "decision_overview", _fail_overview)
+    get_read_cache(client.application).clear()
+    statements.clear()
+    bad_anchor = client.get(
+        f"{BASE}/runs/{run1}/decision/export",
+        query_string={
+            "selected_candidate_ref": refs1[0],
+            "comparison_mode": "admission_official",
+            "section": "all",
+            "filter_section": "batches",
+            "format": "xlsx",
+            "selected_batch_ref": "a" * 48,
+            "snapshot_ref": official_snap_ref,
+        },
+    )
+    assert bad_anchor.status_code == 404, bad_anchor.get_json()
+    assert bad_anchor.get_json()["error"]["code"] == "entity_not_found"
+    assert called_overview == []
+    assert not any("official_json" in s for s in statements), statements
+
+
+def test_rush_insert_25_to_26_cold_reads_skip_full_official_and_unused_batch_details(
+    candidate_case, monkeypatch
+):
+    """25->26 插单运行下：/decision/operations 0 次解码整段 official_json 且 0 次解码含 task_bounds_us 的整行 detail_json；
+    /decision/batches 仅对当页批次与有效页外锚解码整行 detail_json，且 0 次解码整段 official_json。"""
+    import json
+
+    from core.services.workbench.run import decision_queries, decision_source
+    from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
+    from web.read_cache import get_read_cache
+
+    case = candidate_case
+    # B1 已由 candidate_case 创建，再补 B02..B25 共 25 批采用为正式计划 v1
+    batch_codes = ["B1"]
+    for idx in range(2, 26):
+        code = f"B{idx:02d}"
+        case.batch(code, due_date="2026-09-25")
+        case.operation(code, unit_hours=0.25)
+        batch_codes.append(code)
+    case.conn.commit()
+    _, v1_refs = compute(case, case.settings(*batch_codes))
+    service(case.conn).adopt(v1_refs[0], preview(case, v1_refs[0]), "rush-25-26-v1-adopt", INTENT)
+
+    # 插单新增第 26 批 B26，再排 26 批形成 25->26 插单运行
+    case.batch("B26", due_date="2026-09-25", priority="urgent")
+    case.operation("B26", unit_hours=0.25)
+    case.conn.commit()
+    all_codes = [*batch_codes, "B26"]
+    accepted2 = case.accept(key="rush-25-26-run-002", settings=case.settings(*all_codes))
+    out2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        accepted2["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert out2 is not None and out2["state"] == "complete", out2
+    run_ref = out2["run_ref"]
+    cand_ref = out2["candidates"][0]["candidate_ref"]
+    client, statements = api(case)
+
+    decoded_full_batches = []
+    for mod in (decision_source, decision_queries):
+        orig_read = mod.read_stored_json
+
+        def _counting(raw, expected, _orig=orig_read):
+            if isinstance(raw, str) and '"task_bounds_us"' in raw:
+                decoded_full_batches.append(json.loads(raw)["delivery"]["batch_ref"])
+            return _orig(raw, expected)
+
+        monkeypatch.setattr(mod, "read_stored_json", _counting)
+
+    def _has_full_official_select(sql_list):
+        return any("SELECT run_ref,official_json" in s for s in sql_list)
+
+    # 1. /decision/operations：保留 summary 与 filter_options.batches，0 次整段 official_json 解码，0 次 task_bounds_us 整行解码
+    b1_ref = case.ref("batch", "B1")
+    get_read_cache(client.application).clear()
+    statements.clear()
+    decoded_full_batches.clear()
+    ops_resp = client.get(
+        f"{BASE}/runs/{run_ref}/decision/operations",
+        query_string={
+            "selected_candidate_ref": cand_ref,
+            "comparison_mode": "admission_official",
+            "batch_ref": b1_ref,
+        },
+    )
+    assert ops_resp.status_code == 200, ops_resp.get_json()
+    ops_data = ops_resp.get_json()["data"]
+    assert ops_data["summary"]["common_completed_batch_count"] == 25
+    assert len(ops_data["filter_options"]["batches"]) == 26
+    assert decoded_full_batches == [], decoded_full_batches
+    assert not _has_full_official_select(statements), statements
+
+    # 2. /decision/batches（第 1 页 20 条 + 页外锚）：0 次整段 official_json 解码，仅对当页与有效页外锚解码完整 detail_json
+    page1_probe = client.get(
+        f"{BASE}/runs/{run_ref}/decision/batches",
+        query_string={
+            "selected_candidate_ref": cand_ref,
+            "comparison_mode": "admission_official",
+            "page": 1,
+            "size": 20,
+            "sort": "batch_id",
+            "order": "asc",
+        },
+    )
+    assert page1_probe.status_code == 200, page1_probe.get_json()
+    page1_refs = {row["batch_ref"] for row in page1_probe.get_json()["data"]["items"]}
+    assert len(page1_refs) == 20
+    all_batch_refs = {case.ref("batch", code) for code in all_codes}
+    off_page_anchor = sorted(all_batch_refs - page1_refs)[0]
+
+    get_read_cache(client.application).clear()
+    statements.clear()
+    decoded_full_batches.clear()
+    batches_resp = client.get(
+        f"{BASE}/runs/{run_ref}/decision/batches",
+        query_string={
+            "selected_candidate_ref": cand_ref,
+            "comparison_mode": "admission_official",
+            "page": 1,
+            "size": 20,
+            "sort": "batch_id",
+            "order": "asc",
+            "selected_batch_ref": off_page_anchor,
+        },
+    )
+    assert batches_resp.status_code == 200, batches_resp.get_json()
+    batches_data = batches_resp.get_json()["data"]
+    assert batches_data["selected_batch"]["batch_ref"] == off_page_anchor
+    assert batches_data["summary"]["common_completed_batch_count"] == 25
+    expected_full_refs = page1_refs | {off_page_anchor}
+    assert set(decoded_full_batches) == expected_full_refs
+    assert not _has_full_official_select(statements), statements
+
+
+def test_r2_b2_single_official_read_and_upfront_detail_admission(candidate_case, monkeypatch):
+    """R2-B2：正式参照总览/摘要/全量对比全程最多 1 次读取 official_json（0 次窄读+整读双查）；
+    official_summary 不再读取零读者 identity；GET /decision/batches 未知 batch_ref/selected_batch_ref
+    在 bind_snapshot 之前 404 且 0 次查询 official_summary/official；export section='all' 兄弟表不重验。"""
+    from core.models.workbench_run_candidate import RunCandidateReadScope, WorkbenchCommandRejected
+    from core.services.workbench.run import decision_export as export_mod
+    from core.services.workbench.run.candidate_analysis import read_candidate_analysis
+    from core.services.workbench.run.candidate_comparison import read_candidate_comparison
+    from core.services.workbench.run.decision import read_run_decision, read_run_decision_summary
+    from core.services.workbench.run.decision_export import read_decision_export
+    from core.services.workbench.run.decision_queries import normalize_filters, read_decision_details
+    from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
+    from data.repositories.workbench_run_repo import _OFFICIAL_SUMMARY_FIELDS, WorkbenchRunRepository
+
+    assert "identity" not in _OFFICIAL_SUMMARY_FIELDS
+
+    case = candidate_case
+    run_ref, refs = compute(case)
+    b1_ref = case.ref("batch", "B1")
+    cand_ref = refs[0]
+
+    def _trace_official_queries(fn):
+        sqls = []
+        case.conn.set_trace_callback(sqls.append)
+        try:
+            result = fn()
+        finally:
+            case.conn.set_trace_callback(None)
+        full_reads = [s for s in sqls if "official_json" in s and "json_extract(official_json" not in s]
+        summary_reads = [s for s in sqls if "json_extract(official_json" in s]
+        return result, full_reads, summary_reads
+
+    official_query = admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=cand_ref)
+
+    # 1. /decision 与 /decision/summary（正式参照）全程最多 1 次整读 official_json、0 次窄读 official_summary
+    _, ov_full, ov_summary = _trace_official_queries(
+        lambda: read_run_decision(case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"], admitted_query=official_query)
+    )
+    assert len(ov_full) == 1 and ov_summary == [], (ov_full, ov_summary)
+
+    _, sum_full, sum_summary = _trace_official_queries(
+        lambda: read_run_decision_summary(case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"], admitted_query=official_query)
+    )
+    assert len(sum_full) == 1 and sum_summary == [], (sum_full, sum_summary)
+
+    # 2. read_candidate_comparison：全范围 1 次整读 + 0 次窄读；单批仅 1 次窄读 + 0 次整读；bind_snapshot 前不触发 resource_catalog
+    _, cmp_all_full, cmp_all_summary = _trace_official_queries(
+        lambda: read_candidate_comparison(case.conn, RunCandidateReadScope(cand_ref), **FIRST_READ)
+    )
+    assert len(cmp_all_full) == 1 and cmp_all_summary == [], (cmp_all_full, cmp_all_summary)
+
+    _, cmp_one_full, cmp_one_summary = _trace_official_queries(
+        lambda: read_candidate_comparison(case.conn, RunCandidateReadScope(cand_ref, batch_ref=b1_ref), **FIRST_READ)
+    )
+    assert cmp_one_full == [] and len(cmp_one_summary) == 1, (cmp_one_full, cmp_one_summary)
+
+    # C4-2：read_candidate_analysis 正式参照 1 次整读 + 0 次窄读；read_candidate_comparison 无票查外批前置 404 且 0 整 + 0 窄
+    _, ana_full, ana_summary = _trace_official_queries(
+        lambda: read_candidate_analysis(case.conn, cand_ref, **FIRST_READ)
+    )
+    assert len(ana_full) == 1 and ana_summary == [], (ana_full, ana_summary)
+
+    unknown_cmp_ref = "f" * 48
+    cmp_bind_called = []
+
+    def _run_cmp_foreign():
+        with pytest.raises(WorkbenchCommandRejected) as exc:
+            read_candidate_comparison(
+                case.conn,
+                RunCandidateReadScope(cand_ref, batch_ref=unknown_cmp_ref),
+                require_scope=FIRST_READ["require_scope"],
+                bind_snapshot=lambda scope, state: cmp_bind_called.append((scope, state)),
+            )
+        return exc.value
+
+    foreign_err, foreign_full, foreign_summary = _trace_official_queries(_run_cmp_foreign)
+    assert (foreign_err.status, foreign_err.code, str(foreign_err)) == (
+        404,
+        "entity_not_found",
+        "所选批次不在本次排产范围。",
+    )
+    assert foreign_full == [] and foreign_summary == [] and cmp_bind_called == [], (
+        foreign_full,
+        foreign_summary,
+        cmp_bind_called,
+    )
+
+    catalog_before_bind = []
+    orig_catalog = DecisionSource.resource_catalog.func
+
+    def _forbid_catalog_before_bind(self):
+        catalog_before_bind.append(True)
+        return orig_catalog(self)
+
+    def _reject_at_bind(_scope, _state):
+        raise WorkbenchCommandRejected("snapshot_stale", "已过期", 409)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DecisionSource.resource_catalog, "func", _forbid_catalog_before_bind)
+        with pytest.raises(WorkbenchCommandRejected) as stale_exc:
+            read_candidate_comparison(
+                case.conn,
+                RunCandidateReadScope(cand_ref, batch_ref=b1_ref),
+                require_scope=FIRST_READ["require_scope"],
+                bind_snapshot=_reject_at_bind,
+            )
+    assert stale_exc.value.code == "snapshot_stale" and catalog_before_bind == []
+
+    # 3. GET /decision/batches 未知 batch_ref 或 selected_batch_ref：在 bind_snapshot 前 404，0 次查询 official_summary/official
+    unknown_ref = "e" * 48
+    bind_called = []
+    for bad_kwargs in ({"batch_ref": unknown_ref}, {"selected_batch_ref": unknown_ref}):
+        def _run_bad(kwargs=bad_kwargs):
+            with pytest.raises(WorkbenchCommandRejected) as exc:
+                read_decision_details(
+                    case.conn,
+                    run_ref,
+                    "batches",
+                    bind_snapshot=lambda scope, state: bind_called.append((scope, state)),
+                    filters=normalize_filters("batches", **kwargs),
+                    admitted_query=official_query,
+                )
+            return exc.value
+
+        err, bad_full, bad_summary = _trace_official_queries(_run_bad)
+        assert (err.status, err.code) == (404, "entity_not_found")
+        assert bad_full == [] and bad_summary == [] and bind_called == []
+
+    # 4. read_decision_export(section='all', filter_section='batches', batch_ref=b1_ref)：admit_detail_filters 仅调用 1 次且 official 仅读 1 次
+    admit_calls = []
+    orig_admit = export_mod.admit_detail_filters
+
+    def _counted_admit(source, section, filters, **kwargs):
+        admit_calls.append(section)
+        return orig_admit(source, section, filters, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(export_mod, "admit_detail_filters", _counted_admit)
+        _, exp_full, exp_summary = _trace_official_queries(
+            lambda: read_decision_export(
+                case.conn,
+                run_ref,
+                "all",
+                **FIRST_READ,
+                filter_section="batches",
+                comparison_mode="admission_official",
+                selected_candidate_ref=cand_ref,
+                batch_ref=b1_ref,
+            )
+        )
+    assert admit_calls == ["batches"]
+    assert len(exp_full) == 1 and exp_summary == []
+    # repo.official_summary 返回字典不含 identity 键
+    summary_row = WorkbenchRunRepository(case.conn).official_summary(run_ref)
+    assert summary_row is not None and "identity" not in summary_row
+
+
+def test_r3_b2_official_single_read_upfront_admission_and_operations_reuse(candidate_case, monkeypatch):
+    """R3-B2：正式参照下各需整列入口最多 1 次读取 WorkbenchRunDecisionReadModels（0 次 official_summary 双读）；
+    未知 batch_ref 前置 404 且 0 次查询 official；未知 resource_ref/machine_ref 前置 404 且 Python 零解码 official_json；
+    工序页带 resource_ref 查询仅调用 1 次 source.arranged_resources。"""
+    from core.models.workbench_run_candidate import WorkbenchCommandRejected
+    from core.services.workbench.run import decision_source as source_mod
+    from core.services.workbench.run.decision_export import read_decision_export
+    from core.services.workbench.run.decision_preparation_queries import (
+        normalize_preparation_filters,
+        read_preparation_details,
+    )
+    from core.services.workbench.run.decision_queries import normalize_filters, read_decision_details
+    from core.services.workbench.run.decision_resource_workspace import (
+        parse_resource_workspace_query,
+        read_resource_workspace,
+    )
+    from core.services.workbench.run.decision_resources import admit_resource_filters, read_resource_details
+    from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
+    from core.services.workbench.run.decision_workspace import read_reference_workspace
+    from tests.workbench.run_candidate_adoption_support import INTENT
+    from tests.workbench.run_candidate_adoption_support import service as adoption_service
+    from tests.workbench.run_decision_support import add_pair
+
+    case = candidate_case
+    add_pair(case, "M2", "O2")
+    case.conn.execute("UPDATE BatchOperations SET machine_id='M2', operator_id='O2' WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    _, first_refs = compute(case)
+    adopter = adoption_service(case.conn)
+    checked = adopter.preview(first_refs[0])
+    assert checked["validation"]["can_adopt"], checked
+    adopted = adopter.adopt(
+        first_refs[0],
+        checked["write_context"]["write_token"],
+        "r3-b2-adopt-official-v1",
+        INTENT,
+    )
+    assert adopted["result"] == "committed", adopted
+
+    case.conn.execute("DELETE FROM MachineOpTypes WHERE machine_id='M2'")
+    case.conn.execute("UPDATE BatchOperations SET machine_id='M1', operator_id='O1' WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    accepted = case.accept(key="r3-b2-official-cmp-run-01", settings=case.settings("B1"))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert finished is not None and finished["state"] == "complete", finished
+    run_ref = finished["run_ref"]
+    refs = [row["candidate_ref"] for row in finished["candidates"]]
+    cand_ref = refs[0]
+    b1_ref = case.ref("batch", "B1")
+    m1_ref = case.ref("machine", "M1")
+    m2_ref = case.ref("machine", "M2")
+    unknown_ref = "e" * 48
+
+    def _trace(fn):
+        sqls = []
+        official_decodes = []
+        orig_decode = source_mod.decode_model
+
+        def _tracked_decode(row, fields):
+            if "official" in fields:
+                official_decodes.append(fields)
+            return orig_decode(row, fields)
+
+        case.conn.set_trace_callback(sqls.append)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(source_mod, "decode_model", _tracked_decode)
+                result = fn()
+        finally:
+            case.conn.set_trace_callback(None)
+        full_reads = [s for s in sqls if "official_json" in s and "json_extract(official_json" not in s]
+        summary_reads = [s for s in sqls if "json_extract(official_json" in s]
+        return result, full_reads, summary_reads, official_decodes
+
+    official_query = admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=cand_ref)
+    official_full_query = admit_decision_query(
+        comparison_mode="admission_official",
+        selected_candidate_ref=cand_ref,
+        resource_view="full_candidate",
+    )
+
+    # 1. 合法请求单读验证（正式参照下全需整列入口最多 1 次整读、0 次 official_summary 双读）
+    for label, call in (
+        (
+            "export-all-ops-m1",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", **FIRST_READ, filter_section="operations",
+                comparison_mode="admission_official", selected_candidate_ref=cand_ref, resource_ref=m1_ref,
+            ),
+        ),
+        (
+            "export-all-process",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", **FIRST_READ, filter_section="process",
+                comparison_mode="admission_official", selected_candidate_ref=cand_ref,
+            ),
+        ),
+        (
+            "export-all-resources-m1",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", **FIRST_READ, filter_section="resources",
+                comparison_mode="admission_official", selected_candidate_ref=cand_ref,
+                resource_kind="machine", resource_ref=m1_ref,
+            ),
+        ),
+        (
+            "export-resources-xlsx-m1",
+            lambda: read_decision_export(
+                case.conn, run_ref, "resources", **FIRST_READ, fmt="xlsx",
+                comparison_mode="admission_official", selected_candidate_ref=cand_ref,
+                resource_kind="machine", resource_ref=m1_ref,
+            ),
+        ),
+        (
+            "export-all-prep-m1",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", **FIRST_READ, filter_section="preparation",
+                comparison_mode="admission_official", selected_candidate_ref=cand_ref, machine_ref=m1_ref,
+            ),
+        ),
+        (
+            "resource-details-all",
+            lambda: read_resource_details(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                admitted_filters=admit_resource_filters("resources", resource_kind="machine"),
+                admitted_query=official_query, focus_window=None,
+            ),
+        ),
+        (
+            "resource-details-m1",
+            lambda: read_resource_details(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                admitted_filters=admit_resource_filters("resources", resource_kind="machine", resource_ref=m1_ref),
+                admitted_query=official_query, focus_window=None,
+            ),
+        ),
+        (
+            "resource-details-official-only-m2",
+            lambda: read_resource_details(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                admitted_filters=admit_resource_filters("resources", resource_kind="machine", resource_ref=m2_ref),
+                admitted_query=official_query, focus_window=None,
+            ),
+        ),
+        (
+            "export-all-ops-official-only-m2",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", **FIRST_READ, filter_section="operations",
+                comparison_mode="admission_official", selected_candidate_ref=cand_ref, resource_ref=m2_ref,
+            ),
+        ),
+        (
+            "resource-days-m1",
+            lambda: read_resource_details(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                admitted_filters=admit_resource_filters("resource-days", resource_kind="machine", resource_ref=m1_ref),
+                admitted_query=official_query, focus_window=None,
+            ),
+        ),
+        (
+            "resource-workspace",
+            lambda: read_resource_workspace(
+                case.conn, run_ref,
+                saved_view=parse_resource_workspace_query({"resource_kind": "machine"})[0],
+                admitted_filters=parse_resource_workspace_query({"resource_kind": "machine"})[1],
+                admitted_query=official_query,
+                resource_token=None,
+                bind_snapshot=lambda scope, state, resource: (scope, None, None, resource is not None),
+            ),
+        ),
+        (
+            "reference-workspace-selected-all",
+            lambda: read_reference_workspace(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"], admitted_query=official_query,
+            ),
+        ),
+        (
+            "preparation-details-all",
+            lambda: read_preparation_details(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                filters=normalize_preparation_filters("preparation"), admitted_query=official_query,
+            ),
+        ),
+        (
+            "preparation-details-m1",
+            lambda: read_preparation_details(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                filters=normalize_preparation_filters("preparation", machine_ref=m1_ref),
+                admitted_query=official_query,
+            ),
+        ),
+    ):
+        _, full_reads, summary_reads, decodes = _trace(call)
+        assert len(full_reads) == 1 and summary_reads == [] and len(decodes) == 1, (
+            label, full_reads, summary_reads, decodes
+        )
+
+    # 无需整列的正式参照入口保持只走 official_summary（0 次整读）
+    for label, call in (
+        (
+            "reference-workspace-selected-one-batch",
+            lambda: read_reference_workspace(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                admitted_query=official_query, batch_ref=b1_ref,
+            ),
+        ),
+        (
+            "reference-workspace-full-all",
+            lambda: read_reference_workspace(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"], admitted_query=official_full_query,
+            ),
+        ),
+        (
+            "changeovers-details",
+            lambda: read_preparation_details(
+                case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                filters=normalize_preparation_filters("changeovers"), admitted_query=official_query,
+            ),
+        ),
+        (
+            "export-resources-csv-m1",
+            lambda: read_decision_export(
+                case.conn, run_ref, "resources", **FIRST_READ, fmt="csv",
+                comparison_mode="admission_official", selected_candidate_ref=cand_ref,
+                resource_kind="machine", resource_ref=m1_ref,
+            ),
+        ),
+    ):
+        _, full_reads, summary_reads, decodes = _trace(call)
+        assert full_reads == [] and len(summary_reads) == 1 and decodes == [], (
+            label, full_reads, summary_reads, decodes
+        )
+
+    # 2. 未知 batch_ref：read_preparation_details 与 read_reference_workspace 前置 404 且 0 次 official 查询
+    bind_called = []
+    for label, call in (
+        (
+            "prep-unknown-batch",
+            lambda: read_preparation_details(
+                case.conn, run_ref, bind_snapshot=lambda scope, state: bind_called.append(scope),
+                filters=normalize_preparation_filters("preparation", batch_ref=unknown_ref),
+                admitted_query=official_query,
+            ),
+        ),
+        (
+            "ref-ws-selected-unknown-batch",
+            lambda: read_reference_workspace(
+                case.conn, run_ref, bind_snapshot=lambda scope, state: bind_called.append(scope),
+                admitted_query=official_query, batch_ref=unknown_ref,
+            ),
+        ),
+        (
+            "ref-ws-full-unknown-batch",
+            lambda: read_reference_workspace(
+                case.conn, run_ref, bind_snapshot=lambda scope, state: bind_called.append(scope),
+                admitted_query=official_full_query, batch_ref=unknown_ref,
+            ),
+        ),
+    ):
+        def _expect_404(fn=call):
+            with pytest.raises(WorkbenchCommandRejected) as exc:
+                fn()
+            return exc.value
+
+        err, full_reads, summary_reads, decodes = _trace(_expect_404)
+        assert (err.status, err.code) == (404, "entity_not_found"), label
+        assert full_reads == [] and summary_reads == [] and decodes == [] and bind_called == [], (
+            label, full_reads, summary_reads, decodes, bind_called
+        )
+
+    # 3. 未知 resource_ref / machine_ref：整列入口返回 404 且 Python 零解码 official_json、0 次 official_summary
+    for label, call in (
+        (
+            "resource-details-unknown",
+            lambda: read_resource_details(
+                case.conn, run_ref, bind_snapshot=lambda scope, state: bind_called.append(scope),
+                admitted_filters=admit_resource_filters("resources", resource_kind="machine", resource_ref=unknown_ref),
+                admitted_query=official_query, focus_window=None,
+            ),
+        ),
+        (
+            "resource-days-unknown",
+            lambda: read_resource_details(
+                case.conn, run_ref, bind_snapshot=lambda scope, state: bind_called.append(scope),
+                admitted_filters=admit_resource_filters("resource-days", resource_kind="machine", resource_ref=unknown_ref),
+                admitted_query=official_query, focus_window=None,
+            ),
+        ),
+        (
+            "prep-unknown-machine",
+            lambda: read_preparation_details(
+                case.conn, run_ref, bind_snapshot=lambda scope, state: bind_called.append(scope),
+                filters=normalize_preparation_filters("preparation", machine_ref=unknown_ref),
+                admitted_query=official_query,
+            ),
+        ),
+        (
+            "export-all-ops-unknown-res",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", require_scope=FIRST_READ["require_scope"],
+                bind_snapshot=lambda scope, state: bind_called.append(scope),
+                filter_section="operations", comparison_mode="admission_official",
+                selected_candidate_ref=cand_ref, resource_ref=unknown_ref,
+            ),
+        ),
+        (
+            "export-all-resources-unknown-res",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", require_scope=FIRST_READ["require_scope"],
+                bind_snapshot=lambda scope, state: bind_called.append(scope),
+                filter_section="resources", comparison_mode="admission_official",
+                selected_candidate_ref=cand_ref, resource_kind="machine", resource_ref=unknown_ref,
+            ),
+        ),
+        (
+            "export-all-prep-unknown-machine",
+            lambda: read_decision_export(
+                case.conn, run_ref, "all", require_scope=FIRST_READ["require_scope"],
+                bind_snapshot=lambda scope, state: bind_called.append(scope),
+                filter_section="preparation", comparison_mode="admission_official",
+                selected_candidate_ref=cand_ref, machine_ref=unknown_ref,
+            ),
+        ),
+    ):
+        def _expect_404_zero_decode(fn=call):
+            with pytest.raises(WorkbenchCommandRejected) as exc:
+                fn()
+            return exc.value
+
+        err, full_reads, summary_reads, decodes = _trace(_expect_404_zero_decode)
+        assert (err.status, err.code) == (404, "entity_not_found"), label
+        assert len(full_reads) == 1 and summary_reads == [] and decodes == [] and bind_called == [], (
+            label, full_reads, summary_reads, decodes, bind_called
+        )
+
+    # 4. 工序页带 resource_ref 查询：全程仅调用 1 次 source.arranged_resources
+    arranged_calls = []
+    orig_arranged = DecisionSource.arranged_resources
+
+    def _tracked_arranged(self, view, kinds):
+        arranged_calls.append((view, kinds))
+        return orig_arranged(self, view, kinds)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DecisionSource, "arranged_resources", _tracked_arranged)
+        ops_doc, _ = read_decision_details(
+            case.conn,
+            run_ref,
+            "operations",
+            bind_snapshot=FIRST_READ["bind_snapshot"],
+            filters=normalize_filters("operations", resource_ref=m1_ref),
+            admitted_query=official_query,
+        )
+    assert arranged_calls == [("selected_batches", ("machine", "operator"))]
+    assert any(row["ref"] == m1_ref for row in ops_doc["filter_options"]["resources"])
+
+    # 5. 无候选运行在 admission_official 下导出 section="all"：前置 404 且 official_json / official_summary / process_json 均 0 次读取；
+    #    同一无候选运行导出 section="recommendation" 照常成功。
+    queued_ref = case.accept(key="r3-b2-queued-no-cand-01", settings=case.settings("B1"))["run_ref"]
+    queued_sqls = []
+    case.conn.set_trace_callback(queued_sqls.append)
+    try:
+        with pytest.raises(WorkbenchCommandRejected) as no_cand_err:
+            read_decision_export(
+                case.conn, queued_ref, "all", **FIRST_READ, comparison_mode="admission_official"
+            )
+    finally:
+        case.conn.set_trace_callback(None)
+    assert (no_cand_err.value.status, no_cand_err.value.code) == (404, "entity_not_found")
+    assert not any("OFFICIAL_JSON" in s.upper() for s in queued_sqls), queued_sqls
+    assert not any("PROCESS_JSON" in s.upper() for s in queued_sqls), queued_sqls
+    rec_data, _ = read_decision_export(
+        case.conn, queued_ref, "recommendation", **FIRST_READ, comparison_mode="admission_official"
+    )
+    assert rec_data["recommendation"]["state"] == "unavailable"

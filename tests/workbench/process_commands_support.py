@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
@@ -16,7 +18,8 @@ from tests.workbench.process_route_support import all_table_snapshot
 
 PART = "PROC-001"
 KEY = "process-command-00000001"
-# 测试直接调用确认写原语时用的确认时刻，与生产存储格式一致：UTC、微秒、Z 结尾。
+# 测试直接调用写原语时用的结算时刻，与生产存储格式一致：UTC、微秒、Z 结尾。
+SETTLED_NOW = datetime(2026, 10, 18, 2, 0, tzinfo=timezone.utc)
 CONFIRMED_AT = "2026-10-18T02:00:00.000000Z"
 
 
@@ -37,9 +40,7 @@ def stage_database(schema_conn):
 
 
 def identity_for(conn, part_no=PART):
-    identity = WorkbenchIdentityRepository(conn).find_active("part", part_no)
-    assert identity is not None
-    return identity
+    return WorkbenchIdentityRepository(conn).active_map("part", [part_no])[part_no]
 
 
 def op_rows(conn, part_no=PART):
@@ -67,8 +68,8 @@ def source_input(conn, part_no=PART):
     suppliers = _fixture_refs(conn, "supplier", [row["supplier_id"] for row in rows if row["supplier_id"]])
     return {"operations": [{"ref": row["ref"], "source": row["source"],
                             "op_type_ref": types[row["op_type_id"]] if row["op_type_id"] else None,
-                            "supplier_ref": suppliers[row["supplier_id"]] if row["supplier_id"] else None,
-                            "confirmed": True} for row in rows],
+                            "supplier_ref": suppliers[row["supplier_id"]] if row["supplier_id"] else None}
+                           for row in rows],
             "discard_group_refs": []}
 
 
@@ -81,7 +82,7 @@ def hours_input(conn, part_no=PART):
     rows = {key: row for key, row in group_rows(conn, part_no).items() if key in active_groups and row["merge_mode"] == "merged"}
     refs = _fixture_refs(conn, "template_external_group", rows)
     groups = [{"ref": refs[key], "total_days": row["total_days"]} for key, row in rows.items()]
-    return {"operations": operations, "groups": groups, "confirm_zero_unit_hours": True}
+    return {"operations": operations, "groups": groups}
 
 
 def active_rows_with_refs(conn, part_no):
@@ -112,7 +113,7 @@ def run_stage(conn, action, payload, *, key=KEY):
     return WorkbenchCommandService(conn).execute(
         request_key=key, action="process." + action, context_ref=identity.ref,
         normalized_input=normalized, admit_ticket=lambda: None, guard=guard,
-        mutate=lambda prepared: service.apply_prepared(prepared, confirmed_at=CONFIRMED_AT))
+        mutate=lambda prepared: service.apply_prepared(prepared, now=SETTLED_NOW))
 
 
 def prepare_stages(conn, *, source=True):

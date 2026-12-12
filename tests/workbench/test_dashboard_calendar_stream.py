@@ -9,8 +9,7 @@ from core.models.workbench_dashboard import DashboardAnalysisQuery
 from core.services.capacity.plan_calendar_io import CalendarFacts, ProjectionLimit
 from core.services.workbench.dashboard import calendar_capture
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
-from core.services.workbench.plan import occupancy as plan_occupancy
-from core.services.workbench.plan.occupancy_constraints import TaskConstraints
+from core.services.workbench.plan.occupancy_constraints import TaskConstraints, recorded_op_type_refs
 from core.shared.local_datetime import datetime_to_us, row_interval
 from tests.workbench.dashboard_support import NOW
 from tests.workbench.dashboard_support import dashboard_case as dashboard_case  # noqa: F401
@@ -40,7 +39,7 @@ def _calendar_facts(conn, facts):
     reader.resources(
         [row["machine_id"]],
         [row["operator_id"]],
-        [row["op_id"]],
+        recorded_op_type_refs([row]),
         datetime.fromisoformat(facts.pressure["time_scope"]["range_start"]),
         datetime.fromisoformat(facts.pressure["time_scope"]["range_end"]),
     )
@@ -67,7 +66,7 @@ def _large_plan(case):
             "start_time": low.isoformat(),
             "end_time": high.isoformat(),
         })
-    insert_schedule_rows(case.conn, 1, extra_items, sync_history=True)
+    insert_schedule_rows(case.conn, 1, extra_items)
     case.conn.commit()
 
 
@@ -175,22 +174,6 @@ def test_capture_retains_real_calendar_date_and_source_fact_limits(dashboard_cas
         assert all(day["label"] == day_resource["label"] for day in day_rows)
 
 
-def test_unavailable_work_clears_resource_summary_denominator_hours(dashboard_case, monkeypatch):
-    """当实绩种子无法证实导致 work_available=False 时，resource_common 的 available/known_available/denominator_hours 均为 None。"""
-    def fail_seed(*args, **kwargs):
-        raise ProjectionLimit("execution_report_limit")
-
-    monkeypatch.setattr(plan_occupancy, "load_execution_seed_segments", fail_seed)
-    reader, sources = _capture(dashboard_case)
-    analysis = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
-    for kind in ("machine", "operator"):
-        summary = analysis["resource_common"][kind]
-        assert summary["available_hours"] is None
-        assert summary["known_available_hours"] is None
-        assert summary["denominator_hours"] is None
-        assert summary["issues"][0]["code"] == "execution_report_limit"
-
-
 @pytest.mark.parametrize("internal_resources", [False, True])
 def test_a_broken_global_policy_day_leaves_only_its_own_days_unknown(dashboard_case, internal_resources):
     """全局日历与资源同按自然日投影：中间一天的全局政策坏了，整段窗口是部分可用，不是整窗不可用。"""
@@ -255,7 +238,7 @@ def test_one_streamed_operator_window_supplies_both_priorities(dashboard_case):
     assert [(item["code"], item["operation_count"]) for item in constraints.public()] == [
         ("assignment_machine_downtime", 1)
     ]
-    assert dict(constraints.issues) == {"assignment_machine_downtime": {dashboard_case.op}}
+    assert dict(constraints.issues) == {"assignment_machine_downtime": {row["operation_ref"]}}
 
 
 @pytest.mark.parametrize("profile_status,is_rest", [("inactive", 0), ("active", 1)])

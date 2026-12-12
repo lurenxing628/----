@@ -25,6 +25,7 @@ from core.services.scheduler.run.schedule_input_contracts import (
 )
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_capture
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from core.services.workbench.facts.retention import RetentionSource
 from tests._support.algo_operations import make_algo_op
 from tests._support.calendar_normalization import work_calendar_normalization_context
 from tests._support.optimizer_exact_oracle import (
@@ -173,7 +174,11 @@ def case_environment(data, objective, config=None):
             seed_results=seeds,
             freeze=FreezeWindowOutcome(disabled_reason="config_disabled"),
             to_schedule=to_schedule,
-            outside_occupancies=(), unscheduled_external_seed_by_op={},
+            historical_occupancies=(), unscheduled_external_seed_by_op={},
+            retention_source_by_op_id={
+                op.id: RetentionSource.HOLD_WINDOW if op.id in frozen_ids else RetentionSource.NONE
+                for op in operations
+            },
         )
         batches = {row["batch_id"]: Batch(part_no=row["batch_id"], **row) for row in data["batches"]}
         solver_input = SolverInput(
@@ -185,7 +190,7 @@ def case_environment(data, objective, config=None):
             end_date=NO_END_DATE,
             readiness_gate_enabled=data["readiness_gate_enabled"],
             seeds=seed_preparation,
-            required_hours_by_op_id=required_hours_by_op_id(to_schedule, batches),
+            required_hours_by_op_id=required_hours_by_op_id(operations, batches),
         )
         resources = SolverResources(
             calendar_engine=calendar_engine,

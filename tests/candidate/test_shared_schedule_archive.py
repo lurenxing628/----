@@ -160,7 +160,6 @@ def test_all_target_scores_separate_bests_strict_improvements_and_exploration():
     assert first.initialized_objectives == targets and first.improved_objectives == ()
     assert archive.has_complete_best() and _selected(archive) == {objective: first.entry_id for objective in targets}
     assert _current(archive) == {objective: None for objective in targets}
-    assert archive.improvement_counts == {objective: 0 for objective in targets}
     expected_scores = {
         "min_tardiness": (0.0, 1.0, 1.0, 2.0, 5.0, 2.0),
         "min_overdue": (0.0, 1.0, 2.0, 1.0, 5.0, 2.0),
@@ -181,14 +180,12 @@ def test_all_target_scores_separate_bests_strict_improvements_and_exploration():
     improved = _observe(archive, on_time, 30, phase="local_search", direction="min_changeover")
     assert improved.improved_objectives == targets
     assert _selected(archive) == {objective: improved.entry_id for objective in targets}
-    assert archive.improvement_counts == {"min_tardiness": 1, "min_overdue": 1, "min_changeover": 2}
     assert archive.entry(improved.entry_id).evidence_origin["direction"] == "min_changeover"
     tied = _candidate([replace(row, machine_id="M2") for row in on_time["results"]])
     equal = _observe(archive, tied, 31, phase="multi_start")
     assert equal.entry_id != improved.entry_id and equal.improved_objectives == ()
     assert _selected(archive) == {objective: improved.entry_id for objective in targets}
     assert archive.entry(improved.entry_id).first_found_elapsed_ms == 30
-    assert archive.improvement_counts == {"min_tardiness": 1, "min_overdue": 1, "min_changeover": 2}
 
     worse = _candidate([_result(1, 7), _result(2, 9), _result(3, 11)])
     explored = _observe(archive, worse, 40, phase="sa")
@@ -197,7 +194,6 @@ def test_all_target_scores_separate_bests_strict_improvements_and_exploration():
         "min_tardiness": explored.entry_id, "min_overdue": None, "min_changeover": None,
     }
     assert _selected(archive) == {objective: improved.entry_id for objective in targets}
-    assert archive.improvement_counts == {"min_tardiness": 1, "min_overdue": 1, "min_changeover": 2}
 
     # Priority weights can favor a real arrangement with more ordinary tardiness.
     weighted = _archive("min_weighted_tardiness")
@@ -277,7 +273,6 @@ def test_partial_scopes_use_real_completion_scope_and_reject_unvalidated_trials(
     late_partial = _candidate([_result(1, 0), _result(2, 1)], failures=(_failure(3),))
     _observe(archive, late_partial, 70)
     assert _selected(archive) == {objective: valid.entry_id for objective in targets}
-    assert archive.improvement_counts == {objective: 0 for objective in targets}
 
     # Completed decodes share one payload cap. Only three coverage scopes protect partial bests.
     bounded = _archive(limit=4)
@@ -302,7 +297,7 @@ def test_partial_scopes_use_real_completion_scope_and_reject_unvalidated_trials(
     assert redecoded.entry_id == displaced.entry_id and redecoded.restored
     assert redecoded.improved_objectives == targets and displaced.entry_id not in bounded
     assert bounded.current_entry("min_tardiness") == low.entry_id
-    assert not bounded.has_complete_best() and bounded.improvement_counts == {objective: 0 for objective in targets}
+    assert not bounded.has_complete_best()
 
     bounded.accept_exploration("min_tardiness", high_scopes[0])
     next_low = _candidate([_result(2, 0)], failures=(_failure(1), _failure(3)))
@@ -320,7 +315,6 @@ def test_partial_scopes_use_real_completion_scope_and_reject_unvalidated_trials(
     assert bounded.current_entry("min_tardiness") == high_scopes[0]
     assert high_scopes[0] in bounded and completed.entry_id in bounded
     assert high_scopes[1] not in bounded
-    assert bounded.improvement_counts == {objective: 0 for objective in targets}
 
     # Unknown components still have real coverage; a selected scope keeps its first valid payload.
     unknown_bounded = _archive(limit=3)
@@ -369,12 +363,12 @@ def test_decode_registration_owns_one_payload_and_trials_keep_only_temporary_num
         known = archive.register_decode(candidate, verified=False, elapsed_ms=20)
         assert known.entry_id == observed.entry_id and known.reused
         unknown = _candidate([_result(1, 7), _result(2, 9), _result(3, 11)])
-        before = dict(archive._identities)
+        before = dict(archive._identities._by_key)
         trial = archive.register_decode(unknown, verified=False, elapsed_ms=30)
         retry = archive.register_decode(unknown, verified=False, elapsed_ms=40)
         assert trial.entry_id != retry.entry_id
         assert trial.entry_id not in archive
-        assert archive._identities == before
+        assert archive._identities._by_key == before
         assert _selected(archive) == dict.fromkeys(archive.target_objectives, observed.entry_id)
 
     public = archive.materialize(observed.entry_id)

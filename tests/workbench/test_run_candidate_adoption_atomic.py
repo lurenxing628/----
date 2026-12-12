@@ -1,11 +1,13 @@
 """Actual SQL rollback, concurrent receipt replay and direct adoption history recording."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
+from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.run_candidate_adoption_support import BASE, INTENT, KEY, api, candidate, preview, service, snapshot
 from tests.workbench.run_candidate_adoption_support import candidate_case as _case  # noqa: F401
 from tests.workbench.run_candidate_support import compute_two_objectives, connect
@@ -96,6 +98,7 @@ def test_same_key_adoption_replays_when_scheduler_lock_is_taken_after_concurrent
 
 def test_adoption_reuses_one_capture_through_input_and_constraints(candidate_case, monkeypatch):
     from collections import Counter
+    from datetime import datetime
 
     from core.services.workbench.facts.production_capture import ProductionFactsCapture
     from core.services.workbench.run.candidate_adoption_validation import validate_adoption
@@ -116,7 +119,7 @@ def test_adoption_reuses_one_capture_through_input_and_constraints(candidate_cas
 
     monkeypatch.setattr(ProductionFactsCapture, "__init__", capture_once)
     monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", table_once)
-    evidence = validate_adoption(case.conn, ref)
+    evidence = validate_adoption(case.conn, ref, evaluated_at=datetime.now())
     assert evidence.outcome.validated_payload.scheduled_op_ids == {case.op_id}
     assert counts and set(counts.values()) == {1}
 
@@ -139,7 +142,7 @@ def test_adoption_history_entry_digests_the_checked_run_archive_with_one_archive
         token = preview(case, ref)
         reads = []
         with monkeypatch.context() as patch:
-            for name in ("job_capture", "receipt_state_and_result", "candidate_manifest_rows", "candidate_row", "task_rows"):
+            for name in ("job_capture", "receipt_state_and_result", "candidate_manifest_rows", "candidate_run_ref", "candidate_row", "task_rows"):
                 def counted(repo, *args, _read=getattr(WorkbenchRunCandidateRepository, name), _name=name):
                     reads.append(_name)
                     return _read(repo, *args)
@@ -148,7 +151,7 @@ def test_adoption_history_entry_digests_the_checked_run_archive_with_one_archive
     finally:
         case.conn.set_trace_callback(None)
     assert adopted["ok"] and not adopted["replayed"], adopted
-    # 核对与写历史条目在同一个写事务里：条件归档、回执、单候选记录与安排行各只读一次，0 次按 run_ref 扫描兄弟候选归档长度。
+    # 核对与写历史条目同一写事务：归档、回执、候选行与安排行各读一次，运行编号取自候选行，0 次扫描兄弟候选归档长度。
     assert sorted(reads) == ["candidate_row", "job_capture", "receipt_state_and_result", "task_rows"]
     cand_sql = [s for s in sql_statements if "WorkbenchRunCandidates" in s]
     assert cand_sql
@@ -211,6 +214,8 @@ def test_candidate_preview_route_is_read_only_and_adoption_writes_final_history_
 
 @pytest.mark.parametrize("failure", [KeyError("missing internal field"), TypeError("invalid internal call")])
 def test_internal_adoption_proof_errors_remain_system_failures(candidate_case, monkeypatch, failure):
+    from datetime import datetime
+
     from core.services.workbench.run import candidate_adoption_validation
 
     case = candidate_case
@@ -221,7 +226,7 @@ def test_internal_adoption_proof_errors_remain_system_failures(candidate_case, m
 
     monkeypatch.setattr(candidate_adoption_validation, "validate_adoption_constraints", broken_proof)
     with pytest.raises(type(failure)) as raw:
-        candidate_adoption_validation.validate_adoption(case.conn, ref)
+        candidate_adoption_validation.validate_adoption(case.conn, ref, evaluated_at=datetime.now())
     assert raw.value is failure
     with pytest.raises(type(failure)) as preview_failure:
         service(case.conn).preview(ref)
@@ -254,7 +259,6 @@ def test_http_candidate_adopt_invalid_ref_returns_400(candidate_case):
     assert "result_target" not in invalid_payload["error"]
 
 
-
 @pytest.mark.parametrize(("field", "value"), [("reason", " "), ("declared_operator", "x" * 101)])
 def test_http_candidate_adopt_rejection_points_at_the_reason_or_operator_field(candidate_case, field, value):
     case = candidate_case
@@ -268,6 +272,39 @@ def test_http_candidate_adopt_rejection_points_at_the_reason_or_operator_field(c
     error = response.get_json()["error"]
     message = "采用原因或声明操作人为空、过长或含无效字符。"
     assert (error["code"], error["message"], error["fields"]) == ("invalid_input", message, [{"path": field, "message": message}])
+    assert snapshot(case.conn) == before
+
+
+def test_http_candidate_adopt_without_reason_records_one_default_note_in_receipt_and_history(candidate_case):
+    import json
+
+    case = candidate_case
+    ref = candidate(case)
+    client = api(case)
+    token = client.post(BASE + ref + "/adopt-preview", json={}).get_json()["data"]["write_context"]["write_token"]
+    response = client.post(BASE + ref + "/adopt", json={"write_token": token, "request_key": KEY,
+                                                         "input": {"declared_operator": " 计划员 "}})
+    assert response.status_code == 200, response.get_json()
+    admitted = {"reason": "正式采用排产方案", "declared_operator": "计划员"}
+    stored = case.conn.execute("SELECT input_json FROM WorkbenchCommandReceipts WHERE request_key=?", (KEY,)).fetchone()[0]
+    assert json.loads(stored) == admitted
+    head = case.conn.execute("SELECT reason, declared_operator FROM ScheduleHistory WHERE request_key=?", (KEY,)).fetchone()
+    assert tuple(head) == (admitted["reason"], admitted["declared_operator"])
+    logged = json.loads(case.conn.execute(
+        "SELECT detail FROM OperationLogs WHERE action='adopt_run_candidate'").fetchone()[0])
+    assert (logged["reason"], logged["declared_operator"]) == (admitted["reason"], admitted["declared_operator"])
+
+
+def test_http_candidate_adopt_rejects_the_retired_confirm_key(candidate_case):
+    case = candidate_case
+    ref = candidate(case)
+    client = api(case)
+    token = client.post(BASE + ref + "/adopt-preview", json={}).get_json()["data"]["write_context"]["write_token"]
+    before = snapshot(case.conn)
+    response = client.post(BASE + ref + "/adopt", json={"write_token": token, "request_key": KEY,
+                                                         "input": {**INTENT, "confirm": True}})
+    assert response.status_code == 400, response.get_json()
+    assert response.get_json()["error"]["code"] == "invalid_input"
     assert snapshot(case.conn) == before
 
 
@@ -300,6 +337,8 @@ def test_one_adoption_records_one_reading_of_the_app_clock(candidate_case):
     assert head == logged == entry == "2026-10-07T23:59:59"
 
 def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_surface(candidate_case, monkeypatch):
+    from datetime import datetime
+
     from core.models.content import StoredJsonCorrupt
     from core.models.workbench_run_adoption import CandidateAdoptionBlocked
     from core.services.workbench.run import candidate_adoption_validation
@@ -317,7 +356,7 @@ def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_su
         patch.setattr(WorkbenchRunCandidateRepository, "receipt_state_and_result", corrupt_receipt)
         before = snapshot(case.conn)
         with pytest.raises(CandidateAdoptionBlocked) as blocked:
-            candidate_adoption_validation.validate_adoption(case.conn, ref)
+            candidate_adoption_validation.validate_adoption(case.conn, ref, evaluated_at=datetime.now())
         assert blocked.value.code == "candidate_artifact_invalid"
         assert isinstance(blocked.value.__cause__, StoredJsonCorrupt)
         checked = service(case.conn).preview(ref)
@@ -332,7 +371,7 @@ def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_su
 
     monkeypatch.setattr(candidate_adoption_validation, "load_adoption_candidate", other_failure)
     with pytest.raises(WorkbenchCommandRejected) as raised:
-        candidate_adoption_validation.validate_adoption(case.conn, ref)
+        candidate_adoption_validation.validate_adoption(case.conn, ref, evaluated_at=datetime.now())
     assert raised.value is failure
 
 
@@ -348,3 +387,113 @@ def test_candidate_adoption_disabled_rejects_bad_token_with_stale_write_before_4
     with pytest.raises(WorkbenchCommandRejected) as disabled:
         disabled_svc.adopt(ref, valid_token, "bm5-cand-valid-token-01", INTENT)
     assert (disabled.value.code, disabled.value.status) == ("candidate_adoption_not_connected", 409)
+
+
+def test_candidate_adoption_uses_live_wall_clock_and_surfaces_wip_eta_expired(candidate_case):
+    """A1：10:00 受理、ETA 11:00 的续占候选在 10:30 预览签票成功；跨过 ETA 至 12:00 后预览阻断不签票，
+    持 10:30 有效票在 12:00 HTTP 确认返 409 wip_eta_expired 且零写入（不吞成 candidate_constraint_unproven）。"""
+    from contextlib import nullcontext
+    from datetime import datetime
+
+    from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
+    from core.services.workbench.run.preflight import PreflightService
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_jobs_support import service as run_service
+    from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
+    from web.runtime_host import install_wall_clock
+
+    case = candidate_case
+    case.conn.execute(
+        "UPDATE WorkbenchCalendarDefaults SET periods_json=? WHERE singleton=1",
+        ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
+    )
+    case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
+    case.conn.commit()
+    settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
+
+    v1_ref = candidate(case, settings)
+    v1 = service(case.conn).adopt(v1_ref, preview(case, v1_ref), "a1-eta-v1-adopt-0001", INTENT)["data"]["official_plan"]
+    op_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+    created = case.command("create", case.task(v1["version"], case.op_id), {
+        "actual_start": "2026-09-09T09:00:00",
+        "actual_machine_ref": case.ref("machine", "M1"),
+        "actual_operator_ref": case.ref("operator", "O1"),
+    })
+    assert created["result"] == "committed", created
+    eta_res = WorkbenchExecutionProgressService(
+        case.conn, clock=lambda: datetime(2026, 9, 9, 9, 30)
+    ).set_finish_estimate(
+        op_ref,
+        {"estimated_finish_at": "2026-09-09T11:00:00", "declared_operator": "调度员"},
+        request_key="a1-eta-set-req-0001",
+    )
+    assert eta_res["result"] == "committed", eta_res
+
+    t_accept = datetime(2026, 9, 9, 10, 0)
+    prepared = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=t_accept)
+    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    input_ref = issue_preflight_input_token(prepared)[0]
+    rsvc = run_service(case.conn, clock=lambda: t_accept)
+    run_prev = rsvc.preview(admit_preflight_input_token(input_ref), now=t_accept)
+    assert run_prev["write_context"]["capabilities"]["scheduling.run"] is True, run_prev
+    accepted = rsvc.accept(input_ref, run_prev["write_context"]["write_token"], "a1-eta-run-req-0001")
+    computed = WorkbenchRunWorker(case.conn, clock=lambda: t_accept).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert computed["state"] == "complete", computed
+    cand_ref = computed["candidates"][0]["candidate_ref"]
+
+    now_box = [datetime(2026, 9, 9, 10, 30)]
+    client = api(case)
+    install_wall_clock(case.app, lambda: now_box[0])
+
+    # 10:30 未过 ETA 11:00：预览通过并签票。
+    ok_resp = client.post(BASE + cand_ref + "/adopt-preview", json={})
+    assert ok_resp.status_code == 200, ok_resp.get_json()
+    ok_data = ok_resp.get_json()["data"]
+    assert ok_data["validation"]["can_adopt"] is True, ok_data
+    valid_token = ok_data["write_context"]["write_token"]
+    assert valid_token
+
+    # 墙钟推进到 12:00（跨过 ETA 11:00）：预览阻断且不签票，精准透出 wip_eta_expired 与现场处置提示。
+    now_box[0] = datetime(2026, 9, 9, 12, 0)
+    blocked_prev = client.post(BASE + cand_ref + "/adopt-preview", json={})
+    assert blocked_prev.status_code == 200, blocked_prev.get_json()
+    blocked_data = blocked_prev.get_json()["data"]
+    assert blocked_data["validation"]["status"] == "blocked"
+    assert blocked_data["validation"]["can_adopt"] is False
+    assert blocked_data["write_context"]["write_token"] is None
+    assert blocked_data["validation"]["issues"][0]["code"] == "wip_eta_expired"
+    assert "预计完工已过" in blocked_data["validation"]["issues"][0]["message"]
+
+    # 持 10:30 有效票在 12:00 直接确认采用：HTTP 409 wip_eta_expired，零写入。
+    before = snapshot(case.conn)
+    expired_adopt = client.post(
+        BASE + cand_ref + "/adopt",
+        json={"write_token": valid_token, "request_key": "a1-eta-adopt-expired-0001", "input": INTENT},
+    )
+    assert expired_adopt.status_code == 409, expired_adopt.get_json()
+    err = expired_adopt.get_json()["error"]
+    assert err["code"] == "wip_eta_expired"
+    assert "预计完工已过" in err["message"]
+    assert snapshot(case.conn) == before
+
+
+def test_disk_io_failure_while_checking_a_candidate_returns_500_storage_failure_over_http(candidate_case):
+    """R10-A1：核对候选时连接报磁盘读写错误，预检与持票采用都返 500 storage_failure 且零写入，不说成未通过复核。"""
+    ref = candidate(candidate_case)
+    token = preview(candidate_case, ref)
+    class DiskFault(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if 'FROM "MachineOpTypes"' in sql:
+                raise sqlite3.OperationalError("disk I/O error")
+            return super().execute(sql, *args)
+
+    client = api(candidate_case, connection_factory=lambda path: open_test_connection(path, factory=DiskFault))
+    before = snapshot(candidate_case.conn)
+    for path, body in (("/adopt-preview", {}), ("/adopt", {"write_token": token, "request_key": KEY, "input": INTENT})):
+        response = client.post(BASE + ref + path, json=body)
+        assert (response.status_code, response.get_json()["error"]["code"]) == (500, "storage_failure"), response.get_json()
+    assert snapshot(candidate_case.conn) == before

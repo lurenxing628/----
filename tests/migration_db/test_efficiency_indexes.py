@@ -145,15 +145,15 @@ def test_operation_deletion_searches_child_key_and_keeps_foreign_key_actions(ind
     _path, conn = indexed_db
     _operations(conn)
     plan = [row[3] for row in conn.execute(
-        "EXPLAIN QUERY PLAN DELETE FROM BatchOperations WHERE batch_id=?", ("DELETE",))]
+        "EXPLAIN QUERY PLAN DELETE FROM BatchOperations WHERE id IN (SELECT value FROM json_each(?))", ("[1]",))]
     related = [detail for detail in plan if "BatchMaterialStages" in detail]
     assert related and all("SEARCH" in detail and "idx_material_stage_operation" in detail for detail in related)
 
     repo = BatchOperationRepository(conn)
-    repo.delete_by_batch("DELETE")
+    repo.delete_by_ids([1])
     assert [tuple(row) for row in conn.execute("SELECT * FROM BatchMaterialStages")] == [(1, 2)]
     with pytest.raises(AppError) as rejected:
-        repo.delete_by_batch("KEEP")
+        repo.delete_by_ids([2])
     assert rejected.value.code == ErrorCode.DB_INTEGRITY_ERROR
     assert isinstance(rejected.value.cause, sqlite3.IntegrityError)
     assert conn.execute("SELECT id FROM BatchOperations").fetchone()[0] == 2
@@ -168,7 +168,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     capture.bind_scope(resolve_active_scope(conn))
     revisions_record = capture.revisions_record()
     revisions_text = content_text(revisions_record)
-    scoped_archive = capture.scoped_archive(())
+    scoped_archive = capture.scoped_archive((), baseline_version=None, busy_operation_refs=())
     scoped_text = content_text(scoped_archive)
     ref = _run(
         conn,
@@ -255,8 +255,6 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
 
 
 def test_scoped_process_operations_use_ext_group_index(indexed_db):
-    from data.repositories.part_operation_repo import PartOperationRepository
-
     _path, conn = indexed_db
     conn.executescript(
         """
@@ -299,16 +297,32 @@ def test_scoped_process_operations_use_ext_group_index(indexed_db):
     groups_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + groups_sql)]
     assert any("idx_external_groups_part" in detail for detail in groups_plan), groups_plan
 
-    reset_statements = []
-    conn.set_trace_callback(reset_statements.append)
-    try:
-        PartOperationRepository(conn).reset_group_hours_confirmations(
-            json.dumps(["G1"]), part_nos_json=json.dumps(["P1"])
-        )
-        conn.commit()
-    finally:
-        conn.set_trace_callback(None)
-    ext_group_sql = next(sql for sql in reset_statements if "UPDATE PartOperations" in sql and "ext_group_id IN" in sql)
-    ext_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + ext_group_sql)]
+    ext_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN SELECT id FROM PartOperations WHERE ext_group_id = 'G1'")]
     assert any("idx_part_operations_ext_group" in detail for detail in ext_plan), ext_plan
     assert not any(detail.startswith("SCAN PartOperations") for detail in ext_plan), ext_plan
+
+
+@pytest.mark.parametrize(
+    ("status", "index"),
+    [
+        ("awaiting", "idx_wb_outsourcing_receipts_awaiting"),
+        ("overdue", "idx_wb_outsourcing_receipts_awaiting"),
+        ("returned", "idx_wb_outsourcing_receipts_returned"),
+    ],
+)
+def test_outsourcing_return_pages_count_through_the_partial_confirmed_state_index(indexed_db, status, index):
+    """外协分页按确认状态判定是否已整单回厂：待回与逾期命中“还没整单回厂”部分索引，已回厂命中“整单回厂”部分索引。"""
+    from data.repositories.workbench_outsourcing_repo import WorkbenchOutsourcingRepository
+
+    _path, conn = indexed_db
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        assert WorkbenchOutsourcingRepository(conn).receipt_page(
+            batch_ref=None, status=status, as_of_text="2026-09-10T12:00:00", number=1, size=10
+        ) == ([], 0)
+    finally:
+        conn.set_trace_callback(None)
+    count_sql = next(sql for sql in statements if "COUNT(*)" in sql)
+    plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + count_sql)]
+    assert any(index in detail for detail in plan), plan

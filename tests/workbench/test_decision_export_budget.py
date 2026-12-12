@@ -3,6 +3,7 @@
 import importlib
 from contextlib import contextmanager
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from flask import Flask, g
@@ -36,10 +37,12 @@ def test_export_encodes_after_releasing_the_shared_plan_read_slot(monkeypatch, k
         return {"saved": "rows"}, snapshot
 
     moment = datetime(2026, 10, 18, 4, 0)
+    saved_binding = SimpleNamespace(require_scope_fields=lambda *_args, **_kwargs: None)
 
-    def bind(scope, state, token, *, as_of, binding):
+    def bind(scope, state, token, *, binding, **as_of):
+        # 运行导出按已解的票重绑（沿用票自身时点）；历史导出在票的时点绑定。
         assert active and scope == {"saved": "scope"} and state == {"saved": "state"} and token == "current"
-        assert (as_of, binding) == (moment, "saved binding")
+        assert binding is saved_binding and as_of == ({} if kind == "run" else {"as_of": moment})
         steps.append("bind")
         return {"snapshot_ref": "current"}
 
@@ -60,9 +63,13 @@ def test_export_encodes_after_releasing_the_shared_plan_read_slot(monkeypatch, k
     monkeypatch.setattr(reader_owner, reader_name, read)
     monkeypatch.setattr(writer_owner, writer_name, write)
     monkeypatch.setattr(routes, "write_decision_xlsx", write_xlsx)
-    read_context = importlib.import_module("web.routes.workbench.read_context")
-    monkeypatch.setattr(read_context, "read_snapshot_time", lambda token: (moment, "saved binding"))
-    monkeypatch.setattr(read_context, "bind_read_snapshot", bind)
+    if kind == "run":
+        monkeypatch.setattr(routes, "resolve_read_snapshot", lambda token: saved_binding)
+        monkeypatch.setattr(routes, "rebind_read_snapshot", bind)
+    else:
+        read_context = importlib.import_module("web.routes.workbench.read_context")
+        monkeypatch.setattr(read_context, "read_snapshot_time", lambda token: (moment, saved_binding))
+        monkeypatch.setattr(read_context, "bind_read_snapshot", bind)
     app = Flask(__name__)
 
     @app.before_request

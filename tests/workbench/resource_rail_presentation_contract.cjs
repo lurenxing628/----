@@ -114,6 +114,8 @@ let tree = render(props);
 assert.equal(tree.props['data-collapsed'], 'false');
 assert(!text(tree).includes('只读汇总'));
 assert(text(tree).includes('待归属 4'));
+assert(text(tree).includes('已就绪 0 / 4 项') && text(tree).includes('工艺资料进度') && text(tree).includes('已齐：路线 4 / 归属 0 / 工时 0'));
+assert(!text(tree).includes('已确认 0 / 4') && !text(tree).includes('工艺确认记录'));
 // Preparation keeps one reading order, with equipment and people as parallel targets of the internal work type.
 assert(text(tree).includes('工艺与物料'));
 assert(text(tree).includes('加工资源'));

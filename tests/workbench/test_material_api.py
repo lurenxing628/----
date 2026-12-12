@@ -84,7 +84,7 @@ def test_real_create_read_update_clear_delete_and_replay_keep_hidden_fields(app_
         assert response.status_code == 200, response.get_data(as_text=True)
         bool_preview = response.get_json()["data"]
         assert bool_preview["can_confirm"] is False and bool_preview["rows"][0]["result"] == "rejected"
-        assert [error["field"] for error in bool_preview["rows"][0]["errors"]] == ["fields.stock_qty"]
+        assert [error["field"] for error in bool_preview["rows"][0]["errors"]] == ["stock_qty"]
     with _database(app_client) as conn:
         conn.execute("UPDATE Materials SET stock_qty=? WHERE material_id=?", (original["stock_qty"], "M / %001"))
     detail = _detail(app_client, ref)
@@ -580,7 +580,7 @@ def test_referenced_material_blocks_unit_change_across_form_and_file_import(app_
             assert row["result"] == "rejected"
             assert row["errors"] == [{
                 "row": 2,
-                "field": "fields.unit",
+                "field": "unit",
                 "code": "constraint_conflict",
                 "message": REFERENCED_UNIT_CHANGE_MESSAGE,
             }]
@@ -617,6 +617,29 @@ def test_referenced_material_blocks_unit_change_across_form_and_file_import(app_
     stale_confirm = confirm(app_client, free_preview, key="mat-unit-became-referenced-00001")
     assert stale_confirm.status_code == 409
     assert _detail(app_client, free_ref)["fields"]["unit"] == "kg"
+
+
+def test_rejected_in_use_material_rows_stop_asking_for_review_and_counts_follow_the_recognized_code(app_client):
+    """在用物料同编号两行改库存：按重复拒绝、不会写入，也就不再要求额外核对，错格仍指向编号；单独一行时照旧要核对。
+    关联数按认出的编号读：没写编号的行认不出是哪一条，关联数未知；新编号没有任何需求，是真实的 0。"""
+    from tests.workbench.material_actions_api_support import upload
+
+    _create(app_client, code="MAT-R3", request_key="mat-r3-create-000001")
+    with _database(app_client) as conn:
+        conn.execute("INSERT INTO Parts(part_no, part_name) VALUES ('P-R3', 'Part R3')")
+        conn.execute("INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date) "
+                     "VALUES ('B-R3', 'P-R3', 'Part R3', 2, '2026-12-01')")
+        conn.execute("INSERT INTO BatchMaterials(batch_id, material_id, required_qty) VALUES ('B-R3', 'MAT-R3', 5.0)")
+        conn.commit()
+    headers = ("物料编号", "名称", "库存数量")
+    twice = upload(app_client, file_bytes([("MAT-R3", "", 30), ("MAT-R3", "", 31)], "csv", headers)).get_json()["data"]
+    assert (twice["summary"]["update"], twice["summary"]["rejected"], twice["can_confirm"]) == (0, 2, False)
+    assert [(row["result"], row["requires_confirmation"], row["errors"][-1]["field"], row["errors"][-1]["code"])
+            for row in twice["rows"]] == [("rejected", False, "business_code", "duplicate_entry")] * 2
+    mixed = upload(app_client, file_bytes([("MAT-R3", "", 30), ("", "只有名称", 1), ("MAT-NEW", "新料", 2)], "csv", headers))
+    assert [(row["business_code"], row["result"], row["requires_confirmation"], row["reference_count"])
+            for row in mixed.get_json()["data"]["rows"]] == [
+        ("MAT-R3", "update", True, 1), (None, "rejected", False, None), ("MAT-NEW", "new", False, 0)]
 
 
 def test_material_import_new_row_collects_padded_code_and_other_field_errors_once(app_client, monkeypatch):

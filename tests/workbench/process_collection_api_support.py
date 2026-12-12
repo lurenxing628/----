@@ -64,16 +64,18 @@ def enforce_readonly(monkeypatch):
     seen = []
 
     @contextmanager
-    def readonly(self):
+    def readonly(self, *, part_codes=None):
         changes = self.conn.total_changes
+        # 预检可能在列表读快照里再开一个零件闭包读快照：内层退出时恢复外层的只读状态。
+        prior = self.conn.execute("PRAGMA query_only").fetchone()[0]
         self.conn.execute("PRAGMA query_only=ON")
         try:
-            with original(self) as state:
+            with original(self, part_codes=part_codes) as state:
                 yield state
             assert self.conn.total_changes == changes
             seen.append(True)
         finally:
-            self.conn.execute("PRAGMA query_only=OFF")
+            self.conn.execute("PRAGMA query_only=" + ("ON" if prior else "OFF"))
 
     monkeypatch.setattr(WorkbenchProcessQueryService, "read_snapshot", readonly)
     return seen

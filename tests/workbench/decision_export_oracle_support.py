@@ -104,7 +104,7 @@ PROCESS_EXPORT_TABLE_FIELDS = {
               "目标方向目录", "查看过程候选编号", "查看过程候选名称", "查看过程来源事件编号", "共同候选来源目录",
               "共同执行类型计数", "共同预算") + tuple(label for _, label in PROCESS_EXPORT_COUNT_FIELDS),
     "目标预算": ("record_kind",) + PROCESS_EXPORT_DIRECTION_FIELDS + tuple(label for _, label in PROCESS_EXPORT_GOAL_FIELDS)
-              + ("首次真实评分改善（毫秒）", "最后真实评分改善（毫秒）", "进步采样记录"),
+              + ("首次真实评分改善（毫秒）", "最后真实评分改善（毫秒）", "进步采样记录", "方向无赢家原因码", "方向无赢家原因"),
     "进步事件": ("record_kind",) + PROCESS_EXPORT_DIRECTION_FIELDS + (
         "累计共同耗时（毫秒）", "档案条目编号", "来源事件编号", "实际搜索方向", "实际来源",
         "阶段", "已验证", "评价范围编号", "连续段", "进步标记", "业务主值")
@@ -130,13 +130,15 @@ def check_overview_export_rows(data, rows, fmt):
         definition = definitions[row["指标"]]
         key = definition["key"]
         metric, delta = candidate["metrics"][key], candidate["deltas"][key]
+        # 缺项说明：指标与差值各自的原因（差值只在不适用、缺值或范围不同时带原因）按先后去重连写，都没有时为空。
+        reasons = [reason["message"] for reason in (metric["reason"], delta.get("reason")) if reason is not None]
         expected = {"排产编号": data["run"]["run_ref"], "归档编号": data["capture_ref"],
                     "候选名称": candidate["label"], "查看基准名称": data["baseline"]["label"],
                     "查看基准编号": (data["baseline"]["candidate_ref"] if data["baseline"]["kind"] == "candidate"
                                      else data["baseline"]["baseline_ref"]),
                     "所选方案编号": data["scope"]["selected_candidate_ref"],
                     "推荐方案编号": data["recommendation"]["candidate_ref"], "单位": definition["unit"],
-                    "缺项说明": None if metric["reason"] is None else metric["reason"]["message"],
+                    "缺项说明": "；".join(dict.fromkeys(reasons)) if reasons else None,
                     "范围起点（含）": data["scope"]["range_start"].replace("T", " "),
                     "范围终点（不含）": data["scope"]["range_end"].replace("T", " "),
                     "数值": metric["value"], "已知小计": metric["known_subtotal"],
@@ -442,6 +444,8 @@ def process_export_expected(document, saved):
             "首次真实评分改善（毫秒）": projected["summary"]["first_improvement_elapsed_ms"],
             "最后真实评分改善（毫秒）": projected["summary"]["last_improvement_elapsed_ms"],
             "进步采样记录": _sampling(projected["progress"]["sampling"]),
+            "方向无赢家原因码": projected["progress"]["winner_reason_code"],
+            "方向无赢家原因": projected["progress"]["winner_reason_text"],
         })
         score_units = {field["key"]: field["unit"] for field in objective["score_fields"]}
         for point in projected["progress"]["points"]:

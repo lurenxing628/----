@@ -28,9 +28,10 @@ class ExternalCase(DashboardCase):
         return self.shipments.confirm(self.shipments.preview(payload))["data"]["outsourcing_ref"]
 
     def returned(self, ref):
+        """批次 10 件一次到货、只登记物流：登记由累计件数推成已回厂。"""
         return self.shipments.confirm(self.shipments.preview({"outsourcing_ref": ref,
-            "returned": "2026-09-10T10:00:00", "confirmedState": "returned",
-            "declared_operator": "Receiving clerk", "reason": "Checked original receipt"}))
+            "arrival_quantity": 10, "arrival_at": "2026-09-10T10:00:00", "sync_production_report": False,
+            "declared_operator": "Receiving clerk"}))
 
 
 @pytest.fixture(name="external_case")

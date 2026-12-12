@@ -10,7 +10,7 @@ import pytest
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_batch_query import batch_scope
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.scheduler.template_lineage import TemplateLineageWriter
+from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.queries import WorkbenchBatchQueryService
 from core.services.workbench.batch.scope import BatchFactScope
@@ -45,15 +45,17 @@ def _adopt(case, key, ref):
     return outcome["data"]["official_plan"]
 
 
-def _blocked_codes(case, ref):
+def _blocked_reasons(case, ref):
     checked = service(case.conn).preview(ref)
     assert checked["validation"]["can_adopt"] is False, checked
-    return [item["code"] for item in checked["validation"]["issues"]]
+    return [(item["code"], item["message"]) for item in checked["validation"]["issues"]]
 
 
 def _preflight(case, *batches, **settings):
     return PreflightService(case.conn).evaluate_input(
-        case.settings(*batches, **settings), material_day=date.today().isoformat()
+        case.settings(*batches, **settings),
+        material_day=date.today().isoformat(),
+        evaluated_at=datetime(2026, 9, 10, 12),
     ).data
 
 
@@ -69,7 +71,7 @@ def _statuses(case, data):
 
 def _rows(case, version):
     return {row[0]: row[1:] for row in case.conn.execute(
-        "SELECT op_id, batch_id, basis_kind, lock_status FROM Schedule WHERE version=? ORDER BY op_id", (version,))}
+        "SELECT op_id, batch_id, basis_kind, retention_reason FROM Schedule WHERE version=? ORDER BY op_id", (version,))}
 
 
 def _complete(case, version, op_id):
@@ -92,13 +94,13 @@ def test_adoption_records_execution_seed_and_planned_basis(candidate_case):
     op2 = case.operation("B1", seq=2)
     case.conn.commit()
     v1 = _adopt(case, "basis-v1", _candidate(case, "basis-v1", "B1"))
-    assert {kind for _batch, kind, _lock in _rows(case, v1["version"]).values()} == {"planned"}
+    assert {kind for _batch, kind, _retention in _rows(case, v1["version"]).values()} == {"planned"}
     _complete(case, v1["version"], case.op_id)
-    # 第 2 道还没报工，整批没完工：B1 不结案，已完工的第 1 道按实际沿用为执行种子并锁定。
+    # 第 2 道还没报工，整批没完工：B1 不结案，已完工的第 1 道按实际沿用为执行种子，由报工保护。
     v2 = _adopt(case, "basis-v2", _candidate(case, "basis-v2", "B1", start_date="2026-09-10"))
     assert _rows(case, v2["version"]) == {
-        case.op_id: ("B1", "execution_seed", "locked"),
-        op2: ("B1", "planned", "unlocked"),
+        case.op_id: ("B1", "execution_seed", "report_protected"),
+        op2: ("B1", "planned", "none"),
     }
 
 
@@ -107,7 +109,7 @@ def test_batch_closed_out_before_window_start_leaves_the_next_official_plan(cand
     _v1, op_b = _two_batches_with_b1_complete(case)
     # B1 在 2026-09-09 10:00 整批完工，新排产从 2026-09-10 起：B1 已结案，只排 B2 也覆盖了活跃正式范围。
     v2 = _adopt(case, "closed-v2", _candidate(case, "closed-v2", "B2", start_date="2026-09-10"))
-    assert _rows(case, v2["version"]) == {op_b: ("B2", "planned", "unlocked")}
+    assert _rows(case, v2["version"]) == {op_b: ("B2", "planned", "none")}
     head = case.conn.execute("SELECT batch_count, op_count FROM ScheduleHistory WHERE version=?",
                              (v2["version"],)).fetchone()
     assert tuple(head) == (1, 1)
@@ -137,12 +139,10 @@ def test_batch_left_out_of_the_official_plan_unfinished_is_not_closed_out(candid
 def test_batch_finished_after_window_start_stays_in_the_active_official_scope(candidate_case):
     case = candidate_case
     _two_batches_with_b1_complete(case)
-    # 排产起点 2026-09-09 00:00 早于 B1 的完工时刻，B1 仍占这次窗口里的资源，必须一起排。
-    ref = _candidate(case, "active", "B2", start_date="2026-09-09")
-    assert _blocked_codes(case, ref) == ["official_scope_not_covered"]
-    # 一起排 B1 时照常采用，B1 已完工的工序沿用为执行种子。
-    v2 = _adopt(case, "active-v2", _candidate(case, "active-both", "B1", "B2", start_date="2026-09-09"))
-    assert _rows(case, v2["version"])[case.op_id] == ("B1", "execution_seed", "locked")
+    # 排产起点 2026-09-09 00:00 早于 B1 的完工时刻，B1 仍在在用底盘且未结案：只勾 B2 也会自动带入 B1，
+    # 候选覆盖完整活跃范围并可直接采用，B1 已完工工序沿用为执行种子。
+    v2 = _adopt(case, "active-v2", _candidate(case, "active", "B2", start_date="2026-09-09"))
+    assert _rows(case, v2["version"])[case.op_id] == ("B1", "execution_seed", "report_protected")
 
 
 def test_selected_batch_closed_out_at_window_start_is_left_out_of_the_adopted_plan(candidate_case):
@@ -153,7 +153,7 @@ def test_selected_batch_closed_out_at_window_start_is_left_out_of_the_adopted_pl
     assert _closeout_blockers(data) == []
     assert _statuses(case, data)[case.op_id]["status"] == "protected"
     v2 = _adopt(case, "selected-v2", _candidate(case, "selected-v2", "B1", "B2", start_date="2026-09-10"))
-    assert _rows(case, v2["version"]) == {op_b: ("B2", "planned", "unlocked")}
+    assert _rows(case, v2["version"]) == {op_b: ("B2", "planned", "none")}
 
 
 def test_batch_list_and_projection_agree_completion_comes_only_from_the_ledger(candidate_case):
@@ -162,7 +162,7 @@ def test_batch_list_and_projection_agree_completion_comes_only_from_the_ledger(c
     scope = batch_scope({"query": "B1"})
 
     def observed():
-        candidates = reader.facts.repo.query_candidates_stage1(scope)
+        candidates = reader.facts.listing.query_candidates_stage1(scope)
         (entity,) = reader.read_page(scope)[0]["entities"]
         return candidates[0]["derived_status"], entity["status"], entity["all_operations_complete"]
 
@@ -194,7 +194,7 @@ def _merged_external_plan(case):
         facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT" and row["status"] == "active"]
         groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT"}
-        writer.copy_prepared_templates("EXT", writer.prepare_templates(rows, facts=facts, groups=groups))
+        writer.copy_prepared_templates([TemplateCopyTarget("EXT", writer.prepare_templates(rows, facts=facts, groups=groups))])
     ids = [row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id='EXT' ORDER BY seq")]
     first, second, single = ids
     publish_official_plan(conn, 1, [
@@ -213,11 +213,10 @@ def test_merged_external_member_derived_from_the_group_actual_is_recorded_as_gro
     case = run_case
     first, second, single = _merged_external_plan(case)
     # 合并组第 10 道已报完工；同组第 20 道没报工，按整组实际周期保留。
-    outcome = case.command("create", case.task(1, first), case.values(
-        1, actual_start="2026-09-08T00:00:00", actual_end="2026-09-10T00:00:00",
-        actual_machine_ref=None, actual_operator_ref=None))
+    outcome = case.command("create", case.task(1, first), case.external_values(
+        1, actual_start="2026-09-08T00:00:00", actual_end="2026-09-10T00:00:00"))
     assert outcome["result"] == "committed", outcome
-    prepared = compute_run(case.conn, case.settings("EXT", start_date="2026-09-11"), case.projections("EXT")).schedule_input
+    prepared = next(iter(compute_run(case.conn, case.settings("EXT", start_date="2026-09-11"), case.projections("EXT")).candidate_inputs.values()))
     assert prepared.basis_kind_by_op_id == {
         first: "execution_seed", second: "group_actual_derived", single: "planned"}
 
@@ -249,7 +248,7 @@ def _setup_merged_external_batch(case, batch_id="EXT_M"):
         facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT" and row["status"] == "active"]
         groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT"}
-        writer.copy_prepared_templates(batch_id, writer.prepare_templates(rows, facts=facts, groups=groups))
+        writer.copy_prepared_templates([TemplateCopyTarget(batch_id, writer.prepare_templates(rows, facts=facts, groups=groups))])
     conn.commit()
     ids = [row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq", (batch_id,))]
     return ids[0], ids[1]
@@ -279,13 +278,7 @@ def test_stale_baseline_candidate_adoption_reports_live_merged_external_split_wi
         outcome = case.command(
             "create",
             case.task(v2["version"], op_id),
-            case.values(
-                1,
-                actual_start="2026-09-09T08:00:00",
-                actual_end="2026-09-10T08:00:00",
-                actual_machine_ref=None,
-                actual_operator_ref=None,
-            ),
+            case.external_values(1, actual_start="2026-09-09T08:00:00", actual_end="2026-09-10T08:00:00"),
         )
         assert outcome["result"] == "committed", outcome
 

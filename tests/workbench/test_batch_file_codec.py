@@ -14,8 +14,8 @@ from core.services.workbench.batch.file_codec import read_batch_file, write_batc
 def test_batch_xlsx_codec_rejects_duplicate_physical_rows_and_duplicate_cell_coordinates():
     valid_xlsx = write_batch_file(
         [
-            ["B1", "P1", 10, "2026-10-15", "普通", "齐套", "", "first", "未开工", "齐套"],
-            ["B2", "P1", 20, "2026-10-16", "急件", "齐套", "", "second", "未开工", "齐套"],
+            ["B1", None, "P1", 10, "2026-10-15", "普通", "齐套", "", "first", "未开工", "齐套"],
+            ["B2", None, "P1", 20, "2026-10-16", "急件", "齐套", "", "second", "未开工", "齐套"],
         ]
     )
     rows, warnings = read_batch_file(valid_xlsx)
@@ -37,12 +37,12 @@ def test_batch_xlsx_codec_rejects_duplicate_physical_rows_and_duplicate_cell_coo
         return buf.getvalue()
 
     dup_row_xlsx = _tamper_sheet_xml(
-        lambda xml: xml.replace('<row r="3"', '<row r="2"').replace('r="A3"', 'r="A2"').replace('r="B3"', 'r="B2"')
+        lambda xml: xml.replace('<row r="3"', '<row r="2"').replace('r="A3"', 'r="A2"').replace('r="C3"', 'r="C2"')
     )
     with pytest.raises(ValidationError, match="行号有重复、倒序或不合法"):
         read_batch_file(dup_row_xlsx)
 
-    dup_cell_xlsx = _tamper_sheet_xml(lambda xml: xml.replace('r="B2"', 'r="A2"', 1))
+    dup_cell_xlsx = _tamper_sheet_xml(lambda xml: xml.replace('r="C2"', 'r="A2"', 1))
     with pytest.raises(ValidationError, match="有重复、倒序或错位的单元格"):
         read_batch_file(dup_cell_xlsx)
 
@@ -52,14 +52,14 @@ def test_batch_xlsx_codec_writes_text_cells_with_native_string_format_and_reject
 
     raw = write_batch_file(
         [
-            ["=1+1", "-10A", 10, "2026-10-15", "普通", "齐套", "", "'A100", "未开工", "齐套"],
+            ["=1+1", None, "-10A", 10, "2026-10-15", "普通", "齐套", "", "'A100", "未开工", "齐套"],
         ]
     )
     wb = openpyxl.load_workbook(BytesIO(raw), data_only=False)
     try:
         sheet = wb["批次信息"]
         assert sheet["A1"].data_type == "s" and sheet["A1"].number_format == "@"
-        for coord, expected in (("A2", "=1+1"), ("B2", "-10A"), ("H2", "'A100")):
+        for coord, expected in (("A2", "=1+1"), ("C2", "-10A"), ("I2", "'A100")):
             assert sheet[coord].value == expected
             assert sheet[coord].data_type == "s"
             assert sheet[coord].number_format == "@"
@@ -73,7 +73,7 @@ def test_batch_xlsx_codec_writes_text_cells_with_native_string_format_and_reject
 
     for bad in ("\x00", "\x07", "x" * 32768):
         with pytest.raises(ValidationError, match="Excel 放不了的字符，或者太长"):
-            write_batch_file([["B1", "P1", 10, "2026-10-15", "普通", "齐套", "", bad, "未开工", "齐套"]])
+            write_batch_file([["B1", None, "P1", 10, "2026-10-15", "普通", "齐套", "", bad, "未开工", "齐套"]])
 
 
 def test_batch_xlsx_codec_preserves_cr_and_crlf_with_comments_dropdowns_and_instructions():
@@ -81,11 +81,11 @@ def test_batch_xlsx_codec_preserves_cr_and_crlf_with_comments_dropdowns_and_inst
 
     from core.services.common.excel_templates import preserve_xlsx_archive_carriage_returns
 
-    plain = write_batch_file([["B0", "P1", 5, "2026-10-15", "普通", "齐套", "", "无回车备注", "未开工", "齐套"]])
+    plain = write_batch_file([["B0", None, "P1", 5, "2026-10-15", "普通", "齐套", "", "无回车备注", "未开工", "齐套"]])
     assert preserve_xlsx_archive_carriage_returns(plain) is plain
 
     mixed_remark = "正常\r\n换行\r单回车\r末尾"
-    raw = write_batch_file([["B1", "P1", 10, "2026-10-15", "急件", "齐套", "", mixed_remark, "未开工", "齐套"]])
+    raw = write_batch_file([["B1", None, "P1", 10, "2026-10-15", "急件", "齐套", "", mixed_remark, "未开工", "齐套"]])
     rows, warnings = read_batch_file(raw)
     assert len(rows) == 1 and rows[0]["errors"] == []
     assert rows[0]["values"]["备注"] == mixed_remark
@@ -97,8 +97,8 @@ def test_batch_xlsx_codec_preserves_cr_and_crlf_with_comments_dropdowns_and_inst
         sheet = wb["批次信息"]
         assert sheet["A1"].comment is not None and "填写说明" in sheet["A1"].comment.text
         assert len(sheet.data_validations.dataValidation) >= 2
-        assert sheet["H2"].value == mixed_remark
-        assert sheet["H2"].data_type == "s" and sheet["H2"].number_format == "@"
+        assert sheet["I2"].value == mixed_remark
+        assert sheet["I2"].data_type == "s" and sheet["I2"].number_format == "@"
     finally:
         wb.close()
 

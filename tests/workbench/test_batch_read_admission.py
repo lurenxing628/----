@@ -5,7 +5,7 @@ from io import BytesIO
 
 from core.services.workbench.batch.file_codec import write_batch_file
 from core.services.workbench.batch.files import WorkbenchBatchFileService
-from tests.workbench.batch_support import BASE, assert_error, batch_database, detail, list_data, post, ref_for
+from tests.workbench.batch_support import BASE, assert_error, batch_database, delete_batches, detail, list_data, ref_for
 from tests.workbench.identity_metadata_support import insert_row
 
 _batch_fixture = batch_database
@@ -45,7 +45,7 @@ def test_operation_choices_admit_membership_by_one_point_lookup_before_any_catal
         response, reads = _traced_get(client, BASE + "/choices", query)
         assert_error(response, "entity_not_found", 404)
         assert len(reads) == 1 and not _reads_catalog(reads[0]), reads
-    deleted = post(client, "delete", {}, key="batch-delete-request-0001", ref=other_ref)
+    deleted = delete_batches(client, [other_ref], key="batch-delete-request-0001")
     assert deleted.status_code == 200, deleted.get_json()
     response, reads = _traced_get(client, BASE + "/choices", {"batch_ref": other_ref, "operation_ref": other_operation})
     assert_error(response, "entity_not_found", 404)
@@ -69,8 +69,8 @@ def test_operation_choices_admit_membership_by_one_point_lookup_before_any_catal
     assert not any('"OpTypes"' in sql for sql in cat_reads), cat_reads
     entity_ref_reads = [sql for sql in cat_reads if '"WorkbenchEntityRefs"' in sql]
     assert len(entity_ref_reads) == 4 and all('CROSS JOIN "WorkbenchEntityRefs"' in sql and "r.active = 1" in sql for sql in entity_ref_reads), entity_ref_reads
-    from data.repositories.workbench_batch_facts_repo import WorkbenchBatchFactsRepository
-    choice_tables = WorkbenchBatchFactsRepository(conn).choice_tables()
+    from data.repositories.workbench_batch_choice_repo import WorkbenchBatchChoiceRepository
+    choice_tables = WorkbenchBatchChoiceRepository(conn).choice_tables()
     assert "WorkbenchEntityRefs" not in choice_tables
     assert all("ref" in row for table in ("Parts", "Machines", "Operators", "Suppliers") for row in choice_tables[table])
     assert all(row["part_no"] != "P-TOMB" for row in choice_tables["Parts"])
@@ -100,7 +100,7 @@ def _upload(client, snapshot_ref, content, scope="{}"):
 
 def test_import_preview_admits_its_read_ticket_before_parsing_the_file(batch_client, monkeypatch):
     client, conn = batch_client, batch_client.batch_conn
-    content = write_batch_file([["NEW-001", "P1", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"]])
+    content = write_batch_file([["NEW-001", None, "P1", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"]])
     parsed, original_read = [], WorkbenchBatchFileService.read
 
     def read(data, mode):
@@ -117,10 +117,23 @@ def test_import_preview_admits_its_read_ticket_before_parsing_the_file(batch_cli
     accepted = _upload(client, ticket, content)
     assert accepted.status_code == 200, accepted.get_json()
     assert parsed == ["append"] and accepted.get_json()["data"]["can_confirm"] is True
-    # 票本身有效但资料已变：解析后读到新的来源修订，指纹对不上同样 409。
+    # 票本身有效但资料已变：轻量来源修订指纹核对在读文件前当场 409，上传文件一字不读。
     conn.execute("UPDATE Batches SET remark='changed-after-ticket' WHERE batch_id='FREE-001'")
     conn.commit()
     assert_error(_upload(client, ticket, content), "snapshot_stale", 409)
+    assert parsed == ["append"]
+    # 解析期间发生并发变更：读快照内的二次核对仍以 409 拦下。
+    fresh_ticket = list_data(client)["meta"]["snapshot_ref"]
+
+    def read_with_concurrent_change(data, mode):
+        parsed.append(mode)
+        result = original_read(data, mode)
+        conn.execute("UPDATE Batches SET remark='changed-during-parse' WHERE batch_id='FREE-001'")
+        conn.commit()
+        return result
+
+    monkeypatch.setattr(WorkbenchBatchFileService, "read", staticmethod(read_with_concurrent_change))
+    assert_error(_upload(client, fresh_ticket, content), "snapshot_stale", 409)
     assert parsed == ["append", "append"]
 
 
@@ -157,7 +170,7 @@ def test_batch_detail_prevalidates_ref_and_issues_zero_orphan_tokens_on_missing_
     del_first = client.get(BASE + "/" + del_ref)
     assert del_first.status_code == 200
     old_del_token = del_first.get_json()["meta"]["snapshot_ref"]
-    deleted = post(client, "delete", {}, key="detail-orphan-ticket-del-01", ref=del_ref)
+    deleted = delete_batches(client, [del_ref], key="detail-orphan-ticket-del-01")
     assert deleted.status_code == 200, deleted.get_json()
 
     tokens_after_delete = _read_token_count()
@@ -176,7 +189,7 @@ def test_batch_detail_prevalidates_ref_and_issues_zero_orphan_tokens_on_missing_
 def test_filtered_export_preview_checks_count_before_fetching_or_sorting(batch_client, monkeypatch):
     """R3-MIN-4a：筛选导出预检纯一阶段先 COUNT(*) 判 > MAX_ROWS（零明细拉取、零排序，且 > MAX_WINDOW_BATCHES 仍报导出上限），二阶段过滤后排序前判超限。"""
     from core.services.workbench.batch import queries as batch_queries_mod
-    from data.repositories.workbench_batch_facts_repo import WorkbenchBatchFactsRepository
+    from data.repositories.workbench_batch_list_repo import WorkbenchBatchListRepository
     from web.routes.workbench import batch_files as batch_files_route
 
     client, conn = batch_client, batch_client.batch_conn
@@ -201,7 +214,7 @@ def test_filtered_export_preview_checks_count_before_fetching_or_sorting(batch_c
         mp.setattr(batch_files_route, "MAX_ROWS", 3)
         mp.setattr(batch_queries_mod, "MAX_WINDOW_BATCHES", 2)
         mp.setattr(
-            WorkbenchBatchFactsRepository,
+            WorkbenchBatchListRepository,
             "query_candidates_stage1",
             lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("纯一阶段导出超限不应拉取候选行")),
         )
@@ -259,7 +272,7 @@ def test_filtered_export_preview_checks_count_before_fetching_or_sorting(batch_c
     expected_refs = [row["ref"] for row in list_data(client, sort="due_date", direction="asc", size=20)["data"]["entities"]]
     with monkeypatch.context() as mp_ok:
         mp_ok.setattr(
-            WorkbenchBatchFactsRepository,
+            WorkbenchBatchListRepository,
             "query_candidates_stage1",
             lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("纯一阶段未超限导出只应拉取有序 batch_ref")),
         )
@@ -284,7 +297,7 @@ def test_filtered_export_preview_checks_count_before_fetching_or_sorting(batch_c
 def test_batch_selection_and_facets_short_circuit_without_unneeded_scans_or_sorting(batch_client, monkeypatch):
     """R4-MIN-1 + R4-OD-5：全选超限先 COUNT(*) 不拉 10 列候选与排序；非齐套分面脱离 sort=='ready_status' 零物料读取且先判限再排序。"""
     from core.services.workbench.batch import queries as batch_queries_mod
-    from data.repositories.workbench_batch_facts_repo import WorkbenchBatchFactsRepository
+    from data.repositories.workbench_batch_list_repo import WorkbenchBatchListRepository
 
     client, conn = batch_client, batch_client.batch_conn
     snap = list_data(client, sort="ready_status", direction="asc")["meta"]["snapshot_ref"]
@@ -308,7 +321,7 @@ def test_batch_selection_and_facets_short_circuit_without_unneeded_scans_or_sort
     with monkeypatch.context() as mp_sel:
         mp_sel.setattr(batch_queries_mod, "MAX_WINDOW_BATCHES", 1)
         mp_sel.setattr(
-            WorkbenchBatchFactsRepository,
+            WorkbenchBatchListRepository,
             "query_candidates_stage1",
             lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("纯 SQL 全选超限不应拉取 10 列候选")),
         )

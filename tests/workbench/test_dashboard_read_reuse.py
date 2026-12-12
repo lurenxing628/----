@@ -177,7 +177,7 @@ def test_downtime_reads_avoid_temp_btree_and_both_read_modes_project_the_same_wi
         reader = CalendarFacts(case.conn)
         reader.calendar(first.isoformat(), last.isoformat(), ["DO1"])
         if mode == "resources":
-            reader.resources(["DM1"], ["DO1"], [case.op], start, end)
+            reader.resources(["DM1"], ["DO1"], [], start, end)
         else:
             reader.resource_states(["DM1"], ["DO1"], start, end)
         assert [(row["start_us"], row["end_us"]) for row in reader.rows["downtimes"]] == expected_sorted
@@ -212,9 +212,10 @@ def test_nonrisk_tasks_share_complete_machine_downtime_identity_evidence(schema_
     facts = facts_module.DashboardFacts(None, NOW)
     facts.plan_state = "loaded"
     facts.tasks = [dict(task, task_ref=format(index, "048x")) for index in range(10, 13)]
-    facts.task_rows = [{"schedule_id": index, "source": "internal", "basis_kind": "planned", "machine_id": key,
+    facts.task_rows = [{"schedule_id": index, "task_ref": task["task_ref"], "source": "internal",
+                        "basis_kind": "planned", "machine_id": key,
                         "start_us": _us(2026, 10, 17, 8), "end_us": _us(2026, 10, 17, 9)}
-                       for index, key in enumerate(("M1", "M1", "M2"), start=1)]
+                       for index, (task, key) in enumerate(zip(facts.tasks, ("M1", "M1", "M2")), start=1)]
     facts.raw = {
         "MachineDowntimes": [],
         "Machines": [{"machine_id": key} for key in ("M1", "M2")],
@@ -310,8 +311,8 @@ def test_downtime_created_at_is_converted_once_per_active_record_in_index(dashbo
     ]
 
 
-def test_dashboard_and_its_delivery_read_decode_the_plan_deferred_operations_once(dashboard_case, monkeypatch):
-    """看板和它调用的交付读取共读同一版正式计划的延后清单：一次看板读取只解码一次，单条交付项读取也只解码一次。"""
+def test_dashboard_delivery_and_its_single_item_count_version_deferred_operations_by_batch_identity(dashboard_case):
+    """看板整版交付与单条交付项都按这一版待料工序的批次永久编号索引只取批次与工序两列身份，交出同一份待料计数。"""
     from tests.workbench.dashboard_support import NOW
     from tests.workbench.test_dashboard_pending_pool import _publish_stage_v2
 
@@ -345,37 +346,63 @@ def test_dashboard_and_its_delivery_read_decode_the_plan_deferred_operations_onc
             {"op_id": def_scheduled_op, "machine_id": "DM1", "operator_id": "DO1",
              "start_time": "2026-09-10T10:00:00", "end_time": "2026-09-10T11:00:00"},
         ],
-        deferred_operation_ids=[deferred_op],
+        deferred_op_ids=[deferred_op],
     )
     case.conn.commit()
-    deferred_text = f"[{deferred_op}]"
-    decoded = []
-    original_decode = json.JSONDecoder.decode
 
-    def counted(decoder, text, *args, **kwargs):
-        if text == deferred_text:
-            decoded.append(text)
-        return original_decode(decoder, text, *args, **kwargs)
+    def query_plan(statement):
+        return [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + statement)]
 
-    # 按文本计数：json.loads 与存储严格解码都经 JSONDecoder.decode，哪条路解都会被数到。
-    monkeypatch.setattr(json.JSONDecoder, "decode", counted)
-    data, *_ = read_dashboard_analysis(
-        case.conn, query=DashboardAnalysisQuery("delivery"), as_of=NOW
-    )
-    assert len(decoded) == 1
+    def assert_deferred_identity_read(sql):
+        """这次读取里唯一一条待料工序读取：只取批次与工序两列身份，走 ``(version, batch_ref)`` 索引。"""
+        (statement,) = [stmt for stmt in sql if "FROM ScheduleDeferredOperations WHERE" in stmt]
+        assert [column[0] for column in case.conn.execute(statement).description] == ["batch_ref", "operation_ref"]
+        assert any("idx_schedule_deferred_version_batch (version=? AND batch_ref=?)" in step
+                   for step in query_plan(statement)), statement
+
+    def deferred_counts(item):
+        return (item["operation_count"], item["scheduled_operation_count"], item["deferred_operation_count"],
+                item["completion_state"])
+
+    sql = []
+    case.conn.set_trace_callback(sql.append)
+    try:
+        data, *_ = read_dashboard_analysis(
+            case.conn, query=DashboardAnalysisQuery("delivery"), as_of=NOW
+        )
+    finally:
+        case.conn.set_trace_callback(None)
+    assert_deferred_identity_read(sql)
     delivery = next(item for item in data["deliveries"] if item["batch_id"] == "DB_DEF")
-    assert delivery["deferred_operation_count"] == 1
+    assert deferred_counts(delivery) == (2, 1, 1, "deferred")
 
-    decoded.clear()
+    sql.clear()
     single = facts_module.DashboardFacts(case.conn, NOW)
-    with WorkbenchDashboardService(case.conn).read_snapshot():
-        single.load_plan_item({"category": "delivery", "batch_ref": delivery["batch_ref"]})
-    assert len(decoded) == 1
-    assert [item["deferred_operation_count"] for item in single.delivery_items] == [1]
+    case.conn.set_trace_callback(sql.append)
+    try:
+        with WorkbenchDashboardService(case.conn).read_snapshot():
+            single.load_plan_item({"category": "delivery", "batch_ref": delivery["batch_ref"]})
+    finally:
+        case.conn.set_trace_callback(None)
+    assert_deferred_identity_read(sql)
+    assert [deferred_counts(item) for item in single.delivery_items] == [deferred_counts(delivery)]
+
+    def marked_plan(marker):
+        (statement,) = [stmt for stmt in sql if marker in stmt]
+        return query_plan(statement)
+
+    # 单条交付项只按点查读这一批：批头走主键，排程行走 (version, batch_id) 索引，不读整版批头，也不沿
+    # (version, start_us, id) 走整版排程行。
+    assert any("sqlite_autoindex_ScheduleVersionBatches_1 (version=? AND batch_ref=?)" in step
+               for step in marked_plan("FROM ScheduleVersionBatches WHERE")), sql
+    rows_plan = marked_plan("FROM Schedule s WHERE")
+    assert any("idx_schedule_version_batch (version=? AND batch_id=?)" in step for step in rows_plan), rows_plan
+    assert not any("idx_schedule_version_page" in step for step in rows_plan), rows_plan
 
 
 def test_single_material_item_reads_its_batch_identity_once_by_ref(dashboard_case):
-    """R3-OD-11：单条齐套项与单条交期项均通过单条强关联 SQL 一次取回活跃批次行与 (ref, revision)，零二次分查与手工回填。"""
+    """R3-OD-11：单条齐套项通过单条强关联 SQL 一次取回活跃批次行与 (ref, revision)，零二次分查与手工回填；单条交期项只读
+    这一版自有的批次头。"""
     from data.repositories.workbench_dashboard_source_repo import _ACTIVE_BATCH_BY_REF_SQL
     from tests.workbench.dashboard_support import NOW
 
@@ -415,10 +442,10 @@ def test_single_material_item_reads_its_batch_identity_once_by_ref(dashboard_cas
             single_delivery.load_plan_item({"category": "delivery", "batch_ref": item["source"]["batch_ref"]})
     finally:
         case.conn.set_trace_callback(None)
-    delivery_batch_reads = [stmt for stmt in delivery_sql if "WorkbenchEntityRefs" in stmt and "kind = 'batch'" in stmt]
-    assert len(delivery_batch_reads) == 1, delivery_sql
-    assert 'CROSS JOIN "Batches" b ON b.batch_id = r.entity_key' in delivery_batch_reads[0], delivery_batch_reads
-    assert not any('FROM "Batches" WHERE' in stmt for stmt in delivery_sql), delivery_sql
+    # 单条交期项只读这一版自有的批次头（一次），不查活表批次与批次身份。
+    assert sum("FROM ScheduleVersionBatches WHERE version =" in stmt for stmt in delivery_sql) == 1, delivery_sql
+    assert not any("WorkbenchEntityRefs" in stmt or '"Batches"' in stmt for stmt in delivery_sql), delivery_sql
+    assert [item["batch_ref"] for item in single_delivery.delivery_items] == [item["source"]["batch_ref"]]
 
 
 def test_single_execution_item_of_a_seed_operation_skips_its_occupied_segments(tmp_path, monkeypatch):
@@ -443,15 +470,17 @@ def test_single_execution_item_of_a_seed_operation_skips_its_occupied_segments(t
         assert outcome["result"] == "committed", outcome
         publish_official_plan(conn, 2, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:30:00",
-                                         "lock_status": "locked", "basis_kind": "execution_seed"}])
+                                         "basis_kind": "execution_seed"}])
         conn.commit()
         reader = WorkbenchDashboardService(conn)
         with reader.read_snapshot():
             sources = reader.load(NOW)
         item = next(row for row in reader.project(sources)["items"] if row["category"] == "actual")
         assert item["risk"]["code"] == "finish_late"
-        monkeypatch.setattr(facts_module, "read_execution_seed_segments",
-                            lambda *args, **kwargs: pytest.fail("单条处置不该展开执行种子分段"))
+        from core.services.workbench.plan.read_context import PlanReadContext
+
+        monkeypatch.setattr(PlanReadContext, "version_occupancy",
+                            lambda *args, **kwargs: pytest.fail("单条处置不该展开版本冻结分段"))
         with reader.read_snapshot():
             single = reader.read_command_item(item["item_ref"], NOW)
         # 整页条目公开时才落写票快照；落完后处置条目连同写票快照与整页那条一字不差。
@@ -485,7 +514,8 @@ def test_reported_batches_look_up_each_reported_operation_identity_by_primary_ke
     assert not any('SELECT batch_id FROM "Schedule"' in stmt for stmt in sql), [
         stmt for stmt in sql if "Schedule" in stmt
     ]
-    assert sum("FROM Schedule s LEFT JOIN Machines" in stmt for stmt in sql) == 1
+    assert sum("FROM Schedule s" in stmt and "s.machine_label" in stmt for stmt in sql) == 1
+    assert not any("FROM Schedule s LEFT JOIN Machines" in stmt for stmt in sql)
 
 
 def test_stale_snapshot_rejects_before_loading_sources_and_projects_outside_transaction(dashboard_case, monkeypatch):
@@ -582,10 +612,10 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
         {**base_task, "task_ref": format(2, "048x"), "start": "2026-10-17T09:45:00", "end": "2026-10-17T10:15:00"},
     ]
     facts.task_rows = [
-        {"schedule_id": 1, "source": "internal", "basis_kind": "planned", "machine_id": "M1",
-         "start_us": _us(2026, 10, 17, 15, 0), "end_us": _us(2026, 10, 17, 16, 0)},
-        {"schedule_id": 2, "source": "internal", "basis_kind": "planned", "machine_id": "M1",
-         "start_us": _us(2026, 10, 17, 9, 45), "end_us": _us(2026, 10, 17, 10, 15)},
+        {"schedule_id": 1, "task_ref": format(1, "048x"), "source": "internal", "basis_kind": "planned",
+         "machine_id": "M1", "start_us": _us(2026, 10, 17, 15, 0), "end_us": _us(2026, 10, 17, 16, 0)},
+        {"schedule_id": 2, "task_ref": format(2, "048x"), "source": "internal", "basis_kind": "planned",
+         "machine_id": "M1", "start_us": _us(2026, 10, 17, 9, 45), "end_us": _us(2026, 10, 17, 10, 15)},
     ]
     facts.raw = {
         "MachineDowntimes": records,
@@ -662,7 +692,8 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
         bulk_facts.tasks.append({
             **base_task, "task_ref": format(n, "048x"), "start": start.isoformat(), "end": end.isoformat(),
         })
-        bulk_facts.task_rows.append({"schedule_id": n, "source": "internal", "basis_kind": "planned", "machine_id": "M1",
+        bulk_facts.task_rows.append({"schedule_id": n, "task_ref": format(n, "048x"), "source": "internal",
+                                     "basis_kind": "planned", "machine_id": "M1",
                                      "start_us": datetime_to_us(start), "end_us": datetime_to_us(end)})
     bulk_facts.raw = {
         "MachineDowntimes": bulk_records,
@@ -716,37 +747,13 @@ def test_report_catalog_and_calibration_exports_reject_invalid_format_before_sna
     assert cal_body["error"]["message"] == "只支持 CSV 或 XLSX 格式。"
 
 
-def test_delivery_combined_lookup_streams_without_temp_btree_and_preserves_revision_order(dashboard_case, monkeypatch):
-    """R2-MIN-2 + R2-OD-19：交付联合查询零 TEMP B-TREE / 零 SorterSort，超预算立即中断游标，未超限按 (start_us, id) 与整页守卫 100% 一致，且看板单次检查与单条齐套零冗余物化。"""
-    from core.models.workbench_command import WorkbenchCommandRejected
-    from data.repositories.workbench_plan_delivery_repo import (
-        _DELIVERY_OPERATIONS_AND_TASKS_SQL,
-        WorkbenchPlanDeliveryRepository,
-    )
+def test_single_delivery_item_matches_the_list_revision_order(dashboard_case):
+    """R2-OD-19：单条交付项读本版这批排程行按 (start_us, id) 与整页守卫 100% 一致，且看板单次检查与单条齐套零冗余物化。"""
     from tests.workbench.dashboard_support import NOW
     from tests.workbench.execution_ledger_support import publish_official_plan
 
     case = dashboard_case
     conn = case.conn
-    eqp = [
-        row[3]
-        for row in conn.execute(
-            "EXPLAIN QUERY PLAN " + _DELIVERY_OPERATIONS_AND_TASKS_SQL,
-            (json.dumps(["DB1"]), 1),
-        ).fetchall()
-    ]
-    assert any("idx_batch_operations_batch (batch_id=?)" in step for step in eqp), eqp
-    assert any("idx_schedule_version_op_unique (version=? AND op_id=?)" in step for step in eqp), eqp
-    assert not any("TEMP B-TREE" in step.upper() for step in eqp), eqp
-    opcodes = {
-        row[1]
-        for row in conn.execute(
-            "EXPLAIN " + _DELIVERY_OPERATIONS_AND_TASKS_SQL,
-            (json.dumps(["DB1"]), 1),
-        ).fetchall()
-    }
-    assert not (opcodes & {"SorterSort", "SorterInsert", "OpenEphemeral"}), opcodes
-
     extra_ops = []
     for seq in (2, 3, 4):
         op_id = conn.execute(
@@ -774,13 +781,6 @@ def test_delivery_combined_lookup_streams_without_temp_btree_and_preserves_revis
     )
     conn.commit()
 
-    # 超预算快速中断：4 道已排工序在 schedule_limit=2 时只收集前 2 道即停，不扫描剩余工序。
-    delivery_repo = WorkbenchPlanDeliveryRepository(conn)
-    with WorkbenchDashboardService(conn).read_snapshot():
-        partial_ops, partial_sched = delivery_repo.list_delivery_operations_and_tasks(2, ["DB1"], schedule_limit=2)
-    assert len(partial_sched) == 2
-    assert len(partial_ops["DB1"]) == 2
-
     reader = WorkbenchDashboardService(conn)
     with reader.read_snapshot():
         sources = reader.load(NOW)
@@ -791,15 +791,7 @@ def test_delivery_combined_lookup_streams_without_temp_btree_and_preserves_revis
     assert sources.facts.has_plan_batch_ref(batch_ref) is True
     assert sources.facts.has_plan_batch_ref("f" * 48) is False
 
-    # 单条交付超预算在排序前直接被 bounded 熔断。
-    with monkeypatch.context() as limit_mp:
-        limit_mp.setattr(facts_module, "MAX_FACT_ROWS", 2)
-        with pytest.raises(WorkbenchCommandRejected) as over_budget:
-            with reader.read_snapshot():
-                reader.read_command_item(delivery_item["item_ref"], NOW)
-        assert over_budget.value.status == 413
-
-    # 未超预算时单条交付与整页列表的 _delivery_revisions 任务序列 100% 一致。
+    # 单条交付与整页列表的 _delivery_revisions 任务序列 100% 一致。
     with reader.read_snapshot():
         single_delivery = reader.read_command_item(delivery_item["item_ref"], NOW)
     assert reader.public_item(single_delivery) == reader.public_item(delivery_item)

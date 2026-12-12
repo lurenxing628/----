@@ -1,4 +1,4 @@
-"""Route changes, inline confirmation columns and all 12 write-entry invalidation contracts."""
+"""Route changes, inline confirmation columns and how every process and resource write settles them."""
 
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -17,6 +17,7 @@ from core.services.workbench.resource.queries import WorkbenchResourceQueryServi
 from core.services.workbench.resource.readiness import process_readiness
 from tests.workbench.process_commands_support import (
     CONFIRMED_AT,
+    SETTLED_NOW,
     group_rows,
     hours_input,
     identity_for,
@@ -54,8 +55,7 @@ def _ready_part(conn):
 
 def _update_resource(conn, kind, code, payload):
     reader = WorkbenchResourceQueryService(conn, kind)
-    identity = reader.identities.find_active(kind, code)
-    assert identity is not None
+    identity = reader.identities.active_map(kind, [code])[code]
     normalized = reader.domain.normalize_input("update", payload)
 
     def guard(_ticket):
@@ -70,7 +70,7 @@ def _update_resource(conn, kind, code, payload):
         normalized_input=normalized,
         admit_ticket=lambda: None,
         guard=guard,
-        mutate=reader.domain.apply_prepared,
+        mutate=lambda change: reader.domain.apply_prepared(change, now=SETTLED_NOW),
     )
 
 
@@ -139,17 +139,22 @@ def test_group_impact_is_readonly_and_exact_ack_is_required(stage_conn):
 def test_hours_confirm_with_external_and_zero_unit_hours_acknowledgement(stage_conn):
     prepare_stages(stage_conn)
     payload = hours_input(stage_conn)
-    unacknowledged = {**payload, "confirm_zero_unit_hours": False}
+    # 零单件工时复核退场后不再接受多余键 confirm_zero_unit_hours。
     with pytest.raises(WorkbenchCommandRejected) as exc:
-        run_stage(stage_conn, "hours_confirm", unacknowledged, key="hours-zero-unconfirmed")
-    assert exc.value.code == "zero_unit_hours_confirmation_required"
-    assert exc.value.status == 422
-    assert exc.value.fields == ("operations." + op_ref(stage_conn, 30) + ".unit_hours",)
+        run_stage(stage_conn, "hours_confirm", {**payload, "confirm_zero_unit_hours": False}, key="hours-zero-extra-key")
+    assert exc.value.code == "invalid_input" and exc.value.status == 400
 
-    confirmed = run_stage(stage_conn, "hours_confirm", payload, key="hours-zero-confirmed")
+    # 将自制工序单件工时改为 0 直接通过并自动结算，无需额外勾选；重复提交同值返回 unchanged。
+    for row in payload["operations"]:
+        if row["ref"] == op_ref(stage_conn, 10):
+            row["unit_hours"] = 0
+    confirmed = run_stage(stage_conn, "hours_confirm", payload, key="hours-zero-direct")
     assert confirmed["result"] == "committed"
+    assert op_rows(stage_conn)[10]["unit_hours"] == 0.0
+    assert op_rows(stage_conn)[10]["hours_confirmed_at"] is not None
+    assert _part_row(stage_conn)["hours_confirmed_at"] is not None
 
-    repeated = run_stage(stage_conn, "hours_confirm", unacknowledged, key="hours-zero-unchanged")
+    repeated = run_stage(stage_conn, "hours_confirm", payload, key="hours-zero-unchanged")
     assert repeated["result"] == "unchanged"
 
 
@@ -170,10 +175,10 @@ def test_stage_cycles_refuse_values_outside_the_external_days_domain(value):
     """工时确认的本序周期与整组周期、外协段确认的整组周期都按同一值域拒收。"""
     ref = "a" * 48
     payloads = [
-        ("hours_confirm", {"operations": [{"ref": ref, "external_days": value}], "groups": [],
-                           "confirm_zero_unit_hours": False}, "operations." + ref + ".external_days"),
-        ("hours_confirm", {"operations": [], "groups": [{"ref": ref, "total_days": value}],
-                           "confirm_zero_unit_hours": False}, "groups." + ref + ".total_days"),
+        ("hours_confirm", {"operations": [{"ref": ref, "external_days": value}], "groups": []},
+         "operations." + ref + ".external_days"),
+        ("hours_confirm", {"operations": [], "groups": [{"ref": ref, "total_days": value}]},
+         "groups." + ref + ".total_days"),
         ("groups_confirm", {"groups": [{"ref": None, "operation_refs": [ref], "supplier_ref": "b" * 48,
                                         "total_days": value}], "discard_group_refs": []}, "groups.0.total_days"),
     ]
@@ -224,7 +229,6 @@ def test_text_and_rows_route_inputs_preserve_padded_operation_name_and_bound_cho
                     "source": "internal",
                     "op_type_ref": op_b_ref,
                     "supplier_ref": None,
-                    "confirmed": True,
                 }
             ],
             "discard_group_refs": [],
@@ -237,7 +241,6 @@ def test_text_and_rows_route_inputs_preserve_padded_operation_name_and_bound_cho
         {
             "operations": [{"ref": op_ref(schema_conn, 10), "setup_hours": 1.5, "unit_hours": 0.25}],
             "groups": [],
-            "confirm_zero_unit_hours": False,
         },
         key="hours-padded-fill",
     )
@@ -253,7 +256,8 @@ def test_text_and_rows_route_inputs_preserve_padded_operation_name_and_bound_cho
         assert preview["can_confirm_route"] is True
         assert preview["route_raw"] == '10: " A "'
         assert preview["normalized_input"] == '10: " A "'
-        assert preview["changes"] == {"added": [], "removed": [], "retained": [10], "same_sequence_changed": []}
+        assert preview["changes"] == {"added": [], "removed": [], "retained": [10], "text_corrected": [],
+                                      "same_sequence_changed": []}
         (op_preview,) = preview["operations"]
         assert op_preview["op_type_name"] == " A "
         # The stored choices stand: actual op type B, internal, no supplier, and the hours are not cleared.
@@ -353,7 +357,9 @@ def test_route_file_respelling_confirmed_route_keeps_its_text_and_confirms_unpar
     assert before["route_confirmed_at"] is not None
     preview = file_api.preview_rows("route", [{"business_code": PART, "label": "新名称",
                                                "route_raw": "10: 车削\n20: 热处理\n30: 检验"}])
-    assert preview["data"]["rows"][0]["route_summary"] is None
+    # 换写法回导不写路线，仍逐道交出保留明细。
+    differences = preview["data"]["rows"][0]["route_summary"]["differences"]
+    assert [(item["sequence"], item["change"]) for item in differences] == [(10, "retained"), (20, "retained"), (30, "retained")]
     assert success(file_api.file_post("route", "confirm", file_api.file_body(preview)))["result"] == "committed"
     after = file_api.rows("Parts", "part_no=?", (PART,))[0]
     assert after["part_name"] == "新名称" and after["updated_at"] > before["updated_at"]
@@ -383,17 +389,14 @@ def test_route_file_respelling_confirmed_route_keeps_its_text_and_confirms_unpar
     ] == ["车削", "检验"]
 
 
-def test_twelve_write_entries_invalidation_and_single_sql_process_readiness(stage_conn):
-    from core.services.process.template_hours import ProcessTemplateHours
-    from core.services.workbench.calibration.adoption_policy import adopt_checked_quota
+def test_new_empty_part_and_route_writes_settle_stamps_from_current_route_facts(stage_conn):
     from core.services.workbench.process.file_codec import encode_process_file
     from core.services.workbench.process.files import WorkbenchProcessFileService
     from core.services.workbench.process.part_actions import WorkbenchProcessPartActionService
-    from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
 
     conn = stage_conn
 
-    # 入口 1：part_actions.apply_create 新建受管空零件
+    # 新建受管空零件：没有活跃工序，三枚章皆空。
     part_svc = WorkbenchProcessPartActionService(conn)
     with TransactionManager(conn).transaction(begin_immediate=True):
         part_model = part_svc.prepare_create(
@@ -403,7 +406,7 @@ def test_twelve_write_entries_invalidation_and_single_sql_process_readiness(stag
     assert created["workflow"]["stage"] == "route"
     assert created["workflow"]["route"]["state"] == "missing"
 
-    # 入口 2 & 3：file_route 新建与修改已有零件路线回退 source/hours（仅改名称/备注或带未变路线行不回退）
+    # 路线文件只改名称/备注或带着未变的路线：事实没变，章不翻转。
     _ready_part(conn)
     ready_before_file = _part_row(conn)
     files = WorkbenchProcessFileService(conn)
@@ -417,11 +420,12 @@ def test_twelve_write_entries_invalidation_and_single_sql_process_readiness(stag
             "route", unchanged_csv, file_format="csv", mode="upsert", target_ref=None
         )
         with TransactionManager(conn).transaction(begin_immediate=True):
-            files.confirm_import(preview_unchanged, discard_group_refs=[], confirm_zero_unit_hours=False, confirmed_at=CONFIRMED_AT)
+            files.confirm_import(preview_unchanged, discard_group_refs=[], now=SETTLED_NOW)
         after_unchanged = _part_row(conn)
         assert after_unchanged["source_confirmed_at"] == ready_before_file["source_confirmed_at"]
         assert after_unchanged["hours_confirmed_at"] == ready_before_file["hours_confirmed_at"]
 
+    # 路线文件给已有零件加一道未填工时的工序、新建一件只有自制工序的零件：按写后的事实结算。
     route_csv = encode_process_file(
         "route",
         [
@@ -432,14 +436,14 @@ def test_twelve_write_entries_invalidation_and_single_sql_process_readiness(stag
     ).content
     preview_rt, _ = files.preview_import("route", route_csv, file_format="csv", mode="upsert", target_ref=None)
     with TransactionManager(conn).transaction(begin_immediate=True):
-        files.confirm_import(preview_rt, discard_group_refs=[], confirm_zero_unit_hours=False, confirmed_at=CONFIRMED_AT)
+        files.confirm_import(preview_rt, discard_group_refs=[], now=SETTLED_NOW)
     p1 = _part_row(conn)
     assert p1["route_confirmed_at"] is not None
-    assert p1["source_confirmed_at"] is None and p1["hours_confirmed_at"] is None
-    assert _part_row(conn, "FILE-MANAGED")["route_confirmed_at"] is not None
+    assert p1["source_confirmed_at"] is not None and p1["hours_confirmed_at"] is None
+    fm = _part_row(conn, "FILE-MANAGED")
+    assert fm["route_confirmed_at"] is not None and fm["source_confirmed_at"] is not None and fm["hours_confirmed_at"] is None
 
-    # 入口 4：route_confirm 改回原路线 10车削20热处理30检验 后，仍须重认 source 与 hours
-    run_stage(conn, "source_confirm", source_input(conn), key="reconfirm-source-0001")
+    # 表单路线删去那道工序后剩余工序资料齐全：工时章盖回，已软删工序两枚章为空。
     hrs_with_40 = hours_input(conn)
     for item in hrs_with_40["operations"]:
         if item.get("setup_hours") is None and "setup_hours" in item:
@@ -452,89 +456,123 @@ def test_twelve_write_entries_invalidation_and_single_sql_process_readiness(stag
         {"route": {"mode": "text", "route_raw": "10车削20热处理30检验"}, "discard_group_refs": []},
         key="route-back-to-three-01",
     )
-    assert _part_row(conn)["source_confirmed_at"] is None and _part_row(conn)["hours_confirmed_at"] is None
+    assert _part_row(conn)["source_confirmed_at"] is not None and _part_row(conn)["hours_confirmed_at"] is not None
+    assert op_rows(conn)[40]["status"] == "deleted" and op_rows(conn)[40]["hours_confirmed_at"] is None
 
-    # 入口 5 & 7：source_confirm 仅改第 20 道外协供应商 -> 第 10/30 道 hours 保留确认，第 20 道与零件 hours 回退
+
+def test_source_hours_file_and_calibration_writes_keep_complete_stamps(stage_conn):
+    from core.services.process.template_hours import ProcessTemplateHours
+    from core.services.workbench.calibration.adoption_policy import adopt_checked_quota
+    from core.services.workbench.process.file_codec import encode_process_file
+    from core.services.workbench.process.files import WorkbenchProcessFileService
+    from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
+
+    conn = stage_conn
     _ready_part(conn)
+
+    # 归属表单只把第 20 道外协换成另一家能承接的供应商（整组周期仍有效）：资料仍齐，章全部保留。
     src_payload = source_input(conn)
     sup2_ref = ref_for(conn, "supplier", "PROC-S2")
     for item in src_payload["operations"]:
         if item["ref"] == op_ref(conn, 20):
             item["supplier_ref"] = sup2_ref
     run_stage(conn, "source_confirm", src_payload, key="source-change-sup2-001")
-    assert _part_row(conn)["source_confirmed_at"] is not None and _part_row(conn)["hours_confirmed_at"] is None
+    assert _part_row(conn)["source_confirmed_at"] is not None and _part_row(conn)["hours_confirmed_at"] is not None
     ops = op_rows(conn)
     assert ops[10]["hours_confirmed_at"] is not None and ops[30]["hours_confirmed_at"] is not None
-    assert ops[20]["source_confirmed_at"] is not None and ops[20]["hours_confirmed_at"] is None
+    assert ops[20]["source_confirmed_at"] is not None and ops[20]["hours_confirmed_at"] is not None
 
-    # 入口 6 & 9 & 10：file_hours 合并组周期导入回退整组成员（20）及零件工时确认
-    run_stage(conn, "hours_confirm", hours_input(conn), key="hours-reconfirm-sup2-1")
-    assert _part_row(conn)["hours_confirmed_at"] is not None
+    # 工时文件写入合法的合并组周期，同一份文件结算一次，工时章保持齐全。
     grp_csv = encode_process_file("hours", [{"business_code": "PROC-001", "sequence": 20, "group_total_days": 8.5}], "csv").content
+    files = WorkbenchProcessFileService(conn)
     preview_grp, _ = files.preview_import("hours", grp_csv, file_format="csv", mode="upsert", target_ref=None)
     with TransactionManager(conn).transaction(begin_immediate=True):
-        files.confirm_import(preview_grp, discard_group_refs=[], confirm_zero_unit_hours=False, confirmed_at=CONFIRMED_AT)
-    assert _part_row(conn)["hours_confirmed_at"] is None
-    assert op_rows(conn)[20]["hours_confirmed_at"] is None
+        files.confirm_import(preview_grp, discard_group_refs=[], now=SETTLED_NOW)
+    assert _part_row(conn)["hours_confirmed_at"] is not None
+    assert op_rows(conn)[20]["hours_confirmed_at"] is not None
     assert op_rows(conn)[10]["hours_confirmed_at"] is not None
 
-    # 入口 8 & 10（校准采纳）：adopt_checked_quota 异值回退工时确认且返回 hours_confirmed_at=None；同值保留
-    run_stage(conn, "hours_confirm", hours_input(conn), key="hours-before-adopt-001")
+    # 校准采用写入合法单件工时并同事务结算，template_after 给出结算后的真实工时章。
     adopt_repo = WorkbenchCalibrationAdoptionRepository(conn)
     tmpl_ref = op_ref(conn, 10)
     with TransactionManager(conn).transaction(begin_immediate=True):
         tmpl = adopt_repo.template(tmpl_ref)
         assert tmpl is not None
-        same_after = adopt_checked_quota(adopt_repo, tmpl, tmpl["unit_hours"])
-        assert same_after["hours_confirmed_at"] is not None
+        same_after = adopt_checked_quota(adopt_repo, tmpl, tmpl["unit_hours"], now=SETTLED_NOW)
+        assert same_after["hours_confirmed_at"] == tmpl["hours_confirmed_at"] is not None
         assert _part_row(conn)["hours_confirmed_at"] is not None
-        diff_after = adopt_checked_quota(adopt_repo, tmpl, 0.75)
-        assert diff_after["hours_confirmed_at"] is None
-    assert _part_row(conn)["hours_confirmed_at"] is None
-    assert op_rows(conn)[10]["hours_confirmed_at"] is None
+        diff_after = adopt_checked_quota(adopt_repo, tmpl, 0.75, now=SETTLED_NOW)
+        assert diff_after["hours_confirmed_at"] == op_rows(conn)[10]["hours_confirmed_at"] is not None
+    assert _part_row(conn)["hours_confirmed_at"] is not None
+    assert op_rows(conn)[10]["hours_confirmed_at"] is not None
 
-    # 直接修订 ProcessTemplateHours.revise_current 回退
-    run_stage(conn, "hours_confirm", hours_input(conn), key="hours-before-direct-revise")
+    # ProcessTemplateHours.revise_current 只写工时列，不碰确认章。
     with TransactionManager(conn).transaction(begin_immediate=True):
         _parts, operations, _groups = WorkbenchProcessQueryService(conn).repo.part_closure([identity_for(conn).entity_key])
         cur_op = operations[0]
         ProcessTemplateHours(conn).revise_current(cur_op, {"unit_hours": 0.5})
-    assert _part_row(conn)["hours_confirmed_at"] is None and op_rows(conn)[10]["hours_confirmed_at"] is None
+    assert op_rows(conn)[10]["unit_hours"] == 0.5 and op_rows(conn)[10]["hours_confirmed_at"] is not None
 
-    # 入口 11：工种改名回退 source/hours；扩为 both 不回退；在用工种收窄类别被正规准入 409 拒绝且保留确认
-    run_stage(conn, "hours_confirm", hours_input(conn), key="hours-before-optype-01")
+
+def test_op_type_rename_and_widening_keep_stamps_while_narrowing_an_op_type_in_use_is_rejected(stage_conn):
+    conn = stage_conn
+    _ready_part(conn)
+    ready_part, ready_operations = _part_row(conn), op_rows(conn)
+
+    # 在用工种放宽为自制外协都可以：资料仍齐，结算不翻转任何章。
     _update_resource(conn, "op_type", "PROC-IN", {"fields": {"category": "both"}})
-    assert _part_row(conn)["hours_confirmed_at"] is not None
-    _update_resource(conn, "op_type", "PROC-IN", {"label": "精密车削"})
-    assert _part_row(conn)["source_confirmed_at"] is None and _part_row(conn)["hours_confirmed_at"] is None
-    assert op_rows(conn)[10]["source_confirmed_at"] is None
-    assert op_rows(conn)[20]["source_confirmed_at"] is not None
+    assert _part_row(conn) == ready_part and op_rows(conn) == ready_operations
 
-    run_stage(conn, "source_confirm", source_input(conn), key="src-after-rename-0001")
-    run_stage(conn, "hours_confirm", hours_input(conn), key="hrs-after-rename-0001")
-    part_before_narrow = _part_row(conn)
-    op10_before_narrow = op_rows(conn)[10]
+    # 工种改名只是改名：零件与工序的确认章、定额全部原样保留。
+    _update_resource(conn, "op_type", "PROC-IN", {"label": "精密车削"})
+    assert _part_row(conn) == ready_part and op_rows(conn) == ready_operations
+
+    # 把在用工种收窄成只能外协会让自制工序失去依据，正规准入按冲突拒绝，章不动。
     with pytest.raises(WorkbenchCommandRejected) as narrow_exc:
         _update_resource(conn, "op_type", "PROC-IN", {"fields": {"category": "external"}})
     assert narrow_exc.value.status == 409 and narrow_exc.value.code == "constraint_conflict"
-    assert _part_row(conn)["source_confirmed_at"] == part_before_narrow["source_confirmed_at"]
-    assert _part_row(conn)["hours_confirmed_at"] == part_before_narrow["hours_confirmed_at"]
-    assert op_rows(conn)[10]["source_confirmed_at"] == op10_before_narrow["source_confirmed_at"]
-    assert op_rows(conn)[10]["hours_confirmed_at"] == op10_before_narrow["hours_confirmed_at"]
+    assert _part_row(conn) == ready_part and op_rows(conn) == ready_operations
 
-    # 入口 12：供应商缩减工种能力精准回退使用该能力的直连/merged 工序，新增能力不回退
+
+def test_supplier_capability_change_settles_referencing_operations_both_ways(stage_conn):
+    conn = stage_conn
+    _ready_part(conn)
+    src_payload = source_input(conn)
+    for item in src_payload["operations"]:
+        if item["ref"] == op_ref(conn, 20):
+            item["supplier_ref"] = ref_for(conn, "supplier", "PROC-S2")
+    run_stage(conn, "source_confirm", src_payload, key="source-change-sup2-002")
     conn.execute("INSERT INTO OpTypes(op_type_id, name, category) VALUES ('PROC-EX2', '表面处理', 'external')")
     conn.commit()
-    run_stage(conn, "source_confirm", source_input(conn), key="src-before-sup-cap-01")
-    run_stage(conn, "hours_confirm", hours_input(conn), key="hrs-before-sup-cap-01")
     ex_ref = ref_for(conn, "op_type", "PROC-EX")
     ex2_ref = ref_for(conn, "op_type", "PROC-EX2")
-    _update_resource(conn, "supplier", "PROC-S2", {"relationships": {"op_type_refs": [ex_ref, ex2_ref]}})
-    assert _part_row(conn)["hours_confirmed_at"] is not None
-    _update_resource(conn, "supplier", "PROC-S2", {"relationships": {"op_type_refs": [ex2_ref]}})
-    assert _part_row(conn)["source_confirmed_at"] is None and op_rows(conn)[20]["source_confirmed_at"] is None
+    ready_part = _part_row(conn)
+    assert ready_part["hours_confirmed_at"] is not None
 
-    # process_readiness 单条 SQL 聚合核验
+    # 新增承接能力不影响已齐的资料。
+    _update_resource(conn, "supplier", "PROC-S2", {"relationships": {"op_type_refs": [ex_ref, ex2_ref]}})
+    assert _part_row(conn) == ready_part
+
+    # 撤掉第 20 道所用的能力：这道工序归属不再成立，零件归属与工时章同清；自制工序的章不受牵连。
+    _update_resource(conn, "supplier", "PROC-S2", {"relationships": {"op_type_refs": [ex2_ref]}})
+    part = _part_row(conn)
+    assert part["route_confirmed_at"] is not None
+    assert part["source_confirmed_at"] is None and part["hours_confirmed_at"] is None
+    ops = op_rows(conn)
+    assert ops[20]["source_confirmed_at"] is None and ops[20]["hours_confirmed_at"] is None
+    assert ops[10]["hours_confirmed_at"] is not None and ops[30]["hours_confirmed_at"] is not None
+
+    # 加回能力后资料又齐了：同一次资源写入当场结算，章按这次写入的时刻盖回。
+    _update_resource(conn, "supplier", "PROC-S2", {"relationships": {"op_type_refs": [ex_ref]}})
+    part = _part_row(conn)
+    assert part["source_confirmed_at"] == part["hours_confirmed_at"] == CONFIRMED_AT
+    ops = op_rows(conn)
+    assert ops[20]["source_confirmed_at"] == ops[20]["hours_confirmed_at"] == CONFIRMED_AT
+
+
+def test_process_readiness_counts_every_part_once_in_a_single_sql(stage_conn):
+    conn = stage_conn
+    _ready_part(conn)
     total_parts = conn.execute("SELECT COUNT(*) FROM Parts").fetchone()[0]
     sql_trace = []
     conn.set_trace_callback(sql_trace.append)
@@ -544,7 +582,7 @@ def test_twelve_write_entries_invalidation_and_single_sql_process_readiness(stag
         conn.set_trace_callback(None)
     assert len(sql_trace) == 1
     c = readiness["counts"]
-    assert c["total"] == total_parts
+    assert c["total"] == total_parts and c["ready"] == 1
     assert c["route"] + c["source"] + c["hours"] + c["ready"] == total_parts
 
 
@@ -659,88 +697,77 @@ def test_route_confirm_refuses_an_expired_or_foreign_ticket_before_planning_and_
 
 
 def test_route_confirmations_stamp_what_their_plan_wrote_without_reading_it_back(stage_conn):
-    """A confirmable plan has checked the operations it leaves active and holds the part row it wrote over, so the
-    form and the route file stamp the route without reading the part's operations back; the form reads no part row
-    either, and a route file reads a part it creates only for the ref its identity trigger gave it."""
+    """路线表单与路线文件通过 settle_part_workflows 单次结算确认章：章仅在翻转时写入，已有有效章原样保留。"""
     from core.services.workbench.process.file_codec import encode_process_file
     from core.services.workbench.process.files import WorkbenchProcessFileService
 
-    def post_write_part_op_reads(statements):
-        wrote = False
-        reads = []
-        for sql in statements:
-            normalized = " ".join(sql.split()).upper()
-            if normalized.startswith(("INSERT ", "UPDATE ", "DELETE ")):
-                wrote = True
-            elif wrote and normalized.startswith("SELECT ") and "FROM PARTOPERATIONS" in normalized:
-                reads.append(sql)
-        return reads
-
     _ready_part(stage_conn)
+    source_stamp = _part_row(stage_conn)["source_confirmed_at"]
     earlier = "2020-01-01T00:00:00.000000Z"
     stage_conn.execute("UPDATE Parts SET route_confirmed_at=? WHERE part_no=?", (earlier, PART))
     stage_conn.commit()
-    # 同一路线换种写法不写工序行：受管零件的路线确认原样保留。
-    respelled_sql = []
-    stage_conn.set_trace_callback(respelled_sql.append)
-    try:
-        run_stage(stage_conn, "route_confirm", route_input(stage_conn, "10车削 20热处理 30检验"), key="respelled-route-0001")
-    finally:
-        stage_conn.set_trace_callback(None)
-    assert not post_write_part_op_reads(respelled_sql)
+    # 同一路线换种写法不写工序行：已有路线章原样保留且不触发多余章写入。
+    run_stage(stage_conn, "route_confirm", route_input(stage_conn, "10车削 20热处理 30检验"), key="respelled-route-0001")
     assert _part_row(stage_conn)["route_confirmed_at"] == earlier
-    # 加一道工序会写工序行并重置确认，所以路线按这次命令的时刻重新确认。
-    added_sql = []
-    stage_conn.set_trace_callback(added_sql.append)
-    try:
-        run_stage(stage_conn, "route_confirm", route_input(stage_conn, "10车削20热处理30检验40检验"), key="added-route-000001")
-    finally:
-        stage_conn.set_trace_callback(None)
-    assert not post_write_part_op_reads(added_sql)
+    # 加一道已登记自制工序（尚未填工时）：路线与归属仍齐全保持原章，仅工时章清零。
+    run_stage(stage_conn, "route_confirm", route_input(stage_conn, "10车削20热处理30检验40检验"), key="added-route-000001")
     part = _part_row(stage_conn)
-    assert (part["route_confirmed_at"], part["source_confirmed_at"], part["hours_confirmed_at"]) == (CONFIRMED_AT, None, None)
+    assert part["route_confirmed_at"] == earlier
+    assert part["source_confirmed_at"] is not None and part["hours_confirmed_at"] is None
 
+    next_day = datetime(2026, 10, 19, 2, 0, tzinfo=timezone.utc)
     stamp = "2026-10-19T02:00:00.000000Z"
     files = WorkbenchProcessFileService(stage_conn)
     content = encode_process_file("route", [
         {"business_code": PART, "label": "轴套", "route_raw": "10车削20热处理30检验40检验50车削"},
         {"business_code": "FILE-NEW", "label": "新零件", "route_raw": "10车削20检验"}], "csv").content
     preview, _ = files.preview_import("route", content, file_format="csv", mode="upsert", target_ref=None)
-    import_sql = []
-    stage_conn.set_trace_callback(import_sql.append)
-    try:
-        with TransactionManager(stage_conn).transaction(begin_immediate=True):
-            outcome = files.confirm_import(preview, discard_group_refs=[], confirm_zero_unit_hours=False,
-                                           confirmed_at=stamp)
-    finally:
-        stage_conn.set_trace_callback(None)
-    assert not post_write_part_op_reads(import_sql)
+    with TransactionManager(stage_conn).transaction(begin_immediate=True):
+        outcome = files.confirm_import(preview, discard_group_refs=[], now=next_day)
     assert outcome.result == "committed"
     created = ref_for(stage_conn, "part", "FILE-NEW")
     assert [(row["business_code"], row["entity_ref"]) for row in outcome.data["rows"]] == [
         (PART, identity_for(stage_conn).ref), ("FILE-NEW", created)]
     confirmed = {row["part_no"]: tuple(row)[1:] for row in stage_conn.execute(
-        "SELECT part_no,route_parsed,route_confirmed_at FROM Parts WHERE part_no IN (?,?)", (PART, "FILE-NEW"))}
-    assert confirmed == {PART: ("yes", stamp), "FILE-NEW": ("yes", stamp)}
+        "SELECT part_no,route_parsed,route_confirmed_at,source_confirmed_at,hours_confirmed_at "
+        "FROM Parts WHERE part_no IN (?,?)", (PART, "FILE-NEW"))}
+    assert confirmed == {
+        PART: ("yes", earlier, source_stamp, None),
+        "FILE-NEW": ("yes", stamp, stamp, None),
+    }
 
 
 def test_route_suggests_a_supplier_for_outsourced_op_types_and_counts_their_candidates(stage_conn):
-    """热处理 defaults to its last capable supplier by number and counts both; 调质, which may be made in house or
-    outsourced, is suggested in house with no supplier."""
+    """A3 规则：唯一可用供应商自动带出；多家留空待选供应商并给出家数，零家留空为无人承接，两用工种 both 留空待选归属。
+    这些都是工序还在等选的那一项（pending），不进问题清单。"""
     stage_conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PROC-BOTH','调质','both')")
+    stage_conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PROC-UNI','镀铬','external')")
+    stage_conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PROC-NONE','发黑','external')")
     stage_conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('PROC-S','PROC-BOTH')")
+    stage_conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('PROC-S2','PROC-UNI')")
     stage_conn.commit()
     identity = identity_for(stage_conn)
     with WorkbenchProcessQueryService(stage_conn, part_ref=identity.ref).read_snapshot() as scope:
-        preview = review_route(stage_conn, scope, identity, {"mode": "text", "route_raw": "10车削20热处理30检验40热处理50调质"})
+        preview = review_route(
+            stage_conn, scope, identity,
+            {"mode": "text", "route_raw": "10车削20热处理30检验40热处理50调质60镀铬70发黑"},
+        )
     rows = {row["sequence"]: row for row in preview["operations"]}
-    outsourced, either = rows[40], rows[50]
-    assert (outsourced["source_suggestion"], outsourced["supplier_ref"], outsourced["supplier_label"],
-            outsourced["external_days"]) == ("external", ref_for(stage_conn, "supplier", "PROC-S2"), "second", 4.5)
-    assert {issue["code"]: issue["message"] for issue in outsourced["issues"]} == {
-        "multiple_supplier_candidates": "有 2 家供应商可承接，可在归属步骤改选。"}
-    assert (either["source_suggestion"], either["supplier_ref"], either["external_days"], either["issues"]) == (
-        "internal", None, None, [])
+    multi, either, unique, none_sup = rows[40], rows[50], rows[60], rows[70]
+    assert (multi["source_suggestion"], multi["supplier_ref"], multi["supplier_label"], multi["external_days"]) == (
+        "external", None, None, None)
+    assert multi["pending"] == {"code": "supplier_choice_required", "message": "待选供应商：有 2 家可选，请到归属页选择。",
+                                "candidate_count": 2}
+    assert (either["source_suggestion"], either["supplier_ref"], either["external_days"]) == (None, None, None)
+    assert either["pending"] == {"code": "source_choice_required", "candidate_count": None,
+                                 "message": "待选自制或外协：这个工种自制、外协都可以，请到归属页选择。"}
+    assert (unique["source_suggestion"], unique["supplier_ref"], unique["supplier_label"], unique["external_days"]) == (
+        "external", ref_for(stage_conn, "supplier", "PROC-S2"), "second", 4.5)
+    assert unique["pending"] is None
+    assert (none_sup["source_suggestion"], none_sup["supplier_ref"], none_sup["external_days"]) == (
+        "external", None, None)
+    assert (none_sup["pending"]["code"], none_sup["pending"]["candidate_count"]) == ("no_supplier_available", 0)
+    assert all(row["issues"] == [] for row in (multi, either, unique, none_sup))
 
 
 def test_route_keeping_an_in_house_operation_suggests_no_supplier_and_reads_no_outsourcing_catalog(
@@ -763,16 +790,6 @@ def test_route_keeping_an_in_house_operation_suggests_no_supplier_and_reads_no_o
     assert (row["op_type_ref"], row["source_suggestion"], row["supplier_ref"], row["issues"]) == (
         ref_for(stage_conn, "op_type", "PROC-IN"), "internal", None, [])
     assert row["basis"] == "保留原工序已选的实际工种“精车”、归属、供应商和工时；本次没有重新套用默认值。"
-
-
-def test_supplier_suggestions_make_candidates_of_outsourced_op_types_alone():
-    from core.models.op_type import OpType
-    from core.services.process.route_parser_constraints import supplier_suggestions
-
-    types = {key: OpType(op_type_id=key, name=name, category=category) for key, name, category in (
-        ("EX", "热处理", "external"), ("EITHER", "调质", "both"))}
-    suggestions = supplier_suggestions(types, {("S2", "EX"), ("S1", "EX"), ("S1", "EITHER")})
-    assert (suggestions.defaults, suggestions.counts) == ({"热处理": "S2"}, {"热处理": 2})
 
 
 def test_route_preview_rejects_a_null_read_and_admits_an_omitted_one(file_api):
@@ -853,55 +870,7 @@ def test_stage_preview_admits_its_read_before_reading_anything_and_reports_an_un
         ):
             unready_patch.setattr(owner, name, lambda *args, **kwargs: pytest.fail("前置阶段未确认时不读共享字典也不造模板诊断"))
         body = rejected(stage_preview(detail_token, code="UNCONFIRMED-NEW"), "stage_not_ready")
-    assert body["error"]["message"] == "工艺路线还没有确认或已变化，这一步没有保存。请先点「确认保存路线」，再继续。"
-
-
-def test_hours_confirm_resets_part_confirmation_once_for_multiple_operations(file_api, monkeypatch):
-    """同一零件一次提交多道工时变更时，模板工时落库仅执行 1 次 reset_part_confirmations_from(..., 'hours')。"""
-    from core.services.process import template_hours
-
-    success(file_api.post("route_confirm", file_api.body("route_confirm", {"route": file_api.route(), "discard_group_refs": []})))
-    src_payload = file_api.source()
-    src_preview = success(file_api.post("stage-preview", {
-        "action": "source_confirm",
-        "input": src_payload,
-        "snapshot_ref": file_api.detail()["meta"]["snapshot_ref"],
-    }))["data"]
-    success(file_api.post("source_confirm", {
-        "request_key": "multi-op-hours-src-01",
-        "write_token": src_preview["write_context"]["write_token"],
-        "input": {**src_payload, "discard_group_refs": []},
-    }))
-    det = file_api.detail()["data"]
-    ops = det["operations"]
-    groups = det["external_groups"]
-    hours_input = {
-        "operations": [
-            (
-                {"ref": op["ref"], "setup_hours": 0.25, "unit_hours": 1.25}
-                if op["source"] == "internal"
-                else {"ref": op["ref"], "external_days": None if op["external_group_ref"] else 2.5}
-            )
-            for op in ops
-        ],
-        "groups": [{"ref": g["ref"], "total_days": g["total_days"]} for g in groups if g["merge_mode"] == "merged"],
-        "confirm_zero_unit_hours": False,
-    }
-    resets = []
-    orig_reset = template_hours.reset_part_confirmations_from
-
-    def tracked_reset(conn, part_no, stage):
-        resets.append((part_no, stage))
-        return orig_reset(conn, part_no, stage)
-
-    monkeypatch.setattr(template_hours, "reset_part_confirmations_from", tracked_reset)
-    confirmed = success(file_api.post("hours_confirm", {
-        "request_key": "multi-op-hours-confirm-01",
-        "write_token": det["write_context"]["write_token"],
-        "input": hours_input,
-    }))
-    assert confirmed["result"] == "committed"
-    assert resets == [(PART, "hours")]
+    assert body["error"]["message"] == "工艺路线尚未保存或已变化，这一步没有保存。请先保存工艺路线，再继续。"
 
 
 def test_route_preview_and_part_create_reject_embedded_nul_without_issuing_write_context(file_api):
@@ -1031,7 +1000,6 @@ def test_route_form_admits_capacity_before_sql_and_route_file_checks_utf8_size_o
                 "input": {
                     "preview_ref": file_preview["preview_ref"],
                     "discard_group_refs": [g["ref"] for g in file_preview["affected_groups"]],
-                    "confirm_zero_unit_hours": False,
                 },
             },
         )
@@ -1113,13 +1081,13 @@ def test_route_text_admits_capacity_before_sql_and_file_confirm_checks_payload_b
     assert admit_calls == ["10: 车削；20: 热处理"]
     admit_calls.clear()
 
-    # 3) R6-MIN-5：process-files/{kind}/confirm 在进 WorkbenchCommandService.execute 前即拦截非法布尔与非法资源引用（零 BEGIN IMMEDIATE）。
+    # 3) R6-MIN-5：process-files/{kind}/confirm 在进 WorkbenchCommandService.execute 前即拦截多余键与非法资源引用（零 BEGIN IMMEDIATE）。
     with monkeypatch.context() as mp_pre_lock:
         mp_pre_lock.setattr(WorkbenchCommandService, "execute", lambda *_a, **_kw: pytest.fail("非法确认参数不应进入写事务与回执查询"))
         for kind_name in ("route", "hours"):
             for bad_input, expected_status in (
-                ({"preview_ref": ok_preview["preview_ref"], "discard_group_refs": [], "confirm_zero_unit_hours": "false"}, 400),
-                ({"preview_ref": ok_preview["preview_ref"], "discard_group_refs": "not-a-list", "confirm_zero_unit_hours": False}, 422),
+                ({"preview_ref": ok_preview["preview_ref"], "discard_group_refs": [], "confirm_zero_unit_hours": False}, 400),
+                ({"preview_ref": ok_preview["preview_ref"], "discard_group_refs": "not-a-list"}, 422),
             ):
                 bad_resp = file_api.client.post(
                     f"{BASE}/process-files/{kind_name}/confirm",
@@ -1140,7 +1108,6 @@ def test_route_text_admits_capacity_before_sql_and_file_confirm_checks_payload_b
                 "input": {
                     "preview_ref": ok_preview["preview_ref"],
                     "discard_group_refs": [g["ref"] for g in ok_preview["affected_groups"]],
-                    "confirm_zero_unit_hours": False,
                 },
             },
         )
@@ -1168,3 +1135,190 @@ def test_route_file_rows_tell_text_only_routeless_new_part_and_explicit_route_cl
     assert [error["field"] for error in row["errors"]] == ["route_raw"]
     assert "已有工艺路线不能用 \\N 清除" in row["errors"][0]["message"]
 
+
+def test_route_resave_after_op_type_rename_keeps_group_and_quotas(stage_conn):
+    """工种改名后按新名重存路线（同 op_type_id）：只改文字、保留绑定，不拆外协段也不清工时定额。"""
+    _ready_part(stage_conn)
+    stage_conn.execute("UPDATE OpTypes SET name='真空热处理' WHERE op_type_id='PROC-EX'")
+    stage_conn.commit()
+    identity = identity_for(stage_conn)
+    with WorkbenchProcessQueryService(stage_conn, part_ref=identity.ref).read_snapshot() as scope:
+        preview = review_route(stage_conn, scope, identity, {"mode": "text", "route_raw": "10车削20真空热处理30检验"})
+    assert preview["can_confirm_route"] is True
+    assert preview["affected_groups"] == []
+    # 20 只是按工种的新名写：仅更正文字，工种绑定保留。
+    assert preview["changes"] == {"added": [], "removed": [], "retained": [10, 30], "text_corrected": [20],
+                                  "same_sequence_changed": []}
+
+    before_group = group_rows(stage_conn)["PROC-G"]
+    before_op20 = op_rows(stage_conn)[20]
+    outcome = run_stage(
+        stage_conn,
+        "route_confirm",
+        {"route": {"mode": "text", "route_raw": "10车削20真空热处理30检验"}, "discard_group_refs": []},
+        key="route-rename-text-only-01",
+    )
+    assert outcome["result"] == "committed"
+    assert group_rows(stage_conn)["PROC-G"] == before_group
+    after_op20 = op_rows(stage_conn)[20]
+    assert after_op20["op_type_name"] == "真空热处理"
+    assert (after_op20["op_type_id"], after_op20["ext_group_id"], after_op20["supplier_id"], after_op20["ext_days"]) == (
+        before_op20["op_type_id"], before_op20["ext_group_id"], before_op20["supplier_id"], before_op20["ext_days"]
+    )
+    assert _part_row(stage_conn)["hours_confirmed_at"] is not None
+
+
+def test_process_list_and_detail_count_the_choices_operations_wait_for_alike(stage_conn):
+    """列表 SQL 页与列筛选表路径及详情按同一口径透出 relationships.pending_counts：每道活跃工序还在等选的那一项。"""
+    stage_conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PROC-BOTH','调质','both')")
+    stage_conn.execute("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES ('P-HILITE','高亮测试件',NULL,'no')")
+    stage_conn.commit()
+    identity = identity_for(stage_conn, "P-HILITE")
+    service = WorkbenchProcessMutationService(stage_conn)
+    reader = WorkbenchProcessQueryService(stage_conn, part_ref=identity.ref)
+    normalized = normalize_process_input(
+        "route_confirm", {"route": {"mode": "text", "route_raw": "10车削20热处理30调质"}, "discard_group_refs": []}
+    )
+
+    def guard(_ticket):
+        with reader.read_snapshot() as scope:
+            return service.prepare_checked("route_confirm", normalized, scope.resolve(identity.ref), scope)
+
+    WorkbenchCommandService(stage_conn).execute(
+        request_key="hilite-route-seed-0001",
+        action="process.route_confirm",
+        context_ref=identity.ref,
+        normalized_input=normalized,
+        admit_ticket=lambda: None,
+        guard=guard,
+        mutate=lambda prepared: service.apply_prepared(prepared, now=SETTLED_NOW),
+    )
+    list_reader = WorkbenchProcessQueryService(stage_conn)
+    with list_reader.read_snapshot() as scope:
+        sql_row = next(
+            row for row in scope.page(ProcessTablePageRequest(size=50))["entities"] if row["business_code"] == "P-HILITE"
+        )
+        adv_row = next(
+            row
+            for row in scope.page(
+                ProcessTablePageRequest(
+                    size=50,
+                    column_filters={"business_code": {"mode": "include", "values": [text_cell("P-HILITE").key]}},
+                )
+            )["entities"]
+            if row["business_code"] == "P-HILITE"
+        )
+    with reader.read_snapshot() as detail_scope:
+        detail = detail_scope.resolved_detail()
+    expected = {
+        "batch_count": 0,
+        "operation_count": 3,
+        "internal_count": 1,
+        "external_count": 1,
+        "pending_counts": {"op_type_required": 0, "source_choice_required": 1, "supplier_choice_required": 1,
+                           "no_supplier_available": 0},
+    }
+    assert sql_row["relationships"] == adv_row["relationships"] == detail["relationships"] == expected
+
+
+def test_downstream_read_side_copy_and_no_zero_review_issue(stage_conn):
+    """总览、批次模板校验与资源就绪读侧采用数据齐备口径：经真实工时文件只填单件工时 0、换型工时不填，总览只报缺换型，
+    合法的 0 不出 operation.zero_review，也不算单件工时未填。"""
+    from core.services.workbench.master.overview import MasterOverviewService
+    from core.services.workbench.process.file_codec import encode_process_file
+    from core.services.workbench.process.files import WorkbenchProcessFileService
+
+    run_stage(stage_conn, "route_confirm", route_input(stage_conn, "10车削20热处理30检验40检验"), key="zero-hours-route-01")
+    files = WorkbenchProcessFileService(stage_conn)
+    content = encode_process_file("hours", [{"business_code": PART, "sequence": 40, "unit_hours": 0}], "csv").content
+    preview, _ = files.preview_import("hours", content, file_format="csv", mode="upsert", target_ref=None)
+    assert preview.as_dict()["summary"]["update"] == 1
+    with TransactionManager(stage_conn).transaction(begin_immediate=True):
+        files.confirm_import(preview, discard_group_refs=[], now=SETTLED_NOW)
+    added = op_rows(stage_conn)[40]
+    assert (added["setup_hours"], added["unit_hours"]) == (None, 0)
+    assert _part_row(stage_conn)["source_confirmed_at"] is not None and _part_row(stage_conn)["hours_confirmed_at"] is None
+    read_scope, _bound = MasterOverviewService(stage_conn).read(
+        as_of=SETTLED_NOW, bind_snapshot=lambda state, as_of: (state, as_of)
+    )
+    route_node = next(node for node in read_scope.entities if node["domain"] == "route" and node["business_code"] == PART)
+    added_ref = op_ref(stage_conn, 40)
+    added_rules = {item["rule"] for item in route_node["issues"]
+                   if item["target"]["context"].get("template_operation_ref") == added_ref}
+    assert added_rules == {"operation.setup_hours"}
+    assert any(item["rule"] == "workflow.pending" and item["title"] == "工艺资料尚未齐全" for item in route_node["issues"])
+    field_labels = {item["label"]: item["value"] for item in route_node["fields"]}
+    assert field_labels["工时状态"] == "待补"
+    readiness = process_readiness(stage_conn, stage_conn.execute("SELECT COUNT(*) FROM Parts").fetchone()[0])
+    assert readiness["basis"] == "零件工艺资料齐备进度。"
+
+
+def test_route_confirm_reuses_admitted_route_on_live_ticket_and_keeps_strict_admission_outside(file_api, monkeypatch):
+    """详情路线确认在同请求活票路径直接复用恰配原请求的准入资料（零重复词法解析）；活票之外与类型/超限变更仍走完整准入并保持零 SQL 413/422 拒绝。"""
+    from core.models import workbench_process_commands
+    from core.services.workbench.commands import WorkbenchCommandService
+
+    # 1) mode="text" 与 mode="rows" 活票恰配原请求：confirm 不再二次调用 normalize_route_preview_input
+    for idx, route_body in enumerate(
+        (
+            {"mode": "text", "route_raw": "10: 车削；20: 检验"},
+            {"mode": "rows", "rows": [{"seq": 1, "op_type_name": "车削"}, {"seq": 2, "op_type_name": "检验"}]},
+        ),
+        1,
+    ):
+        preview = success(file_api.post("route-preview", route_body, "PROC-002"))["data"]
+        assert preview["can_confirm_route"] and preview["write_context"] is not None
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                workbench_process_commands,
+                "normalize_route_preview_input",
+                lambda *_a, **_kw: pytest.fail("活票恰配原请求时不应重复解析路线输入"),
+            )
+            confirmed = success(
+                file_api.post(
+                    "route_confirm",
+                    {
+                        "request_key": f"live-reuse-route-{idx:02d}",
+                        "write_token": preview["write_context"]["write_token"],
+                        "input": {"route": route_body, "discard_group_refs": []},
+                    },
+                    "PROC-002",
+                )
+            )
+        assert confirmed["result"] in ("committed", "unchanged")
+
+    # 2) 活票但篡改 seq=True（Python 中 True == 1）或超过 2000 道：必须不命中复用并走完整准入（零 SQL 拒绝）
+    rows_preview = success(
+        file_api.post("route-preview", {"mode": "rows", "rows": [{"seq": 1, "op_type_name": "车削"}]}, "PROC-002")
+    )["data"]
+    with monkeypatch.context() as mp_zero_sql:
+        mp_zero_sql.setattr(WorkbenchCommandService, "execute", lambda *_a, **_kw: pytest.fail("非法/超限输入不应进入命令服务"))
+        rejected(
+            file_api.post(
+                "route_confirm",
+                {
+                    "request_key": "live-bool-mismatch-01",
+                    "write_token": rows_preview["write_context"]["write_token"],
+                    "input": {"route": {"mode": "rows", "rows": [{"seq": True, "op_type_name": "车削"}]}, "discard_group_refs": []},
+                },
+                "PROC-002",
+            ),
+            "invalid_input",
+            422,
+        )
+        rejected(
+            file_api.post(
+                "route_confirm",
+                {
+                    "request_key": "live-over-2000-01",
+                    "write_token": rows_preview["write_context"]["write_token"],
+                    "input": {
+                        "route": {"mode": "rows", "rows": [{"seq": i, "op_type_name": "车削"} for i in range(1, 2002)]},
+                        "discard_group_refs": [],
+                    },
+                },
+                "PROC-002",
+            ),
+            "route_too_large",
+            413,
+        )

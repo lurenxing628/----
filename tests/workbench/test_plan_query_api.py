@@ -3,7 +3,6 @@
 from contextlib import nullcontext
 from datetime import datetime
 
-from core.services.workbench.plan import occupancy
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.plan_read_support import (  # noqa: F401
     NIGHT_END,
@@ -59,8 +58,8 @@ def test_occupancy_leads_with_the_calendar_limit_it_could_not_read_under(plan_ap
     assert [item["code"] for item in capacity["occupancy"]["issues"]] == occupancy_codes
 
 
-def test_seed_over_report_limit_explains_unread_segments_in_capacity_and_baseline(candidate_case, monkeypatch):
-    """真实采纳与报工链上现场报工超过读取上限时，日历负荷与原安排对照都明确返回 execution_report_limit 说明原因。"""
+def test_frozen_seed_segments_serve_capacity_and_baseline_without_live_reports(candidate_case):
+    """版本读取（工作区、日历负荷、原安排对照）统一读版本冻结分段，不查活表报工、不受报工条数上限限制。"""
     case = candidate_case
     add_pair(case, "M2", "O2")
     case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
@@ -103,24 +102,15 @@ def test_seed_over_report_limit_explains_unread_segments_in_capacity_and_baselin
     path = "/" + latest["plan_ref"]
     seed_op_ref = operation_ref(case, case.op_id)
     ok_ws = api.read(path + "/workspace")
-    ok_baseline = api.read(path + "/baseline", snapshot_ref=ok_ws["meta"]["snapshot_ref"])["data"]
+    token = ok_ws["meta"]["snapshot_ref"]
+    ok_cap = api.read(path + "/capacity", snapshot_ref=token)["data"]
+    assert ok_cap["calendar"]["issues"] == []
+    assert ok_cap["occupancy"]["state"] == "available"
+    ok_baseline = api.read(path + "/baseline", snapshot_ref=token)["data"]
     ok_pair = next(item for item in ok_baseline["items"] if item["operation_ref"] == seed_op_ref)
+    ws_task = next(item for item in ok_ws["data"]["tasks"] if item["operation_ref"] == seed_op_ref)
     assert len(ok_pair["before"]["occupied_segments"]) == 2
-
-    monkeypatch.setattr(occupancy, "MAX_WINDOW_REPORTS", 1)
-    from web.read_cache import get_read_cache
-
-    get_read_cache(api.app).clear()
-    limited_ws = api.read(path + "/workspace")
-    limited_token = limited_ws["meta"]["snapshot_ref"]
-    capacity = api.read(path + "/capacity", snapshot_ref=limited_token)["data"]
-    assert [item["code"] for item in capacity["calendar"]["issues"]] == ["execution_report_limit"]
-    assert capacity["occupancy"]["state"] == "unavailable" and capacity["occupancy"]["resources"] == []
-    assert [item["code"] for item in capacity["occupancy"]["issues"]] == ["execution_report_limit"]
-    baseline = api.read(path + "/baseline", snapshot_ref=limited_token)["data"]
-    # 原安排对照改为各自读取两版冻结的 gantt_graph 实占段，不依赖实时报工台账上限。
-    limited_pair = next(item for item in baseline["items"] if item["operation_ref"] == seed_op_ref)
-    assert len(limited_pair["before"]["occupied_segments"]) == 2
+    assert ws_task["occupied_segments"] == ok_pair["before"]["occupied_segments"]
 
 
 def test_workspace_snapshot_binds_plan_range_and_related_resource_facts(plan_api):
@@ -142,9 +132,8 @@ def _adopt(adopter, candidate_ref, key):
     return adopter.adopt(candidate_ref, preview["write_context"]["write_token"], key, INTENT)["data"]["official_plan"]
 
 
-def test_task_pages_share_the_first_screens_whole_range_execution_seed_read(candidate_case, monkeypatch):
-    """续页与首屏按整个范围读一次、准入一次执行种子分段：同一快照下同一任务的实占段与首屏一致；整个范围的报工
-    超出读取上限时首屏回退为空实占段，单看某一页的报工虽没超，续页也一同回退。"""
+def test_task_pages_share_the_first_screens_frozen_occupancy_segments(candidate_case):
+    """续页与首屏消费同一份版本冻结分段：同一快照下同一任务的实占段与首屏完全一致。"""
     case = candidate_case
     add_pair(case, "M2", "O2")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
@@ -175,29 +164,16 @@ def test_task_pages_share_the_first_screens_whole_range_execution_seed_read(cand
     api = make_api(case.path)
     path = "/" + v2["plan_ref"]
 
-    def first_screen_and_pages():
-        first = api.read(path + "/workspace")
-        token, count = first["meta"]["snapshot_ref"], first["data"]["task_count"]
-        assert first["data"]["tasks_complete"] is True and count == len(first["data"]["tasks"]) == 4
-        pages = [api.read(path + "/tasks", snapshot_ref=token, page=page, size=1)["data"]["tasks"]
-                 for page in range(1, count + 1)]
-        # 每页只有一道工序：同一快照下续页逐道接上的任务与首屏完全一致，实占段也一样。
-        assert [task for tasks in pages for task in tasks] == first["data"]["tasks"]
-        return first["data"]
-
-    complete = first_screen_and_pages()
-    segments = {task["operation_ref"]: len(task["occupied_segments"]) for task in complete["tasks"]
+    first = api.read(path + "/workspace")
+    token, count = first["meta"]["snapshot_ref"], first["data"]["task_count"]
+    assert first["data"]["tasks_complete"] is True and count == len(first["data"]["tasks"]) == 4
+    pages = [api.read(path + "/tasks", snapshot_ref=token, page=page, size=1)["data"]["tasks"]
+             for page in range(1, count + 1)]
+    # 每页只有一道工序：同一快照下续页逐道接上的任务与首屏完全一致，实占段也一样。
+    assert [task for tasks in pages for task in tasks] == first["data"]["tasks"]
+    segments = {task["operation_ref"]: len(task["occupied_segments"]) for task in first["data"]["tasks"]
                 if task["occupied_segments"]}
     assert segments == {operation_ref(case, case.op_id): 2, operation_ref(case, op_b2_1): 1}
-
-    monkeypatch.setattr(occupancy, "MAX_WINDOW_REPORTS", 2)
-    from web.read_cache import get_read_cache
-
-    get_read_cache(api.app).clear()
-    limited = first_screen_and_pages()
-    occupancy_issues = [item["code"] for item in limited["projections"]["occupancy"]["issues"]]
-    assert limited["projections"]["occupancy"]["state"] == "unavailable" and occupancy_issues == ["execution_report_limit"]
-    assert limited["tasks"] == [dict(task, occupied_segments=[]) for task in complete["tasks"]]
 
 
 def test_occupancy_resource_task_refs_order_by_earliest_clipped_fragment_on_that_resource(candidate_case):
@@ -280,19 +256,18 @@ def test_tasks_page_uses_narrow_window_scan_and_limits_wide_join_to_current_page
             if "SELECT S.ID, S.OPERATION_REF, S.SOURCE, S.BASIS_KIND, S.START_US, S.END_US FROM SCHEDULE S" in sql
             and "LEFT JOIN" not in sql
         ]
-        wide_joins = [sql for sql in sql_page if "FROM SCHEDULE S" in sql and "LEFT JOIN MACHINES" in sql]
+        wide_reads = [sql for sql in sql_page if "FROM SCHEDULE S" in sql and "S.MACHINE_LABEL" in sql]
         assert len(narrow_scans) == 1
-        assert len(wide_joins) == 1
-        assert "(S.START_US, S.ID) >= (" in wide_joins[0]
-        assert "LIMIT 1" in wide_joins[0] and "OFFSET" not in wide_joins[0]
+        assert len(wide_reads) == 1
+        assert "LEFT JOIN MACHINES" not in wide_reads[0] and "LEFT JOIN OPERATORS" not in wide_reads[0]
+        assert "(S.START_US, S.ID) >= (" in wide_reads[0]
+        assert "LIMIT 1" in wide_reads[0] and "OFFSET" not in wide_reads[0]
 
     with plan_api.db() as conn:
         plan_rows = [
             row[3]
             for row in conn.execute(
                 "EXPLAIN QUERY PLAN SELECT s.id FROM Schedule s "
-                "LEFT JOIN Machines m ON m.machine_id = s.machine_id "
-                "LEFT JOIN Operators op ON op.operator_id = s.operator_id "
                 "WHERE s.version = ? AND (s.start_us, s.id) >= (?, ?) "
                 "ORDER BY s.start_us ASC, s.id ASC LIMIT ?",
                 (3, 0, 1, 1),
@@ -304,12 +279,12 @@ def test_tasks_page_uses_narrow_window_scan_and_limits_wide_join_to_current_page
     plan_api.statements.clear()
     assert_error(plan_api.get("/" + ref + "/tasks", snapshot_ref=token, page=99, size=1), "invalid_input", status=400)
     sql_oob = [" ".join(sql.split()).upper() for sql in plan_api.statements]
-    assert not any("FROM SCHEDULE S" in sql and "LEFT JOIN MACHINES" in sql for sql in sql_oob)
+    assert not any("FROM SCHEDULE S" in sql and "S.MACHINE_LABEL" in sql for sql in sql_oob)
 
 
-def test_plan_export_expands_multi_segment_execution_seeds_and_rejects_unreadable_seeds(candidate_case, monkeypatch):
-    """MAJOR 6: 正式计划范围导出（CSV/XLSX）将跨设备多段执行种子按实占段逐段展开并输出真实资源与起止，
-    响应头行数等于实际导出行数；当种子报工超上限时明确拒绝（plan_unavailable），不静默回退单资源包络。"""
+def test_plan_export_expands_multi_segment_execution_seeds(candidate_case):
+    """MAJOR 6: 正式计划范围导出（CSV/XLSX）将跨设备多段执行种子按版本冻结实占段逐段展开并输出真实资源与起止，
+    响应头行数等于实际导出行数。"""
     import csv
     from io import BytesIO, StringIO
 
@@ -369,7 +344,7 @@ def test_plan_export_expands_multi_segment_execution_seeds_and_rejects_unreadabl
     seed_csv = [row for row in csv_rows if row["任务编号"] == "'" + seed_task_ref]
     res_labels = {item["ref"]: item["label"] for item in ws["data"]["resources"]}
     assert [
-        (row["设备编号"], row["设备名称"], row["人员编号"], row["人员名称"], row["外协商编号"], row["安排开始"], row["安排结束"])
+        (row["设备编号"], row["设备名称"], row["人员编号"], row["人员名称"], row["外协供应商编号"], row["安排开始"], row["安排结束"])
         for row in seed_csv
     ] == [
         ("'M1", "'" + res_labels[m1], "'O1", "'" + res_labels[o1], "'\\N", "'" + DAY + " 08:00:00", "'" + DAY + " 09:00:00"),
@@ -396,7 +371,7 @@ def test_plan_export_expands_multi_segment_execution_seeds_and_rejects_unreadabl
     seed_xlsx = [r for r in rows_xlsx[1:] if r[idx["任务编号"]] == seed_task_ref]
     assert len(rows_xlsx) - 1 == 3
     assert [
-        (r[idx["设备编号"]], r[idx["设备名称"]], r[idx["人员编号"]], r[idx["人员名称"]], r[idx["外协商编号"]], r[idx["安排开始"]], r[idx["安排结束"]])
+        (r[idx["设备编号"]], r[idx["设备名称"]], r[idx["人员编号"]], r[idx["人员名称"]], r[idx["外协供应商编号"]], r[idx["安排开始"]], r[idx["安排结束"]])
         for r in seed_xlsx
     ] == [
         ("M1", res_labels[m1], "O1", res_labels[o1], "\\N", DAY + " 08:00:00", DAY + " 09:00:00"),
@@ -409,7 +384,23 @@ def test_plan_export_expands_multi_segment_execution_seeds_and_rejects_unreadabl
         for row in cells_xlsx[1:]
     ) == sorted((ref, "n", sequence[ref], "s", str(v2["version"]), "s") for ref in (seed_task_ref, *sequence))
 
-    # 种子报工超出上限时明确拒绝残缺导出（plan_unavailable），不静默回退表头单资源。
-    monkeypatch.setattr(occupancy, "MAX_WINDOW_REPORTS", 1)
-    rejected = api.get(path + "/export", format="csv", snapshot_ref=token)
-    assert_error(rejected, "plan_unavailable", status=409)
+
+def test_plan_task_dto_exposes_frozen_operation_source(plan_api):
+    """正式计划工作区与续页任务 DTO 必须交出冻结的 s.source（internal/external），供前端严格区分外协人机「不适用」。"""
+    from tests.workbench.plan_read_support import add_tasks
+
+    with plan_api.db() as conn:
+        add_tasks(conn, 1, start="2026-09-10T10:00:00", end="2026-09-11T10:00:00")
+        ext_id = conn.execute("SELECT MAX(id) FROM Schedule").fetchone()[0]
+        conn.execute(
+            "UPDATE Schedule SET source='external', machine_id=NULL, machine_ref=NULL, machine_label=NULL, "
+            "operator_id=NULL, operator_ref=NULL, operator_label=NULL WHERE id=?",
+            (ext_id,),
+        )
+        conn.commit()
+    ref = plan_api.ref()
+    ws = plan_api.read("/" + ref + "/workspace")
+    sources = [task["source"] for task in ws["data"]["tasks"]]
+    assert sources == ["internal", "external"]
+    page = plan_api.read("/" + ref + "/tasks", snapshot_ref=ws["meta"]["snapshot_ref"], page=1, size=10)
+    assert [task["source"] for task in page["data"]["tasks"]] == ["internal", "external"]

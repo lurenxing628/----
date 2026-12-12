@@ -85,7 +85,6 @@
             "effective_processing_hours": null,
             "elapsed_hours": 0.5,
             "end": "2026-10-13T13:45:00",
-            "locked": false,
             "machine": {
               "label": "准备验收分件设备",
               "ref": "9b88e5dc2af0c4aaf4b13b4c3a9dc7dc8b31a419c65b6458"
@@ -101,6 +100,7 @@
               "label": "准备验收人员 2",
               "ref": "ddbae7d0ff5dd18ad1d7b095fb153df0bea5963689fe945e"
             },
+            "retention_reason": "none",
             "row_ref": "d59f08ac2ea6b538fd39d5f4a587d1394fe66c1ad2920166",
             "source": "internal",
             "start": "2026-10-13T13:15:00",
@@ -269,7 +269,7 @@
         "range_end": "2026-10-17T00:00:00",
         "range_start": "2026-10-13T00:00:00",
         "time_basis": "factory_local",
-        "unknown_or_zero_interval_policy": "included_without_time_interval",
+        "unknown_or_zero_interval_policy": "arranged_side_decides_point_at_instant",
         "unplanned_policy": "included_without_time_interval"
       }
     },
@@ -401,7 +401,6 @@
           "target_basis": "batch",
           "target_quantity": 1
         },
-        "locked": false,
         "machine": {
           "label": "准备验收分件设备",
           "ref": "9b88e5dc2af0c4aaf4b13b4c3a9dc7dc8b31a419c65b6458"
@@ -455,6 +454,7 @@
         "process_type_label": "准备验收车削",
         "process_type_ref": "74cebfdd4680b2c37a72d5521967e160a42d0092f7524542",
         "quantity": 1,
+        "retention_reason": "none",
         "row_ref": "d59f08ac2ea6b538fd39d5f4a587d1394fe66c1ad2920166",
         "sequence": 1,
         "source": "internal",

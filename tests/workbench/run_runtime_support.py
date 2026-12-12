@@ -115,11 +115,13 @@ def paused_compute(monkeypatch):
     calls = []
     original = run_worker.compute_candidate_run
 
-    def compute(conn, settings, projections, *, capture, dispositions):
+    def compute(settings, projections, *, capture, dispositions, evaluated_at):
         calls.append(threading.get_ident())
         entered.set()
         assert release.wait(timeout=20), "test did not release compute"
-        return original(conn, settings, projections, capture=capture, dispositions=dispositions)
+        return original(
+            settings, projections, capture=capture, dispositions=dispositions, evaluated_at=evaluated_at
+        )
 
     monkeypatch.setattr(run_worker, "compute_candidate_run", compute)
     try:

@@ -48,11 +48,10 @@ class FileAPI(StageAPI):
     def preview_rows(self, kind, rows, fmt="csv", target=None):
         return success(self.upload(kind, encode_process_file(kind, rows, fmt).content, fmt, target))
 
-    def file_body(self, preview, *, groups=None, zero=False):
+    def file_body(self, preview, *, groups=None):
         data = preview["data"]
         return {"request_key": "file-api-" + uuid.uuid4().hex, "write_token": data["write_context"]["write_token"],
-                "input": {"preview_ref": data["preview_ref"], "discard_group_refs": groups or [],
-                          "confirm_zero_unit_hours": zero}}
+                "input": {"preview_ref": data["preview_ref"], "discard_group_refs": groups or []}}
 
     def file_intent(self, kind):
         if kind == "hours":

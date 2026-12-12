@@ -4,6 +4,8 @@ import csv
 import io
 import json
 import re
+from contextlib import nullcontext
+from datetime import datetime
 
 import pytest
 from openpyxl import load_workbook
@@ -15,13 +17,17 @@ from core.models.workbench_terms import (
     SEARCH_STAGE_LABELS,
 )
 from core.services.scheduler.run.optimizer.shared_process import UNIFIED_PROCESS_VERSION
+from core.services.workbench.facts.decision_selection_explanation import objective_winner_reason_text
 from core.services.workbench.run import decision_process, decision_process_export
 from core.services.workbench.run.decision_process_export import UNIFIED_PROCESS_CSV_HEADERS
+from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.decision_export_oracle_support import (
     check_process_export_sheet,
     collect_process_export_sources,
     process_export_expected,
 )
+from tests.workbench.run_candidate_adoption_support import INTENT
+from tests.workbench.run_candidate_adoption_support import service as adoption_service
 from tests.workbench.run_candidate_support import BASE, api, compute, retained
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.test_run_decision_api import decision_summary
@@ -54,9 +60,9 @@ def process_download(client, run_ref, query, token, *, fmt, section="process"):
             assert all(book.sheetnames.count(title) == 1 for title in PROCESS_SHEETS)
             rows = []
             for title in PROCESS_SHEETS:
-                cells = iter(book[title].iter_rows())
-                headers = [cell.value for cell in next(cells)]
-                for cells_row in cells:
+                sheet = book[title]
+                headers = [cell.value for cell in next(sheet.iter_rows(max_row=1))]
+                for cells_row in sheet.iter_rows(min_row=2, max_col=len(headers)):
                     for cell in cells_row:
                         # 是否格写“是 / 否”文本，过程各表不留原生布尔格。
                         assert type(cell.value) is not bool, (title, cell.value)
@@ -190,6 +196,9 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
             expected_objective_actions = [action for action in raw["actions"] if action["search_objective"] == objective]
             assert "actions" not in current and current["budget"]["objectives"][objective]["action_count"] == len(expected_objective_actions)
             assert current["progress"]["sampling"] == raw["targets"][objective]["sampling"]
+            assert current["progress"]["winner_reason_code"] is None
+            assert current["progress"]["winner_reason_text"] is None
+            assert "final" in current["progress"]["points"][-1]["flags"]
             assert 1 <= len(current["progress"]["points"]) <= 200
             for point, saved in zip(current["progress"]["points"], raw["targets"][objective]["points"]):
                 assert all(point[key] == value for key, value in saved.items())
@@ -273,6 +282,8 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
             assert len(budgets) == 1 and budgets[0]["优化方向"] == "min_tardiness"
             exported_value(budgets[0], "首次真实评分改善（毫秒）", progress["summary"]["first_improvement_elapsed_ms"], fmt)
             exported_value(budgets[0], "最后真实评分改善（毫秒）", progress["summary"]["last_improvement_elapsed_ms"], fmt)
+            exported_value(budgets[0], "方向无赢家原因码", None, fmt)
+            exported_value(budgets[0], "方向无赢家原因", None, fmt)
             points = [row for row in rows if row["record_kind"] == "progress_point"]
             assert len(points) == len(expected_points)
             for row, point in zip(points, expected_points):
@@ -308,6 +319,8 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
                 target = raw["targets"][row["优化方向"]]
                 exported_value(row, "首次真实评分改善（毫秒）", target["first_improvement_elapsed_ms"], "xlsx")
                 exported_value(row, "最后真实评分改善（毫秒）", target["last_improvement_elapsed_ms"], "xlsx")
+                exported_value(row, "方向无赢家原因码", None, "xlsx")
+                exported_value(row, "方向无赢家原因", None, "xlsx")
         assert sum(row["record_kind"] == "search_action" for row in all_rows) == len(raw["actions"])
         check_scope_exports(all_rows, raw["scopes"], "xlsx")
         sources = collect_process_export_sources(client, run_ref, query, overview, scope_members=raw["scopes"])
@@ -333,3 +346,104 @@ def test_real_shared_process_queries_and_exports_preserve_one_snapshot(candidate
         finally:
             book.close()
         assert decision_summary(client, run_ref, **query)["data"]["selection_basis"] == overview["data"]["selection_basis"]
+
+
+def test_strategy_cards_incomparable_winner_reason_aligns_across_process_api_csv_and_xlsx(candidate_case):
+    """A9：三卡部分解不可比时，过程 API、单方向 CSV/XLSX 与整册八表导出均输出精确无赢家原因码与中文文案，且无伪 final。"""
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET quantity=4, due_date='2026-09-09', priority='normal' WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET setup_hours=0, unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    _, v1_refs = compute(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-09"))
+    adopter = adoption_service(case.conn)
+    checked = adopter.preview(v1_refs[0])
+    assert checked["validation"]["can_adopt"] is True
+    assert adopter.adopt(v1_refs[0], checked["write_context"]["write_token"], "a9-process-adopt-v1", INTENT)["result"] == "committed"
+
+    case.batch("R1", quantity=8, due_date="2026-09-09", priority="critical")
+    case.operation("R1", setup_hours=0, unit_hours=1.0)
+    case.conn.commit()
+    accepted = case.accept(key="a9-process-run-v2-key", settings=case.settings("R1", start_date="2026-09-09", end_date="2026-09-09"))
+    executed = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert executed is not None
+    run_ref, refs = executed["run_ref"], [row["candidate_ref"] for row in executed["candidates"]]
+    raw = json.loads(case.conn.execute(
+        "SELECT process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (run_ref,)
+    ).fetchone()[0])
+    expected_code = "partial_scopes_incomparable"
+    expected_text = objective_winner_reason_text(expected_code)
+    client, _ = api(case)
+    query = {"selected_candidate_ref": refs[0], "reference_candidate_ref": refs[-1]}
+    with retained(case.conn):
+        overview = decision_summary(client, run_ref, **query)
+        basis = overview["data"]["selection_basis"]
+        assert basis["objective_winner_reasons"] == {obj: expected_code for obj in raw["target_objectives"]}
+        for objective in raw["target_objectives"]:
+            resp = detail(client, run_ref, "process", **dict(query, objective=objective, record_kind="progress", size=50))
+            progress = resp["data"]["progress"]
+            assert progress["winner_reason_code"] == expected_code
+            assert progress["winner_reason_text"] == expected_text
+            assert all("final" not in pt["flags"] for pt in progress["points"])
+            token = resp["meta"]["snapshot_ref"]
+            for fmt in ("csv", "xlsx"):
+                rows = process_download(
+                    client, run_ref, dict(query, objective=objective, record_kind="progress"), token, fmt=fmt
+                )
+                budget, = [r for r in rows if r["record_kind"] == "objective_budget"]
+                exported_value(budget, "方向无赢家原因码", expected_code, fmt)
+                exported_value(budget, "方向无赢家原因", expected_text, fmt)
+        sources = collect_process_export_sources(client, run_ref, query, overview, scope_members=raw["scopes"])
+        expected_export = process_export_expected(overview, sources)
+        assert [(r["优化方向"], r["方向无赢家原因码"], r["方向无赢家原因"]) for r in expected_export["目标预算"]] == [
+            (obj, expected_code, expected_text) for obj in raw["target_objectives"]
+        ]
+        response = client.get(BASE + "/runs/" + run_ref + "/decision/export", query_string={
+            **query, "snapshot_ref": overview["meta"]["snapshot_ref"], "section": "all", "format": "xlsx"})
+        assert response.status_code == 200, response.get_json()
+        book = load_workbook(io.BytesIO(response.data), read_only=True, data_only=False)
+        try:
+            for title, rows in expected_export.items():
+                check_process_export_sheet(book[title], rows, title)
+        finally:
+            book.close()
+
+
+def test_known_wrong_scope_continuations_stop_after_the_run_lookup(candidate_case):
+    """A7：真实过程票换目标、资源票换压力筛选、逐日票换粒度，或明细票读总览、摘要、联合工作区与总览导出，
+    只点查一次作业即 409，不读决策头、成员、候选摘要和过程；同票翻页照常复用，作业不存在仍先报 404。"""
+    case = candidate_case
+    case.config(algo_mode="improve", dispatch_mode="sgs", dispatch_rule="slack", time_budget_seconds=1, objective="min_overdue")
+    run_ref, refs = compute(case)
+    client, statements = api(case)
+    query = {"selected_candidate_ref": refs[-1], "reference_candidate_ref": refs[0]}
+    path = BASE + "/runs/" + run_ref + "/decision"
+    with retained(case.conn):
+        process = detail(client, run_ref, "process", **dict(query, objective="min_tardiness"))
+        resources = detail(client, run_ref, "resources", **query)
+        resource_ref = resources["data"]["items"][0]["resource_ref"]
+        days = detail(client, run_ref, "resource-days", **dict(query, resource_ref=resource_ref))
+        process_token, resource_token = process["meta"]["snapshot_ref"], resources["meta"]["snapshot_ref"]
+        for section, params, issued in (("process", dict(query, objective="min_tardiness", page=2), process),
+                                        ("resources", dict(query, size=50), resources),
+                                        ("resource-days", dict(query, resource_ref=resource_ref, page=2), days)):
+            reused = detail(client, run_ref, section, **dict(params, snapshot_ref=issued["meta"]["snapshot_ref"]))
+            assert all(reused["meta"][key] == issued["meta"][key] for key in ("snapshot_ref", "as_of"))
+        changed_process = dict(query, objective="min_overdue", snapshot_ref=process_token)
+        stale = [("/process", changed_process),
+                 ("/resources", dict(query, pressure_filter="high_pressure", snapshot_ref=resource_token)),
+                 ("/resource-days", dict(query, resource_ref=resource_ref, grain="week", snapshot_ref=days["meta"]["snapshot_ref"]))]
+        stale += [("/export", dict(changed_process, section=section, format=fmt, filter_section="process"))
+                  for section, fmt in (("process", "csv"), ("process", "xlsx"), ("all", "xlsx"))]
+        for token in (process_token, resource_token):
+            stale += [(leaf, dict(query, snapshot_ref=token)) for leaf in ("", "/summary", "/resource-workspace")]
+            stale += [("/export", dict(query, snapshot_ref=token, section=section, format=fmt))
+                      for section, fmt in (("overview", "csv"), ("all", "xlsx"))]
+        for leaf, params in stale:
+            statements.clear()
+            response = client.get(path + leaf, query_string=params)
+            assert response.status_code == 409 and response.get_json()["error"]["code"] == "snapshot_stale", (leaf, params)
+            reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+            assert len(reads) == 1 and "FROM WORKBENCHRUNJOBS WHERE RUN_REF=" in " ".join(reads[0].upper().split()), (leaf, reads)
+        missing = BASE + "/runs/" + "e" * 48 + "/decision"
+        for leaf, params in (("/process", changed_process), ("/export", dict(query, snapshot_ref=resource_token, format="csv"))):
+            expect_error(client, missing + leaf, params, 404, "entity_not_found")

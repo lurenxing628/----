@@ -13,9 +13,10 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_REPORTS
 from core.models.workbench_process_route import admit_route_text
 from core.services.workbench.plan import queries
+from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests._support.gantt_current_js import run_current_js
 from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
-from tests.workbench.field_workspace_support import FieldAPI, _ledger_fixture  # noqa: F401
+from tests.workbench.field_workspace_support import FieldAPI, _ledger_fixture, success  # noqa: F401
 from tests.workbench.plan_catalog_support import update_schedule_rows
 from tests.workbench.point_downstream_support import ACTUAL, FIELD, app_for, read_body
 
@@ -40,6 +41,18 @@ def _three_tasks(case, *, record_source=False):
     case.conn.commit()
     case.path = case.conn.execute('PRAGMA database_list').fetchone()[2]
     return case.plan_ref(2), [case.task(2, op_id) for op_id in (case.op_id, second, third)]
+
+
+def _no_gantt_graph_read(message):
+    """在历史文档的唯一读取入口上拦下整份工序图的读取，其余文档列照常读。"""
+    read_document = SchedulePlanQueryRepository.get_history_document_column
+
+    def guarded(repo, version, column):
+        if column == "gantt_graph_json":
+            pytest.fail(message)
+        return read_document(repo, version, column)
+
+    return guarded
 
 
 def _unrelated_too_large(*args, **kwargs):
@@ -73,26 +86,42 @@ def test_unrelated_plan_projection_cannot_block_execution_cohort(ledger_case, mo
     assert row['execution']['reports'][0]['revision_count'] == item['execution']['reports'][0]['revision_count'] == 1
     detail = read_body(client, FIELD + '/tasks/' + refs[0], **scope, snapshot_ref=field['meta']['snapshot_ref'])
 
+    detail_only_report_keys = (
+        'write_context',
+        'correction_history',
+        'recorded_plan_relation',
+        'actual_machine_business_code',
+        'actual_operator_business_code',
+        'actual_machine_recordable_now',
+        'actual_operator_recordable_now',
+    )
+
     def listed_facts(task):
         execution = {key: value for key, value in task['execution'].items() if key not in ('write_context', 'voided_reports')}
         execution['reports'] = [
-            {key: value for key, value in report.items()
-             if key not in ('write_context', 'correction_history', 'recorded_plan_relation')}
+            {key: value for key, value in report.items() if key not in detail_only_report_keys}
             for report in execution['reports']
         ]
         return {**task, 'execution': execution}
 
     # Neither the list nor the actual Gantt carries write contexts, correction history, voided reports or
-    # detail-only recorded_plan_relation; recording reads the detail for them, and the detail projects the same facts.
+    # detail-only recorded_plan_relation / actual_*_business_code / actual_*_recordable_now; recording reads the detail for them, and the detail projects the same facts.
+    assert not {'planned_machine_recordable_now', 'planned_operator_recordable_now'} & set(item['task'])
     for execution in (row['execution'], item['execution']):
         assert not {'write_context', 'voided_reports'} & set(execution)
         assert all(
-            not {'write_context', 'correction_history', 'recorded_plan_relation'} & set(report)
+            not set(detail_only_report_keys) & set(report)
             for report in execution['reports']
         )
+    assert detail['data']['task']['planned_machine_recordable_now'] is True
+    assert detail['data']['task']['planned_operator_recordable_now'] is True
     assert detail['data']['task']['execution']['write_context']['write_token'] is not None
     assert len(detail['data']['task']['execution']['reports'][0]['correction_history']) == 1
     assert detail['data']['task']['execution']['reports'][0]['recorded_plan_relation'] == 'current'
+    assert detail['data']['task']['execution']['reports'][0]['actual_machine_business_code'] == 'M1'
+    assert detail['data']['task']['execution']['reports'][0]['actual_operator_business_code'] == 'O1'
+    assert detail['data']['task']['execution']['reports'][0]['actual_machine_recordable_now'] is True
+    assert detail['data']['task']['execution']['reports'][0]['actual_operator_recordable_now'] is True
     assert listed_facts(detail['data']['task']) == listed_facts(row)
     # 现场实际甘特不投影班表：页面不读它，响应里也没有。
     assert 'calendar' not in actual['data']
@@ -216,9 +245,14 @@ def test_actual_group_hours_match_backend_exact_totals(ledger_case):
     reports = [(refs[0], 0.1, 'M1', 'O1'), (refs[0], 0.2, 'M1', 'O2'), (refs[0], 0, 'M2', 'O1'),
                (refs[0], None, 'M2', 'O2'), (refs[1], 1.25, 'M1', 'O1'),
                (refs[1], 2, 'M1', 'O2'), (refs[2], 0.375, 'M2', 'O1'), (refs[2], 1.75, 'M2', 'O2')]
+    # One operation's reports may not overlap, so each task's reports take consecutive two-hour slots.
+    slots = {}
     for task_ref, hours, machine, operator in reports:
         task = next(row for row in api.read(plan_ref=plan_ref)['data']['tasks'] if row['task_ref'] == task_ref)
-        api.create(case.values(1, effective_processing_hours=hours, actual_machine_ref=case.ref('machine', machine),
+        slot = slots[task_ref] = slots.get(task_ref, -1) + 1
+        start = datetime(2026, 9, 9, 8) + timedelta(hours=2 * slot)
+        api.create(case.values(1, actual_start=start.isoformat(), actual_end=(start + timedelta(hours=2)).isoformat(),
+                               effective_processing_hours=hours, actual_machine_ref=case.ref('machine', machine),
                                actual_operator_ref=case.ref('operator', operator)), task)
     scope = {'plan_ref': plan_ref}
     payload = read_body(app_for(case).test_client(), ACTUAL, **scope)
@@ -251,7 +285,7 @@ const C = h.module('ActualGanttContract.js'), M = h.module('ActualGanttModel.js'
 const text = amount => amount === null ? null : H.exactHoursText(amount);
 const totals = hours => ({ known: text(hours.known), unknown: hours.unknown });
 const admitted = C.workspace(sourceData.payload, sourceData.query), prepared = M.prepare(admitted.data, admitted.meta.as_of);
-const view = { query: '', late: 'all', onlySelected: false, selected: null }, groups = {};
+const view = { query: '', late: 'all', feedback: 'all', onlySelected: false, selected: null }, groups = {};
 for (const mode of ['machine', 'operator', 'batch']) {
   const grouped = M.groupPrepared(prepared, mode);
   for (const [name, value] of [['all', view], ['selected', { ...view, onlySelected: true, selected: sourceData.selected }]])
@@ -327,14 +361,15 @@ def test_field_scoped_page_write_and_files_keep_same_snapshot(ledger_case, monke
                             (FIELD + '/files/template', {}), (FIELD + '/files/export', {})):
             response = api.client.post(path, json=dict(scope, snapshot_ref=token, **extra))
             assert response.status_code == 409 and response.get_json()['error']['code'] == 'snapshot_stale'
-        stale_preview = api.upload(template_bytes, direct)
-        assert stale_preview.status_code == 409 and stale_preview.get_json()['error']['code'] == 'snapshot_stale'
+    # 导入预检不收页面读票：页面票过期了，同一份模板照常预检（三行都没填，算空白）。
+    assert success(api.upload(template_bytes))['data']['summary'] == {
+        'total': 3, 'blank': 3, 'rejected': 0, 'changed': 0, 'unchanged': 0}
 
 
 def test_field_files_reuse_one_ledger_for_cohort_and_import_preparation(ledger_case, monkeypatch):
     from core.services.workbench.execution.ledger import ExecutionLedgerService
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
-    from tests.workbench.field_workspace_support import BASE, success
+    from tests.workbench.field_workspace_support import BASE
 
     case = ledger_case
     plan_ref, _ = _three_tasks(case)
@@ -373,7 +408,7 @@ def test_field_files_reuse_one_ledger_for_cohort_and_import_preparation(ledger_c
     assert exported.status_code == 200
     assert calls == {"ledgers": 1, "active_reports": 1, "reports": 0, "current_plans": 1}
     calls.update(ledgers=0, active_reports=0, reports=0, current_plans=0)
-    preview = success(api.upload(exported.data, reading))
+    preview = success(api.upload(exported.data))
     assert preview["data"]["can_confirm"] and preview["data"]["summary"]["unchanged"] == 1
     assert calls == {"ledgers": 1, "active_reports": 0, "reports": 1, "current_plans": 1}
     calls.update(ledgers=0, active_reports=0, reports=0, current_plans=0)
@@ -449,19 +484,19 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
     plan_ref, projected, statements = case.plan_ref(2), [], []
     prepared_counts, project_tasks = [], actual_gantt.project_tasks
 
-    def track_project_tasks(ref, rows, resources, seed_segments):
+    def track_project_tasks(ref, rows, seed_segments):
         prepared_counts.append(len(rows))
-        return project_tasks(ref, rows, resources, seed_segments)
+        return project_tasks(ref, rows, seed_segments)
 
     monkeypatch.setattr(actual_gantt, "project_tasks", track_project_tasks)
     original = actual_gantt.ExecutionLedgerService.workspace_window
 
-    def project(ledger, ledger_scope, ref, operation_refs, *, include_history, event_limit):
+    def project(ledger, ledger_scope, operation_refs, *, comparison_task_refs, include_history, event_limit):
         # 实际甘特按有效报工条数把上限交给台账装载阶段。
         assert (event_limit.limit, event_limit.effective_reports) == (MAX_WINDOW_REPORTS, True)
         projected.append(len(operation_refs))
-        return original(ledger, ledger_scope, ref, operation_refs, include_history=include_history,
-                        event_limit=event_limit)
+        return original(ledger, ledger_scope, operation_refs, comparison_task_refs=comparison_task_refs,
+                        include_history=include_history, event_limit=event_limit)
 
     monkeypatch.setattr(actual_gantt.ExecutionLedgerService, 'workspace_window', project)
     app = app_for(case)
@@ -490,12 +525,10 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
             for sql in source_reads
         ) == 1
         if scope.get("plan_finish_date_from"):
-            from core.services.workbench.plan.read_context import PlanReadContext
-
             prepared_counts.clear()
             with monkeypatch.context() as patch:
-                patch.setattr(PlanReadContext, "gantt_graph",
-                              lambda *args, **kwargs: pytest.fail("Export rebuilt the full process graph"))
+                patch.setattr(SchedulePlanQueryRepository, "get_history_document_column",
+                              _no_gantt_graph_read("Export rebuilt the full process graph"))
                 exported = client.post(ACTUAL + "/export", json=dict(plan_ref=plan_ref, format="csv",
                     snapshot_ref=response.get_json()["meta"]["snapshot_ref"], **scope))
             assert exported.status_code == 200, exported.get_json()
@@ -552,12 +585,8 @@ def test_actual_export_skips_graph_and_keeps_workspace_snapshot_and_deviations(l
     client = app_for(case).test_client()
     listed = read_body(client, ACTUAL, plan_ref=plan_ref)
 
-    from core.services.workbench.plan.read_context import PlanReadContext
-
-    def unused_graph(*args, **kwargs):
-        pytest.fail("CSV export rebuilt the full process graph")
-
-    monkeypatch.setattr(PlanReadContext, "gantt_graph", unused_graph)
+    monkeypatch.setattr(SchedulePlanQueryRepository, "get_history_document_column",
+                        _no_gantt_graph_read("CSV export rebuilt the full process graph"))
     response = client.post(ACTUAL + "/export", json={"plan_ref": plan_ref, "format": "csv",
         "snapshot_ref": listed["meta"]["snapshot_ref"]})
     assert response.status_code == 200, response.get_json()
@@ -662,7 +691,6 @@ def test_actual_gantt_rejects_stale_snapshot_before_projection(ledger_case, monk
 
 def test_actual_gantt_report_limit_rejects_while_the_ledger_loads(ledger_case, monkeypatch):
     from core.services.workbench.execution import actual_gantt
-    from core.services.workbench.execution import ledger as ledger_module
     from core.services.workbench.execution.ledger import ExecutionLedgerService
 
     case = ledger_case
@@ -672,7 +700,7 @@ def test_actual_gantt_report_limit_rejects_while_the_ledger_loads(ledger_case, m
     client = app_for(case).test_client()
     assert read_body(client, ACTUAL, plan_ref=plan_ref)['data']['report_count'] == 2
     monkeypatch.setattr(actual_gantt, 'MAX_WINDOW_REPORTS', 1)
-    monkeypatch.setattr(ledger_module, 'project_loaded_operation',
+    monkeypatch.setattr(actual_gantt, 'project_archived_operation',
                         lambda *a, **kw: pytest.fail('over the report limit must be refused before projecting'))
     monkeypatch.setattr(ExecutionLedgerService, 'resources',
                         lambda *a, **kw: pytest.fail('over the report limit must be refused before reading resources'))
@@ -685,3 +713,94 @@ def test_actual_gantt_report_limit_rejects_while_the_ledger_loads(ledger_case, m
     assert error['code'] == 'query_too_large'
     assert error['message'] == ('所选范围超过一次能读的 1 条报工上限，系统没有返回截断后的记录。'
                                 ' 请缩小计划完工日期范围或减少所选批次后重试。')
+
+
+def test_b5r3_actual_gantt_frozen_version_resource_labels_consistent_across_filters_without_graph_decode(
+    ledger_case, monkeypatch
+):
+    """Batch 5 R3 #7 回归：V2 中 B2 排了 M2(Lathe 2)/O2(Worker 2)，发布后活表改名 Updated M2/Updated O2，
+    B1 实际在 M2/O2 报工：全版、筛 B1、筛 O1、筛 O2 与窄日期窗下页面与 CSV 一致取冻结旧名，
+    窄 CSV 导出因 Schedule 行命中零次读取/解码 gantt_graph_json，且补名不扩大成员、行数或窗口。"""
+    case = ledger_case
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Lathe 2')")
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Worker 2')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
+    case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10)")
+    b2_op = case.op("OP-B2", seq=1, batch="B2")
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            },
+            {
+                "op_id": b2_op,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-11T08:00:00",
+                "end_time": "2026-09-11T10:00:00",
+            },
+        ],
+        record_source=True,
+    )
+    case.conn.commit()
+    # 发布 V2 后改活表名称，再由 B1 在 M2/O2 报工。
+    case.conn.execute("UPDATE Machines SET name='Updated M2' WHERE machine_id='M2'")
+    case.conn.execute("UPDATE Operators SET name='Updated O2' WHERE operator_id='O2'")
+    case.conn.commit()
+    case.path = case.conn.execute("PRAGMA database_list").fetchone()[2]
+
+    plan_ref = case.plan_ref(2)
+    b1_task = case.task(2, case.op_id)
+    m2_ref, o1_ref, o2_ref = case.ref("machine", "M2"), case.ref("operator", "O1"), case.ref("operator", "O2")
+    assert (
+        case.command(
+            "create",
+            b1_task,
+            case.values(1, actual_machine_ref=m2_ref, actual_operator_ref=o2_ref),
+        )["result"]
+        == "committed"
+    )
+    client = app_for(case).test_client()
+
+    cases = [
+        ("full", {}, 2),
+        ("batch_b1", {"batch_ids": ["B1"]}, 1),
+        ("operator_o1", {"resource_type": "operator", "resource_ref": o1_ref}, 1),
+        ("operator_o2", {"resource_type": "operator", "resource_ref": o2_ref}, 2),
+        ("narrow_day", {"plan_finish_date_from": "2026-09-09", "plan_finish_date_to": "2026-09-09"}, 1),
+    ]
+    for label, filters, expected_ops in cases:
+        ws = read_body(client, ACTUAL, plan_ref=plan_ref, **filters)
+        assert ws["data"]["task_count"] == expected_ops, label
+        res_labels = {row["ref"]: row["label"] for row in ws["data"]["resources"]}
+        assert res_labels[m2_ref] == "Lathe 2", (label, res_labels)
+        assert res_labels[o2_ref] == "Worker 2", (label, res_labels)
+        if expected_ops == 1:
+            assert [item["task"]["batch_id"] for item in ws["data"]["items"]] == ["B1"], label
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SchedulePlanQueryRepository,
+                "get_history_document_column",
+                _no_gantt_graph_read(f"{label}: narrow CSV export must not decode gantt_graph_json"),
+            )
+            exported = client.post(
+                ACTUAL + "/export",
+                json={"plan_ref": plan_ref, "format": "csv", "snapshot_ref": ws["meta"]["snapshot_ref"], **filters},
+            )
+        assert exported.status_code == 200, (label, exported.get_data(as_text=True))
+        assert int(exported.headers["X-Workbench-Operation-Count"]) == expected_ops, label
+        csv_rows = list(csv.DictReader(StringIO(exported.data.decode("utf-8-sig"))))
+        b1_csv = next(r for r in csv_rows if r["批次"] == "B1")
+        assert b1_csv["实际设备"] == "Lathe 2", (label, b1_csv)
+        assert b1_csv["实际人员"] == "Worker 2", (label, b1_csv)
+        if expected_ops == 1:
+            assert {r["批次"] for r in csv_rows} == {"B1"}, label

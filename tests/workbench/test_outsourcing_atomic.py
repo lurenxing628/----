@@ -191,7 +191,7 @@ def test_http_preview_enforces_its_actual_utf8_envelope_limit(outsourcing_case, 
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts").fetchone()[0] == 0
 
 
-_TIMELINE = "计划回厂和实际回厂不能早于发出时间。"
+_STATE = "确认状态必须是在途或待确认。"
 
 
 @pytest.mark.parametrize(("patch", "paths", "message"), [
@@ -199,13 +199,12 @@ _TIMELINE = "计划回厂和实际回厂不能早于发出时间。"
     ({"reason": ""}, ["reason"], "请填写有效的本次核实或更正原因，不能留空或使用非文字内容。"),
     ({"sent": "2026-09-07 09:00"}, ["sent"], "登记时间格式不对，请按 2026-09-13 08:30:00 这样填写。"),
     ({"planned": "2026-02-30T12:00:00"}, ["planned"], "登记时间不是有效日期。"),
-    ({"confirmedState": "lost"}, ["confirmedState"], "确认状态必须是在途、已回厂或待确认。"),
-    ({"planned": "2026-09-06T12:00:00"}, ["planned"], _TIMELINE),
-    ({"planned": "2026-09-06T12:00:00", "returned": "2026-09-06T10:00:00", "confirmedState": "returned"},
-     ["planned", "returned"], _TIMELINE),
-    ({"sent": "2026-09-11T09:00:00", "planned": "2026-09-12T09:00:00"}, ["sent"], "实际发出和实际回厂不能晚于当前时间。"),
-    ({"confirmedState": "returned"}, ["confirmedState", "returned"], "已回厂状态与实际回厂时间必须同时填写；未回厂时实际回厂必须为空。"),
-], ids=["operator", "reason", "time-shape", "time-day", "state", "planned-early", "both-early", "sent-future", "state-returned"])
+    ({"confirmedState": "lost"}, ["confirmedState"], _STATE),
+    ({"planned": "2026-09-06T12:00:00"}, ["planned"], "计划回厂不能早于实际发出时间。"),
+    ({"sent": "2026-09-11T09:00:00", "planned": "2026-09-12T09:00:00"}, ["sent"], "实际发出和到货时间不能晚于当前时间。"),
+    # 已回厂只由累计到货件数推出，不能直接选。
+    ({"confirmedState": "returned"}, ["confirmedState"], _STATE),
+], ids=["operator", "reason", "time-shape", "time-day", "state", "planned-early", "sent-future", "state-returned"])
 def test_http_preview_and_confirm_point_at_the_receipt_fields(outsourcing_case, monkeypatch, patch, paths, message):
     from tests.workbench.outsourcing_support import ROOT, api
 
@@ -242,11 +241,14 @@ def test_concurrent_new_registration_reports_stale_write_instead_of_constraint_c
         other.close()
 
 
-def test_outsourcing_five_key_source_revisions_enforce_three_way_read_contract(
+def test_outsourcing_lists_bind_five_keys_and_details_add_the_execution_ledger(
     outsourcing_case, monkeypatch
 ):
-    """三向修订契约：无关域写入保持 200 续读一致；5 个真实源表写入返 409 snapshot_stale 且新读事实更新；换查询范围返 409。"""
+    """三向修订契约：列表读五个外协源键，详情与历史另读执行台账；无关域写入保持 200 续读一致；外协源表写入返 409
+    snapshot_stale 且新读事实更新；换查询范围返 409。报工只让详情与历史过期，见
+    ``test_outsourcing_arrival_reports.test_a_report_stales_receipt_detail_and_history_but_not_the_lists``。"""
     from core.services.workbench.facts.source_revisions import (
+        OUTSOURCING_DETAIL_SOURCE_KEYS,
         OUTSOURCING_SOURCE_KEYS,
         read_source_revisions,
     )
@@ -259,6 +261,7 @@ def test_outsourcing_five_key_source_revisions_enforce_three_way_read_contract(
         "parts",
         "suppliers",
     )
+    assert OUTSOURCING_DETAIL_SOURCE_KEYS == OUTSOURCING_SOURCE_KEYS + ("execution_ledger",)
     case = outsourcing_case
     committed = case.confirm(case.preview(case.payload()), key="outsourcing-three-way-seed-001")
     ref = committed["data"]["outsourcing_ref"]

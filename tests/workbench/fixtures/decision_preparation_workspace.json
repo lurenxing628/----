@@ -734,7 +734,6 @@
             "target_basis": "batch",
             "target_quantity": 1
           },
-          "locked": false,
           "machine": {
             "label": "准备验收分件设备",
             "ref": "9b88e5dc2af0c4aaf4b13b4c3a9dc7dc8b31a419c65b6458"
@@ -788,6 +787,7 @@
           "process_type_label": "准备验收车削",
           "process_type_ref": "74cebfdd4680b2c37a72d5521967e160a42d0092f7524542",
           "quantity": 1,
+          "retention_reason": "none",
           "row_ref": "e31ec976b6ef02ab123999b8fddf52cd61264826fc43890d",
           "sequence": 1,
           "source": "internal",

@@ -71,6 +71,7 @@ from tests._support.schedule_decode import (
     NO_END_DATE,
     prepared_metrics,
     required_hours_by_op_id,
+    shared_process_ledger,
     unbounded_search_budget,
 )
 from tests._support.shared_schedule_archive import detached_report
@@ -84,7 +85,7 @@ def test_fixed_decision_features_admit_effective_profiles_once_and_preserve_raw_
     preparation = prepare_native_schedule_inputs(
         {}, scheduler=_scheduler(), operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], resource_pool=DISABLED_RESOURCE_POOL,
-        outside_occupancies=(),
+        historical_occupancies=(),
         graph_ready_context=context)
     metrics = enrich_graph_ready_v2_metrics(
         context["node_metrics_by_op_id"], operations_by_id={op.id: op for op in operations}, batches=batches,
@@ -152,7 +153,7 @@ def test_real_operation_and_qualified_resource_move_preserves_seed_dag_and_downt
     preparation = prepare_native_schedule_inputs(
         downtime, scheduler=_scheduler(), operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[seed],
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=pool, graph_ready_context=context)
     metrics = enrich_graph_ready_v2_metrics(
         context["node_metrics_by_op_id"], operations_by_id={op.id: op for op in operations}, batches=batches,
@@ -172,10 +173,10 @@ def test_real_operation_and_qualified_resource_move_preserves_seed_dag_and_downt
         session = open_shared_search(
             objective_name="min_overdue", scheduler=_scheduler(), operations=decoder_operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(decoder_operations, batches), seed_results=seed_results,
-            outside_occupancies=(),
+            historical_occupancies=(),
             downtime_map=downtime, resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
-            end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0, deadline=10.0,
-            configured_seconds=10).decode_session
+            end_date=NO_END_DATE, readiness_gate_enabled=False,
+            ledger=shared_process_ledger("min_overdue", deadline=10.0)).decode_session
         sessions.append(session)
         return session
 
@@ -373,9 +374,9 @@ def test_repair_positions_and_move_prefixes_preserve_exact_consumption(monkeypat
     session = open_shared_search(
         objective_name="min_overdue", scheduler=_scheduler(), operations=[], batches={}, required_hours_by_op_id={},
         seed_results=[], downtime_map={}, resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=empty_graph, start_dt=START_DT,
-        outside_occupancies=(),
-        end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0, deadline=10.0,
-        configured_seconds=10).decode_session
+        historical_occupancies=(),
+        end_date=NO_END_DATE, readiness_gate_enabled=False,
+        ledger=shared_process_ledger("min_overdue", deadline=10.0)).decode_session
     visit_report = detached_report("min_overdue")
     empty = GraphReadyFeatureViews(successor={}, baseline={})
     visit_pool = EliteRepairPool(
@@ -473,11 +474,11 @@ def test_repair_positions_and_move_prefixes_preserve_exact_consumption(monkeypat
         ("BC", None, None)]
     eval_metrics = compute_metrics(
         results, failure_details=(),
-        seed_occupancies_by_op_id={}, outside_occupancies=(), prepared=evaluation_context,
+        seed_occupancies_by_op_id={}, historical_occupancies=(), prepared=evaluation_context,
     )
     result_facts = neighborhood_move_support.LocalSearchResultFacts(
         results, due_batches=due_batches, finish_by_batch=eval_metrics._finish_by_batch,
-        seed_occupancies_by_op_id={}, outside_occupancies=(),
+        seed_occupancies_by_op_id={}, historical_occupancies=(),
     )
     assert result_facts.finish_by_batch is eval_metrics._finish_by_batch
     changed = neighborhood_moves.changeover_block_move(["BA", "BB", "BC"], result_facts)
@@ -498,7 +499,7 @@ def test_repair_positions_and_move_prefixes_preserve_exact_consumption(monkeypat
         "results": results, "metrics": eval_metrics, "order": ["BC", "BB", "BA"], "resource_pair_rank": {},
     }
     state = LocalSearchState.from_best(best_candidate, due_batches=due_batches, seed_occupancies_by_op_id={},
-                                       outside_occupancies=())
+                                       historical_occupancies=())
     assert state.current_facts is state.best_facts
     assert state.current_facts.results is results
     assert state.current_facts.finish_by_batch is eval_metrics._finish_by_batch
@@ -506,7 +507,7 @@ def test_repair_positions_and_move_prefixes_preserve_exact_consumption(monkeypat
     alt_results = results[:3]
     alt_metrics = compute_metrics(
         alt_results, failure_details=(),
-        seed_occupancies_by_op_id={}, outside_occupancies=(), prepared=evaluation_context,
+        seed_occupancies_by_op_id={}, historical_occupancies=(), prepared=evaluation_context,
     )
     alt_candidate = dict(best_candidate, results=alt_results, metrics=alt_metrics, order=["BA", "BC", "BB"])
     state.accept_current(alt_candidate)
@@ -522,7 +523,7 @@ def test_repair_positions_and_move_prefixes_preserve_exact_consumption(monkeypat
     # A restart reuses archived results with freshly computed metrics; their facts are kept.
     recomputed_metrics = compute_metrics(
         alt_results, failure_details=(),
-        seed_occupancies_by_op_id={}, outside_occupancies=(), prepared=evaluation_context,
+        seed_occupancies_by_op_id={}, historical_occupancies=(), prepared=evaluation_context,
     )
     state.accept_current(dict(alt_candidate, metrics=recomputed_metrics))
     assert state.current_facts is kept_current_facts
@@ -552,7 +553,7 @@ def test_repair_positions_and_move_prefixes_preserve_exact_consumption(monkeypat
     row_other_machine = replace(row_b_touch, machine_id="M2")
 
     def timelines(*rows):
-        return resource_timeline_groups(list(rows), seed_occupancies_by_op_id={}, outside_occupancies=())
+        return resource_timeline_groups(list(rows), seed_occupancies_by_op_id={}, historical_occupancies=())
 
     assert _batch_changeovers(timelines(row_a, row_unknown, row_b), frozenset({"BA", "BU", "BB"})) == {}
     around_point = timelines(row_point, row_b_touch, row_a)
@@ -589,7 +590,7 @@ def test_optimizer_changeover_signals_follow_type_identity_and_skip_point_events
         )
         return LocalSearchResultFacts(
             rows, due_batches=(), finish_by_batch=metrics._finish_by_batch, seed_occupancies_by_op_id={},
-            outside_occupancies=(),
+            historical_occupancies=(),
         ).changeover_pair()
 
     # A point event of another type neither switches nor separates two timed rows of the same type.
@@ -611,7 +612,7 @@ def test_optimizer_changeover_signals_follow_type_identity_and_skip_point_events
         ["BA", "BB"],
         LocalSearchResultFacts(
             unbatched, due_batches=(), finish_by_batch=unbatched_metrics._finish_by_batch,
-            seed_occupancies_by_op_id={}, outside_occupancies=(),
+            seed_occupancies_by_op_id={}, historical_occupancies=(),
         ),
     )
     assert move.noop and move.batch_order == ("BA", "BB")
@@ -623,7 +624,7 @@ def test_optimizer_changeover_signals_follow_type_identity_and_skip_point_events
         )
         return LocalSearchResultFacts(
             rows, due_batches=(), finish_by_batch=metrics._finish_by_batch, seed_occupancies_by_op_id={},
-            outside_occupancies=(),
+            historical_occupancies=(),
         ).bottleneck_latest_row()
 
     padded = [row(1, "TA", "A", 0, machine="MA"), row(2, "TA", "A", 1, hours=0, machine="MA"),
@@ -641,7 +642,7 @@ def test_optimizer_changeover_signals_follow_type_identity_and_skip_point_events
         _require_budget=lambda: None,
         pool=SimpleNamespace(prepared_parent_or_none=lambda _candidate: None),
         decode_session=SimpleNamespace(native_preparation=SimpleNamespace(seed_occupancies_by_op_id={},
-                                                                          outside_occupancies=())),
+                                                                          historical_occupancies=())),
         parent=SimpleNamespace(predecessors={op_id: {1} if op_id == 2 else set() for op_id in reference.order},
                                successors={op_id: {3} if op_id == 2 else set() for op_id in reference.order}),
     )
@@ -685,7 +686,7 @@ def test_graph_ready_type_group_rank_follows_type_identity_not_label():
     preparation = prepare_native_schedule_inputs(
         {}, scheduler=_scheduler(), operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], resource_pool=DISABLED_RESOURCE_POOL,
-        outside_occupancies=(),
+        historical_occupancies=(),
         graph_ready_context=context)
     metrics = enrich_graph_ready_v2_metrics(
         context["node_metrics_by_op_id"], operations_by_id={op.id: op for op in operations}, batches=batches,
@@ -710,10 +711,10 @@ def _same_content_decodes():
     session = open_shared_search(
         objective_name="min_overdue", scheduler=_scheduler(), operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], downtime_map={},
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=context, start_dt=START_DT, end_date=NO_END_DATE,
-        readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0, deadline=10.0,
-        configured_seconds=10).decode_session
+        readiness_gate_enabled=False,
+        ledger=shared_process_ledger("min_overdue", deadline=10.0)).decode_session
     archive = session.archive
     metrics = enrich_graph_ready_v2_metrics(
         context["node_metrics_by_op_id"], operations_by_id=session.operations_by_id, batches=batches,
@@ -888,7 +889,7 @@ def test_zero_duration_features_and_effective_efficiency_preserve_ig_priority_we
     preparation = prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], resource_pool=pool,
-        outside_occupancies=(),
+        historical_occupancies=(),
         graph_ready_context=context)
     with caplog.at_level(logging.WARNING):
         metrics = enrich_graph_ready_v2_metrics(
@@ -952,7 +953,7 @@ def test_zero_duration_features_and_effective_efficiency_preserve_ig_priority_we
     assert _pressure(ig_search, index, features, 3) == (-7.5, -0.0, -2.5, -index.positions[3])
 
 
-def _occupancy_decode(operations, batches, *, seed_results, outside_occupancies):
+def _occupancy_decode(operations, batches, *, seed_results, historical_occupancies):
     """A plain batch-order decode in a graph run holding ``seed_results`` and ``outside_occupancies``."""
     from core.services.scheduler.run.optimizer.multi_start import _evaluate_multi_start_candidate
 
@@ -967,9 +968,9 @@ def _occupancy_decode(operations, batches, *, seed_results, outside_occupancies)
     session = open_shared_search(
         objective_name="min_overdue", scheduler=_scheduler(), operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=seed_results,
-        outside_occupancies=outside_occupancies, downtime_map={}, resource_pool=DISABLED_RESOURCE_POOL,
+        historical_occupancies=historical_occupancies, downtime_map={}, resource_pool=DISABLED_RESOURCE_POOL,
         graph_ready_context=context, start_dt=START_DT, end_date=NO_END_DATE, readiness_gate_enabled=False,
-        clock=lambda: 0.0, started_at=0.0, deadline=10.0, configured_seconds=10).decode_session
+        ledger=shared_process_ledger("min_overdue", deadline=10.0)).decode_session
     candidate = _evaluate_multi_start_candidate(
         strategy=SortStrategy.PRIORITY_FIRST, params=None, order=list(batches), dispatch_mode="batch_order",
         dispatch_rule="slack", objective_name="min_overdue", graph_enabled=False, decode_session=session)
@@ -979,7 +980,7 @@ def _occupancy_decode(operations, batches, *, seed_results, outside_occupancies)
     local_facts = LocalSearchState.from_best(
         candidate, due_batches=session.evaluation_context.due_batches,
         seed_occupancies_by_op_id=preparation.seed_occupancies_by_op_id,
-        outside_occupancies=preparation.outside_occupancies).current_facts
+        historical_occupancies=preparation.historical_occupancies).current_facts
     return {row.op_id: row for row in candidate["results"]}, repair_parent, local_facts, session, candidate
 
 
@@ -1004,7 +1005,7 @@ def test_repair_and_local_search_see_a_seed_actual_segments_on_each_machine():
     seed = with_seed_resource_segments(arranged, (
         (START_DT, START_DT + 2 * hour, "M1", "O1"), (START_DT + 2 * hour, START_DT + 4 * hour, "M2", "O1")))
     rows, repair_parent, local_facts, _session, _candidate = _occupancy_decode(operations, batches, seed_results=[seed],
-                                                                               outside_occupancies=())
+                                                                               historical_occupancies=())
     assert rows[99] == arranged
     assert rows[2].start_time == START_DT + 4 * hour and rows[2].machine_id == "M2"
     m2_segment = replace(arranged, start_time=START_DT + 2 * hour, machine_id="M2")
@@ -1043,7 +1044,7 @@ def test_outside_occupancies_load_machines_and_set_types_without_naming_a_batch_
         ResourceOccupancy(501, "TX", "X", START_DT, START_DT + 10 * hour, "M9", "O8"),
     )
     rows, repair_parent, local_facts, _session, _candidate = _occupancy_decode(operations, batches, seed_results=[],
-                                                                               outside_occupancies=outside)
+                                                                               historical_occupancies=outside)
     assert rows[3].start_time == START_DT + 5 * hour and set(rows) == {3, 4}
 
     # Repair: the outside type switch on M3 counts for operation 3's batch only.
@@ -1075,7 +1076,7 @@ def test_large_ig_window_queues_hold_outside_work_between_mutable_operations():
     ]
     outside = (ResourceOccupancy(500, "TM", "MILL", START_DT + hour, START_DT + 2 * hour, "M1", "O1"),)
     rows, repair_parent, _local_facts, session, candidate = _occupancy_decode(operations, batches, seed_results=[],
-                                                                              outside_occupancies=outside)
+                                                                              historical_occupancies=outside)
     assert [(rows[op_id].start_time, rows[op_id].end_time) for op_id in (1, 2)] == [
         (START_DT, START_DT + hour), (START_DT + 2 * hour, START_DT + 3 * hour)]
 

@@ -38,7 +38,6 @@ def test_relation_pages_reuse_captured_facts_and_keep_search_and_errors(resource
 
     client = app.test_client()
     op_type = identity_for(conn, "op_type")
-    assert op_type is not None
     path = "/api/workbench/v1/entities/op_type/" + op_type.ref + "/relations"
 
     def get(status=200, **query):
@@ -108,11 +107,9 @@ def test_relation_pages_reuse_captured_facts_and_keep_search_and_errors(resource
         payload = get(relation=relation)
         by_code = {row["business_code"]: row for row in payload["data"]["entities"]}
         assert spaced in by_code and plain in by_code
-        spaced_identity = identities.find_active(kind, spaced)
-        plain_identity = identities.find_active(kind, plain)
-        assert spaced_identity is not None and plain_identity is not None
-        assert by_code[spaced]["ref"] == spaced_identity.ref
-        assert by_code[plain]["ref"] == plain_identity.ref
+        found = identities.active_map(kind, [spaced, plain])
+        assert by_code[spaced]["ref"] == found[spaced].ref
+        assert by_code[plain]["ref"] == found[plain].ref
         assert by_code[spaced]["ref"] != by_code[plain]["ref"]
 
     assert run_current_js(r"""
@@ -183,6 +180,8 @@ def test_spaced_existing_resources_can_update_select_relations_and_delete_by_ref
     insert_row(conn, "Machines", {"machine_id": "M 1", "name": "machine-spaced", "category": "general", "status": "active", "remark": "m1-spc"})
     insert_row(conn, "Operators", {"operator_id": "O 1", "name": "operator-spaced", "status": "active", "remark": "o1-spc"})
     insert_row(conn, "Suppliers", {"supplier_id": "S 1", "name": "supplier-spaced", "default_days": 2.0, "status": "active", "remark": "s1-spc"})
+    # 全厂至少要留一家可用供应商：备一家无关的可用供应商，把 "S 1" 改成待复核、再删掉才不被这条保护拦下。
+    insert_row(conn, "Suppliers", {"supplier_id": "S_KEEP", "name": "supplier-keep", "default_days": 2.0, "status": "active"})
     conn.commit()
 
     identities = WorkbenchIdentityRepository(conn)
@@ -201,30 +200,20 @@ def test_spaced_existing_resources_can_update_select_relations_and_delete_by_ref
         return {
             (kind, code): (
                 dict(conn.execute(f'SELECT * FROM "{table}" WHERE "{key}"=?', (code,)).fetchone()),
-                identities.find_active(kind, code),
+                identity_for(conn, kind, code),
             )
             for kind, table, key, code in sibling_specs
         }
 
     siblings_before = capture_siblings()
-    g1_spc = identities.find_active("machine_group", "G 1")
-    sp1_spc = identities.find_active("shift_profile", "SP 1")
-    ot1_spc = identities.find_active("op_type", "OT 1")
-    ot_int_spc = identities.find_active("op_type", "OT INT")
-    ot_ext_spc = identities.find_active("op_type", "OT EXT")
-    m1_spc = identities.find_active("machine", "M 1")
-    o1_spc = identities.find_active("operator", "O 1")
-    s1_spc = identities.find_active("supplier", "S 1")
-    assert (
-        g1_spc is not None
-        and sp1_spc is not None
-        and ot1_spc is not None
-        and ot_int_spc is not None
-        and ot_ext_spc is not None
-        and m1_spc is not None
-        and o1_spc is not None
-        and s1_spc is not None
-    )
+    g1_spc = identity_for(conn, "machine_group", "G 1")
+    sp1_spc = identity_for(conn, "shift_profile", "SP 1")
+    ot1_spc = identity_for(conn, "op_type", "OT 1")
+    ot_int_spc = identity_for(conn, "op_type", "OT INT")
+    ot_ext_spc = identity_for(conn, "op_type", "OT EXT")
+    m1_spc = identity_for(conn, "machine", "M 1")
+    o1_spc = identity_for(conn, "operator", "O 1")
+    s1_spc = identity_for(conn, "supplier", "S 1")
 
     def execute_by_ref(kind, ref, action, payload):
         reader = WorkbenchResourceQueryService(conn, kind)
@@ -234,7 +223,7 @@ def test_spaced_existing_resources_can_update_select_relations_and_delete_by_ref
             identity = preparation.identity(kind, ref)
             checked = preparation.state(kind, preparation.current(kind, identity).entity_key)
             change = reader.domain.prepare(action, normalized, checked, preparation)
-            outcome = reader.domain.apply_prepared(change)
+            outcome = reader.domain.apply_prepared(change, now=datetime(2026, 10, 18, 10, 0, 0))
         assert outcome.result == "committed"
         return outcome
 
@@ -332,7 +321,7 @@ def test_spaced_existing_resources_can_update_select_relations_and_delete_by_ref
         deleted = execute_by_ref(kind, ref, "delete", {})
         assert deleted.data == {"entity_ref": ref, "business_code": code}
         assert conn.execute(f'SELECT 1 FROM "{table}" WHERE "{key}"=?', (code,)).fetchone() is None
-        assert identities.find_active(kind, code) is None
+        assert code not in identities.active_map(kind, [code])
 
     assert capture_siblings() == siblings_before
 
@@ -353,12 +342,14 @@ def test_supplier_op_types_change_only_when_a_complete_list_is_submitted(resourc
 
     def updated(payload):
         supplier = identity_for(conn, "supplier", "S1")
-        assert supplier is not None
         normalized = reader.domain.normalize_input("update", payload)
         with TransactionManager(conn).transaction():
             preparation = reader.preparation_for("update", normalized, ref=supplier.ref)
             checked = preparation.state("supplier", preparation.current("supplier", supplier).entity_key)
-            return reader.domain.apply_prepared(reader.domain.prepare("update", normalized, checked, preparation)).result
+            return reader.domain.apply_prepared(
+                reader.domain.prepare("update", normalized, checked, preparation),
+                now=datetime(2026, 10, 18, 10, 0, 0),
+            ).result
 
     def imported(row, headers):
         preview = WorkbenchResourceFileService(conn, "supplier").preview_import(
@@ -406,5 +397,333 @@ fail = false; entities = [entities[0], { ref: created, label: '新建三组（�
 button('刷新选项').props.onClick({ currentTarget: {}, preventDefault() {} });
 tree = await choice.settle();
 assert(options().includes('新建三组（已入库）') && !options().includes('二组'), 'A successful reread replaces the overlay: ' + options());
+return true;
+""")["result"] is True
+
+
+def test_projected_related_resources_carry_real_status_and_choice_avoids_false_unavailable(resource_conn):
+    """源头投影为关联项交出真实 status 与 fields；Choice 页外已选项按真实状态区分在用/停用/未加载，并退役零读者图标。"""
+    from core.services.workbench.resource.projection import project_resource
+
+    conn = resource_conn
+    insert_row(conn, "WorkbenchMachineGroups", {"group_id": "G_ON", "name": "在用组", "status": "active"})
+    insert_row(conn, "WorkbenchMachineGroups", {"group_id": "G_OFF", "name": "停用组", "status": "inactive"})
+    insert_row(conn, "WorkbenchMachineGroupMembers", {"group_id": "G_ON", "machine_id": "M1"})
+    insert_row(conn, "Machines", {"machine_id": "M_OFF_GRP", "name": "停用组设备", "category": "general", "status": "active"})
+    insert_row(conn, "WorkbenchMachineGroupMembers", {"group_id": "G_OFF", "machine_id": "M_OFF_GRP"})
+    insert_row(conn, "WorkbenchShiftProfiles", {
+        "profile_id": "SP_OFF", "name": "停用班次", "anchor_date": "2026-09-09", "cycle_days": 1, "status": "inactive",
+    })
+    insert_row(conn, "WorkbenchShiftPatternDays", {
+        "profile_id": "SP_OFF", "day_offset": 0, "is_rest": 0,
+        "periods_json": '[{"start":"08:00","end":"16:00","day_offset":0}]',
+    })
+    insert_row(conn, "WorkbenchOperatorProfiles", {"operator_id": "O1", "shift_profile_id": "SP_OFF", "skills_declared": 1})
+    insert_row(conn, "WorkbenchSupplierOpTypes", {"supplier_id": "S1", "op_type_id": "EXT"})
+    conn.commit()
+
+    m1_reader = WorkbenchResourceQueryService(conn, "machine")
+    m1_id, m1_state = m1_reader.record_state(identity_for(conn, "machine", "M1").ref)
+    m1_entity = project_resource("machine", m1_id, m1_state)
+    assert m1_entity["relationships"]["group"] == {
+        "ref": identity_for(conn, "machine_group", "G_ON").ref,
+        "business_code": "G_ON",
+        "label": "在用组",
+        "status": "active",
+        "fields": {},
+    }
+    assert m1_entity["relationships"]["op_types"] == [{
+        "ref": identity_for(conn, "op_type", "OT1").ref,
+        "business_code": "OT1",
+        "label": "turning",
+        "status": None,
+        "fields": {"category": "internal"},
+    }]
+
+    m_off_id, m_off_state = m1_reader.record_state(identity_for(conn, "machine", "M_OFF_GRP").ref)
+    m_off_entity = project_resource("machine", m_off_id, m_off_state)
+    assert m_off_entity["relationships"]["group"]["status"] == "inactive"
+    assert m_off_entity["relationships"]["group"]["fields"] == {}
+
+    o1_reader = WorkbenchResourceQueryService(conn, "operator")
+    o1_id, o1_state = o1_reader.record_state(identity_for(conn, "operator", "O1").ref)
+    o1_entity = project_resource("operator", o1_id, o1_state)
+    assert o1_entity["relationships"]["shift_profile"]["status"] == "inactive"
+    assert o1_entity["relationships"]["shift_profile"]["fields"] == {}
+    assert o1_entity["relationships"]["skills"][0]["status"] is None
+    assert o1_entity["relationships"]["skills"][0]["fields"] == {"category": "internal"}
+
+    s1_reader = WorkbenchResourceQueryService(conn, "supplier")
+    s1_id, s1_state = s1_reader.record_state(identity_for(conn, "supplier", "S1").ref)
+    s1_entity = project_resource("supplier", s1_id, s1_state)
+    assert s1_entity["relationships"]["op_types"][0]["status"] is None
+    assert s1_entity["relationships"]["op_types"][0]["fields"] == {"category": "external"}
+
+    assert run_current_js(r"""
+const ResourceControls = h.module('ResourceControls.jsx');
+const Icons = h.module('shared/ui/icons.jsx');
+const FieldControls = h.module('FieldControls.jsx');
+
+// 图标注册表退役零读者项，FieldControls 不再转导 Icon。
+assert.strictEqual('relationLabels' in ResourceControls, false, 'relationLabels 不再对外导出');
+assert.strictEqual('Icon' in FieldControls, false, 'FieldControls 不再转导零读者 Icon');
+assert.strictEqual(Icons.default, undefined, 'icons.jsx 不再导出无人消费的 default');
+for (const retired of ['upload', 'check-check', 'save', 'file-plus']) {
+  assert.throws(() => Icons.getIconNodes(retired), err => err.name === 'TypeError');
+}
+assert(Icons.getIconNodes('plus').length > 0 && Icons.getIconNodes('file-input').length > 0);
+
+const ref1 = h.reference(101), refActive = h.reference(102), refInactive = h.reference(103);
+const refOtInternal = h.reference(104), refOtBoth = h.reference(105), refOffMachine = h.reference(106);
+let machineSearchHits = [];
+h.serve({
+  'GET /api/workbench/v1/entities/machine_group': call => h.route.envelope({
+    entities: call.query.query === 'G55'
+      ? [{ ref: refActive, business_code: 'G55', label: '在用55组', status: 'active', fields: {} }]
+      : [{ ref: ref1, business_code: 'G01', label: '第一页组', status: 'active', fields: {} }],
+    page: { number: 1, pages: 2, total: 55, size: 50 },
+  }),
+  'GET /api/workbench/v1/entities/op_type': () => h.route.envelope({
+    entities: [],
+    page: { number: 1, pages: 1, total: 0, size: 50 },
+  }),
+  'GET /api/workbench/v1/entities/machine': call => h.route.envelope({
+    entities: call.query.query === 'M120'
+      ? machineSearchHits
+      : [{ ref: ref1, business_code: 'M01', label: '首页车床', status: 'active', fields: { category: 'general' } }],
+    page: { number: 1, pages: 2, total: 55, size: 50 },
+  }),
+});
+
+// 1. 页外在用原关联不误标（停用 / 未确认）；页外真实停用原关联继续标出。
+const activeEvents = [];
+const activeChoice = h.mount(ResourceControls.Choice, {
+  field: { key: 'group_ref', label: '设备组', kind: 'machine_group' },
+  value: refActive,
+  original: { relationships: { group_ref: refActive, group: { ref: refActive, business_code: 'G55', label: '在用55组', status: 'active', fields: {} } } },
+  onChange: (v, meta) => activeEvents.push([v, meta]),
+});
+let tree = await activeChoice.settle();
+const activeText = h.text(h.walk(tree).find(n => n.type === 'select'));
+assert(activeText.includes('G55 · 在用55组') && !activeText.includes('停用 / 未确认'), activeText);
+h.walk(tree).find(n => n.type === 'select').props.onChange({ target: { value: ref1 } });
+h.equal(activeEvents[0], [ref1, { ref: ref1, business_code: 'G01', label: '第一页组', status: 'active', fields: {} }]);
+h.walk(tree).find(n => n.type === 'select').props.onChange({ target: { value: '' } });
+h.equal(activeEvents[1], ['', null]);
+activeChoice.unmount();
+
+const inactiveChoice = h.mount(ResourceControls.Choice, {
+  field: { key: 'group_ref', label: '设备组', kind: 'machine_group' },
+  value: refInactive,
+  original: { relationships: { group_ref: refInactive, group: { ref: refInactive, business_code: 'G56', label: '停用56组', status: 'inactive', fields: {} } } },
+  onChange() {},
+});
+tree = await inactiveChoice.settle();
+assert(h.text(h.walk(tree).find(n => n.type === 'select')).includes('G56 · 停用56组（停用 / 未确认）'));
+inactiveChoice.unmount();
+
+// 2. 页外合法工种（自制 + 通用）按真实 fields.category 均合规不误标停用；多选 onChange 仅传单参 refs 数组。
+const multiCalls = [];
+const otChoice = h.mount(ResourceControls.Choice, {
+  field: { key: 'op_type_refs', label: '可做工种', kind: 'op_type', category: 'internal', multiple: true },
+  value: [refOtInternal, refOtBoth],
+  original: {
+    relationships: {
+      op_type_refs: [refOtInternal, refOtBoth],
+      op_types: [
+        { ref: refOtInternal, business_code: 'OT55', label: '页外自制', status: null, fields: { category: 'internal' } },
+        { ref: refOtBoth, business_code: 'OT56', label: '页外通用', status: null, fields: { category: 'both' } },
+      ],
+    },
+  },
+  onChange(...args) { multiCalls.push(args); },
+});
+tree = await otChoice.settle();
+const otLabels = h.walk(tree).filter(n => n.props && n.props.className === 'wb-choice-label').map(h.text);
+assert.deepStrictEqual(otLabels, ['OT55 · 页外自制', 'OT56 · 页外通用']);
+const firstCheckbox = h.walk(tree).find(n => n.type === 'input' && n.props.type === 'checkbox');
+firstCheckbox.props.onChange({ target: { checked: false } });
+assert.strictEqual(multiCalls.length, 1);
+assert.strictEqual(multiCalls[0].length, 1, '多选 Choice onChange 不再构造无消费者第二参');
+assert.deepStrictEqual(multiCalls[0][0], [refOtBoth]);
+otChoice.unmount();
+
+// 3. 报工页外已选设备 status=null 不谎报停用；搜索加载到真实 inactive 后立即准确标出。
+const fieldChoice = h.mount(ResourceControls.Choice, {
+  field: { key: 'actual_machine_ref', label: '实际设备', kind: 'machine' },
+  value: refOffMachine,
+  selectedMeta: { ref: refOffMachine, business_code: 'M120', label: '精密车床', status: null, fields: {} },
+  onChange() {},
+});
+tree = await fieldChoice.settle();
+const fieldSel = h.walk(tree).find(n => n.type === 'select');
+assert.strictEqual(fieldSel.props['data-wb-select-search'], 'external', 'P10: 单选 Choice 声明外部搜索入口，抑制下拉内置重复搜索框');
+let selText = h.text(fieldSel);
+assert(selText.includes('M120 · 精密车床') && !selText.includes('停用 / 未确认'), selText);
+machineSearchHits = [{ ref: refOffMachine, business_code: 'M120', label: '精密车床', status: 'inactive', fields: { category: 'precision' } }];
+h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '搜索实际设备').props.onChange({ target: { value: 'M120' } });
+tree = fieldChoice.update();
+h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '搜索实际设备').props.onKeyDown({ key: 'Enter', preventDefault() {} });
+tree = await fieldChoice.settle();
+selText = h.text(h.walk(tree).find(n => n.type === 'select'));
+assert(selText.includes('M120 · 精密车床（停用 / 未确认）'), selText);
+fieldChoice.unmount();
+
+// 4. 翻页/搜索记住 G55 旧名与 active -> 切到不含 G55 的搜索页 -> 刷新最新资料传入新 original（改名+停用）-> 下拉立即更新。
+const refreshProps = {
+  field: { key: 'group_ref', label: '设备组', kind: 'machine_group' },
+  value: refActive,
+  original: { relationships: { group_ref: refActive, group: { ref: refActive, business_code: 'G55', label: '在用55组', status: 'active', fields: {} } } },
+  onChange() {},
+};
+const refreshChoice = h.mount(ResourceControls.Choice, refreshProps);
+tree = await refreshChoice.settle();
+// 搜索 G55 将旧名和 active 写入 known[refActive]
+h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '搜索设备组').props.onChange({ target: { value: 'G55' } });
+tree = refreshChoice.update();
+h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '搜索设备组').props.onKeyDown({ key: 'Enter', preventDefault() {} });
+tree = await refreshChoice.settle();
+assert(h.text(h.walk(tree).find(n => n.type === 'select')).includes('G55 · 在用55组'));
+// 切到不含 G55 的搜索页（回到首页 G01）
+h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '搜索设备组').props.onChange({ target: { value: '' } });
+tree = refreshChoice.update();
+h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '搜索设备组').props.onKeyDown({ key: 'Enter', preventDefault() {} });
+tree = await refreshChoice.settle();
+let refreshedText = h.text(h.walk(tree).find(n => n.type === 'select'));
+assert(refreshedText.includes('G55 · 在用55组') && !refreshedText.includes('停用 / 未确认'), refreshedText);
+// 模拟父表单「刷新最新资料」传入已改名且停用的新 original
+refreshChoice.render({
+  ...refreshProps,
+  original: { relationships: { group_ref: refActive, group: { ref: refActive, business_code: 'G55', label: '改名55组', status: 'inactive', fields: {} } } },
+});
+tree = await refreshChoice.settle();
+refreshedText = h.text(h.walk(tree).find(n => n.type === 'select'));
+assert(refreshedText.includes('G55 · 改名55组（停用 / 未确认）') && !refreshedText.includes('在用55组'), refreshedText);
+refreshChoice.unmount();
+
+// 5. P10/A3: 52 条两页真实场景：待发新词禁用旧分页且不擦输入；开目录临时锁定取消防抖发 0 请求；纯关闭解锁原子提交最新词首屏一次；IME 打断回退到最后完整词；目录保存与失败重试走最新完整词首屏。
+const all52 = Array.from({ length: 52 }, (_, i) => ({
+  ref: h.reference(500 + i),
+  business_code: 'G' + String(i + 1).padStart(2, '0'),
+  label: '设备组' + String(i + 1).padStart(2, '0'),
+  status: 'active',
+  fields: {},
+}));
+const groupCalls = [];
+let failGroupList = false;
+const page1Snap = 'a'.repeat(32), page2Snap = 'b'.repeat(32);
+h.serve({
+  'GET /api/workbench/v1/entities/machine_group': call => {
+    groupCalls.push({ query: call.query.query || '', page: Number(call.query.page || 1), snapshot_ref: call.query.snapshot_ref });
+    if (failGroupList) return h.route.json(h.route.failure('storage_failure', '读取选项失败'), 503);
+    const q = call.query.query || '';
+    const pageNum = Number(call.query.page || 1);
+    const matched = q ? all52.filter(item => item.business_code.includes(q) || item.label.includes(q)) : all52;
+    const start = (pageNum - 1) * 50;
+    const slice = matched.slice(start, start + 50);
+    return h.route.envelope(
+      { entities: slice, page: { number: pageNum, size: 50, total: matched.length, pages: Math.max(1, Math.ceil(matched.length / 50)) } },
+      { snapshot_ref: pageNum === 1 ? page1Snap : page2Snap }
+    );
+  },
+});
+const fakeTimers = new Map();
+let timerIdSeq = 0;
+const origSetTimeout = h.runtime.setTimeout, origClearTimeout = h.runtime.clearTimeout;
+h.runtime.setTimeout = (fn, ms) => { const tid = ++timerIdSeq; fakeTimers.set(tid, { fn, ms }); return tid; };
+h.runtime.clearTimeout = tid => { fakeTimers.delete(tid); };
+try {
+  let capturedApply = null;
+  const pagedProps = {
+    field: { key: 'group_ref', label: '设备组', kind: 'machine_group', catalog: true },
+    value: '',
+    disabled: false,
+    catalogBusy: false,
+    onChange() {},
+    onCatalog(_field, applyChanges) { capturedApply = applyChanges; },
+  };
+  const pagedChoice = h.mount(ResourceControls.Choice, pagedProps);
+  tree = await pagedChoice.settle();
+  const findSearch = () => h.walk(tree).find(n => n.type === 'input' && n.props['aria-label'] === '搜索设备组');
+  const findNextBtn = () => h.walk(tree).find(n => n.type === 'button' && n.props['aria-label'] === '设备组下一页');
+  const findCatalogBtn = () => h.walk(tree).find(n => n.type === 'button' && h.text(n) === '维护设备组');
+  assert(!h.walk(tree).some(n => n.props && n.props.className === 'rowact'), 'B8: 退役多余单子项 rowact 外壳');
+  assert.strictEqual(groupCalls.length, 1);
+  assert.strictEqual(findNextBtn().props.disabled, false, '52 条两页初始首屏下一页可用');
+
+  // 输入待发新词 G52：禁用旧分页，不擦用户输入，不发旧词第 2 页请求。
+  findSearch().props.onChange({ target: { value: 'G52' } });
+  tree = pagedChoice.update();
+  assert.strictEqual(fakeTimers.size, 1, '新词进入 250ms 防抖');
+  assert.strictEqual(findNextBtn().props.disabled, true, 'P10/A3: 有待发新词时禁用旧分页按钮');
+  assert.strictEqual(findSearch().props.value, 'G52', '输入值保持 G52 不被擦除');
+  assert.strictEqual(groupCalls.length, 1, '未到期且分页禁用，0 次旧词第 2 页请求');
+
+  // 打开目录维护临时锁定（disabled=true）取消防抖，锁中 0 请求；纯关闭（disabled=false）解锁原子提交新词首屏一次。
+  findCatalogBtn().props.onClick({ currentTarget: {}, preventDefault() {} });
+  pagedChoice.render({ ...pagedProps, disabled: true, catalogBusy: true });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(fakeTimers.size, 0, 'P10/A3: 临时锁定取消挂起防抖计时器');
+  assert.strictEqual(groupCalls.length, 1, 'P10/A3: 锁定期间发 0 次请求');
+  assert.strictEqual(findSearch().props.value, 'G52', 'P10/A3: 临时锁定保留已有完整输入');
+  pagedChoice.render({ ...pagedProps, disabled: false, catalogBusy: false });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(groupCalls.length, 2, 'P10/A3: 纯关闭解锁只发最新词首屏一次，绝不先发旧词请求');
+  assert.deepStrictEqual(groupCalls[1], { query: 'G52', page: 1, snapshot_ref: undefined });
+  assert(h.text(h.walk(tree).find(n => n.type === 'select')).includes('G52 · 设备组52'));
+
+  // 退回空词并翻页到第 2 页（使用 snapshot_ref 续页），再输入待发新词后改回已应用词取消防抖并恢复翻页。
+  findSearch().props.onChange({ target: { value: '' } });
+  tree = pagedChoice.update();
+  findSearch().props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(groupCalls.length, 3);
+  assert.deepStrictEqual(groupCalls[2], { query: '', page: 1, snapshot_ref: undefined });
+  assert.strictEqual(findNextBtn().props.disabled, false);
+  findNextBtn().props.onClick({ currentTarget: {}, preventDefault() {} });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(groupCalls.length, 4);
+  assert.deepStrictEqual(groupCalls[3], { query: '', page: 2, snapshot_ref: page1Snap });
+
+  // IME 合成中临时锁定打断：回退到最后完整词（G5），解锁仅发一次 G5 首屏请求，不发未完成拼音 G5pi。
+  findSearch().props.onChange({ target: { value: 'G5' } });
+  tree = pagedChoice.update();
+  findSearch().props.onCompositionStart();
+  findSearch().props.onChange({ target: { value: 'G5pi' } });
+  tree = pagedChoice.update();
+  assert.strictEqual(findNextBtn().props.disabled, true, 'IME 合成态禁用旧分页');
+  pagedChoice.render({ ...pagedProps, disabled: true, catalogBusy: true });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(findSearch().props.value, 'G5', 'IME 合成中被锁定打断后以最后完整词为准');
+  assert.strictEqual(groupCalls.length, 4);
+  pagedChoice.render({ ...pagedProps, disabled: false, catalogBusy: false });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(groupCalls.length, 5);
+  assert.deepStrictEqual(groupCalls[4], { query: 'G5', page: 1, snapshot_ref: undefined });
+
+  // 目录维护保存把资料刷新与待发新词合并为一次首屏读取；读取失败后「刷新选项」重试走最新完整词首屏。
+  findSearch().props.onChange({ target: { value: 'G51' } });
+  tree = pagedChoice.update();
+  findCatalogBtn().props.onClick({ currentTarget: {}, preventDefault() {} });
+  pagedChoice.render({ ...pagedProps, disabled: true, catalogBusy: true });
+  tree = await pagedChoice.settle();
+  failGroupList = true;
+  capturedApply([{ ref: h.reference(699), deleted: false, business_code: 'G51N', label: '新建51组', status: 'active', fields: {} }]);
+  pagedChoice.render({ ...pagedProps, disabled: false, catalogBusy: false });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(groupCalls.length, 6, '目录保存与待发新词合成一次首屏读取');
+  assert.deepStrictEqual(groupCalls[5], { query: 'G51', page: 1, snapshot_ref: undefined });
+  failGroupList = false;
+  findSearch().props.onChange({ target: { value: 'G52' } });
+  tree = pagedChoice.update();
+  h.walk(tree).find(n => n.type === 'button' && h.text(n) === '刷新选项').props.onClick({ currentTarget: {}, preventDefault() {} });
+  tree = await pagedChoice.settle();
+  assert.strictEqual(groupCalls.length, 7);
+  assert.deepStrictEqual(groupCalls[6], { query: 'G52', page: 1, snapshot_ref: undefined });
+  pagedChoice.unmount();
+} finally {
+  h.runtime.setTimeout = origSetTimeout;
+  h.runtime.clearTimeout = origClearTimeout;
+}
 return true;
 """)["result"] is True

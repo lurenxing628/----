@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
-
-import pytest
 
 from core.infrastructure.database import ensure_schema, get_connection
-from core.infrastructure.transaction import TransactionManager
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.common.plan_query import SchedulePlanQueryService
-from core.services.workbench.batch.facts import BatchFacts
-from core.services.workbench.batch.scope import BatchFactScope
-from core.services.workbench.batch.service import WorkbenchBatchService
+from core.services.workbench.batch.facts import BLOCKER_MESSAGES
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests._support.paths import REPO_ROOT
+from tests.workbench.batch_support import BASE, assert_error, batch_route_client, list_data, ref_for
 from tests.workbench.plan_catalog_support import ensure_history_head, insert_schedule_row
 
 SCHEMA_PATH = REPO_ROOT / "schema.sql"
@@ -50,12 +44,12 @@ def _seed_base(conn) -> None:
     ensure_history_head(conn, 6, schedule_time="2026-05-04T08:00:00")
     insert_schedule_row(
         conn, 6, 10, "2026-05-04T08:00:00", "2026-05-04T09:00:00",
-        schedule_id=70, machine_id="M-ADOPTED", operator_id="O-ADOPTED", lock_status="locked",
+        schedule_id=70, machine_id="M-ADOPTED", operator_id="O-ADOPTED",
     )
     ensure_history_head(conn, 7, schedule_time="2026-05-05T08:00:00")
     insert_schedule_row(
         conn, 7, 10, "2026-05-05T08:00:00", "2026-05-05T09:00:00",
-        schedule_id=80, machine_id="M-ADOPTED", operator_id="O-ADOPTED", lock_status="unlocked",
+        schedule_id=80, machine_id="M-ADOPTED", operator_id="O-ADOPTED",
     )
 
 
@@ -92,19 +86,12 @@ def test_superseded_history_plan_is_not_current_official(tmp_path) -> None:
 def test_scheduled_batch_deletion_is_rejected_and_preserves_current_official_identity(tmp_path) -> None:
     conn = _seed_db(tmp_path)
     try:
-        b1_ref = conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind = 'batch' AND entity_key = 'B1' AND active = 1"
-        ).fetchone()[0]
-        with pytest.raises(WorkbenchCommandRejected) as exc_info:
-            with TransactionManager(conn).transaction():
-                scope = BatchFactScope(
-                    BatchFacts(conn, material_day=date.today().isoformat()),
-                    command=True,
-                    mode="single_instance",
-                    target_ref=b1_ref,
-                )
-                WorkbenchBatchService(conn).preparation(scope).prepare("delete", {}, b1_ref)
-        assert exc_info.value.code == "constraint_conflict"
+        client = batch_route_client(conn)
+        # 删除只走批量预览与确认：在当前正式计划里的批次，批量删除预检就被拒绝。
+        rejected = client.post(BASE + "/bulk-preview", json={
+            "scope": {}, "snapshot_ref": list_data(client)["meta"]["snapshot_ref"],
+            "input": {"action": "delete", "refs": [ref_for(client, key="B1")], "patch": {}}})
+        assert assert_error(rejected, "constraint_conflict", 409)["error"]["message"] == BLOCKER_MESSAGES["in_plan"]
         assert _is_current_official(conn, VERSION) is True
     finally:
         conn.close()

@@ -7,10 +7,12 @@ import pytest
 
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked, PieceAdoptionScope, PieceOperationWork
-from core.models.workbench_run_adoption import CandidateAdoptionBlocked
-from core.services.workbench.facts.official_scope_coverage import official_scope_coverage
+from core.services.workbench.facts.official_scope_coverage import (
+    OfficialScopeGaps,
+    official_scope_coverage,
+    official_scope_gaps,
+)
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
-from core.services.workbench.run.candidate_adoption_validation import require_official_scope
 from core.services.workbench.run.input_execution import verify_piece_quantities
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.piece_adoption_support import lower_input, split
@@ -18,7 +20,8 @@ from tests.workbench.run_candidate_adoption_support import INTENT, candidate, pr
 from tests.workbench.run_candidate_adoption_support import candidate_case as _case  # noqa: F401
 
 
-def test_saved_permanent_coverage_agrees_with_real_adoption_guard(candidate_case):
+def test_saved_permanent_coverage_agrees_with_real_adoption_gaps(candidate_case):
+    """资源压力的覆盖与采用的缺口判定读同一份正式工序：只选 B1 时 B2 的工序没选进来；只选 B1、B1 又转待料时两类都说。"""
     case = candidate_case
     case.batch("B2")
     second = case.operation("B2")
@@ -35,12 +38,16 @@ def test_saved_permanent_coverage_agrees_with_real_adoption_guard(candidate_case
     coverage = official_scope_coverage(refs.values(), [refs[case.op_id]])
     assert coverage == {"covers_official_scope": False, "official_operation_count": 2,
                         "covered_official_operation_count": 1, "missing_official_operations": [refs[second]]}
-    before = snapshot(case.conn)
-    with pytest.raises(CandidateAdoptionBlocked) as exc:
-        require_official_scope(ProductionFactsCapture(case.conn).latest_plan_rows(1), {case.op_id})
-    assert exc.value.code == "official_scope_not_covered"
-    require_official_scope(ProductionFactsCapture(case.conn).latest_plan_rows(1), {case.op_id, second})
-    assert snapshot(case.conn) == before
+    official = frozenset(ProductionFactsCapture(case.conn).active_chassis_scope(1).plan_rows)
+    unselected = official_scope_gaps(official, {case.op_id}, {})
+    assert unselected == OfficialScopeGaps(deferred={}, unselected=frozenset({second}))
+    assert unselected.wording() == ("上一版正式计划已排的 1 道工序所在的批次没有一起排产", "选全相关批次")
+    both = official_scope_gaps(official, {case.op_id}, {case.op_id: "material_not_ready"})
+    assert both == OfficialScopeGaps(deferred={case.op_id: "material_not_ready"}, unselected=frozenset({second}))
+    assert both.wording() == (
+        "上一版正式计划已排的 1 道工序本次因缺料暂未安排；上一版正式计划已排的 1 道工序所在的批次没有一起排产",
+        "补齐物料，并选全相关批次")
+    assert official_scope_gaps(official, {case.op_id, second}, {}).covered
 
 
 def _mixed_piece_quantities():
@@ -57,6 +64,7 @@ def _mixed_piece_quantities():
             known_completed_quantity=0, quantity_complete=True, unknown_record_count=0, records_complete=True,
             first_actual_start=None, confirmed_finish=None, execution_state="unreported",
             completion_basis=None, data_quality="complete", remaining_quantity=work.target_quantity,
+            open_pause=None, finish_estimate=None, has_effective_pause=False,
         ) for work in scope.operations
     }
     projections[refs[1]] = replace(

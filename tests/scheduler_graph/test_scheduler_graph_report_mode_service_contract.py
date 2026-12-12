@@ -22,6 +22,7 @@ from core.services.workbench.run.input import prepare_solver_input
 from core.services.workbench.run.input_runtime import prepare_solver_resources
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.paths import REPO_ROOT_STR
+from tests._support.schedule_decode import shared_process_ledger
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
@@ -160,7 +161,7 @@ def test_merged_external_deduplicates_duration_and_external_never_consumes_inter
     )
     nodes = build_operation_nodes_from_rows(
         rows,
-        batches={"B1": batch},
+        required_hours_by_op_id={3: 1.0},
         resource_pool=pool,
         frozen_op_ids=frozenset(),
     )
@@ -191,6 +192,8 @@ def test_merged_external_deduplicates_duration_and_external_never_consumes_inter
         window_end=datetime(2026, 9, 20),
         calendar_service=None,
         prepared=prepared,
+        resource_candidates=None,
+        machine_operators=None,
     )
     assert cap["residual_capacity_pressure"] == 0.0 and cap["candidate_machine_count"] == 0
 
@@ -208,7 +211,7 @@ def _adopted_candidate(case, key, *batches, start_date):
     return outcome["data"]["official_plan"]["version"]
 
 
-def _graph_features(solver_input, resources, outside_occupancies):
+def _graph_features(solver_input, resources, historical_occupancies):
     """The improve run's own feature preparation (run_candidate_comparison → optimize_shared_schedule)."""
     context = prepare_schedule_graph_for_dispatch(
         solver_input, resource_pool=resources.resource_pool).graph_ready_context
@@ -218,10 +221,10 @@ def _graph_features(solver_input, resources, outside_occupancies):
         scheduler=GreedyScheduler(calendar_service=resources.calendar_engine, config_service=solver_input.config),
         operations=solver_input.to_schedule, batches=solver_input.batches,
         required_hours_by_op_id=solver_input.required_hours_by_op_id, seed_results=seeds,
-        outside_occupancies=outside_occupancies, downtime_map=resources.downtime_map,
+        historical_occupancies=historical_occupancies, downtime_map=resources.downtime_map,
         resource_pool=resources.resource_pool, graph_ready_context=context, start_dt=solver_input.start,
         end_date=solver_input.end_date, readiness_gate_enabled=solver_input.readiness_gate_enabled,
-        clock=lambda: 0.0, started_at=0.0, deadline=60.0, configured_seconds=60)
+        ledger=shared_process_ledger(solver_input.config.objective, deadline=60.0))
     features = prepare_shared_graph_features(
         decode_session=search.decode_session, graph_ready_context=context, batches=solver_input.batches,
         downtime_map=resources.downtime_map, seed_results=seeds)
@@ -253,7 +256,7 @@ def test_backdated_closed_out_actuals_block_graph_capacity_only_on_their_resourc
     business = prepare_run_input(case.conn, case.settings("B2", "B3", start_date="2026-09-09"),
                                  case.projections("B2", "B3", start_date="2026-09-09"))
     solver_input = prepare_solver_input(business)
-    outside = solver_input.seeds.outside_occupancies
+    outside = solver_input.seeds.historical_occupancies
     assert outside == (ResourceOccupancy(case.op_id, "T1", "Turning", datetime(2026, 9, 9, 8),
                                          datetime(2026, 9, 9, 10), "M1", "O1"),)
     with candidate_read_snapshot(case.conn):
@@ -285,12 +288,14 @@ from core.services.scheduler.run.schedule_graph_resource_matching_context import
     build_graph_resource_matching_projection,
 )
 from tests._support.optimizer_business_cases import algo_operation_from_fixture, fixture_data
+from tests._support.schedule_decode import required_hours_by_op_id
 
 data = fixture_data("shift_pool")
 operations = [algo_operation_from_fixture(row) for row in data["operations"]]
 batches = {row["batch_id"]: Batch(part_no=row["batch_id"], **row) for row in data["batches"]}
 nodes = build_operation_nodes_from_rows(
-    operations, batches=batches, resource_pool=data["resource_pool"], frozen_op_ids=frozenset(),
+    operations, required_hours_by_op_id=required_hours_by_op_id(operations, batches),
+    resource_pool=data["resource_pool"], frozen_op_ids=frozenset(),
 )
 _public, diagnostics = build_graph_resource_matching_projection(
     nodes=nodes,
@@ -421,8 +426,11 @@ def test_piece_merged_external_groups_preserve_piece_identity_and_prune_complete
             edges.append(OperationGraphEdge(f"op:{tail_id}", f"op:{join_id}"))
         prev_join = join_id
 
+    from tests._support.schedule_decode import required_hours_by_op_id
+
     nodes = build_operation_nodes_from_rows(
-        rows, batches={"B1": batch}, resource_pool=DISABLED_RESOURCE_POOL, frozen_op_ids=frozenset(),
+        rows, required_hours_by_op_id=required_hours_by_op_id(rows, {"B1": batch}),
+        resource_pool=DISABLED_RESOURCE_POOL, frozen_op_ids=frozenset(),
     )
     assert len(nodes) == 112
     assert nodes[0].external_group_key == ("B1", "G0", "P1")

@@ -13,7 +13,7 @@ const fieldText = (tree, label) => text(nodes(tree).find(node => node.type === '
 function expand(node) { if (!node || typeof node !== 'object') return node; if (typeof node.type === 'function') return expand(node.type({ ...node.props, children: node.children })); return { ...node, children: node.children.map(expand) }; }
 function hooks() {
   let cursor = 0; const slots = [], effects = [], same = (a, b) => a && b && a.length === b.length && a.every((value, i) => value === b[i]);
-  return { React: { createElement: h, Fragment: 'fragment', useRef(initial) { const i = cursor++; if (!slots[i]) slots[i] = { current: initial }; return slots[i]; },
+  return { React: { createElement: h, Fragment: 'fragment', useContext: context => context._currentValue, useId: () => 'prep-id', useRef(initial) { const i = cursor++; if (!slots[i]) slots[i] = { current: initial }; return slots[i]; },
     useState(initial) { const i = cursor++; if (!slots[i]) slots[i] = { value: typeof initial === 'function' ? initial() : initial }; return [slots[i].value, update => { slots[i].value = typeof update === 'function' ? update(slots[i].value) : update; }]; },
     useMemo(make, deps) { const i = cursor++; if (!slots[i] || !same(slots[i].deps, deps)) slots[i] = { deps, value: make() }; return slots[i].value; },
     useEffect(effect, deps) { const i = cursor++, old = slots[i]; if (!old || !same(old.deps, deps)) { slots[i] = { deps, cleanup: old && old.cleanup }; effects.push(() => { if (slots[i].cleanup) slots[i].cleanup(); slots[i].cleanup = effect(); }); } },
@@ -65,6 +65,8 @@ const common = { selected_candidate_ref: chosen, reference_candidate_ref: baseli
 const metric = (value, member_unit = 'operation') => ({ value, state: 'complete', known_subtotal: value, known_count: 23, unknown_count: 0, total_count: 23, reason: null, member_unit });
 // 差值按两侧实际原值计（facts/preparation_projection.py 的 preparation_delta）。
 const delta = (reference, selected) => ({ value: selected - reference, state: 'comparable', direction: selected === reference ? 'equal' : 'neutral', reference_value: reference, selected_value: selected });
+// 汇总与总览差值走 facts/decision_metrics.py 的 metric_delta：在逐工序差值之外交出两侧各自的状态。
+const sideDelta = (before, after) => ({ ...delta(before.value, after.value), reference_state: before.state, selected_state: after.state });
 // 准备工时汇总的生产形状（facts/preparation_projection.py 的 metric_summary）：count 道工时都已知的工序、每道 hours 小时；零道是不适用的空组。
 const requirement = (count, hours) => ({ value: count * hours, known_subtotal: count * hours, state: count ? 'complete' : 'not_applicable', known_count: count, unknown_count: 0, total_count: count,
   scope: 'full_admission', metric_version: 'decision-preparation-v4', member_unit: 'operation', reason: null });
@@ -104,7 +106,7 @@ function fixture(query = {}, section = 'preparation') {
   return { ok: true, schema_version: 1, warnings: [], meta: { request_ref: '1'.repeat(32), source: 'production', time_basis: 'factory_local', snapshot_ref: token, as_of: end }, data: { run_ref: run, scope,
     candidate: { candidate_ref: chosen, label: '所选候选' }, baseline: official ? { kind: 'admission_official', baseline_ref: plan, label: '受理时正式计划 v2', state: 'available' } : { kind: 'candidate', candidate_ref: baseline, label: '候选基准', state: 'available' },
     filters, filter_options: { batches: [{ ref: batch, label: 'B-01' }], machines: [{ ref: machine, label: '车床01', kind: 'machine' }] }, selected_machine: q.machine_ref === machine ? { ref: machine, label: '车床01', kind: 'machine' } : null, items: items.slice((q.page - 1) * q.size, q.page * q.size), page: { number: q.page, size: q.size, total: items.length, pages: Math.max(1, Math.ceil(items.length / q.size)), has_more: q.page * q.size < items.length },
-    metric_version: sectionMetricVersion, summary: { scope: section === 'preparation' ? 'full_admission' : 'fixed_changeover_window', before: sides.before, after: sides.after, deltas: Object.fromEntries(Object.keys(values).map(key => [key, delta(sides.before[key].value, sides.after[key].value)])), ...(section === 'preparation' ? { role_totals: { before: clone(roles), after: clone(roles) } } : {}) } } };
+    metric_version: sectionMetricVersion, resource_business_codes: {}, summary: { scope: section === 'preparation' ? 'full_admission' : 'fixed_changeover_window', before: sides.before, after: sides.after, deltas: Object.fromEntries(Object.keys(values).map(key => [key, sideDelta(sides.before[key], sides.after[key])])), ...(section === 'preparation' ? { role_totals: { before: clone(roles), after: clone(roles) } } : {}) } } };
 }
 async function identities() {
   const archive = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/decision_preparation_workspace.json'), 'utf8'));
@@ -183,14 +185,14 @@ async function identities() {
   assert.deepEqual(closedDrills, [closedPrep.items[0].drill.reference]);
   assert.throws(() => A.preparationScope(run, { ...common, allocation_state: 'saved_locked' }), /筛选/);
   assert.throws(() => A.preparationScope(run, { ...common, sort: 'after_setup_hours' }, 'changeovers'), /排序/);
-  const original = effort(), originalJson = JSON.stringify(original), originalTree = expand(h(E.Effort, { value: original, showMachines: true })), labels = WorkbenchTerms.operation_effort_labels;
+  const original = effort(), originalJson = JSON.stringify(original), originalTree = expand(h(E.Effort, { value: original, showMachines: true, resourceCodes: {} })), labels = WorkbenchTerms.operation_effort_labels;
   assert(fieldText(originalTree, labels.target_quantity).startsWith('10'), '原保存10件需求单独显示');
   assert(fieldText(originalTree, labels.execution_target_quantity).startsWith('20'), '当前AJ20件目标单独显示');
   assert.equal(fieldText(originalTree, labels.remaining_quantity), '20', '当前AJ余20件独立显示');
   assert(nodes(originalTree).some(node => node.type === 'small' && text(node).replace(/\s+/g, ' ').includes(labels.required_standard_hours + ' 7 小时')), '原7h直接显示不从AJ目标改算');
   assert.equal(fieldText(originalTree, labels.standard_total_hours), '11 小时', '原标准单列不冒充运行需求'); assert.equal(JSON.stringify(original), originalJson);
   const requirement = effort(); requirement.allocation_state = 'unplanned'; requirement.machine_basis = 'admission_requirement';
-  const requirementText = text(expand(h(E.Effort, { value: requirement, showMachines: true })));
+  const requirementText = text(expand(h(E.Effort, { value: requirement, showMachines: true, resourceCodes: {} })));
   assert(requirementText.includes('所需设备') && requirementText.includes(requirement.machine.label) && !requirementText.includes('安排设备'), '未安排工序的设备要求与保存安排设备分开标明');
   assert(!text(originalTree).includes('实际设备'), '没有实际报工分段的安排不另列实际设备');
   const split = effort(), second = { ref: ref(7), label: '车床02' }, operator = { ref: ref(8), label: '张三' };
@@ -198,7 +200,7 @@ async function identities() {
   split.arrangement = { row_ref: ref(9), start, end: '2026-12-01T10:00:00', machine: split.machine, operator, source: 'internal', occupied_segments: [
     { start, end: '2026-12-01T09:00:00', machine: split.machine, operator }, { start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', machine: split.machine, operator },
     { start: '2026-12-01T09:30:00', end: '2026-12-01T10:00:00', machine: second, operator }] };
-  const splitText = text(expand(h(E.Effort, { value: split, showMachines: true }))).replace(/\s+/g, ' ');
+  const splitText = text(expand(h(E.Effort, { value: split, showMachines: true, resourceCodes: {} }))).replace(/\s+/g, ' ');
   assert(splitText.includes('安排设备 车床01') && splitText.includes('实际设备 车床01、车床02'), '按第二段设备筛出的工序同时列出各段实际设备，相邻同一设备只列一次');
   const large = effort(); large.execution_target_quantity = '9223372036854775807'; assert(text(expand(h(E.Effort, { value: large }))).includes('9,223,372,036,854,775,807'), '大整数量保留原十进制文本');
   const old = effort(); Object.assign(old, { effort_basis: null, target_quantity: null, quantity_basis: 'unknown', setup_standard_hours: null, processing_standard_hours: null, required_standard_hours: null, state: 'unavailable' });
@@ -222,15 +224,20 @@ async function identities() {
     requirement_role: slotted ? 'new_schedule' : 'not_scheduled', allocation_state: slotted ? 'external' : 'deferred', external_cycle_days: slotted ? 2 : null,
     setup_standard_hours: slotted ? 0 : null, processing_standard_hours: slotted ? 0 : null, required_standard_hours: slotted ? 0 : null,
     data_gaps: slotted ? [] : [{ field: 'external_cycle_days', code: 'external_cycle_not_constructed', message: '工序未进入本次外协排槽需求构造，实际外协周期未知。' }] });
-  const effortCells = fixture().data; effortCells.items = effortCells.items.slice(0, 3);
+  const effortCells = fixture().data; effortCells.items = effortCells.items.slice(0, 4);
   Object.assign(effortCells.items[0], { before: externalSide(false), after: externalSide(true) });
   for (const side of ['before', 'after']) Object.assign(effortCells.items[1][side], { setup_standard_hours: 0, required_standard_hours: 5 });
   Object.assign(effortCells.items[2].after, { setup_standard_hours: null, processing_standard_hours: null, required_standard_hours: null, state: 'unavailable', effort_basis: null });
+  const continuationSide = () => ({ ...effort(), state: 'retained_continuation', setup_state: 'retained_in_execution', setup_standard_hours: null, processing_standard_hours: null, required_standard_hours: null });
+  Object.assign(effortCells.items[3], { before: continuationSide(), after: continuationSide() });
   const effortRuntime = runtime(), effortTree = effortRuntime.state.render(() => expand(h(getMod(effortRuntime.window, 'RunDecisionPreparation.jsx').PreparationTable, { data: effortCells, onDrill: () => {} })));
   const effortRow = index => nodes(effortTree).find(node => node.props['data-decision-preparation'] === effortCells.items[index].operation_ref).children.slice(1, 4).map(cell => text(cell));
   assert.deepEqual(effortRow(0), ['外协按周期', '外协按周期', '外协按周期'], '外协两侧同写外协按周期，只写一次');
   assert.deepEqual(effortRow(1), ['0', '5', '5'], '自制零准备工时照写 0');
   assert.deepEqual(effortRow(2), ['2 → 待确认', '5 → 待确认', '7 → 待确认'], '自制缺值写待确认');
+  assert.deepEqual(effortRow(3), ['按预计完工续占，本次不计标准工时', '按预计完工续占，本次不计标准工时', '按预计完工续占，本次不计标准工时'], '在制续占两侧同写专用文案，不显示待确认');
+  const contEffortTree = expand(h(E.Effort, { value: continuationSide() }));
+  assert(text(contEffortTree).includes('按预计完工续占，本次不计标准工时') && !text(contEffortTree).includes('工时需求待确认') && fieldText(contEffortTree, labels.standard_total_hours) === '11 小时', '在制续占工时详情保留归档标准定额且不报缺项');
   for (const slotted of [false, true]) {
     const basis = text(nodes(expand(h(E.Effort, { value: externalSide(slotted) }))).find(node => node.type === 'details' && text(node.children[0]) === '需求依据与数量')).replace(/\s+/g, ' ');
     assert(basis.includes('准备 外协按周期 · 加工 外协按周期') && basis.includes(labels.required_standard_hours + ' 外协按周期') && !basis.includes('0 小时') && !basis.includes('—'), basis);
@@ -243,15 +250,60 @@ async function identities() {
   assert.equal(text(nodes(eventTree).find(node => node.props['data-decision-changeover']).children[1]), WorkbenchFormat.dateTime(event.items[0].next_start), '切换主时间取后序开始，前序完整时间留详情');
   nodes(eventTree).find(node => node.props['data-changeover-operation'] === ref(90)).props.onClick();
   assert.strictEqual(clicks[1], event.items[0].drill.previous, '前序工序名保留正式基准身份和定位');
+  // 前序是所选候选没有排程行的归档完工实绩：facts/changeovers.py 的 unarranged_actual_arrangements 只进候选侧，按工序与实占段
+  // 排（row_ref 为 null、segment_index 从 0 起）；decision_changeovers.py 按前序工序命名事件（changeover_event_ref），drill.previous
+  // 为 null，后序按所选候选的排程行定位。两处前序定位都禁用并提示当前方案无该前序排程行，后序照常定位。
+  const actual = fixture({ comparison_mode: 'candidates' }, 'changeovers').data, actualClicks = [], [arranged] = actual.items;
+  actual.items[0] = { ...arranged, event_side: 'selected', previous_row_ref: null, previous_segment_index: 0, next_segment_index: null,
+    event_ref: ['selected', machine, 'actual:' + arranged.previous_operation_ref, '0', arranged.next_row_ref, ''].join(':'),
+    drill: { previous: null, next: { ...drill({ comparison_mode: 'candidates' }, arranged.next_operation_ref), selected_row_ref: arranged.next_row_ref } } };
+  const actualTree = initialRuntime.state.render(() => expand(h(P.ChangeoverTable, { data: actual, onDrill: value => actualClicks.push(value) })));
+  const actualRow = nodes(actualTree).find(item => item.props['data-decision-changeover'] === actual.items[0].event_ref);
+  assert(text(actualRow.children[0]).includes(WorkbenchTerms.changeover_sides.selected), '候选侧事件标明所选候选');
+  for (const node of [nodes(actualTree).find(item => item.type === 'button' && item.props['data-changeover-operation'] === arranged.previous_operation_ref),
+    nodes(actualTree).find(item => item.type === 'button' && text(item) === '看前序甘特')]) {
+    assert.equal(node.props.disabled, true, '前序没有排程行时禁用前序甘特定位');
+    assert.equal(node.props.title, '当前方案无该前序排程行');
+  }
+  for (const node of [nodes(actualTree).find(item => item.type === 'button' && item.props['data-changeover-operation'] === arranged.next_operation_ref),
+    nodes(actualTree).find(item => item.type === 'button' && text(item) === '看后序甘特')]) {
+    assert.equal(node.props.disabled, false, '后序仍可定位');
+    node.props.onClick();
+  }
+  assert.equal(actualClicks.length, 2);
+  assert(actualClicks.every(value => value === actual.items[0].drill.next), '后序两处定位都按所选候选的排程行');
   event.summary.after.issues = [{ code: 'process_type_unknown', message: '保存安排缺少实际工种身份，切换次数保留已知小计。', operation_ref: ref(101) }];
   const diagnostics = expand(h(P.Summary, { data: event, definitions: prepDefinitions, section: 'changeovers' })); assert(nodes(diagnostics).some(node => node.props.className === 'rd-changeover-diagnostics')); assert.equal(nodes(diagnostics).find(node => node.type === 'reasons').props.rows[0].code, 'process_type_unknown');
+  // 同机同一对工序的两段重叠（上午、下午两段实绩被同一道安排覆盖）逐对各占一行、两端各写起止，不并进按同文合并的缺项；
+  // 去掉上午那段、下午段改编为第 0 段后，下午这一行的键不变。
+  const overlap = (low, high, index) => ({ code: 'arrangement_conflict', message: '设备上的不同工序安排重叠，工种切换统计附冲突状态。', machine_ref: machine, machine_label: '车床01',
+    previous_operation_ref: ref(102), previous_row_ref: ref(702), previous_segment_index: null, previous_display_segment_index: null, previous_start: '2026-12-01T08:30:00', previous_end: '2026-12-01T16:00:00',
+    next_operation_ref: ref(103), next_row_ref: ref(703), next_segment_index: index, next_display_segment_index: index, next_start: '2026-12-01T' + low, next_end: '2026-12-01T' + high });
+  const gap = event.summary.after.issues[0], morning = overlap('09:00:00', '10:00:00', 0), afternoon = overlap('14:00:00', '15:00:00', 1);
+  const overlapTree = issues => { event.summary.after.issues = issues; return expand(h(P.Summary, { data: event, definitions: prepDefinitions, section: 'changeovers' })); };
+  const overlapRows = tree => nodes(tree).filter(node => node.props['data-changeover-overlap']);
+  const bothTree = overlapTree([morning, gap, afternoon]), both = overlapRows(bothTree);
+  assert.equal(both.length, 2, '同机同一对工序的两段重叠逐对展示，不按同文合并');
+  assert.notEqual(both[0].props.key, both[1].props.key, '两段重叠的行键互异');
+  for (const [row, issue] of [[both[0], morning], [both[1], afternoon]]) {
+    assert(text(row).includes('车床01') && text(row).includes(WorkbenchFormat.rangeParts(issue.previous_start, issue.previous_end).title) && text(row).includes(WorkbenchFormat.rangeParts(issue.next_start, issue.next_end).title), '重叠行写设备与两端各自精确起止: ' + text(row));
+  }
+  // 两条报工 08:30:00–09:00:30 与 09:00:10–10:00:00 真实重叠 20 秒：两端起止写到秒，交界不再都显示成 09:00。
+  const [seconds] = overlapRows(overlapTree([{ ...overlap('09:00:10', '10:00:00', null), previous_start: '2026-12-01T08:30:00', previous_end: '2026-12-01T09:00:30' }]));
+  assert(text(seconds).includes('2026-12-01 08:30:00 至 2026-12-01 09:00:30') && text(seconds).includes('2026-12-01 09:00:10 至 2026-12-01 10:00:00'), '重叠交界保留秒数: ' + text(seconds));
+  assert.deepEqual(nodes(bothTree).find(node => node.type === 'reasons').props.rows, [gap], '资料缺项照旧交给同文合并，不混入设备重叠');
+  const [rest] = overlapRows(overlapTree([gap, { ...afternoon, next_segment_index: 0, next_display_segment_index: 0 }]));
+  assert.equal(rest.props.key, both[1].props.key, '去掉上午那段后，下午这一行的键不变');
+  const [unnamed] = overlapRows(overlapTree([{ ...afternoon, machine_label: null }]));
+  assert(text(unnamed).includes(WorkbenchTerms.changeover_name_missing.machine), '设备名称缺失时写词表文案，不留空白: ' + text(unnamed));
   const absent = fixture({ comparison_mode: 'admission_official' }).data; absent.baseline.state = 'absent'; absent.scope.reference_state = 'absent';
   // 受理时没有正式计划（decision_baseline.py 交出空的正式侧）：基准侧 23 道受理工序都是“安排方式待确认”，按 preparation_summary 的 available 为假
   // 八项都不可用（缺料组与三个角色是 0 道），差值因基准缺失也不可用。
   const missingSide = count => ({ value: null, known_subtotal: null, state: 'unavailable', known_count: 0, unknown_count: count, total_count: count,
     scope: 'full_admission', metric_version: 'decision-preparation-v4', member_unit: 'operation', reason: { code: 'reference_required', message: '此比较没有可用的基准需求。' } });
   absent.summary.before = Object.fromEntries(prepKeys.map(key => [key, { ...missingSide(key.startsWith('deferred_') ? 0 : 23), coverage_groups: prepGroups[key.split('_')[0]] }]));
-  absent.summary.deltas = Object.fromEntries(prepKeys.map(key => [key, { value: null, state: 'unavailable', direction: 'neutral', reference_value: null, selected_value: absent.summary.after[key].value }]));
+  absent.summary.deltas = Object.fromEntries(prepKeys.map(key => [key, { value: null, state: 'unavailable', direction: 'neutral', reference_value: null, selected_value: absent.summary.after[key].value,
+    reference_state: 'unavailable', selected_state: absent.summary.after[key].state, reason: absent.summary.before[key].reason }]));
   absent.summary.role_totals.before = Object.fromEntries(['retained', 'execution', 'completed'].map(role => [role, { count: 0, setup_standard_hours: missingSide(0), processing_standard_hours: missingSide(0), required_standard_hours: missingSide(0) }]));
   const missing = text(expand(h(P.Summary, { data: absent, definitions: prepDefinitions, section: 'preparation' }))); assert(missing.includes('排产时尚无正式计划'));
   // 角色道数只由 RoleTotals 渲染：每个角色分基准、当前方案两栏。
@@ -289,12 +341,21 @@ async function identities() {
   vm.runInContext(controls.code, initialRuntime.context, { filename: controls.path });
   const RunCandidateControls = getMod(window, 'RunCandidateControls.jsx');
   const task = { operation_ref: ref(100), row_ref: ref(700), batch_ref: batch, batch_label: 'B-01', process_label: '车削', part_label: '分件轴', sequence: 1, piece_id: 'A', quantity: 20, batch_quantity: 50,
-    start, end, machine: { ref: machine, label: '车床01' }, operator: null, supplier: null, source: 'internal', locked: true, due_date: '2026-12-10', due_state: 'specified', due_issue: null, data_gaps: [], operation_effort: original };
+    start, end, machine: { ref: machine, label: '车床01' }, operator: null, supplier: null, source: 'internal', retention_reason: 'hold_window', due_date: '2026-12-10', due_state: 'specified', due_issue: null, data_gaps: [], operation_effort: original };
   const inspectorPrepared = { graph: {} };
   const inspector = initialRuntime.state.render(() => expand(h(RunCandidateControls.Detail, { data: { tasks: [task] }, prepared: inspectorPrepared, task, onClose: () => {}, onRelated: () => {} })));
   assert.strictEqual(nodes(inspector).find(node => node.type === 'routes').props.index, inspectorPrepared.graph, '候选详情把原准备图直接传给路线');
   const inspectorText = text(inspector).replace(/\s+/g, ' ');
   assert(inspectorText.includes('准备与加工需求') && fieldText(inspector, labels.target_quantity).startsWith('10') && fieldText(inspector, labels.execution_target_quantity).startsWith('20') && fieldText(inspector, labels.remaining_quantity) === '20', '甘特详情直接读取同一份保存需求');
+  assert.equal(fieldText(inspector, '保留原因'), '不重排时段保留', '工序详情按词表写保存的保留原因，不显示内部码');
+  // 未安排的工序（row_ref 为 null）只带工序自己的资料与来源，没有安排就没有保留原因这一项。
+  const unplanned = Object.fromEntries(Object.entries({ ...task, source: 'external', row_ref: null, status: 'unscheduled',
+    reason: { code: 'candidate_operation_unscheduled', message: '这个候选方案没有给这道工序排时间。' }, occupied_segments: [] })
+    .filter(([key]) => !['retention_reason', 'start', 'end', 'machine', 'operator', 'supplier'].includes(key)));
+  const unplannedTree = initialRuntime.state.render(() => expand(h(RunCandidateControls.Detail, { data: { tasks: [task] }, prepared: inspectorPrepared, task: unplanned, onClose: () => {}, onRelated: () => {} })));
+  assert(!nodes(unplannedTree).some(node => node.type === 'dt' && text(node) === '保留原因'), '未安排工序的详情不列保留原因');
+  assert.equal(fieldText(unplannedTree, '来源'), '外协', '未安排工序按它保存的来源写来源');
+  assert.equal(fieldText(unplannedTree, '安排状态'), '这个候选方案没有给这道工序排时间。');
   for (const [patch, expectedDue] of [
     [{ due_date: '2026-10-16', due_state: 'specified', due_issue: null, data_gaps: [] }, '2026-10-16'],
     [{ due_date: null, due_state: 'invalid', due_issue: 'due_date_missing', data_gaps: [{ field: 'due_date', code: 'not_recorded', message: '排产时没有记下这一项。' }] }, '交期缺失'],
@@ -341,7 +402,7 @@ async function identities() {
     : ['expected_operation_count', 'scheduled_operation_count', 'unplanned_operation_count', 'deferred_operation_count'].includes(key) ? 'operation'
     : key.startsWith('machine_') ? 'machine' : key.startsWith('operator_') ? 'operator' : 'record';
   candidate.metrics = Object.fromEntries(coreDefinitions.map(definition => [definition.key, { ...metric(2, unitFor(definition.key)), scope: definition.scope, metric_version: definition.metric_version }]));
-  candidate.deltas = Object.fromEntries(coreDefinitions.map(definition => [definition.key, delta(2, 2)]));
+  candidate.deltas = Object.fromEntries(coreDefinitions.map(definition => [definition.key, sideDelta(metric(2), metric(2))]));
   const runOptions = { primary_objective: 'min_overdue', target_objectives: ['min_overdue', 'min_tardiness', 'min_changeover'],
     time_budget_seconds: 10, algo_mode: 'improve', graph_analysis_mode: 'off' };
   // 推荐方案是所选候选：完成范围与工序安排各自带回跳位置，指标对比逐项覆盖指标目录。
@@ -352,7 +413,7 @@ async function identities() {
       range_start: start, range_end: end, comparison_tab: 'preparation', detail_query: {} } };
   const differences = coreDefinitions.map(definition => ({ metric_key: definition.key, label: definition.label, unit: definition.unit, scope: definition.scope, source: definition.source,
     metric_version: definition.metric_version, precision: definition.precision, text: '持平', value: 0, reference_value: 2, selected_value: 2, state: 'comparable', direction: 'equal',
-    reason: null, compared_batch_count: 0, sample_compared_batch_refs: [], supporting_refs: [] }));
+    reference_state: 'complete', selected_state: 'complete', reason: null, compared_batch_count: 0, sample_compared_batch_refs: [], supporting_refs: [] }));
   const recommendation = { recommendation_version: 'decision-recommendation-v1', state: 'available', candidate_ref: chosen, viewed_candidate_ref: chosen,
     recommendation_type: 'complete', headline: '推荐所选候选。', completion_scope: completionScope,
     axes: { algorithm: { state: 'selected', reason_code: basis.reason_code, evidence_state: basis.evidence_state },
@@ -362,11 +423,13 @@ async function identities() {
       benefits: [], costs: [], all_differences: differences, common_completed_delivery: null } };
   const overview = { ...full, data: { run: { run_ref: run, accepted_at: start, finished_at: end }, scope: { ...full.data.scope, run_options: runOptions }, baseline: full.data.baseline,
     candidates: [candidate], metric_definitions: coreDefinitions, catalog_complete: true, selection_basis: basis,
+    reference_attributions: { admission_official: 'plan_difference', [chosen]: null },
     recommendation } };
   runAnswer = overview;
   assert.deepEqual(clone((await A.decision(run, { comparison_mode: 'admission_official', selected_candidate_ref: chosen, range_start: start, range_end: end })).data), clone(overview.data),
     '准备需求回跳的总览夹具走真实RunDecisionAPI.decision读取与快照绑定');
-  const recalled = [], navigation = [], detailQueries = { preparation: { page: 2, size: 20, machine_ref: machine, batch_ref: batch, allocation_state: 'unplanned', work_scope: 'remaining', snapshot_ref: token }, changeovers: { event_side: 'reference', sort: 'machine_label', order: 'desc' } };
+  const recalled = [], navigation = [], detailQueries = { preparation: { page: 2, size: 20, machine_ref: machine, batch_ref: batch, allocation_state: 'unplanned', work_scope: 'remaining', snapshot_ref: token }, changeovers: { event_side: 'reference', sort: 'machine_label', order: 'desc' },
+    resources: { page: 3, heatmap_page: 2, day_page: 4, day_resource_ref: machine, snapshot_ref: token, day_snapshot_ref: 'd'.repeat(32) } };
   const mainRuntime = runtime(), mainWindow = mainRuntime.window;
   const queryStub = { useQuery: (load, deps, { enabled = true } = {}) => { const result = enabled ? overview : null; return { result, shown: result, loading: false, error: null }; } };
   mainWindow.__wbRuntime.setStubs({
@@ -380,8 +443,14 @@ async function identities() {
   const pane = nodes(comparison).find(node => node.type === 'preparation-pane'); assert.equal(pane.props.query.page, 2); assert.equal(pane.props.query.snapshot_ref, token); assert.equal(pane.props.query.work_scope, 'remaining');
   pane.props.onDrill(full.data.items[0].drill.reference); assert.equal(navigation[0].context.plan_ref, plan); assert.equal(navigation[0].context.resource_view, 'selected_batches');
   assert.equal(navigation[0].context.return_to.view, 'analysis'); const returned = navigation[0].context.return_to.context;
-  assert.deepEqual(clone(returned.detail_queries.preparation), detailQueries.preparation); assert.deepEqual(clone(returned.detail_queries.changeovers), { machine_ref: machine, ...detailQueries.changeovers });
-  assert.equal(returned.detail_queries.resources.resource_ref, machine); assert.equal(returned.comparison_tab, 'preparation');
+  // 页面记忆（返回链、历史条目与侧栏记忆）里的明细条件保留页码、筛选和排序，不存 15 分钟就过期的快照票；页内内存里的条件照旧带票同票翻页（上面 pane 收到 token）。
+  const { snapshot_ref: _preparationTicket, ...preparationRemembered } = detailQueries.preparation;
+  const { snapshot_ref: _resourceTicket, day_snapshot_ref: _dayTicket, ...resourcesRemembered } = detailQueries.resources;
+  assert.deepEqual(clone(returned.detail_queries.preparation), preparationRemembered, '返回链里的准备明细条件保留第 2 页与筛选，不带快照票'); assert.deepEqual(clone(returned.detail_queries.changeovers), { machine_ref: machine, ...detailQueries.changeovers });
+  assert.deepEqual(clone(returned.detail_queries.resources), { resource_kind: 'machine', resource_ref: machine, ...resourcesRemembered }, '返回链里的资源明细条件保留资源、热力图与逐日页码，不带快照票与逐日票');
+  assert.equal(returned.comparison_tab, 'preparation');
+  assert(recalled.length > 0 && recalled.every(value => !JSON.stringify(value.detail_queries).includes('snapshot_ref')), '方案对比页发布的快照里各明细分区都不带快照票');
+  assert.deepEqual(clone(recalled.at(-1).detail_queries), clone(returned.detail_queries), '快照与返回链是同一份页面记忆');
 }
 const turns = () => new Promise(resolve => setImmediate(resolve));
 async function session() {
@@ -389,6 +458,8 @@ async function session() {
     const state = hooks(), { window: local } = runtime(state), localAPI = getMod(local, 'RunDecisionAPI.js'), localPrep = getMod(local, 'RunDecisionPreparation.jsx'), calls = [], signals = [], overview = { data: { run: { run_ref: run }, scope: fixture().data.scope, metric_definitions: prepDefinitions }, meta: { snapshot_ref: token } };
     // Pane-ownership check: the section read's own validation is covered by transport() below; here only its answers are counted.
     localAPI[section] = async (run, q, signal) => { calls.push(clone(q)); signals.push(signal); if (calls.length === 1) throw new Error('首读失败'); return fixture(q, section); };
+    // 用户改筛选、排序、翻页或每页条数时解开侧栏锁；首读、刷新、隐藏重开与上层换票不解锁。
+    let unlocks = 0; local.__wbRuntime.setStubs({ 'WorkbenchPageContext.jsx': { usePageLocate: () => ({ unlockSidebar() { unlocks++; } }) } });
     const props = { result: overview, section, query: {}, onQuery: q => { props.query = q; }, enabled: true };
     let tree; async function render() { for (let i = 0; i < 3; i++) { tree = state.render(() => localPrep.Pane(props)); state.flush(); await turns(); } }
     await render(); assert.equal(calls.length, 1); assert(nodes(tree).some(node => node.type === 'error-box' && node.props.error));
@@ -399,8 +470,9 @@ async function session() {
     assert.equal(calls.length, 2, '隐藏准备与切换面板在上层刷新后不提前读取');
     props.enabled = true; await render(); assert.equal(calls.length, 3, '重开准备与切换面板只读当前上层快照一次');
     console.log(JSON.stringify({ r18_preparation: { section, same_snapshot_reopen: 0, hidden_refresh: 0, refreshed_reopen: 1 } }));
-    nodes(tree).find(node => node.type === 'pager').props.onPage(2); await render(); assert.equal(calls.at(-1).page, 2); assert.equal(calls.at(-1).snapshot_ref, token);
-    nodes(tree).find(node => node.props['aria-label'] === '准备与切换设备').props.onChange({ target: { value: machine } }); await render(); assert.equal(calls.at(-1).page, 1); assert.equal(calls.at(-1).snapshot_ref, undefined); assert.equal(calls.at(-1).machine_ref, machine);
+    assert.equal(unlocks, 0, '准备与切换首读、刷新、隐藏重开与上层换票不解锁侧栏');
+    nodes(tree).find(node => node.type === 'pager').props.onPage(2); await render(); assert.equal(calls.at(-1).page, 2); assert.equal(calls.at(-1).snapshot_ref, token); assert.equal(unlocks, 1, '准备与切换翻页解锁侧栏');
+    nodes(tree).find(node => node.props['aria-label'] === '准备与切换设备').props.onChange({ target: { value: machine } }); await render(); assert.equal(unlocks, 2, '准备与切换换设备解锁侧栏'); assert.equal(calls.at(-1).page, 1); assert.equal(calls.at(-1).snapshot_ref, undefined); assert.equal(calls.at(-1).machine_ref, machine);
     const filterValue = section === 'preparation' ? 'unplanned' : 'reference'; nodes(tree).find(node => node.type === 'select' && node.children.some(child => child && child.type === 'option' && child.props.value === filterValue)).props.onChange({ target: { value: filterValue } }); await render();
     assert.equal(calls.at(-1)[section === 'preparation' ? 'allocation_state' : 'event_side'], section === 'preparation' ? 'unplanned' : 'reference');
     if (section === 'preparation') {
@@ -458,8 +530,9 @@ async function session() {
     const drills = [], current = 'n'.repeat(32); props.onDrill = value => drills.push(value);
     // 明细表拿到的 onDrill 为空时各定位按钮不可点（见上方 PreparationTable / ChangeoverTable 的直接渲染）。
     const table = () => nodes(tree).find(node => [localPrep.PreparationTable, localPrep.ChangeoverTable].includes(node.type)), pager = () => nodes(tree).find(node => node.type === 'pager'), size = () => nodes(tree).find(node => node.props['aria-label'] === '准备与切换每页条数'), selects = () => nodes(tree).filter(node => node.type === 'select');
-    const blocked = message => { assert(table(), message + '：旧明细照常显示'); assert.equal(table().props.onDrill, null, message + '：定位甘特不可点'); assert.equal(pager().props.disabled, true, message + '：分页不可点'); assert.equal(size().props.disabled, true, message + '：每页条数不可改'); assert(selects().length >= 5 && selects().every(node => node.props.disabled === true), message + '：筛选排序下拉框不可改'); };
-    await render(); assert.equal(typeof table().props.onDrill, 'function'); assert.equal(pager().props.disabled, false); assert.equal(size().props.disabled, false); assert(selects().length >= 5 && selects().every(node => node.props.disabled === false));
+    const refresh = () => nodes(tree).find(node => node.props['aria-label'] === '刷新准备与切换明细');
+    const blocked = message => { assert(table(), message + '：旧明细照常显示'); assert.equal(table().props.onDrill, null, message + '：定位甘特不可点'); assert.equal(pager().props.disabled, true, message + '：分页不可点'); assert.equal(size().props.disabled, true, message + '：每页条数不可改'); assert(selects().length >= 5 && selects().every(node => node.props.disabled === true), message + '：筛选排序下拉框不可改'); assert.equal(refresh().props.disabled, true, message + '：刷新不可点，不按旧范围重读或清空'); };
+    await render(); assert.equal(typeof table().props.onDrill, 'function'); assert.equal(pager().props.disabled, false); assert.equal(size().props.disabled, false); assert(selects().length >= 5 && selects().every(node => node.props.disabled === false)); assert(!refresh().props.disabled, '落定后刷新可点');
     let release; localAPI[section] = (run, q) => { calls.push(clone(q)); return new Promise(resolve => { release = () => { const value = fixture(q, section); value.meta.snapshot_ref = q.snapshot_ref || current; resolve(value); }; }); };
     props.stale = true; await render(); blocked('上层过渡展示期间');
     const parentReads = calls.length; props.stale = false; props.result = { ...overview, meta: { snapshot_ref: 'u'.repeat(32) } }; await render();
@@ -490,5 +563,74 @@ async function transport() {
     assert.equal(params.get('work_scope'), section === 'preparation' ? 'remaining' : null); assert.equal(params.get('batch_ref'), section === 'preparation' ? batch : null);
   }
 }
-async function main() { await identities(); await session(); await transport(); console.log('decision preparation contract: saved target/effort vs AJ execution facts, neutral coverage, exact remaining row/drill, work scope paging/filters/export, retry/cancellation passed'); }
+async function sameNameMachineContracts() {
+  const m2 = ref(201), hiddenRef = ref(202);
+  const codes = { [machine]: 'M1', [m2]: 'M2', [hiddenRef]: 'M3' };
+  // 1. RunOperationEffort.Effort 渲染设备 / 实际设备 / 计划段设备时用 编码 · 名称
+  const split = effort();
+  split.machine = { ref: machine, label: '立式加工中心' };
+  split.machine_basis = 'saved_arrangement';
+  split.arrangement = {
+    row_ref: ref(210),
+    start,
+    end: '2026-12-01T11:00:00',
+    machine: split.machine,
+    operator: { ref: ref(211), label: '张工' },
+    source: 'internal',
+    occupied_segments: [
+      { role: 'actual', start, end: '2026-12-01T09:00:00', machine: split.machine, operator: { ref: ref(211), label: '张工' } },
+      { role: 'planned', start: '2026-12-01T09:00:00', end: '2026-12-01T11:00:00', machine: { ref: m2, label: '立式加工中心' }, operator: { ref: ref(211), label: '张工' } },
+    ],
+  };
+  const effText = text(expand(h(E.Effort, { value: split, showMachines: true, resourceCodes: codes }))).replace(/\s+/g, ' ');
+  assert(effText.includes('安排设备 M1 · 立式加工中心'), 'Wave 2: RunOperationEffort 安排设备带业务编码');
+  assert(effText.includes('实际设备 M1 · 立式加工中心'), 'Wave 2: RunOperationEffort 实际设备带业务编码');
+  assert(effText.includes('计划段设备 M2 · 立式加工中心'), 'Wave 2: RunOperationEffort 计划段设备带业务编码');
+
+  // 2. ChangeoverTable + Overlaps 渲染同名设备带业务编码
+  const coData = fixture(common, 'changeovers').data;
+  coData.resource_business_codes = codes;
+  coData.items[0].machine_ref = machine;
+  coData.items[0].machine_label = '立式加工中心';
+  coData.summary.after.issues = [{
+    code: 'arrangement_conflict',
+    machine_ref: m2,
+    machine_label: '立式加工中心',
+    previous_batch_label: 'B1',
+    previous_process_label: '车削',
+    previous_start: '2026-12-01T08:00:00',
+    previous_end: '2026-12-01T09:00:00',
+    next_batch_label: 'B2',
+    next_process_label: '精车',
+    next_start: '2026-12-01T08:30:00',
+    next_end: '2026-12-01T10:00:00',
+  }];
+  const coText = text(expand(h(P.ChangeoverTable, { data: coData, onDrill() {} })));
+  assert(coText.includes('M1 · 立式加工中心'), 'Wave 2: ChangeoverTable 同名设备带业务编码');
+  const coDefs = [
+    { key: 'type_changeover_count', label: '工种切换', unit: '次', precision: 0 },
+    { key: 'changed_machine_count', label: '换型设备', unit: '台', precision: 0 },
+  ];
+  const overlapText = text(expand(h(P.Summary, { data: coData, section: 'changeovers', definitions: coDefs })));
+  assert(overlapText.includes('M2 · 立式加工中心'), 'Wave 2: Overlaps 同名设备带业务编码');
+
+  // 3. 设备下拉选项（含无切换安排隐藏设备）带业务编码
+  const local = runtime(), localPrep = getMod(local.window, 'RunDecisionPreparation.jsx'), localAPI = getMod(local.window, 'RunDecisionAPI.js');
+  localAPI.changeovers = async (_run, q) => {
+    const val = fixture(q, 'changeovers');
+    val.data.resource_business_codes = codes;
+    val.data.filter_options.machines = [{ ref: machine, label: '立式加工中心' }, { ref: m2, label: '立式加工中心' }];
+    val.data.selected_machine = { ref: hiddenRef, label: '立式加工中心', kind: 'machine' };
+    return val;
+  };
+  const paneOverview = { meta: { snapshot_ref: token }, data: { run: { run_ref: run }, scope: coData.scope, metric_definitions: coDefs } };
+  const props = { result: paneOverview, stale: false, section: 'changeovers', query: { machine_ref: hiddenRef }, onQuery() {}, onDrill() {}, enabled: true };
+  let tree;
+  for (let i = 0; i < 3; i++) { tree = local.state.render(() => localPrep.Pane(props)); local.state.flush(); await turns(); }
+  const select = nodes(tree).find(n => n.props['aria-label'] === '准备与切换设备');
+  const optionTexts = nodes(select).filter(n => n.type === 'option').map(n => text(n));
+  assert(optionTexts.includes('M1 · 立式加工中心') && optionTexts.includes('M2 · 立式加工中心'), 'Wave 2: 设备筛选下拉同名设备带业务编码');
+  assert(optionTexts.includes('M3 · 立式加工中心（无切换安排）'), 'Wave 2: 隐藏设备下拉选项带业务编码');
+}
+async function main() { await identities(); await session(); await transport(); await sameNameMachineContracts(); console.log('decision preparation contract: saved target/effort vs AJ execution facts, neutral coverage, exact remaining row/drill, work scope paging/filters/export, retry/cancellation passed'); }
 main().catch(error => { console.error(error); process.exitCode = 1; });

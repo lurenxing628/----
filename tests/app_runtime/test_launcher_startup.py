@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from tools.quality_gate_shared import resolve_powershell_executable
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -960,8 +961,16 @@ sys.exit(99 if connects else rc)
 @pytest.mark.parametrize(
     ("case_kind", "expected_error_fragment", "expected_log_fragment"),
     [
-        ("v51", "SchemaVersion=51 低于当前程序支持版本 52", "SchemaVersion=51 低于当前程序支持版本 52"),
-        ("v53", "SchemaVersion=53 高于当前程序支持版本 52", "SchemaVersion=53 高于当前程序支持版本 52"),
+        (
+            "older_version",
+            f"SchemaVersion={CURRENT_SCHEMA_VERSION - 1} 低于当前程序支持版本 {CURRENT_SCHEMA_VERSION}",
+            f"SchemaVersion={CURRENT_SCHEMA_VERSION - 1} 低于当前程序支持版本 {CURRENT_SCHEMA_VERSION}",
+        ),
+        (
+            "newer_version",
+            f"SchemaVersion={CURRENT_SCHEMA_VERSION + 1} 高于当前程序支持版本 {CURRENT_SCHEMA_VERSION}",
+            f"SchemaVersion={CURRENT_SCHEMA_VERSION + 1} 高于当前程序支持版本 {CURRENT_SCHEMA_VERSION}",
+        ),
         ("schema_mismatch", None, "bad_core_schema: WorkCalendar"),
     ],
 )
@@ -987,11 +996,11 @@ def test_app_main_writes_clear_version_incompatible_launch_error_and_releases_lo
     backup_dir = runtime_dir / "backups"
     database.ensure_schema(str(db_path), logging.getLogger(__name__))
     with closing(database.get_connection(str(db_path))) as conn, conn:
-        if case_kind == "v51":
-            conn.execute("UPDATE SchemaVersion SET version = 51 WHERE id = 1")
+        if case_kind == "older_version":
+            conn.execute("UPDATE SchemaVersion SET version = ? WHERE id = 1", (CURRENT_SCHEMA_VERSION - 1,))
             conn.execute("DROP TABLE WorkCalendar")
-        elif case_kind == "v53":
-            conn.execute("UPDATE SchemaVersion SET version = 53 WHERE id = 1")
+        elif case_kind == "newer_version":
+            conn.execute("UPDATE SchemaVersion SET version = ? WHERE id = 1", (CURRENT_SCHEMA_VERSION + 1,))
             conn.execute("DROP TABLE WorkCalendar")
         else:
             conn.executescript(

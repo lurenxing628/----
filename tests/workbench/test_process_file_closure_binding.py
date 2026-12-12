@@ -135,7 +135,8 @@ def test_route_parsing_import_ignores_unrelated_op_type_bindings_on_selected_and
     preview = file_api.preview_rows("route", [{"business_code": "P79", "route_raw": "10车削20热处理"}], target=target)
     assert preview["data"]["can_confirm"], preview
     differences = preview["data"]["rows"][0]["route_summary"]["differences"]
-    assert differences[1]["operation"]["supplier_label"] == "热处理厂"
+    # PROC-S 与 A-S 两家都能承接热处理：路线预检留空供应商，仍绑定两家候选供应商的能力集。
+    assert differences[1]["operation"]["supplier_label"] is None
     if action == "insert":
         file_api.execute(
             "INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES (?,'PZ-EX')",
@@ -210,7 +211,7 @@ def test_hours_import_reads_no_shared_dictionary_and_ignores_their_changes(file_
     seed_parts(file_api)
     file_api.prepare()
     with monkeypatch.context() as patch:
-        for name in ("op_type_catalog", "outsourcing_catalog", "references_by_ids"):
+        for name in ("op_type_catalog", "outsourcing_catalog"):
             patch.setattr(WorkbenchProcessQueryRepository, name, unread)
         preview = file_api.preview_rows("hours", [{"business_code": PART, "sequence": 10, "unit_hours": 2}])
         assert preview["data"]["can_confirm"], preview
@@ -323,16 +324,22 @@ def test_supplier_rename_leaves_hours_and_text_route_imports_current(file_api, k
         assert (part["part_name"], part["remark"]) == ("改过的名称", "改过的备注")
 
 
-def test_op_type_rename_leaves_a_text_route_import_current_but_resets_the_confirmations_hours_depend_on(file_api):
+def test_op_type_rename_keeps_stamps_and_quotas_and_leaves_route_and_hours_imports_current(file_api):
     route = file_api.preview_rows("route", [{"business_code": PART, "remark": "改过的备注"}])
     assert route["data"]["can_confirm"]
     rename(file_api, "op_type", "PROC-Q", "精检")
     assert success(file_api.file_post("route", "confirm", file_api.file_body(route)))["result"] == "committed"
-    # 工种改名按既定规则回退用它的零件的归属与工时确认：闭包模板行真的变了，工时导入照旧按过期拒绝。
+    # 工种改名只是改名：用它的零件的确认章与定额原样保留，闭包模板行没变，工时导入票照常有效。
     file_api.prepare()
     hours = file_api.preview_rows("hours", [{"business_code": PART, "sequence": 10, "unit_hours": 2}])
+    part_before = file_api.rows("Parts", "part_no=?", (PART,))
+    operations_before = file_api.rows("PartOperations", "part_no=?", (PART,))
+    assert part_before[0]["source_confirmed_at"] is not None
     rename(file_api, "op_type", "PROC-IN", "精车")
-    rejected(file_api.file_post("hours", "confirm", file_api.file_body(hours)), "stale_write")
+    assert file_api.rows("Parts", "part_no=?", (PART,)) == part_before
+    assert file_api.rows("PartOperations", "part_no=?", (PART,)) == operations_before
+    assert success(file_api.file_post("hours", "confirm", file_api.file_body(hours)))["result"] == "committed"
+    assert file_api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_hours"] == 2
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["text_only", "mixed_route"])
@@ -367,7 +374,9 @@ def test_exported_readable_equivalent_route_stays_current_when_its_exclusive_sup
     assert preview["data"]["can_confirm"], preview
     rows_by_code = {row["business_code"]: row for row in preview["data"]["rows"]}
     assert rows_by_code["EXP-B"]["result"] == "update"
-    assert rows_by_code["EXP-B"]["route_summary"] is None
+    # 同义写法不写路线，逐道明细只供核对，不进写票：下面只给它独用的供应商改名，原票照样有效。
+    [shown] = rows_by_code["EXP-B"]["route_summary"]["differences"]
+    assert (shown["change"], shown["operation"]["supplier_label"]) == ("retained", "热处理厂")
     if mixed:
         assert rows_by_code["EXP-A"]["route_summary"]["can_confirm_route"] is True
 
@@ -590,7 +599,7 @@ def test_route_import_adding_both_category_op_type_ignores_unselected_outsourcin
     added = preview["data"]["rows"][0]["route_summary"]["differences"][1]
     assert (added["after"], added["operation"]["source_suggestion"], added["operation"]["supplier_label"]) == (
         "激光切割",
-        "internal",
+        None,
         None,
     )
 
@@ -621,7 +630,7 @@ def test_route_import_adding_both_category_op_type_ignores_unselected_outsourcin
         persisted = file_api.rows("PartOperations", "part_no='P79' AND seq=20 AND status='active'")[0]
         assert (persisted["op_type_id"], persisted["source"], persisted["supplier_id"]) == (
             "PROC-BOTH",
-            "internal",
+            None,
             None,
         )
     else:

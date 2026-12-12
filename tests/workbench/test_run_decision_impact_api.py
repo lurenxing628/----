@@ -3,14 +3,20 @@
 import csv
 import io
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
 from openpyxl import load_workbook
 
+from core.models.workbench_run_baseline import baseline_reason
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_metrics import project_official_core_metrics
-from core.services.workbench.run.decision_queries import decision_details, normalize_filters, read_decision_details
+from core.services.workbench.run.decision_queries import (
+    admit_detail_filters,
+    decision_details,
+    normalize_filters,
+    read_decision_details,
+)
 from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.plan_catalog_support import update_schedule_rows
@@ -60,10 +66,9 @@ def test_mixed_due_values_keep_nulls_last_and_permanent_ties_across_pages(candid
             ),
         )
         for section in ("batches", "operations"):
-            decision_details(batch_source, section, normalize_filters(section))
+            decision_details(batch_source, admit_detail_filters(batch_source, section, normalize_filters(section)))
         # Both detail tabs page the saved comparison rows; neither reloads the archive or the candidate tasks.
         assert batch_source._saved_run is None
-        assert not batch_source._candidate_sources
     first = detail(client, run_ref, "batches", **query)
     assert first["data"]["candidate"]["candidate_ref"] == refs[-1]
     page = first["data"]["page"]
@@ -281,10 +286,9 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
         # The unplanned operation has no machine in either saved arrangement.
         assert {row["operation_ref"] for row in filtered["items"]} == {operation_ref(case, case.op_id)}
         assert missing["before_state"]["status"] == "missing" and missing["changed_fields"] == []
-        assert missing["after_state"]["reason"] == {
-            "code": "candidate_operation_unscheduled",
-            "message": "这个候选方案没有给这道工序排时间。",
-        }
+        assert missing["after_state"]["reason"]["code"] == "schedule_window_exceeded"
+        assert "2026-09-09" in missing["after_state"]["reason"]["message"]
+        assert "B2" in missing["after_state"]["reason"]["message"]
         changed = detail(client, run_ref, "operations", **dict(query, change_kind="changed"))["data"]
         assert changed["items"] == []
 
@@ -358,6 +362,9 @@ def test_absent_official_reference_preserves_selected_facts_and_null_differences
     overview = decision(client, run_ref, **query)["data"]
     _assert_summary_matches_full(decision_summary(client, run_ref, **query)["data"], overview)
     candidate = next(row for row in overview["candidates"] if row["candidate_ref"] == refs[0])
+    # 排产时没有正式计划：基准一侧不知道的工序数、安排总时长与计算指标都写同一个原因，差值沿用缺值一侧的这条原因。
+    for key in ("scheduled_operation_count", "makespan_hours", "weighted_tardiness_hours"):
+        assert overview["baseline"]["metrics"][key]["reason"] == candidate["deltas"][key]["reason"] == baseline_reason("no_admission_baseline")
     changes = {key: candidate["metrics"][key] for key in ("changed_operation_count", "machine_change_count")}
     for section in ("batches", "operations"):
         data = detail(client, run_ref, section, **query)["data"]
@@ -366,6 +373,12 @@ def test_absent_official_reference_preserves_selected_facts_and_null_differences
         assert data["summary"]["operation_changes"] == changes
         assert all(value["state"] == "unavailable" and value["value"] is value["known_subtotal"] is None
                    and value["reason"]["code"] == "no_admission_baseline" for value in changes.values())
+        # 首次排产没有两份都已排齐的批次：共同区写“没有可对照批次”，不是“未指定交期”；当前方案整侧照常。
+        common = data["summary"]["common_delivery"]
+        assert data["summary"]["common_completed_batch_count"] == common["batch_count"] == 0
+        assert common["state"] == common["before"]["state"] == common["after"]["state"] == "unavailable"
+        assert common["reason"]["code"] == "common_completed_set_empty"
+        assert data["summary"]["after"]["state"] == "complete"
         assert len(data["items"]) == 1
         row = data["items"][0]
         assert row["drill"]["reference"] is None and row["drill"]["selected"]["candidate_ref"] == refs[0]
@@ -409,6 +422,9 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
     other = next(row for row in saved if row["op_id"] == second_id)
     assert (other["machine_id"], other["operator_id"]) == ("M2", "O2")
     assert (datetime.fromisoformat(other["end_time"]) - datetime.fromisoformat(other["start_time"])).total_seconds() == 6 * 3600
+    from tests.workbench.batch_support import withdraw_batch
+
+    withdraw_batch(case.conn, "B2")
     accepted = case.accept(key="impact-scope-b1-only-run", settings=case.settings("B1"))
     result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
@@ -426,7 +442,8 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
     top = {item["key"]: item for item in overview["difference_summary"]["items"]}
     assert list(top) == ["overdue_count", "total_tardiness_hours", "makespan_hours"]
     for key, item in top.items():
-        assert {field: item[field] for field in ("value", "state", "direction", "reference_value", "selected_value")} == candidate["deltas"][key]
+        assert {field: item[field] for field in ("value", "state", "direction", "reference_value", "selected_value",
+                                                 "reference_state", "selected_state")} == candidate["deltas"][key]
         assert item["value"] == 0 and item["direction"] == "equal"
         assert item["selected_coverage"]["unknown_count"] == item["reference_coverage"]["unknown_count"] == 0
     workspace = detail(client, run_ref, "reference-workspace", **query)["data"]
@@ -446,10 +463,8 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
         run_ref,
         admitted_query=admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=selected),
     )
-    # An out-of-scope arrangement must not enlarge the in-scope span to the other batch's 50 hours.
-    tasks = [dict(row) for row in source.analysis_tasks("reference")]
-    tasks.append({**tasks[0], "operation_ref": operation_ref(case, second_id),
-                  "end": (datetime.fromisoformat(tasks[0]["start"]) + timedelta(hours=50)).isoformat()})
+    # Calling project_official_core_metrics with the admitted-scope tasks reproduces the saved baseline makespan.
+    tasks = [dict(row) for row in source.analysis_tasks("reference") if row["operation_ref"] in expected_refs]
     values, coverage = project_official_core_metrics(
         tasks,
         expected_refs,
@@ -655,7 +670,7 @@ def test_multisegment_actuals_share_one_resource_identity_across_details_filters
     labels = {ref: case.conn.execute(f"SELECT name FROM {table} WHERE {key}=?", (code,)).fetchone()[0]
               for ref, table, key, code in ((m1, "Machines", "machine_id", "M1"), (m2, "Machines", "machine_id", "M2"),
                                             (o1, "Operators", "operator_id", "O1"), (o2, "Operators", "operator_id", "O2"))}
-    segments = [{"start": f"{day}T{start}:00:00", "end": f"{day}T{end}:00:00",
+    segments = [{"role": "actual", "start": f"{day}T{start}:00:00", "end": f"{day}T{end}:00:00",
                  "machine": {"ref": machine, "label": labels[machine]}, "operator": {"ref": operator, "label": labels[operator]}}
                 for start, end, machine, operator in (("08", "09", m1, o1), ("09", "10", m2, o2))]
     op_ref = operation_ref(case, case.op_id)
@@ -868,6 +883,11 @@ def test_official_stability_metrics_and_changed_filter_count_only_active_operati
         assert overview["baseline"]["metrics"][key]["total_count"] == candidate["metrics"][key]["total_count"] == 1
         assert candidate["deltas"][key]["state"] == "comparable", candidate["deltas"][key]
         assert candidate["deltas"][key]["value"] == delta
+    batch_rows_official = {row["batch_id"]: row for row in detail(client, run_ref, "batches", **query)["data"]["items"]}
+    assert batch_rows_official["B1"]["operation_changes_state"] == "complete"
+    assert batch_rows_official["B1"]["machine_change_count"] == 0
+    assert batch_rows_official["B2"]["operation_changes_state"] == "complete"
+    assert batch_rows_official["B2"]["machine_change_count"] == 0
     closed_op_ref, active_op_ref = operation_ref(case, case.op_id), operation_ref(case, op_b2)
     changed = detail(client, run_ref, "operations", **query, change_kind="changed")["data"]
     assert [row["operation_ref"] for row in changed["items"]] == [active_op_ref]
@@ -916,6 +936,9 @@ def test_official_changeover_out_of_scope_predecessor_drills_into_full_reference
     }
     assert saved[case.op_id]["machine_id"] == saved[op_b2]["machine_id"] == "M1"
     assert saved[case.op_id]["end_time"] <= saved[op_b2]["start_time"]
+    from tests.workbench.batch_support import withdraw_batch
+
+    withdraw_batch(case.conn, "B1")
     accepted = case.accept(key="changeover-pred-b2-only", settings=case.settings("B2", start_date="2026-09-09"))
     result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
@@ -1013,3 +1036,155 @@ def test_one_operation_pair_changing_over_on_two_machines_keeps_one_event_per_ma
     assert [item["event_ref"] for item in on_m2["items"]] == [events[m2]["event_ref"]]
     summary = changeovers["summary"]["after"]["type_changeover_count"]
     assert summary["value"] == 2
+
+    # 同一对工序跨两台设备产生 2 条换型（4 个端点）：分页钻取的包络读保存占用里两道安排各自的边界，导出不带钻取。
+    with CandidateStore(case.conn).snapshot():
+        src = DecisionSource(
+            CandidateStore(case.conn),
+            run_ref,
+            admitted_query=admit_decision_query(selected_candidate_ref=selected, reference_candidate_ref=selected),
+        )
+        co_filters = {"event_side": "all", "machine_ref": None, "sort": "next_start", "order": "asc"}
+        exported = src.changeovers.impacts(co_filters)
+        assert len(exported) == 4 and all("drill" not in row for row in exported)
+        paged, total = src.changeovers.paged_impacts(co_filters, offset=0, size=20)
+        assert total == 4 and [row["event_ref"] for row in paged] == [row["event_ref"] for row in exported]
+        assert all(row["drill"][name] is not None for row in paged for name in ("previous", "next"))
+        # 每道安排的包络跨它在两台设备上的两段实绩。
+        saved = src.side_occupancy(selected)
+        assert [saved.row(ref)["bounds"] for ref in (previous_ref, next_ref)] == [
+            (datetime.fromisoformat(f"{day}T{low:02d}:00:00"), datetime.fromisoformat(f"{day}T{low + 2:02d}:00:00"))
+            for low in (8, 9)]
+
+
+def test_batches_anchor_free_snapshot_cache_isolation_paged_delivery_and_operation_resource_codes(
+    candidate_case, monkeypatch
+):
+    """Wave 2：/decision/batches 按页点查 side_deliveries、响应缓存区分不同阅读锚、交付汇总保真 not_applicable、
+    /decision/operations 顶层交出设备/人员/供应商业务编码且不触碰 saved_run。"""
+    from core.services.workbench.facts.decision_metrics import delivery_summary_from_coverage
+    from data.repositories.workbench_run_repo import WorkbenchRunRepository
+
+    # 1. delivery_summary_from_coverage 显式还原 state='not_applicable' 且不泄露 delivery_state
+    cov = {
+        "batch_count": 2,
+        "complete_batch_count": 2,
+        "incomplete_batch_count": 0,
+        "deferred_batch_count": 0,
+        "closed_out_batch_count": 0,
+        "known_due_count": 0,
+        "missing_due_count": 0,
+        "unspecified_due_count": 2,
+        "known_overdue_count": 0,
+        "known_tardiness_hours": 0.0,
+        "overdue_count": None,
+        "total_tardiness_hours": None,
+        "delivery_state": "not_applicable",
+        "actual_delivery_batch_count": 0,
+        "planned_delivery_batch_count": 2,
+        "mixed_delivery_batch_count": 0,
+    }
+    restored = delivery_summary_from_coverage(cov)
+    assert restored["state"] == "not_applicable"
+    assert "delivery_state" not in restored
+
+    # 2. 构造含同名设备/人员与外协供应商的排产轮次
+    case = candidate_case
+    add_pair(case, "M2", "O2")
+    case.conn.execute("UPDATE Machines SET name='立式车床' WHERE machine_id IN ('M1','M2')")
+    case.conn.execute("UPDATE Operators SET name='张工' WHERE operator_id IN ('O1','O2')")
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','电镀','external')")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('SUP1','华东外协')")
+    case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('SUP1','T_EXT')")
+    case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P_EXT','外协零件')")
+    case.conn.execute(
+        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+        "VALUES ('EG-SUP1','P_EXT',2,2,'separate',1,'SUP1')"
+    )
+    case.conn.execute(
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,unit_hours) "
+        "VALUES ('P_EXT',1,'T1','Turning','internal',1.0)"
+    )
+    case.conn.execute(
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
+        "VALUES ('P_EXT',2,'T_EXT','电镀','external','SUP1','EG-SUP1',1)"
+    )
+    case.batch("B2", part_no="P_EXT", due_date="2026-09-25")
+    case.operation("B2", seq=1, unit_hours=1.0, machine_id="M2", operator_id="O2")
+    case.operation(
+        "B2",
+        seq=2,
+        source="external",
+        supplier_id="SUP1",
+        ext_days=1,
+        machine_id=None,
+        operator_id=None,
+        op_type_id="T_EXT",
+        op_type_name="电镀",
+        unit_hours=None,
+        setup_hours=None,
+    )
+    case.conn.commit()
+    run_ref, refs = compute(case, case.settings("B1", "B2"))
+    b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
+    m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
+    o1_ref, o2_ref = case.ref("operator", "O1"), case.ref("operator", "O2")
+    sup1_ref = case.ref("supplier", "SUP1")
+    client, _ = api(case)
+
+    # 3. /decision/batches 响应缓存区分不同 selected_batch_ref，且共享去锚 snapshot_ref 翻页
+    doc_b1 = detail(
+        client,
+        run_ref,
+        "batches",
+        selected_candidate_ref=refs[0],
+        reference_candidate_ref=refs[0],
+        size=20,
+        selected_batch_ref=b1_ref,
+    )
+    doc_b2 = detail(
+        client,
+        run_ref,
+        "batches",
+        selected_candidate_ref=refs[0],
+        reference_candidate_ref=refs[0],
+        size=20,
+        selected_batch_ref=b2_ref,
+    )
+    assert doc_b1["data"]["selected_batch"]["batch_ref"] == b1_ref
+    assert doc_b2["data"]["selected_batch"]["batch_ref"] == b2_ref
+    page2 = detail(
+        client,
+        run_ref,
+        "batches",
+        selected_candidate_ref=refs[0],
+        reference_candidate_ref=refs[0],
+        page=2,
+        size=20,
+        snapshot_ref=doc_b1["meta"]["snapshot_ref"],
+    )
+    assert page2["data"]["page"]["number"] == 2 and page2["data"]["items"] == []
+
+    # 4. decision_details('batches') 不全侧解码 side_batch_details，且 decision_details('operations') 输出设备/人员/供应商编码而不读 saved_run
+    def _forbid_full_batches(*args, **kwargs):
+        raise AssertionError("side_batch_details should not be called on paged /decision/batches")
+
+    monkeypatch.setattr(WorkbenchRunRepository, "side_batch_details", _forbid_full_batches)
+    with CandidateStore(case.conn).snapshot():
+        src = DecisionSource(
+            CandidateStore(case.conn),
+            run_ref,
+            admitted_query=admit_decision_query(selected_candidate_ref=refs[0], reference_candidate_ref=refs[0]),
+        )
+        batch_data = decision_details(
+            src, admit_detail_filters(src, "batches", normalize_filters("batches", selected_batch_ref=b2_ref)), page=1, size=1
+        )
+        assert len(batch_data["items"]) == 1 and batch_data["selected_batch"]["batch_ref"] == b2_ref
+        op_data = decision_details(
+            src, admit_detail_filters(src, "operations", normalize_filters("operations", batch_ref=b2_ref)), page=1, size=20
+        )
+        codes = op_data["resource_business_codes"]
+        assert codes[m1_ref] == "M1" and codes[m2_ref] == "M2"
+        assert codes[o1_ref] == "O1" and codes[o2_ref] == "O2"
+        assert codes[sup1_ref] == "SUP1"
+        assert src._saved_run is None

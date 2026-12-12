@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 from tests.workbench.execution_ledger_support import END, START, all_rows
 from tests.workbench.field_workspace_support import BASE, FieldAPI, _ledger_fixture, success  # noqa: F401
 
+LATER = "2026-09-09T11:00:00"
 STATE_COLUMNS = (
     "active_report_count", "known_completed_quantity", "unknown_quantity_count", "internal_complete_flag",
     "external_complete_flag", "any_actual_end", "first_actual_start", "max_actual_end",
@@ -36,7 +37,7 @@ def _upserts(statements):
 
 
 def _confirm(api, content, reading):
-    preview = success(api.upload(content, reading))
+    preview = success(api.upload(content))
     assert preview["data"]["can_confirm"], preview["data"]["rows"]
     api.app.ak_statements.clear()
     confirmed = success(api.client.post(BASE + "/files/confirm", json=api.confirm_body(preview)))
@@ -58,13 +59,13 @@ def test_report_file_import_writes_rows_in_order_and_reduces_each_operation_stat
     assert template.status_code == 200
     book = load_workbook(BytesIO(template.data))
     sheet = book.worksheets[0]
-    # 模板每道未完工的工序一行；第 4 行抄第一道工序的那行，换个单号，同一道工序一次报两条。
+    # 模板每道未完工的工序一行；第 4 行抄第一道工序的那行，换个单号，同一道工序一次报两条（接着第一条报的时段）。
     assert sheet.max_row == 3
     for column in range(1, sheet.max_column + 1):
         sheet.cell(4, column, sheet.cell(2, column).value)
     sheet.cell(4, 1, "BG-T-" + "f" * 32)
-    for row, quantity, hours in ((2, 1, 1.5), (3, 3, 1.5), (4, 2, None)):
-        for column, value in ((4, quantity), (5, START), (6, END), (7, hours)):
+    for row, quantity, start, end, hours in ((2, 1, START, END, 1.5), (3, 3, START, END, 1.5), (4, 2, END, LATER, None)):
+        for column, value in ((4, quantity), (5, start), (6, end), (7, hours), (8, "M1"), (9, "O1")):
             sheet.cell(row, column, value)
     numbers = [sheet.cell(row, 1).value for row in (2, 3, 4)]
     content = BytesIO()
@@ -81,10 +82,11 @@ def test_report_file_import_writes_rows_in_order_and_reduces_each_operation_stat
     assert len(_reductions(statements)) == 1 and len(_upserts(statements)) == 2
     stored = [row[0] for row in case.conn.execute("SELECT report_no FROM WorkbenchProductionReports ORDER BY rowid")]
     assert stored == numbers
+    # 第二条没填有效工时：自制按缺项不完整；外协完整只看起止与数量，这一标志成立。
     assert state(case.conn, operation_ref(case, first_task)) == {
         "active_report_count": 2, "known_completed_quantity": 3, "unknown_quantity_count": 0,
-        "internal_complete_flag": 0, "external_complete_flag": 0, "any_actual_end": 1,
-        "first_actual_start": START, "max_actual_end": END,
+        "internal_complete_flag": 0, "external_complete_flag": 1, "any_actual_end": 1,
+        "first_actual_start": START, "max_actual_end": LATER,
         "known_effective_hours_text": "1.5", "unknown_hour_count": 1,
     }
     assert state(case.conn, operation_ref(case, second_task)) == {

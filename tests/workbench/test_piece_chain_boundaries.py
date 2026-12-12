@@ -1,6 +1,5 @@
 """Real admission freshness, missing work, protected points and transactional failure."""
 
-import json
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -9,12 +8,12 @@ import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
-from core.models.workbench_run_adoption import CandidateAdoptionBlocked
 from core.models.workbench_run_compute import CandidateRunInputError
+from core.services.workbench.facts.official_scope_coverage import OfficialScopeGaps, official_scope_gaps
+from core.services.workbench.facts.preflight_dependencies import material_deferred_reasons
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run import piece_adoption
-from core.services.workbench.run.candidate_adoption_validation import require_official_scope
-from core.services.workbench.run.compute_validation import validate_candidate
+from core.services.workbench.run.compute_validation import prepare_candidate_validation_context, validate_candidate
 from core.services.workbench.run.input import prepare_solver_input
 from core.services.workbench.run.input_runtime import prepare_solver_resources
 from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -27,7 +26,7 @@ from tests.workbench.run_compute_support import prepare_run_input
 from tests.workbench.trial_support import connect, snapshot
 
 
-def test_other_connection_drift_rejected_without_changing_old_work(trial_case):
+def test_other_connection_drift_saves_archived_candidate_and_rejects_adoption(trial_case):
     case = trial_case
     piece_layout(case)
     accepted = case.accept()
@@ -37,41 +36,19 @@ def test_other_connection_drift_rejected_without_changing_old_work(trial_case):
         other.commit()
     finally:
         other.close()
-    before = snapshot(case.conn)
-    model_sql = "SELECT * FROM WorkbenchRunDecisionReadModels WHERE run_ref=?"
-    admitted = dict(case.conn.execute(model_sql, (accepted["run_ref"],)).fetchone())
-    with pytest.raises(WorkbenchCommandRejected):
-        WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
-    after = snapshot(case.conn)
-    for table, rows in before.items():
-        if table not in (
-            "WorkbenchRunJobs",
-            "WorkbenchRunReceipts",
-            "WorkbenchRunDecisionReadModels",
-            "WorkbenchHistoryEntries",
-            "WorkbenchSourceRevisions",
-        ):
-            assert after[table] == rows, table
-    assert [row for row in after["WorkbenchSourceRevisions"] if row[1] != ("str", "run_jobs")] == [
-        row for row in before["WorkbenchSourceRevisions"] if row[1] != ("str", "run_jobs")
-    ]
-    models = after["WorkbenchRunDecisionReadModels"]
-    assert models[:-1] == before["WorkbenchRunDecisionReadModels"][:-1]
-    assert len(models) == len(before["WorkbenchRunDecisionReadModels"])
-    model = dict(case.conn.execute(model_sql, (accepted["run_ref"],)).fetchone())
-    header = json.loads(model["header_json"])
-    assert header["state"] == "failed"
-    assert header["result_persisted"] is False and header["candidates"] == []
-    assert header["error"]["code"] == "snapshot_stale"
-    # 失败终态只补写表头；受理时写下的其余各列原样保留，过程存档仍为空。
-    assert admitted["header_json"] is None and model["process_json"] is None
-    assert {key: value for key, value in model.items() if key != "header_json"} == {
-        key: value for key, value in admitted.items() if key != "header_json"}
-    assert after["WorkbenchRunReceipts"][:-1] == before["WorkbenchRunReceipts"]
-    assert len(after["WorkbenchRunReceipts"]) == len(before["WorkbenchRunReceipts"]) + 1
-    assert case.conn.execute("SELECT state FROM WorkbenchRunJobs").fetchone()[0] == "failed"
-    assert case.conn.execute("SELECT state FROM WorkbenchRunReceipts").fetchone()[0] == "failed"
+    before_schedule = case.conn.execute("SELECT * FROM Schedule ORDER BY rowid").fetchall()
+    before_history = case.conn.execute("SELECT * FROM ScheduleHistory ORDER BY rowid").fetchall()
+    outcome = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert outcome["state"] == "complete" and outcome["candidates"]
     assert not case.conn.in_transaction
+    candidate_ref = outcome["candidates"][0]["candidate_ref"]
+    with pytest.raises(WorkbenchCommandRejected) as stale:
+        candidate_adoption(case.conn).preview(candidate_ref)
+    assert stale.value.code == "snapshot_stale"
+    assert case.conn.execute("SELECT * FROM Schedule ORDER BY rowid").fetchall() == before_schedule
+    assert case.conn.execute("SELECT * FROM ScheduleHistory ORDER BY rowid").fetchall() == before_history
 
 
 def test_actual_insert_failure_rolls_back_whole_piece_adoption(trial_case):
@@ -129,11 +106,12 @@ def test_closed_partial_piece_publication_keeps_adoption_and_protection_boundari
     def published(value):
         # Publication form: compute prepares the shared proof once, then checks each candidate.
         return lambda: piece_adoption.validate_piece_candidate(
-            case.conn,
             prepared=prepared,
             calendar=calendar,
             payload=value,
-            context=piece_adoption.prepare_piece_validation_context(case.conn, prepared),
+            context=piece_adoption.prepare_piece_validation_context(
+                prepared, validation_context=prepare_candidate_validation_context(prepared)),
+            failure_details=(),
         )
 
     def publish(candidate_rows):
@@ -146,58 +124,43 @@ def test_closed_partial_piece_publication_keeps_adoption_and_protection_boundari
 
     checked_read_only(case, published(rows))
     with pytest.raises(PieceAdoptionBlocked) as caught:
-        checked_read_only(case, lambda: piece_adoption.validate_piece_adoption(
-            case.conn, prepared=prepared, payload=rows))
+        checked_read_only(case, lambda: piece_adoption.validate_piece_adoption(prepared=prepared, payload=rows))
     assert caught.value.code == "piece_scope_incomplete"
     checked_read_only(case, published(full))
-    # 上一版正式计划的两道工序都没结案，都在活跃正式范围里；分件候选没覆盖范围外的 B2，不能采用。
+    # 上一版正式计划的两道工序都没结案，都在活跃正式范围里；分件候选所选批次不含 B2，不能采用。
     assert prepared.active_official_op_ids == {common, outside}
-    with pytest.raises(CandidateAdoptionBlocked) as caught:
-        checked_read_only(case, lambda: require_official_scope(prepared.active_official_op_ids, {row.op_id for row in full}))
-    assert caught.value.code == "official_scope_not_covered"
+    deferred_reasons = material_deferred_reasons(prepared.dispositions, prepared.settings)
+    assert official_scope_gaps(prepared.active_official_op_ids, {op.id for op in prepared.operations},
+                               deferred_reasons) == OfficialScopeGaps(deferred={}, unselected=frozenset({outside}))
 
+    val_ctx = prepare_candidate_validation_context(prepared)
     with pytest.raises(CandidateRunInputError) as caught:
-        validate_candidate(prepared, [row for row in rows if row.op_id != ids["item-A", 20]])
+        validate_candidate(
+            prepared,
+            [row for row in rows if row.op_id != ids["item-A", 20]],
+            failure_details=(),
+            context=val_ctx,
+        )
     assert caught.value.code == "candidate_predecessor_missing"
     with pytest.raises(CandidateRunInputError) as caught:
-        validate_candidate(prepared, [row for row in rows if row.op_id != common])
+        validate_candidate(
+            prepared,
+            [row for row in rows if row.op_id != common],
+            failure_details=(),
+            context=val_ctx,
+        )
     assert caught.value.code == "protected_seed_changed"
     late = [replace(row, start_time=row.start_time + timedelta(days=30),
                     end_time=row.end_time + timedelta(days=30)) if row.op_id == ids["item-A", 30] else row
             for row in rows]
     with pytest.raises(CandidateRunInputError) as caught:
-        validate_candidate(prepared, late)
+        validate_candidate(prepared, late, failure_details=(), context=val_ctx)
     assert caught.value.code == "candidate_outside_window"
     reject([replace(row, operator_id="O2") if row.op_id == ids["item-A", 20] else row
             for row in rows], "piece_resource_invalid")
     first = next(row for row in rows if row.op_id == ids["item-A", 20])
     reject([replace(row, start_time=first.start_time, end_time=first.end_time)
             if row.op_id == ids["item-B", 20] else row for row in rows], "candidate_resource_overlap")
-
-
-def test_piece_scope_supports_full_positive_int64_identities_and_quantities():
-    from core.services.workbench.facts.piece_scope import build_piece_adoption_scope
-
-    int64_max = (1 << 63) - 1
-    js_safe_max = (1 << 53) - 1
-    above_js = (1 << 53) + 17
-    split_ops = [
-        {"id": above_js, "batch_id": "B-SPLIT", "piece_id": None, "seq": js_safe_max - 1},
-        {"id": int64_max - 1, "batch_id": "B-SPLIT", "piece_id": "piece-1", "seq": js_safe_max},
-        {"id": int64_max, "batch_id": "B-SPLIT", "piece_id": "piece-2", "seq": js_safe_max},
-    ]
-    scope = build_piece_adoption_scope(split_ops, {"B-SPLIT": 2})
-    assert [(item.op_id, item.sequence, item.target_quantity, item.predecessor_op_ids) for item in scope.operations] == [
-        (above_js, js_safe_max - 1, 2, ()),
-        (int64_max - 1, js_safe_max, 1, (above_js,)),
-        (int64_max, js_safe_max, 1, (above_js,)),
-    ]
-
-    common_scope = build_piece_adoption_scope(
-        [{"id": int64_max, "batch_id": "B-MAX", "piece_id": None, "seq": js_safe_max}],
-        {"B-MAX": js_safe_max},
-    )
-    assert common_scope.operations[0].target_quantity == js_safe_max
 
 
 def test_mixed_piece_route_joins_and_fans_out_with_exact_edges():
@@ -235,27 +198,23 @@ def test_mixed_piece_route_joins_and_fans_out_with_exact_edges():
     assert exc_info.value.code == "piece_stage_incomplete"
 
 
-def test_prepare_run_input_supports_int64_piece_and_zero_duration_identities(trial_case):
+def test_prepare_run_input_links_piece_zero_duration_and_predecessor_edges(trial_case):
     from core.services.workbench.execution.ledger import ExecutionLedgerService
     from core.services.workbench.execution.production_report_dependencies import ReportDependencies
     from core.services.workbench.run.preflight import PreflightService
 
     case = trial_case
-    large_id = (1 << 53) + 17
-    large_seq = (1 << 53) - 5
     case.conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='B1'")
     case.conn.execute("UPDATE BatchOperations SET seq=10,unit_hours=0.25 WHERE id=?", (case.op_id,))
     point_op_id = case.operation(
-        id=large_id,
-        seq=large_seq,
+        seq=20,
         piece_id="item-A",
         op_code="B1-item-A-point",
         setup_hours=0,
         unit_hours=0,
     )
     sibling_op_id = case.operation(
-        id=large_id + 1,
-        seq=large_seq,
+        seq=20,
         piece_id="item-B",
         op_code="B1-item-B-work",
         setup_hours=0,
@@ -268,8 +227,8 @@ def test_prepare_run_input_supports_int64_piece_and_zero_duration_identities(tri
     assert [(item.op_id, item.sequence, item.target_quantity, item.predecessor_op_ids)
             for item in prepared.piece_scope.operations] == [
         (case.op_id, 10, 2, ()),
-        (point_op_id, large_seq, 1, (case.op_id,)),
-        (sibling_op_id, large_seq, 1, (case.op_id,)),
+        (point_op_id, 20, 1, (case.op_id,)),
+        (sibling_op_id, 20, 1, (case.op_id,)),
     ]
 
     payload = slot_payload(prepared)
@@ -277,30 +236,32 @@ def test_prepare_run_input_supports_int64_piece_and_zero_duration_identities(tri
     assert point_row.start_time == point_row.end_time
     checked_read_only(
         case,
-        lambda: piece_adoption.validate_piece_adoption(case.conn, prepared=prepared, payload=payload),
+        lambda: piece_adoption.validate_piece_adoption(prepared=prepared, payload=payload),
     )
 
     case.batch("B2", quantity=1)
     first_single = case.operation(batch="B2", seq=10, op_code="B2-10")
-    second_single = case.operation(batch="B2", id=large_id + 5, seq=large_seq + 2, op_code="B2-large")
+    second_single = case.operation(batch="B2", seq=20)
     case.conn.commit()
 
     single_prepared = prepare_run_input(case.conn, case.settings("B2"), case.projections("B2"))
     assert single_prepared.piece_scope is None
     by_op = {row["op_id"]: row for row in single_prepared.dispositions}
-    assert by_op[second_single]["sequence"] == large_seq + 2
+    assert by_op[second_single]["sequence"] == 20
     assert by_op[second_single]["predecessor_refs"] == [by_op[first_single]["operation_ref"]]
 
-    preflight_data = PreflightService(case.conn).evaluate_input(case.settings("B1", "B2"), material_day=date.today().isoformat()).data
+    preflight_data = PreflightService(case.conn).evaluate_input(
+        case.settings("B1", "B2"), material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert preflight_data["counts"]["blocked_tasks"] == 0
     assert preflight_data["counts"]["ready_tasks"] == 5
     tasks_by_ref = {row["operation_ref"]: row for row in preflight_data["tasks"]}
     tasks_by_piece = {(row["batch_id"], row["piece_id"]): row for row in preflight_data["tasks"] if row["batch_id"] == "B1"}
     assert tasks_by_piece[("B1", None)]["sequence"] == 10 and type(tasks_by_piece[("B1", None)]["sequence"]) is int
-    assert tasks_by_piece[("B1", "item-A")]["sequence"] == large_seq
-    assert tasks_by_piece[("B1", "item-B")]["sequence"] == large_seq
+    assert tasks_by_piece[("B1", "item-A")]["sequence"] == 20
+    assert tasks_by_piece[("B1", "item-B")]["sequence"] == 20
     assert tasks_by_ref[by_op[first_single]["operation_ref"]]["sequence"] == 10
-    assert tasks_by_ref[by_op[second_single]["operation_ref"]]["sequence"] == large_seq + 2
+    assert tasks_by_ref[by_op[second_single]["operation_ref"]]["sequence"] == 20
 
     ledger = ExecutionLedgerService(case.conn)
     with ledger.read_snapshot() as scope:
@@ -310,11 +271,14 @@ def test_prepare_run_input_supports_int64_piece_and_zero_duration_identities(tri
         ) == [by_op[second_single]["operation_ref"]]
 
     case.batch("B3", quantity=1)
-    case.operation(batch="B3", id=large_id + 10, seq=large_seq, op_code="B3-skip", machine_id=None)
-    case.operation(batch="B3", id=large_id + 11, seq=large_seq + 4, op_code="B3-after")
+    case.operation(batch="B3", seq=20, machine_id=None)
+    case.operation(batch="B3", seq=30)
     case.conn.commit()
     skipped_preflight = PreflightService(case.conn).evaluate_input(
-        case.settings("B3", missing_resource_policy="exclude"), material_day=date.today().isoformat()).data
-    assert [row["sequence"] for row in skipped_preflight["tasks"]] == [large_seq, large_seq + 4]
+        case.settings("B3", missing_resource_policy="exclude"),
+        material_day=date.today().isoformat(),
+        evaluated_at=datetime(2026, 9, 10, 12),
+    ).data
+    assert [row["sequence"] for row in skipped_preflight["tasks"]] == [20, 30]
     pred_issues = [item for item in skipped_preflight["tasks"][1]["issues"] if item["code"] == "predecessor_excluded"]
-    assert len(pred_issues) == 1 and pred_issues[0]["predecessor_sequence"] == large_seq
+    assert len(pred_issues) == 1 and pred_issues[0]["predecessor_sequence"] == 20

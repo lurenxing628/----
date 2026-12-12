@@ -17,8 +17,7 @@ from web.routes.workbench.read_budget import PLAN_READ_SLOTS
 from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import install_wall_clock
 
-PREVIEW_INTENT = {"reason": "Adopt verified completed production samples", "declared_operator": "Declared reviewer"}
-INTENT = {**PREVIEW_INTENT, "confirm": True}
+INTENT = {"reason": "Adopt verified completed production samples", "declared_operator": "Declared reviewer"}
 KEY = "calibration-adoption-request-0001"
 
 
@@ -60,8 +59,8 @@ def ready_adoption_case(adoption_case):
     return case
 
 
-def token(case, *, ref=None, intent=None):
-    preview = service(case.conn).preview(ref or case.template_ref, intent or PREVIEW_INTENT)
+def token(case, *, ref=None):
+    preview = service(case.conn).preview(ref or case.template_ref)
     assert preview["validation"]["can_adopt"], preview
     return preview["write_context"]["write_token"]
 

@@ -89,6 +89,7 @@ def test_batch_preparation_computes_execution_change_once_per_operation(ledger_c
             supplement_targets=[None, None],
             generated_report_nos=frozenset(),
             parsed_times={},
+            before_projections={},
         )
     assert len(prepared.appended) == len(calls) == len(set(calls)) == 2
 
@@ -133,6 +134,7 @@ def test_batch_preparation_prefetches_operator_machine_authorizations_once(ledge
             supplement_targets=[None, None, None],
             generated_report_nos=frozenset(),
             parsed_times={},
+            before_projections={},
         )
     assert len(prepared.appended) == 3
     assert batch_calls == [["O1", "O2"]]
@@ -150,6 +152,7 @@ def test_batch_preparation_prefetches_operator_machine_authorizations_once(ledge
             supplement_targets=[None, None],
             generated_report_nos=frozenset(),
             parsed_times={},
+            before_projections={},
         )
     assert rejected.value.code == "constraint_conflict" and rejected.value.row_number == 2
     assert batch_calls == [["O1", "O2"]]

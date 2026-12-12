@@ -27,7 +27,7 @@ SEED_ROWS = {
                              periods_json='[{"start":"23:15","end":"07:45","day_offset":0}]'),
     "Batches": dict(batch_id="B1", part_no="P1", part_name="historical-name", quantity=17,
                     due_date="2026-10-01", priority="urgent", ready_status="no", ready_date="2026-09-15",
-                    remark="batch-note"),
+                    remark="batch-note", plan_code=None, pinned=0),
 }
 RELATION_ROWS = {
     "OperatorMachine": dict(id=11, operator_id="O1", machine_id="M1", skill_level="expert", is_primary="yes"),
@@ -75,7 +75,7 @@ def seed_resources(conn, *, relations=False):
         ensure_history_head(conn, 7, schedule_time="2026-09-09T22:30:00")
         insert_schedule_row(
             conn, 7, 31, "2026-09-09T22:30:00", "2026-09-10T06:30:00",
-            schedule_id=41, machine_id="M1", operator_id="O1", lock_status="locked",
+            schedule_id=41, machine_id="M1", operator_id="O1",
         )
         conn.execute("UPDATE Schedule SET created_at = ? WHERE id = 41", (STAMP,))
     assert not conn.execute("PRAGMA foreign_key_check").fetchall()

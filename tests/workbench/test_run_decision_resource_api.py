@@ -19,8 +19,10 @@ from core.services.scheduler.calendar.admin import CalendarAdmin
 from core.services.workbench.facts import resource_calendar, resource_projection
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline
+from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_metrics import COVERAGE_MEMBER_FIELDS
+from core.services.workbench.facts.decision_read_models import ALL_RESOURCE_METRIC_KEYS, ZERO_AVAILABLE_CAPACITY_REASON
 from core.services.workbench.facts.export_cells import local_time_text
 from core.services.workbench.facts.resource_projection import ResourceTaskIndex
 from core.services.workbench.run import result_preparation
@@ -32,7 +34,7 @@ from tests._support.calendar_normalization import work_calendar_normalization_co
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_support import BASE, api, compute, compute_two_objectives
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
-from tests.workbench.run_decision_support import add_pair, operation_ref, representative_archive
+from tests.workbench.run_decision_support import FIRST_READ, add_pair, operation_ref, representative_archive
 from tests.workbench.test_run_decision_api import decision
 
 DAY = "2026-09-09"
@@ -72,9 +74,9 @@ def record_calendar_normalizations(scoped, reads):
             streamed.append((ref, calendar["days"]))
             yield ref, calendar
 
-    def record_calendar(value, day_rows):
+    def record_calendar(value, day_rows, **kwargs):
         reads.append(next(ref for ref, days in streamed if days is day_rows))
-        original_calendar(value, day_rows)
+        original_calendar(value, day_rows, **kwargs)
 
     scoped.setattr(ArchivedCalendar, "iter_resources", record_stream)
     scoped.setattr(resource_calendar.ResourceCalendar, "__init__", record_calendar)
@@ -135,10 +137,19 @@ def test_candidate_switch_keeps_unused_resources_and_archived_capacity(candidate
         scoped.setattr(ResourceTaskIndex, "window", record_window)
         record_calendar_normalizations(scoped, calendar_reads)
         default_overview = decision(client, run_ref, selected_candidate_ref=refs[0], reference_candidate_ref=refs[0])["data"]
+    # 默认窗总览只读排产完成时保存的资源口径，不测量资源窗口。
+    assert window_reads == [] and calendar_reads == []
+    machine_refs = {case.ref("machine", code) for code in ("M1", "M2")}
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ResourceTaskIndex, "window", record_window)
+        record_calendar_normalizations(scoped, calendar_reads)
         default_machines = resource_document(
             client, run_ref, selected_candidate_ref=refs[0], reference_candidate_ref=refs[0], resource_kind="machine",
         )["data"]
-    assert window_reads == [] and calendar_reads == []
+    # 默认窗资源明细走同一条按需测量路径：只规整本类资源的日历各一次；候选与自身比较共用一侧，每台设备只测一次窗口。
+    assert sorted(calendar_reads) == sorted(machine_refs) and sorted(window_reads) == sorted(machine_refs)
+    window_reads.clear()
+    calendar_reads.clear()
     assert default_overview["candidates"][0]["metrics"]["machine_occupied_hours"]["value"] == pytest.approx(0.75)
     assert default_machines["summary"]["after"]["occupied_hours"] == pytest.approx(0.75)
     store = CandidateStore(case.conn)
@@ -156,12 +167,12 @@ def test_candidate_switch_keeps_unused_resources_and_archived_capacity(candidate
         with monkeypatch.context() as scoped:
             scoped.setattr(ResourceTaskIndex, "window", record_window)
             record_calendar_normalizations(scoped, calendar_reads)
-            engine.prepare_keys([])
+            engine.prepare_keys([], metric_keys=ALL_RESOURCE_METRIC_KEYS)
             assert window_reads == calendar_reads == [] and engine.indexes == engine.tasks == {}
-            engine.prepare_keys([refs[-1], "reference", refs[0]])
-            pair_metrics = engine.metrics(refs[-1])
-            reference_metrics = engine.metrics("reference")
-            assert engine.metrics(refs[0]) == reference_metrics
+            engine.prepare_keys([refs[-1], "reference", refs[0]], metric_keys=ALL_RESOURCE_METRIC_KEYS)
+            pair_metrics = engine.metrics(refs[-1], keys=ALL_RESOURCE_METRIC_KEYS)
+            reference_metrics = engine.metrics("reference", keys=ALL_RESOURCE_METRIC_KEYS)
+            assert engine.metrics(refs[0], keys=ALL_RESOURCE_METRIC_KEYS) == reference_metrics
         selected = next(row for row in overview["candidates"] if row["candidate_ref"] == refs[-1])
         public_pair = {
             key: {f: v for f, v in item.items() if f not in COVERAGE_MEMBER_FIELDS}
@@ -182,9 +193,14 @@ def test_candidate_switch_keeps_unused_resources_and_archived_capacity(candidate
         assert before["known_capacity_count"] == 2
         for field in ("occupied_hours", "summed_load_hours", "utilization_ratio", "high_pressure_count"):
             assert before[field] is None and absent["data"]["summary"]["deltas"][field] is None
+        # 没有参照安排：三项比例的带状态差值只能是缺值，不冒充可比较或不适用。
+        assert {key: value["state"] for key, value in absent["data"]["summary"]["metric_deltas"].items()} == {
+            "utilization_ratio": "unavailable", "demand_ratio": "unavailable", "peak_utilization": "unavailable",
+            "balance_cv": "unavailable"}
         for row in absent["data"]["items"]:
             assert row["before"]["available_hours"] == 8 and row["before"]["high_pressure"] is None
             assert all(row["deltas"][field] is None for field in ("occupied_hours", "summed_load_hours", "utilization_ratio", "peak_utilization"))
+            assert {value["state"] for value in row["metric_deltas"].values()} == {"unavailable"}
         assert row_by_ref(absent, case.ref(kind, idle))["after"]["occupied_hours"] == 0
     case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json='[{\"start\":\"08:00\",\"end\":\"12:00\",\"day_offset\":0}]'")
     case.conn.execute("UPDATE Machines SET name='Current lathe' WHERE machine_id='M1'")
@@ -212,6 +228,9 @@ def test_increase_ranking_needs_a_reference_arrangement(candidate_case, monkeypa
     increase = compared["rankings"]["top_increase"]
     assert [row["resource_ref"] for row in increase] == order
     assert [row["deltas"]["utilization_ratio"] for row in increase] == pytest.approx([0.75 / 8, -0.75 / 8])
+    # 增幅排名读的数值差值与页面读的带状态差值是同一个差。
+    assert [(row["metric_deltas"]["utilization_ratio"]["state"], row["metric_deltas"]["utilization_ratio"]["value"])
+            for row in increase] == [("comparable", row["deltas"]["utilization_ratio"]) for row in increase]
 
 
 def test_partial_night_window_splits_days_and_preserves_overlap_identity(candidate_case, monkeypatch):
@@ -252,10 +271,10 @@ def test_partial_night_window_splits_days_and_preserves_overlap_identity(candida
              boundary: ("2026-09-10T01:30:00", "2026-09-10T02:30:00")}
     allocated_tasks = result_preparation._candidate_tasks
 
-    def row_refs_against_operation_order(payload, identities, computation):
+    def row_refs_against_operation_order(payload, identities, computation, *, candidate_key):
         """Hand each candidate its own random row refs in the reverse of operation-ref order, so the conflict's two
         separately sorted ref lists never pair up by position."""
-        tasks = allocated_tasks(payload, identities, computation)
+        tasks = allocated_tasks(payload, identities, computation, candidate_key=candidate_key)
         row_refs = sorted((task["row_ref"] for task in tasks), reverse=True)
         for task, row_ref in zip(sorted(tasks, key=lambda task: task["operation_ref"]), row_refs):
             task["row_ref"] = row_ref
@@ -468,18 +487,25 @@ def test_unknown_operator_capacity_and_known_zero_capacity_remain_distinct(candi
     missing = row_by_ref(operators, case.ref("operator", "O1"))["after"]
     assert missing["available_hours"] is missing["utilization_ratio"] is None
     assert missing["span_occupied_hours"] == missing["span_summed_hours"] == 0.75
-    assert missing["unknown_days"] == 1 and missing["zero_capacity_task"] is None
+    assert missing["unknown_days"] == 1
+    assert missing["off_shift_actual_work"] is False and missing["zero_capacity_reservation"] is None
     summary = operators["data"]["summary"]["after"]
     assert summary["known_capacity_count"] == 1 and summary["unknown_capacity_count"] == 2
     assert summary["available_hours"] is summary["utilization_ratio"] is None
-    assert summary["zero_capacity_task_count"] is None and summary["known_zero_capacity_task_count"] == 0
+    assert summary["off_shift_actual_work_count"] == 0 and summary["known_off_shift_actual_work_count"] == 0
+    assert summary["zero_capacity_reservation_count"] is None and summary["known_zero_capacity_reservation_count"] == 0
     idle_unknown = row_by_ref(operators, case.ref("operator", "O3"))["after"]
     assert idle_unknown["available_hours"] is None and idle_unknown["high_pressure"] is False
     overview = decision(client, run_ref, **query)["data"]
     chosen = next(row for row in overview["candidates"] if row["candidate_ref"] == refs[0])
+    # 双信号分离：O1 班表未知上的计划预约使 zero_capacity_reservation 未知（resource_evidence_incomplete），
+    # 而另一方案中 O2 在已知零容量日上的整道计划预约直接确认 zero_capacity_reservation=True（count=1）。
+    planned_zero = next(row for row in overview["candidates"] if row["candidate_ref"] == refs[-1])["metrics"]["operator_zero_capacity_reservation_count"]
+    assert chosen["metrics"]["operator_zero_capacity_reservation_count"]["reason"]["code"] == "resource_evidence_incomplete"
+    assert planned_zero["value"] == 1 and planned_zero["state"] == "complete"
     for metric, field, expected in (("operator_available_hours", "available_hours", {case.ref("operator", "O2")}),
                                     ("operator_high_pressure_count", "high_pressure", {case.ref("operator", "O2"), case.ref("operator", "O3")}),
-                                    ("operator_zero_capacity_task_count", "zero_capacity_task", {case.ref("operator", "O2"), case.ref("operator", "O3")})):
+                                    ("operator_zero_capacity_reservation_count", "zero_capacity_reservation", {case.ref("operator", "O2"), case.ref("operator", "O3")})):
         value = chosen["metrics"][metric]
         assert "covered_resource_refs" not in value and value["member_unit"] == "operator"
         assert value["known_count"] == len(expected) and value["unknown_count"] == 3 - len(expected)
@@ -488,15 +514,84 @@ def test_unknown_operator_capacity_and_known_zero_capacity_remain_distinct(candi
     assert row_by_ref(machines, case.ref("machine", "M1"))["after"]["available_hours"] == 8
     unknown = resource_document(client, run_ref, **dict(query, resource_kind="operator", pressure_filter="unknown"))
     assert {row["resource_ref"] for row in unknown["data"]["items"]} == {case.ref("operator", "O1"), case.ref("operator", "O3")}
-    alternate = dict(query, selected_candidate_ref=refs[-1], resource_kind="operator", pressure_filter="zero_capacity")
+    alternate = dict(query, selected_candidate_ref=refs[-1], resource_kind="operator", pressure_filter="zero_capacity_reservation")
     zero = resource_document(client, run_ref, **alternate)
-    assert zero["data"]["items"] == []
+    assert [row["resource_ref"] for row in zero["data"]["items"]] == [case.ref("operator", "O2")]
     unfiltered = resource_document(client, run_ref, **dict(alternate, pressure_filter="all"))
     actual = row_by_ref(unfiltered, case.ref("operator", "O2"))["after"]
     assert actual["available_hours"] == actual["occupied_hours"] == 0
     assert actual["outside_calendar_hours"] == 0.75 and actual["unknown_days"] == 0
-    assert actual["utilization_ratio"] is None and actual["zero_capacity_task"] is None
-    assert actual["calendar_state"] == "complete" and actual["zero_capacity_reason"]["code"] == "actual_work_fragments_not_recorded"
+    assert actual["utilization_ratio"] is None
+    assert actual["off_shift_actual_work"] is False and actual["zero_capacity_reservation"] is True
+    assert actual["calendar_state"] == "complete" and actual["actual_work_state"] == "not_recorded"
+    # 两侧都确认这一天没有可排容量：资源行、逐日、热力图格（含默认窗口的缓存日）的三项比例差值都是“两侧不适用”；
+    # 班表未知的资源与汇总只能是缺值。
+    idle = {"value": None, "state": "not_applicable", "direction": "neutral", "reference_value": None,
+            "selected_value": None, "reason": ZERO_AVAILABLE_CAPACITY_REASON}
+    ratios = ("utilization_ratio", "demand_ratio", "peak_utilization")
+    rest_ref, unknown_ref = case.ref("operator", "O2"), case.ref("operator", "O1")
+    assert row_by_ref(unfiltered, rest_ref)["metric_deltas"] == {field: idle for field in ratios}
+    assert {value["state"] for value in row_by_ref(unfiltered, unknown_ref)["metric_deltas"].values()} == {"unavailable"}
+    assert {key: value["state"] for key, value in unfiltered["data"]["summary"]["metric_deltas"].items()} == {
+        "utilization_ratio": "unavailable", "demand_ratio": "unavailable", "peak_utilization": "unavailable",
+        "balance_cv": "unavailable"}
+    rest_cells = next(row for row in unfiltered["data"]["heatmap"]["items"] if row["resource_ref"] == rest_ref)["cells"]
+    assert [cell["metric_deltas"]["utilization_ratio"] for cell in rest_cells] == [idle]
+    rest_days = resource_document(client, run_ref, "resource-days", **dict(
+        query, selected_candidate_ref=refs[-1], resource_kind="operator", resource_ref=rest_ref))["data"]
+    assert [item["metric_deltas"] for item in rest_days["items"]] == [{field: idle for field in ratios}]
+    assert rest_days["summary"]["metric_deltas"] == {field: idle for field in ratios}
+    default_window = resource_document(client, run_ref, selected_candidate_ref=refs[-1], reference_candidate_ref=refs[0],
+                                       resource_kind="operator")["data"]
+    default_cells = next(row for row in default_window["heatmap"]["items"] if row["resource_ref"] == rest_ref)["cells"]
+    assert next(cell for cell in default_cells if cell["date"] == DAY)["metric_deltas"] == {field: idle for field in ratios}
+
+
+def test_overnight_planned_span_window_states_its_own_capacity_reason_on_every_window_surface(candidate_case):
+    """一道 10 小时计划工序在 08:00–16:00 班表上 09-09 08:00 开工、跨夜到 09-10 10:00 完工，按 09-09 20:00 至 09-10 11:00 查看。
+    所选侧整道预约在 09-10 08:00–10:00 有正工作窗口交集且无班外实绩，因此在首个零容量子日、后一子日、整窗、周热格、周明细与 CSV 中
+    双信号（off_shift_actual_work / zero_capacity_reservation）均为确定 False；
+    无正式计划的参照侧（work_available=False）在所有子日与窗口双信号一律为未知（None）。"""
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=10 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    run_ref, refs = compute(case)
+    client, _ = api(case)
+    m1 = case.ref("machine", "M1")
+    query = {"range_start": DAY + "T20:00:00", "range_end": "2026-09-10T11:00:00", "selected_candidate_ref": refs[0],
+             "comparison_mode": "admission_official", "resource_kind": "machine"}
+
+    def evidence(side):
+        return (side["available_hours"], side["zero_capacity_days"],
+                side["off_shift_actual_work"], side["zero_capacity_reservation"])
+
+    days = resource_document(client, run_ref, "resource-days", **dict(query, resource_ref=m1))["data"]["items"]
+    assert [[(row["start"], row["end"], row["is_actual"]) for row in day["after"]["reservations"]] for day in days] == [
+        [(DAY + "T08:00:00", "2026-09-10T10:00:00", False)]] * 2
+    assert [(day["start"], day["end"], evidence(day["after"]), evidence(day["before"])) for day in days] == [
+        (DAY + "T20:00:00", "2026-09-10T00:00:00", (0, 1, False, False), (0, 1, None, None)),
+        ("2026-09-10T00:00:00", "2026-09-10T11:00:00", (3, 0, False, False), (3, 0, None, None))]
+    document = resource_document(client, run_ref, **query)
+    week_cell, = next(row for row in resource_document(client, run_ref, **dict(query, grain="week"))["data"]["heatmap"]["items"]
+                      if row["resource_ref"] == m1)["cells"]
+    week_days = resource_document(client, run_ref, "resource-days", **dict(query, resource_ref=m1, grain="week"))
+    week_item, = week_days["data"]["items"]
+    window = row_by_ref(document, m1)
+    assert (window["after"]["span_occupied_hours"], window["after"]["occupied_hours"], window["after"]["outside_calendar_hours"]) == (14, 2, 12)
+    assert (week_item["start"], week_item["end"]) == (query["range_start"], query["range_end"])
+    surfaces = [window, week_cell, week_item, week_days["data"]["summary"]]
+    assert [(evidence(value["after"]), evidence(value["before"])) for value in surfaces] == [((3, 1, False, False), (3, 1, None, None))] * 4
+    export_path = BASE + "/runs/" + run_ref + "/decision/export"
+    for section, values, snapshot in (("resources", query, document),
+                                      ("resource-days", dict(query, resource_ref=m1, grain="week"), week_days)):
+        response = client.get(export_path, query_string={**values, "snapshot_ref": snapshot["meta"]["snapshot_ref"], "section": section,
+                                                         "format": "csv"})
+        assert response.status_code == 200, response.get_json()
+        text = response.data.decode("utf-8-sig")
+        exported, = [row for row in csv.DictReader(io.StringIO(text)) if row["资源永久编号"] == m1]
+        assert [exported[side + field] for side in ("所选", "基准") for field in ("非工作时段实绩", "零容量时段预约", "零容量天数")] == [
+            "否", "否", "1", "", "", "1"]
 
 
 def test_hour_pressure_tracks_display_page_and_exports_its_exact_filter_window(candidate_case, monkeypatch):
@@ -534,7 +629,7 @@ def test_hour_pressure_tracks_display_page_and_exports_its_exact_filter_window(c
     assert exported[0]["范围终点（不含）"] == local_time_text(data["scope"]["range_end"])
     assert exported[0]["筛选时段高负荷区间"] == "；".join(f"{local_time_text(period['start'])} / {local_time_text(period['end'])}"
                                                     for period in row["filter_summary"]["high_pressure_periods"])
-    assert exported[0]["资源指标版本"] == "decision-resource-v4"
+    assert exported[0]["资源指标版本"] == "decision-resource-v5"
     assert float(exported[0]["筛选时段峰占用比例（%）"]) == 75
     assert int(exported[0]["筛选时段高负荷数"]) == 1
 
@@ -551,10 +646,57 @@ def test_full_candidate_view_exposes_uncovered_official_pressure(candidate_case)
     assert preview["validation"]["can_adopt"] is True, preview
     adopted = adopter.adopt(old_refs[0], preview["write_context"]["write_token"], "resource-formal-isolated-adopt", INTENT)
     assert adopted["ok"] is True
+    # 1) 发布后 B2 改了工种且缺设备走 exclude：仍在在用底盘但候选中未排上，覆盖表按正式版发布时的工种命名并导出“缺失正式”。
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling')")
+    case.conn.execute(
+        "UPDATE BatchOperations SET op_type_id='T2', op_type_name='Milling', machine_id=NULL, operator_id=NULL WHERE id=?",
+        (second_id,),
+    )
+    case.conn.commit()
+    accepted_missing = case.accept(
+        key="resource-b2-missing-formal-run",
+        settings=case.settings("B1", missing_resource_policy="exclude"),
+    )
+    res_missing = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        accepted_missing["run_ref"], admit_claim=nullcontext(True)
+    )
+    miss_run_ref, miss_selected = res_missing["run_ref"], res_missing["candidates"][0]["candidate_ref"]
+    client, _ = api(case)
+    miss_query = {**WINDOW, "comparison_mode": "admission_official", "selected_candidate_ref": miss_selected}
+    miss_complete = resource_document(client, miss_run_ref, **dict(miss_query, resource_view="full_candidate"))
+    miss_coverage = miss_complete["data"]["coverage"]["after"]
+    assert miss_coverage["formal_state"] == "available" and miss_coverage["formal_operation_count"] == 2
+    assert miss_coverage["covered_formal_operation_count"] == 1 and miss_coverage["formal_coverage_complete"] is False
+    assert miss_coverage["missing_formal_operation_count"] == 1
+    assert {row["operation_ref"] for row in miss_coverage["missing_formal_arrangements"]} == {operation_ref(case, second_id)}
+    assert miss_coverage["unplanned_operation_count"] == 1 and miss_coverage["deferred_operation_count"] == 0
+    assert not {"missing_formal_operation_refs", "unplanned_operation_refs", "deferred_operation_refs"}.intersection(miss_coverage)
+    response = client.get(BASE + "/runs/" + miss_run_ref + "/decision/export", query_string=dict(
+        miss_query, resource_view="full_candidate", snapshot_ref=miss_complete["meta"]["snapshot_ref"], section="resources", format="xlsx"))
+    assert response.status_code == 200, response.get_json()
+    book = load_workbook(io.BytesIO(response.data), read_only=True, data_only=False)
+    try:
+        iterator = book["覆盖工序"].iter_rows(values_only=True)
+        headers = next(iterator)
+        exported = [dict(zip(headers, row)) for row in iterator]
+    finally:
+        book.close()
+    # 覆盖明细里保留正式版发布时的工种（Turning），导出覆盖工序表按本次受理目录（Milling）列出。
+    assert [row["process_label"] for row in miss_coverage["missing_formal_arrangements"]] == ["Turning"]
+    missing_rows = [
+        (row["比较侧"], row["分类"], row["工序永久编号"], row["批次永久编号"], row["批次编号"], row["工序号"], row["工序名称"])
+        for row in exported
+        if row["分类"] == "缺失正式"
+    ]
+    assert missing_rows == [("所选", "缺失正式", operation_ref(case, second_id), case.ref("batch", "B2"), "B2", 1, "Milling")]
+
+    # 2) 将 B2 撤出在用底盘后只排 B1：selected_batches 仅含 M1，full_candidate 仍暴露正式版 M2 的 6 小时占用与钻取。
+    from tests.workbench.batch_support import withdraw_batch
+
+    withdraw_batch(case.conn, "B2")
     accepted = case.accept(key="resource-b1-only-run", settings=case.settings("B1"))
     result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
     query = {**WINDOW, "comparison_mode": "admission_official", "selected_candidate_ref": selected}
     contribution = resource_document(client, run_ref, **dict(query, resource_view="selected_batches"))
     complete = resource_document(client, run_ref, **dict(query, resource_view="full_candidate"))
@@ -564,27 +706,12 @@ def test_full_candidate_view_exposes_uncovered_official_pressure(candidate_case)
     assert other["before"]["occupied_hours"] == 6 and other["after"]["occupied_hours"] == 0
     coverage = complete["data"]["coverage"]["after"]
     assert coverage == contribution["data"]["coverage"]["after"]
-    assert coverage["formal_state"] == "available" and coverage["formal_operation_count"] == 2
-    assert coverage["covered_formal_operation_count"] == 1 and coverage["formal_coverage_complete"] is False
-    assert coverage["missing_formal_operation_count"] == 1
-    assert {row["operation_ref"] for row in coverage["missing_formal_arrangements"]} == {operation_ref(case, second_id)}
+    assert coverage["formal_state"] == "available" and coverage["formal_operation_count"] == 1
+    assert coverage["covered_formal_operation_count"] == 1 and coverage["formal_coverage_complete"] is True
+    assert coverage["missing_formal_operation_count"] == 0
     assert coverage["unplanned_operation_count"] == coverage["deferred_operation_count"] == 0
-    assert not {"missing_formal_operation_refs", "unplanned_operation_refs", "deferred_operation_refs"}.intersection(coverage)
     assert other["drill"]["reference"]["reference_view"] is True
     assert other["drill"]["reference"]["plan_ref"] == adopted["data"]["official_plan"]["plan_ref"]
-    response = client.get(BASE + "/runs/" + run_ref + "/decision/export", query_string=dict(
-        query, resource_view="full_candidate", snapshot_ref=complete["meta"]["snapshot_ref"], section="resources", format="xlsx"))
-    assert response.status_code == 200, response.get_json()
-    book = load_workbook(io.BytesIO(response.data), read_only=True, data_only=False)
-    try:
-        iterator = book["覆盖工序"].iter_rows(values_only=True)
-        headers = next(iterator)
-        exported = [dict(zip(headers, row)) for row in iterator]
-    finally:
-        book.close()
-    # B2 不在这次所选范围、只在排产归档里，它的批次与工序名称从归档读回。
-    assert [(row["比较侧"], row["分类"], row["工序永久编号"], row["批次永久编号"], row["批次编号"], row["工序号"], row["工序名称"])
-            for row in exported] == [("所选", "缺失正式", operation_ref(case, second_id), case.ref("batch", "B2"), "B2", 1, "Turning")]
 
 
 def test_partial_worker_resource_load_keeps_ordinary_unplanned_demand_visible(candidate_case):
@@ -765,7 +892,7 @@ def test_resource_paging_heatmap_snapshot_and_full_filtered_exports(candidate_ca
     retained_contexts = sum(len(value._value_cache) for value in measurements)
     retained_variants = sum(sum(len(variants) for variants in value._value_cache.values()) for value in measurements)
     assert retained_contexts == retained_variants == 25 + 20 * 7
-    assert all(not value.retain_statistics_values and all(value._value_cache.values()) for value in measurements)
+    assert all(all(value._value_cache.values()) for value in measurements)
     assert Counter(whole for _ref, whole in full_cells) == {True: 25, False: 20 * 7}
     assert day_facts_calls == [] and len(day_statistics_calls) == 20 * 7
     output_rows = (first["data"]["items"] + first["data"]["rankings"]["top_pressure"] +
@@ -853,7 +980,7 @@ def test_resource_paging_heatmap_snapshot_and_full_filtered_exports(candidate_ca
         assert len(list(book["资源影响"].iter_rows(values_only=True))) - 1 == 25
     finally:
         book.close()
-    actual, _snapshot = read_decision_export(case.conn, run_ref, "resources", bind_snapshot=lambda scope, state: state, **query)
+    actual, _snapshot = read_decision_export(case.conn, run_ref, "resources", **FIRST_READ, **query)
     assert len(actual["export_resources"][0]["items"]) == 25
     assert all({"before", "after", "filter_summary"}.issubset(row) and "drill" not in row
                for row in actual["export_resources"][0]["items"])
@@ -990,7 +1117,7 @@ def test_resource_paging_heatmap_snapshot_and_full_filtered_exports(candidate_ca
         assert scope["筛选条件"] == "资源类型：设备 · 资源：" + initial_days["data"]["resource"]["label"] + " · 时间粒度：天 · 关注线：≥90.0%"
     finally:
         book.close()
-    actual_days, _snapshot = read_decision_export(case.conn, run_ref, "resource-days", bind_snapshot=lambda scope, state: state, **day_query)
+    actual_days, _snapshot = read_decision_export(case.conn, run_ref, "resource-days", **FIRST_READ, **day_query)
     assert all("drill" not in row and all("drill" not in item for side in ("before", "after") for item in row[side]["tasks"] + row[side]["conflicts"])
                for row in actual_days["export_resource_days"]["items"])
     combined_days = client.get(export_path, query_string=dict(day_query, snapshot_ref=day_token, section="all",
@@ -1238,15 +1365,15 @@ def test_attention_line_reuses_one_request_resource_index_and_measurements(candi
         client, run_ref, **query, pressure_threshold=0.8, heatmap_size=7)["data"]
     export = {**query, "filter_section": "resources", "resource_kind": "machine"}
     default_export, default_export_built = counted(lambda: read_decision_export(
-        case.conn, run_ref, "all", bind_snapshot=lambda scope, state: state, **export))
+        case.conn, run_ref, "all", **FIRST_READ, **export))
     lowered_export, lowered_export_built = counted(lambda: read_decision_export(
-        case.conn, run_ref, "all", bind_snapshot=lambda scope, state: state, **export, pressure_threshold=0.8))
+        case.conn, run_ref, "all", **FIRST_READ, **export, pressure_threshold=0.8))
     assert default_export_built["index"] > 0 and lowered_export_built == default_export_built
     assert lowered_export[0]["export_resources"][0]["filters"]["pressure_threshold"] == 0.8
     assert lowered_export[0]["candidates"] == default_export[0]["candidates"]
 
 
-def test_side_resources_table_isolates_heavy_details_and_keeps_candidate_first_labels(candidate_case):
+def test_default_resource_cohorts_stay_compact_and_keep_candidate_first_labels(candidate_case):
     import json
 
     case = candidate_case
@@ -1269,6 +1396,7 @@ def test_side_resources_table_isolates_heavy_details_and_keeps_candidate_first_l
 
     case.conn.execute("UPDATE Machines SET name='未用改名车床' WHERE machine_id='M1'")
     case.conn.execute("UPDATE Operators SET name='未用改名操作工' WHERE operator_id='O1'")
+    case.conn.execute("DELETE FROM MachineOpTypes WHERE machine_id='M1'")
     case.conn.execute("UPDATE Machines SET name='候选新M2' WHERE machine_id='M2'")
     case.conn.execute("UPDATE Operators SET name='候选新O2' WHERE operator_id='O2'")
     case.conn.execute("UPDATE BatchOperations SET machine_id='M2', operator_id='O2' WHERE id=?", (case.op_id,))
@@ -1294,26 +1422,9 @@ def test_side_resources_table_isolates_heavy_details_and_keeps_candidate_first_l
         assert all(set(row) == {"kind", "ref", "label"}
                    for view in doc["resource_views"].values() for row in view["resources"])
     assert "resources" not in official_doc
-    stored_sides = {
-        (row[0], row[1])
-        for row in case.conn.execute(
-            "SELECT side_key, resource_view FROM WorkbenchRunSideResources WHERE run_ref=?",
-            (run_ref,),
-        )
-    }
-    assert {("official", "selected_batches"), ("official", "full_candidate"),
-            (selected_ref, "selected_batches"), (selected_ref, "full_candidate")} <= stored_sides
 
-    client, statements = api(case)
+    client, _ = api(case)
     overview_off = decision(client, run_ref, comparison_mode="admission_official", selected_candidate_ref=selected_ref)["data"]
-    statements.clear()
-    for section in ("batches", "operations", "preparation", "changeovers"):
-        resp = client.get(
-            BASE + "/runs/" + run_ref + "/decision/" + section,
-            query_string={"comparison_mode": "admission_official", "selected_candidate_ref": selected_ref},
-        )
-        assert resp.status_code == 200, resp.get_json()
-    assert not any("WorkbenchRunSideResources" in sql for sql in statements)
 
     m1_ref, o1_ref = case.ref("machine", "M1"), case.ref("operator", "O1")
     m2_ref, o2_ref = case.ref("machine", "M2"), case.ref("operator", "O2")
@@ -1398,7 +1509,7 @@ def test_closed_out_coselected_batch_has_no_unplanned_operations_on_reference_or
         assert cand_cov_refs["missing_formal_operation_refs"] == []
         assert source.resources.coverage("reference")["unplanned_operation_count"] == 0
         assert source.resources.coverage(selected_ref)["unplanned_operation_count"] == 0
-        cand_src = source.candidate_source(selected_ref)
+        cand_src = read_candidate_source(store, selected_ref)
         assert {row["op_id"] for row in cand_src.raw_tasks} == {op_b}
         assert cand_src.unplanned == []
 
@@ -1523,12 +1634,14 @@ def test_multisegment_and_parallel_actuals_preserve_resource_occupancy_and_drill
         {
             "start": DAY + "T08:00:00",
             "end": DAY + "T09:00:00",
+            "role": "actual",
             "machine": {"ref": m1_ref, "label": m1_label},
             "operator": {"ref": o1_ref, "label": o1_label},
         },
         {
             "start": DAY + "T09:00:00",
             "end": DAY + "T10:00:00",
+            "role": "actual",
             "machine": {"ref": m2_ref, "label": m2_label},
             "operator": {"ref": o2_ref, "label": o2_label},
         },
@@ -1544,7 +1657,9 @@ def test_multisegment_and_parallel_actuals_preserve_resource_occupancy_and_drill
     # AdmissionBaseline.segment 严禁误展开 planned 行，对照叠层与正式参考工作台均保持单段计划占用且 occupied_segments=[]；
     # 同时原安排 M1/O1 对候选两段 M1/O1 + M2/O2 必判 machine_changed / operator_changed 为 True。
     baseline_svc = WorkbenchRunCandidateBaselineQueryService(case.conn)
-    base2_data, _ = baseline_svc.baseline(RunCandidateBaselineScope(cand_ref), bind_snapshot=lambda scope, state: state)
+    base2_data, _ = baseline_svc.baseline(
+        RunCandidateBaselineScope(cand_ref), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     base2_rows = {row["operation_ref"]: row for row in base2_data["comparisons"]}
     base2_by_op = {ref: row["baseline_segment"] for ref, row in base2_rows.items()}
     assert base2_by_op[b1_op1_ref]["occupied_machine_refs"] == [m1_ref]
@@ -1589,9 +1704,9 @@ def test_multisegment_and_parallel_actuals_preserve_resource_occupancy_and_drill
 
     # 3. 候选对比（read_candidate_comparison）与全量分析（/candidates/<ref>/analysis）
     # 一致采用分段实占与无假冲突，并检出多段换设备/人员变动进入 machine_changes 与 changed_operation_refs。
-    cmp_data, *_ = read_candidate_comparison(
+    cmp_data, _ = read_candidate_comparison(
         case.conn,
-        RunCandidateReadScope(cand_ref, DAY + "T08:00:00", DAY + "T16:00:00"),
+        RunCandidateReadScope(cand_ref, DAY + "T08:00:00", DAY + "T16:00:00"), **FIRST_READ,
     )
     assert cmp_data["resource_common"]["after"]["operator"]["overlap_hours"] == 0.0
     assert cmp_data["resource_common"]["after"]["machine"]["occupied_hours"] == pytest.approx(8.0)
@@ -1601,7 +1716,7 @@ def test_multisegment_and_parallel_actuals_preserve_resource_occupancy_and_drill
     assert b1_op1_ref in analysis_resp.get_json()["data"]["operations"]["changed_operation_refs"]
     cmp_store = CandidateStore(case.conn)
     with cmp_store.snapshot():
-        cmp_rows = {row["operation_ref"]: row for row in comparison_rows(analysis_source(cmp_store, cand_ref))}
+        cmp_rows = {row["operation_ref"]: row for row in comparison_rows(analysis_source(cmp_store, cmp_store.candidate_run(cand_ref), cand_ref))}
         assert cmp_rows[b1_op1_ref]["delta"]["machine_changed"] is True
         assert cmp_rows[b1_op1_ref]["delta"]["operator_changed"] is True
 
@@ -1646,7 +1761,9 @@ def test_multisegment_and_parallel_actuals_preserve_resource_occupancy_and_drill
         assert o1_before["overlap_hours"] == 0.0 and o1_before["conflict"] is False
         assert o2_before["occupied_hours"] == pytest.approx(3.0)
 
-    base3_data, _ = baseline_svc.baseline(RunCandidateBaselineScope(run3_cand), bind_snapshot=lambda scope, state: state)
+    base3_data, _ = baseline_svc.baseline(
+        RunCandidateBaselineScope(run3_cand), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     base3_rows = {row["operation_ref"]: row for row in base3_data["comparisons"]}
     base3_by_op = {ref: row["baseline_segment"] for ref, row in base3_rows.items()}
     assert base3_by_op[b1_op1_ref]["occupied_machine_refs"] == [m1_ref, m2_ref]
@@ -1768,9 +1885,9 @@ def test_formal_plan_seed_second_machine_reaches_tasks_directory_occupancy_navig
     task, = data["tasks"]
     assert task["operation_ref"] == seed_ref and task["machine_ref"] == m1_ref
     assert task["occupied_segments"] == [
-        {"start": DAY + "T08:00:00", "end": DAY + "T09:00:00",
+        {"start": DAY + "T08:00:00", "end": DAY + "T09:00:00", "role": "actual",
          "machine": {"ref": m1_ref, "label": m1_label}, "operator": {"ref": o1_ref, "label": o1_label}},
-        {"start": DAY + "T09:00:00", "end": DAY + "T10:00:00",
+        {"start": DAY + "T09:00:00", "end": DAY + "T10:00:00", "role": "actual",
          "machine": {"ref": m2_ref, "label": label}, "operator": {"ref": o2_ref, "label": label}},
     ]
     directory = {(entry["kind"], entry["business_code"]): entry for entry in data["resources"]}
@@ -1819,13 +1936,12 @@ def test_formal_plan_seed_second_machine_reaches_tasks_directory_occupancy_navig
     assert [(row["machine_ref"], row["machine_label"]) for row in downtimes["downtimes"]] == [(m2_ref, label)]
 
 
-def test_resource_first_screen_hot_path_batch_fetches_visible_days_and_keeps_cross_window_drill_bounds(
+def test_resource_first_screen_measures_calendars_in_one_batch_and_keeps_cross_window_drill_bounds(
     candidate_case, monkeypatch
 ):
-    """资源首屏热路径零解码 arrangements_json、零 Memberships.expand 资源日格，仅批量查询可见资源的可见日格，
-    跨窗报工 drill_bounds 与自定义窗回退钻取一致，且 WorkbenchRunCatalogMachines 收录未占用的工艺目录设备。"""
-    from core.services.workbench.facts.decision_read_models import Memberships
-    from data.repositories.workbench_run_repo import WorkbenchRunRepository
+    """资源首屏零解码 arrangements_json，每次请求只把整份共同设备目录的日历批量规整一次（翻热力图页同样如此）；
+    默认窗热力图格与同区间自定义窗逐字段一致，跨窗报工钻取边界与自定义窗一致，且 WorkbenchRunCatalogMachines
+    收录未占用的工艺目录设备。"""
     from tests.workbench.run_decision_support import add_pair
     from tests.workbench.test_material_stage_release import add_requirement
 
@@ -1900,7 +2016,7 @@ def test_resource_first_screen_hot_path_batch_fetches_visible_days_and_keeps_cro
         assert m3_ref in {row["ref"] for row in source.catalog_machines}
         assert m3_ref in source.archive_machines
 
-    # ① ② 跟踪 SQL、side_resource_day_periods 批量入参与 Memberships.expand，验证默认摘要与资源首屏热路径。
+    # ① ② 跟踪 SQL 与日历规整批次，验证默认摘要与资源首屏热路径。
     client, statements = api(case)
     summary_http = client.get(
         BASE + "/runs/" + run_ref + "/decision/summary",
@@ -1910,72 +2026,45 @@ def test_resource_first_screen_hot_path_batch_fetches_visible_days_and_keeps_cro
     assert summary_http.get_json()["ok"] is True
     assert not any("arrangements_json" in sql for sql in statements)
 
-    day_queries = []
-    orig_day_periods = WorkbenchRunRepository.side_resource_day_periods
+    calendar_batches = []
+    orig_iter_calendars = ArchivedCalendar.iter_resource_calendars
 
-    def tracked_day_periods(self, r_ref, side_key, resource_view, resource_refs, group_keys):
-        day_queries.append((side_key, resource_view, list(resource_refs), list(group_keys)))
-        return orig_day_periods(self, r_ref, side_key, resource_view, resource_refs, group_keys)
+    def tracked_iter_calendars(self, resources, start, end):
+        calendar_batches.append(sorted(row["ref"] for row in resources))
+        return orig_iter_calendars(self, resources, start, end)
 
-    expanded_values = []
-    orig_expand = Memberships.expand
+    def first_screen(heatmap_page):
+        statements.clear()
+        calendar_batches.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(ArchivedCalendar, "iter_resource_calendars", tracked_iter_calendars)
+            data = resource_document(
+                client,
+                run_ref,
+                comparison_mode="admission_official",
+                selected_candidate_ref=selected_ref,
+                resource_kind="machine",
+                heatmap_page=heatmap_page,
+                heatmap_size=7,
+            )["data"]
+        assert not any("arrangements_json" in sql for sql in statements)
+        # 两侧窗口、筛选摘要、钻取与当页热力图格都读同一批日历：整份共同设备目录一次规整，不逐台设备再扫。
+        assert calendar_batches == [sorted(row["ref"] for row in data["filter_options"]["resources"])]
+        return data
 
-    def tracked_expand(self, value, **kwargs):
-        expanded_values.append(value)
-        return orig_expand(self, value, **kwargs)
-
-    statements.clear()
-    with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchRunRepository, "side_resource_day_periods", tracked_day_periods)
-        patch.setattr(Memberships, "expand", tracked_expand)
-        page1 = resource_document(
-            client,
-            run_ref,
-            comparison_mode="admission_official",
-            selected_candidate_ref=selected_ref,
-            resource_kind="machine",
-            heatmap_page=1,
-            heatmap_size=7,
-        )["data"]
-
-    assert not any("arrangements_json" in sql for sql in statements)
-    assert any("WorkbenchRunSideResourceDays" in sql for sql in statements)
-    assert not any(
-        isinstance(val, dict) and ({"window_rows", "day_filter_summaries", "drill_bounds"} & set(val) or "group_key" in val)
-        for val in expanded_values
-    )
+    page1 = first_screen(1)
     visible_refs = [row["resource_ref"] for row in page1["items"]]
     assert {m1_ref, m2_ref} <= set(visible_refs)
     expected_shown_keys = [bucket["key"] for bucket in page1["heatmap"]["buckets"]]
     assert len(expected_shown_keys) == 7
-    assert len(day_queries) == 2
-    assert {q[0] for q in day_queries} == {"official", selected_ref}
-    assert all(q[1] == "selected_batches" and q[2] == visible_refs and q[3] == expected_shown_keys for q in day_queries)
 
-    # 翻日格页（第 2 页）：同样每侧只发 1 次批量 SQL 即覆盖全部可见设备与当页日键。
-    day_queries.clear()
-    statements.clear()
-    with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchRunRepository, "side_resource_day_periods", tracked_day_periods)
-        page2 = resource_document(
-            client,
-            run_ref,
-            comparison_mode="admission_official",
-            selected_candidate_ref=selected_ref,
-            resource_kind="machine",
-            heatmap_page=2,
-            heatmap_size=7,
-        )["data"]
-    assert not any("arrangements_json" in sql for sql in statements)
-    assert sum("WorkbenchRunSideResourceDays" in sql for sql in statements) == 2
+    # 翻日格页（第 2 页）：同样一次批量规整覆盖全部设备与当页日键。
+    page2 = first_screen(2)
     expected_page2_keys = [bucket["key"] for bucket in page2["heatmap"]["buckets"]]
     assert len(expected_page2_keys) == 2
-    assert len(day_queries) == 2
-    assert {q[0] for q in day_queries} == {"official", selected_ref}
-    assert all(q[1] == "selected_batches" and q[2] == visible_refs and q[3] == expected_page2_keys for q in day_queries)
 
-    # 校验两台设备第 1、2 页的热力图单元格均按 group_key 严格对齐，并与同区间自定义窗动态回退逐字段完全一致，
-    # 且跨窗报工 drill_bounds 与回退钻取一致。
+    # 校验两台设备第 1、2 页的热力图单元格均按 group_key 严格对齐，并与同区间自定义窗逐字段完全一致，
+    # 且跨窗报工钻取边界与自定义窗一致。
     custom_7day = resource_document(
         client,
         run_ref,
@@ -2010,8 +2099,8 @@ def test_resource_first_screen_hot_path_batch_fetches_visible_days_and_keeps_cro
 
     m1_default_item = next(r for r in page1["items"] if r["resource_ref"] == m1_ref)
     m1_custom_item = next(r for r in custom_7day["items"] if r["resource_ref"] == m1_ref)
-    # 所选侧有跨窗报工（09-08 16:00 ~ 09-09 10:00），drill_bounds 与自定义窗回退均左扩到 09-08T16:00:00；
-    # 正式参考侧在窗内无 M1 占用，drill_bounds 省略该 ref 并按原窗钻取，同样与回退一致。
+    # 所选侧有跨窗报工（09-08 16:00 ~ 09-09 10:00），默认窗与自定义窗的钻取均左扩到 09-08T16:00:00；
+    # 正式参考侧在窗内无 M1 占用，两者都按原窗钻取。
     assert m1_default_item["drill"]["selected"]["range_start"] == "2026-09-08T16:00:00"
     assert m1_default_item["drill"]["selected"]["drill_range_adjusted"] is True
     assert m1_custom_item["drill"]["selected"]["range_start"] == "2026-09-08T16:00:00"
@@ -2253,14 +2342,14 @@ def test_clipped_hour_heatmap_cell_drill_and_export_succeed_while_cross_hour_rej
     assert cross_hour.get_json()["error"]["message"] == "请选择一个完整资源时段后查看安排。"
 
     shift_fact_calls = []
-    orig_period_facts = DecisionResources.period_facts
+    orig_period_facts = ResourceTaskIndex.period_facts
 
-    def spy_period_facts(self, resource, **kwargs):
+    def spy_period_facts(self, resource, *args, **kwargs):
         shift_fact_calls.append(resource["ref"])
-        return orig_period_facts(self, resource, **kwargs)
+        return orig_period_facts(self, resource, *args, **kwargs)
 
     with monkeypatch.context() as mp_shift:
-        mp_shift.setattr(DecisionResources, "period_facts", spy_period_facts)
+        mp_shift.setattr(ResourceTaskIndex, "period_facts", spy_period_facts)
         shift_doc = resource_document(
             client,
             run_ref,
@@ -2270,3 +2359,379 @@ def test_clipped_hour_heatmap_cell_drill_and_export_succeed_while_cross_hour_rej
         )["data"]
     assert len(shift_doc["heatmap"]["items"]) == 1
     assert shift_fact_calls == [m1_ref]
+
+
+def test_resource_hour_deltas_subtract_restored_microseconds_across_overview_pages_and_csv(candidate_case):
+    """R20-A3：正式计划占用 5.7h、新方案占用 6.1h 时，总览、resources、resource-days 及两份 CSV 导出的小时差值均为精确 0.4，
+    绝不出现浮点尾差 0.39999999999999947。"""
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=5.7, setup_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    _, v1_refs = compute(case, case.settings("B1", start_date=DAY))
+    adopter = service(case.conn)
+    v1_preview = adopter.preview(v1_refs[0])
+    assert v1_preview["validation"]["can_adopt"] is True, v1_preview
+    adopter.adopt(v1_refs[0], v1_preview["write_context"]["write_token"], "r20-a3-adopt-5-7h", INTENT)
+
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=6.1, setup_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    accepted = case.accept(key="r20-a3-run-6-1-hours", settings=case.settings("B1", start_date=DAY))
+    computed = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, refs = computed["run_ref"], [row["candidate_ref"] for row in computed["candidates"]]
+    client, _ = api(case)
+    base_q = {"selected_candidate_ref": refs[0], "comparison_mode": "admission_official"}
+
+    overview = decision(client, run_ref, **base_q)["data"]
+    cand_row = next(row for row in overview["candidates"] if row["candidate_ref"] == refs[0])
+    for metric_key in ("machine_occupied_hours", "machine_summed_load_hours", "operator_occupied_hours", "operator_summed_load_hours"):
+        delta = cand_row["deltas"][metric_key]["value"]
+        assert delta == 0.4 and repr(delta) == "0.4"
+
+    hour_fields = ("occupied_hours", "summed_load_hours", "span_occupied_hours", "span_summed_hours")
+    csv_delta_columns = (
+        "变化班内已占（小时）",
+        "变化班内工序区间累加（小时）",
+        "变化保留安排跨度合计（小时）",
+        "变化保留工序跨度累加（小时）",
+    )
+    for kind, code in (("machine", "M1"), ("operator", "O1")):
+        res_ref = case.ref(kind, code)
+        res_doc = resource_document(client, run_ref, "resources", **base_q, resource_kind=kind)
+        res_data = res_doc["data"]
+        row = row_by_ref(res_doc, res_ref)
+        assert row["before"]["occupied_hours"] == 5.7 and row["after"]["occupied_hours"] == 6.1
+        cell = next(item for item in res_data["heatmap"]["items"] if item["resource_ref"] == res_ref)["cells"][0]
+        for container in (res_data["summary"]["deltas"], row["deltas"], cell["deltas"]):
+            for field in hour_fields:
+                assert container[field] == 0.4 and repr(container[field]) == "0.4"
+
+        day_doc = resource_document(client, run_ref, "resource-days", **base_q, resource_kind=kind, resource_ref=res_ref)
+        day_data = day_doc["data"]
+        for container in (day_data["summary"]["deltas"], day_data["items"][0]["deltas"]):
+            for field in hour_fields:
+                assert container[field] == 0.4 and repr(container[field]) == "0.4"
+
+        for section, snap_ref, extra in (
+            ("resources", res_doc["meta"]["snapshot_ref"], {}),
+            ("resource-days", day_doc["meta"]["snapshot_ref"], {"resource_ref": res_ref}),
+        ):
+            csv_resp = client.get(
+                BASE + "/runs/" + run_ref + "/decision/export",
+                query_string={**base_q, "resource_kind": kind, **extra, "snapshot_ref": snap_ref, "section": section, "format": "csv"},
+            )
+            assert csv_resp.status_code == 200, csv_resp.get_json()
+            text = csv_resp.data.decode("utf-8-sig")
+            assert "0.39999999999999947" not in text
+            exported_row = next(r for r in csv.DictReader(io.StringIO(text)) if r["资源永久编号"] == res_ref)
+            for col in csv_delta_columns:
+                assert exported_row[col] == "0.4"
+
+
+def test_r21_a2_exact_eighty_percent_pressure_filter_hits_both_8h_and_6h_days_across_grains_and_csv(candidate_case):
+    """R21-A2：同一真实排产下 6.4h/8h 与 4.8h/6h（均为精确 80%）在 pressure_threshold=0.8 的 day/week/shift
+    高负荷筛选及 CSV 导出中双双命中，不再因 4.8/6.0=0.7999999999999999 漏筛。"""
+    case = candidate_case
+    add_pair(case)
+    case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=4.8, setup_hours=0, machine_id='M1', operator_id='O1' WHERE id=?", (case.op_id,))
+    case.batch("B2", quantity=1, due_date="2026-09-12")
+    case.operation("B2", seq=1, unit_hours=6.4, setup_hours=0, machine_id="M2", operator_id="O2")
+    day1, day2 = "2026-09-09", "2026-09-10"
+    cal = CalendarAdmin(case.conn)
+    context = work_calendar_normalization_context(case.conn)
+    p6 = [{"start": "08:00", "end": "14:00", "day_offset": 0}]
+    p8 = [{"start": "08:00", "end": "16:00", "day_offset": 0}]
+    cal.repo.upsert_many([
+        cal.build_work_calendar_from_payload({"date": day1, "periods": p6, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+        cal.build_work_calendar_from_payload({"date": day2, "periods": p8, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+    ])
+    cal.operator_calendar_repo.upsert_many([
+        cal.build_operator_calendar_from_payload({"operator_id": "O1", "date": day1, "periods": p6, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+        cal.build_operator_calendar_from_payload({"operator_id": "O1", "date": day2, "periods": p8, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+        cal.build_operator_calendar_from_payload({"operator_id": "O2", "date": day1, "periods": [], "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+        cal.build_operator_calendar_from_payload({"operator_id": "O2", "date": day2, "periods": p8, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+    ])
+    case.conn.commit()
+
+    run_ref, refs = compute(case, case.settings("B1", "B2", start_date=day1, end_date=day2))
+    client, _ = api(case)
+    m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
+    o1_ref, o2_ref = case.ref("operator", "O1"), case.ref("operator", "O2")
+    base_q = {
+        "range_start": day1 + "T00:00:00",
+        "range_end": "2026-09-11T00:00:00",
+        "selected_candidate_ref": refs[0],
+        "reference_candidate_ref": refs[0],
+        "pressure_threshold": 0.8,
+        "pressure_filter": "high_pressure",
+    }
+    for kind, expected_refs in (("machine", {m1_ref, m2_ref}), ("operator", {o1_ref, o2_ref})):
+        for grain in ("day", "week", "shift"):
+            doc = resource_document(client, run_ref, "resources", **base_q, resource_kind=kind, grain=grain)
+            items = doc["data"]["items"]
+            assert {row["resource_ref"] for row in items} == expected_refs
+            for row in items:
+                assert row["after"]["peak_utilization"] == 0.8
+                assert row["filter_summary"]["high_pressure"] is True
+            csv_resp = client.get(
+                BASE + "/runs/" + run_ref + "/decision/export",
+                query_string={
+                    **base_q,
+                    "resource_kind": kind,
+                    "grain": grain,
+                    "snapshot_ref": doc["meta"]["snapshot_ref"],
+                    "section": "resources",
+                    "format": "csv",
+                },
+            )
+            assert csv_resp.status_code == 200, csv_resp.get_json()
+            csv_rows = list(csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig"))))
+            assert {row["资源永久编号"] for row in csv_rows} == expected_refs
+            assert all(row["所选高负荷"] == "是" for row in csv_rows)
+
+
+def test_r21_a2_equal_cross_day_peak_utilization_deltas_stay_exact_zero_and_equal(candidate_case):
+    """R21-A2：同一设备在 8h 日与 6h 日上两方案分别于各自峰值日达到 3.2h/8h 与 2.4h/6h（同为 40%），
+    验证资源行、汇总、周热格、逐日与 CSV 导出的峰值占用比例差值均为精确 0.0、direction == 'equal'。"""
+    case = candidate_case
+    day1, day2 = "2026-09-09", "2026-09-10"
+    cal = CalendarAdmin(case.conn)
+    context = work_calendar_normalization_context(case.conn)
+    p8 = [{"start": "08:00", "end": "16:00", "day_offset": 0}]
+    p6 = [{"start": "08:00", "end": "14:00", "day_offset": 0}]
+    cal.repo.upsert_many([
+        cal.build_work_calendar_from_payload({"date": day1, "periods": p8, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+        cal.build_work_calendar_from_payload({"date": day2, "periods": p6, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+    ])
+    cal.operator_calendar_repo.upsert_many([
+        cal.build_operator_calendar_from_payload({"operator_id": "O1", "date": day1, "periods": p8, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+        cal.build_operator_calendar_from_payload({"operator_id": "O1", "date": day2, "periods": p6, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+    ])
+    case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=3.2, setup_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+
+    _, v1_refs = compute(case, case.settings("B1", start_date=day1, end_date=day2))
+    adopter = service(case.conn)
+    v1_preview = adopter.preview(v1_refs[0])
+    assert v1_preview["validation"]["can_adopt"] is True, v1_preview
+    adopter.adopt(v1_refs[0], v1_preview["write_context"]["write_token"], "r21-a2-adopt-3-2-on-8h", INTENT)
+
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=2.4, setup_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    accepted = case.accept(key="r21-a2-run-2-4-on-6h", settings=case.settings("B1", start_date=day2, end_date=day2))
+    computed = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, refs = computed["run_ref"], [row["candidate_ref"] for row in computed["candidates"]]
+    client, _ = api(case)
+    m1_ref = case.ref("machine", "M1")
+    base_q = {
+        "range_start": day1 + "T00:00:00",
+        "range_end": "2026-09-11T00:00:00",
+        "selected_candidate_ref": refs[0],
+        "comparison_mode": "admission_official",
+        "resource_kind": "machine",
+    }
+
+    week_res = resource_document(client, run_ref, "resources", **base_q, grain="week")
+    res_data = week_res["data"]
+    row = row_by_ref(week_res, m1_ref)
+    assert row["before"]["peak_utilization"] == 0.4 and row["after"]["peak_utilization"] == 0.4
+    week_cell = next(item for item in res_data["heatmap"]["items"] if item["resource_ref"] == m1_ref)["cells"][0]
+
+    day_doc = resource_document(client, run_ref, "resource-days", **base_q, resource_ref=m1_ref, grain="day")
+    week_day_doc = resource_document(client, run_ref, "resource-days", **base_q, resource_ref=m1_ref, grain="week")
+    for container in (row, res_data["summary"], week_cell, day_doc["data"]["summary"], week_day_doc["data"]["items"][0]):
+        assert container["deltas"]["peak_utilization"] == 0.0 and repr(container["deltas"]["peak_utilization"]) == "0.0"
+        md = container["metric_deltas"]["peak_utilization"]
+        assert (md["state"], md["value"], md["direction"]) == ("comparable", 0.0, "equal")
+
+    for section, snap_ref, extra, col in (
+        ("resources", week_res["meta"]["snapshot_ref"], {"grain": "week"}, "变化日峰占用比例（%）"),
+        ("resource-days", week_day_doc["meta"]["snapshot_ref"], {"grain": "week", "resource_ref": m1_ref}, "变化时段占用比例（%）"),
+    ):
+        csv_resp = client.get(
+            BASE + "/runs/" + run_ref + "/decision/export",
+            query_string={**base_q, **extra, "snapshot_ref": snap_ref, "section": section, "format": "csv"},
+        )
+        assert csv_resp.status_code == 200, csv_resp.get_json()
+        exported = next(r for r in csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig"))) if r["资源永久编号"] == m1_ref)
+        assert exported[col] == "0"
+
+
+def test_r21_a2_single_side_outside_calendar_hours_exact_across_views_and_csv(candidate_case):
+    """R21-A2：单侧班内占用 5.7h、安排跨度 6.1h（跨 24 分钟午休非工作时段）时，
+    outside_calendar_hours 在窗口行、汇总、热格、逐日、单格与 CSV 中均为精确 0.4，绝不出现 0.39999999999999947。"""
+    case = candidate_case
+    cal = CalendarAdmin(case.conn)
+    context = work_calendar_normalization_context(case.conn)
+    split_periods = [{"start": "08:00", "end": "12:00", "day_offset": 0}, {"start": "12:24", "end": "16:24", "day_offset": 0}]
+    cal.repo.upsert_many([
+        cal.build_work_calendar_from_payload({"date": DAY, "periods": split_periods, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+    ])
+    cal.operator_calendar_repo.upsert_many([
+        cal.build_operator_calendar_from_payload({"operator_id": "O1", "date": DAY, "periods": split_periods, "efficiency": 1, "allow_normal": "yes", "allow_urgent": "yes"}, context=context),
+    ])
+    case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=5.7, setup_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+
+    run_ref, refs = compute(case, case.settings("B1", start_date=DAY, end_date=DAY))
+    client, _ = api(case)
+    m1_ref = case.ref("machine", "M1")
+    base_q = {
+        "range_start": DAY + "T00:00:00",
+        "range_end": "2026-09-10T00:00:00",
+        "selected_candidate_ref": refs[0],
+        "reference_candidate_ref": refs[0],
+        "resource_kind": "machine",
+    }
+
+    res_doc = resource_document(client, run_ref, "resources", **base_q)
+    row = row_by_ref(res_doc, m1_ref)
+    cell = next(item for item in res_doc["data"]["heatmap"]["items"] if item["resource_ref"] == m1_ref)["cells"][0]
+    day_doc = resource_document(client, run_ref, "resource-days", **base_q, resource_ref=m1_ref)
+    bucket_doc = resource_document(
+        client, run_ref, "resource-days", **base_q, resource_ref=m1_ref,
+        bucket_start=day_doc["data"]["items"][0]["start"], bucket_end=day_doc["data"]["items"][0]["end"],
+    )
+    for side in (
+        row["after"],
+        res_doc["data"]["summary"]["after"],
+        cell["after"],
+        day_doc["data"]["summary"]["after"],
+        day_doc["data"]["items"][0]["after"],
+        bucket_doc["data"]["items"][0]["after"],
+    ):
+        assert side["occupied_hours"] == 5.7 and side["span_occupied_hours"] == 6.1
+        assert side["outside_calendar_hours"] == 0.4 and repr(side["outside_calendar_hours"]) == "0.4"
+
+    for section, snap_ref, extra in (
+        ("resources", res_doc["meta"]["snapshot_ref"], {}),
+        ("resource-days", day_doc["meta"]["snapshot_ref"], {"resource_ref": m1_ref}),
+        ("resource-days", bucket_doc["meta"]["snapshot_ref"], {
+            "resource_ref": m1_ref,
+            "bucket_start": day_doc["data"]["items"][0]["start"],
+            "bucket_end": day_doc["data"]["items"][0]["end"],
+        }),
+    ):
+        csv_resp = client.get(
+            BASE + "/runs/" + run_ref + "/decision/export",
+            query_string={**base_q, **extra, "snapshot_ref": snap_ref, "section": section, "format": "csv"},
+        )
+        assert csv_resp.status_code == 200, csv_resp.get_json()
+        text = csv_resp.data.decode("utf-8-sig")
+        assert "0.39999999999999947" not in text
+        exported = next(r for r in csv.DictReader(io.StringIO(text)) if r["资源永久编号"] == m1_ref)
+        assert exported["所选安排跨度跨非工作时段（小时）"] == "0.4"
+
+
+def test_r21_a2_single_side_span_overlap_hours_exact_across_views_and_csv(candidate_case, monkeypatch):
+    """R21-A2：同资源两道重叠工序（累计 6.1h、并集 5.7h）经公开 API 读取窗口行、汇总、热格、逐日、单格与 CSV，
+    span_overlap_hours（所选保留安排排程冲突额外负荷（小时））均为精确 0.4，绝不出现 0.39999999999999947。"""
+    case = candidate_case
+    second = case.operation(seq=2)
+    case.conn.commit()
+    times = {
+        case.op_id: (DAY + "T08:00:00", DAY + "T11:06:00"),
+        second: (DAY + "T10:42:00", DAY + "T13:42:00"),
+    }
+    run_ref, refs = representative_archive(
+        case,
+        monkeypatch,
+        case.settings("B1", start_date=DAY, end_date=DAY),
+        count=1,
+        edits={0: lambda row: row.update(start_time=times[row["op_id"]][0], end_time=times[row["op_id"]][1])},
+    )
+    client, _ = api(case)
+    m1_ref = case.ref("machine", "M1")
+    base_q = {
+        "range_start": DAY + "T00:00:00",
+        "range_end": "2026-09-10T00:00:00",
+        "selected_candidate_ref": refs[0],
+        "reference_candidate_ref": refs[0],
+        "resource_kind": "machine",
+    }
+
+    res_doc = resource_document(client, run_ref, "resources", **base_q)
+    row = row_by_ref(res_doc, m1_ref)
+    cell = next(item for item in res_doc["data"]["heatmap"]["items"] if item["resource_ref"] == m1_ref)["cells"][0]
+    day_doc = resource_document(client, run_ref, "resource-days", **base_q, resource_ref=m1_ref)
+    bucket_doc = resource_document(
+        client, run_ref, "resource-days", **base_q, resource_ref=m1_ref,
+        bucket_start=day_doc["data"]["items"][0]["start"], bucket_end=day_doc["data"]["items"][0]["end"],
+    )
+    for side in (
+        row["after"],
+        res_doc["data"]["summary"]["after"],
+        cell["after"],
+        day_doc["data"]["summary"]["after"],
+        day_doc["data"]["items"][0]["after"],
+        bucket_doc["data"]["items"][0]["after"],
+    ):
+        assert side["span_summed_hours"] == 6.1 and side["span_occupied_hours"] == 5.7
+        assert side["span_overlap_hours"] == 0.4 and repr(side["span_overlap_hours"]) == "0.4"
+
+    for section, snap_ref, extra in (
+        ("resources", res_doc["meta"]["snapshot_ref"], {}),
+        ("resource-days", day_doc["meta"]["snapshot_ref"], {"resource_ref": m1_ref}),
+        ("resource-days", bucket_doc["meta"]["snapshot_ref"], {
+            "resource_ref": m1_ref,
+            "bucket_start": day_doc["data"]["items"][0]["start"],
+            "bucket_end": day_doc["data"]["items"][0]["end"],
+        }),
+    ):
+        csv_resp = client.get(
+            BASE + "/runs/" + run_ref + "/decision/export",
+            query_string={**base_q, **extra, "snapshot_ref": snap_ref, "section": section, "format": "csv"},
+        )
+        assert csv_resp.status_code == 200, csv_resp.get_json()
+        text = csv_resp.data.decode("utf-8-sig")
+        exported = next(r for r in csv.DictReader(io.StringIO(text)) if r["资源永久编号"] == m1_ref)
+        assert exported["基准保留安排排程冲突额外负荷（小时）"] == "0.4"
+        assert exported["所选保留安排排程冲突额外负荷（小时）"] == "0.4"
+        assert exported["变化保留安排排程冲突额外负荷（小时）"] == "0"
+
+
+def test_resource_endpoints_expose_resource_business_codes_for_same_name_resources(candidate_case):
+    """Wave 2：同名设备与同名人员在 resources / resource-days / resource-workspace 均交出 resource_business_codes 且不触碰 saved_run。"""
+    from core.services.workbench.run.decision_resources import admit_resource_filters, resource_details, resource_view
+
+    case = candidate_case
+    add_pair(case, "M2", "O2")
+    case.conn.execute("UPDATE Machines SET name='数控车床' WHERE machine_id IN ('M1','M2')")
+    case.conn.execute("UPDATE Operators SET name='张工' WHERE operator_id IN ('O1','O2')")
+    case.batch("B2", due_date="2026-09-25")
+    case.operation("B2", unit_hours=1.0, machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    run_ref, refs = compute(case, case.settings("B1", "B2"))
+    m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
+    o1_ref, o2_ref = case.ref("operator", "O1"), case.ref("operator", "O2")
+    client, _ = api(case)
+
+    base_q = {"selected_candidate_ref": refs[0], "reference_candidate_ref": refs[0]}
+    machines_doc = resource_document(client, run_ref, "resources", **base_q, resource_kind="machine")["data"]
+    assert machines_doc["resource_business_codes"][m1_ref] == "M1"
+    assert machines_doc["resource_business_codes"][m2_ref] == "M2"
+
+    days_doc = resource_document(
+        client, run_ref, "resource-days", **base_q, resource_kind="machine", resource_ref=m1_ref
+    )["data"]
+    assert days_doc["resource_business_codes"][m1_ref] == "M1"
+
+    ws_doc = resource_document(client, run_ref, "resource-workspace", **base_q, resource_kind="operator")["data"]
+    op_codes = ws_doc["resource_result"]["data"]["resource_business_codes"]
+    assert op_codes[o1_ref] == "O1" and op_codes[o2_ref] == "O2"
+
+    with CandidateStore(case.conn).snapshot():
+        src = DecisionSource(
+            CandidateStore(case.conn),
+            run_ref,
+            admitted_query=admit_decision_query(**base_q),
+        )
+        admitted = admit_resource_filters("resources", resource_kind="machine")
+        filters, view = resource_view(admitted.filters, src.window_bounds)
+        res_data = resource_details(src, filters, view, selected_resource=None)
+        assert res_data["resource_business_codes"][m1_ref] == "M1"
+        assert res_data["resource_business_codes"][m2_ref] == "M2"
+        assert src._saved_run is None

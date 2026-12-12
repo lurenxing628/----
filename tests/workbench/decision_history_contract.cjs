@@ -1,7 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const { compile } = require('../../scripts/workbench/compile.cjs');
-const { routeFetch, file, json, failure, browser, loadTransport } = require('./route_fetch.cjs');
+const { routeFetch, file, json, failure, browser, loadTransport, envelope } = require('./route_fetch.cjs');
 const { createTreeHost, walk } = require('../_support/hook_host.cjs');
 const root = path.resolve(__dirname, '../..'), app = path.join(root, 'frontend/workbench/app');
 const names = ['resource-contract.js', 'WorkbenchFormat.js', 'WorkbenchTerms.js', 'FieldContract.js', 'PlanGanttModel.js', 'ResourceControls.jsx', 'RunGenerationContract.js', 'RunHistoryAPI.js', 'RunDecisionMetrics.jsx', 'DecisionHistoryAPI.js', 'TrialContract.js', 'DecisionHistoryChart.jsx', 'DecisionHistoryDetails.jsx', 'DecisionHistoryWorkspace.jsx', 'RunHistoryWorkspace.jsx', 'SchedulingWorkspace.jsx', 'RunHistoryControls.jsx'];
@@ -14,7 +14,7 @@ function expand(tree) { if (!tree || typeof tree !== 'object') return tree; if (
 function hooks() {
   let cursor = 0; const slots = [], effects = [], same = (a, b) => a && b && a.length === b.length && a.every((value, i) => value === b[i]);
   const useEffect = (effect, deps) => { const i = cursor++, old = slots[i]; if (!old || !same(old.deps, deps)) { slots[i] = { deps }; effects.push(effect); } };
-  return { React: { createElement: h, Fragment: 'fragment', useId: () => 'history-chart', createContext: () => ({ Provider: 'provider' }), Children: { map: (value, apply) => value == null ? value : [value].flat().map(apply) }, cloneElement: (value, props) => ({ ...value, props: { ...value.props, ...props } }), useEffect, useLayoutEffect: useEffect,
+  return { React: { createElement: h, Fragment: 'fragment', useId: () => 'history-chart', createContext: value => ({ Provider: 'provider', _currentValue: value }), useContext: context => context._currentValue, Children: { map: (value, apply) => value == null ? value : [value].flat().map(apply) }, cloneElement: (value, props) => ({ ...value, props: { ...value.props, ...props } }), useEffect, useLayoutEffect: useEffect,
     useRef(initial) { const i = cursor++; if (!slots[i]) slots[i] = { current: initial }; return slots[i]; },
     useState(initial) { const i = cursor++; if (!slots[i]) slots[i] = { value: typeof initial === 'function' ? initial() : initial }; return [slots[i].value, value => { slots[i].value = typeof value === 'function' ? value(slots[i].value) : value; }]; },
     useMemo(make, deps) { const i = cursor++; if (!slots[i] || !same(slots[i].deps, deps)) slots[i] = { deps, value: make() }; return slots[i].value; },
@@ -23,7 +23,7 @@ function hooks() {
 }
 const getMod = (win, rel) => win.__wbRuntime.getModule(rel);
 function runtime(state = hooks(), extraStubs = {}) {
-  const snapshots = [], document = { hidden: false, activeElement: null };
+  const snapshots = [], written = [], document = { hidden: false, activeElement: null };
   const resourceControlsStub = { Button: 'button', Modal: 'modal', Icon: 'icon', Pager: 'pager' };
   const stubHistoryControls = { Button: 'button', ErrorBox: 'error', Filters: 'catalog-filters', Table: 'catalog-table', Pager: 'catalog-pager' };
   const window = {
@@ -33,7 +33,8 @@ function runtime(state = hooks(), extraStubs = {}) {
       'ResourceControls.jsx': resourceControlsStub,
       'RunHistoryControls.jsx': stubHistoryControls,
       'WorkbenchReferences.jsx': { WorkbenchReference: 'reference', default: { WorkbenchReference: 'reference' } },
-      'WorkbenchPageContext.jsx': { useSnapshot: value => snapshots.push(clone(value)) },
+      // written 记每次发布快照时是否真的写出（enabled：主读已落定才写历史条目与侧栏记忆）。
+      'WorkbenchPageContext.jsx': { useSnapshot: (value, enabled = true) => { snapshots.push(clone(value)); written.push(enabled); } },
       'RunJobAPI.js': {},
       'RunJobControls.jsx': { Button: 'button' },
       'RunCandidateWorkspace.jsx': 'candidate-workspace',
@@ -55,16 +56,16 @@ function runtime(state = hooks(), extraStubs = {}) {
       window.__wbRuntime.setStub('RunHistoryControls.jsx', stubHistoryControls);
     }
   }
-  return { context, window, state, snapshots, historyControls, resourceControls: resourceControlsStub };
+  return { context, window, state, snapshots, written, historyControls, resourceControls: resourceControlsStub };
 }
 const routes = {}, fetch = routeFetch(routes);
 const { context: mainContext, window, historyControls } = runtime(), A = getMod(window, 'DecisionHistoryAPI.js'), DecisionHistoryChart = getMod(window, 'DecisionHistoryChart.jsx'), DecisionHistoryDetails = getMod(window, 'DecisionHistoryDetails.jsx'), TrialContract = getMod(window, 'TrialContract.js');
 { browser(mainContext, fetch); loadTransport(mainContext); }
 const keys = ['overdue_count', 'machine_utilization_ratio'];
 const definitions = [{ key: keys[0], label: '超期批次', group: 'delivery', unit: '批次', precision: 0, improvement: 'lower', scope: 'full_admission', source: 'archived_delivery', common: true, metric_version: 'decision-delivery-v1' },
-  { key: keys[1], label: '设备占用比例', group: 'resources', unit: '%', precision: 1, improvement: 'neutral', scope: 'fixed_resource_window', source: 'archived_resource_calendar', common: false, metric_version: 'decision-resource-v4' }];
+  { key: keys[1], label: '设备占用比例', group: 'resources', unit: '%', precision: 1, improvement: 'neutral', scope: 'fixed_resource_window', source: 'archived_resource_calendar', common: false, metric_version: 'decision-resource-v5' }];
 function metric(value, unit, extra = {}) { return { value, state: value === null ? 'unavailable' : 'complete', known_subtotal: value, known_count: value === null ? 0 : 1, unknown_count: value === null ? 1 : 0, total_count: 1,
-  scope: unit === '%' ? 'fixed_resource_window' : 'full_admission', metric_version: unit === '%' ? 'decision-resource-v4' : 'decision-delivery-v1', reason: value === null ? { code: 'not_recorded', message: '原来源未保存。' } : null,
+  scope: unit === '%' ? 'fixed_resource_window' : 'full_admission', metric_version: unit === '%' ? 'decision-resource-v5' : 'decision-delivery-v1', reason: value === null ? { code: 'not_recorded', message: '原来源未保存。' } : null,
   source: { kind: 'run_archive', ref: ref(1), path: 'saved.metrics' }, unit, member_unit: unit === '%' ? 'machine' : 'batch',
   numerator_hours: unit === '%' && value !== null ? 1 : null, denominator_hours: unit === '%' && value !== null ? 8 : null, unknown_workload_count: 0, ...extra }; }
 const windowScope = { mode: 'fixed_days', start: '2026-10-01T08:30:12.250123', end: '2026-10-08T08:30:12.250123', days: 7, anchor: 'source_start', time_basis: 'factory_local', boundary: 'half_open', state: 'available', reason: null,
@@ -79,7 +80,26 @@ function entry(n, value, ratio, occurred = '2026-10-0' + n + 'T10:00:00') {
     reading_context: { resource_window: clone(windowScope), metric_basis: 'common_projection' }, metrics: { [keys[0]]: metric(value, '批次'), [keys[1]]: metric(ratio, '%') },
     navigation: [{ label: '查看保存候选', view: 'analysis', context: { run_ref: ref(n), candidate_ref: ref(n + 10) }, enabled: true, reason: null }], issues: [] };
 }
-function conditionGroup(rows = [], size = 20) { return { state: rows.length ? 'different' : 'unknown', summary: { equal: 0, different: rows.length, unknown: 0 }, categories: rows.length ? [{ key: 'batches', label: '批次', state: 'different', summary: { equal: 0, different: rows.length, unknown: 0 } }] : [], rows, page: { number: 1, size, total: rows.length, pages: Math.max(1, Math.ceil(rows.length / size)), has_more: false } }; }
+const conditionCategoryLabels = {
+  scope: '排产范围', batch: '批次交期与数量', requirements: '工序标准需求',
+  materials_outsource: '物料与外协', calendar_downtime: '有效日历与停机',
+  resource_qualifications: '资源与人员资格', execution_baseline: '报工与正式原安排',
+  freeze: '不重排窗口与成员', algorithm: '算法实验设置',
+};
+function conditionGroup(rows = [], size = 20) {
+  const summary = { equal: 0, different: 0, unknown: 0 };
+  const byCategory = new Map();
+  for (const row of rows) {
+    summary[row.state] += 1;
+    if (!byCategory.has(row.category)) byCategory.set(row.category, { equal: 0, different: 0, unknown: 0 });
+    byCategory.get(row.category)[row.state] += 1;
+  }
+  const groupState = counts => counts.different ? 'different' : counts.unknown ? 'unknown' : 'equal';
+  const categories = [...byCategory.entries()].map(([key, counts]) => ({
+    key, label: conditionCategoryLabels[key], state: groupState(counts), summary: counts,
+  }));
+  return { state: rows.length ? groupState(summary) : 'unknown', summary, categories, rows, page: { number: 1, size, total: rows.length, pages: Math.max(1, Math.ceil(rows.length / size)), has_more: false } };
+}
 // 排产时间线的保存运行：前五条带着失败、缺项与缺发生时间这些真实形态，其后按天顺排，给翻页用。
 const runEntries = (count = 5) => [entry(1, 0, 0), entry(2, 3, 0.125), entry(3, null, null), entry(4, 2, 0.5), entry(5, 0, null, null),
   ...Array.from({ length: count - 5 }, (_, index) => entry(index + 6, 1, 0.25, '2026-10-' + String(index + 6).padStart(2, '0') + 'T10:00:00'))];
@@ -167,14 +187,20 @@ async function queryAndResponse() {
     started_at: '2026-10-01T08:00:01', finished_at: '2026-10-01T08:00:11', candidate_count: 2, task_count: 1, counts_final: true, scope_summary: scope };
   for (const seconds of [10, 30]) {
     const options = { ...savedOptions, time_budget_seconds: seconds }, current = { ...run, scope_summary: { ...scope, run_options: options } }, saved = JSON.stringify(current);
-    const shown = text(expand(h(historyControls.Table, { runs: [current], onOpen() {} }))).replace(/\s+/g, ' ');
+    const shown = text(expand(h(historyControls.Table, { runs: [current], busy: false, onOpen() {} }))).replace(/\s+/g, ' ');
     assert(shown.includes('主目标： 加权拖期更轻') && shown.includes('同时探索： 加权拖期更轻 · 交期优先 · 切换更少'));
     // 算法模式与图分析沿用设置页的说法（后端 config_field_spec.py 的 choice_labels）。
     assert(shown.includes('总计算预算： ' + seconds + ' 秒 · 精细计算') && shown.includes('只看分析报告'));
     assert.equal(JSON.stringify(current), saved, '范围展示使用实际保存选项，不改变原记录');
   }
   const quick = { ...run, scope_summary: { ...scope, run_options: { ...savedOptions, algo_mode: 'greedy' } } };
-  assert(text(expand(h(historyControls.Table, { runs: [quick], onOpen() {} }))).includes('快速计算'));
+  assert(text(expand(h(historyControls.Table, { runs: [quick], busy: false, onOpen() {} }))).includes('快速计算'));
+  // 列表重读期间：表框标 aria-busy、「查看」锁住；当前读取落定后放开。
+  for (const busy of [true, false]) {
+    const frame = expand(h(historyControls.Table, { runs: [quick], busy, onOpen() {} }));
+    assert.equal(frame.props['aria-busy'], busy || undefined, '排产记录表框按重读状态标 aria-busy');
+    assert.equal(nodes(frame).find(node => node.type === 'button' && node.props['aria-label'].startsWith('查看 ')).props.disabled, busy, '重读期间「查看」锁住');
+  }
 }
 async function chartAndDetails() {
   const value = payload(), before = JSON.stringify(value), selected = [], reveals = [], chart = DecisionHistoryChart.Chart({ data: value.data, metricKey: keys[1], selectedEntryRef: value.data.entries[0].entry_ref, onSelect: (row, reveal) => { selected.push(row); reveals.push(reveal); } });
@@ -330,19 +356,39 @@ async function chartAndDetails() {
   let capacityDetail = expand(h(DecisionHistoryDetails.Details, { data: capacity, query: capacity.filters, onQuery() {}, onOpen() {} }));
   const capacityTable = nodes(capacityDetail).find(node => node.type === 'table' && node.props['aria-label'] === '所选资源容量与分母');
   assert.equal(nodes(capacityTable).filter(node => node.type === 'tr').length, 2, '同类比值依据只呈现一份共享窗口容量'); assert(text(capacityTable).includes('窗口班内已占') && text(capacityTable).includes('窗口可排总时长'));
+  // 详情里的指标、资源容量与生产条件表都是标准表框，表头按 data-sticky-head 吸顶（行头 tbody th 不吸顶）。
+  const stickyFrames = tree => Object.fromEntries(nodes(tree).filter(node => String(node.props.className).split(' ').includes('wb-table-frame'))
+    .map(node => [node.props.className.replace('wb-table-frame ', ''), node.props['data-sticky-head'] === true]));
+  assert.deepEqual(stickyFrames(capacityDetail), { 'dh-metric-table': true, 'dh-gate-table': true }, '指标表与资源容量表的表头吸顶走标准表框');
   capacity.metric_definitions = capacity.metric_definitions.filter(row => row.key === availableKey); capacity.selection.entry.metrics = { [availableKey]: capacity.selection.entry.metrics[availableKey] };
   capacityDetail = expand(h(DecisionHistoryDetails.Details, { data: capacity, query: capacity.filters, onQuery() {}, onOpen() {} }));
   assert(!nodes(capacityDetail).some(node => node.type === 'table' && node.props['aria-label'] === '所选资源容量与分母'), '已知绝对工时不冒充未知比值容量依据');
   const side = value => ({ present: true, state: 'known', value, source: { kind: 'run_archive', ref: ref(2), path: 'saved.production' }, reason: null });
   selectedData.comparison.mode = 'same_conditions'; selectedData.selection.reference = selectedData.entries[0];
   selectedData.comparison.metric_deltas[keys[1]] = { value: -0.00001, state: 'comparable', direction: 'neutral', reference_value: 0.12501, selected_value: 0.125, reason: null };
-  const values = [0, false, [], null], rows = values.map((value, index) => ({ category: 'batches', entity: { key: ref(101), label: '保存批次' }, field: 'field_' + index, state: 'different', before: side(value), after: side(value) }));
-  rows.push({ ...rows[0], field: 'unknown', state: 'unknown', after: { ...side(null), present: false, state: 'unknown' } }); selectedData.comparison.conditions = conditionGroup(rows);
-  selectedData.selection.entry.scope.batch_quantity = metric(null, '件', { known_count: 1, unknown_count: 1, total_count: 2, known_subtotal: 12, state: 'partial' });
+  // R8-A9: 真实契约行覆盖合法 0、pinned=false、已知空值（reviewed_quantity=null -> 空值，hold_window=null -> 不设）、
+  // 排队态未知冻结成员行（entity=frozen_members, field=availability, present=true, state=unknown, value=null -> 待确认+原因，不误判“空值”）以及 present=false（未保存）。
+  const rows = [
+    { category: 'execution_baseline', entity: { key: ref(101), label: 'B1 · 10 车削' }, field: 'known_completed_quantity', state: 'different', before: side(0), after: side(5) },
+    { category: 'batch', entity: { key: ref(101), label: 'B1' }, field: 'pinned', state: 'different', before: side(false), after: side(true) },
+    { category: 'materials_outsource', entity: { key: ref(101) + ':material:' + ref(102) + ':stage:before_start', label: 'M-1' }, field: 'reviewed_quantity', state: 'different', before: side(null), after: side(10) },
+    { category: 'freeze', entity: { key: 'planning', label: '本次不重排时段' }, field: 'hold_window', state: 'different', before: side(null), after: side({ start: '2026-09-09T08:00:00', end: '2026-09-10T08:00:00' }) },
+    {
+      category: 'freeze', entity: { key: 'frozen_members', label: '保存资料' }, field: 'availability', state: 'unknown',
+      before: { present: false, state: 'known', value: null, source: { kind: 'run', ref: ref(1), path: 'raw_tasks' }, reason: null },
+      after: { present: true, state: 'unknown', value: null, source: { kind: 'run', ref: ref(2), path: 'raw_tasks' }, reason: { code: 'not_recorded', message: '原保存资料缺少这一项，条件未知。' } },
+    },
+  ];
+  selectedData.comparison.conditions = conditionGroup(rows);
   detail = expand(h(DecisionHistoryDetails.Details, { data: selectedData, query: selectedData.filters, onOpen: target => opened.push(target), onQuery: (...args) => changes.push(args) }));
   const visible = text(detail).replace(/\s+/g, ' '), savedSides = nodes(detail).filter(node => node.props['data-history-saved-state']);
-  for (const preview of ['0', '否', '0 项', '空值']) assert(savedSides.some(node => node.props['data-history-saved-state'] === 'known' && node.props['data-history-value-present'] === true && text(node) === preview), '真实0/false/空集合/null保持已知原含义：' + preview);
-  assert(visible.includes('未保存') && visible.includes('已知小计 12 件'));
+  for (const preview of ['0', '否', '空值', '不设']) assert(savedSides.some(node => node.props['data-history-saved-state'] === 'known' && node.props['data-history-value-present'] === true && text(node) === preview), '真实0/false/已知null/不设保持已知原含义：' + preview);
+  const condTableRows = nodes(nodes(detail).find(node => node.type === 'table' && node.props['aria-label'] === '生产条件')).filter(node => node.props['data-history-condition-state']);
+  assert.equal(stickyFrames(detail)['dh-condition-table'], true, '生产条件表的表头吸顶走标准表框');
+  const frozenAvailRow = condTableRows[4];
+  assert.equal(text(frozenAvailRow.children[1]).trim(), '资料可用性');
+  assert.equal(text(frozenAvailRow.children[2]).trim(), '未保存', 'present=false 时显示“未保存”');
+  assert(text(frozenAvailRow.children[3]).includes('待确认') && text(frozenAvailRow.children[3]).includes('原保存资料缺少这一项，条件未知。') && !text(frozenAvailRow.children[3]).includes('空值'), 'present=true 且 state=unknown、value=null 时显示“待确认”及原因，不得被 value===null 抢先判成“空值”');
   assert(visible.includes('减少不到 0.1 个百分点'), '微小非0百分比差值保留原倍率和百分点含义');
   const conditionDetails = nodes(detail).find(node => node.type === 'details' && text(node).startsWith('生产条件详情')); assert(conditionDetails && conditionDetails.props.open !== true, '完整条件和分页默认收起');
   const pager = nodes(conditionDetails).find(node => node.type === 'pager'); pager.props.onPage(2); pager.props.onSize(50); assert.deepEqual(clone(changes), [[{ condition_page: 2 }, true], [{ condition_page: 1, condition_size: 50 }, true]]);
@@ -389,6 +435,79 @@ async function chartAndDetails() {
   const sameRows = nodes(sameTable).filter(node => node.props['data-history-condition-state']);
   assert.deepEqual(sameRows.map(row => text(row.children[1])), oldFields.map(row => row[2]), '目标和候选预算保留原标签');
   assert.equal(text(sameRows[0].children[3]), '交期优先', '保存的目标名经目标词表显示中文，不显示内部码');
+
+  // R6-A7 / R7-A9 / R8-A9 / #37：Python 包装（test_ui_refinement_node_contracts.py）跑一段真实排产与试调采用，把真实历史详情里
+  // 生产条件与算法设置两组出现的全部字段、两个目标的生产评分顺序（best_score_schema）经环境变量传进来；经条件明细的真实渲染核对：
+  // 后端会写出的每个条件字段都显示中文条件名，目标评分顺序逐项显示后端登记的分量中文名。
+  const backendMeta = JSON.parse(process.env.WORKBENCH_HISTORY_CONDITION_FIELDS);
+  const unsaved = { present: false, state: 'unknown', value: null, source: { kind: 'empty', ref: null, path: null }, reason: null };
+  const labelRows = backendMeta.fields.map((field, index) => ({ category: 'batch', entity: { key: ref(300 + index), label: '保存条件' }, field, state: 'unknown', before: unsaved, after: unsaved }));
+  const labelData = clone(selectedData); labelData.comparison.conditions = conditionGroup(labelRows, labelRows.length);
+  const labelTable = nodes(expand(h(DecisionHistoryDetails.Details, { data: labelData, query: labelData.filters, onOpen() {}, onQuery() {} })))
+    .find(node => node.type === 'table' && node.props['aria-label'] === '生产条件');
+  const renderedFieldLabels = nodes(labelTable).filter(node => node.props['data-history-condition-state']).map(row => text(row.children[1]).trim());
+  assert.equal(renderedFieldLabels.length, backendMeta.fields.length);
+  const unlabeledFields = backendMeta.fields.filter((_field, index) => !/[\u4e00-\u9fff]/.test(renderedFieldLabels[index]));
+  assert.deepEqual(unlabeledFields, [], '真实历史响应里有未登记中文标签的字段');
+  // 两个目标的真实评分顺序与分量中文名都取自 core/models/objective.py 的 best_score_schema：首项同为未安排工序，其后顺序不同。
+  const scoreSchemas = backendMeta.score_schemas;
+  const scoreSide = name => side({ name, field_order: scoreSchemas[name].map(([key]) => key) });
+  const scoreText = (label, name) => label + '（评分顺序：' + scoreSchemas[name].map(([, part]) => part).join(' → ') + '）';
+  assert.equal(scoreSchemas.min_overdue[0][0], 'failed_ops'); assert.equal(scoreSchemas.min_changeover[0][0], 'failed_ops');
+  assert.notDeepEqual(scoreSchemas.min_overdue, scoreSchemas.min_changeover);
+
+  // 真实字段 present=false & state=unknown（如正式版试调未记录的 completed_policy）显示“未保存”与原因。
+  const unrecordedPolicyRow = {
+    category: 'scope', entity: { key: 'planning', label: '本次排产' }, field: 'completed_policy', state: 'unknown',
+    before: side('preserve_actuals'),
+    after: { present: false, state: 'unknown', value: null, source: { kind: 'trial', ref: ref(2), path: null }, reason: { code: 'not_recorded', message: '原保存资料缺少这一项，条件未知。' } },
+  };
+  // R7-A9: objective 结构化保存值与 hold_window 窗口/不设可读展示，不出现“字段记录”。
+  // 试调不重排时段总是已知（归档只记 hold_window，恒为已知），不再手造“不重排策略未确认”的未知行（#10）。
+  const holdWindowRows = [
+    {
+      category: 'freeze', entity: { key: 'planning', label: '本次不重排时段' }, field: 'hold_window', state: 'different',
+      before: side({ start: '2026-09-09T08:00:00', end: '2026-09-10T08:00:00' }),
+      after: side(null),
+    },
+    unrecordedPolicyRow,
+  ];
+  const r7Data = clone(selectedData);
+  r7Data.comparison.conditions = {
+    ...conditionGroup(holdWindowRows, holdWindowRows.length),
+    categories: [
+      { key: 'freeze', label: '不重排窗口与成员', state: 'different', summary: { equal: 0, different: 1, unknown: 0 } },
+      { key: 'scope', label: '排产范围', state: 'unknown', summary: { equal: 0, different: 0, unknown: 1 } },
+    ],
+  };
+  r7Data.comparison.configurations = {
+    ...conditionGroup([], 1),
+    categories: [{ key: 'algorithm', label: '算法实验设置', state: 'equal', summary: { equal: 0, different: 0, unknown: 0 } }],
+  };
+  r7Data.comparison.objective = {
+    category: 'algorithm', entity: { key: 'objective', label: '优化目标' }, field: 'objective', state: 'different',
+    before: scoreSide('min_overdue'), after: scoreSide('min_changeover'),
+  };
+  const r7Detail = expand(h(DecisionHistoryDetails.Details, { data: r7Data, query: r7Data.filters, onOpen() {}, onQuery() {} }));
+  const r7CondRows = nodes(nodes(r7Detail).find(node => node.type === 'table' && node.props['aria-label'] === '生产条件')).filter(node => node.props['data-history-condition-state']);
+  assert.equal(text(r7CondRows[0].children[2]).trim(), '2026-09-09 08:00:00 至 2026-09-10 08:00:00', 'hold_window 对象按 WorkbenchTerms.hold_window 展示起止时段');
+  assert.equal(text(r7CondRows[0].children[3]).trim(), '不设', 'hold_window 已知 null 显示“不设”而非“空值”');
+  assert(text(r7CondRows[1].children[3]).includes('未保存') && text(r7CondRows[1].children[3]).includes('原保存资料缺少这一项，条件未知。'), 'present=false 且 unknown 时显示“未保存”及原因');
+  const r7ObjTable = nodes(r7Detail).find(node => node.type === 'table' && node.props['aria-label'] === '优化目标');
+  const r7ObjRow = nodes(r7ObjTable).find(node => node.props['data-history-condition-state']);
+  assert.equal(text(r7ObjRow.children[2]).trim(), scoreText('交期优先', 'min_overdue'), '评分分量中文名与 core/models/objective.py 逐项一致');
+  assert.equal(text(r7ObjRow.children[3]).trim(), scoreText('切换更少', 'min_changeover'), '评分顺序按保存的分量顺序写出');
+  assert(!text(r7Detail).includes('字段记录'), '结构化 objective 与 hold_window 不再退回“字段记录”');
+
+  const r7UnrecordedObj = clone(r7Data);
+  r7UnrecordedObj.comparison.objective = {
+    category: 'algorithm', entity: { key: 'objective', label: '优化目标' }, field: 'objective', state: 'unknown',
+    before: r7Data.comparison.objective.before,
+    after: { present: false, state: 'unknown', value: null, source: { kind: 'trial', ref: ref(2), path: null }, reason: { code: 'objective_basis_not_recorded', message: '原记录缺少适用于该候选的目标名称或实际评分字段顺序。' } },
+  };
+  const r7UnrecordedObjRow = nodes(nodes(expand(h(DecisionHistoryDetails.Details, { data: r7UnrecordedObj, query: r7UnrecordedObj.filters, onOpen() {}, onQuery() {} })))
+    .find(node => node.type === 'table' && node.props['aria-label'] === '优化目标')).find(node => node.props['data-history-condition-state']);
+  assert(text(r7UnrecordedObjRow.children[3]).includes('未保存') && text(r7UnrecordedObjRow.children[3]).includes('原记录缺少适用于该候选的目标名称或实际评分字段顺序。'));
 }
 async function navigationAndSession() {
   const start = A.context({ query: A.scope({ metric_keys: keys, selected_entry_ref: 'run:' + ref(2), reference_run_ref: ref(1), comparison: 'same_conditions', page: 2, range_start: windowScope.start, range_end: windowScope.end, snapshot_ref: token }), metric_key: keys[1] });
@@ -398,10 +517,21 @@ async function navigationAndSession() {
   assert.strictEqual(A.historyOrigin(origin), historyPage); assert.strictEqual(A.historyOrigin({ return_to: { view: 'gantt', context: origin } }), historyPage);
   assert.strictEqual(A.historyOrigin(historyPage), historyPage); assert.equal(A.historyOrigin({ return_to: { view: 'run' } }), null); assert.equal(A.historyOrigin({}), null);
   const trial = { scenario_ref: ref(9), return_to: { view: 'analysis', context: historyPage } }; assert.deepEqual(clone(TrialContract.target(trial)), clone(trial));
+  const deriveTarget = { base: { scenario_ref: ref(9) } }; assert.deepEqual(clone(TrialContract.target(deriveTarget)), clone(deriveTarget));
+  // A8：试调显示范围的搜索词与正式、候选甘特同用 200 字上限。
+  const queryTarget = query => ({ base: { plan_ref: ref(9) }, scope: { query } });
+  assert.deepEqual(clone(TrialContract.target(queryTarget('工'.repeat(200)))), clone(queryTarget('工'.repeat(200))));
+  assert.throws(() => TrialContract.target(queryTarget('工'.repeat(201))), error => error.message === '试调数据不完整或不一致，请刷新后重试。', 'A8: 201 字搜索词不能进入试调范围');
+  assert.equal(A.comparisonBaselineLabel({ comparison_baseline: 'plan:' + ref(9) }, 'trial_adoption'), '试调来源正式计划（' + ref(9).slice(0, 8) + '）');
+  assert.equal(A.comparisonBaselineLabel({ comparison_baseline: 'plan:' + ref(9) }, 'run'), '受理时正式计划（' + ref(9).slice(0, 8) + '）');
+  assert.equal(A.comparisonBaselineLabel({ comparison_baseline: 'candidate:' + ref(9) }, 'trial_adoption'), '试调来源候选（' + ref(9).slice(0, 8) + '）');
+  assert.equal(A.comparisonBaselineLabel({ comparison_baseline: 'candidate:' + ref(9) }, 'run'), '本运行推荐候选（' + ref(9).slice(0, 8) + '）');
+  assert.equal(A.comparisonBaselineLabel({ comparison_baseline: 'empty' }, 'trial_adoption'), 'empty');
+  assert.equal(A.comparisonBaselineLabel({}, 'trial_adoption'), null);
   // 历史页会话：从页面点表格行、图点、对照、分页和刷新，或在记录行与图上按方向键，核对发出的请求、返回位置、焦点、展开状态和读取期间的高度。
   // 排产时间线给足两页记录，对照时的生产条件也给足两页，翻页都是页面上点得出来的。
   const links = [], conditionSide = value => ({ present: true, state: 'known', value, source: { kind: 'run_archive', ref: ref(1), path: 'saved.production' }, reason: null });
-  const conditionRows = Array.from({ length: 25 }, (_, index) => ({ category: 'batches', entity: { key: ref(200 + index), label: '保存批次 ' + (index + 1) }, field: 'quantity', state: 'different', before: conditionSide(10), after: conditionSide(12) }));
+  const conditionRows = Array.from({ length: 25 }, (_, index) => ({ category: 'batch', entity: { key: ref(200 + index), label: '保存批次 ' + (index + 1) }, field: 'quantity', state: 'different', before: conditionSide(10), after: conditionSide(12) }));
   function sessionAnswer(query) {
     const value = query.timeline === 'official' ? officialAnswer(query) : payload(query, runEntries(25)), size = query.condition_size, number = query.condition_page;
     if (query.reference_run_ref) value.data.comparison.conditions = { ...conditionGroup(conditionRows.slice((number - 1) * size, number * size), size), summary: { equal: 0, different: conditionRows.length, unknown: 0 },
@@ -410,25 +540,29 @@ async function navigationAndSession() {
   }
   const sessionContext = { query: A.scope({ metric_keys: keys, selected_entry_ref: 'run:' + ref(2), reference_run_ref: ref(1), comparison: 'same_conditions', snapshot_ref: token }), metric_key: keys[1] };
   const session = mountHistory(sessionAnswer, sessionContext, { pageContext: { history_query: { page: 3 } }, onNavigate: (...args) => links.push(args) }), reads = session.reads, all = session.all;
-  let tree = await session.settle(), workspaceHeight = 1288.5;
+  let tree = await session.settle();
   const focusLog = [], detailTitle = { focus: options => focusLog.push(['detail', clone(options)]), scrollIntoView: options => focusLog.push(['scroll', clone(options)]) }, graphFocus = { focus: options => focusLog.push(['chart', clone(options)]) }, rowFocus = { focus: options => focusLog.push(['row', clone(options)]) };
-  const surface = tree.dom, plainSurface = { getBoundingClientRect: () => ({ height: workspaceHeight }), querySelectorAll: () => [], querySelector: selector => selector === '[data-history-detail-title]' ? detailTitle : selector === '.dh-chart-keyboard' ? graphFocus : selector.startsWith('[data-dh-row-choice=') ? rowFocus : null };
+  const surface = tree.dom, plainSurface = { querySelectorAll: () => [], querySelector: selector => selector === '[data-history-detail-title]' ? detailTitle : selector === '.dh-chart-keyboard' ? graphFocus : selector.startsWith('[data-dh-row-choice=') ? rowFocus : null };
   Object.assign(surface, plainSurface);
   const chartGroup = () => all().find(node => node.props.className === 'dh-chart-keyboard');
+  // 同一时间线内的读取进行中，图、表、详情继续显示上一次结果（read.shown），数值表框标 aria-busy；页面根不再手工钉高。
+  const historyFrame = () => all().find(node => node.props.className === 'dh-history-table wb-table-frame');
+  const keptWhileReading = () => tree.props.style === undefined && Boolean(chartGroup()) && historyFrame().props['aria-busy'] === true;
   const chartPoint = entryRef => all().find(node => node.type === 'button' && node.props.className === 'dh-chart-entry' && node.props['data-entry-ref'] === entryRef);
   const missingEntry = entryRef => all().find(node => node.type === 'button' && node.props.className === 'dh-chart-missing-entry' && node.props['data-dh-chart-choice'] === entryRef);
   const rowChoices = () => all().filter(node => node.type === 'button' && node.props['data-dh-row-choice']), focusedRow = () => rowChoices().find(node => node.props.tabIndex === 0);
+  assert(rowChoices().length > 0 && rowChoices().every(node => node.props['data-wb-print-value'] === true), '数值表的记录选择按钮承载发生时间与条目名，打印时保留');
   const historyRow = entryRef => all().find(node => node.type === 'tr' && node.props['data-history-entry'] === entryRef);
   const conditionBox = () => all().find(node => node.type === 'details' && node.props.className === 'dh-condition-details' && pageText(node).startsWith('生产条件详情'));
   const missingBox = () => all().find(node => node.type === 'details' && node.props.className === 'dh-chart-missing'), toggle = (box, open) => box.props.onToggle({ currentTarget: { open } });
   session.button('查看保存候选').props.onClick();
   assert.equal(links[0][0], 'analysis'); assert.equal(links[0][1].return_to.view, 'analysis');
   const opened = links[0][1].return_to.context; assert.equal(opened.history_topic, 'decision_history'); assert.deepEqual(clone(opened.history_query), { page: 3 }, '打开目标时返回链接是整份历史页状态，记录列表条件一并保留');
-  assert.deepEqual(clone(opened.decision_history_context.query), clone(reads.at(-1))); assert.equal(opened.decision_history_context.metric_key, keys[1]);
+  assert.deepEqual(clone(opened.decision_history_context.query), { ...clone(reads.at(-1)), snapshot_ref: null }, '返回链里的历史条件不带快照票'); assert.equal(opened.decision_history_context.metric_key, keys[1]);
   assert.equal(session.pager('历史条目').props.page.pages, 2, '历史记录翻页在页面上点得出来');
   session.pager('历史条目').props.onPage(2); await session.settle(); assert.equal(reads.at(-1).snapshot_ref, token); assert.equal(reads.at(-1).page, 2); assert.equal(reads.at(-1).selected_entry_ref, 'run:' + ref(2));
   session.button('刷新历史走势').props.onClick(); await session.settle(); assert.equal(reads.at(-1).snapshot_ref, null); assert.equal(reads.at(-1).page, 2); assert.equal(reads.at(-1).reference_run_ref, ref(1));
-  assert.equal(session.snapshots.at(-1).decision_history_context.query.snapshot_ref, token);
+  assert.equal(session.snapshots.at(-1).decision_history_context.query.snapshot_ref, null, '页内同票翻页带的票只在内存里，快照不存');
   session.button('结束对照').props.onClick(); await session.settle();
   assert.equal(reads.at(-1).reference_run_ref, null); assert.equal(reads.at(-1).comparison, 'observed'); assert.equal(reads.at(-1).selected_entry_ref, 'run:' + ref(2)); assert.equal(reads.at(-1).page, 2); assert.equal(reads.at(-1).range_start, sessionContext.query.range_start);
   session.pager('历史条目').props.onPage(1); await session.settle();
@@ -441,8 +575,8 @@ async function navigationAndSession() {
   focusLog.length = 0; rowChoices().find(node => node.props['data-dh-row-choice'] === 'run:' + ref(3)).props.onClick(); await session.settle();
   assert.deepEqual(focusLog, [['detail', { preventScroll: true }], ['scroll', { block: 'start' }]], '表格点击或Enter把焦点移入结果并展示主要内容');
   focusLog.length = 0; session.hold(); press(chartGroup(), 'Home'); tree = await session.settle(); assert.equal(reads.at(-1).selected_entry_ref, 'run:' + ref(1));
-  assert.equal(tree.props.style.minHeight, workspaceHeight, '方向键读取保留发起前实测高度'); assert(!chartGroup(), '保高仍隐藏旧图'); assert.deepEqual(focusLog, []);
-  session.release(); tree = await session.settle(); assert.equal(tree.props.style, undefined, '读取完成解除保高');
+  assert(keptWhileReading(), '方向键读取进行中保留上一次的图与表并标忙，不钉高'); assert.deepEqual(focusLog, []);
+  session.release(); tree = await session.settle(); assert.equal(historyFrame().props['aria-busy'], false, '读取完成撤下忙标记');
   assert.deepEqual(focusLog, [['chart', { preventScroll: true }]], '图表方向键保留图焦点，不滚到详情');
   const horizontalLog = []; let horizontalLeft = 360;
   const chartScroll = { get scrollLeft() { return horizontalLeft; }, set scrollLeft(value) { horizontalLeft = value; horizontalLog.push(value); }, getBoundingClientRect: () => ({ left: 100, right: 500 }) };
@@ -466,16 +600,17 @@ async function navigationAndSession() {
   assert.equal(session.pager('生产条件').props.page.pages, 2, '生产条件翻页在页面上点得出来');
   session.window.document.activeElement = nextControl; focusLog.length = 0;
   session.hold(); session.pager('生产条件').props.onPage(2); tree = await session.settle();
-  assert(!session.labelled('记录详情'), '分页读取阶段清空旧详情'); assert.deepEqual(focusLog, []); assert.equal(tree.props.style.minHeight, workspaceHeight, '条件分页按同一实测高度保高');
+  assert(session.labelled('记录详情') && keptWhileReading(), '条件分页读取进行中继续显示上一次详情'); assert.deepEqual(focusLog, []);
   session.release(); tree = await session.settle();
   assert.equal(conditionBox().props.open, true); assert.equal(session.pager('生产条件').props.page.number, 2);
   assert.equal(tree.props.style, undefined); assert.deepEqual(focusLog, [['condition-next', { preventScroll: true }]], '新页恢复实际分页按钮焦点，不跳回记录摘要'); assert.equal(reads.at(-1).snapshot_ref, token);
-  // 读取以失败告终同样解除保高：条件翻页沿原快照读取，其间后台排产完成，快照已过期。
-  session.hold(); session.pager('生产条件').props.onPage(1); tree = await session.settle(); assert.equal(tree.props.style.minHeight, workspaceHeight);
-  session.release(json(failure('snapshot_stale', '历史资料已更新，请刷新后重试。'), 409)); tree = await session.settle(); assert.equal(tree.props.style, undefined, '读取失败解除保高');
+  // 读取以失败告终撤下保留的旧画面：条件翻页沿原快照读取，其间后台排产完成，快照已过期。
+  session.hold(); session.pager('生产条件').props.onPage(1); tree = await session.settle(); assert(keptWhileReading());
+  session.release(json(failure('snapshot_stale', '历史资料已更新，请刷新后重试。'), 409)); tree = await session.settle();
+  assert(!session.labelled('记录详情') && !chartGroup(), '读取失败撤下上一次的图与详情');
   session.button('刷新当前条件').props.onClick(); await session.settle();
   session.window.document.activeElement = sizeControl; focusLog.length = 0;
-  session.hold(); session.pager('生产条件').props.onSize(50); await session.settle(); assert(!session.labelled('记录详情'));
+  session.hold(); session.pager('生产条件').props.onSize(50); tree = await session.settle(); assert(session.labelled('记录详情') && keptWhileReading(), '改每页数量读取进行中继续显示上一次详情');
   session.release(); await session.settle();
   assert.equal(conditionBox().props.open, true); assert.equal(reads.at(-1).condition_page, 1); assert.equal(reads.at(-1).condition_size, 50);
   assert.deepEqual(focusLog, [['condition-size', { preventScroll: true }]], '改每页数量保持展开并恢复数量控件');
@@ -487,18 +622,18 @@ async function navigationAndSession() {
   session.button('将 保存运行 4 用作对照').props.onClick(); await session.settle(); assert.equal(conditionBox().props.open, false, '更换对照记录收起条件');
   toggle(conditionBox(), true); await session.settle();
   session.button('结束对照').props.onClick(); await session.settle(); assert(!conditionBox(), '结束对照后生产条件随对照收起');
-  session.hold(); chartPoint('run:' + ref(4)).props.onClick(); tree = await session.settle(); assert.equal(tree.props.style, undefined, '主动查看不保高');
+  session.hold(); chartPoint('run:' + ref(4)).props.onClick(); tree = await session.settle(); assert(keptWhileReading(), '主动查看读取进行中保留上一次画面');
   session.release(); await session.settle();
-  session.hold(); press(focusedRow(), 'ArrowUp'); tree = await session.settle(); assert.equal(tree.props.style.minHeight, workspaceHeight, '记录行方向键读取保高');
+  session.hold(); press(focusedRow(), 'ArrowUp'); tree = await session.settle(); assert(keptWhileReading(), '记录行方向键读取进行中保留上一次画面');
   session.release(); await session.settle();
-  workspaceHeight = 1666.25; session.hold(); press(chartGroup(), 'ArrowRight'); tree = await session.settle(); assert.equal(tree.props.style.minHeight, workspaceHeight, '每次读取重新实测高度');
-  session.button('取消读取').props.onClick(); tree = await session.settle(); assert.equal(tree.props.style, undefined, '取消读取解除保高');
+  session.hold(); press(chartGroup(), 'ArrowRight'); tree = await session.settle(); assert(keptWhileReading());
+  session.button('取消读取').props.onClick(); tree = await session.settle(); assert(!chartGroup(), '取消读取撤下保留的旧画面');
   session.release(); session.button('刷新历史走势').props.onClick(); await session.settle();
   session.labelled('历史时间顺序').props.onChange({ target: { value: 'asc' } }); await session.settle();
-  session.hold(); session.labelled('历史走势筛选').props.onSubmit({ preventDefault() {} }); tree = await session.settle(); assert.equal(reads.at(-1).order, 'asc'); assert.equal(tree.props.style, undefined, '普通筛选不加保高');
+  session.hold(); session.labelled('历史走势筛选').props.onSubmit({ preventDefault() {} }); tree = await session.settle(); assert.equal(reads.at(-1).order, 'asc'); assert(keptWhileReading(), '同一时间线改筛选读取进行中保留上一次画面');
   session.release(); await session.settle();
   toggle(missingBox(), true); await session.settle(); assert.equal(missingBox().props.open, true);
-  session.hold(); missingEntry('run:' + ref(3)).props.onClick(); await session.settle(); assert(!chartGroup());
+  session.hold(); missingEntry('run:' + ref(3)).props.onClick(); tree = await session.settle(); assert(keptWhileReading());
   session.release(); await session.settle(); assert.equal(missingBox().props.open, true, '同页同指标缺项选择读取后保持展开');
   missingEntry('run:' + ref(5)).props.onClick(); await session.settle();
   session.button('刷新历史走势').props.onClick(); await session.settle(); assert.equal(missingBox().props.open, true, '更换缺项记录及刷新保持展开');
@@ -559,6 +694,86 @@ async function navigationAndSession() {
   assert.deepEqual(clone(metricPage.reads.at(-1).metric_keys), keys);
   assert(metricPage.labelled('历史资源时间范围'), '资源窗口指标提供统计时间入口');
   metricPage.mounted.unmount();
+  // A06: TrialAdoptionHistory 的 Evidence 对派生方案同时展示“原来源：基于试调方案《...》+父方案编号”与“根来源：根来源名+根编号”且不张冠李戴；直接来源维持单行原来源。
+  const tahBuilt = compile({
+    sources: ['WorkbenchFormat.js', 'WorkbenchTerms.js', 'shared/contract/kit.js', 'shared/session/query.js', 'TrialAdoptionHistory.jsx']
+      .map(name => ({ path: name, code: fs.readFileSync(path.join(app, name), 'utf8') })),
+    check_combined: false,
+  }).outputs;
+  const tahItem = {
+    receipt_ref: 'd'.repeat(32), request_key: 'e'.repeat(32), committed_at_utc: '2026-10-12T00:00:00Z',
+    committed_plan: { plan_ref: ref(40), version: 5, row_count: 10 }, current_state: 'current',
+    adoption: { application_operator: '班长甲', declared_operator: '计划员乙', reason: '核对采用', adopted_at: '2026-10-12T08:00:00' },
+  };
+  async function renderAdoptionEvidence(source) {
+    const tahHost = createTreeHost(pageReact);
+    const tahWindow = {
+      document: { hidden: false, activeElement: null },
+      __wbStubs: {
+        'TrialControls.jsx': { Button: 'button', ErrorBox: 'error', Pager: 'pager', timeLabel: String },
+        'TrialAdoptionHistoryAPI.js': {
+          read: async () => ({
+            meta: { snapshot_ref: 't'.repeat(32), as_of: '2026-10-12T08:00:00' },
+            data: { total_adoptions: 1, source, items: [tahItem], page: { number: 1, size: 20, total: 1, pages: 1 } },
+          }),
+        },
+        'TrialAdoptionHistoryState.js': {
+          restore: () => ({ page: 1, size: 20, status: 'all', snapshot_ref: null, tab: 'adoptions' }),
+          remember() {},
+        },
+        'WorkbenchReferences.jsx': { WorkbenchReference: 'reference' },
+      },
+    };
+    const tahCtx = vm.createContext({ React: { ...pageReact, ...tahHost.hooks }, window: tahWindow, history: { state: null }, AbortController, DOMException, URLSearchParams });
+    tahBuilt.forEach(out => vm.runInContext(out.code, tahCtx, { filename: out.path }));
+    const { TrialAdoptionHistory } = getMod(tahWindow, 'TrialAdoptionHistory.jsx');
+    const mount = tahHost.mount(TrialAdoptionHistory, { data: { scenario_ref: source.scenario_ref }, adoptions: 0 });
+    await mount.settle();
+    const dl = walk(mount.tree).find(node => node.type === 'dl' && node.props.className === 'tah-refs');
+    assert(dl, 'TrialAdoptionHistory Evidence 必须渲染 tah-refs 详情列表');
+    const terms = walk(dl).filter(node => node.type === 'dt' || node.type === 'dd');
+    const pairs = [];
+    for (let i = 0; i < terms.length; i += 2) pairs.push([pageText(terms[i]).trim(), pageText(terms[i + 1]).trim()]);
+    mount.unmount();
+    return Object.fromEntries(pairs);
+  }
+  const parentScenRef = ref(30), rootPlanRef = ref(29), rootCandRef = ref(28);
+  const derivedPlanPairs = await renderAdoptionEvidence({
+    scenario_ref: ref(31), draft_ref: ref(32),
+    base: { scenario_ref: parentScenRef },
+    direct_source_name: '父试调方案甲',
+    base_identity: { kind: 'official', plan_ref: rootPlanRef, version: 3, is_current_official: false, display_name: '正式采用方案' },
+    baseline: { plan_ref: rootPlanRef, version: 3 },
+    saved_by: '班长甲', saved_at: '2026-10-12T07:50:00', save_request_key: 'k'.repeat(32),
+  });
+  assert(derivedPlanPairs['原来源'].includes('基于试调方案《父试调方案甲》') && derivedPlanPairs['原来源'].includes(parentScenRef), derivedPlanPairs['原来源']);
+  assert(!derivedPlanPairs['原来源'].includes(rootPlanRef) && !derivedPlanPairs['原来源'].includes('正式采用方案 · v3'), '原来源不得将根来源名与父方案编号张冠李戴');
+  assert(derivedPlanPairs['根来源'].includes('正式采用方案 · v3') && derivedPlanPairs['根来源'].includes(rootPlanRef), derivedPlanPairs['根来源']);
+  assert(!derivedPlanPairs['根来源'].includes(parentScenRef), '根来源不得混入父试调方案编号');
+
+  const derivedCandPairs = await renderAdoptionEvidence({
+    scenario_ref: ref(35), draft_ref: ref(36),
+    base: { scenario_ref: parentScenRef },
+    direct_source_name: '候选派生方案乙',
+    base_identity: { kind: 'candidate', candidate_ref: rootCandRef, display_name: '平衡候选' },
+    baseline: { plan_ref: null, version: null },
+    saved_by: '班长甲', saved_at: '2026-10-12T07:55:00', save_request_key: 'm'.repeat(32),
+  });
+  assert(derivedCandPairs['原来源'].includes('基于试调方案《候选派生方案乙》') && derivedCandPairs['原来源'].includes(parentScenRef), derivedCandPairs['原来源']);
+  assert(derivedCandPairs['根来源'].includes('平衡候选') && derivedCandPairs['根来源'].includes(rootCandRef), derivedCandPairs['根来源']);
+  assert(!derivedCandPairs['根来源'].includes(parentScenRef), '候选根来源不得混入父试调方案编号');
+
+  const directPlanPairs = await renderAdoptionEvidence({
+    scenario_ref: ref(33), draft_ref: ref(34),
+    base: { plan_ref: rootPlanRef },
+    direct_source_name: null,
+    base_identity: { kind: 'official', plan_ref: rootPlanRef, version: 3, is_current_official: false, display_name: '正式采用方案' },
+    baseline: { plan_ref: rootPlanRef, version: 3 },
+    saved_by: '班长甲', saved_at: '2026-10-12T07:50:00', save_request_key: 'n'.repeat(32),
+  });
+  assert(directPlanPairs['原来源'].includes('正式采用方案 · v3') && directPlanPairs['原来源'].includes(rootPlanRef), directPlanPairs['原来源']);
+  assert(!directPlanPairs['原来源'].includes('基于试调方案'), '直接基于正式计划时原来源不显示基于试调方案');
+  assert.equal(directPlanPairs['根来源'], undefined, '直接基于正式计划时维持单行原来源，不额外渲染根来源');
 }
 async function transport() {
   const q = A.scope({ metric_keys: keys }), bytes = Uint8Array.from([0x50, 0x4b, 0x03, 0x04]), headers = { 'Content-Disposition': "attachment; filename*=UTF-8''%E6%8E%92%E4%BA%A7%E5%8E%86%E5%8F%B2%E8%B6%8B%E5%8A%BF.xlsx", 'X-Workbench-Snapshot-Ref': token, 'X-Workbench-Row-Count': '5' };
@@ -586,4 +801,60 @@ async function transport() {
   assert.deepEqual(exportPage.all().filter(node => node.props.role === 'status').map(pageText), ['已交给浏览器下载：排产历史趋势.xlsx · 5 条记录']);
   exportPage.mounted.unmount();
 }
-(async () => { await queryAndResponse(); await chartAndDetails(); await navigationAndSession(); await transport(); console.log('Decision history query, chart, saved fields, navigation, snapshot and export contracts passed.'); })().catch(error => { console.error(error); process.exitCode = 1; });
+// 两个记录专题都只在当前读取落定后写快照（历史条目、侧栏记忆与返回链）：首读、翻页和刷新进行中一律不写，还没读到的条件不顶掉已生效的记录；
+// 写出的快照只存条件，不带 15 分钟就过期的快照票，页内同票翻页从内存里的读取结果取票。
+async function firstReadSnapshot() {
+  const history = mountHistory(query => payload(query), { query: A.scope({ metric_keys: [keys[0]], snapshot_ref: token }) });
+  history.hold(); await history.settle();
+  assert(history.written.length > 0 && history.written.every(value => value === false), '历史走势首读落定前不写快照');
+  history.release(); await history.settle();
+  assert.equal(history.written.at(-1), true, '历史走势首读落定后写快照');
+  history.hold(); history.button('刷新历史走势').props.onClick(); await history.settle();
+  assert.equal(history.written.at(-1), false, '历史走势刷新进行中不写快照');
+  history.release(); await history.settle();
+  assert.equal(history.written.at(-1), true, '历史走势刷新落定后写快照');
+  const historySnapshots = history.snapshots.filter((_, index) => history.written[index]);
+  assert(historySnapshots.length > 0 && historySnapshots.every(value => value.decision_history_context.query.snapshot_ref === null), '历史走势写出的快照不带快照票');
+  history.mounted.unmount();
+  const host = createTreeHost(pageReact, { refNode: () => ({ querySelector: () => null, querySelectorAll: () => [], getBoundingClientRect: () => ({ height: 0 }) }) });
+  const page = runtime({ React: { ...pageReact, ...host.hooks } }), routes = {}, held = [], catalogReads = [], listTicket = 's'.repeat(32);
+  browser(page.context, routeFetch(routes)); loadTransport(page.context);
+  let failRead = null;
+  routes['GET /api/workbench/v1/scheduling/runs'] = call => { catalogReads.push(clone(call.query)); const number = Number(call.query.page || 1);
+    return new Promise(resolve => held.push(() => resolve(failRead || envelope({ run_count: 30, runs: [{ run_ref: ref(number) }], page: { number, size: 20, total: 30, pages: 2 } }, { snapshot_ref: listTicket })))); };
+  const release = async () => { held.splice(0).forEach(resolve => resolve()); await mounted.settle(); };
+  const mounted = host.mount(getMod(page.window, 'RunHistoryWorkspace.jsx').RunHistoryWorkspace, { initialContext: { snapshot_ref: 'o'.repeat(32) }, pageContext: { source: 'run_history', history_topic: 'run_catalog' }, onNavigate() {}, navigation: null });
+  // 列表读取期间的画面：表、计数、分页与整块读取空态。重读期间照画上一次读回的列表（标忙），「查看」与翻页只在当前读取落定后可用。
+  const listView = () => { const all = walk(mounted.tree), table = all.find(node => node.type === 'catalog-table'), pager = all.find(node => node.type === 'catalog-pager');
+    return { runs: table ? table.props.runs.map(run => run.run_ref) : null, tableBusy: table ? table.props.busy : null, pagerBusy: pager.props.busy, pagerPage: pager.props.page.number,
+      count: pageText(all.find(node => node.props.className === 'rh-source').children[0]), loadingState: pageText(mounted.tree).includes('当前筛选的结果还没读到') }; };
+  // 断言失败时也卸载：中止挂起的列表读取，让失败当场报出，不等传输层超时。
+  try {
+    await mounted.settle();
+    assert(page.written.length > 0 && page.written.every(value => value === false), '排产记录首读落定前不写快照');
+    assert.deepEqual(listView(), { runs: null, tableBusy: null, pagerBusy: true, pagerPage: 1, count: '正在读取排产记录', loadingState: true }, '首读还没有展示值：画读取空态，计数说正在读取');
+    await release();
+    assert.equal(page.written.at(-1), true, '排产记录首读落定后写快照');
+    assert.deepEqual(listView(), { runs: [ref(1)], tableBusy: false, pagerBusy: false, pagerPage: 1, count: '共 30 次排产', loadingState: false });
+    walk(mounted.tree).find(node => node.type === 'catalog-pager').props.onChange({ page: 2 }, true); await mounted.settle();
+    assert.equal(catalogReads.at(-1).snapshot_ref, listTicket, '排产记录翻页带内存里当前列表的票');
+    assert.equal(page.written.at(-1), false, '排产记录翻页读取进行中不写快照');
+    assert.deepEqual(listView(), { runs: [ref(1)], tableBusy: true, pagerBusy: true, pagerPage: 1, count: '共 30 次排产', loadingState: false }, '翻页读取期间照画上一页的列表、计数与分页，表与翻页锁住，不叠读取空态');
+    await release();
+    assert.equal(page.written.at(-1), true); assert.equal(page.snapshots.at(-1).history_query.page, 2, '翻页落定后快照记下第 2 页');
+    assert.deepEqual(listView(), { runs: [ref(2)], tableBusy: false, pagerBusy: false, pagerPage: 2, count: '共 30 次排产', loadingState: false });
+    walk(mounted.tree).find(node => node.type === 'button' && node.props['aria-label'] === '刷新排产记录').props.onClick(); await mounted.settle();
+    assert.equal(catalogReads.at(-1).snapshot_ref, undefined, '刷新不带旧票'); assert.equal(page.written.at(-1), false, '排产记录刷新进行中不写快照');
+    assert.deepEqual(listView(), { runs: [ref(2)], tableBusy: true, pagerBusy: true, pagerPage: 2, count: '共 30 次排产', loadingState: false }, '刷新读取期间照画上一次读回的列表并锁住');
+    await release();
+    assert.equal(page.written.at(-1), true, '排产记录刷新落定后写快照');
+    const catalogSnapshots = page.snapshots.filter((_, index) => page.written[index]);
+    assert(catalogSnapshots.length >= 3 && catalogSnapshots.every(value => !('snapshot_ref' in value.history_query)), '排产记录写出的快照只存列表条件，不带快照票');
+    // 读取失败：上一次的列表从屏幕上撤下，计数位置明确写出读取失败，不冒充正在读取。
+    failRead = json(failure('run_history_unavailable', '排产记录暂时读不到。'), 503);
+    walk(mounted.tree).find(node => node.type === 'button' && node.props['aria-label'] === '刷新排产记录').props.onClick(); await mounted.settle();
+    await release();
+    assert.deepEqual(listView(), { runs: null, tableBusy: null, pagerBusy: true, pagerPage: 1, count: '排产记录读取失败，暂无法统计排产次数', loadingState: false }, '读取失败：撤下旧列表并明确说明失败');
+  } finally { mounted.unmount(); }
+}
+(async () => { await queryAndResponse(); await chartAndDetails(); await navigationAndSession(); await transport(); await firstReadSnapshot(); console.log('Decision history query, chart, saved fields, navigation, snapshot and export contracts passed.'); })().catch(error => { console.error(error); process.exitCode = 1; });

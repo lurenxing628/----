@@ -24,6 +24,7 @@ from core.models.workbench_resource_file import (
 from core.models.workbench_resource_input import normalize_resource_input
 from core.services.workbench.facts.source_revisions import (
     ACTUAL_GANTT_SOURCE_KEYS,
+    ARCHIVED_FIELD_SOURCE_KEYS,
     BATCH_SOURCE_KEYS,
     CALIBRATION_SOURCE_KEYS,
     DASHBOARD_SOURCE_KEYS,
@@ -222,7 +223,7 @@ _PERIODS = '[{"start":"08:00","end":"16:00","day_offset":0}]'
 
 def _report_case(ledger_case, *, downtime=True):
     """The plan's machine has a downtime (unless ``downtime`` is false), its operator a personal day and a shift;
-    the plan's report is on file."""
+    the plan's operation is reported complete (its whole batch of 10) on file."""
     case, conn = ledger_case, ledger_case.conn
     low, high = datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))
     conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id='B1'")
@@ -238,7 +239,7 @@ def _report_case(ledger_case, *, downtime=True):
                  (_PERIODS,))
     conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,shift_profile_id,skills_declared) VALUES ('O1','SP',0)")
     conn.commit()
-    case.report_ref = case.command("create", case.task(1, case.op_id), case.values(1))["data"]["rows"][0]["report_ref"]
+    case.report_ref = case.command("create", case.task(1, case.op_id), case.values(10))["data"]["rows"][0]["report_ref"]
     return case, _client(case, register_report_routes)
 
 
@@ -386,9 +387,18 @@ def test_trial_catalog_binds_exactly_the_tables_it_reads(trial_case):
                                           draft["write_context"]["write_token"], "trial-catalog-save-00001")
     client = _client(case, register_trial_routes)
     with _columns_read(case.conn) as reads:
-        for collection in ("drafts", "scenarios"):
+        queries_by_collection = {
+            "drafts": ({}, {"status": "editing"}, {"base_kind": "plan_ref", "base_ref": plan_ref}),
+            "scenarios": (
+                {},
+                {"status": "saved"},
+                {"base_kind": "plan_ref", "base_ref": plan_ref},
+                {"draft_ref": draft["draft_ref"]},
+            ),
+        }
+        for collection, queries in queries_by_collection.items():
             path = "/api/workbench/v1/trial/" + collection
-            for query in ({}, {"status": "saved"}, {"base_kind": "plan_ref", "base_ref": plan_ref}):
+            for query in queries:
                 listing = _ok(client.get(path, query_string={**query, "size": 1}))
                 assert listing["data"]["items"], (collection, query)
                 _ok(client.get(path, query_string={**query, "size": 1, "snapshot_ref": listing["meta"]["snapshot_ref"]}))
@@ -434,14 +444,28 @@ def test_process_catalog_expires_only_when_the_op_type_dictionary_changes(lineag
 # ---- 排产受理的执行范围 ----
 
 _WATCHED_COLUMN = re.compile(r'OLD\."([A-Za-z_]+)" IS NOT NEW\."\1"')
+# 列级不可变触发器 ``BEFORE UPDATE [OF ...] ON t WHEN <析取> BEGIN SELECT RAISE(ABORT``：析取项 ``NEW.c IS NOT OLD.c``
+# 一成立就中止，c 改不动；``NEW.c IS NOT OLD.c + 1`` 这类要求按规则变化的项不算。
+_IMMUTABLE_GUARD = r'\bBEFORE\s+UPDATE(?:\s+OF\s+[\w\s,]+?)?\s+ON\s+"?{table}"?\s+WHEN\s+(.+?)\s+BEGIN\s+SELECT\s+RAISE\(ABORT'
+_FROZEN_COLUMN = re.compile(r'\bNEW\.(\w+)\s+IS\s+NOT\s+OLD\.\1\b(?!\s*[-+*/])', re.I)
 _READONLY_RESOURCE_COLUMNS = (("Machines", "machine", "team_id"), ("Operators", "operator", "team_id"))
+
+
+def _immutable_columns(table, compact_sql):
+    """The columns a column-level immutability trigger on ``table`` forbids changing: the ``NEW.c IS NOT OLD.c``
+    disjuncts of a WHEN that is a plain disjunction (an ``AND`` would make them conditional)."""
+    match = re.search(_IMMUTABLE_GUARD.format(table=re.escape(table)), compact_sql, re.I)
+    if match is None or re.search(r"\bAND\b", match.group(1), re.I):
+        return set()
+    return set(_FROZEN_COLUMN.findall(match.group(1)))
 
 
 def _preflight_watched_columns(conn, keys):
     """{table: columns} each table's ``keys`` revision triggers watch: inserts and deletes advance unconditionally,
     an update only when one of the columns its ``OLD."c" IS NOT NEW."c"`` predicate lists changes; tables guarded by
-    an unconditional BEFORE UPDATE RAISE(ABORT) cannot be updated, and legacy read-only columns excluded from both
-    resource form and file write whitelists remain unchanged on updates."""
+    an unconditional BEFORE UPDATE RAISE(ABORT) cannot be updated, columns a column-level BEFORE UPDATE RAISE(ABORT)
+    trigger forbids changing never change on an update, and legacy read-only columns excluded from both resource form
+    and file write whitelists remain unchanged on updates."""
     watched = {}
     for table, name, sql in conn.execute(
             "SELECT tbl_name, name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'wb_src_rev_%'"):
@@ -456,6 +480,8 @@ def _preflight_watched_columns(conn, keys):
         compact = " ".join(sql.split())
         if re.search(rf'\bBEFORE\s+UPDATE\s+ON\s+"?{re.escape(table)}"?\s+BEGIN\s+SELECT\s+RAISE\(ABORT', compact, re.I):
             watched[table].update(row[1] for row in conn.execute(f'PRAGMA table_info("{table}")').fetchall())
+        else:
+            watched[table].update(_immutable_columns(table, compact))
     for table, kind, column in _READONLY_RESOURCE_COLUMNS:
         if table in watched and "team_code" in RESOURCE_FILE_READONLY[kind] and not (
             {"team_code", column} & set(RESOURCE_FILE_WRITABLE[kind])
@@ -464,6 +490,24 @@ def _preflight_watched_columns(conn, keys):
     if "BatchOperations" in watched and _plan_source_refs_covered_by_batch_operations(conn):
         watched.setdefault("WorkbenchPlanSourceRefs", set()).update(_PLAN_SOURCE_REF_COLUMNS)
     return watched
+
+
+def test_update_revision_triggers_watch_exactly_the_columns_an_update_can_change(ledger_case):
+    """A source table with a column-level BEFORE UPDATE RAISE(ABORT) trigger has its AFTER UPDATE revision predicate
+    list exactly its other columns: none it forbids changing, every one an update can change."""
+    triggers = ledger_case.conn.execute("SELECT tbl_name, name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+    frozen = {}
+    for table, _name, sql in triggers:
+        frozen.setdefault(table, set()).update(_immutable_columns(table, " ".join(sql.split())))
+    watched, changeable = {}, {}
+    for table, name, sql in triggers:
+        if name.startswith("wb_src_rev_") and name.endswith("_update") and frozen[table]:
+            watched[table] = set(_WATCHED_COLUMN.findall(sql))
+            columns = {row[1] for row in ledger_case.conn.execute(f'PRAGMA table_info("{table}")')}
+            changeable[table] = columns - frozen[table]
+    assert watched == changeable
+    assert set(watched) >= {"OperationExecutionPauses", "WorkbenchOutsourcingReceipts", "WorkbenchProductionReports",
+                            "WorkbenchDashboardStates", "WorkbenchTemplateLineageOrigins"}
 
 
 def test_source_revision_triggers_omit_unreachable_events_on_immutable_tables(ledger_case):
@@ -511,7 +555,8 @@ def test_admitted_execution_scope_reads_only_what_preflight_revisions_watch(ledg
     case.plan(2, [case.op_id, outside_op])
     first = case.command("create", case.task(2, case.op_id), case.values(1))["data"]["rows"][0]
     _correct_report(case, first["report_ref"])
-    second = case.command("create", case.task(2, case.op_id), case.values(0))["data"]["rows"][0]
+    second = case.command("create", case.task(2, case.op_id), case.values(
+        0, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T12:00:00"))["data"]["rows"][0]
     case.command("report_void", second["report_ref"], {"original_revision_ref": second["revision_ref"],
                  "reason": "Duplicate empty report", "declared_operator": "Foreman"})
     # B3 在第 2 版窗口（2026-09-09）完整报完工 3 件，随后在第 3 版（2026-09-10 起）合法整批结案退出正式计划；
@@ -523,8 +568,9 @@ def test_admitted_execution_scope_reads_only_what_preflight_revisions_watch(ledg
         capture = ProductionFactsCapture(conn)
         with PreflightFacts.open(conn, capture=capture) as facts:
             capture.bind_scope(resolve_active_scope(conn, batch_refs=batch_refs))
-            plan_rows = facts.latest_plan_rows(official_baseline(capture)["version"])
-            closure = closure_projections(facts, closeout_scope(facts.tables["BatchOperations"], {"B2"}, plan_rows))
+            chassis = facts.active_chassis_scope(official_baseline(capture)["version"])
+            closeout_by_batch = closeout_scope(facts.tables["BatchOperations"], {"B2"}, chassis.batch_ids)
+            closure = closure_projections(facts, closeout_by_batch)
             admitted = run_execution_projections(datetime(2026, 9, 9), closure, facts=facts)
     refs = {op_id: conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 "
                                 "AND source_key=?", (str(op_id),)).fetchone()[0]
@@ -674,6 +720,8 @@ _EXECUTION_COVERED = {
     "WorkbenchEntityRefs": ("batches", "machines", "operators"),
     "WorkbenchCommandReceipts": ("execution_ledger",),
 }
+# 实际甘特只读设备、人员身份：批次号、零件与数量取这一版排程行冻结的列，报工只读有效行，不读修订与回执。
+_ACTUAL_GANTT_COVERED = {"WorkbenchEntityRefs": ("machines", "operators")}
 
 
 def _seed_execution_and_actual_gantt_case(ledger_case):
@@ -728,7 +776,6 @@ def _seed_execution_and_actual_gantt_case(ledger_case):
 
 
 def test_field_execution_binds_exactly_the_tables_it_reads(ledger_case):
-    import json
     from io import BytesIO
 
     import openpyxl
@@ -791,11 +838,7 @@ def test_field_execution_binds_exactly_the_tables_it_reads(ledger_case):
         prev = _ok(
             client.post(
                 "/api/workbench/v1/execution/files/preview",
-                data={
-                    "scope": json.dumps(listed["data"]["scope"]),
-                    "snapshot_ref": snap_ref,
-                    "file": (BytesIO(upload_bytes), "reports.xlsx"),
-                },
+                data={"file": (BytesIO(upload_bytes), "reports.xlsx")},
                 content_type="multipart/form-data",
             )
         )
@@ -803,41 +846,58 @@ def test_field_execution_binds_exactly_the_tables_it_reads(ledger_case):
     _assert_binds_exactly(conn, reads, EXECUTION_SOURCE_KEYS, _EXECUTION_COVERED)
 
 
-def test_actual_gantt_and_export_bind_exactly_their_own_tables_and_ignore_part_edits(ledger_case):
+def test_archived_field_list_and_plain_export_bind_exactly_the_six_tables_they_read(ledger_case):
+    """回看历史正式版本时，列表（含搜索与按设备筛选）与普通报工导出只读版本归档、工序身份、设备人员与报工台账：
+    页面票恰好绑 ARCHIVED_FIELD_SOURCE_KEYS 覆盖的表。"""
+    case, conn, _current, machine_ref = _seed_execution_and_actual_gantt_case(ledger_case)
+    archived = case.plan_ref(2)
+    client = _client(case, register_execution_routes)
+    with _columns_read(conn) as reads:
+        listed = _ok(client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": archived}))
+        assert [row["batch_id"] for row in listed["data"]["tasks"]] == ["B_CLOSED"]
+        _ok(client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": archived, "query": "B_CLOSED"}))
+        _ok(client.post("/api/workbench/v1/execution/tasks",
+                        json={"plan_ref": archived, "resource_type": "machine", "resource_ref": machine_ref}))
+        exported = client.post("/api/workbench/v1/execution/files/export",
+                               json={**listed["data"]["scope"], "snapshot_ref": listed["meta"]["snapshot_ref"]})
+        assert exported.status_code == 200, exported.get_data(as_text=True)
+    _assert_binds_exactly(conn, reads, ARCHIVED_FIELD_SOURCE_KEYS, _ACTUAL_GANTT_COVERED)
+
+
+def test_actual_gantt_and_export_bind_exactly_their_own_tables_and_ignore_part_and_batch_edits(ledger_case):
     case, conn, plan_ref, machine_ref = _seed_execution_and_actual_gantt_case(ledger_case)
     client = _client(case, register_actual_gantt_routes)
+    resource_scope = {"plan_ref": plan_ref, "resource_type": "machine", "resource_ref": machine_ref}
     with _columns_read(conn) as reads:
         gantt = _ok(client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": plan_ref}))
-        _ok(
-            client.post(
-                "/api/workbench/v1/actual-gantt",
-                json={"plan_ref": plan_ref, "resource_type": "machine", "resource_ref": machine_ref},
-            )
-        )
-        assert (
-            client.post(
-                "/api/workbench/v1/actual-gantt/export",
-                json={"plan_ref": plan_ref, "snapshot_ref": gantt["meta"]["snapshot_ref"], "format": "csv"},
-            ).status_code
-            == 200
-        )
-    _assert_binds_exactly(conn, reads, ACTUAL_GANTT_SOURCE_KEYS, _EXECUTION_COVERED)
+        filtered = _ok(client.post("/api/workbench/v1/actual-gantt", json=resource_scope))
+        # 不筛资源与筛资源的 CSV 导出各走一遍。
+        for scope, token in (({"plan_ref": plan_ref}, gantt["meta"]["snapshot_ref"]),
+                             (resource_scope, filtered["meta"]["snapshot_ref"])):
+            exported = client.post("/api/workbench/v1/actual-gantt/export",
+                                   json={**scope, "snapshot_ref": token, "format": "csv"})
+            assert exported.status_code == 200, exported.get_data(as_text=True)
+    _assert_binds_exactly(conn, reads, ACTUAL_GANTT_SOURCE_KEYS, _ACTUAL_GANTT_COVERED)
 
-    # 修改 Parts.part_name 不影响实际甘特与 CSV 导出续票。
+    # 零件改名、批次改备注、新增还没有工序的批次都不影响已签发读票的续查与 CSV 导出；后两项照常推进批次修订。
     snap_ref = gantt["meta"]["snapshot_ref"]
-    _commit(case, "UPDATE Parts SET part_name='Renamed Part' WHERE part_no='P1'")
-    rebound = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": plan_ref, "snapshot_ref": snap_ref})
-    assert rebound.status_code == 200, rebound.get_json()
-    assert rebound.get_json()["meta"]["snapshot_ref"] == snap_ref
-    exported = client.post(
-        "/api/workbench/v1/actual-gantt/export",
-        json={"plan_ref": plan_ref, "snapshot_ref": snap_ref, "format": "csv"},
-    )
-    assert exported.status_code == 200
+    batches_before = read_source_revisions(conn, ("batches",))["batches"]
+    for sql in ("UPDATE Parts SET part_name='Renamed Part' WHERE part_no='P1'",
+                "UPDATE Batches SET remark='Changed after the read' WHERE batch_id='B1'",
+                "INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_NEW','P1',3)"):
+        _commit(case, sql)
+        rebound = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": plan_ref, "snapshot_ref": snap_ref})
+        assert rebound.status_code == 200, (sql, rebound.get_json())
+        assert rebound.get_json()["meta"]["snapshot_ref"] == snap_ref
+        exported = client.post(
+            "/api/workbench/v1/actual-gantt/export",
+            json={"plan_ref": plan_ref, "snapshot_ref": snap_ref, "format": "csv"},
+        )
+        assert exported.status_code == 200, (sql, exported.get_data(as_text=True))
+    assert read_source_revisions(conn, ("batches",))["batches"] == batches_before + 2
 
 
 def test_creating_trial_draft_does_not_invalidate_field_report_file_confirmation(trial_case):
-    import json
     from io import BytesIO
 
     import openpyxl
@@ -864,11 +924,7 @@ def test_creating_trial_draft_does_not_invalidate_field_report_file_confirmation
     preview = _ok(
         client.post(
             "/api/workbench/v1/execution/files/preview",
-            data={
-                "scope": json.dumps(listed["data"]["scope"]),
-                "snapshot_ref": listed["meta"]["snapshot_ref"],
-                "file": (BytesIO(buf.getvalue()), "reports.xlsx"),
-            },
+            data={"file": (BytesIO(buf.getvalue()), "reports.xlsx")},
             content_type="multipart/form-data",
         )
     )["data"]
@@ -1210,7 +1266,6 @@ def test_initial_outsourcing_registration_advances_dashboard_items_without_stali
         },
         "sent": "2026-09-07T09:00:00",
         "planned": "2026-09-09T12:00:00",
-        "returned": None,
         "confirmedState": "in_transit",
         "declared_operator": "Shipping clerk",
         "reason": "Checked dispatch sheet 01",
@@ -1256,7 +1311,7 @@ def test_initial_outsourcing_registration_advances_dashboard_items_without_stali
 
 # ---- 计划明细全接口 ----
 
-_PLAN_COVERED = {"WorkbenchEntityRefs": ("batches", "machines", "operators")}
+_PLAN_COVERED = {"WorkbenchEntityRefs": ("machines", "operators", "op_types")}
 
 
 def test_plan_endpoints_bind_exactly_the_tables_they_read_and_ignore_unrelated_materials(ledger_case):
@@ -1343,18 +1398,20 @@ _BATCH_COVERED = {
 
 
 def test_batch_reads_covered_by_narrowed_keys_and_shift_profile_create_keeps_detail_token_valid(ledger_case):
+    from core.infrastructure.transaction import TransactionManager
+    from core.services.process.workflow_settlement import settle_part_workflows
+    from data.repositories.batch_material_stage_repo import BatchMaterialStageRepository
+
     case, conn = ledger_case, ledger_case.conn
-    stamp = "2026-09-09T00:00:00.000000Z"
     conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT_FREE','Steel','kg')")
+    conn.execute("UPDATE Parts SET route_parsed='yes' WHERE part_no='P1'")
     conn.execute(
-        "UPDATE Parts SET route_parsed='yes', route_confirmed_at=?, source_confirmed_at=?, hours_confirmed_at=? WHERE part_no='P1'",
-        (stamp, stamp, stamp),
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+        "VALUES ('P1',1,'T1','Turning','internal',0.0,1.0)"
     )
-    conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,source_confirmed_at,hours_confirmed_at) "
-        "VALUES ('P1',1,'T1','Turning','internal',0.0,1.0,?,?)",
-        (stamp, stamp),
-    )
+    conn.commit()
+    with TransactionManager(conn).transaction(begin_immediate=True):
+        settle_part_workflows(conn, ["P1"], now=datetime(2026, 9, 9))
     part_name = conn.execute("SELECT part_name FROM Parts WHERE part_no='P1'").fetchone()[0]
     conn.execute(
         "INSERT INTO Batches(batch_id,part_no,part_name,quantity,remark) VALUES ('B_FREE','P1',?,5,'initial-remark')",
@@ -1364,13 +1421,18 @@ def test_batch_reads_covered_by_narrowed_keys_and_shift_profile_create_keeps_det
         "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
         "VALUES ('B_FREE_01','B_FREE',1,'T1','Turning','internal',0.0,1.0)"
     )
+    trial_support.record_template_births(conn, "B_FREE")
     conn.execute(
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
         "VALUES ('B_FREE','MAT_FREE',10,4,'partial')"
     )
     req_id = conn.execute("SELECT id FROM BatchMaterials WHERE batch_id='B_FREE'").fetchone()[0]
     conn.execute("UPDATE BatchMaterials SET reviewed_batch_quantity=5, quantity_review_required=0 WHERE id=?", (req_id,))
+    # B_FREE 拆出过的卡：卡的详情另读父批过结构门的事实，这些读取也要被批次来源修订盖住。
+    conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity) VALUES ('B_FREE-1','P1',?,1)", (part_name,))
     conn.commit()
+    with TransactionManager(conn).transaction():
+        BatchMaterialStageRepository(conn).record_split("B_FREE", "B_FREE-1", 6, 1, "2026-09-09")
 
     def register_all(bp):
         register_batch_routes(bp)
@@ -1390,6 +1452,8 @@ def test_batch_reads_covered_by_narrowed_keys_and_shift_profile_create_keeps_det
                 query_string={"snapshot_ref": detail_snap},
             )
         )
+        card = _ok(client.get(f"/api/workbench/v1/entities/batch/{case.ref('batch', 'B_FREE-1')}"))
+        assert card["data"]["split_lineage"]["parent"]["business_code"] == "B_FREE"
         _ok(
             client.post(
                 f"/api/workbench/v1/entities/batch/{free_ref}/sync-preview",

@@ -65,7 +65,7 @@ def test_deleting_first_row_preserves_surviving_row_key_and_rejects_old_snapshot
     before = _requirements(conn)
     response = post(client, "materials_update", {"removed_keys": [], "rows": [{
         "row_key": previous_second["row_key"], "material_ref": previous_second["material_ref"],
-        "required_quantity": 10, "available_quantity": 9,
+        "required_quantity": 10, "available_quantity": 9, "operation_ref": previous_second["operation_ref"],
     }]}, context=original["write_context"], key="material-old-snapshot-001")
     assert_error(response, "stale_write")
     assert _requirements(conn) == before
@@ -78,7 +78,7 @@ def test_deleting_first_row_preserves_surviving_row_key_and_rejects_old_snapshot
     assert second["row_key"] != previous_second["row_key"]
     response = post(client, "materials_update", {"removed_keys": [], "rows": [{
         "row_key": first["row_key"], "material_ref": first["material_ref"],
-        "required_quantity": 10, "available_quantity": 9,
+        "required_quantity": 10, "available_quantity": 9, "operation_ref": first["operation_ref"],
     }]}, context=current["write_context"], key="material-fresh-key-update-001")
     assert response.status_code == 200, response.get_json()
     assert _requirements(conn) == [(90011, "MAT2", 10.0, 9.0), (90019, "MAT3", 10.0, 4.0)]
@@ -109,10 +109,41 @@ def test_material_update_rejection_points_at_the_submitted_row_and_arrival(batch
     kept = current["materials"]["requirements"][0]
     before = _requirements(client.batch_conn)
     response = post(client, "materials_update", {"removed_keys": [], "rows": [
-        {"row_key": kept["row_key"], "material_ref": kept["material_ref"], "required_quantity": 10, "available_quantity": 2},
+        {"row_key": kept["row_key"], "material_ref": kept["material_ref"], "required_quantity": 10, "available_quantity": 2, "operation_ref": kept["operation_ref"]},
         {"row_key": None, "material_ref": ref_for(client, "material", "MAT3"), "required_quantity": 5,
-         "available_quantity": 0, **patch},
+         "available_quantity": 0, "operation_ref": None, **patch},
     ]}, context=current["write_context"], key="material-field-path-0001")
     error = assert_error(response, "invalid_input", 422)["error"]
     assert error["message"] == message and error["fields"] == [{"path": path, "message": message}]
+    assert _requirements(client.batch_conn) == before
+
+
+def test_material_update_requires_explicit_operation_ref_on_every_row(batch_client):
+    """每条物料行都要写明用料工序（null 表示开工前用料）；漏写按输入形状不对拒绝，不再沿用原绑定。"""
+    client = batch_client
+    _seed_requirements(client)
+    current = detail(client)["data"]
+    kept = current["materials"]["requirements"][0]
+    before = _requirements(client.batch_conn)
+    response = post(client, "materials_update", {"removed_keys": [], "rows": [
+        {"row_key": kept["row_key"], "material_ref": kept["material_ref"], "required_quantity": 10, "available_quantity": 2},
+    ]}, context=current["write_context"], key="material-operation-ref-required-0001")
+    assert_error(response, "invalid_input", 400)
+    assert _requirements(client.batch_conn) == before
+
+
+def test_existing_normal_row_still_rejects_more_than_200_arrivals(batch_client):
+    """普通存量行（原有到料不超过 200 笔）提交 201 笔到料时仍返回 422 并指向 rows.0.arrivals。"""
+    client = batch_client
+    _seed_requirements(client)
+    current = detail(client)["data"]
+    kept = current["materials"]["requirements"][0]
+    before = _requirements(client.batch_conn)
+    response = post(client, "materials_update", {"removed_keys": [], "rows": [
+        {"row_key": kept["row_key"], "material_ref": kept["material_ref"], "required_quantity": 10,
+         "available_quantity": 2, "operation_ref": kept["operation_ref"], "arrivals": [_ARRIVAL] * 201},
+    ]}, context=current["write_context"], key="material-existing-over200-001")
+    error = assert_error(response, "invalid_input", 422)["error"]
+    assert error["message"] == "每条需求最多登记 200 次到料。"
+    assert error["fields"] == [{"path": "rows.0.arrivals", "message": "每条需求最多登记 200 次到料。"}]
     assert _requirements(client.batch_conn) == before

@@ -229,10 +229,12 @@ def test_report_topics_assemble_only_the_rows_their_columns_and_summary_use(ledg
     client = _client(case, register_report_routes)
     displayed, built = [], []
     original_display, original_records = queries.display_operation, review_projection.project_records
-    monkeypatch.setattr(queries, "display_operation", lambda operation, reports, directory: (
-        displayed.append(operation["operation_ref"]), original_display(operation, reports, directory))[1])
-    monkeypatch.setattr(review_projection, "project_records", lambda projection, operation, directory: (
-        built.append(operation["operation_ref"]), original_records(projection, operation, directory))[1])
+    monkeypatch.setattr(queries, "display_operation", lambda operation, reports, directory, *, all_reports: (
+        displayed.append(operation["operation_ref"]),
+        original_display(operation, reports, directory, all_reports=all_reports),
+    )[1])
+    monkeypatch.setattr(review_projection, "project_records", lambda operation, directory, reports, report_gaps: (
+        built.append(operation["operation_ref"]), original_records(operation, directory, reports, report_gaps))[1])
 
     def export(topic, format_name):
         listing = client.get(ANALYTICS, query_string={"topic": topic})
@@ -279,16 +281,16 @@ def test_report_topics_assemble_only_the_rows_their_columns_and_summary_use(ledg
         workbook.close()
     assert dict(zip(header, values))["数据缺口"] == "无"
     assert [summary[name] for name in SUMMARY_HOUR_ITEMS] == [1, 1, 1.5, 1.5, 0]
-    # 工序完成情况导出要三种工时，按有效报工合计，同样不构造逐次报工展示行；报工、设备、人员专题才构造。
+    # 工序完成情况导出要三种工时，按有效报工合计，同样不构造逐次报工展示行；仅报工记录专题才构造。
     delivery_csv, assembled = export("delivery", "csv")
     assert assembled == ([operation_ref], [])
     (delivery,) = csv.DictReader(io.StringIO(delivery_csv.data.decode("utf-8-sig")))
     assert [delivery[key] for key in ("有效加工工时（小时）", "已知加工工时小计（小时）", "工时未知记录")] == ["1.5", "1.5", "0"]
-    for topic in ("records", "machines", "people"):
-        assert export(topic, "csv")[1] == ([], [operation_ref]), topic
-        # 这三类专题的 XLSX 摘要直接用已构造的全量展示行：每笔有效报工恰一行、工时原样。
+    # 报工记录专题构造逐次报工展示行；设备、人员工时专题直接按 cohort 分桶汇总，不构造无用的逐次报工展示行。
+    for topic, expected_built in (("records", [operation_ref]), ("machines", []), ("people", [])):
+        assert export(topic, "csv")[1] == ([], expected_built), topic
         topic_xlsx, assembled = export(topic, "xlsx")
-        assert assembled == ([], [operation_ref]), topic
+        assert assembled == ([], expected_built), topic
         workbook = openpyxl.load_workbook(io.BytesIO(topic_xlsx.data), read_only=True)
         try:
             summary = {row[0]: row[1] for row in workbook["范围与计算方式"].iter_rows(values_only=True)}
@@ -305,8 +307,9 @@ def test_report_topics_assemble_only_the_rows_their_columns_and_summary_use(ledg
     finally:
         workbook.close()
     assert dict(zip(header, values))["实际资源"] == "Lathe / Operator"
-    # 再报一笔没填有效工时的：有具体原因，三处都写这条原因。
-    case.command("create", case.task(1, case.op_id), case.values(1, effective_processing_hours=None))
+    # 再报一笔没填有效工时的（接着上一笔的时段）：有具体原因，三处都写这条原因。
+    case.command("create", case.task(1, case.op_id), case.values(
+        1, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=None))
     message = "这条逐次报工还有必填项没填，系统按记录不完整处理，请补齐。"
     assert quality_gap_cells() == (message, message, message)
 
@@ -339,8 +342,9 @@ def test_topic_xlsx_summary_names_every_item_in_chinese_and_writes_rates_as_perc
         items = {row[0]: row[1] for row in workbook["范围与计算方式"].iter_rows(values_only=True)}
     finally:
         workbook.close()
-    # 规格逐项覆盖接口摘要的全部键、不多不重；页面上只有中文项目名，不外露摘要键。
-    assert sorted(key for key, _, _ in SUMMARY_FIELDS) == sorted(api)
+    # 规格逐项覆盖接口摘要的全部展示指标键（processing_hours_applicable 仅决定工时项是否写“不适用”，不单列成行）；
+    # 页面上只有中文项目名，不外露摘要键。
+    assert sorted(key for key, _, _ in SUMMARY_FIELDS) == sorted(key for key in api if key != "processing_hours_applicable")
     assert not set(api) & set(items)
     assert [items[name] for name in ("已到期工序（道）", "到期已确认完成工序（道）", "到期按时完成工序（道）",
                                      "到期工序完成率（%）", "到期工序按时完成率（%）")] == [2, 2, 1, 100, 50]
@@ -529,7 +533,10 @@ def test_table_export_streams_csv_with_one_bom_and_rows_from_the_start():
     data = {"topic": "delivery", "columns": [{"key": "batch_label", "label": "批次"}, {"key": "hours", "label": "工时"}],
             "scope": ReportScope(plan_ref="b" * 48).scope(), "scope_labels": {}, "provenance": "来源", "data_gaps": ["说明"],
             "summary": review_summary.summary([], []), "plan": {"display_name": "正式计划", "plan_ref": "b" * 48}}
-    rows = [{"batch_label": "=SUM(A1)", "hours": 7.0}, {"batch_label": "B2", "hours": 1e-07}]
+    rows = [
+        {"batch_label": "=SUM(A1)", "hours": 7.0, "processing_hours_applicable": True},
+        {"batch_label": "B2", "hours": 1e-07, "processing_hours_applicable": True},
+    ]
     snapshot = {"as_of": "2026-09-21T16:46:05", "snapshot_ref": "a" * 48}
     conn = sqlite3.connect(":memory:")
     try:
@@ -554,3 +561,528 @@ def test_table_export_streams_csv_with_one_bom_and_rows_from_the_start():
         assert list(sheet.values)[1:] == [("=SUM(A1)", 7), ("B2", 1e-07)]
     finally:
         workbook.close()
+
+
+def test_actual_resource_drilldown_orthogonal_reconciliation_and_exports(ledger_case, monkeypatch):
+    """契约 4：actual_machine_ref × actual_operator_ref 同条报工交集钻取、单次资源目录、official-review 按需装配与精确工时对账。"""
+    from werkzeug.datastructures import MultiDict
+
+    from core.services.workbench.report import facts as report_facts
+    from core.services.workbench.report import queries as report_queries
+    from web.routes.workbench.navigation_boot import WorkbenchNavigationInvalid, read_navigation
+
+    case = ledger_case
+    case.conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M2', '数控二号')")
+    case.conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M3', '数控三号')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M2', 'T1')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M3', 'T1')")
+    case.conn.execute("INSERT INTO Operators(operator_id, name) VALUES ('O2', '李四')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O1', 'M2')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O2', 'M2')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O2', 'M3')")
+    case.conn.execute("INSERT INTO OpTypes(op_type_id, name) VALUES ('T-EXT', '电镀')")
+    case.conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B2', 'P1', 10)")
+    case.conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B3', 'P1', 5)")
+    case.conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B4', 'P1', 5)")
+    op2_id = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
+        "VALUES ('OP2', 'B2', 1, 'T1', 'Turning', 'internal', 0.5, 0.5)"
+    ).lastrowid
+    op3_id = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
+        "VALUES ('OP3', 'B3', 1, 'T1', 'Turning', 'internal', 0.5, 1.0)"
+    ).lastrowid
+    op4_id = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
+        "VALUES ('OP4', 'B4', 1, 'T-EXT', '电镀', 'external', 0, 0)"
+    ).lastrowid
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
+            {"op_id": op2_id, "machine_id": "M2", "operator_id": "O1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
+            {"op_id": op3_id, "machine_id": "M2", "operator_id": "O2",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
+            {"op_id": op4_id, "machine_id": None, "operator_id": None,
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
+        ],
+    )
+    case.conn.commit()
+    m1_ref = case.ref("machine", "M1")
+    m2_ref = case.ref("machine", "M2")
+    m3_ref = case.ref("machine", "M3")
+    o1_ref = case.ref("operator", "O1")
+    o2_ref = case.ref("operator", "O2")
+    op1_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+    op2_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op2_id),)
+    ).fetchone()[0]
+    op3_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op3_id),)
+    ).fetchone()[0]
+
+    # B1 OP1（目标 10 件，计划设备 M1）：两笔报工，M2×O1 干 4 件 3.5h + M3×O2 干 6 件 6.5h -> 整道累计 10 件已完工
+    case.command(
+        "create",
+        case.task(2, case.op_id),
+        case.values(
+            4,
+            actual_start="2026-09-09T08:00:00",
+            actual_end="2026-09-09T11:30:00",
+            effective_processing_hours=3.5,
+            actual_machine_ref=m2_ref,
+            actual_operator_ref=o1_ref,
+        ),
+    )
+    case.command(
+        "create",
+        case.task(2, case.op_id),
+        case.values(
+            6,
+            actual_start="2026-09-09T11:30:00",
+            actual_end="2026-09-09T18:00:00",
+            effective_processing_hours=6.5,
+            actual_machine_ref=m3_ref,
+            actual_operator_ref=o2_ref,
+        ),
+    )
+    # B3 OP3（目标 5 件，计划设备 M2）：两笔精确小数工时报工，M2×O2 干 0.0625h + 0.0625h = 0.125h，外加 1 秒正工时（0.000277h <= 1/3600）
+    case.command(
+        "create",
+        case.task(2, op3_id),
+        case.values(
+            2,
+            actual_start="2026-09-09T08:00:00",
+            actual_end="2026-09-09T08:03:45",
+            effective_processing_hours=0.0625,
+            actual_machine_ref=m2_ref,
+            actual_operator_ref=o2_ref,
+        ),
+    )
+    case.command(
+        "create",
+        case.task(2, op3_id),
+        case.values(
+            2,
+            actual_start="2026-09-09T08:04:00",
+            actual_end="2026-09-09T08:07:45",
+            effective_processing_hours=0.0625,
+            actual_machine_ref=m2_ref,
+            actual_operator_ref=o2_ref,
+        ),
+    )
+    case.command(
+        "create",
+        case.task(2, op3_id),
+        case.values(
+            1,
+            actual_start="2026-09-09T08:08:00",
+            actual_end="2026-09-09T08:08:01",
+            effective_processing_hours=0.000277,
+            actual_machine_ref=m2_ref,
+            actual_operator_ref=o2_ref,
+        ),
+    )
+    # B4 OP4（外协）：已报工 5 件
+    case.command(
+        "create",
+        case.task(2, op4_id),
+        case.external_values(
+            5,
+            actual_start="2026-09-09T08:00:00",
+            actual_end="2026-09-09T12:00:00",
+        ),
+    )
+    client = _client(case, register_report_routes)
+
+    # 1. 旧配对参数被严格拒绝；类型不符的实际设备/人员编号返回 404；导航恢复同步接受两维独立字段并拒绝旧字段
+    assert client.get(ANALYTICS, query_string={"actual_resource_type": "machine"}).status_code == 400
+    assert client.get(ANALYTICS, query_string={"actual_resource_ref": m2_ref}).status_code == 400
+    assert client.get(ANALYTICS, query_string={"actual_machine_ref": o1_ref}).status_code == 404
+    assert client.get(ANALYTICS, query_string={"actual_operator_ref": m2_ref}).status_code == 404
+    assert read_navigation(
+        "review",
+        MultiDict({"nav": '{"version":1,"view":"review","context":{"scope":{"actual_machine_ref":"' + m2_ref + '","actual_operator_ref":"unassigned"}}}'})
+    ) is not None
+    with pytest.raises(WorkbenchNavigationInvalid):
+        read_navigation(
+            "review",
+            MultiDict({"nav": '{"version":1,"view":"review","context":{"scope":{"actual_resource_type":"machine","actual_resource_ref":"' + m2_ref + '"}}}'})
+        )
+
+    # 2. 未钻取：柱状图 M2 工时 = 3.5 + 0.0625 + 0.0625 + 0.000277 = 3.625277h（精确十进制无尾差）
+    base_data = client.get(ANALYTICS, query_string={"topic": "delivery"}).get_json()["data"]
+    m2_bar = next(row for row in base_data["resources"]["machines"] if row["resource_ref"] == m2_ref)
+    assert m2_bar["effective_processing_hours"] == 3.625277
+    assert m2_bar["operations"] == 2 and m2_bar["production_reports"] == 4
+
+    # 3. 关联资源 resource_type+resource_ref + focus=unreported 仍查出计划设备 M2 的待报工 OP2
+    unrep = client.get(ANALYTICS, query_string={
+        "topic": "delivery", "resource_type": "machine", "resource_ref": m2_ref, "focus": "unreported"
+    }).get_json()["data"]
+    assert [row["operation_ref"] for row in unrep["rows"]] == [op2_ref]
+
+    # 4. 单维实际设备钻取 M2：整道完工状态与累计产量保真，工时/报工数收敛至 M2 子集，与柱图 3.625277h 100% 相等
+    drilled_resp = client.get(ANALYTICS, query_string={"topic": "delivery", "actual_machine_ref": m2_ref})
+    assert drilled_resp.status_code == 200
+    drilled_body = drilled_resp.get_json()
+    drilled = drilled_body["data"]
+    assert {row["operation_ref"] for row in drilled["rows"]} == {op1_ref, op3_ref}
+    assert drilled["summary"]["effective_processing_hours"] == m2_bar["effective_processing_hours"] == 3.625277
+    assert drilled["summary"]["production_reports"] == 4
+
+    op1_row = next(row for row in drilled["rows"] if row["operation_ref"] == op1_ref)
+    op3_row = next(row for row in drilled["rows"] if row["operation_ref"] == op3_ref)
+    assert op1_row["execution_state"] == "complete"
+    assert op1_row["known_completed_quantity"] == 10
+    assert op1_row["confirmed_finish"] == "2026-09-09T18:00:00"
+    assert op1_row["effective_processing_hours"] == 3.5
+    assert op1_row["production_report_count"] == 1
+    assert op1_row["actual_machine_label"] == "数控二号"
+    assert op1_row["operation_hours_context"] == {
+        "report_count": 2,
+        "effective_processing_hours": 10.0,
+        "known_effective_processing_hours": 10.0,
+        "unknown_hour_events": 0,
+    }
+    assert op3_row["effective_processing_hours"] == 0.125277
+
+    # 5. 两维正交同条报工交集：OP1 有 (M2,O1) 与 (M3,O2)，OP3 有 (M2,O2)。
+    #    筛 M2 × O2 必须仅命中 OP3（0.125277h），绝不能把 OP1（不同报工分别含 M2 与 O2）误算进来！
+    inter_resp = client.get(ANALYTICS, query_string={
+        "topic": "delivery", "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref,
+    })
+    assert inter_resp.status_code == 200
+    inter_body = inter_resp.get_json()
+    inter = inter_body["data"]
+    assert [row["operation_ref"] for row in inter["rows"]] == [op3_ref]
+    assert inter["summary"]["effective_processing_hours"] == 0.125277
+    assert inter["summary"]["production_reports"] == 3
+    assert [row["resource_ref"] for row in inter["resources"]["machines"]] == [m2_ref]
+    assert [row["resource_ref"] for row in inter["resources"]["people"]] == [o2_ref]
+    assert inter["resources"]["machines"][0]["effective_processing_hours"] == 0.125277
+    assert inter["resources"]["people"][0]["effective_processing_hours"] == 0.125277
+
+    #    筛 M2 × O1 仅命中 OP1 的第一条报工（3.5h），整道完工与累计产量保真，详情同步收敛至该 1 条报工
+    inter_op1 = client.get(ANALYTICS, query_string={
+        "topic": "delivery", "actual_machine_ref": m2_ref, "actual_operator_ref": o1_ref,
+    }).get_json()
+    assert [row["operation_ref"] for row in inter_op1["data"]["rows"]] == [op1_ref]
+    assert inter_op1["data"]["summary"]["effective_processing_hours"] == 3.5
+    detail_resp = client.get(
+        ANALYTICS + "/operations/" + op1_ref,
+        query_string={
+            "topic": "delivery", "actual_machine_ref": m2_ref, "actual_operator_ref": o1_ref,
+            "snapshot_ref": inter_op1["meta"]["snapshot_ref"],
+        },
+    )
+    assert detail_resp.status_code == 200
+    detail = detail_resp.get_json()["data"]["detail"]
+    assert len(detail["records"]) == 1
+    assert detail["records"][0]["machine_ref"] == m2_ref and detail["records"][0]["operator_ref"] == o1_ref
+    assert detail["records"][0]["effective_processing_hours"] == 3.5
+    assert detail["operation"]["known_completed_quantity"] == 10
+    assert detail["operation"]["operation_hours_context"]["effective_processing_hours"] == 10.0
+
+    # 6. 单次资源目录构建：两维交集导出 XLSX 仅调用一次 build_resource_directory，且精确对账 0.125277h
+    dir_builds = []
+    orig_dir = report_facts.build_resource_directory
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts, "build_resource_directory",
+                      lambda *args, **kwargs: (dir_builds.append(1), orig_dir(*args, **kwargs))[1])
+        xlsx_resp = client.get(ANALYTICS + "/export", query_string={
+            "topic": "delivery", "format": "xlsx",
+            "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref,
+            "snapshot_ref": inter_body["meta"]["snapshot_ref"],
+        })
+    assert xlsx_resp.status_code == 200
+    assert len(dir_builds) == 1, "单次导出只能在 facts 层构建一次资源目录"
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_resp.data), read_only=True)
+    try:
+        meta_map = {row[0]: row[1] for row in wb["范围与计算方式"].iter_rows(values_only=True)}
+        assert "实际设备：数控二号 · 实际人员：李四" in meta_map["筛选范围"]
+        assert meta_map["有效加工工时（小时）"] == 0.125277
+        sheet_rows = list(wb["范围全部结果"].iter_rows(values_only=True))
+        headers = list(sheet_rows[0])
+        hour_col = headers.index("有效加工工时（小时）")
+        assert [row[hour_col] for row in sheet_rows[1:]] == [0.125277]
+    finally:
+        wb.close()
+
+    # 7. records 专题 CSV 导出：输出精确十进制工时 0.0625 / 0.0625 / 0.000277（不四舍五入成 0.063 或 0）
+    rec_list = client.get(ANALYTICS, query_string={
+        "topic": "records", "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref,
+    }).get_json()
+    rec_csv = client.get(ANALYTICS + "/export", query_string={
+        "topic": "records", "format": "csv",
+        "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref,
+        "snapshot_ref": rec_list["meta"]["snapshot_ref"],
+    })
+    assert rec_csv.status_code == 200
+    assert rec_csv.headers["X-Workbench-Row-Count"] == "3"
+    csv_rows = list(csv.DictReader(io.StringIO(rec_csv.data.decode("utf-8-sig"))))
+    assert [r["有效加工工时（小时）"] for r in csv_rows] == ["0.0625", "0.0625", "0.000277"]
+    assert "实际设备：数控二号 · 实际人员：李四" in csv_rows[0]["筛选范围"]
+
+    # 8. 正式执行复盘目录 GET 跳过不消费的整窗 choices/charts/resources，且导出 XLSX 严格对账两维交集
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts, "choice_directory", lambda *_: pytest.fail("official-review GET 不应构造整窗 choices"))
+        patch.setattr(report_queries, "charts", lambda *_: pytest.fail("official-review GET 不应构造趋势图表"))
+        patch.setattr(report_queries, "project_resource_topic", lambda *_, **__: pytest.fail("official-review GET 不应构造资源副表"))
+        patch.setattr(report_queries, "project_resource_rows", lambda *_, **__: pytest.fail("official-review GET 不应构造资源副表"))
+        official_get = client.get("/api/workbench/v1/reports/official-review", query_string={
+            "topic": "delivery", "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref,
+        })
+    assert official_get.status_code == 200
+    official_data = official_get.get_json()["data"]
+    assert "choices" not in official_data and "charts" not in official_data and "resources" not in official_data
+    assert [row["operation_ref"] for row in official_data["rows"]] == [op3_ref]
+    official_xlsx = client.get("/api/workbench/v1/reports/official-review/export", query_string={
+        "topic": "delivery", "format": "xlsx",
+        "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref,
+        "snapshot_ref": inter_body["meta"]["snapshot_ref"],
+    })
+    assert official_xlsx.status_code == 200
+    wb2 = openpyxl.load_workbook(io.BytesIO(official_xlsx.data), read_only=True)
+    try:
+        meta2 = {row[0]: row[1] for row in wb2["查询摘要"].iter_rows(values_only=True)}
+        assert "实际设备：数控二号 · 实际人员：李四" in meta2["筛选范围"]
+        rows2 = list(wb2["计划和现场实际"].iter_rows(values_only=True))
+        assert len(rows2) == 2
+        res_col = list(rows2[0]).index("实际资源")
+        assert rows2[1][res_col] == "数控二号 / 李四"
+    finally:
+        wb2.close()
+
+    # 9. 正交共存：同时带关联资源 M1（OP1 计划设备）与实际设备 M2 -> 仅命中 OP1（3.5h）
+    ortho = client.get(ANALYTICS, query_string={
+        "topic": "delivery",
+        "resource_type": "machine", "resource_ref": m1_ref,
+        "actual_machine_ref": m2_ref,
+    }).get_json()["data"]
+    assert [row["operation_ref"] for row in ortho["rows"]] == [op1_ref]
+    assert ortho["summary"]["effective_processing_hours"] == 3.5
+
+
+def test_two_axis_drilldown_pushes_index_filter_before_limit_and_scopes_report_level_gaps(ledger_case, monkeypatch):
+    """D8.3：两轴实际资源钻取在候选上限前按索引前推过滤，同时按命中 report_ref 子集过滤报工级缺口（保留整道工序级缺口），
+    确保 focus=data_gaps、详情与导出完全一致。"""
+    from core.services.workbench.report import facts as report_facts_mod
+
+    case = ledger_case
+    case.conn.executescript(
+        """
+        INSERT INTO Machines(machine_id, name) VALUES ('M2', '二号机');
+        INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M2', 'T1');
+        INSERT INTO Operators(operator_id, name) VALUES ('O2', '二号工');
+        INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O2', 'M2');
+        INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B2', 'P1', 5);
+        INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours)
+        VALUES ('B2-OP1', 'B2', 1, 'T1', 'Turning', 'internal', 0.5, 1.0);
+        """
+    )
+    case.conn.commit()
+    op2_id = case.conn.execute("SELECT id FROM BatchOperations WHERE op_code='B2-OP1'").fetchone()[0]
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
+            {"op_id": op2_id, "machine_id": "M1", "operator_id": "O1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
+        ],
+    )
+    case.conn.commit()
+    m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
+    o1_ref, o2_ref = case.ref("operator", "O1"), case.ref("operator", "O2")
+    op1_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+
+    # OP1 三笔报工：M1×O1 填齐（2h、4 件）；M2×O2 一笔缺工时（3 件）+ 一笔填齐（3h、3 件）-> 整道 data_quality=incomplete
+    case.command(
+        "create",
+        case.task(2, case.op_id),
+        case.values(
+            4,
+            actual_start="2026-09-09T08:00:00",
+            actual_end="2026-09-09T10:00:00",
+            effective_processing_hours=2.0,
+            actual_machine_ref=m1_ref,
+            actual_operator_ref=o1_ref,
+        ),
+    )
+    case.command(
+        "create",
+        case.task(2, case.op_id),
+        case.values(
+            3,
+            actual_start="2026-09-09T10:00:00",
+            actual_end="2026-09-09T12:00:00",
+            effective_processing_hours=None,
+            actual_machine_ref=m2_ref,
+            actual_operator_ref=o2_ref,
+        ),
+    )
+    case.command(
+        "create",
+        case.task(2, case.op_id),
+        case.values(
+            3,
+            actual_start="2026-09-09T12:00:00",
+            actual_end="2026-09-09T15:00:00",
+            effective_processing_hours=3.0,
+            actual_machine_ref=m2_ref,
+            actual_operator_ref=o2_ref,
+        ),
+    )
+    client = _client(case, register_report_routes)
+
+    # 1) 钻取 M1×O1（填齐的报工）：无报工级缺口，records_complete=True、focus=data_gaps 不误中，详情与导出一致，整道总合格数仍为 10
+    m1o1_body = client.get(ANALYTICS, query_string={"topic": "quality", "actual_machine_ref": m1_ref, "actual_operator_ref": o1_ref}).get_json()
+    m1o1 = m1o1_body["data"]
+    assert len(m1o1["rows"]) == 1
+    row_clean = m1o1["rows"][0]
+    assert row_clean["operation_ref"] == op1_ref
+    assert row_clean["known_completed_quantity"] == 10 and row_clean["execution_state"] == "partial"
+    assert row_clean["production_report_count"] == 1 and row_clean["records_complete"] is True
+    assert row_clean["data_quality"] == "complete" and row_clean["data_gaps"] == [] and row_clean["data_gaps_text"] == "无"
+    m1o1_gaps = client.get(ANALYTICS, query_string={
+        "topic": "quality", "focus": "data_gaps", "actual_machine_ref": m1_ref, "actual_operator_ref": o1_ref
+    }).get_json()["data"]
+    assert m1o1_gaps["rows"] == []
+    m1o1_detail = client.get(f"{ANALYTICS}/operations/{op1_ref}", query_string={
+        "topic": "quality", "actual_machine_ref": m1_ref, "actual_operator_ref": o1_ref,
+        "snapshot_ref": m1o1_body["meta"]["snapshot_ref"],
+    }).get_json()["data"]["detail"]
+    assert m1o1_detail["operation"]["records_complete"] is True
+    assert m1o1_detail["operation"]["data_gaps"] == [] and m1o1_detail["operation"]["data_quality"] == "complete"
+
+    # 2) A13：focus=data_gaps 未钻取时，实际资源柱图与设备/人员专题按点击后同一条规则判定，
+    # 不画出点击后 0 行的干净 M1/O1 假柱；M2/O2 桶内两条报工（1 缺口 + 1 完整 3h）均计入，与点击钻取及三类导出逐项相等！
+    gaps_overview = client.get(ANALYTICS, query_string={"topic": "delivery", "focus": "data_gaps"}).get_json()
+    gaps_data = gaps_overview["data"]
+    assert [row["resource_ref"] for row in gaps_data["resources"]["machines"]] == [m2_ref]
+    assert [row["resource_ref"] for row in gaps_data["resources"]["people"]] == [o2_ref]
+    m2_bar = gaps_data["resources"]["machines"][0]
+    assert (m2_bar["operations"], m2_bar["batches"], m2_bar["production_reports"]) == (1, 1, 2)
+    assert (m2_bar["effective_processing_hours"], m2_bar["known_effective_processing_hours"], m2_bar["unknown_hour_events"]) == (None, 3.0, 1)
+
+    # 设备与人员工时专题在 focus=data_gaps 与 focus=all 下，页面摘要、表格行、CSV 明细与 XLSX 摘要/明细逐项相等：
+    # data_gaps 剔除干净 M1/O1 桶（仅 M2/O2，2 笔报工，已知小计 3h）；all 排除无资源桶的未报工工序 OP2（2 桶共 1 道工序、3 笔报工，已知小计 5h）。
+    # 同时 R5-A7：charts.insights 保持整道 cohort 口径，与点击钻取 delivery 工序专题的 charts.insights 及 summary 严格一致。
+    delivery_insights_by_focus = {
+        focus: client.get(ANALYTICS, query_string={"topic": "delivery", "focus": focus}).get_json()["data"]
+        for focus in ("data_gaps", "all")
+    }
+    for focus, delivery_data in delivery_insights_by_focus.items():
+        assert delivery_data["charts"]["insights"] == {
+            key: delivery_data["summary"][key] for key in review_summary.INSIGHT_FIELDS
+        }, focus
+    assert delivery_insights_by_focus["data_gaps"]["charts"]["insights"]["production_reports"] == 3
+    assert delivery_insights_by_focus["data_gaps"]["charts"]["insights"]["known_effective_processing_hours"] == 5.0
+    assert delivery_insights_by_focus["data_gaps"]["charts"]["insights"]["unknown_hour_events"] == 1
+
+    for topic, expected_ref_all, expected_ref_gaps, expected_label_gaps in (
+        ("machines", {m1_ref, m2_ref}, [m2_ref], "二号机"),
+        ("people", {o1_ref, o2_ref}, [o2_ref], "二号工"),
+    ):
+        for focus, expected_refs, expected_ops, expected_reports, expected_known, expected_unknown in (
+            ("data_gaps", expected_ref_gaps, 1, 2, 3.0, 1),
+            ("all", expected_ref_all, 1, 3, 5.0, 1),
+        ):
+            listing = client.get(ANALYTICS, query_string={"topic": topic, "focus": focus}).get_json()
+            data = listing["data"]
+            rows = data["rows"]
+            if isinstance(expected_refs, list):
+                assert [row["resource_ref"] for row in rows] == expected_refs, (topic, focus)
+            else:
+                assert {row["resource_ref"] for row in rows} == expected_refs, (topic, focus)
+            assert data["summary"]["operations"] == expected_ops, (topic, focus)
+            assert data["summary"]["production_reports"] == expected_reports, (topic, focus)
+            assert data["summary"]["effective_processing_hours"] is None, (topic, focus)
+            assert data["summary"]["known_effective_processing_hours"] == expected_known, (topic, focus)
+            assert data["summary"]["unknown_hour_events"] == expected_unknown, (topic, focus)
+            assert data["charts"]["insights"] == delivery_insights_by_focus[focus]["charts"]["insights"], (topic, focus)
+            if focus == "data_gaps":
+                assert data["charts"]["insights"]["production_reports"] == 3, (topic, focus)
+                assert data["charts"]["insights"]["known_effective_processing_hours"] == 5.0, (topic, focus)
+            assert sum(row["production_reports"] for row in rows) == data["summary"]["production_reports"], (topic, focus)
+            assert sum(row["known_effective_processing_hours"] for row in rows) == data["summary"]["known_effective_processing_hours"], (topic, focus)
+            assert sum(row["unknown_hour_events"] for row in rows) == data["summary"]["unknown_hour_events"], (topic, focus)
+
+            topic_csv = client.get(ANALYTICS + "/export", query_string={
+                "topic": topic, "focus": focus, "format": "csv", "snapshot_ref": listing["meta"]["snapshot_ref"],
+            })
+            assert topic_csv.status_code == 200
+            csv_rows = list(csv.DictReader(io.StringIO(topic_csv.data.decode("utf-8-sig"))))
+            assert len(csv_rows) == len(rows), (topic, focus)
+            assert sum(int(r["逐次报工数"]) for r in csv_rows) == expected_reports, (topic, focus)
+            if focus == "data_gaps":
+                assert csv_rows[0]["实际资源"] == expected_label_gaps and csv_rows[0]["逐次报工数"] == "2"
+
+            topic_xlsx = client.get(ANALYTICS + "/export", query_string={
+                "topic": topic, "focus": focus, "format": "xlsx", "snapshot_ref": listing["meta"]["snapshot_ref"],
+            })
+            assert topic_xlsx.status_code == 200
+            wb_topic = openpyxl.load_workbook(io.BytesIO(topic_xlsx.data), read_only=True)
+            try:
+                topic_meta = {row[0]: row[1] for row in wb_topic["范围与计算方式"].iter_rows(values_only=True)}
+                assert [topic_meta[name] for name in SUMMARY_HOUR_ITEMS] == [
+                    expected_reports, expected_ops, "未知", expected_known, expected_unknown,
+                ], (topic, focus)
+                assert topic_meta["范围内工序（道）"] == expected_ops, (topic, focus)
+                sheet_rows = list(wb_topic["范围全部结果"].iter_rows(values_only=True))
+                headers = list(sheet_rows[0])
+                rep_col = headers.index("逐次报工数")
+                known_col = headers.index("已知加工工时小计（小时）")
+                unk_col = headers.index("工时未知记录")
+                assert len(sheet_rows) - 1 == len(rows), (topic, focus)
+                assert sum(r[rep_col] for r in sheet_rows[1:]) == expected_reports, (topic, focus)
+                assert sum(r[known_col] for r in sheet_rows[1:]) == expected_known, (topic, focus)
+                assert sum(r[unk_col] for r in sheet_rows[1:]) == expected_unknown, (topic, focus)
+            finally:
+                wb_topic.close()
+
+    # 点击 M2 柱钻取（focus=data_gaps, actual_machine_ref=m2_ref）：列表、汇总、逐次报工、详情与 CSV/XLSX 导出 100% 逐项相等
+    m2_drill_body = client.get(ANALYTICS, query_string={
+        "topic": "delivery", "focus": "data_gaps", "actual_machine_ref": m2_ref,
+    }).get_json()
+    m2_drill = m2_drill_body["data"]
+    assert [row["operation_ref"] for row in m2_drill["rows"]] == [op1_ref]
+    op_m2 = m2_drill["rows"][0]
+    assert (op_m2["production_report_count"], op_m2["records_complete"], op_m2["data_quality"]) == (2, False, "incomplete")
+    assert (op_m2["effective_processing_hours"], op_m2["known_effective_processing_hours"], op_m2["unknown_hour_events"]) == (None, 3.0, 1)
+    assert (m2_drill["summary"]["operations"], m2_drill["summary"]["production_reports"]) == (1, 2)
+    assert (m2_drill["summary"]["effective_processing_hours"], m2_drill["summary"]["known_effective_processing_hours"], m2_drill["summary"]["unknown_hour_events"]) == (None, 3.0, 1)
+    m2_detail = client.get(f"{ANALYTICS}/operations/{op1_ref}", query_string={
+        "topic": "delivery", "focus": "data_gaps", "actual_machine_ref": m2_ref,
+        "snapshot_ref": m2_drill_body["meta"]["snapshot_ref"],
+    }).get_json()["data"]["detail"]
+    assert len(m2_detail["records"]) == 2
+    assert (m2_detail["operation"]["production_report_count"], m2_detail["operation"]["records_complete"]) == (2, False)
+    assert [r["data_quality"] for r in m2_detail["records"]] == ["incomplete", "complete"]
+    m2_xlsx = client.get(ANALYTICS + "/export", query_string={
+        "topic": "delivery", "focus": "data_gaps", "actual_machine_ref": m2_ref,
+        "format": "xlsx", "snapshot_ref": m2_drill_body["meta"]["snapshot_ref"],
+    })
+    assert m2_xlsx.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(m2_xlsx.data), read_only=True)
+    try:
+        meta = {row[0]: row[1] for row in wb["范围与计算方式"].iter_rows(values_only=True)}
+        assert [meta[name] for name in SUMMARY_HOUR_ITEMS] == [2, 1, "未知", 3, 1]
+    finally:
+        wb.close()
+
+    # 3) 前推索引过滤：即使总工序数（2）> 收紧的 MAX_WINDOW_OPERATIONS（1），钻取命中 1 道工序仍 200 成功
+    monkeypatch.setattr(report_facts_mod, "MAX_WINDOW_OPERATIONS", 1)
+    assert client.get(ANALYTICS, query_string={"topic": "delivery"}).status_code == 413
+    narrowed = client.get(ANALYTICS, query_string={"topic": "delivery", "actual_machine_ref": m1_ref, "actual_operator_ref": o1_ref})
+    assert narrowed.status_code == 200
+    assert [row["operation_ref"] for row in narrowed.get_json()["data"]["rows"]] == [op1_ref]

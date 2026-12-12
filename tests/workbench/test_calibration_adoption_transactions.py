@@ -9,7 +9,7 @@ import pytest
 from core.models.workbench_calibration import MAX_SAMPLES
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.execution.production_report_void_dependencies import adopted_quota_impacts
-from tests.workbench.calibration_adoption_support import INTENT, KEY, PREVIEW_INTENT, connect, service, snapshot, token
+from tests.workbench.calibration_adoption_support import INTENT, KEY, connect, service, snapshot, token
 from tests.workbench.calibration_adoption_support import adoption_case as _adoption_case  # noqa: F401
 from tests.workbench.calibration_adoption_support import ready_adoption_case as _ready_case  # noqa: F401
 from tests.workbench.template_lineage_support import completed
@@ -51,20 +51,59 @@ def test_receipt_write_failure_rolls_back_quota_audit_and_receipt(ready_adoption
     assert replayed == {**result, "replayed": True}
 
 
+def test_http_preview_takes_no_input_and_returns_none(ready_adoption_case):
+    """预检只核建议与完工记录：请求体是空对象，回包不带原因与经办人；带着旧的 input 来预检按格式不符拒绝。"""
+    case = ready_adoption_case
+    base = "/api/workbench/v1/calibration/" + case.template_ref
+    before = snapshot(case.conn)
+    preview = case.client.post(base + "/adopt-preview", json={})
+    assert preview.status_code == 200, preview.get_json()
+    data = preview.get_json()["data"]
+    assert data["validation"]["can_adopt"] and "input" not in data
+    legacy = case.client.post(base + "/adopt-preview", json={"input": INTENT})
+    assert legacy.status_code == 400, legacy.get_json()
+    assert snapshot(case.conn) == before
+
+
 @pytest.mark.parametrize(("field", "value"), [("reason", "x" * 2001), ("declared_operator", " ")])
-def test_http_preview_and_confirm_point_at_the_same_reason_or_operator_field(ready_adoption_case, field, value):
+def test_http_confirm_points_at_the_reason_or_operator_field(ready_adoption_case, field, value):
     case = ready_adoption_case
     base = "/api/workbench/v1/calibration/" + case.template_ref
     write_token = token(case)
     before = snapshot(case.conn)
-    message = "请填写采用原因和经办人；原因最多 2000 字，经办人最多 100 字。"
-    for path, body in ((base + "/adopt-preview", {"input": {**PREVIEW_INTENT, field: value}}),
-                       (base + "/adopt", {"write_token": write_token, "request_key": KEY, "input": {**INTENT, field: value}})):
-        response = case.client.post(path, json=body)
-        assert response.status_code == 422, response.get_json()
-        error = response.get_json()["error"]
-        assert (error["code"], error["message"], error["fields"]) == ("invalid_input", message, [{"path": field, "message": message}])
+    message = "请填写经办人（最多 100 字）；采用原因可以不填，填写时最多 2000 字。"
+    response = case.client.post(base + "/adopt", json={"write_token": write_token, "request_key": KEY,
+                                                       "input": {**INTENT, field: value}})
+    assert response.status_code == 422, response.get_json()
+    error = response.get_json()["error"]
+    assert (error["code"], error["message"], error["fields"]) == ("invalid_input", message, [{"path": field, "message": message}])
     assert snapshot(case.conn) == before
+
+
+def test_http_confirm_rejects_the_retired_confirm_key(ready_adoption_case):
+    case = ready_adoption_case
+    base = "/api/workbench/v1/calibration/" + case.template_ref
+    write_token = token(case)
+    before = snapshot(case.conn)
+    response = case.client.post(base + "/adopt", json={"write_token": write_token, "request_key": KEY,
+                                                       "input": {**INTENT, "confirm": True}})
+    assert response.status_code == 400, response.get_json()
+    assert response.get_json()["error"]["code"] == "invalid_input"
+    assert snapshot(case.conn) == before
+
+
+def test_one_preview_takes_any_reason_and_operator_and_records_the_default_note_without_reason(ready_adoption_case):
+    """写票只绑定采用依据：预检后改原因或经办人不让预检过期；不填原因时落库与回执都是缺省说明。"""
+    case = ready_adoption_case
+    write_token = token(case)
+    result = service(case.conn).confirm(case.template_ref, write_token, KEY, {"declared_operator": " 质检员 "})
+    assert result["result"] == "committed"
+    assert (result["data"]["reason"], result["data"]["declared_operator"]) == ("采用实绩中位数校准定额", "质检员")
+    stored = case.conn.execute("SELECT reason, declared_operator FROM WorkbenchCalibrationAdoptions").fetchone()
+    assert tuple(stored) == ("采用实绩中位数校准定额", "质检员")
+    receipt = json.loads(case.conn.execute(
+        "SELECT input_json FROM WorkbenchCommandReceipts WHERE request_key=?", (KEY,)).fetchone()[0])
+    assert receipt == {"reason": "采用实绩中位数校准定额", "declared_operator": "质检员"}
 
 
 def test_competing_connections_reject_second_adoption_from_same_preview(ready_adoption_case):
@@ -98,14 +137,14 @@ def test_competing_connections_reject_second_adoption_from_same_preview(ready_ad
 def test_report_revision_change_rejects_preview_with_the_same_recommendation(ready_adoption_case):
     case = ready_adoption_case
     _, extra_reports = completed(case, [3] * (MAX_SAMPLES + 1), prefix="OLDER-SAMPLE", version=3)
-    before = service(case.conn).preview(case.template_ref, PREVIEW_INTENT)
+    before = service(case.conn).preview(case.template_ref)
     selected_reports = {ref for sample in before["samples"] for ref in sample["report_refs"]}
     unselected = next(row for row in extra_reports if row["report_ref"] not in selected_reports)
     original = case.report_projection(unselected["report_ref"])
     case.command("correct", original.report_ref,
                  {"remark": "Checked the original record", "original_revision_ref": original.revision_ref,
                   "reason": "Corrected the record note", "declared_operator": "Reviewer"})
-    after = service(case.conn).preview(case.template_ref, PREVIEW_INTENT)
+    after = service(case.conn).preview(case.template_ref)
     assert after["validation"]["can_adopt"]
     assert after["suggestion"] == before["suggestion"]
     with pytest.raises(WorkbenchCommandRejected) as rejected:
@@ -228,7 +267,7 @@ def test_preview_and_confirm_read_in_the_transaction_build_in_the_read_slot_and_
     client = app.test_client()
     base = "/api/workbench/v1/calibration/" + template_ref
 
-    preview = client.post(base + "/adopt-preview", json={"input": PREVIEW_INTENT})
+    preview = client.post(base + "/adopt-preview", json={})
     assert preview.status_code == 200, preview.get_json()
     assert preview.get_json()["data"]["validation"]["can_adopt"] is True
     built = ["slot", ("read", True), ("build", False), ("encode", False)]
@@ -250,7 +289,7 @@ def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_rea
     write_token = token(case)
     original_build, builds = adoption.build_evidence, []
 
-    def build(facts, intent):
+    def build(facts):
         builds.append(case.conn.in_transaction)
         if len(builds) == 1:
             # 依据已在锁外读完，拿写锁前一条入选报工被更正：锁内不能沿用这份依据。
@@ -258,7 +297,7 @@ def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_rea
             case.command("correct", report.report_ref,
                          {"remark": "Corrected before the adoption lock", "original_revision_ref": report.revision_ref,
                           "reason": "Verified the production record", "declared_operator": "Reviewer"})
-        return original_build(facts, intent)
+        return original_build(facts)
 
     monkeypatch.setattr(adoption, "build_evidence", build)
     with pytest.raises(WorkbenchCommandRejected) as rejected:

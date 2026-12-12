@@ -15,7 +15,7 @@ def _adopt(client, candidate):
     preview = client.post(path + "/adopt-preview", {})["data"]
     assert preview["validation"]["can_adopt"]
     return client.command(path + "/adopt", preview["write_context"],
-        {"confirm": True, "reason": "独立分段文件验收", "declared_operator": "样例测试"})["data"]["official_plan"]["plan_ref"]
+        {"reason": "独立分段文件验收", "declared_operator": "样例测试"})["data"]["official_plan"]["plan_ref"]
 
 
 def _scoped_documents(client, plan_ref, expected):

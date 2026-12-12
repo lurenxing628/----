@@ -1,6 +1,7 @@
 """Temporary SQLite fixtures and independent byte oracles for resource files."""
 
 import csv
+from datetime import datetime
 from io import BytesIO, StringIO
 from uuid import uuid4
 
@@ -12,7 +13,6 @@ from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.file_writer import write_resource_file
 from core.services.workbench.resource.bulk import WorkbenchResourceBulkService
 from core.services.workbench.resource.files import WorkbenchResourceFileService
-from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from tests.workbench.resource_entity_support import resource_database  # noqa: F401
 
 TABLES = {"op_type": ("OpTypes", "op_type_id"), "machine": ("Machines", "machine_id"),
@@ -21,12 +21,6 @@ TABLES = {"op_type": ("OpTypes", "op_type_id"), "machine": ("Machines", "machine
 
 def scope(category=None):
     return {"category": category} if category else {}
-
-
-def ref(conn, kind, code):
-    identity = WorkbenchIdentityRepository(conn).find_active(kind, code)
-    assert identity is not None
-    return identity.ref
 
 
 def raw(conn, kind, code):
@@ -78,13 +72,13 @@ def decode(download, fmt, *, check_text=True):
         wb.close()
 
 
-def confirm(conn, kind, preview, *, command=None, key=None, guard=None):
+def confirm(conn, kind, preview, *, command=None, key=None, guard=None, now=datetime(2026, 10, 18, 10, 0, 0)):
     request = preview.as_dict()["request"]
     action = preview.as_dict()["operation"]
     def mutate(_):
         if action.endswith("bulk_delete"):
-            return WorkbenchResourceBulkService(conn, kind).confirm_delete(preview)
-        return WorkbenchResourceFileService(conn, kind).confirm_import(preview)
+            return WorkbenchResourceBulkService(conn, kind).confirm_delete(preview, now=now)
+        return WorkbenchResourceFileService(conn, kind).confirm_import(preview, now=now)
     return (command or WorkbenchCommandService(conn)).execute(
         request_key=key or "resource-file-" + uuid4().hex, action=action, context_ref=request.get("actual_source_ref", action),
         normalized_input=preview.document, admit_ticket=lambda: None, guard=guard or (lambda _ticket: None), mutate=mutate)

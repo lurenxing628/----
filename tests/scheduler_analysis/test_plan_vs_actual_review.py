@@ -576,7 +576,6 @@ def test_unassigned_resource_never_collides_with_literal_none_resource_id_and_ex
             "actual_start": START,
             "actual_end": END,
             "completed_quantity": 10,
-            "effective_processing_hours": 2.0,
             "actual_machine_ref": None,
             "actual_operator_ref": None,
             "remark": "外协回厂",
@@ -598,8 +597,8 @@ def test_unassigned_resource_never_collides_with_literal_none_resource_id_and_ex
     delivery = client.get(url).get_json()["data"]
     assert delivery["summary"]["operations"] == 3
     assert delivery["summary"]["production_reports"] == 2
-    # 汇总工时含外协报工（1.5 + 2.0）；资源工时只算自制工序，外协不进设备人员行。
-    assert (delivery["summary"]["effective_processing_hours"], delivery["summary"]["unknown_hour_events"]) == (3.5, 0)
+    # 外协报工不填有效工时：汇总工时只算自制的 1.5，外协不算待补；资源工时只算自制工序，外协不进设备人员行。
+    assert (delivery["summary"]["effective_processing_hours"], delivery["summary"]["unknown_hour_events"]) == (1.5, 0)
     assert [(row["resource_label"], row["effective_processing_hours"]) for row in delivery["resources"]["machines"]] == [
         ("Literal None Machine", 1.5)
     ]
@@ -611,22 +610,45 @@ def test_unassigned_resource_never_collides_with_literal_none_resource_id_and_ex
     assert by_op_label["OP-UNASSIGNED / Turning"]["operator_ref"] is None
     assert by_op_label["OP-UNASSIGNED / Turning"]["operator_label"] == "未填写"
     assert by_op_label["OP-EXT / 电镀"]["operation_source"] == "external"
+    assert (by_op_label["OP-EXT / 电镀"]["effective_processing_hours"], by_op_label["OP-EXT / 电镀"]["unknown_hour_events"]) == (
+        None, 0)
+    # 外协工序不占本厂设备、人员：写“不适用”而不是“未填写”；这道外协没记供应商，冻结名称为空。
     assert by_op_label["OP-EXT / 电镀"]["machine_ref"] is None
-    assert by_op_label["OP-EXT / 电镀"]["machine_label"] == "未填写"
+    assert (by_op_label["OP-EXT / 电镀"]["machine_label"], by_op_label["OP-EXT / 电镀"]["operator_label"]) == ("不适用", "不适用")
+    assert by_op_label["OP-EXT / 电镀"]["supplier_label"] is None
 
     for topic in ("records", "quality"):
         topic_data = client.get(url, query_string={"topic": topic}).get_json()["data"]
         assert topic_data["summary"]["operations"] == 3
         assert topic_data["summary"]["production_reports"] == 2
+        if topic == "records":
+            external_records = [row for row in topic_data["rows"] if row["operation_source"] == "external"]
+            assert external_records and all(
+                (row["machine_ref"], row["machine_label"], row["operator_label"], row["supplier_label"])
+                == (None, "不适用", "不适用", None)
+                for row in external_records
+            )
 
     machines_data = client.get(url, query_string={"topic": "machines"}).get_json()["data"]
     assert [(r["resource_label"], r["production_reports"]) for r in machines_data["rows"]] == [
         ("Literal None Machine", 1)
     ]
+    assert (
+        machines_data["summary"]["operations"],
+        machines_data["summary"]["production_reports"],
+        machines_data["summary"]["effective_processing_hours"],
+        machines_data["summary"]["unknown_hour_events"],
+    ) == (1, 1, 1.5, 0)
     people_data = client.get(url, query_string={"topic": "people"}).get_json()["data"]
     assert [(r["resource_label"], r["production_reports"]) for r in people_data["rows"]] == [
         ("Literal None Operator", 1)
     ]
+    assert (
+        people_data["summary"]["operations"],
+        people_data["summary"]["production_reports"],
+        people_data["summary"]["effective_processing_hours"],
+        people_data["summary"]["unknown_hour_events"],
+    ) == (1, 1, 1.5, 0)
 
     unassigned_filtered = client.get(
         url, query_string={"resource_type": "machine", "resource_ref": "unassigned"}
@@ -661,6 +683,121 @@ def test_unassigned_resource_never_collides_with_literal_none_resource_id_and_ex
     assert items["筛选范围"] == (
         "计划编号：" + plan_ref + " · 计划完工起日：2026-09-09 · 计划完工止日：2026-09-09 · 批次：B1 · 搜索：OP1"
         " · 资源类型：人员 · 关联资源：Literal None Operator · 分析范围：已确认整道完工")
+
+
+def test_external_operations_carry_frozen_supplier_and_not_applicable_resources_in_every_review_outlet(ledger_case):
+    """外协工序按这一版排程行冻结的工序来源归属，五处出口逐字一致：工序完成情况专题行、单工序详情（工序与逐次报工）、
+    正式执行复盘页、逐次报工专题行都带冻结的供应商永久编号与名称（采用后改名仍是冻结旧名，没记供应商时都是 None），
+    实际设备、人员写“不适用”、没有编号；正式执行复盘 XLSX 的计划资源写冻结的外协供应商（没记供应商写“未指定外协供应商”），
+    实际资源单列只写一个“不适用”，不写成“未安排计划资源”“未填写”。本厂工序照旧按报工写设备 / 人员。"""
+    from flask import Blueprint, Flask, g
+
+    from tests.workbench.execution_ledger_support import END, START, publish_official_plan
+    from web.routes.workbench.reports import register_report_routes
+
+    case = ledger_case
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','电镀一厂',2)")
+    case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10)")
+    # OP-EXT-N 是历史已发布版本或排程表结构允许的空供方外协行（``Schedule.supplier_label IS NULL``），
+    # 出口按契约写“未指定外协供应商”。
+    supplied, unsupplied = (
+        case.conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,supplier_id,ext_days)"
+            " VALUES (?,'B2',?,'电镀','external',?,2)",
+            (code, seq, supplier),
+        ).lastrowid
+        for code, seq, supplier in (("OP-EXT-S", 1, "S1"), ("OP-EXT-N", 2, None))
+    )
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {"op_id": supplied, "machine_id": None, "operator_id": None, "start_time": START, "end_time": END},
+            {"op_id": unsupplied, "machine_id": None, "operator_id": None, "start_time": START, "end_time": END},
+        ],
+    )
+    # 采用后供应商改名：复盘仍写这一版冻结的名称。
+    case.conn.execute("UPDATE Suppliers SET name='电镀一厂新名' WHERE supplier_id='S1'")
+    case.conn.commit()
+    case.command("create", case.task(2, case.op_id), case.values(10))
+    case.command("create", case.task(2, supplied), case.external_values(10))
+    # 后道外协在前道回厂后才开工，报工不和前道冲突。
+    case.command("create", case.task(2, unsupplied), case.external_values(10, actual_start=END, actual_end="2026-09-09T11:00:00"))
+
+    app = Flask("external-supplier-review")
+    install_wall_clock(app, datetime.now)
+    app.config.update(TESTING=True, SECRET_KEY="external-supplier-review-test")
+    bp = Blueprint("external_supplier_review", __name__)
+    register_report_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def database():
+        g.db = case.conn
+
+    client, url = app.test_client(), "/api/workbench/v1/analytics"
+    supplier_ref, machine_ref, operator_ref = case.ref("supplier", "S1"), case.ref("machine", "M1"), case.ref("operator", "O1")
+    not_applicable = {"actual_machine_ref": None, "actual_machine_refs": [], "actual_machine_label": "不适用",
+                      "actual_operator_ref": None, "actual_operator_refs": [], "actual_operator_label": "不适用"}
+    expected_operations = {
+        "OP1 / Turning": {"supplier_ref": None, "supplier_label": None,
+                          "actual_machine_ref": machine_ref, "actual_machine_refs": [machine_ref], "actual_machine_label": "Lathe",
+                          "actual_operator_ref": operator_ref, "actual_operator_refs": [operator_ref],
+                          "actual_operator_label": "Operator"},
+        "OP-EXT-S / 电镀": {"supplier_ref": supplier_ref, "supplier_label": "电镀一厂", **not_applicable},
+        "OP-EXT-N / 电镀": {"supplier_ref": None, "supplier_label": None, **not_applicable},
+    }
+    expected_records = {
+        "OP1 / Turning": (None, None, machine_ref, "Lathe", operator_ref, "Operator"),
+        "OP-EXT-S / 电镀": (supplier_ref, "电镀一厂", None, "不适用", None, "不适用"),
+        "OP-EXT-N / 电镀": (None, None, None, "不适用", None, "不适用"),
+    }
+
+    def operation_fields(rows):
+        return {row["operation_label"]: {key: row[key] for key in expected_operations[row["operation_label"]]}
+                for row in rows}
+
+    def record_fields(rows):
+        return {row["operation_label"]: tuple(row[key] for key in (
+            "supplier_ref", "supplier_label", "machine_ref", "machine_label", "operator_ref", "operator_label"))
+                for row in rows}
+
+    delivery = client.get(url)
+    assert delivery.status_code == 200, delivery.get_json()
+    delivery_rows = delivery.get_json()["data"]["rows"]
+    assert operation_fields(delivery_rows) == expected_operations
+    records = client.get(url, query_string={"topic": "records"})
+    assert records.status_code == 200, records.get_json()
+    assert record_fields(records.get_json()["data"]["rows"]) == expected_records
+    token = delivery.get_json()["meta"]["snapshot_ref"]
+    for row in delivery_rows:
+        detail = client.get(url + "/operations/" + row["operation_ref"], query_string={"snapshot_ref": token})
+        assert detail.status_code == 200, detail.get_json()
+        detail_data = detail.get_json()["data"]["detail"]
+        assert detail_data["operation"] == row
+        assert record_fields(detail_data["records"]) == {row["operation_label"]: expected_records[row["operation_label"]]}
+
+    official = client.get("/api/workbench/v1/reports/official-review")
+    assert official.status_code == 200, official.get_json()
+    assert operation_fields(official.get_json()["data"]["rows"]) == expected_operations
+    reviewed = client.get("/api/workbench/v1/reports/official-review/export",
+                          query_string={"snapshot_ref": official.get_json()["meta"]["snapshot_ref"]})
+    assert reviewed.status_code == 200, reviewed.get_json()
+    workbook = openpyxl.load_workbook(BytesIO(reviewed.data), data_only=True)
+    try:
+        sheet = workbook["计划和现场实际"]
+        headers = [cell.value for cell in sheet[1]]
+        columns = [headers.index(name) for name in ("工序", "计划资源", "实际资源")]
+        rows = {values[columns[0]]: (values[columns[1]], values[columns[2]])
+                for values in sheet.iter_rows(min_row=2, values_only=True)}
+    finally:
+        workbook.close()
+    assert rows == {
+        "OP1 / Turning": ("Lathe / Operator", "Lathe / Operator"),
+        "OP-EXT-S / 电镀": ("外协供应商：电镀一厂", "不适用"),
+        "OP-EXT-N / 电镀": ("未指定外协供应商", "不适用"),
+    }
 
 
 def test_padded_operation_name_preserved_in_review_screen_and_xlsx_export(ledger_case):

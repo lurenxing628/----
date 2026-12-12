@@ -97,6 +97,30 @@ function createMinimalDocument() {
     set className(v) { if (v && typeof v === 'object') this._svgClass = v; else if (v == null || v === '') this.removeAttribute('class'); else this.setAttribute('class', String(v)); }
     focus() { doc.activeElement = this; }
     scrollIntoView() {}
+    click() {
+      this._clicked = (this._clicked || 0) + 1;
+      const propsKey = Object.keys(this).find(k => k.startsWith('__reactProps$'));
+      if (propsKey && this[propsKey] && typeof this[propsKey].onClick === 'function') {
+        this[propsKey].onClick({ currentTarget: this, target: this, preventDefault() {} });
+      }
+    }
+    getBoundingClientRect() {
+      return this._rect || { top: 0, left: 0, bottom: 100, right: 1200, width: 1200, height: 100 };
+    }
+    closest(sel) {
+      const target = String(sel).trim();
+      for (let cur = this; cur; cur = cur.parentElement) {
+        if (target.startsWith('.')) {
+          const tokens = (typeof cur.className === 'string' ? cur.className : (cur.getAttribute('class') || '')).split(/\s+/).filter(Boolean);
+          if (tokens.includes(target.slice(1))) return cur;
+        } else if (target.startsWith('[') && target.endsWith(']')) {
+          if (cur.hasAttribute(target.slice(1, -1))) return cur;
+        } else if (cur.tagName === target.toUpperCase()) {
+          return cur;
+        }
+      }
+      return null;
+    }
     querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
     querySelectorAll(sel) {
       const matchSimple = (el, part) => {
@@ -163,6 +187,8 @@ function createMinimalDocument() {
   doc.createTextNode = text => Object.assign(new Node(3, '#text'), { nodeValue: String(text) });
   doc.createComment = text => Object.assign(new Node(8, '#comment'), { nodeValue: String(text) });
   doc.contains = node => doc.documentElement.contains(node);
+  doc.querySelector = sel => doc.documentElement.querySelector(sel);
+  doc.querySelectorAll = sel => doc.documentElement.querySelectorAll(sel);
   doc.find = pred => doc.body.find(pred);
   doc.findAll = pred => doc.body.findAll(pred);
   return doc;
@@ -173,9 +199,20 @@ function createSandbox(stubs = {}) {
   const ctx = vm.createContext({
     console, Object, Array, String, Number, Boolean, Date, JSON, Promise, Set, Map, Math, RegExp, Error, TypeError,
     DOMException, AbortController, URL, URLSearchParams, setTimeout, clearTimeout, setImmediate, queueMicrotask,
+    crypto: require('node:crypto').webcrypto,
     MessageChannel, performance, HTMLIFrameElement: class {},
     addEventListener() {}, removeEventListener() {},
     requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    ResizeObserver: class ResizeObserver {
+      constructor(cb) { this._cb = cb; this._targets = new Set(); ctx.__resizeObservers.push(this); }
+      observe(el) { this._targets.add(el); }
+      unobserve(el) { this._targets.delete(el); }
+      disconnect() { this._targets.clear(); this._disconnected = true; }
+      trigger() { if (!this._disconnected) this._cb([]); }
+    },
+    __resizeObservers: [],
+    innerHeight: 900,
     document: doc, navigator: { userAgent: 'node-test' }, location: { origin: 'http://localhost', href: 'http://localhost/' },
     __wbStubs: stubs,
   });
@@ -260,6 +297,17 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
             item_ref: itemRef, subject: '超期风险', risk: {},
             handling: { status, owner, deadline: '2026-10-20', action: '加急', remark, completed_at: '', completion_evidence: '', evidence_reference_text: '' },
             allowed_transitions: ['new', 'following', 'awaiting_verification', 'closed'],
+            transition_rules: status === 'closed'
+              ? { reopen: { required_fields: ['reason'] }, transitions: {} }
+              : {
+                  reopen: null,
+                  transitions: {
+                    new: { backward: status !== 'new', required_fields: status !== 'new' ? ['remark'] : [] },
+                    following: { backward: status === 'awaiting_verification', required_fields: status === 'awaiting_verification' ? ['owner', 'deadline', 'action', 'remark'] : ['owner', 'deadline', 'action'] },
+                    awaiting_verification: { backward: false, required_fields: ['owner', 'deadline', 'action'] },
+                    closed: { backward: false, required_fields: ['owner', 'deadline', 'action', 'completed_at', 'completion_evidence', 'evidence_reference_text'] },
+                  },
+                },
             write_context: { write_token: token, capabilities: { transition: true, reopen: true } },
           });
           let listShouldFail = false, detailItem = mkItem(tok('b'), 'following', '李四', '远端说明');
@@ -300,7 +348,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           // 宿主按条目持有读取：弹窗重读成功向它发布，待核对由宿主现值与草稿依据派生。
           const initRead = { data: { item: mkItem(tok('a'), 'new', '张三', '初始说明') } };
           const Host = ({ command }) => R.createElement(DashboardHandling, {
-            basis: WB.useWriteBasis(ledger, initRead), scope: { category: 'all' }, command, onClose() {}, onFinish() {},
+            basis: WB.useWriteBasis(ledger, initRead), scope: { category: 'all' }, command, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           });
           const m = sb.mount(R.createElement(Host, { command: makeCmd() }));
           // First reload fails while unconfirmed -> must NOT call abandon()
@@ -332,6 +380,74 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           assert.equal(sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '责任人').value, '李四',
             'DashboardHandling coupled group aligns local owner to remote fresh on concurrent status/field conflict');
           assert(sb.document.body.textContent.includes('处置状态及处置内容'), 'Conflict notice names coupled handling group');
+          m.unmount();
+        }
+
+        // 1b. DashboardHandling：向前推进时原因说明选填、空着也能提交；目标状态排在当前状态之前（退回）时改成“退回原因（必填）”，空着不提交。
+        {
+          const itemRef = ref(11);
+          const item = {
+            item_ref: itemRef, subject: '超期风险', risk: {},
+            handling: { status: 'following', owner: '张三', deadline: '2026-10-20', action: '加急', remark: '', completed_at: '', completion_evidence: '', evidence_reference_text: '' },
+            allowed_transitions: ['new', 'following', 'awaiting_verification', 'closed'],
+            transition_rules: {
+              reopen: null,
+              transitions: {
+                new: { backward: true, required_fields: ['remark'] },
+                following: { backward: false, required_fields: ['owner', 'deadline', 'action'] },
+                awaiting_verification: { backward: false, required_fields: ['owner', 'deadline', 'action'] },
+                closed: { backward: false, required_fields: ['owner', 'deadline', 'action', 'completed_at', 'completion_evidence', 'evidence_reference_text'] },
+              },
+            },
+            write_context: { write_token: tok('c'), capabilities: { transition: true, reopen: true } },
+          };
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'DashboardContract.js': {
+              fields: ['owner', 'deadline', 'action', 'remark', 'completed_at', 'completion_evidence', 'evidence_reference_text', 'evidence_ref'],
+              labels: { owner: '责任人', deadline: '责任期限', action: '处置行动', remark: '原因说明', completed_at: '完成时间', completion_evidence: '具体完成结果', evidence_reference_text: '凭据说明' },
+              statuses: { new: '待分析', following: '跟进中', awaiting_verification: '待验证', closed: '已关闭' },
+              scope: q => q, check: (ok, msg) => { if (!ok) throw new Error(msg); },
+              list: async () => ({}), detail: async () => ({}),
+            },
+            'DashboardPanels.jsx': { Risk: () => null, Status: () => null, Facts: () => null },
+            'ResourceControls.jsx': controlsStub(R),
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'dh-r', confirmLeave: async () => true },
+            'WorkbenchTerms.js': { outcomes: { done: x => x } },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/write-basis.js', 'DashboardHandling.jsx']);
+          const { DashboardHandling } = getMod('DashboardHandling.jsx');
+          const WB = getMod('shared/session/write-basis.js');
+          const ledger = WB.createBasisLedger(), sent = [];
+          const command = {
+            busy: false, saved: null, error: null, unconfirmed: false, ledger, isUnconfirmed: () => false, frozen: () => null,
+            clearRejection() {}, abandon() {}, runRefresh: fn => fn(), replay: async () => {},
+            submit: async (_item, action, input) => { sent.push([action, input]); },
+          };
+          const read = { data: { item } };
+          const Host = () => R.createElement(DashboardHandling, {
+            basis: WB.useWriteBasis(ledger, read), scope: { category: 'all' }, command, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
+          });
+          const m = sb.mount(R.createElement(Host));
+          const remark = () => sb.document.find(n => n.tagName === 'TEXTAREA' && ['原因说明（选填）', '退回原因（必填）'].includes(n.attributes['aria-label']));
+          const submit = () => sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '提交处置'));
+          const status = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '目标处置状态');
+          assert.equal(remark().attributes['aria-label'], '原因说明（选填）', 'Staying or moving forward keeps the reason optional');
+          sb.change(status, 'awaiting_verification');
+          submit(); await sb.turns();
+          assert.equal(sent.length, 1, 'Forward transition submits without a reason');
+          assert.equal(sent[0][1].remark, null);
+          sb.change(status, 'new');
+          assert.equal(remark().attributes['aria-label'], '退回原因（必填）', 'Moving back asks for the reason');
+          submit(); await sb.turns();
+          assert.equal(sent.length, 1, 'Moving back without a reason is not submitted');
+          assert(sb.document.body.textContent.includes('退回到更早的处置状态请填写退回原因。'));
+          sb.change(remark(), '供应商要求复检');
+          submit(); await sb.turns();
+          assert.equal(sent.length, 2);
+          sameJson([sent[1][1].target_status, sent[1][1].remark], ['new', '供应商要求复检']);
           m.unmount();
         }
 
@@ -405,20 +521,21 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           m.unmount();
         }
 
-        // 2b. MachineDowntimePanel: 保存后的刷新状态由同一组读取状态派生（自动回读 503 → 手动重读待采用 → 采用后已刷新），
-        //     自动回读失败与手动重读失败一样记为最近一次读取失败，锁住新保存。
+        // 2b. MachineDowntimePanel：保存确收后按回执重读停机记录（写后读结算）。重读进行中锁住关闭；读回 503 时窗内给「刷新保存结果」，
+        //     不交付回执、不清空这一笔填写；只重读成功后才清空填写、接纳读回的写票并把回执交给宿主一次（不另给“已刷新”提示），
+        //     之后的保存带读回的写票。读回失败时手动关窗经 settlement.dismiss 补交这张回执一次。
         {
           const mRef = ref(21);
-          let reads = [], dtKeySeq = 0;
-          const saved = [];
+          let reads = [], dtKeySeq = 0, releaseRetry = null;
+          const saved = [], committed = [], receipts = [tok('r'), tok('s')];
           const downtimes = token => ({
             data: { entity_ref: mRef, rows: [], reasons: { maintenance: '维保' },
               write_context: { write_token: token, capabilities: { 'machine.downtime_create': true }, blocked_reasons: [] } },
             meta: { source: 'production', snapshot_ref: token },
           });
           const dtApi = {
-            downtimes: async () => { const next = reads.shift(); if (next instanceof Error) throw next; return next; },
-            command: async (_k, action, _r, body) => { saved.push({ action, write_token: body.write_token }); return { ok: true, result: 'committed', receipt_ref: tok('r'), data: {} }; },
+            downtimes: async () => { const next = reads.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? next() : next; },
+            command: async (_k, action, _r, body) => { saved.push({ action, write_token: body.write_token }); return { ok: true, result: 'committed', receipt_ref: receipts[saved.length - 1], data: {} }; },
           };
           const sb = createSandbox({});
           const R = sb.ctx.React;
@@ -432,28 +549,62 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           };
           const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchDatePickerModel.js', 'shared/session/command-session.js', 'shared/session/subject-lifecycle.js', 'MachineDowntimePanel.jsx']);
           const { MachineDowntimePanel } = getMod('MachineDowntimePanel.jsx');
-          reads = [downtimes(tok('1')), Object.assign(new Error('停机回读503'), { status: 503, code: 'service_unavailable' }), downtimes(tok('3'))];
-          const m = sb.mount(R.createElement(MachineDowntimePanel, { entity: { ref: mRef, business_code: 'M2' }, onClose() {}, onCommitted() {} }));
+          const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+          const modal = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '停机计划 · M2');
+          const fillAndSave = async () => {
+            const inputs = sb.document.findAll(n => n.tagName === 'INPUT');
+            sb.change(inputs[0], '2026-10-12T08:00:00');
+            sb.change(inputs[1], '2026-10-12T10:00:00');
+            sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
+            await sb.turns(4);
+          };
+          let closed = 0;
+          reads = [downtimes(tok('1')), Object.assign(new Error('停机回读503'), { status: 503, code: 'service_unavailable' }),
+            () => new Promise(resolve => { releaseRetry = () => resolve(downtimes(tok('3'))); }), downtimes(tok('4'))];
+          const m = sb.mount(R.createElement(MachineDowntimePanel, { entity: { ref: mRef, business_code: 'M2' }, onClose() { closed++; }, onCommitted: receipt => committed.push(receipt.receipt_ref) }));
           await sb.turns(3);
-          const inputs = sb.document.findAll(n => n.tagName === 'INPUT');
-          sb.change(inputs[0], '2026-10-12T08:00:00');
-          sb.change(inputs[1], '2026-10-12T10:00:00');
-          sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
-          await sb.turns(4);
+          await fillAndSave();
           sameJson(saved, [{ action: 'downtime_create', write_token: tok('1') }], '2b: 保存带首读的写票');
-          const status = () => sb.document.findAll(n => n.attributes && n.attributes.role === 'status').map(n => n.textContent).join('|');
-          const save = () => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '保存停机计划');
-          assert(status().includes('保存结果已确认，列表尚未刷新；请关闭后重新查看。'), '2b: 自动回读 503 后提示列表尚未刷新：' + status());
-          assert.equal(save().attributes['data-reason'], '最新停机记录尚未读取成功，请再次读取最新记录。', '2b: 自动回读失败锁住新保存');
-          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '读取最新记录'));
-          await sb.turns(3);
-          assert(status().includes('保存结果已确认，请采用最新停机记录完成刷新。'), '2b: 手动重读成功后待采用：' + status());
-          assert.equal(save().attributes['data-reason'], '请先采用最新停机记录后再保存。');
-          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent.includes('采用最新记录')));
+          const text = () => sb.document.body.textContent;
+          assert(text().includes('已保存成功，但停机记录还没刷新到最新。请点「刷新保存结果」核对。') && text().includes('停机回读503'), '2b: 写后读 503 时窗内说明已保存、记录还没刷新：' + text());
+          assert.equal(committed.length, 0, '2b: 读回失败时不向宿主交付回执');
+          assert.equal(btn('保存停机计划'), null, '2b: 读回之前不给新的保存');
+          assert.equal(modal().attributes['data-locked'], 'false', '2b: 读回失败后关闭入口放开');
+          sb.click(btn('刷新保存结果'));
           await sb.turns(2);
-          assert(status().includes('已刷新停机记录。'), '2b: 采用后显示已刷新：' + status());
-          assert.equal(save().attributes['data-reason'], '', '2b: 采用后恢复保存');
+          assert(text().includes('正在刷新停机记录…'), '2b: 重读进行中给出进行提示');
+          assert.equal(modal().attributes['data-locked'], 'true', '2b: 重读进行中弹窗锁住关闭');
+          assert.equal(btn('关闭').disabled, true, '2b: 重读进行中关闭按钮禁用');
+          sb.click(btn('关闭'));
+          await sb.turns(2);
+          assert.equal(closed, 0, '2b: 重读进行中关闭不生效');
+          releaseRetry();
+          await sb.turns(4);
+          sameJson(committed, [tok('r')], '2b: 重读成功后把回执交给宿主一次');
+          assert.equal(btn('刷新保存结果'), null, '2b: 读回后不再显示保存结果提示');
+          assert(!text().includes('已刷新停机记录'), '2b: 读回后不另给“已刷新”提示');
+          assert.equal(btn('保存停机计划').attributes['data-reason'], '', '2b: 读回后恢复保存');
+          assert.equal(sb.document.findAll(n => n.tagName === 'INPUT')[0].value, '', '2b: 读回后清空这一笔填写');
+          await fillAndSave();
+          sameJson(saved.map(x => x.write_token), [tok('1'), tok('3')], '2b: 下一次保存带写后读读回的写票');
+          await sb.turns(2);
+          sameJson(committed, [tok('r'), tok('s')], '2b: 第二张回执读回后同样只交付一次');
           m.unmount();
+
+          // 读回失败时手动关窗：经 dismiss 向宿主补交这张回执一次，然后关窗。
+          const committed2 = [];
+          let closed2 = 0;
+          saved.length = 0;
+          reads = [downtimes(tok('5')), Object.assign(new Error('停机回读503'), { status: 503, code: 'service_unavailable' })];
+          const m2 = sb.mount(R.createElement(MachineDowntimePanel, { entity: { ref: mRef, business_code: 'M2' }, onClose() { closed2++; }, onCommitted: receipt => committed2.push(receipt.receipt_ref) }));
+          await sb.turns(3);
+          await fillAndSave();
+          assert(btn('刷新保存结果'), '2b: 第二窗读回失败');
+          assert.equal(committed2.length, 0);
+          sb.click(btn('关闭'));
+          await sb.turns(3);
+          sameJson([committed2, closed2], [[tok('r')], 1], '2b: 读回失败时手动关窗补交回执一次并关窗');
+          m2.unmount();
         }
 
         // 3. BatchOperationEditor: !freshOp and whole-batch 404 preserve unconfirmed request_key (zero abandon on failure/missing),
@@ -530,7 +681,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
             return R.createElement(BatchOperationEditor, { ...props, basis: opBasis, subjectRetired, onReadFailure: problem => { readFailures.push(problem); } });
           };
           const m = sb.mount(R.createElement(OpHost, {
-            source: initSource, operationRef: opRef, command: makeCmd(), onCommitted() {}, onClose() { closedCount++; },
+            source: initSource, operationRef: opRef, command: makeCmd(), settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() { closedCount++; },
           }));
           await sb.turns();
           // Edit setup_hours so local draft differs from original while unconfirmed=true
@@ -566,7 +717,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           assert.equal(closedCount, 1, 'MIN3: closing missing-operation modal invokes onClose cleanly');
           // Render with unconfirmed=false -> save button is disabled with missing-operation reason, and closing triggers 0 prompts
           m.render(R.createElement(OpHost, {
-            source: initSource, operationRef: opRef, command: makeCmd(),onCommitted() {}, onClose() { closedCount++; },
+            source: initSource, operationRef: opRef, command: makeCmd(),settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() { closedCount++; },
           }));
           const saveBtnMissing = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '保存工序');
           assert.equal(saveBtnMissing.disabled, true, 'Missing operation locks submit button when not unconfirmed');
@@ -578,7 +729,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           m.unmount();
           // Local edits operator to o2 (authorized on m1, NOT on m2); remote changes machine to m2 -> coupled group aligns both to fresh (m2, o1) and reports conflict
           const mCoupled = sb.mount(R.createElement(OpHost, {
-            source: initSource, operationRef: opRef, command: makeCmd(),onCommitted() {}, onClose() {},
+            source: initSource, operationRef: opRef, command: makeCmd(),settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {},
           }));
           await sb.turns();
           const selects = sb.document.findAll(n => n.tagName === 'SELECT');
@@ -607,7 +758,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
             }
           });
           const m404 = sb.mount(R.createElement(OpHost, {
-            source: initSource, operationRef: opRef, command: makeCmd(),onCommitted() {}, onClose() { closedCount++; },
+            source: initSource, operationRef: opRef, command: makeCmd(),settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() { closedCount++; },
           }));
           await sb.turns();
           const inputs404 = sb.document.findAll(n => n.tagName === 'INPUT');
@@ -619,7 +770,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           assert.equal(abandoned, 0, 'M1: whole-batch 404 MUST NOT abandon unconfirmed request_key');
           assert.equal(readFailures.at(-1), detailErr, 'A4: 整批 404 交给宿主判定，编辑器不自行退役批次');
           m404.render(R.createElement(OpHost, {
-            source: initSource, subjectRetired: true, operationRef: opRef, command: makeCmd(), onCommitted() {}, onClose() { closedCount++; },
+            source: initSource, subjectRetired: true, operationRef: opRef, command: makeCmd(), settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() { closedCount++; },
           }));
           const controls404 = sb.document.findAll(n => n.tagName === 'INPUT' || n.tagName === 'SELECT');
           assert.equal(controls404.length, 4, 'R6-MIN05: internal BatchOperationEditor has 4 inputs/selects');
@@ -634,7 +785,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           assert.equal(abandoned, 1, 'M1: confirming close abandons unconfirmed');
           assert.equal(closedCount, 1, 'R6-MIN05: closing after whole-batch 404 invokes onClose cleanly');
           m404.render(R.createElement(OpHost, {
-            source: initSource, subjectRetired: true, operationRef: opRef, command: makeCmd(),onCommitted() {}, onClose() { closedCount++; },
+            source: initSource, subjectRetired: true, operationRef: opRef, command: makeCmd(),settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() { closedCount++; },
           }));
           const saveBtn404 = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '保存工序');
           assert.equal(saveBtn404.disabled, true, 'R6-MIN05: whole-batch 404 disables save button once unconfirmed is cleared');
@@ -658,6 +809,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
                 { ref: op2, sequence: 20, label: '电镀', status: 'active', source: op2Source, op_type_ref: ref(45), op_type_label: '电镀', supplier_ref: op2Source === 'external' ? supRef : null, supplier_label: op2Source === 'external' ? '外协A' : null, external_group_ref: null, external_days: op2Source === 'external' ? 2 : null, external_days_source: 'operation', setup_hours: op2Source === 'internal' ? 1 : null, unit_hours: op2Source === 'internal' ? 0.5 : null, confirmation: { source: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [] },
               ],
               external_groups: [],
+              supplier_candidates: { [ref(44)]: [supRef], [ref(45)]: [supRef] },
             },
           });
           let reloadResult = null, reloadErr = null, abandoned = 0, unconfirmed = true;
@@ -758,7 +910,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
             'resource-contract.js': { blocked: () => '', stale: () => false },
             'resource-api.js': {
               forNamespace: () => ({
-                list: async () => ({ data: { entities: [], page: { total: 0 } } }),
+                machinePermissionChoices: async () => ({ operator_ref: opRef, op_types: [], machines: [] }),
                 detail: async () => { if (detailFail) throw new Error('人员刷新失败'); return { meta: { source: 'production' }, data: mkOpEntity(tok('b')) }; },
                 machinePermissionsPreview: async () => ({ preview_ref: tok('p'), rows: [], write_context: { write_token: tok('w'), capabilities: { 'operator.machine_permissions': true } } }),
               }),
@@ -781,7 +933,7 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
           const firstRead = { meta: { source: 'production' }, data: mkOpEntity(tok('a')) };
           function OmpHost() {
             const basis = useWriteBasis(ompCmd.ledger, firstRead);
-            return R.createElement(OperatorMachinePermissions, { basis, command: makeCmd(), onClose() {}, refreshState: {}, onRefresh() {}, Feedback: () => null });
+            return R.createElement(OperatorMachinePermissions, { basis, command: makeCmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, Feedback: () => null });
           }
           const m = sb.mount(R.createElement(OmpHost));
           await sb.turns();
@@ -805,7 +957,6 @@ def test_review_editors_reload_generation_unconfirmed_and_coupled_merge():
         """
     )
     assert report["ok"] is True
-
 
 
 def test_direct_refresh_modals_lock_stale_write_token_on_failure():
@@ -835,7 +986,7 @@ def test_direct_refresh_modals_lock_stale_write_token_on_failure():
               draft: () => ({ business_code: 'OT1', label: '车削', fields: { category: 'internal', default_merge_mode: '', remark: '' }, relationships: {} }),
               sameDraft: () => true, resourceName: () => '工种', codeLabel: () => '编号', nameLabel: () => '名称',
               statuses: {}, relations: { op_type: [] }, fieldLabels: () => ({}), fieldValue: (_k, _f, v) => String(v || ''),
-              own: (o, k) => Object.prototype.hasOwnProperty.call(o, k), input: (_k, d) => d, resultRef: () => ref(60),
+              own: (o, k) => Object.prototype.hasOwnProperty.call(o, k), input: (_k, d) => d,
             },
             'shared/session/command-session.js': {
               useCommand: () => Object.assign(rfCmd, cmdState),
@@ -891,7 +1042,7 @@ def test_direct_refresh_modals_lock_stale_write_token_on_failure():
           const day = {
             date: '2026-10-12', explicit: true,
             fields: { hours: 8, eff: 100, allowNormal: 'yes', allowUrgent: 'yes', note: '' },
-            effective: { is_working: true, periods: [] }, stored: null,
+            effective: { is_working: true, periods: [] },
             write_context: { write_token: tok('a'), capabilities: { 'calendar.upsert': true, 'calendar.delete': true }, blocked_reasons: [] },
           };
           const sb = createSandbox({});
@@ -901,7 +1052,7 @@ def test_direct_refresh_modals_lock_stale_write_token_on_failure():
             'CalendarContract.js': {
               path: 'calendar', draft: () => ({ type: 'work', eff: '100', note: '', periods: [] }), sameDraft: () => true,
               reconcile: (_v, _o, fresh) => ({ draft: { type: 'work', eff: '100', note: '', periods: [] }, notice: '' }),
-              input: v => v,
+              storedRest: () => false, input: v => v,
             },
             'resource-api.js': {
               forNamespace: () => ({
@@ -912,7 +1063,7 @@ def test_direct_refresh_modals_lock_stale_write_token_on_failure():
               }),
             },
             'ResourceControls.jsx': controlsStub(R),
-            'CalendarFields.jsx': { Fields: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            'CalendarFields.jsx': { Fields: () => null, Policy: () => null, fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'cd-g', confirmLeave: async () => true },
             'WorkbenchTerms.js': { refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', personal_calendar: '个人日历', outcomes: { stale: '已过期' } },
@@ -930,7 +1081,7 @@ def test_direct_refresh_modals_lock_stale_write_token_on_failure():
           // 整月写入依据归宿主持有：用真实持有者包一层，日窗重读的整月发布到这里，失败也记在这里。
           const hostMonth = { data: { days: [day] } };
           const CdHost = props => R.createElement(CalendarDayDialog, { ...props, basis: useWriteBasis(props.command.ledger, hostMonth) });
-          const cdProps = () => ({ day, command: makeCmd(), onClose() {}, refreshState: {}, onRefresh() {} });
+          const cdProps = () => ({ day, command: makeCmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
           const m = sb.mount(R.createElement(CdHost, cdProps()));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新最新资料'));
           await sb.turns();
@@ -1020,7 +1171,6 @@ def test_direct_refresh_modals_lock_stale_write_token_on_failure():
         """
     )
     assert report["ok"] is True
-
 
 
 def test_process_route_entry_closable_after_done_when_readback_404():
@@ -1131,7 +1281,6 @@ def test_process_route_entry_closable_after_done_when_readback_404():
     assert report["ok"] is True
 
 
-
 def test_batch_detail_decoupling_and_create_choices_reload():
     report = _run_node(
         _SANDBOX_PREAMBLE
@@ -1176,7 +1325,7 @@ def test_batch_detail_decoupling_and_create_choices_reload():
             create_context: { write_token: tok('a'), capabilities: { 'batch.create': true }, blocked_reasons: [] } } };
           function BaseCreateHost() {
             const basis = useWriteBasis(cmd.ledger, listSource);
-            return R.createElement(BaseEditor, { creating: true, basis, onReadFailure: basis.fail, subjectRetired: false, command: cmd, onClose() {}, onCommitted() {} });
+            return R.createElement(BaseEditor, { creating: true, basis, onReadFailure: basis.fail, subjectRetired: false, command: cmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
           }
           const m = sb.mount(R.createElement(BaseCreateHost));
           await sb.turns();
@@ -1196,13 +1345,16 @@ def test_batch_detail_decoupling_and_create_choices_reload():
         // BaseEditor and BatchOperationEditor to save without redundant constant source prop plumbing.
         {
           const bRef = ref(85), opRef = ref(86), mRef = ref(87);
-          const op = { ref: opRef, business_code: 'OP-10', sequence: 10, label: '车削', source: 'internal', editable: true, resources: {}, machine_ref: mRef, operator_ref: null, setup_hours: 1, unit_hours: 0.5, external_group: null, execution_state: 'pending', issues: [] };
+          const op = { ref: opRef, business_code: 'OP-10', sequence: 10, label: '车削', source: 'internal', resources: {}, machine_ref: mRef, operator_ref: null, setup_hours: 1, unit_hours: 0.5, external_group: null, execution_state: 'pending', issues: [] };
           const batchEntity = {
-            ref: bRef, business_code: 'B-85', label: '轴', status: 'pending', protected: false, display_ready_status: 'yes',
+            ref: bRef, business_code: 'B-85', label: '轴', plan_code: null, status: 'pending', display_ready_status: 'yes',
             fields: { quantity: 10, due_date: '2026-10-30', priority: 'normal', ready_status: 'yes', ready_date: null, remark: '' },
-            relationships: { part_no: 'P-1', part_name: '轴', completed_count: 0, gap_count: 0, material_requirement_count: 0, plan_reference_count: 0, execution_reference_count: 0 },
+            relationships: { part_no: 'P-1', part_name: '轴', completed_count: 0, gap_count: 0, material_requirement_count: 0, outsourcing_reference_count: 0, execution_reference_count: 0 },
+            plan_membership: { state: 'not_in_plan', version: null }, pinned: false, pin_action: { allowed: false, reason_code: 'not_in_plan', reason: '不在当前正式计划里，不能钉死。' }, split_lineage: { tier: 'main', parent: null, children: [] },
             materials: { count: 0, requirements: [] }, template: { operation_count: 1, diagnostics: [] }, operations: [op], issues: [],
-            write_context: { write_token: tok('w'), capabilities: { 'batch.update': true, 'batch.delete': true, 'batch.operation_update': true, 'batch.materials_update': true, 'batch.sync_confirm': true }, blocked_reasons: [] },
+            write_context: { write_token: tok('w'), capabilities: { 'batch.update': true, 'batch.delete': true, 'batch.operation_update': true, 'batch.materials_update': true, 'batch.sync_confirm': true,
+              'batch.withdraw': false, 'batch.split_confirm': true, 'batch.unsplit_confirm': false }, blocked_reasons: [
+              { action: 'batch.withdraw', message: '这个批次不在当前正式计划里，不需要撤出。' }, { action: 'batch.unsplit_confirm', message: '这个批次不是拆批拆出的分卡或子卡，没有可撤销的拆批。' }] },
           };
           const submits = [];
           const sb = createSandbox({});
@@ -1272,7 +1424,6 @@ def test_batch_detail_decoupling_and_create_choices_reload():
     assert report["ok"] is True
 
 
-
 def test_calendar_range_lease_release_and_ui_recovery_contracts():
     report = _run_node(
         _SANDBOX_PREAMBLE
@@ -1309,7 +1460,7 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
               }),
             },
             'ResourceControls.jsx': controlsStub(R),
-            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'cr-g', confirmLeave: async () => true },
@@ -1321,7 +1472,7 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
           let cmd = commandStub({ phase: 'idle', busy: false, revoked: false, unconfirmed: false, error: null, isUnconfirmed: () => Boolean(cmd.unconfirmed), frozen: () => (cmd.unconfirmed ? cr1Frozen : null), reset: () => true, abandon() {}, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => {} });
           let closed = 0;
           const m = sb.mount(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose: () => { closed++; },
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose: () => { closed++; }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           // First preview (no replace_preview_ref)
           sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
@@ -1368,13 +1519,13 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
           const cr2Frozen = Object.freeze({ requestKey: 'cr-2' });
           cmd = commandStub({ phase: 'idle', busy: false, revoked: false, unconfirmed: false, error: null, isUnconfirmed: () => Boolean(cmd.unconfirmed), frozen: () => (cmd.unconfirmed ? cr2Frozen : null), reset: () => true, abandon() { abandonedCount++; }, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => {} });
           const m2 = sb.mount(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose: () => { closed++; },
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose: () => { closed++; }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
           await sb.turns();
           cmd = { ...cmd, unconfirmed: true };
           m2.render(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose: () => { closed++; },
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose: () => { closed++; }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           previewShouldFail = true;
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预览'));
@@ -1400,9 +1551,10 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
                   return {
                     meta: { as_of: '2026-10-10T08:00:00' },
                     data: {
-                      draft_ref: d1, status: 'editing', base: { plan_ref: plan1 }, base_identity: { kind: 'official', plan_ref: plan1, version: 1, display_name: '正式采用方案' }, baseline: { version: 1 },
+                      draft_ref: d1, status: 'editing', base: { plan_ref: plan1 }, base_identity: { kind: 'official', plan_ref: plan1, version: 1, display_name: '正式采用方案' }, baseline: { plan_ref: plan1, version: 1 },
+                      baseline_freshness: { current: true, baseline: { plan_ref: plan1, version: 1 }, current_official: { plan_ref: plan1, version: 1 }, message: null },
                       time_scope: { start: '2026-10-10T08:00:00', end: '2026-10-12T08:00:00' },
-                      comparison: { delivery_summary: {} }, validation: { constraints_status: 'valid' },
+                      comparison: { delivery_summary: {} }, validation: { constraints_status: 'valid', issues: [] },
                       task_count: 1, unplanned_operations: [], write_context: { write_token: tok('t'), capabilities: { 'trial.save': true, 'trial.discard': true } },
                     },
                   };
@@ -1459,16 +1611,17 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
           const R = sb.ctx.React;
           sb.ctx.__wbStubs = {
             'OutsourcingContract.js': {
-              fields: ['sent', 'planned', 'returned', 'confirmedState'],
-              labels: { sent: '发出', planned: '计划回厂', returned: '实际回厂', confirmedState: '状态' },
+              fields: ['sent', 'planned', 'confirmedState', 'returned_quantity', 'last_arrival_at', 'returned'],
+              labels: { sent: '发出', planned: '计划回厂', confirmedState: '状态', returned_quantity: '已回件数', last_arrival_at: '最近到货', returned: '全部回厂' },
               states: { in_transit: '外协中' },
               read: async () => {
                 if (readShouldFail) throw new Error('翻页失败');
                 return { meta: { snapshot_ref: tok('o') }, data: { items: [row1, row2], page: { number: 1, size: 10, total: 2, pages: 1 } } };
               },
               preview: async () => ({}),
+              memberConflict: () => '', arriving: () => false, choosesState: () => false, corrected: () => false,
+              input: () => ({}), whole: () => 0, addCalendarDays: () => '',
             },
-            'OutsourcingSession.js': { memberConflict: () => '', input: () => ({}) },
             'ResourceControls.jsx': controlsStub(R),
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchTerms.js': { outcomes: { done: x => x } },
@@ -1477,7 +1630,7 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
           const getMod = sb.load(['shared/contract/kit.js', 'shared/session/query.js', 'OutsourcingControls.jsx']);
           const { Editor } = getMod('OutsourcingControls.jsx');
           const cmd = { busy: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, saved: null, error: null, rejection: null, runRefresh: fn => fn(), clearRejection() {}, abandon() {} };
-          const m = sb.mount(R.createElement(Editor, { item: null, command: cmd, onClose() {}, onFinish() {}, onOpen() {} }));
+          const m = sb.mount(R.createElement(Editor, { item: null, command: cmd, memory: { open: () => '' }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onOpen() {} }));
           await sb.turns();
           // Select row1
           const radio1 = sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '选择工序 OP-10');
@@ -1494,7 +1647,7 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
           m.unmount();
         }
 
-        // 4. OperatorCalendarPanel: mode === 'range' renders independently of monthly editorData so month failure never hides range clear.
+        // 4. OperatorCalendarPanel: mode === 'range' renders independently of monthly editorData so month failure never hides range maintenance.
         {
           const opRef = ref(99);
           let failMonth = true;
@@ -1506,11 +1659,14 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
             'OperatorCalendarContract.js': {
               draftOf: () => ({ explicit: false, type: 'work', periods: [], eff: '100', allowNormal: 'yes', allowUrgent: 'yes', note: '' }),
               tag: () => ({ tone: 'ok', text: '上班' }),
+              rangeInput: form => form.range, results: { delete: '清除，恢复默认' }, dayText: () => '上班',
             },
             'resource-api.js': {
               forNamespace: () => ({
                 query: async () => { if (failMonth) throw new Error('本月个人日历读取失败'); return {}; },
-                preview: async () => ({ data: { count: 2, days: [{ date: '2026-10-01' }], range: { start_date: '2026-10-01', end_date: '2026-10-31' }, write_context: { write_token: tok('r'), capabilities: { 'operator.calendar_range_clear': true }, blocked_reasons: [] } } }),
+                preview: async (_path, body) => ({ data: { counts: { selected: 2, changed: 2 },
+                  days: ['2026-10-01', '2026-10-02'].map(date => ({ date, result: 'delete', before: { date, explicit: true }, after: null })),
+                  range: body.input, write_context: { write_token: tok('r'), capabilities: { 'operator.calendar_range': true }, blocked_reasons: [] } } }),
               }),
             },
             'ResourceControls.jsx': controlsStub(R),
@@ -1527,15 +1683,17 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
           }));
           await sb.turns();
           assert(sb.document.body.textContent.includes('本月个人日历读取失败'));
-          // Switch to range clear mode even though editorData === null
-          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '按日期范围清除'));
+          // Switch to range maintenance even though editorData === null, then choose clearing.
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '按日期范围维护'));
+          await sb.turns();
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '清除单独设置，恢复默认'));
           await sb.turns();
           const previewBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检要清除的日期');
-          assert(previewBtn && !previewBtn.disabled, 'RangeClear renders and stays usable when monthly editorData failed');
+          assert(previewBtn && !previewBtn.disabled, 'RangeEditor renders and stays usable when monthly editorData failed');
           sb.click(previewBtn);
           await sb.turns();
           const confirmBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认清除 2 天');
-          assert(confirmBtn && !confirmBtn.disabled, 'RangeClear confirmation button is reachable independent of monthly read');
+          assert(confirmBtn && !confirmBtn.disabled, 'RangeEditor confirmation button is reachable independent of monthly read');
           m.unmount();
         }
 
@@ -1543,7 +1701,6 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
         """
     )
     assert report["ok"] is True
-
 
 
 def test_v52_r2_command_session_and_lifecycle_contracts():
@@ -1609,7 +1766,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           const sb = createSandbox({});
           const R = sb.ctx.React;
           const apiMock = {
-            list: async () => ({ data: { entities: [], page: { total: 0 } } }),
+            machinePermissionChoices: async () => ({ operator_ref: opRef, op_types: [], machines: [] }),
             detail: async () => {
               if (detailFail) throw Object.assign(new Error('详情刷新失败'), { code: 'timeout' });
               return { meta: { source: 'production' }, data: opEntity };
@@ -1642,7 +1799,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           function OmpHost() {
             liveCmd = useCommand(apiMock);
             const basis = useWriteBasis(liveCmd.ledger, firstRead);
-            return R.createElement(OperatorMachinePermissions, { basis, command: liveCmd, onClose() {}, refreshState: {}, onRefresh() {}, Feedback: () => null });
+            return R.createElement(OperatorMachinePermissions, { basis, command: liveCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, Feedback: () => null });
           }
           const m = sb.mount(R.createElement(OmpHost));
           await sb.turns();
@@ -1711,8 +1868,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           }
           const mT = sbT.mount(Rt.createElement(TrialCreateHost));
           await sbT.turns();
-          const agreeCb = sbT.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox');
-          sbT.change(agreeCb, '', true);
+          assert.equal(sbT.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), null, 'OD10: 新增草稿窗没有确认勾选');
           sbT.click(sbT.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认新增草稿'));
           await sbT.turns();
           assert.equal(liveTrialCmds.unconfirmed, true, 'OD10: TrialCatalog.Create enters real unconfirmed on timeout');
@@ -1751,7 +1907,6 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
             'WorkPeriodFields.jsx': ({ value }) => R2.createElement('div', { 'data-periods': String(value.length) }),
             'WorkPeriods.js': { validate: () => '', describe: () => '08:00-12:00' },
             'ResourceForms.jsx': { Feedback: ({ command }) => command.unconfirmed ? R2.createElement('button', { onClick: command.replay }, '重试核对上次结果') : null },
-            'CalendarFields.jsx': { RefreshResult: () => null },
           };
           const getMod2 = sb2.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'shared/session/query.js', 'CalendarDefaultsDialog.jsx']);
           const { useCommand: useCdCmd } = getMod2('shared/session/command-session.js');
@@ -1759,7 +1914,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           let liveCdCmd = null;
           function CdHost() {
             liveCdCmd = useCdCmd(calApiMock);
-            return R2.createElement(CalendarDefaultsDialog, { command: liveCdCmd, onClose() {} });
+            return R2.createElement(CalendarDefaultsDialog, { command: liveCdCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
           }
           const m2 = sb2.mount(R2.createElement(CdHost));
           await sb2.turns();
@@ -1885,7 +2040,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           sb.ctx.__wbStubs = {
             'FieldAPI.js': {
               initial: () => ({ plan_ref: planRef, size: 20 }),
-              readView: () => {
+              list: () => {
                 listCalls++;
                 if (listCalls === 1) {
                   return Promise.resolve({
@@ -1974,7 +2129,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           const cmd = commandStub({ phase: 'idle', busy: false, stale: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, reset: () => true, abandon() {}, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => {} });
           const m = sb.mount(R.createElement(MatHost, {
             source: { meta: { source: 'production' }, data: { ref: bRef, business_code: 'B1', fields: { quantity: 10 }, operations: [], materials: { requirements: [] }, write_context: { write_token: tok('a'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] } } },
-            command: cmd, onCommitted() {}, onClose() {},
+            command: cmd, onCommitted() {}, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           await sb.turns();
           // Navigate to page 2 carrying snapshot_ref
@@ -2005,8 +2160,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           const R = sb.ctx.React;
           sb.ctx.__wbStubs = {
             'OutsourcingContract.js': {
-              fields: ['sent', 'planned', 'returned', 'confirmedState'],
-              labels: { sent: '发出', planned: '计划回厂', returned: '实际回厂', confirmedState: '状态' },
+              labels: { sent: '发出', planned: '计划回厂', confirmedState: '状态', returned_quantity: '已回件数', last_arrival_at: '最近到货', returned: '全部回厂' },
               states: { in_transit: '外协中' },
               stamp: v => v,
               target: v => v,
@@ -2025,13 +2179,13 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
             'shared/network/transport.js': { requestKey: p => p + '-' + 'f'.repeat(48) },
             'WorkbenchTerms.js': { outcomes: { done: x => x }, op_type_categories: {}, merge_modes: {} },
             'ResourceControls.jsx': controlsStub(R),
-            'WorkbenchFormat.js': { dateTime: String },
+            'WorkbenchFormat.js': { dateTime: String, number: String },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'os-r2', confirmLeave: async () => true },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js', 'OutsourcingSession.js', 'OutsourcingControls.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js', 'OutsourcingContract.js', 'OutsourcingControls.jsx']);
           const { Editor } = getMod('OutsourcingControls.jsx');
           const cmd = { busy: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, saved: null, error: null, rejection: null, runRefresh: fn => fn(), clearRejection() {}, abandon() {} };
-          const m = sb.mount(R.createElement(Editor, { item: null, command: cmd, onClose() {}, onFinish() {}, onOpen() {} }));
+          const m = sb.mount(R.createElement(Editor, { item: null, command: cmd, memory: { open: () => '' }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onOpen() {} }));
           await sb.turns();
           // Switch to merged mode and select op1 + op2 (both s1)
           const mergedRadio = sb.document.find(n => n.tagName === 'INPUT' && n.value === 'merged');
@@ -2048,12 +2202,12 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新可登记工序'));
           await sb.turns();
           const selectedBar = sb.document.find(n => n.attributes['aria-label'] === '已选择成员');
-          assert(selectedBar.textContent.includes('不同供应商'), 'MINOR 4: refreshed supplier conflict immediately reflected in selected bar');
+          assert(selectedBar.textContent.includes('不同外协供应商'), 'MINOR 4: refreshed supplier conflict immediately reflected in selected bar');
           // Attempt preview -> MUST be intercepted locally instead of submitting stale s1 snapshot
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检核对'));
           await sb.turns();
           assert.equal(previewCalls, 0, 'MINOR 4: stale selection conflict blocks preview before sending');
-          assert(sb.document.body.textContent.includes('同一供应商'));
+          assert(sb.document.body.textContent.includes('同一外协供应商'));
           m.unmount();
         }
 
@@ -2107,7 +2261,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           } };
           function M11Host() {
             const basis = useWriteBasis(m11Cmd.ledger, m11Read);
-            return R.createElement(ResourceForms, { kind: 'material', action: 'update', basis, readLatest: async () => m11Read, command: m11Cmd, onClose() {}, refreshState: {}, onRefresh() {} });
+            return R.createElement(ResourceForms, { kind: 'material', action: 'update', basis, readLatest: async () => m11Read, command: m11Cmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
           }
           const m = sb.mount(R.createElement(M11Host));
           const unitInput = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.name === 'unit');
@@ -2116,11 +2270,65 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           m.unmount();
         }
 
+        // 8b. 单条删除只留危险色的「确认删除」：基础资料删除窗与设备组/班次目录的删除都没有重复勾选，打开删除窗不算未保存草稿。
+        {
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const dirtyCalls = [];
+          sb.ctx.__wbStubs = {
+            'resource-contract.js': {
+              blocked: () => '', fieldErrors: () => [],
+              draft: (_k, e) => ({ business_code: e.business_code, label: e.label, fields: { ...e.fields }, relationships: {} }),
+              sameDraft: () => true, resourceName: () => '设备', codeLabel: () => '设备编号', nameLabel: () => '名称',
+              statuses: { machine: [['active', '在用']] }, relations: { machine: [] }, fieldLabels: () => ({}),
+              fieldValue: (_k, _f, v) => String(v || ''), own: (o, k) => Object.prototype.hasOwnProperty.call(o, k), input: (_k, d) => d,
+            },
+            'ResourceControls.jsx': controlsStub(R),
+            'WorkbenchTerms.js': { op_type_categories: {}, merge_modes: {}, refresh_latest: '刷新最新资料', outcomes: { done: x => x } },
+            'WorkbenchGuards.js': { useDirtyGuard: options => { dirtyCalls.push(options.dirty); return 'rf-del'; }, confirmLeave: async () => true },
+            'WorkbenchFormat.js': { dateTime: String, date: String },
+            'ResourceDetailRelations.jsx': () => null,
+            'ResourceCatalogModel.js': { names: { machine_group: '设备组' }, memberCount: () => 2 },
+            'WorkPeriods.js': { describe: String },
+            'WorkPeriodFields.jsx': () => null,
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/write-basis.js', 'ResourceForms.jsx', 'ResourceCatalogEditor.jsx']);
+          const { ResourceForms } = getMod('ResourceForms.jsx');
+          const { ResourceCatalogEditor } = getMod('ResourceCatalogEditor.jsx');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const sent = [];
+          const delCmd = commandStub({ phase: 'idle', busy: false, stale: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, clearRejection() {},
+            submit: async (...args) => { sent.push(args); } });
+          const delRead = { meta: { source: 'production' }, data: {
+            ref: ref(250), business_code: 'M-1', label: '车床', fields: { status: 'active' }, relationships: {}, issues: [],
+            write_context: { write_token: tok('d'), capabilities: { 'machine.delete': true }, blocked_reasons: [] },
+          } };
+          function DeleteHost() {
+            const basis = useWriteBasis(delCmd.ledger, delRead);
+            return R.createElement(ResourceForms, { kind: 'machine', action: 'delete', basis, readLatest: async () => delRead, command: delCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
+          }
+          const m = sb.mount(R.createElement(DeleteHost));
+          assert(!sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), 'Single resource delete has no acknowledgement checkbox');
+          const confirm = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认删除');
+          assert.equal(confirm.disabled, false, 'Single resource delete confirms with the danger button directly');
+          assert(confirm.className.includes('danger'));
+          assert.equal(dirtyCalls[dirtyCalls.length - 1], false, 'An opened delete window is not an unsaved draft');
+          sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
+          await sb.turns();
+          assert.equal(sent.length, 1);
+          sameJson([sent[0][1], sent[0][2], sent[0][4]], ['delete', ref(250), {}]);
+          m.unmount();
+          const catalog = sb.mount(R.createElement(ResourceCatalogEditor, { kind: 'machine_group', editor: { action: 'delete', draft: {} },
+            base: { business_code: 'G-1', label: '车床组', status: 'active', fields: { remark: '' } }, disabled: false, error: null, onChange() {}, onValidationError() {} }));
+          assert(sb.document.body.textContent.includes('确认删除该设备组'));
+          assert(!sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), 'Catalog delete has no acknowledgement checkbox');
+          catalog.unmount();
+        }
+
         console.log(JSON.stringify({ ok: true }));
         """
     )
     assert report["ok"] is True
-
 
 
 def test_v52_r3_closure_slice1_contracts():
@@ -2167,7 +2375,6 @@ def test_v52_r3_closure_slice1_contracts():
             'shared/network/transport.js': { requestKey: p => p + '-' + 'b'.repeat(48) },
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'ta-g', confirmLeave: async () => true },
-            'WorkbenchHandlerMemory.js': { read: () => ({ value: '王工', error: null }), write: () => ({ error: null }) },
             'RunAdoptionAPI.js': { input: d => d },
             'TrialAdoptionAPI.js': {
               source: s => s,
@@ -2189,7 +2396,6 @@ def test_v52_r3_closure_slice1_contracts():
           previewDef.res({ scenario_ref: scope.scenario_ref, write_context: { write_token: tok('w'), capabilities: { 'trial.adopt': true } }, validation: { can_adopt: true, issues: [] } });
           await p1; await sb.turns();
           sb.ctx.ReactDOM.flushSync(() => sess.change({ reason: '测试采用', declared_operator: '王工' }));
-          sb.ctx.ReactDOM.flushSync(() => sess.setConsent(true));
           await sb.turns();
           await sess.submit(); await sb.turns();
           assert.equal(sess.unconfirmed, true, 'MAJOR 1: TrialAdoptionState enters unconfirmed on timeout');
@@ -2223,8 +2429,9 @@ def test_v52_r3_closure_slice1_contracts():
               meta: { source: 'production' },
               data: {
                 entity_ref: bRef, preview_ref: tok('p'), source_code: 'B-310', original_quantity: 10,
-                child_code: 'B-310-1', quantity: 5, remaining_quantity: 5, materials: [],
-                write_context: { write_token: tok('s'), capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
+                child_code: 'B-310-1', quantity: 5, remaining_quantity: 5, child_tier: 'sub', has_materials: false, startable_quantity: null, maximum_quantity: 9,
+                as_of_date: '2026-10-10', materials: [], warnings: [], can_confirm: true,
+                write_context: { write_token: tok('s'), expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(), capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
               },
             }),
             command: async (_k, _a, _r, body) => {
@@ -2249,7 +2456,7 @@ def test_v52_r3_closure_slice1_contracts():
           const mS = sbS.mount(Rs.createElement(BatchSplitPanel, {
             refs: [bRef], day: '2026-10-12', disabled: false, onCommitted() {}, onActivityChange() {},
           }));
-          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '查看可做数量'));
+          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检可开工数量'));
           await sbS.turns();
           splitDetailDef.res({ meta: { source: 'production', snapshot_ref: tok('1') }, data: { ref: bRef, business_code: 'B-310', fields: { quantity: 10 }, write_context: { write_token: tok('1') } } });
           await sbS.turns();
@@ -2257,7 +2464,7 @@ def test_v52_r3_closure_slice1_contracts():
           await sbS.turns();
           assert.equal(liveSplitCmd.unconfirmed, true, 'MAJOR 1: BatchSplitPanel enters unconfirmed on timeout');
           // R3-OD18a + MAJOR 2: Trigger re-preview from inside the modal footer button; error renders inside modal!
-          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检可做数量'));
+          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检可开工数量'));
           await sbS.turns();
           assert.equal(liveSplitCmd.refreshing, true, 'MAJOR 1: BatchSplitPanel holds command.runRefresh');
           await liveSplitCmd.replay();
@@ -2326,7 +2533,7 @@ def test_v52_r3_closure_slice1_contracts():
           function BfCreateHost() {
             createBasis = useWriteBasis(bfCmd.ledger, listSource);
             const cmd = Object.assign(bfCmd, { phase: unconfirmed ? 'rejected' : 'idle', unconfirmed, error: unconfirmed ? new Error('超时') : null });
-            return R.createElement(BaseEditor, { creating: true, basis: createBasis, onReadFailure: createBasis.fail, subjectRetired: false, command: cmd, onClose() {}, onCommitted() {} });
+            return R.createElement(BaseEditor, { creating: true, basis: createBasis, onReadFailure: createBasis.fail, subjectRetired: false, command: cmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
           }
           const m = sb.mount(R.createElement(BfCreateHost));
           await sb.turns();
@@ -2377,7 +2584,7 @@ def test_v52_r3_closure_slice1_contracts():
         //    host operations_available=false does not block unconfirmed config replay, GET 503 preserves draft/replay,
         //    configUnconfirmed && changed allows both keep-draft refresh and discard (one guard confirmation each), and sameConfig avoids false 3-way merge.
         {
-          let cfgDef = null, cfgCalls = 0, cfgSaveKeys = [], saveShouldTimeout = true, latestCmd = null, prompts = 0;
+          let cfgDef = null, cfgCalls = 0, cfgSaveKeys = [], latestCmd = null, prompts = 0;
           let hostState = { state: 'ready', restart_required: false, operations_available: true, job_ref: null };
           const makeCfg = (retention, token) => ({
             data: {
@@ -2409,8 +2616,7 @@ def test_v52_r3_closure_slice1_contracts():
               },
               command: async (_action, _tok, _input, key) => {
                 cfgSaveKeys.push(key);
-                if (saveShouldTimeout) throw Object.assign(new Error('配置超时'), { code: 'timeout', confirmedUncommitted: false });
-                return { kind: 'config', command: { receipt_ref: tok('r'), result: 'committed' }, data: { config: makeCfg('12', tok('2')).data } };
+                throw Object.assign(new Error('配置超时'), { code: 'timeout', confirmedUncommitted: false });
               },
             },
             'SystemRestoreStatus.js': { labels: {}, hostLabels: { ready: '就绪' } },
@@ -2561,7 +2767,7 @@ def test_v52_r3_closure_slice1_contracts():
               }),
             },
             'ResourceControls.jsx': controlsStub(R),
-            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchFormat.js': { dateTime: String, number: String },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'cr-m4', confirmLeave: async () => true },
@@ -2583,7 +2789,7 @@ def test_v52_r3_closure_slice1_contracts():
           const crM4Frozen = Object.freeze({ requestKey: 'cr-m4' });
           let cmd = commandStub({ phase: 'idle', busy: false, revoked: false, unconfirmed: false, error: null, isUnconfirmed: () => Boolean(cmd.unconfirmed), frozen: () => (cmd.unconfirmed ? crM4Frozen : null), reset: () => true, abandon() { abandonCalls++; }, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => {} });
           const m = sb.mount(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose() {},
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
           await sb.turns();
@@ -2594,7 +2800,7 @@ def test_v52_r3_closure_slice1_contracts():
 
           // MINOR 4: confirmedUncommitted rejection (even with revoked=false, e.g. 422 field error) clears dead preview
           const m2 = sb.mount(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose() {},
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
           await sb.turns();
@@ -2603,7 +2809,7 @@ def test_v52_r3_closure_slice1_contracts():
           assert(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent.includes('确认全部')), 'Preview rendered before rejection');
           cmd = { ...cmd, phase: 'rejected', revoked: false, error: Object.assign(new Error('校验失败'), { confirmedUncommitted: true, status: 422, fields: [{ path: 'note', message: '过长' }] }) };
           m2.render(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose() {},
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: cmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           await sb.turns();
           assert(!sb.document.find(n => n.tagName === 'BUTTON' && n.textContent.includes('确认全部')), 'MINOR 4: confirmedUncommitted clears dead preview');
@@ -2614,7 +2820,7 @@ def test_v52_r3_closure_slice1_contracts():
           const crM3Frozen = Object.freeze({ requestKey: 'cr-m3' });
           let unconfCmd = commandStub({ phase: 'idle', busy: false, revoked: false, unconfirmed: false, error: null, isUnconfirmed: () => Boolean(unconfCmd.unconfirmed), frozen: () => (unconfCmd.unconfirmed ? crM3Frozen : null), reset: () => true, abandon() { abandonCalls++; unconfCmd = { ...unconfCmd, unconfirmed: false }; }, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => {} });
           const m3 = sb.mount(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: unconfCmd, onClose() {},
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: unconfCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
           await sb.turns();
@@ -2622,7 +2828,7 @@ def test_v52_r3_closure_slice1_contracts():
           await sb.turns();
           unconfCmd = { ...unconfCmd, phase: 'rejected', unconfirmed: true, error: Object.assign(new Error('请求超时，提交结果未知。'), { code: 'timeout', confirmedUncommitted: false }) };
           m3.render(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: unconfCmd, onClose() {},
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: unconfCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预览'));
           await sb.turns();
@@ -2632,7 +2838,7 @@ def test_v52_r3_closure_slice1_contracts():
           assert.equal(abandonCalls, 1, 'MINOR 3: successful re-preview abandons old unconfirmed key');
           unconfCmd = { ...unconfCmd, phase: 'rejected', unconfirmed: true, error: Object.assign(new Error('请求超时，提交结果未知。'), { code: 'timeout', confirmedUncommitted: false }) };
           m3.render(R.createElement(CalendarRangeDialog, {
-            month: { year: 2026, month: 10 }, defaultPeriods: [], command: unconfCmd, onClose() {},
+            month: { year: 2026, month: 10 }, defaultPeriods: [], command: unconfCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           }));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '返回修改范围'));
           await sb.turns();
@@ -2676,12 +2882,12 @@ def test_v52_r3_closure_slice1_contracts():
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'os-m3', confirmLeave: async () => true },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'shared/session/query.js', 'OutsourcingContract.js', 'OutsourcingSession.js', 'OutsourcingControls.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'shared/session/query.js', 'OutsourcingContract.js', 'OutsourcingControls.jsx']);
           const { Editor } = getMod('OutsourcingControls.jsx');
           let replayed = 0;
           const osFrozen = Object.freeze({ requestKey: 'outsourcing-' + 'd'.repeat(48) });
           const cmd = { busy: false, unconfirmed: true, isUnconfirmed: () => true, frozen: () => osFrozen, saved: null, error: new Error('超时'), rejection: null, clearRejection() {}, abandon() {}, runRefresh: fn => fn(), replay: () => { replayed++; } };
-          const m = sb.mount(R.createElement(Editor, { item: null, command: { ...cmd, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null }, onClose() {}, onFinish() {}, onOpen() {} }));
+          const m = sb.mount(R.createElement(Editor, { item: null, command: { ...cmd, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null }, memory: { open: () => '' }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onOpen() {} }));
           await sb.turns();
           sb.change(sb.document.find(n => n.tagName === 'INPUT' && n.value === 'merged'), 'merged', true);
           sb.change(sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '选择工序 OP-10'), '', true);
@@ -2710,7 +2916,7 @@ def test_v52_r3_closure_slice1_contracts():
           await sb.turns();
           assert.equal(osPreviewCalls, 0, 'MINOR 3: not_external/missing blocks sending new preview');
           // When picker errors while unconfirmed=true, new preview is disabled and replay remains enabled!
-          m.render(R.createElement(Editor, { item: null, command: cmd, onClose() {}, onFinish() {}, onOpen() {} }));
+          m.render(R.createElement(Editor, { item: null, command: cmd, memory: { open: () => '' }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onOpen() {} }));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新可登记工序'));
           await sb.turns();
           targetDef.rej(new Error('网络错误'));
@@ -2735,9 +2941,10 @@ def test_v52_r3_closure_slice1_contracts():
           const mkPreflight = (inRef, secs) => ({
             input_ref: inRef,
             normalized_input: { batch_refs: [ref(401)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+            selected_batch_refs: [ref(401)], chassis_batch_refs: [], effective_batch_refs: [ref(401)],
             effective_config: { hold_window_source: 'default', hold_window: null },
             run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
-            included_batches: [{ batch_ref: ref(401), batch_id: 'B-401' }], excluded_batches: [], counts: { selected_tasks: 3 }, warnings: [],
+            included_batches: [{ batch_ref: ref(401), batch_id: 'B-401' }], excluded_batches: [], counts: { selected_tasks: 3 }, blockers: [], warnings: [],
           });
           const mkRunPrev = inRef => ({
             input_ref: inRef,
@@ -2749,18 +2956,18 @@ def test_v52_r3_closure_slice1_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(RR), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunPresentation.js': { stage: String, elapsed: () => '0s' },
             'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(RR).ErrorBox },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-m2', confirmLeave: async () => { confirmLeaveCalls++; return true; }, clearOwner() {} },
+            'PreflightControls.jsx': { Reasons: () => null },
             'RunJobAPI.js': {
               terminal: () => false,
               preview: async inRef => mkRunPrev(inRef),
               accept: async () => { acceptCalls++; throw Object.assign(new Error('提交超时'), { code: 'timeout', confirmedUncommitted: false }); },
             },
           };
-          const getModR = sbR.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
+          const getModR = sbR.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getModR('RunJobPanel.jsx');
           const mR = sbR.mount(RR.createElement(RunJobPanel, {
             preflight: mkPreflight(tok('1'), 10),
@@ -2768,6 +2975,8 @@ def test_v52_r3_closure_slice1_contracts():
             onRecheck: (body) => new Promise((res, rej) => { recheckDef = { res, rej, body }; }),
             onNavigate() {},
           }));
+          await sbR.turns();
+          sbR.click(sbR.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sbR.turns();
           sbR.click(sbR.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产'));
           await sbR.turns();
@@ -2796,7 +3005,7 @@ def test_v52_r3_closure_slice1_contracts():
             'WorkbenchGuards.js': { useDirtyGuard: () => 'cal-m6', confirmLeave: async () => true },
             'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
             'WorkbenchTerms.js': { outcomes: { stale: '已过期', done: x => x } },
-            'CalibrationAdoptionAPI.js': { binding: () => ({}), input: d => d, preview: async () => ({}), adopt: async () => ({}) },
+            'CalibrationAdoptionAPI.js': { binding: () => ({}), preview: async () => ({}), adopt: async () => ({}) },
           };
           const getModC = sbC.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'CalibrationAdoptionState.js', 'CalibrationAdoptionControls.jsx']);
           const { useSession: useCalSession } = getModC('CalibrationAdoptionState.js');
@@ -2805,8 +3014,8 @@ def test_v52_r3_closure_slice1_contracts():
           const calDetail = { suggestion: { template_operation_ref: ref(410), template_snapshot: tok('a'), part_no: 'P1', sequence: 10, operation_label: '车', template_revision: 1, old_unit_hours: 1, suggested_unit_hours: 1.2, sample_count: 3, excluded_count: 0 }, samples: [] };
           function CalHost() {
             calSess = useCalSession({
-              selected: ref(410), detail: calDetail, loading: false, detailError: null, stale: false,
-              onStageRefresh: async () => { throw new Error('模板列表读取失败'); }, onCommitted() {},
+              selected: ref(410), detail: calDetail, loading: false, stale: false,
+              onStageRefresh: async () => { throw new Error('模板列表读取失败'); },
             });
             return RC.createElement(CalDialog, { session: calSess, detail: calDetail, loading: false, stale: false });
           }
@@ -2843,9 +3052,10 @@ def test_r5_closure_shard1_frontend_contracts():
           const mkPreflight = (inRef, secs, tasks) => ({
             input_ref: inRef,
             normalized_input: { batch_refs: [ref(501)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+            selected_batch_refs: [ref(501)], chassis_batch_refs: [], effective_batch_refs: [ref(501)],
             effective_config: { hold_window_source: 'default', hold_window: null },
             run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
-            included_batches: [{ batch_ref: ref(501), batch_id: 'B-501' }], excluded_batches: [], counts: { selected_tasks: tasks }, warnings: [],
+            included_batches: [{ batch_ref: ref(501), batch_id: 'B-501' }], excluded_batches: [], counts: { selected_tasks: tasks }, blockers: [], warnings: [],
           });
           let rjKeySeq = 0;
           sb.ctx.__wbStubs = {
@@ -2853,11 +3063,11 @@ def test_r5_closure_shard1_frontend_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunPresentation.js': { stage: String, elapsed: () => '0s' },
             'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-r5', confirmLeave: async () => { confirmLeaveCalls++; return true; }, clearOwner() {} },
+            'PreflightControls.jsx': { Reasons: () => null },
             'RunJobAPI.js': {
               terminal: () => false,
               preview: async inRef => {
@@ -2870,7 +3080,7 @@ def test_r5_closure_shard1_frontend_contracts():
               },
             },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m = sb.mount(R.createElement(RunJobPanel, {
             preflight: mkPreflight(tok('1'), 17, 3),
@@ -2878,6 +3088,8 @@ def test_r5_closure_shard1_frontend_contracts():
             onRecheck: body => new Promise((res, rej) => { recheckDef = { res, rej, body }; }),
             onNavigate() {},
           }));
+          await sb.turns();
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns();
           // Submit -> timeout -> enters unconfirmed with input_ref=tok('1'), 3 tasks, 17s custom budget
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产'));
@@ -3097,10 +3309,10 @@ def test_r5_closure_shard1_frontend_contracts():
           m2.unmount();
         }
 
-        // 5. MIN4: ResourceWorkspace cross-category save waits for current view list reload and reports error if it fails.
+        // 5. MIN4: ResourceWorkspace cross-category save waits for current view list reload (together with the capacity-chain counts) and reports error if it fails.
         {
           const mRef = ref(530), oRef = ref(531);
-          let failMachineReload = false, machineReads = 0, lastFormProps = null, lastDetailProps = null;
+          let failMachineReload = false, machineReads = 0, summaryReloads = 0, lastFormProps = null, lastDetailProps = null;
           const sb = createSandbox({});
           const R = sb.ctx.React;
           const mkTableStub = () => {
@@ -3118,7 +3330,6 @@ def test_r5_closure_shard1_frontend_contracts():
               statuses: { machine: [['active', '启用']], operator: [['active', '启用']] },
               own: (o, k) => Object.prototype.hasOwnProperty.call(o, k),
               blocked: () => '',
-              resultRef: (res, fallback) => res && res.data && res.data.entity_ref || fallback,
               fieldErrors: () => [],
               stale: () => false,
             },
@@ -3135,7 +3346,7 @@ def test_r5_closure_shard1_frontend_contracts():
                 detail: async (kind, id) => ({ meta: { snapshot_ref: tok('d') }, data: { ref: id, kind, fields: {}, write_context: { write_token: tok('w') } } }),
                 command: async (_k, _a, id) => ({ result: 'committed', receipt_ref: tok('r'), data: { entity_ref: id } }),
               }),
-              useCounts: () => ({ summary: { reload() {} } }),
+              useCounts: () => ({ summary: { reloadAndWait: async () => { summaryReloads++; } } }),
             },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Issues: () => null }),
             'ResourceForms.jsx': FormsStub,
@@ -3167,8 +3378,9 @@ def test_r5_closure_shard1_frontend_contracts():
           await lastFormProps.command.submit('operator', 'update', oRef, { write_token: tok('w') }, { label: '新名字' });
           await sb.turns();
           assert.equal(machineReads, 2, 'MIN4: cross-category save awaited current machine list reload');
-          assert.equal(lastFormProps.refreshState.done, undefined, 'MIN4: failed current list reload must NOT report done=true');
-          assert(lastFormProps.refreshState.error && lastFormProps.refreshState.error.message.includes('当前设备列表刷新超时'), 'MIN4: exposes current list reload error');
+          assert.equal(summaryReloads, 1, 'MIN4: the same write-after-read also rereads the capacity-chain counts');
+          assert.equal(lastFormProps.settlement.done, false, 'MIN4: failed current list reload must NOT settle the save');
+          assert(lastFormProps.settlement.error && lastFormProps.settlement.error.message.includes('当前设备列表刷新超时'), 'MIN4: exposes current list reload error');
           m.unmount();
         }
 
@@ -3211,7 +3423,6 @@ def test_r5_closure_shard1_frontend_contracts():
             'WorkbenchPageContext.jsx': { useSnapshot: (v, ok) => { if (ok) lastSnapshot = v; } },
             'WorkbenchCaption.jsx': { useCaption() {} },
             'WorkbenchReferences.jsx': { WorkbenchReference: () => null, WorkbenchError: () => null },
-            'OutsourcingWorkspace.jsx': () => null,
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchGuards.js': { confirmLeave: async () => true },
             'WorkbenchTerms.js': { delivery_coverage: String },
@@ -3270,6 +3481,7 @@ def test_r6_closure_shard1_frontend_contracts():
             data: {
               input_ref: inRef,
               normalized_input: { ...baseInput, time_budget_seconds: secs },
+              selected_batch_refs: [batchRef], chassis_batch_refs: [], effective_batch_refs: [batchRef],
               effective_config: { hold_window_source: 'default', hold_window: null },
               run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
               included_batches: [{ batch_ref: batchRef, batch_id: 'B-601' }],
@@ -3288,7 +3500,6 @@ def test_r6_closure_shard1_frontend_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunPresentation.js': { stage: String, elapsed: () => '0s', step: () => 'ready' },
             'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox, WorkbenchReference: () => null },
@@ -3300,7 +3511,7 @@ def test_r6_closure_shard1_frontend_contracts():
               admitDraft: v => ({ input: { ...baseInput, ...v }, bounds: { min: '2026-10-12T00:00:00', max: '2026-10-16T00:00:00' }, error: null, holdProblem: '' }),
             },
             'PreflightAPI.js': {
-              preferences: async () => ({ data: { input: baseInput } }),
+              preferences: async () => ({ data: { input: baseInput, chassis_batch_refs: [] } }),
               savePreferences: async v => v,
               replayPreferences: async () => baseInput,
               preflight: async inp => {
@@ -3327,13 +3538,16 @@ def test_r6_closure_shard1_frontend_contracts():
               accept: async () => ({ ok: true, result: 'accepted', run_ref: ref(602), receipt_ref: tok('r'), replayed: false }),
             },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'RunJobControls.jsx', 'RunJobPanel.jsx', 'PreflightWorkspace.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx', 'PreflightWorkspace.jsx']);
           const { PreflightWorkspace } = getMod('PreflightWorkspace.jsx');
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m = sb.mount(R.createElement(PreflightWorkspace, {
             initialContext: {}, onNavigate() {},
             renderRunPanel: (data, opts) => R.createElement(RunJobPanel, { preflight: data, preflightOwner: opts.confirmationOwner, onRecheck: opts.onRecheck, onNavigate() {} }),
           }));
+          await sb.turns(4);
+          assert.deepEqual(previewRefs, [], '进页只跑只读预检，不自动调 /runs/preview');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns(4);
           assert.deepEqual(previewRefs, [tok('1')], 'R5-MAJ1: initial 17s preflight opens confirmation via /runs/preview');
           // Switch budget to 30s -> preflight succeeds with tok('2'), /runs/preview fails 500
@@ -3367,6 +3581,71 @@ def test_r6_closure_shard1_frontend_contracts():
           m.unmount();
         }
 
+        // 1b. A5: Confirmation derives currentPage = Math.min(page, pages) so shrinking effective_batch_refs
+        //     from 21 to 20 after budget recheck on page 2 automatically renders 1..20 instead of an empty list.
+        {
+          const allRefs = Array.from({ length: 21 }, (_, idx) => ref(700 + idx));
+          const allBatches = allRefs.map((batch_ref, idx) => ({ batch_ref, batch_id: 'B-' + String(idx + 1).padStart(2, '0') }));
+          const mkPreflight = (inRef, secs, count) => {
+            const refs = allRefs.slice(0, count);
+            return {
+              input_ref: inRef,
+              normalized_input: { batch_refs: refs, start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+              selected_batch_refs: refs, chassis_batch_refs: [], effective_batch_refs: refs,
+              effective_config: { hold_window_source: 'default', hold_window: null },
+              run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
+              included_batches: allBatches.slice(0, count), excluded_batches: [], counts: { selected_tasks: count }, blockers: [], warnings: [],
+            };
+          };
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          let rjKeySeq = 0;
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey: p => p + '-' + (++rjKeySeq).toString(16).padStart(48, '0') },
+            'resource-contract.js': { fieldErrors: () => [], stale: () => false },
+            'ResourceControls.jsx': Object.assign(controlsStub(R), {
+              Pager: ({ page, pages, label, onPage }) => R.createElement('div', { 'data-confirm-pager': `${page}/${pages}` },
+                R.createElement('button', { type: 'button', onClick: () => onPage(Math.min(pages, page + 1)) }, label + '下一页'),
+              ),
+            }),
+            'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
+            'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
+            'WorkbenchFormat.js': { date: String, dateTime: String },
+            'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-a5', confirmLeave: async () => true, clearOwner() {} },
+            'PreflightControls.jsx': { Reasons: () => null },
+            'RunJobAPI.js': {
+              terminal: () => false,
+              preview: async inRef => ({ input_ref: inRef, write_context: { write_token: tok('w'), capabilities: { 'scheduling.run': true }, blocked_reasons: [] }, warnings: [] }),
+              accept: async () => ({ ok: true, result: 'accepted', run_ref: ref(799), receipt_ref: tok('r'), replayed: false }),
+            },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
+          const { RunJobPanel } = getMod('RunJobPanel.jsx');
+          const m = sb.mount(R.createElement(RunJobPanel, {
+            preflight: mkPreflight(tok('1'), 10, 21),
+            preflightOwner: null,
+            onRecheck: async () => ({ data: mkPreflight(tok('2'), 30, 20), commit: () => true }),
+            onNavigate() {},
+          }));
+          await sb.turns(2);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
+          await sb.turns(2);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '批次下一页'));
+          await sb.turns(2);
+          let ol = sb.document.find(n => n.tagName === 'OL' && n.className === 'rj-confirm-batches');
+          assert(ol && ol.attributes.start === '21' && ol.childNodes.length === 1 && ol.childNodes[0].textContent === 'B-21',
+            'A5: page 2 initially renders 21st batch');
+          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间'), '30');
+          await sb.turns(4);
+          ol = sb.document.find(n => n.tagName === 'OL' && n.className === 'rj-confirm-batches');
+          assert(ol && ol.attributes.start === '1' && ol.childNodes.length === 20,
+            'A5: after recheck shrinks effective_batch_refs to 20, Confirmation renders page 1 (start=1, 20 items) without empty list');
+          assert.equal(ol.childNodes[0].textContent, 'B-01');
+          assert.equal(ol.childNodes[19].textContent, 'B-20');
+          m.unmount();
+        }
+
         // 2. R5-MIN01: RunJobControls Budget Enter + immediate blur while confirmLeave is pending
         //    must NOT fire duplicate commit / confirmLeave / drop intentSeq.
         {
@@ -3376,16 +3655,16 @@ def test_r6_closure_shard1_frontend_contracts():
           const mkPreflight = (inRef, secs) => ({
             input_ref: inRef,
             normalized_input: { batch_refs: [ref(610)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+            selected_batch_refs: [ref(610)], chassis_batch_refs: [], effective_batch_refs: [ref(610)],
             effective_config: { hold_window_source: 'default', hold_window: null },
             run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
-            included_batches: [{ batch_ref: ref(610), batch_id: 'B-610' }], excluded_batches: [], counts: { selected_tasks: 2 }, warnings: [],
+            included_batches: [{ batch_ref: ref(610), batch_id: 'B-610' }], excluded_batches: [], counts: { selected_tasks: 2 }, blockers: [], warnings: [],
           });
           sb.ctx.__wbStubs = {
             'shared/network/transport.js': { requestKey: p => p + '-' + '2'.repeat(48) },
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunPresentation.js': { stage: String, elapsed: () => '0s' },
             'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox },
@@ -3394,19 +3673,22 @@ def test_r6_closure_shard1_frontend_contracts():
               confirmLeave: () => new Promise(res => { confirmLeaveCalls++; resolveConfirm = res; }),
               clearOwner() {},
             },
+            'PreflightControls.jsx': { Reasons: () => null },
             'RunJobAPI.js': {
               terminal: () => false,
               preview: async inRef => ({ input_ref: inRef, write_context: { write_token: tok('w'), capabilities: { 'scheduling.run': true }, blocked_reasons: [] }, warnings: [] }),
               accept: async () => { throw Object.assign(new Error('提交超时'), { code: 'timeout', confirmedUncommitted: false }); },
             },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m = sb.mount(R.createElement(RunJobPanel, {
             preflight: mkPreflight(tok('1'), 17), preflightOwner: null,
             onRecheck: async body => { recheckCalls++; return { data: mkPreflight(tok('2'), body.time_budget_seconds), commit: () => true }; },
             onNavigate() {},
           }));
+          await sb.turns();
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns();
           // Enter unconfirmed state
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产'));
@@ -3429,8 +3711,8 @@ def test_r6_closure_shard1_frontend_contracts():
           m.unmount();
         }
 
-        // 3. R5-MIN02: RunAdoptionAction, TrialAdoptionState & CalibrationAdoptionState keep consent=true
-        //    when re-inspect fails while unconfirmed, and clear consent atomically when re-inspect succeeds.
+        // 3. R5-MIN02: RunAdoptionAction, TrialAdoptionState & CalibrationAdoptionState keep the unconfirmed adoption
+        //    when re-inspect fails, and abandon it only when re-inspect succeeds (no consent step any more).
         {
           // (a) RunAdoptionAction
           let previewFail = true, adoptFail = true, confirmCalls = 0;
@@ -3445,17 +3727,14 @@ def test_r6_closure_shard1_frontend_contracts():
           sbA.ctx.__wbStubs = {
             'shared/network/transport.js': { requestKey: p => p + '-' + '3'.repeat(48) },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'ra-min02', confirmLeave: async () => { confirmCalls++; return true; }, clearOwner() {} },
-            'WorkbenchHandlerMemory.js': { read: () => ({ value: '李工' }), write() {}, useHint: () => '' },
             'RunAdoptionAPI.js': {
-              input: d => ({ confirm: true, reason: d.reason, declared_operator: d.declared_operator }),
               preview: async () => { if (previewFail) throw new Error('重检网络超时'); return mkRunPrev('b'); },
               adopt: async () => { if (adoptFail) throw Object.assign(new Error('采用超时'), { code: 'timeout', confirmedUncommitted: false }); return { data: { plan_ref: ref(622) } }; },
             },
             'RunAdoptionControls.jsx': {
               Button: controlsStub(RA).Button,
-              Dialog: ({ consent, onConsent, onChange, onPreview, onConfirm, unconfirmed }) => RA.createElement('div', { 'data-consent': String(consent), 'data-unconfirmed': String(unconfirmed) },
+              Dialog: ({ onChange, onPreview, onConfirm, unconfirmed }) => RA.createElement('div', { 'data-unconfirmed': String(unconfirmed) },
                 RA.createElement('button', { onClick: () => onChange({ reason: '确认采用', declared_operator: '李工' }) }, '填草稿'),
-                RA.createElement('button', { onClick: () => onConsent(true) }, '勾选同意'),
                 RA.createElement('button', { onClick: onPreview }, '重新预检'),
                 RA.createElement('button', { onClick: onConfirm }, '确认采用'),
               ),
@@ -3475,25 +3754,21 @@ def test_r6_closure_shard1_frontend_contracts():
           sbA.click(sbA.document.find(n => n.tagName === 'BUTTON' && n.textContent === '采用前核对'));
           await sbA.turns();
           sbA.click(sbA.document.find(n => n.textContent === '填草稿'));
-          sbA.click(sbA.document.find(n => n.textContent === '勾选同意'));
           sbA.click(sbA.document.find(n => n.textContent === '确认采用'));
           await sbA.turns();
-          const boxA = () => sbA.document.find(n => n.attributes && 'data-consent' in n.attributes);
+          const boxA = () => sbA.document.find(n => n.attributes && 'data-unconfirmed' in n.attributes);
           assert.equal(boxA().attributes['data-unconfirmed'], 'true');
-          assert.equal(boxA().attributes['data-consent'], 'true');
-          // Re-inspect while unconfirmed -> preview fails -> consent MUST remain true!
+          // Re-inspect while unconfirmed -> preview fails -> the unconfirmed adoption MUST remain!
           previewFail = true;
           sbA.click(sbA.document.find(n => n.textContent === '重新预检'));
           await sbA.turns();
           assert.equal(confirmCalls, 1);
           assert.equal(boxA().attributes['data-unconfirmed'], 'true', 'R5-MIN02(Run): failed re-inspect keeps unconfirmed');
-          assert.equal(boxA().attributes['data-consent'], 'true', 'R5-MIN02(Run): failed re-inspect does NOT prematurely clear consent');
-          // Re-inspect succeeds -> consent clears atomically with abandon()!
+          // Re-inspect succeeds -> abandon()!
           previewFail = false;
           sbA.click(sbA.document.find(n => n.textContent === '重新预检'));
           await sbA.turns();
-          assert.equal(boxA().attributes['data-unconfirmed'], 'false');
-          assert.equal(boxA().attributes['data-consent'], 'false', 'R5-MIN02(Run): successful re-inspect clears consent atomically');
+          assert.equal(boxA().attributes['data-unconfirmed'], 'false', 'R5-MIN02(Run): successful re-inspect abandons unconfirmed');
           mA.unmount();
 
           // (b) TrialAdoptionState
@@ -3503,8 +3778,6 @@ def test_r6_closure_shard1_frontend_contracts():
           sbT.ctx.__wbStubs = {
             'shared/network/transport.js': { requestKey: p => p + '-' + '4'.repeat(48) },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'ta-min02', confirmLeave: async () => true, clearOwner() {} },
-            'WorkbenchHandlerMemory.js': { read: () => ({ value: '李工' }), write() {}, useHint: () => '' },
-            'RunAdoptionAPI.js': { input: d => ({ confirm: true, reason: d.reason, declared_operator: d.declared_operator }) },
             'TrialAdoptionAPI.js': {
               source: d => d,
               sameScenario: () => true,
@@ -3520,19 +3793,14 @@ def test_r6_closure_shard1_frontend_contracts():
           await trialSess.inspect(); await sbT.turns();
           sbT.ctx.ReactDOM.flushSync(() => trialSess.change({ reason: '采用试算', declared_operator: '李工' }));
           await sbT.turns();
-          sbT.ctx.ReactDOM.flushSync(() => trialSess.setConsent(true));
-          await sbT.turns();
           await trialSess.submit(); await sbT.turns();
           assert.equal(trialSess.unconfirmed, true);
-          assert.equal(trialSess.consent, true);
           trialPreviewFail = true;
           await trialSess.inspect(); await sbT.turns();
           assert.equal(trialSess.unconfirmed, true, 'R5-MIN02(Trial): failed re-inspect keeps unconfirmed');
-          assert.equal(trialSess.consent, true, 'R5-MIN02(Trial): failed re-inspect keeps consent=true');
           trialPreviewFail = false;
           await trialSess.inspect(); await sbT.turns();
-          assert.equal(trialSess.unconfirmed, false);
-          assert.equal(trialSess.consent, false, 'R5-MIN02(Trial): successful re-inspect clears consent atomically');
+          assert.equal(trialSess.unconfirmed, false, 'R5-MIN02(Trial): successful re-inspect abandons unconfirmed');
           mT.unmount();
 
           // (c) CalibrationAdoptionState
@@ -3545,7 +3813,6 @@ def test_r6_closure_shard1_frontend_contracts():
             'WorkbenchGuards.js': { useDirtyGuard: () => 'ca-min02', confirmLeave: async () => true, clearOwner() {} },
             'CalibrationAdoptionAPI.js': {
               binding: () => ({ id: 'b1' }),
-              input: d => d,
               preview: async () => { if (calPreviewFail) throw new Error('定额重检失败'); return { suggestion: calDetail.suggestion, validation: { can_adopt: true }, write_context: { write_token: tok('c'), capabilities: { 'calibration.adopt': true } } }; },
               adopt: async () => { throw Object.assign(new Error('定额采用超时'), { code: 'timeout', confirmedUncommitted: false }); },
             },
@@ -3554,8 +3821,8 @@ def test_r6_closure_shard1_frontend_contracts():
           const { useSession: useCalSession } = getModC('CalibrationAdoptionState.js');
           function CalHost() {
             calSess = useCalSession({
-              selected: ref(627), detail: calDetail, loading: false, detailError: null, stale: false,
-              onStageRefresh: async () => ({ commit: () => true }), onCommitted() {},
+              selected: ref(627), detail: calDetail, loading: false, stale: false,
+              onStageRefresh: async () => ({ inScope: true, commit: () => true }),
             });
             return null;
           }
@@ -3564,19 +3831,14 @@ def test_r6_closure_shard1_frontend_contracts():
           sbC.ctx.ReactDOM.flushSync(() => calSess.change({ reason: '定额校准', declared_operator: '李工' }));
           await sbC.turns();
           await calSess.inspect(); await sbC.turns();
-          sbC.ctx.ReactDOM.flushSync(() => calSess.setConsent(true));
-          await sbC.turns();
           await calSess.submit(); await sbC.turns();
           assert.equal(calSess.unconfirmed, true);
-          assert.equal(calSess.consent, true);
           calPreviewFail = true;
           await calSess.inspect(); await sbC.turns();
           assert.equal(calSess.unconfirmed, true, 'R5-MIN02(Cal): failed re-inspect keeps unconfirmed');
-          assert.equal(calSess.consent, true, 'R5-MIN02(Cal): failed re-inspect keeps consent=true');
           calPreviewFail = false;
           await calSess.inspect(); await sbC.turns();
-          assert.equal(calSess.unconfirmed, false);
-          assert.equal(calSess.consent, false, 'R5-MIN02(Cal): successful re-inspect clears consent atomically');
+          assert.equal(calSess.unconfirmed, false, 'R5-MIN02(Cal): successful re-inspect abandons unconfirmed');
           mC.unmount();
         }
 
@@ -3611,11 +3873,12 @@ def test_r6_closure_shard1_frontend_contracts():
             item_ref: itemRef, subject: '超期风险', risk: {},
             handling: { status: 'new', owner: '张三', deadline: '2026-10-20', action: '加急', remark: '说明', completed_at: '', completion_evidence: '', evidence_reference_text: '' },
             allowed_transitions: ['new', 'following'],
+            transition_rules: { reopen: null, transitions: { new: { backward: false, required_fields: [] }, following: { backward: false, required_fields: ['owner', 'deadline', 'action'] } } },
             write_context: { write_token: tok('a'), capabilities: { transition: true, reopen: false } },
           } } };
           const outCmd = { busy: false, saved: null, error: null, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, ledger: WB.createBasisLedger(), clearRejection() {}, abandon() {}, runRefresh: fn => fn(), replay: async () => {}, submit: async () => {} };
           const OutHost = () => R.createElement(DashboardHandling, {
-            basis: WB.useWriteBasis(outCmd.ledger, outRead), scope: { category: 'all' }, command: outCmd, onClose() { closed++; }, onFinish() {},
+            basis: WB.useWriteBasis(outCmd.ledger, outRead), scope: { category: 'all' }, command: outCmd, onClose() { closed++; }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
           });
           const m = sb.mount(R.createElement(OutHost));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新最新条目'));
@@ -3636,7 +3899,7 @@ def test_r6_closure_shard1_frontend_contracts():
         {
           const officialBatch = ref(640), candBatch = ref(641), candBatch2 = ref(646);
           const runRef1 = ref(642), candRef1 = ref(643), runRef2 = ref(647), candRef2 = ref(648), itemRef = ref(645);
-          const listCalls = [], histCalls = [], compareCalls = [];
+          const listCalls = [], histCalls = [], compareCalls = [], snapshots = [];
           const mkMetricSummary = () => ({
             state: 'available', overdue_count: 0, total_tardiness_hours: 0, known_overdue_count: 0,
             known_tardiness_hours: 0, unknown_due_count: 0, changeovers: { value: 1, reason: null },
@@ -3725,10 +3988,9 @@ def test_r6_closure_shard1_frontend_contracts():
             },
             'DashboardPanels.jsx': { Overview: () => null, Rail: () => null, CategoryState: () => null, Gaps: () => null, Filters: () => null, List: () => null, Pager: () => null, Detail: () => null, Candidates: () => null, NavigationConfirmation: () => null },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { EmptyState: () => null, Issues: () => null }),
-            'WorkbenchPageContext.jsx': { useSnapshot() {} },
+            'WorkbenchPageContext.jsx': { useSnapshot: (value, ready) => { if (ready) snapshots.push(JSON.parse(JSON.stringify(value))); } },
             'WorkbenchCaption.jsx': { useCaption() {} },
             'WorkbenchReferences.jsx': { WorkbenchReference: () => null, WorkbenchError: () => null },
-            'OutsourcingWorkspace.jsx': () => null,
             'WorkbenchFormat.js': { dateTime: String, compactDateTime: String, compactRange: (a, b) => a + '~' + b, number: v => String(v), percent: v => String(v) },
             'WorkbenchDatePickerModel.js': { factoryTime: String },
             'WorkbenchGuards.js': { confirmLeave: async () => true },
@@ -3922,6 +4184,35 @@ def test_r6_closure_shard1_frontend_contracts():
           assert(!sb.document.body.textContent.includes('批次不存在于目标排产'),
             'R6-MAJ3(delivery): no 404 error when switching to run without officialBatch');
           m3.unmount();
+
+          // 比较批次只有值班台一个来源：方案对比里选批次 A → 切到影响分析改选批次 B（不回方案对比）→ 按此刻的页面快照恢复（F5）→
+          //   打开方案对比请求的是 B，旧的 A 不复活。
+          compareCalls.length = 0; snapshots.length = 0;
+          const m4 = sb.mount(R.createElement(WorkbenchDashboardWorkspace, {
+            initialContext: { scope: { category: 'delivery', status: 'open', page: 1 }, tab: 'compare', analysis_batch_ref: officialBatch,
+              comparison: { run_ref: runRef1, candidate_ref: candRef1 } },
+            onNavigate() {},
+          }));
+          await sb.turns(6);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === 'B-CAND-1'));
+          await sb.turns(5);
+          assert.deepEqual(compareCalls.at(-1), { run_ref: runRef1, candidate_ref: candRef1, batch_ref: candBatch }, '方案对比里选中批次 A');
+          assert.equal(snapshots.at(-1).comparison.batch_ref, candBatch, '页面快照记下方案对比的批次 A');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes.id === 'dy-tab-analysis'));
+          await sb.turns(3);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '分析选中交期批次'));
+          await sb.turns(3);
+          const restored = snapshots.at(-1);
+          assert.deepEqual([restored.tab, restored.comparison.batch_ref], ['analysis', officialBatch], '影响分析改选批次 B 后，快照里的比较批次已是 B，不是旧的 A');
+          m4.unmount();
+          compareCalls.length = 0;
+          const m5 = sb.mount(R.createElement(WorkbenchDashboardWorkspace, { initialContext: restored, onNavigate() {} }));
+          await sb.turns(6);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes.id === 'dy-tab-compare'));
+          await sb.turns(6);
+          assert.deepEqual(compareCalls.at(-1), { run_ref: runRef1, candidate_ref: candRef1, batch_ref: officialBatch }, '恢复后打开方案对比请求批次 B');
+          assert(compareCalls.every(call => call.batch_ref !== candBatch), '恢复后从不请求旧批次 A');
+          m5.unmount();
         }
 
         // 6. R5-MIN05 + R6-MIN02: PlanGanttModel frozen baseline labels (incl. baseline-only filtered lane & supplier) + PlanDetailsUI frozen supplier
@@ -3949,7 +4240,7 @@ def test_r6_closure_shard1_frontend_contracts():
           };
           const liveExtTask = {
             task_ref: ref(662), plan_ref: ref(664), operation_ref: op3, batch_ref: b1, batch_id: 'B1', sequence: 30, piece_id: null,
-            process_label: '外协电镀', machine_ref: null, operator_ref: null, supplier_ref: sup1, source: 'external',
+            process_label: '外协电镀', machine_ref: null, operator_ref: null, supplier_ref: sup1, supplier_label: '电镀厂-新名', source: 'external',
             quantity: 10, batch_quantity: 10, quantity_reason: null, quantity_basis: 'run_admission',
             start: '2026-10-12T10:00:00', end: '2026-10-12T12:00:00', occupied_segments: [],
           };
@@ -3961,7 +4252,7 @@ def test_r6_closure_shard1_frontend_contracts():
           };
           const beforeTaskOnly = {
             task_ref: ref(658), operation_ref: op2, batch_ref: b1, batch_id: 'B1', sequence: 20, piece_id: null,
-            process_label: '磨削', machine_ref: mOld, operator_ref: o1, source: 'internal',
+            process_label: '磨削', machine_ref: mOld, operator_ref: o1, machine_label: '已删除旧磨床', operator_label: '张三-旧名', source: 'internal',
             start: '2026-10-12T09:00:00', end: '2026-10-12T10:00:00',
             occupied_segments: [],
           };
@@ -4006,10 +4297,10 @@ def test_r6_closure_shard1_frontend_contracts():
           const b1Item = baseline.before.find(item => item.task.operation_ref === op1);
           assert(b1Item.search.includes('车床-旧名') && b1Item.search.includes('张三-旧名'), 'R5-MIN05: baseline searchText uses frozen names');
           assert(!b1Item.search.includes('车床-新名'), 'R5-MIN05: baseline searchText does not leak renamed live name');
-          assert.equal(M.barLabel({ task: beforeTask1, baseline: true, seg: beforeTask1.occupied_segments[0] }, 'machine', prepared.baselineLabels), '车床-旧名');
-          assert.equal(M.barLabel({ task: liveTask, baseline: false, seg: liveTask.occupied_segments[0] }, 'machine', prepared.labels), '车床-新名');
-          assert(M.taskTitle(beforeTask1, 0, prepared.baselineLabels, false, true).includes('车床-旧名'), 'R5-MIN05: baseline taskTitle uses frozen name');
-          assert(M.taskTitle(liveTask, 0, prepared.labels, false, false).includes('车床-新名'), 'R5-MIN05: live taskTitle uses live name');
+          assert.equal(M.barLabel({ task: beforeTask1, baseline: true, seg: beforeTask1.occupied_segments[0] }, 'machine'), '车床-旧名');
+          assert.equal(M.barLabel({ task: liveTask, baseline: false, seg: liveTask.occupied_segments[0] }, 'machine'), '车床-新名');
+          assert(M.taskTitle(beforeTask1, 0, false).includes('车床-旧名'), 'R5-MIN05: baseline taskTitle uses frozen name');
+          assert(M.taskTitle(liveTask, 0, false).includes('车床-新名'), 'R5-MIN05: live taskTitle uses its segment frozen name');
           const grouped = M.groupPrepared(prepared, 'machine');
           const bg = M.groupBaseline(prepared, 'machine');
           const mOldGroup = bg.groups.get(mOld);
@@ -4020,7 +4311,7 @@ def test_r6_closure_shard1_frontend_contracts():
           const m1BaselineOnlyRow = filteredLayout.rows.find(r => r.id === m1);
           assert(m1BaselineOnlyRow && m1BaselineOnlyRow.before === true && m1BaselineOnlyRow.label === '车床-旧名',
             'R6-MIN02: filtered baseline-only lane uses frozen baseline group label instead of renamed live label');
-          // R6-MIN02: TaskDetail viewing selected.before shows frozen supplier label (电镀厂-旧名), while current shows live (电镀厂-新名)
+          // R6-MIN02: TaskDetail shows each row's own frozen supplier label (plan task DTO supplier_label): baseline row 电镀厂-旧名, current row 电镀厂-新名
           const graphStub = { graph: { state: 'unavailable' } };
           const sliceStub = { loading: false, error: null, request() {} };
           const mBefore = sb.mount(R.createElement(TaskDetail, {
@@ -4035,8 +4326,8 @@ def test_r6_closure_shard1_frontend_contracts():
             onSelect() {}, onRelated() {}, renderTrial: () => null, scope: {}, query: '', disabled: false,
             baselineSlice: sliceStub, graphSlice: sliceStub,
           }));
-          assert(sb.document.body.textContent.includes('电镀厂-新名'),
-            'R6-MIN02: TaskDetail displays live supplier label when viewing current task');
+          assert(sb.document.body.textContent.includes('电镀厂-新名') && !sb.document.body.textContent.includes('电镀厂-旧名'),
+            'R6-MIN02: TaskDetail displays the current row\'s own frozen supplier label when viewing current task');
           mBefore.unmount();
         }
 
@@ -4147,9 +4438,9 @@ def test_r6_closure_shard1_frontend_contracts():
           const R = sb.ctx.React;
           sb.ctx.__wbStubs = {
             'OutsourcingContract.js': {
-              labels: { sent: '发出时间', planned: '计划回厂', returned: '实际回厂', in_transit: '外协在途', returned_state: '已回厂' },
+              labels: { sent: '发出时间', planned: '计划回厂', confirmedState: '状态', returned_quantity: '已回件数', last_arrival_at: '最近到货', returned: '全部回厂' },
               states: { in_transit: '外协在途', returned: '已回厂' },
-              fields: ['sent', 'planned', 'returned', 'confirmedState'],
+              fields: ['sent', 'planned', 'confirmedState', 'returned_quantity', 'last_arrival_at', 'returned'],
               read: async (_kind, _q, _id, _sig, checkRefs) => {
                 readCount++;
                 if (readCount === 1) {
@@ -4166,8 +4457,8 @@ def test_r6_closure_shard1_frontend_contracts():
                 };
               },
               preview: async () => ({}),
+              input: () => ({}), memberConflict: () => '', arriving: () => false, choosesState: () => false, corrected: () => false, whole: () => 0, addCalendarDays: () => '',
             },
-            'OutsourcingSession.js': { input: () => ({}), memberConflict: () => '' },
             'ResourceControls.jsx': Object.assign(controlsStub(R), {
               Field: ({ label, children }) => R.createElement('label', null, label, children),
               focusFirstInvalid() {}, EmptyState: () => null, Pager: () => null,
@@ -4181,7 +4472,7 @@ def test_r6_closure_shard1_frontend_contracts():
           const m = sb.mount(R.createElement(Editor, {
             item: null,
             command: { busy: false, saved: null, error: null, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, rejection: null, clearRejection() {}, abandon() {}, runRefresh: fn => fn(), replay: async () => {}, submit: async () => {} },
-            onClose() {}, onFinish() {}, onOpen() {},
+            memory: { open: () => '' }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onOpen() {},
           }));
           await sb.turns(3);
           const radio = sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '选择工序 OP-670');
@@ -4214,13 +4505,12 @@ def test_r6_closure_shard1_frontend_contracts():
               usePage: rows => ({ rows, page: { number: 1, size: 20 }, pages: 1, total: rows.length, setNumber() {} }),
               Pager: () => null, advancedDetail: () => false,
             },
-            'ProcessRouteDraft.js': { fromEntity: () => [], serialize: () => '', parse: () => [] },
             'ResourceControls.jsx': controlsStub(RP),
             'WorkbenchGuards.js': { confirmLeave: async () => true },
             'WorkbenchTerms.js': { refresh_latest: '刷新最新资料', accept_latest: '采用最新资料' },
             'ResourceForms.jsx': { Feedback: () => null },
           };
-          const getModP = sbP.load(['shared/contract/kit.js', 'shared/session/query.js', 'shared/session/write-basis.js', 'ProcessRouteEntry.jsx']);
+          const getModP = sbP.load(['shared/contract/kit.js', 'shared/session/query.js', 'shared/session/write-basis.js', 'ProcessRouteDraft.js', 'ProcessRouteEntry.jsx']);
           const ProcessRouteEntry = getModP('ProcessRouteEntry.jsx').default;
           const { useWriteBasis } = getModP('shared/session/write-basis.js');
           const od51Part = {
@@ -4231,7 +4521,7 @@ def test_r6_closure_shard1_frontend_contracts():
           const mP = sbP.mount(RP.createElement(RouteHost, {
             command: commandStub({ phase: 'idle', busy: false, stale: false, error: null, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, clearRejection() {}, abandon() {}, runRefresh: fn => fn(), reset: () => true, replay: async () => {}, submit: async () => {} }),
             guardOwner: 'pr-od51', onClose() {}, onDirty() {}, onReloadPart: async () => null,
-            reloadingPart: false, refreshState: {}, onRefresh() {}, active: true, disabled: false, subjectRetired: false,
+            reloadingPart: false, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, active: true, disabled: false, subjectRetired: false,
           }));
           await sbP.turns();
           assert.equal(opTypeReads, 0, 'R5-OD51: ProcessRouteEntry skips op_type query in text mode');
@@ -4256,8 +4546,8 @@ def test_r6_closure_shard1_frontend_contracts():
           assert.equal(RunPres.stage({ state: 'running' }), '正在共同优化方案');
           assert.equal(RunPres.stage({ state: 'complete' }), '排产已结束');
           const FileC = getModM('ProcessFileContract.js').default;
-          const confirmBody = FileC.confirmInput({ preview_ref: tok('f'), affected_groups: [], zero_review_required: false }, []);
-          assert.deepEqual(JSON.parse(JSON.stringify(confirmBody)), { preview_ref: tok('f'), discard_group_refs: [], confirm_zero_unit_hours: false }, 'R5-OD49: ProcessFileContract.confirmInput takes 2 args without unreachable zero param');
+          const confirmBody = FileC.confirmInput({ preview_ref: tok('f'), affected_groups: [] }, []);
+          assert.deepEqual(JSON.parse(JSON.stringify(confirmBody)), { preview_ref: tok('f'), discard_group_refs: [] }, 'R5-OD49: ProcessFileContract.confirmInput takes 2 args without unreachable zero param');
 
           // R6-OD-30: BatchContract.admitDraft + BatchForms.BaseEditor single-pass parse across edit, submit & error render
           {
@@ -4287,7 +4577,7 @@ def test_r6_closure_shard1_frontend_contracts():
             const KitB = getModB('shared/contract/kit.js');
             const { BaseEditor } = getModB('BatchForms.jsx');
             const { useWriteBasis } = getModB('shared/session/write-basis.js');
-            const EditorHost = ({ source, ...props }) => RB.createElement(BaseEditor, { ...props, basis: useWriteBasis(props.command.ledger, source) });
+            const EditorHost = ({ source, ...props }) => RB.createElement(BaseEditor, { settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, ...props, basis: useWriteBasis(props.command.ledger, source) });
             const createSource = { meta: { source: 'production' }, data: { create_context: { write_token: tok('c'), capabilities: { 'batch.create': true }, blocked_reasons: [] } } };
             const origParseDec = KitB.parseDecimalText, origIsDate = KitB.isDate;
             const decCounts = new Map(), dateCounts = new Map(), nonStringDecInputs = [];
@@ -4299,23 +4589,24 @@ def test_r6_closure_shard1_frontend_contracts():
               reset: () => true, abandon() {}, runRefresh: fn => fn(), clearRejection() {}, replay: async () => {},
               submit: async (_ns, action, targetRef, _ctx, payload) => { submittedPayloads.push({ action, targetRef, payload }); },
             });
-            // Create mode: edit quantity='10' & due_date='2026-10-20', leave business_code & part_ref empty -> submit fails & passes exact non-duplicated fieldErrors
+            // Create mode: edit quantity='10' & due_date='2026-10-20', leave business_code, plan_code & part_ref empty -> submit fails & passes exact non-duplicated fieldErrors
+            // （新增表单的输入顺序：批次号、计划号、数量、交期……）
             const mCreate = sbB.mount(RB.createElement(EditorHost, {
               creating: true, source: createSource,
               command: cmdB, onClose() {}, onCommitted() {},
             }));
             await sbB.turns();
             const createInputs = sbB.document.findAll(n => n.tagName === 'INPUT');
-            sbB.change(createInputs[1], '10');
+            sbB.change(createInputs[2], '10');
             decCounts.clear(); dateCounts.clear();
-            sbB.change(createInputs[2], '2026-10-20');
+            sbB.change(createInputs[3], '2026-10-20');
             assert.equal(decCounts.get('10'), 1, 'R6-OD-30: final create draft memoizes quantity parse once');
             assert.equal(dateCounts.get('2026-10-20'), 1, 'R6-OD-30: final create draft memoizes due_date parse once');
             sbB.submitForm(sbB.document.find(n => n.tagName === 'FORM'));
             await sbB.turns();
             assert(sbB.document.body.textContent.includes('请核对标红的项。'), 'R6-OD-30: invalid create submit displays validation alert');
             sameJson(lastFieldErrors, [
-              { path: 'business_code', message: '请填写批次号。' },
+              { path: 'business_code', message: '请填写批次号，或填写计划号由系统按“计划号-图号”生成批次号。' },
               { path: 'part_ref', message: '请选择图号。' },
             ], 'R7-OD-20c: local fieldErrors contains each admitted error once without duplicate concatenation');
             assert.equal(decCounts.get('10'), 1, 'R6-OD-30: create submit + error render reuses memoized parse (0 extra parses)');
@@ -4335,7 +4626,7 @@ def test_r6_closure_shard1_frontend_contracts():
 
             // Update mode: edit quantity='12' & due_date='2026-10-25' -> valid submit sends normalized patch with 1 parse each on final draft and 0 parseDecimalText on backend numeric base
             const existingBatch = {
-              ref: batchRef, business_code: 'B-702', label: '主轴批', display_ready_status: 'yes',
+              ref: batchRef, business_code: 'B-702', plan_code: null, label: '主轴批', display_ready_status: 'yes',
               fields: { quantity: 5, due_date: '2026-10-15', priority: 'normal', ready_status: 'yes', ready_date: null, remark: null },
               relationships: { part_no: 'P-701', material_requirement_count: 0 },
               write_context: { write_token: tok('u'), capabilities: { 'batch.update': true }, blocked_reasons: [] },
@@ -4345,11 +4636,11 @@ def test_r6_closure_shard1_frontend_contracts():
               command: cmdB, onClose() {}, onCommitted() {},
             }));
             assert.equal(nonStringDecInputs.length, 0, 'R7-OD-20b: original.fields.quantity is compared directly as number without parseDecimalText');
-            // BaseFields in update mode: [0]=business_code(readOnly), [1]=part(readOnly), [2]=quantity, [3]=due_date
+            // BaseFields in update mode: [0]=business_code(readOnly), [1]=plan_code(readOnly), [2]=part(readOnly), [3]=quantity, [4]=due_date
             const editableInputs = sbB.document.findAll(n => n.tagName === 'INPUT');
-            sbB.change(editableInputs[2], '12');
+            sbB.change(editableInputs[3], '12');
             decCounts.clear(); dateCounts.clear();
-            sbB.change(editableInputs[3], '2026-10-25');
+            sbB.change(editableInputs[4], '2026-10-25');
             assert.equal(nonStringDecInputs.length, 0, 'R7-OD-20b: update edits never send numeric baseline into parseDecimalText');
             assert.equal(decCounts.get('12'), 1, 'R6-OD-30: final update draft parses quantity once across admitDraft + dirty check');
             assert.equal(dateCounts.get('2026-10-25'), 1, 'R6-OD-30: final update draft parses due_date once');
@@ -4453,10 +4744,11 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           const mkPref = (inRef, secs, tasks) => ({
             input_ref: inRef,
             normalized_input: { ...base17, time_budget_seconds: secs },
+            selected_batch_refs: [ref(801)], chassis_batch_refs: [], effective_batch_refs: [ref(801)],
             effective_config: { hold_window_source: 'default', hold_window: null },
             run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
             included_batches: [{ batch_ref: ref(801), batch_id: 'B-801' }], excluded_batches: [],
-            counts: { selected_tasks: tasks }, warnings: [],
+            counts: { selected_tasks: tasks }, blockers: [], warnings: [],
           });
           const sb = createSandbox({});
           const R = sb.ctx.React;
@@ -4465,11 +4757,11 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunPresentation.js': { stage: String, elapsed: () => '0s', step: () => 'ready' },
             'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox, WorkbenchReference: () => null },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-b4', confirmLeave: async () => true, clearOwner() {} },
+            'PreflightControls.jsx': { Reasons: () => null },
             'RunJobAPI.js': {
               terminal: () => false,
               preview: async inRef => {
@@ -4484,7 +4776,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
               },
             },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m1 = sb.mount(R.createElement(RunJobPanel, {
             preflight: mkPref(tok('1'), 17, 3), preflightOwner: null,
@@ -4565,7 +4857,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
               }),
             },
             'ResourceControls.jsx': controlsStub(R),
-            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchGuards.js': {
@@ -4586,18 +4878,18 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             abandon() { if (activeFrozen === e2Frozen) e2Abandoned++; activeFrozen = null; },
             runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => {},
           });
-          const m = sb.mount(R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: makeCmd(), onClose() {} }));
+          const m = sb.mount(R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: makeCmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
           await sb.turns();
           assert.equal(signals[0], undefined, 'B4: CalendarRangeDialog does NOT pass AbortSignal to /range/preview');
           activeFrozen = e1Frozen;
-          m.render(R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: makeCmd(), onClose() {} }));
+          m.render(R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: makeCmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预览'));
           await sb.turns();
           assert.equal(previewCalls, 2);
           // Switch active unconfirmed intent to E2 before E1 re-preview resolves
           activeFrozen = e2Frozen;
-          m.render(R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: makeCmd(), onClose() {} }));
+          m.render(R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: makeCmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           resolveLatePreview(mkRangePrev(tok('9')));
           await sb.turns();
           sameJson(released, [tok('9')], 'B4: superseded E1 re-preview immediately releases late lease via onStale');
@@ -4637,7 +4929,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
               }),
             },
             'ResourceControls.jsx': controlsStub(RM4),
-            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'cr-m4', confirmLeave: async () => true },
@@ -4652,7 +4944,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             reset: () => !m4Frozen, abandon() { m4Frozen = null; },
             runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => { m4Replayed++; },
           });
-          const mM4 = sbM4.mount(RM4.createElement(CRD, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: mkM4Cmd(), onClose() {} }));
+          const mM4 = sbM4.mount(RM4.createElement(CRD, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: mkM4Cmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           // (i) 首次预览就遇名额已满（503）：不发布预览、不留租约，错误可见；名额空出后再预览得到 P1，仍不带 replace_preview_ref。
           sbM4.submitForm(sbM4.document.find(n => n.tagName === 'FORM'));
           await sbM4.turns();
@@ -4678,7 +4970,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           assert.equal(rangeBodies[3].replace_preview_ref, undefined, 'M4: cleared leaseRef omits replace_preview_ref on next preview');
           // (iii) unknown error while unconfirmed clears leaseRef while keeping confirmation & replay
           m4Frozen = Object.freeze({ requestKey: 'M4-U' });
-          mM4.render(RM4.createElement(CRD, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: mkM4Cmd(), onClose() {} }));
+          mM4.render(RM4.createElement(CRD, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: mkM4Cmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           nextRangeOutcome = () => Promise.reject(Object.assign(new Error('未决态重预检超时'), { code: 'timeout', confirmedUncommitted: false }));
           sbM4.click(sbM4.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预览'));
           await sbM4.turns();
@@ -4692,7 +4984,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           sbM4.click(sbM4.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预览'));
           await sbM4.turns();
           assert.equal(rangeBodies[5].replace_preview_ref, undefined, 'M4: unconfirmed unknown error cleared leaseRef');
-          mM4.render(RM4.createElement(CRD, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: mkM4Cmd(), onClose() {} }));
+          mM4.render(RM4.createElement(CRD, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: mkM4Cmd(), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           // (iv) live back() release failure withdraws view, surfaces error, and retains leaseRef for next replace_preview_ref
           releaseShouldFail = true;
           sbM4.click(sbM4.document.find(n => n.tagName === 'BUTTON' && n.textContent === '返回修改范围'));
@@ -4778,7 +5070,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'FieldAPI.js': {
               initial: ctx => ({ plan_ref: planRef, state: 'all', page: 1, size: 20, ...ctx }),
-              readView: async sc => {
+              list: async sc => {
                 const rows = [
                   ...(t1InScope ? [mkTaskRow(t1, 'B-1')] : []),
                   ...(t2InScope ? [mkTaskRow(t2, 'B-2')] : []),
@@ -4912,7 +5204,8 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           assert.equal(pgClosed, 1);
           mPG.unmount();
 
-          // (d) CalibrationAdoption 404 entity_not_found -> recoverable inactive/out_of_scope (locks inputs/inspect/submit, keeps 刷新所选模板 & 关闭 enabled, distinguishes step-1 list 404 vs step-2 templateNotFound 404, recovers on stageRefresh)
+          // (d) CalibrationAdoption 404 entity_not_found -> recoverable inactive/out_of_scope (locks inputs/inspect/submit, keeps 刷新所选模板 & 关闭 enabled,
+          //     a failed list read (404) is only an error, the host answering inScope=false marks out_of_scope, recovers on an in-scope stageRefresh)
           const sbC = createSandbox({});
           const RC = sbC.ctx.React;
           let failPreview404 = true, stageRefreshMode = 'ok';
@@ -4936,16 +5229,18 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           const { useSession: useCalSess } = getModC('CalibrationAdoptionState.js');
           const { Dialog: CalDlg } = getModC('CalibrationAdoptionControls.jsx');
           let calSess = null;
-          const calDet = { suggestion: { template_operation_ref: ref(830), template_snapshot: tok('s'), part_no: 'P-830', sequence: 10, operation_label: '磨', template_revision: 1, old_unit_hours: 1, suggested_unit_hours: 0.8, sample_count: 3, excluded_count: 0 }, samples: [] };
+          const calDet0 = { suggestion: { template_operation_ref: ref(830), template_snapshot: tok('s'), part_no: 'P-830', sequence: 10, operation_label: '磨', template_revision: 1, old_unit_hours: 1, suggested_unit_hours: 0.8, sample_count: 3, excluded_count: 0 }, samples: [] };
+          // 同真实宿主（CalibrationWorkspace.stageRefresh）：仍在筛选里时 commit 落到页面，换上同票读到的新详情对象；
+          // 离开筛选且还没有确收的回执时不落页面，详情原样不动。
           function CalHost() {
+            const [calDet, setCalDet] = RC.useState(calDet0);
             calSess = useCalSess({
-              selected: ref(830), detail: calDet, loading: false, detailError: null, stale: false,
+              selected: ref(830), detail: calDet, loading: false, stale: false,
               onStageRefresh: async () => {
                 if (stageRefreshMode === 'list404') throw Object.assign(new Error('统计范围不存在'), { status: 404, code: 'entity_not_found' });
-                if (stageRefreshMode === 'detail404') throw Object.assign(new Error('模板已移除'), { status: 404, code: 'entity_not_found', templateNotFound: true });
-                return { commit: () => true };
+                if (stageRefreshMode === 'outOfScope') return { inScope: false, commit: () => assert.fail('还没有确收的回执：离开筛选不落页面') };
+                return { inScope: true, commit: () => { setCalDet({ ...calDet0 }); return true; } };
               },
-              onCommitted() {},
             });
             return calSess.open ? RC.createElement(CalDlg, { session: calSess, detail: calDet, loading: false, stale: false }) : null;
           }
@@ -4965,18 +5260,27 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           await sbC.turns(3);
           assert.equal(calSess.inactive, false, 'B4: successful 刷新所选模板 recovers CalibrationAdoption from inactive');
           assert.equal(sbC.document.find(n => n.tagName === 'TEXTAREA' && n.attributes['aria-label'] === '采用原因').disabled, false);
-          // Step-1 list 404 (without templateNotFound) does NOT mark inactive: parent detail stays intact, error is shown, and 检查是否可采用 stays enabled!
+          // A failed list read (404) does NOT mark inactive: parent detail stays intact, error is shown, and 检查是否可采用 stays enabled!
           stageRefreshMode = 'list404';
           sbC.click(sbC.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新所选模板'));
           await sbC.turns(3);
-          assert.equal(calSess.inactive, false, 'M3: step-1 list 404 without templateNotFound does not mark template out_of_scope');
-          assert(sbC.document.body.textContent.includes('统计范围不存在'), 'M3: step-1 list 404 error is displayed inside modal');
-          assert.equal(sbC.document.find(n => n.tagName === 'BUTTON' && n.textContent === '检查是否可采用').disabled, false, 'M3: step-1 list 404 preserves parent detail and keeps inspect enabled');
-          // Step-2 detail 404 (with templateNotFound: true) marks inactive
-          stageRefreshMode = 'detail404';
+          assert.equal(calSess.inactive, false, 'M3: a list 404 does not mark template out_of_scope');
+          assert(sbC.document.body.textContent.includes('统计范围不存在'), 'M3: the list 404 error is displayed inside modal');
+          assert.equal(sbC.document.find(n => n.tagName === 'BUTTON' && n.textContent === '检查是否可采用').disabled, false, 'M3: a list 404 preserves parent detail and keeps inspect enabled');
+          // The host answering inScope=false (template left the filter) marks inactive without landing the page, and shows no error.
+          stageRefreshMode = 'outOfScope';
           sbC.click(sbC.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新所选模板'));
           await sbC.turns(3);
-          assert.equal(calSess.inactive, true, 'M3: step-2 templateNotFound 404 marks CalibrationAdoption inactive');
+          assert.equal(calSess.inactive, true, 'M3: inScope=false marks CalibrationAdoption inactive');
+          assert.equal(calSess.error, null, 'M3: leaving the filter is not reported as an error');
+          // 离开筛选后关窗：开窗资格随之失效，重开不会弹出一扇不能预检的窗。
+          assert.equal(calSess.openReason, '所选模板已不在当前筛选结果里，请刷新列表后重新选择。', '离开筛选：开窗资格给出原因');
+          sbC.click(sbC.document.find(n => n.tagName === 'BUTTON' && n.textContent === '关闭'));
+          await sbC.turns(3);
+          assert.equal(calSess.open, false, '离开筛选后可以直接关窗');
+          sbC.ctx.ReactDOM.flushSync(() => calSess.openDialog());
+          await sbC.turns(3);
+          assert.equal(calSess.open, false, '离开筛选后 openDialog 不开窗');
           mC.unmount();
         }
 
@@ -4989,7 +5293,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
               importPreview: async () => ({
                 data: {
                   preview_ref: tok('p'), can_confirm: true, count: 1,
-                  rows: [], deleted: [], warnings: [],
+                  rows: [], deleted: [], warnings: [], expires_at: '2020-01-01T00:00:00Z',
                   write_context: { write_token: tok('w'), expires_at: '2020-01-01T00:00:00Z', capabilities: { 'batch.import_confirm': true }, blocked_reasons: [] },
                 },
               }),
@@ -5002,20 +5306,29 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             'WorkbenchTerms.js': { download_started: String, operation_sources: {}, execution_states: {}, batch_priorities: {}, ready_statuses: {}, batch_statuses: {} },
             'WorkbenchControls.jsx': { Pager: () => null },
           };
-          const getModE = sbE.load(['shared/contract/kit.js', 'shared/ui/file-input.js', 'BatchContract.js', 'BatchControls.jsx', 'BatchForms.jsx', 'BatchFiles.jsx']);
+          const getModE = sbE.load(['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchContract.js', 'BatchControls.jsx', 'BatchForms.jsx', 'BatchFiles.jsx']);
           const { Preview: BatchPreview } = getModE('BatchForms.jsx');
           const BatchFiles = getModE('BatchFiles.jsx').default;
           const idleCmd = commandStub({ phase: 'idle', busy: false, refreshing: false, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, reset: () => true, abandon() {}, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {}, replay: async () => {} });
+          const deleteRow = (n, code) => ({ entity_ref: ref(n), before: { business_code: code, relationships: { part_no: 'P1', material_requirement_count: 0 }, fields: {}, operations: [] }, after: null });
           const expiredDeletePrev = {
             operation: 'batch.bulk_confirm', action: 'delete', preview_ref: tok('d'),
-            rows: [{ entity_ref: ref(840), before: { business_code: 'B-DEL', relationships: { part_no: 'P1', material_requirement_count: 0 }, fields: {}, operations: [] }, after: null }],
-            warnings: [], write_context: { write_token: tok('w'), expires_at: '2020-01-01T00:00:00Z', capabilities: { 'batch.bulk_confirm': true }, blocked_reasons: [] },
+            rows: [deleteRow(840, 'B-DEL'), deleteRow(841, 'B-DEL2')],
+            warnings: [], can_confirm: true, expires_at: '2020-01-01T00:00:00Z',
+            write_context: { write_token: tok('w'), expires_at: '2020-01-01T00:00:00Z', capabilities: { 'batch.bulk_confirm': true }, blocked_reasons: [] },
           };
-          const mDel = sbE.mount(RE.createElement(BatchPreview, { preview: expiredDeletePrev, confirmable: true, command: idleCmd, onClose() {}, onCommitted() {} }));
+          // 单条删除只留危险色的「确认删除」，没有重复勾选；一次删多个批次仍要先勾选核对。
+          const singleDeletePrev = { ...expiredDeletePrev, rows: [deleteRow(840, 'B-DEL')], expires_at: '2999-01-01T00:00:00Z', write_context: { ...expiredDeletePrev.write_context, expires_at: '2999-01-01T00:00:00Z' } };
+          const mSingle = sbE.mount(RE.createElement(BatchPreview, { action: 'bulk_confirm', preview: singleDeletePrev, confirmable: true, loading: false, error: null, command: idleCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
+          assert(!sbE.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), 'B4: single batch delete has no acknowledgement checkbox');
+          assert(sbE.document.find(n => n.attributes['data-modal'] === '确认删除批次 B-DEL'), 'B4: single batch delete names the batch in the title');
+          assert.equal(sbE.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认删除').disabled, false, 'B4: single batch delete confirms with the danger button directly');
+          mSingle.unmount();
+          const mDel = sbE.mount(RE.createElement(BatchPreview, { action: 'bulk_confirm', preview: expiredDeletePrev, confirmable: true, loading: false, error: null, command: idleCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           assert.equal(sbE.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox').disabled, true, 'B4: expired BatchForms.Preview disables acknowledged checkbox');
           assert.equal(sbE.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认删除').disabled, true, 'B4: expired BatchForms.Preview disables confirm delete button');
           const unconfCmd = { ...idleCmd, phase: 'rejected', unconfirmed: true, isUnconfirmed: () => true, frozen: () => ({ requestKey: 'del-u' }) };
-          mDel.render(RE.createElement(BatchPreview, { preview: expiredDeletePrev, confirmable: true, command: unconfCmd, onClose() {}, onCommitted() {} }));
+          mDel.render(RE.createElement(BatchPreview, { action: 'bulk_confirm', preview: expiredDeletePrev, confirmable: true, loading: false, error: null, command: unconfCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           assert.equal(sbE.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认删除').disabled, false, 'B4: unconfirmed BatchForms.Preview keeps replay enabled despite expired write_context');
           mDel.unmount();
 
@@ -5052,14 +5365,14 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
               ref: pRef, business_code: 'P-901', label: '主轴',
               fields: { route_raw: '10: 车削', route_parsed: 'yes', remark: '' },
               relationships: { batch_count: 0, operation_count: 1 },
-              issues: [], external_groups: [],
+              issues: [], external_groups: [], supplier_candidates: {},
               operations: [{
                 ref: op1, sequence: 10, label: '车削', status: 'active', source: 'internal',
-                op_type_ref: ot1, op_type_label: '车削', supplier_ref: null, supplier_label: null,
+                op_type_ref: ot1, op_type_label: '车削', op_type_category: 'internal', supplier_ref: null, supplier_label: null,
                 external_group_ref: null, external_days_source: null,
                 setup_hours: 1, unit_hours: 2, external_days: null,
                 confirmation: { source: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00Z' }, hours: { state: 'unconfirmed', confirmed_at: null } },
-                issues: [],
+                issues: [], pending: null,
               }],
               workflow: {
                 stage: 'source', ready: false,
@@ -5119,12 +5432,12 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           await sb.turns(2);
           assert.equal(cmdSubmits.length, 0, 'R2-M1: native/direct save trigger issues 0 commands while the detail basis loadFailed');
           detailShouldFail = false;
+          // 工时草稿没改过：刷新读到的资料零冲突，直接接纳为新基线（不出「采用最新资料」核对），同时解除读取失败锁。
           sb.click(panelOf('hours').find(n => n.tagName === 'BUTTON' && n.textContent === '刷新最新资料'));
           await sb.turns(3);
-          sb.click(panelOf('hours').find(n => n.tagName === 'BUTTON' && n.textContent === '采用最新资料'));
-          await sb.turns(2);
+          assert(!panelOf('hours').find(n => n.tagName === 'BUTTON' && n.textContent === '采用最新资料'), 'R2-M1: an unchanged draft adopts the refresh without a review');
           const unlockedSaveBtn = panelOf('hours').find(n => n.tagName === 'BUTTON' && n.textContent === '保存工时');
-          assert.equal(unlockedSaveBtn.disabled, false, 'R2-M1: successful refresh + accept clears the detail basis loadFailed and unlocks save');
+          assert.equal(unlockedSaveBtn.disabled, false, 'R2-M1: successful refresh clears the detail basis loadFailed and unlocks save');
           sb.click(unlockedSaveBtn);
           await sb.turns(3);
           assert.equal(cmdSubmits.length, 1);
@@ -5167,7 +5480,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
               }),
             },
             'ResourceControls.jsx': controlsStub(RG),
-            'CalendarFields.jsx': { Fields: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            'CalendarFields.jsx': { Fields: () => null, Policy: () => null, fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchFormat.js': { number: String, dateTime: String },
             'WorkbenchTerms.js': { outcomes: { stale: '数据已过期' }, personal_calendar: '个人日历', data_as_of: String, refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', op_type_categories: {}, merge_modes: {} },
@@ -5182,8 +5495,8 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           ]);
           const { ResourceCalendar } = getModG('ResourceCalendar.jsx');
           const mG = sbG.mount(RG.createElement(ResourceCalendar, {
-            admittedContext: { month: '2026-10' }, onCommitted() {}, onOpenFile() {},
-            summaryState: { loading: false, error: null, result: null, reload() {} },
+            admittedContext: { month: '2026-10' }, onOpenFile() {},
+            summaryState: { loading: false, error: null, result: null, reloadAndWait: async () => {} },
           }));
           await sbG.turns(3);
           sbG.click(sbG.document.find(n => n.attributes && n.attributes['data-calendar-date'] === '2026-10-10'));
@@ -5259,7 +5572,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             liveOpCmd = useOpCmd(opApi);
             return RO.createElement(OperatorCalendarPanel, {
               entity: { ref: opRef, business_code: 'OP-910' }, command: liveOpCmd,
-              onClose() {}, refreshState: {}, onRefresh() {}, Feedback: () => null,
+              onClose() {}, reloadList: async () => {}, Feedback: () => null,
             });
           }
           const mO = sbO.mount(RO.createElement(OpCalHost));
@@ -5349,24 +5662,30 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           mD.unmount();
         }
 
-        // ④ CalibrationWorkspace: closing detail while list read is in flight settles listState.loading=false on both 200 and 500
+        // ④ CalibrationWorkspace: closing detail while list read is in flight settles listState.loading=false on both 200 and 500;
+        //    the list read asks the backend about the selected template (check_suggestion_ref) and a template that left the filter
+        //    is deselected together with the new list, without any detail read.
         {
           const tplRef = ref(930);
-          let pendingList = null, listCalls = 0, detailCalls = 0;
+          let pendingList = null, listCalls = 0, detailCalls = 0, inScopeNow = true;
+          const checks = [], snapshots = [];
           const mkCalList = (ver, total) => ({
             meta: { snapshot_ref: tok(String(ver)), as_of: '2026-10-12T08:00:00' },
             data: {
               summary: { total, over_20_percent: 0, suggested: 1, insufficient_data: 0 },
               source_constraints: [],
-              items: [{
+              items: inScopeNow ? [{
                 suggestion_ref: tplRef, template_operation_ref: tplRef,
                 part_no: 'P-930', part_name: '齿轮', sequence: 10, operation_label: '车削', source: 'internal',
                 old_unit_hours: 1, suggested_unit_hours: 0.8, sample_count: 5,
                 deviation_percent: -20, over_20_percent: false, status: 'suggested',
-              }],
+              }] : [],
               page: { number: 1, size: 20, total, pages: 1 },
             },
           });
+          // 后端只在带了核对编号时回答 checked_suggestion。
+          const withCheck = (list, checkRef) => checkRef === null ? list
+            : { ...list, data: { ...list.data, checked_suggestion: { suggestion_ref: checkRef, in_scope: inScopeNow && checkRef === tplRef } } };
           const sbCW = createSandbox({});
           const RCW = sbCW.ctx.React;
           const cwCtrl = controlsStub(RCW);
@@ -5376,10 +5695,11 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
               sorts: { part_no: '图号' },
               facetScope: s => s,
               exportReason: () => '',
-              readView: () => {
+              readView: (_value, _signal, checkRef) => {
                 listCalls++;
-                if (pendingList) return pendingList;
-                return Promise.resolve(mkCalList(1, 5));
+                checks.push(checkRef);
+                if (pendingList) return pendingList.then(list => withCheck(list, checkRef));
+                return Promise.resolve(withCheck(mkCalList(1, 5), checkRef));
               },
               detail: async () => {
                 detailCalls++;
@@ -5388,7 +5708,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             },
             'ResourceControls.jsx': cwCtrl,
             'ResourceTableHeader.jsx': () => null,
-            'WorkbenchPageContext.jsx': { useSnapshot() {} },
+            'WorkbenchPageContext.jsx': { useSnapshot(value, ready) { snapshots.push({ value, ready }); } },
             'WorkbenchCaption.jsx': { useCaption() {} },
             'WorkbenchTerms.js': { data_as_of: String, outcomes: { stale: '已过期' }, operation_sources: { internal: '自制', external: '外协' } },
             'WorkbenchFormat.js': { dateTime: String, number: String, hours: String, percent: String },
@@ -5438,7 +5758,36 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           assert.equal(sbCW.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新校准数据').disabled, false);
           assert(sbCW.document.body.textContent.includes('校准列表500'), 'R2-M3: list 500 error surfaced');
           assert(!sbCW.document.body.textContent.includes('当前筛选没有记录'), 'R3-m06: list 500 does not render fake empty-filter state');
+          sameJson(checks, [tplRef, tplRef, tplRef], '首屏与每次刷新都带上发起读取时的所选模板请后端核对');
+
+          // Case C: no selection -> the list read asks nothing; selected template still in the filter -> its detail is read with the list's ticket;
+          // after it leaves the filter, the reload deselects it together with the new list: no detail read, and the page memory settles clean.
+          const isOpen = () => Boolean(sbCW.document.find(n => n.attributes && n.attributes['data-close-cal-detail'] === 'true'));
+          sbCW.click(sbCW.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新校准数据'));
+          await sbCW.turns(4);
+          assert.equal(checks.at(-1), null, '没有所选时列表读取不核对');
+          sbCW.click(sbCW.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '查看 P-930 10 车削'));
+          await sbCW.turns(3);
+          assert.equal(detailCalls, 3);
+          inScopeNow = false;
+          sbCW.click(sbCW.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新校准数据'));
+          await sbCW.turns(4);
+          assert.equal(checks.at(-1), tplRef);
+          assert.equal(detailCalls, 3, '所选模板离开筛选：不发详情读取');
+          assert(!isOpen(), '所选模板离开筛选：当场退选、收起详情');
+          assert(!sbCW.document.find(n => n.attributes && n.attributes.role === 'alert'), '离开筛选不当错误报');
+          const settled = snapshots.at(-1);
+          assert(settled.ready && settled.value.selected === null, '退选后页面记忆照常落成不带所选的干净快照');
           mCW.unmount();
+
+          // Case D: the remembered selection (page memory / review return link) already left the filter on the first read: no detail read, no detail panel.
+          const mFirst = sbCW.mount(RCW.createElement(CalibrationWorkspace, { initialContext: { selected: tplRef }, onNavigate() {} }));
+          await sbCW.turns(4);
+          assert.equal(checks.at(-1), tplRef, '首屏带上记住的所选模板请后端核对');
+          assert.equal(detailCalls, 3, '首屏所选已离开筛选：不发详情读取');
+          assert(!isOpen(), '首屏所选已离开筛选：不打开详情');
+          assert(snapshots.at(-1).ready && snapshots.at(-1).value.selected === null, '首屏退选后页面记忆不再卡在旧所选上');
+          mFirst.unmount();
         }
 
         console.log(JSON.stringify({ ok: true }));
@@ -5463,13 +5812,13 @@ def test_m1_process_hours_and_create_part_keep_stale_write_token_across_dialog_c
             data: {
               ref: pRef, business_code: 'P-1001', label: '主轴',
               fields: { route_raw: '10: 车削', route_parsed: 'yes', remark: '' },
-              relationships: { batch_count: 0, operation_count: 1 }, issues: [], external_groups: [],
+              relationships: { batch_count: 0, operation_count: 1 }, issues: [], external_groups: [], supplier_candidates: {},
               operations: [{
                 ref: op1, sequence: 10, label: '车削', status: 'active', source: 'internal',
-                op_type_ref: ot1, op_type_label: '车削', supplier_ref: null, supplier_label: null,
+                op_type_ref: ot1, op_type_label: '车削', op_type_category: 'internal', supplier_ref: null, supplier_label: null,
                 external_group_ref: null, external_days_source: null, setup_hours: 1, unit_hours: 2, external_days: null,
                 confirmation: { source: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00Z' }, hours: { state: 'unconfirmed', confirmed_at: null } },
-                issues: [],
+                issues: [], pending: null,
               }],
               workflow: {
                 stage: 'hours', ready: false,
@@ -5507,7 +5856,7 @@ def test_m1_process_hours_and_create_part_keep_stale_write_token_across_dialog_c
           const getMod = sb.load([
             'shared/contract/kit.js', 'WorkbenchGuards.js', 'resource-contract.js', 'ProcessContract.js', 'ResourceTableFilterModel.js',
             'ProcessActionContract.js', 'ProcessFileContract.js', 'ResourceMaterialContract.js', 'shared/ui/file-input.js',
-            'shared/session/command-session.js', 'shared/session/preview-session.js',
+            'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx',
             'shared/session/subject-lifecycle.js', 'shared/session/query.js',
             'ProcessStageEditor.jsx', 'ProcessSourceEditor.jsx', 'ProcessHoursEditor.jsx', 'ProcessControls.jsx', 'ProcessFileActions.jsx', 'ProcessDetail.jsx',
           ]);
@@ -5589,6 +5938,8 @@ def test_m1_process_hours_and_create_part_keep_stale_write_token_across_dialog_c
             'WorkbenchPageContext.jsx': { useSnapshot() {} },
             'ResourceTables.jsx': { Pager: () => null },
             'ProcessFileActions.jsx': () => null,
+            'ProcessSupplierReassignDialog.jsx': () => null,
+            'ProcessOpTypeMatchDialog.jsx': () => null,
             'ProcessDetail.jsx': () => null,
             'ProcessActionPreview.jsx': () => null,
             'ResourceForms.jsx': { Feedback: () => null },
@@ -5624,10 +5975,8 @@ def test_m1_process_hours_and_create_part_keep_stale_write_token_across_dialog_c
           assert.equal(submits.length, 1);
           assert.equal(submits[0].write_token, tok('1'));
           assert.equal(inModal('保存零件').disabled, true, 'M1-②: 409 后保存零件锁住');
-          // 关窗：填写未保存先进放弃确认，再经真实 close(true) 调 command.reset() 关闭
+          // 关窗：填写未保存通过 WorkbenchGuards.confirmLeave 确认后调 command.reset() 关闭
           sb.click(inModal('取消'));
-          await sb.turns(2);
-          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '放弃填写并关闭'));
           await sb.turns(2);
           assert(!modal(), '新增零件弹窗已关闭');
           await openCreate();
@@ -5652,6 +6001,62 @@ def test_m1_process_hours_and_create_part_keep_stale_write_token_across_dialog_c
           unsubscribe();
           m.unmount();
         }
+
+        // 工艺页两类入口互斥：跨页精确钻取（零件定位，带工艺阶段与模板工序）按定位只读打开详情，详情没关之前不发布浏览位置快照——
+        //   哪怕这个零件就在当前第 1 页，当前历史条目也保住那次定位，F5 照原定位恢复；关掉详情后照常发布。
+        //   普通浏览位置恢复（read_view）带着打开的零件时与列表点开一样进可维护详情，不显示只读定位，快照照常发布。
+        {
+          const partRef = ref(1201), templateRef = ref(1202), snapshots = [], details = [];
+          const confirmed = { state: 'confirmed' };
+          const row = { ref: partRef, business_code: 'P-LOC', label: '定位零件', issues: [],
+            relationships: { batch_count: 0, operation_count: 1, pending_counts: { op_type_required: 0, source_choice_required: 0, supplier_choice_required: 0, no_supplier_available: 0 } },
+            workflow: { stage: 'ready', ready: true, route: confirmed, source: confirmed, hours: confirmed } };
+          const listPayload = { meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+            data: { entities: [row], page: { number: 1, size: 20, total: 1, pages: 1 }, metrics: { counts: { total: 1, route: 0, source: 0, hours: 0, ready: 1 } },
+              create_context: { write_token: tok('1'), capabilities: { 'process.create': true }, blocked_reasons: [] } } };
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey: p => p + '-' + '1'.padStart(48, '0') },
+            'ProcessAPI.js': { listPage: async () => listPayload, list: async () => listPayload, command: async () => { throw new Error('本场景不提交'); } },
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceTableHeader.jsx': () => null,
+            'WorkbenchPageContext.jsx': { useSnapshot: (value, ready) => { if (ready) snapshots.push(JSON.parse(JSON.stringify(value))); }, usePageLocate: () => ({ unlockSidebar() {} }) },
+            'ResourceTables.jsx': { Pager: () => null },
+            'ProcessFileActions.jsx': () => null,
+            'ProcessSupplierReassignDialog.jsx': () => null,
+            'ProcessOpTypeMatchDialog.jsx': () => null,
+            'ProcessDetail.jsx': props => { details.push(props); return R.createElement('button', { type: 'button', onClick: props.onClose }, '关闭零件详情'); },
+            'ProcessActionPreview.jsx': () => null,
+            'ResourceForms.jsx': { Feedback: () => null },
+            'WorkbenchTerms.js': { refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', operation_sources: {} },
+            'WorkbenchFormat.js': { number: String },
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'resource-contract.js', 'ProcessContract.js', 'ResourceTableFilterModel.js',
+            'ProcessActionContract.js', 'ProcessReadView.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+            'shared/session/query.js', 'ProcessControls.jsx', 'ProcessCollectionActions.jsx', 'ProcessWorkspace.jsx',
+          ]);
+          const { ProcessWorkspace } = getMod('ProcessWorkspace.jsx');
+          const located = sb.mount(R.createElement(ProcessWorkspace, { onCommitted() {},
+            admittedContext: { source: 'production', kind: 'part', entity_ref: partRef, stage: 'hours', template_operation_ref: templateRef } }));
+          await sb.turns(4);
+          assert.deepEqual([details.at(-1).partRef, details.at(-1).navigationReadOnly, details.at(-1).initialStage, details.at(-1).templateOperationRef],
+            [partRef, true, 'hours', templateRef], '跨页精确钻取按定位只读打开详情，带上工艺阶段与模板工序');
+          assert.equal(snapshots.length, 0, '精确钻取的详情没关之前不发布浏览位置快照（零件就在第 1 页也一样），当前历史条目保住那次定位');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '关闭零件详情'));
+          await sb.turns(3);
+          assert.deepEqual([snapshots.length > 0, snapshots.at(-1).read_view.entity_ref], [true, null], '关掉精确钻取的详情后照常发布浏览位置');
+          located.unmount();
+          details.length = 0; snapshots.length = 0;
+          const restored = sb.mount(R.createElement(ProcessWorkspace, { onCommitted() {},
+            admittedContext: { source: 'production', kind: 'part', read_view: { scope: { query: '', page: 1, size: 20, sort: [], column_filters: {} }, selected_refs: [], entity_ref: partRef } } }));
+          await sb.turns(4);
+          assert.deepEqual([details.at(-1).partRef, details.at(-1).navigationReadOnly, details.at(-1).initialStage, details.at(-1).templateOperationRef],
+            [partRef, false, undefined, undefined], '普通浏览位置恢复打开的零件进可维护详情，不按只读定位打开');
+          assert.equal(snapshots.at(-1).read_view.entity_ref, partRef, '普通浏览位置恢复带着打开的零件照常发布快照');
+          restored.unmount();
+        }
         console.log(JSON.stringify({ ok: true }));
         """
     )
@@ -5673,12 +6078,12 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           data: {
             ref: pRef, business_code: 'P-2001', label: '主轴',
             fields: { route_raw: '10: 车削', route_parsed: 'yes', remark },
-            relationships: { batch_count: 0, operation_count: 1 }, issues: [], external_groups: [],
+            relationships: { batch_count: 0, operation_count: 1 }, issues: [], external_groups: [], supplier_candidates: {},
             operations: [{
               ref: op1, sequence: 10, label: '车削', status: 'active', source: 'internal',
-              op_type_ref: ot1, op_type_label: '车削', supplier_ref: null, supplier_label: null,
+              op_type_ref: ot1, op_type_label: '车削', op_type_category: 'internal', supplier_ref: null, supplier_label: null,
               external_group_ref: null, external_days_source: null, setup_hours: 1, unit_hours: 2, external_days: null,
-              confirmation: { source: sourceConfirmed ? confirmed : unconfirmed, hours: unconfirmed }, issues: [],
+              confirmation: { source: sourceConfirmed ? confirmed : unconfirmed, hours: unconfirmed }, issues: [], pending: null,
             }],
             workflow: sourceConfirmed
               ? { stage: 'hours', ready: false, route: confirmed, source: confirmed, hours: unconfirmed }
@@ -5692,8 +6097,8 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           data: {
             can_confirm_route: true, counts: { operations: 1, recognized: 1, unknown: 0 }, diagnostics: [], normalized_input: '10: 铣削',
             baseline: { operation_count: 1, external_group_count: 0, has_published_template: true },
-            changes: { added: [], removed: [], retained: [10], same_sequence_changed: [10] },
-            operations: [{ sequence: 10, op_type_name: '铣削', op_type_ref: ot1, source_suggestion: 'internal', supplier_label: null, external_days: null, basis: '工种默认', issues: [] }],
+            changes: { added: [], removed: [], retained: [10], text_corrected: [], same_sequence_changed: [10] },
+            operations: [{ sequence: 10, op_type_name: '铣削', op_type_ref: ot1, source_suggestion: 'internal', supplier_label: null, external_days: null, basis: '工种默认', issues: [], pending: null }],
             affected_groups: [], write_context: { write_token: write, capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
           },
         });
@@ -5729,7 +6134,7 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           const getMod = sb.load([
             'shared/contract/kit.js', 'WorkbenchGuards.js', 'resource-contract.js', 'ProcessContract.js', 'ResourceTableFilterModel.js',
             'ProcessActionContract.js', 'ProcessFileContract.js', 'ResourceMaterialContract.js', 'shared/ui/file-input.js',
-            'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+            'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx',
             'shared/session/subject-lifecycle.js', 'shared/session/query.js', 'ProcessRouteDraft.js',
             'ProcessStageEditor.jsx', 'ProcessSourceEditor.jsx', 'ProcessHoursEditor.jsx', 'ProcessRouteEntry.jsx', 'ProcessControls.jsx', 'ProcessFileActions.jsx', 'ProcessDetail.jsx',
           ]);
@@ -5773,8 +6178,8 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           await sb.turns(3);
           assert.equal(state.routeCalls.length, 1);
           assert.equal(state.routeCalls[0].snapshot_ref, S1, '①: 路线预检消费详情读快照票 S1');
-          const save = () => ui.button(ui.entry(), '确认保存路线');
-          assert.equal(save().disabled, false, '①: 预检通过后可确认保存路线');
+          const save = () => ui.button(ui.entry(), '保存路线');
+          assert.equal(save().disabled, false, '①: 预检通过后可保存路线');
           state.commandAnswers.push(rejected('路线预检票已过期', 'stale_write'));
           sb.click(save());
           await sb.turns(3);
@@ -5831,14 +6236,20 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           ui.close();
         }
 
-        // ④ 路线“采用最新资料”先拿新读取 B 的快照解析本地文本；B 被判过期就登记 B（不是草稿依据 A），保留文本；
+        // ④ 远端真改路线时，“采用最新资料”先拿新读取 B 的快照解析本地文本；B 被判过期就登记 B（不是草稿依据 A），保留文本；
         //    再刷新到 C 后可采用，依据换成 C，读快照票 S3 可预检。
         {
           const { sb, state, ui } = await mountDetail(mkPart({ snap: S1, token: T1 }));
           await ui.openEntry();
           sb.change(ui.routeText(), '10: 铣削');
           const accept = () => ui.button(ui.entry(), '采用最新资料');
-          state.part = mkPart({ snap: S2, token: T2, remark: '外部改过备注' });
+          const withExtraOp = (snap, token, remark) => {
+            const p = mkPart({ snap, token, remark });
+            p.data.fields.route_raw = '10: 车削；20: 磨削';
+            p.data.operations.push({ ...p.data.operations[0], ref: ref(2004), sequence: 20, label: '磨削', op_type_label: '磨削' });
+            return p;
+          };
+          state.part = withExtraOp(S2, T2, '外部加了工序 20');
           sb.click(ui.button(ui.entry(), '刷新最新资料'));
           await sb.turns(3);
           assert(accept() && accept().disabled === false, '④: 新读取 B 到达后显示核对');
@@ -5852,7 +6263,7 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           assert.equal(ui.routeText().value, '10: 铣削', '④: 解析失败保留用户输入');
           assert(ui.entry().find(n => n.attributes && n.attributes.role === 'alert' && n.textContent === '零件资料已更新'), '④: 显示解析被拒原因');
           assert.equal(accept().disabled, true, '④: 登记的是实际送出的 B，B 不能再拿来采用');
-          state.part = mkPart({ snap: S3, token: T3, remark: '外部又改过备注' });
+          state.part = withExtraOp(S3, T3, '外部又改过备注');
           sb.click(ui.button(ui.entry(), '刷新最新资料'));
           await sb.turns(3);
           assert.equal(accept().disabled, false, '④: 再刷新到 C 后可采用');
@@ -5862,7 +6273,7 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           assert.equal(state.routeCalls.length, 2);
           assert.equal(state.routeCalls[1].snapshot_ref, S3, '④: 采用 C 时拿 S3 解析');
           assert(!accept(), '④: 采用后核对区消失');
-          assert.equal(ui.routeText().value, '10: 铣削', '④: 合并后保留本地改动');
+          assert.equal(ui.routeText().value, '10: 铣削；20: 磨削', '④: 合并后保留本地改动并入远端新增工序');
           assert.equal(ui.preflight().disabled, false, '④: 依据换成 C，读快照票 S3 可用');
           state.routeAnswers.push(routeOk(P1));
           sb.click(ui.preflight());
@@ -5926,6 +6337,8 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
             'WorkbenchPageContext.jsx': { useSnapshot() {} },
             'ResourceTables.jsx': { Pager: () => null },
             'ProcessFileActions.jsx': () => null,
+            'ProcessSupplierReassignDialog.jsx': () => null,
+            'ProcessOpTypeMatchDialog.jsx': () => null,
             'ProcessDetail.jsx': () => null,
             'ProcessActionPreview.jsx': () => null,
             'ResourceForms.jsx': { Feedback: () => null },
@@ -5967,8 +6380,6 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           assert.equal(inModal('保存零件').attributes['data-reason'], '请先核对新读取的资料。');
           sb.click(inModal('取消'));
           await sb.turns(2);
-          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '放弃填写并关闭'));
-          await sb.turns(2);
           assert(!modal(), '⑤: 未采用就关窗');
           await openCreate();
           assert.equal(listReads, 1, '⑤: 重开不另读列表，依据持有者留在工作区');
@@ -5983,7 +6394,7 @@ def test_fe_p_process_write_basis_shares_one_ledger_across_stages_and_create_ref
           sb.submitForm(modal().find(n => n.tagName === 'FORM'));
           await sb.turns(3);
           sameJson(submits.map(row => row.write_token), [T1, T2], '⑤: 重开后提交带刷新读到的 T2');
-          assert(modal().textContent.includes('零件已登记，工艺仍待确认。'), '⑤: 父列表重读期间回执窗照常显示');
+          assert(modal().textContent.includes('零件已登记，工艺资料待补齐。'), '⑤: 父列表重读期间回执窗照常显示');
           assert(!inModal('采用最新资料'), '⑤: 回执窗不拿暂空的宿主现值做核对');
           assert.equal(inModal('打开工艺详情').disabled, false);
           const pending = holdList; holdList = null; pending.resolve(listPayload(T1));
@@ -6060,7 +6471,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
             return R.createElement(ProcessGroupEditor, { basis, command, guardOwner: 'fe2-groups', disabled: false, subjectRetired: false, onDirty() {}, onReloadPart: async () => null, reloadingPart: false, onClose() {} });
           }
           const button = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
-          const confirm = () => button('确认保存外协段');
+          const confirm = () => button('保存外协段');
           const preflight = async () => { sb.click(button('预检外协段')); await sb.turns(); };
 
           let m = sb.mount(R.createElement(Host));
@@ -6173,7 +6584,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
             return R.createElement('div', null,
               R.createElement('div', { hidden: true, 'data-stage': 'source' }, R.createElement(ProcessSourceEditor, { ...common, onOverlay: noop, onResourceCommitted: noop })),
               R.createElement('div', { hidden: true, 'data-stage': 'hours' }, R.createElement(ProcessHoursEditor, { ...common, onOverlay: noop, onFileAction: noop })),
-              R.createElement('div', { hidden: !routeActive, 'data-stage': 'route' }, R.createElement(ProcessRouteEntry, { ...common, active: routeActive, refreshState: {}, onRefresh: noop, onClose: noop })));
+              R.createElement('div', { hidden: !routeActive, 'data-stage': 'route' }, R.createElement(ProcessRouteEntry, { ...common, active: routeActive, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose: noop })));
           }
           const stage = name => sb.document.find(n => n.attributes && n.attributes['data-stage'] === name);
           const inStage = (name, text) => stage(name).find(n => n.tagName === 'BUTTON' && n.textContent === text);
@@ -6197,7 +6608,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
           assert.equal(setupInput().value, '2', '二: 工时草稿按新读取重建');
           assert(stage('source').textContent.includes('铣削'), '二: 归属草稿按新读取重建');
           assert.equal(routeText().value, '10: 铣削', '二: 收起的路线窗按新读取重建路线文字');
-          sb.click(inStage('source', '保存归属并继续'));
+          sb.click(inStage('source', '保存归属'));
           await sb.turns();
           sameJson(stageCalls, [{ action: 'source_confirm', snapshot: S2 }], '二: 归属预检带新读取的读快照票');
 
@@ -6235,8 +6646,8 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
           const partRef = ref(3301), groupRef = ref(3302), W1 = tok('1'), W2 = tok('2'), W3 = tok('3');
           const previewOf = (token, previewRef) => ({
             meta: { source: 'production' }, warnings: [],
-            data: { preview_ref: previewRef, can_confirm: true, expires_at: future(), zero_review_required: false, instructions: '核对后确认。',
-              affected_groups: [{ ref: groupRef }], rows: [], write_context: { write_token: token, capabilities: {}, blocked_reasons: [] } },
+            data: { preview_ref: previewRef, can_confirm: true, expires_at: future(), instructions: '核对后确认。',
+              affected_groups: [{ ref: groupRef }], rows: [], summary: { new: 0, update: 0, unchanged: 0, delete: 0, rejected: 0 }, write_context: { write_token: token, capabilities: {}, blocked_reasons: [] } },
           });
           const previews = [], previewAnswers = [], sent = [], commandAnswers = [];
           const sb = createSandbox({});
@@ -6258,7 +6669,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
             'WorkbenchReferences.jsx': { errorText: e => e.message },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'fe2-file', confirmLeave: async () => true },
           };
-          const getMod = sb.load(['ProcessFileActions.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ProcessFileActions.jsx']);
           const { ProcessFileActions } = getMod('ProcessFileActions.jsx');
           const request = { target_ref: partRef, refs: [partRef], scope: {}, snapshot_ref: tok('s'), page_size: 20 };
           const button = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
@@ -6269,7 +6680,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
           };
           const run = async text => { sb.click(button(text)); await sb.turns(); };
 
-          let m = sb.mount(R.createElement(ProcessFileActions, { kind: 'route', mode: 'import', request, onClose() {}, onCommitted() {}, disabled: false }));
+          let m = sb.mount(R.createElement(ProcessFileActions, { kind: 'route', mode: 'import', request, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onCommitted() {} }));
           chooseFile();
           previewAnswers.push(previewOf(W1, 'p1'));
           await run('开始预检');
@@ -6292,7 +6703,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
           sameJson(sent.map(row => row.slice(0, 2)), [[W1, 'p1'], [W2, 'p2']], '三: P1 被拒后确认真的 POST 了 P2');
           m.unmount();
 
-          m = sb.mount(R.createElement(ProcessFileActions, { kind: 'route', mode: 'import', request, onClose() {}, onCommitted() {}, disabled: false }));
+          m = sb.mount(R.createElement(ProcessFileActions, { kind: 'route', mode: 'import', request, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onCommitted() {} }));
           chooseFile();
           previewAnswers.push(previewOf(W3, 'p3'));
           await run('开始预检');
@@ -6400,8 +6811,8 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
           const W1 = tok('1'), W2 = tok('2'), W3 = tok('3');
           const previewOf = (token, previewRef) => ({
             meta: { source: 'production' }, warnings: [],
-            data: { preview_ref: previewRef, can_confirm: true, expires_at: future(), zero_review_required: false, instructions: '核对后确认。',
-              affected_groups: [], rows: [], write_context: { write_token: token, capabilities: {}, blocked_reasons: [] } },
+            data: { preview_ref: previewRef, can_confirm: true, expires_at: future(), instructions: '核对后确认。',
+              affected_groups: [], rows: [], summary: { new: 0, update: 0, unchanged: 0, delete: 0, rejected: 0 }, write_context: { write_token: token, capabilities: {}, blocked_reasons: [] } },
           });
           const uploads = [], previewAnswers = [], sent = [], commandAnswers = [];
           const sb = createSandbox({});
@@ -6422,7 +6833,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
             'WorkbenchFormat.js': { number: String, dateTime: String },
             'WorkbenchTerms.js': { op_type_categories: {}, merge_modes: {}, outcomes: { done: verb => verb + '已完成' }, download_started: String },
           };
-          const getMod = sb.load(['ResourceForms.jsx', 'ProcessFileActions.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ResourceForms.jsx', 'ProcessFileActions.jsx']);
           const { ProcessFileActions } = getMod('ProcessFileActions.jsx');
           const request = { scope: {}, snapshot_ref: tok('s'), page_size: 20, refs: [] };
           const button = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
@@ -6433,7 +6844,7 @@ def test_fe2_process_previews_confirm_current_preview_and_hidden_pages_adopt_onc
           };
           const run = async text => { sb.click(button(text)); await sb.turns(); };
 
-          const m = sb.mount(R.createElement(ProcessFileActions, { kind: 'route', mode: 'import', request, onClose() {}, onCommitted() {}, disabled: false }));
+          const m = sb.mount(R.createElement(ProcessFileActions, { kind: 'route', mode: 'import', request, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onCommitted() {} }));
           chooseFile('路线A.xlsx');
           previewAnswers.push(previewOf(W1, 'p1'));
           await run('开始预检');
@@ -6493,7 +6904,7 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
               default_periods: periods, stats: { work_days: 1, configured: 1, overrides: 0, weekend_rest: 0 }, days: [day],
             },
           });
-          let monthDay = null, monthFail = null, monthHold = null, keySeq = 0;
+          let monthDay = null, monthFail = null, monthHold = null, keySeq = 0, summaryReloads = 0;
           const rejectTokens = new Set(), submits = [];
           const sb = createSandbox({});
           const R = sb.ctx.React;
@@ -6514,7 +6925,8 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
               }),
             },
             'ResourceControls.jsx': controlsStub(R),
-            'CalendarFields.jsx': { Fields: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            // 现状区只标出画的是哪一天的哪份配置（备注），不出文字。
+            'CalendarFields.jsx': { Fields: () => null, Policy: ({ value }) => R.createElement('span', { 'data-policy-note': value.fields.note }), fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchFormat.js': { number: String, dateTime: String },
             'WorkbenchTerms.js': { outcomes: { stale: '数据已过期' }, personal_calendar: '个人日历', data_as_of: String, refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', op_type_categories: {}, merge_modes: {} },
@@ -6534,8 +6946,8 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
           const mountCalendar = async day => {
             monthDay = day; monthFail = null;
             const host = sb.mount(R.createElement(ResourceCalendar, {
-              admittedContext: { month: '2026-10' }, onCommitted() {}, onOpenFile() {},
-              summaryState: { loading: false, error: null, result: null, reload() {} },
+              admittedContext: { month: '2026-10' }, onOpenFile() {},
+              summaryState: { loading: false, error: null, result: null, reloadAndWait: async () => { summaryReloads++; } },
             }));
             await sb.turns(3);
             return host;
@@ -6547,7 +6959,7 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
             assert(sb.document.find(n => n.attributes && n.attributes['data-modal'] === '2026-10-10 · 工作日历'), '真实单日日历弹窗已打开');
           };
           const closeDay = async () => {
-            sb.click(btn('取消'));
+            sb.click(btn('取消') || btn('关闭'));
             await sb.turns(2);
             assert(!sb.document.find(n => n.attributes && n.attributes['data-modal'] === '2026-10-10 · 工作日历'), '单日日历弹窗已关闭');
           };
@@ -6669,35 +7081,38 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
             host.unmount();
           }
 
-          // ⑥ 日窗开着时宿主换了新的月读：读取进行中网格仍画过渡展示值且格子禁点、保存锁住；
-          //    读到的这一天换了新行就先核对，采用后才用新月读的票提交。
+          // ⑥ 单日窗保存确收后的写后读结算：宿主重读本月与资料汇总期间，网格仍画过渡展示值且格子禁点，日窗锁住关闭、点关闭不生效；
+          //    读回后日窗留着，上方现状区换成读回的这一天并提示已刷新；关窗后重开用读回月读的票提交。
           {
-            submits.length = 0;
-            const hostProps = revision => ({
-              admittedContext: { month: '2026-10' }, onCommitted() {}, onOpenFile() {}, externalRevision: revision,
-              summaryState: { loading: false, error: null, result: null, reload() {} },
-            });
+            submits.length = 0; summaryReloads = 0;
+            const modal = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '2026-10-10 · 工作日历');
+            const shownNote = () => modal().find(n => n.attributes && 'data-policy-note' in n.attributes).attributes['data-policy-note'];
             const host = await mountCalendar(mkDay(tA, 'A'));
             await openDay();
             let releaseMonth = null;
             monthHold = new Promise(resolve => { releaseMonth = resolve; });
             monthDay = mkDay(tB, 'B');
-            host.render(R.createElement(ResourceCalendar, hostProps(1)));
-            await sb.turns(2);
+            await submitDay();
+            sameJson(submits.map(row => row.write_token), [tA], 'M1-③⑥: 保存带开窗时这一天的写票');
+            assert.equal(summaryReloads, 1, 'M1-③⑥: 保存确收后连同资料汇总一起重读');
             const cell = sb.document.find(n => n.attributes && n.attributes['data-calendar-date'] === '2026-10-10');
             assert(cell && cell.disabled, 'M1-③⑥: 宿主重读期间网格仍画过渡展示值且格子禁点');
-            assert.equal(btn('保存配置').attributes['data-reason'], '正在读取最新工作日历，请稍候。', 'M1-③⑥: 宿主重读期间没有当前月读，保存锁住');
-            await submitDay();
-            assert.equal(submits.length, 0, 'M1-③⑥: 宿主重读期间直接提交发出 0 条命令');
+            assert.equal(modal().attributes['data-locked'], 'true', 'M1-③⑥: 写后读进行中日窗锁住关闭');
+            assert.equal(btn('关闭').disabled, true, 'M1-③⑥: 写后读进行中关闭按钮禁用');
+            sb.click(btn('关闭'));
+            await sb.turns(2);
+            assert(modal(), 'M1-③⑥: 写后读进行中点关闭不生效');
+            assert.equal(shownNote(), 'A', 'M1-③⑥: 读回之前现状区仍是开窗时那一行');
             monthHold = null; releaseMonth();
             await sb.turns(3);
-            assert.equal(btn('保存配置').attributes['data-reason'], '请先核对最新资料。', 'M1-③⑥: 宿主读到这一天的新行后先核对');
+            assert(modal(), 'M1-③⑥: 读回后单日窗留着');
+            assert.equal(shownNote(), 'B', 'M1-③⑥: 读回后现状区显示最新的这一天');
+            assert(modal().textContent.includes('已刷新，显示最新工作日历。'), 'M1-③⑥: 读回后提示已刷新');
+            await closeDay();
+            await openDay();
+            assert.equal(btn('保存配置').disabled, false, 'M1-③⑥: 重开后可直接保存');
             await submitDay();
-            assert.equal(submits.length, 0, 'M1-③⑥: 未采用新行时直接提交发出 0 条命令');
-            sb.click(btn('采用最新资料'));
-            await sb.turns(2);
-            await submitDay();
-            sameJson(submits.map(row => row.write_token), [tB], 'M1-③⑥: 采用后用新月读的票提交');
+            sameJson(submits.map(row => row.write_token), [tA, tB], 'M1-③⑥: 重开后用读回月读的票提交');
             host.unmount();
           }
 
@@ -6782,7 +7197,7 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
           function OpHost() {
             return R.createElement(OperatorCalendarPanel, {
               entity: { ref: opRef, business_code: 'OP-1150' }, command: useCommand(opApi),
-              onClose() {}, refreshState: {}, onRefresh() {}, Feedback: () => null,
+              onClose() {}, reloadList: async () => {}, Feedback: () => null,
             });
           }
           const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
@@ -6847,12 +7262,11 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
             'WorkPeriodFields.jsx': ({ onChange, disabled }) => R.createElement('button', { type: 'button', disabled: Boolean(disabled), onClick: () => onChange(local) }, '改成本地时段'),
             'WorkPeriods.js': { validate: () => '', describe: value => JSON.stringify(value) },
             'ResourceForms.jsx': { Feedback: () => null },
-            'CalendarFields.jsx': { RefreshResult: () => null },
           };
           const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js', 'CalendarDefaultsDialog.jsx']);
           const { useCommand } = getMod('shared/session/command-session.js');
           const { CalendarDefaultsDialog } = getMod('CalendarDefaultsDialog.jsx');
-          const DefaultsHost = () => R.createElement(CalendarDefaultsDialog, { command: useCommand(api), onClose() {}, refreshState: {}, onRefresh() {} });
+          const DefaultsHost = () => R.createElement(CalendarDefaultsDialog, { command: useCommand(api), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
           const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
           const submit = async () => { sb.submitForm(sb.document.find(n => n.tagName === 'FORM')); await sb.turns(3); };
           const host = sb.mount(R.createElement(DefaultsHost));
@@ -6928,7 +7342,7 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
                 execute: async (path, body) => {
                   submits.push({ path, write_token: body.write_token });
                   if (rejectTokens.has(body.write_token)) throw Object.assign(new Error('报工写票已过期'), { status: 409, code: 'stale_write', confirmedUncommitted: true });
-                  return { ok: true, result: 'committed', receipt_ref: tok('r'), data: {} };
+                  return { ok: true, result: 'committed', receipt_ref: tok('r'), data: { machine_permissions_added: [] } };
                 },
               }),
             },
@@ -7029,7 +7443,8 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
         _SANDBOX_PREAMBLE
         + r"""
         // 现场两个预检窗（报工文件、撤销报工）接发布式预检：真实 useCommand + 真实 preview-session + 真实组件，只换网络层。
-        // 普通重新预检不先撤旧预检（结果未知的读取失败也保留上次仍有效的预检，明确否决或判过期才撤）；预检票 P 确认被拒即撤下，之后重检失败也不能让它复活；
+        // 报工文件是文件型预检：同一文件重检任何失败都撤下旧预检（磁盘上的文件可能已改）；撤销报工不是文件预检，结果未知的读取失败保留上次仍有效的预检，
+        // 明确否决或判过期才撤；预检票 P 确认被拒即撤下，之后重检失败也不能让它复活；
         // 换文件、改撤销原因、原报工换修订都撤旧预检；途中原报工又换了修订，晚到的撤销影响不发布。
         const sb = createSandbox({});
         const R = sb.ctx.React;
@@ -7041,7 +7456,7 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
         sb.ctx.__wbStubs = {
           'shared/network/transport.js': { requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0'), saveBlob() {}, types: {} },
           'FieldAPI.js': {
-            previewFile: async (file, scope, snapshot) => { fileCalls.push({ name: file.name, snapshot }); return take(fileQueue); },
+            previewFile: async (file, signal) => { fileCalls.push({ name: file.name, signal: typeof signal.aborted === 'boolean' }); return take(fileQueue); },
             previewVoid: async (repRef, input) => { voidCalls.push(input); return take(voidQueue); },
             command: async (kind, action, target, body) => { commands.push({ action, request_key: body.request_key, write_token: body.write_token, input: body.input }); return take(commandQueue); },
           },
@@ -7052,7 +7467,7 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
         };
         const getMod = sb.load([
           'shared/contract/kit.js', 'resource-contract.js', 'WorkbenchGuards.js', 'shared/session/command-session.js', 'shared/session/query.js',
-          'shared/session/preview-session.js', 'shared/ui/file-input.js', 'FieldContract.js', 'FieldControls.jsx', 'FieldFiles.jsx', 'FieldVoidEditor.jsx',
+          'shared/session/write-basis.js', 'shared/session/preview-session.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'FieldContract.js', 'FieldControls.jsx', 'FieldFiles.jsx', 'FieldVoidEditor.jsx',
         ]);
         const Guards = getMod('WorkbenchGuards.js').default;
         const unsubscribe = Guards.subscribe(p => { if (p) Guards.resolvePrompt(p.id, true); });
@@ -7065,11 +7480,11 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
 
         // 一、报工文件
         {
-          const filePreview = token => ({ data: { preview_ref: token, can_confirm: true, write_context: { write_token: token }, rows: [],
+          const filePreview = token => ({ data: { preview_ref: token, expires_at: new Date(Date.now() + 600000).toISOString(), can_confirm: true, write_context: { write_token: token }, rows: [],
             summary: { total: 1, changed: 1, unchanged: 0, blank: 0, rejected: 0 } } });
           function FilesHost() {
             const command = useCommand(api);
-            return R.createElement(FieldFiles, { scope: { plan_ref: planRef }, snapshot: tok('s'), onRefreshSnapshot: async () => tok('t'), command, onClose() {}, onDone() {} });
+            return R.createElement(FieldFiles, { scope: { plan_ref: planRef }, snapshot: tok('s'), onRefreshSnapshot: async () => tok('t'), command, reload: async () => {}, onImported() {}, onClose() {} });
           }
           const m = sb.mount(R.createElement(FilesHost));
           const choose = name => {
@@ -7081,27 +7496,42 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
           sb.click(button('开始预检'));
           await sb.turns();
           assert(confirmable('确认导入'), '文件预检 P1 发布后可以确认');
-          // 同一文件普通重检失败：旧预检照常显示、仍可确认，不先撤。
+          // 同一文件重检 500：文件型预检撤下旧预检 P1，确认按钮不可用，只显示这次的错误。
           fileQueue.push(serverError());
           sb.click(button('重新预检'));
           await sb.turns();
           assert(sb.document.body.textContent.includes('服务暂不可用'), '重检失败要显示错误');
-          assert(confirmable('确认导入'), '同一文件重检 500 保留上次仍有效的预检 P1');
+          assert(!button('确认导入'), '文件重检 500 后旧预检 P1 撤下，确认按钮不可用');
+          // 上传途中断连（没拿到服务端答复）：同样撤下，提示两种出路，不断言文件已被修改。
+          fileQueue.push(filePreview(tok('p')));
+          sb.click(button('重新预检'));
+          await sb.turns();
+          assert(confirmable('确认导入'), '重新预检后 P1 再次发布');
+          fileQueue.push(getMod('shared/contract/kit.js').failure('无法连接本机服务，请确认软件仍在运行后刷新页面核对最新状态。'));
+          sb.click(button('重新预检'));
+          await sb.turns();
+          assert(!button('确认导入'), '上传期断连同样撤下旧预检');
+          assert(sb.document.body.textContent.includes('重新预检没有完成，旧的预检结果已作废。改过文件请重新选择文件；没改过请确认软件仍在运行后重试。'),
+            '上传期断连统一提示两种出路');
+          fileQueue.push(filePreview(tok('p')));
+          sb.click(button('重新预检'));
+          await sb.turns();
+          assert(confirmable('确认导入'), '再次预检后 P1 重新可确认');
           // 确认 P1 被明确判过期：撤下这份预检，只能重新预检。
           commandQueue.push(() => { throw Object.assign(new Error('预检已过期'), { status: 409, code: 'stale_write', confirmedUncommitted: true }); });
           sb.click(button('确认导入'));
           await sb.turns();
           sameJson(commands.map(c => c.write_token), [tok('p')], '确认带预检票 P1');
           assert(!button('确认导入'), 'P1 确认被拒即撤下这份预检');
-          assert(button('开始预检'), '撤下后回到重新预检');
-          // 被拒之后重检又失败：被拒的 P1 不能复活；过期拒绝让下次预检先续读快照。
+          assert(button('重新预检'), '撤下后回到重新预检');
+          // 被拒之后重检又失败：被拒的 P1 不能复活；导入预检只交文件，不带页面读票。
           fileQueue.push(serverError());
-          sb.click(button('开始预检'));
+          sb.click(button('重新预检'));
           await sb.turns();
-          assert.equal(fileCalls.at(-1).snapshot, tok('t'), '过期拒绝后重检先续读快照');
+          sameJson(fileCalls.at(-1), { name: '报工A.xlsx', signal: true }, '过期拒绝后重检只交这份文件');
           assert(!button('确认导入'), 'P1 被拒后重检 500 不得让它重新可确认');
           fileQueue.push(filePreview(tok('q')));
-          sb.click(button('开始预检'));
+          sb.click(button('重新预检'));
           await sb.turns();
           assert(confirmable('确认导入'), '重新预检成功发布新的 P2');
           // 换文件撤旧预检。
@@ -7120,7 +7550,7 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
           function VoidHost({ revision }) {
             const command = useCommand(api);
             return R.createElement(FieldVoidEditor, { record: record(revision), command, retained: null, guardOwner: 'void-guard',
-              onDraft() {}, onRefresh() {}, onClose() {}, onDone() {} });
+              onDraft() {}, onRefresh() {}, onClose() {} });
           }
           const m = sb.mount(R.createElement(VoidHost, { revision: rev1 }));
           const form = () => sb.document.find(n => n.tagName === 'FORM' && n.attributes['aria-label'] === '撤销这次报工');
@@ -7170,14 +7600,17 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
           m.unmount();
         }
 
-        // 二 b、报工文件确认结果未知后重检被判旧（续读票后仍 snapshot_stale）：预检撤下，未决的导入照旧按原键、原票重放。
+        // 二 b、报工文件确认结果未知后重检被服务端明确否决：预检撤下，未决的导入照旧按原键、原票重放。
         {
-          const filePreview = token => ({ data: { preview_ref: token, can_confirm: true, write_context: { write_token: token }, rows: [],
+          const filePreview = token => ({ data: { preview_ref: token, expires_at: new Date(Date.now() + 600000).toISOString(), can_confirm: true, write_context: { write_token: token }, rows: [],
             summary: { total: 1, changed: 1, unchanged: 0, blank: 0, rejected: 0 } } });
-          const snapshotStale = () => Object.assign(new Error('现场记录已变化，请刷新后重试。'), { status: 409, code: 'snapshot_stale', confirmedUncommitted: true, fields: [] });
+          const rejectedFile = () => Object.assign(new Error('表头第 1 列“报工编码”认不出，没有导入。'), { status: 422, code: 'invalid_input', confirmedUncommitted: true, fields: [] });
+          let reloads = 0, closedFiles = 0;
+          const imported = [];
           function FilesHost() {
             const command = useCommand(api);
-            return R.createElement(FieldFiles, { scope: { plan_ref: planRef }, snapshot: tok('s'), onRefreshSnapshot: async () => tok('t'), command, onClose() {}, onDone() {} });
+            return R.createElement(FieldFiles, { scope: { plan_ref: planRef }, snapshot: tok('s'), onRefreshSnapshot: async () => tok('t'), command,
+              reload: async () => { reloads++; }, onImported: (notice, permissions) => imported.push([notice, permissions]), onClose() { closedFiles++; } });
           }
           const sent = commands.length;
           const m = sb.mount(R.createElement(FilesHost));
@@ -7189,29 +7622,38 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
           commandQueue.push(serverError());
           sb.click(button('确认导入'));
           await sb.turns();
-          fileQueue.push(snapshotStale(), snapshotStale());
+          fileQueue.push(rejectedFile());
           sb.click(button('重新预检'));
           await sb.turns();
-          assert(!button('重新预检') && !button('确认导入'), '续读票后仍被判旧：撤下旧预检');
+          assert(!sb.document.find(n => n.tagName === 'TABLE') && !button('确认导入'), '重检被明确否决：撤下旧预检');
+          assert(!button('重新预检').disabled, '未决导入期间撤票后的重新预检按钮保持未禁用，可直接再次重检');
+          const recheckCount = fileCalls.length;
+          fileQueue.push(rejectedFile());
+          sb.click(button('重新预检'));
+          await sb.turns();
+          assert.equal(fileCalls.length, recheckCount + 1, '未决导入期间撤票后再次点击重新预检可正常触发重检');
+          assert(!button('重新预检').disabled, '再次重检被明确否决后重新预检按钮仍保持未禁用');
           assert(confirmable('重试核对上次结果'), '预检撤下后未决导入的重放入口仍可用');
-          commandQueue.push({ ok: true, result: 'committed', receipt_ref: tok('r'), data: {} });
+          // 导入确收回执按后端结构带汇总与这次加入的设备授权（production_report_commit）。
+          commandQueue.push({ ok: true, result: 'committed', receipt_ref: tok('r'), data: { summary: { total: 1, changed: 1, unchanged: 0 }, machine_permissions_added: [] } });
           sb.click(button('重试核对上次结果'));
           await sb.turns();
           const tail = commands.slice(sent);
           sameJson(tail.map(c => [c.action, c.write_token]), [['import_confirm', tok('m')], ['import_confirm', tok('m')]], '重放发的是原票');
           assert.equal(tail[1].request_key, tail[0].request_key, '重放沿用原键');
+          sameJson([reloads, imported, closedFiles], [1, [['已导入报工文件（写入 1 行）', []]], 1], '重放确收后重读现场记录，读回才交回导入提示并关窗，各一次');
           m.unmount();
         }
 
         // 二 c、报工文件 A 的确认被明确拒绝后、新预检成功之前改选文件 B：A 的中文拒绝立即消失，B 既未上传也未确认；
-        //      过期拒绝留下的读快照待续标记不随之丢掉，用户点预检时 B 只上传一次、首发就带续读后的读快照。
+        //      用户点预检时 B 只上传一次，只交这份文件。
         {
-          const filePreview = token => ({ data: { preview_ref: token, can_confirm: true, write_context: { write_token: token }, rows: [],
+          const filePreview = token => ({ data: { preview_ref: token, expires_at: new Date(Date.now() + 600000).toISOString(), can_confirm: true, write_context: { write_token: token }, rows: [],
             summary: { total: 1, changed: 1, unchanged: 0, blank: 0, rejected: 0 } } });
           const rejectedA = '现场记录已变化，报工文件 A 的预检已过期，报工还没有写入。';
           function FilesHost() {
             const command = useCommand(api);
-            return R.createElement(FieldFiles, { scope: { plan_ref: planRef }, snapshot: tok('s'), onRefreshSnapshot: async () => tok('t'), command, onClose() {}, onDone() {} });
+            return R.createElement(FieldFiles, { scope: { plan_ref: planRef }, snapshot: tok('s'), onRefreshSnapshot: async () => tok('t'), command, reload: async () => {}, onImported() {}, onClose() {} });
           }
           const sent = commands.length, uploads = fileCalls.length;
           const m = sb.mount(R.createElement(FilesHost));
@@ -7236,8 +7678,7 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
           fileQueue.push(filePreview(tok('f')));
           sb.click(button('开始预检'));
           await sb.turns();
-          sameJson(fileCalls.slice(uploads).map(c => [c.name, c.snapshot]), [['报工A.xlsx', tok('s')], ['报工B.xlsx', tok('t')]],
-            'B 由用户点预检才上传、只上传一次，首发就带续读后的读快照');
+          sameJson(fileCalls.slice(uploads).map(c => c.name), ['报工A.xlsx', '报工B.xlsx'], 'B 由用户点预检才上传、只上传一次');
           assert(confirmable('确认导入'), 'B 的预检 P2 发布后才可确认');
           assert.equal(commands.length, sent + 1, '确认仍只发出过 A 的那一次');
           m.unmount();
@@ -7254,7 +7695,7 @@ def test_fe_field_previews_publish_over_previous_result_and_withdraw_rejected_ti
           function VoidHost() {
             const command = useCommand(api);
             return R.createElement(FieldVoidEditor, { record: { report_ref: reportRef, revision_ref: rev1, report_no: 'R-1402', completed_quantity: 5, effective_processing_hours: 2 },
-              command, retained: null, guardOwner: 'void-guard', onDraft() {}, onRefresh() {}, onClose() {}, onDone() {} });
+              command, retained: null, guardOwner: 'void-guard', onDraft() {}, onRefresh() {}, onClose() {} });
           }
           const sent = commands.length;
           const m = sb.mount(R.createElement(VoidHost));
@@ -7320,7 +7761,7 @@ def test_fe_outsourcing_member_change_ends_previous_rejection():
     report = _run_node(
         _SANDBOX_PREAMBLE
         + r"""
-        // 外协新增登记：真实 OutsourcingSession.useCommand + 真实预检会话 + 真实 Editor / TargetPicker / useQuery，只换外协契约的网络口。
+        // 外协新增登记：真实共享 command-session.useCommand + 真实预检会话 + 真实 Editor / TargetPicker / useQuery，只换外协契约的网络口。
         // 成员 A 的确认被明确拒绝（另一窗已抢先登记 A，stale_write）：撤下 A 的预检，回到表单显示 A 的命令错误；
         // 成员列表重新挂载、在后台同步 A 的新状态，只换行数据，不清这笔错误；用户手工改勾 B（单工序改选即取消 A）立即结束它，
         // B 既未预检也未确认；之后按 B 自己的预检确认。
@@ -7328,7 +7769,7 @@ def test_fe_outsourcing_member_change_ends_previous_rejection():
         const R = sb.ctx.React;
         const opA = ref(1501), opB = ref(1502), batchRef = ref(1503), supplierRef = ref(1504);
         const rejectedA = '这些工序刚被另一窗口登记，请重新预检。';
-        const facts = { sent: '2026-10-09T08:00:00', planned: '2026-10-11T08:00:00', returned: null, confirmedState: 'in_transit' };
+        const facts = { sent: '2026-10-09T08:00:00', planned: '2026-10-11T08:00:00', returned: null, confirmedState: 'in_transit', returned_quantity: 0, last_arrival_at: null };
         const reads = [], previews = [], posts = [];
         let aRegistered = false;
         const row = (opRef, code, registered) => ({ operation_ref: opRef, batch_ref: batchRef, supplier_ref: supplierRef, sequence: code === 'OP-10' ? 10 : 20,
@@ -7339,35 +7780,37 @@ def test_fe_outsourcing_member_change_ends_previous_rejection():
         sb.ctx.__wbStubs = {
           'shared/network/transport.js': { requestKey: p => p + '-' + 'a'.repeat(48) },
           'OutsourcingContract.js': {
-            fields: ['sent', 'planned', 'returned', 'confirmedState'], labels: { sent: '实际发出', planned: '计划回厂', returned: '实际回厂', confirmedState: '确认状态' },
-            states: { in_transit: '在途' }, stamp: v => v, target: t => t, check: (ok, message) => { if (!ok) throw new Error(message); },
+            stamp: v => v, target: t => t, check: (ok, message) => { if (!ok) throw new Error(message); },
             read: async (kind, q, selected, signal, checked) => {
               reads.push(checked);
               return { meta: { snapshot_ref: tok('s') }, data: { items: [row(opA, 'OP-10', aRegistered), row(opB, 'OP-20', false)], page: { number: 1, size: 10, total: 2, pages: 1 } } };
             },
             preview: async input => {
               previews.push(input.target.operation_refs);
-              return { meta: { as_of: '2026-10-10T08:00:00' }, data: { target: targetOf(input), before: null, after: facts, input, write_context: { write_token: tok(String(previews.length)) } } };
+              return { meta: { as_of: '2026-10-10T08:00:00' }, data: { target: targetOf(input), before: null, after: facts, target_quantity: 10, remaining_quantity: 10,
+                reason: input.reason, production_reports: [], input, write_context: { write_token: tok(String(previews.length)) } } };
             },
-            command: async (intent, token) => {
-              posts.push([token, intent.input.target.operation_refs]);
+            command: async (_k, _a, _r, body) => {
+              posts.push([body.write_token, body.input.target.operation_refs]);
               if (posts.length === 1) {
                 aRegistered = true;
                 throw Object.assign(new Error(rejectedA), { code: 'stale_write', status: 409, confirmedUncommitted: true, fields: [] });
               }
-              return { receipt_ref: tok('r'), data: { target: targetOf(intent.input), ...facts, declared_operator: '张三', reason: '发出电镀', local_operator: 'u', confirmed_at: '2026-10-10T08:00:00' } };
+              return { receipt_ref: tok('r'), data: { target: targetOf(body.input), ...facts, target_quantity: 10, remaining_quantity: 10, production_reports: [],
+                declared_operator: '张三', reason: '发出电镀', local_operator: 'u', confirmed_at: '2026-10-10T08:00:00' } };
             },
           },
           'ResourceControls.jsx': controlsStub(R),
-          'WorkbenchFormat.js': { dateTime: String },
+          'WorkbenchFormat.js': { dateTime: String, number: String },
           'WorkbenchTerms.js': { outcomes: { done: x => x + '已完成' }, op_type_categories: {}, merge_modes: {} },
           'WorkbenchGuards.js': { useDirtyGuard: ({ owner }) => owner, confirmLeave: async () => true },
         };
         const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js',
-          'shared/session/preview-session.js', 'OutsourcingSession.js', 'OutsourcingControls.jsx']);
-        const { useCommand } = getMod('OutsourcingSession.js');
+          'shared/session/preview-session.js', 'OutsourcingContract.js', 'OutsourcingControls.jsx']);
+        const { useCommand } = getMod('shared/session/command-session.js');
+        const osContractMod = getMod('OutsourcingContract.js');
         const { Editor } = getMod('OutsourcingControls.jsx');
-        function Host() { return R.createElement(Editor, { item: null, command: useCommand(), onClose() {}, onFinish() {}, onOpen() {} }); }
+        function Host() { return R.createElement(Editor, { item: null, command: useCommand(osContractMod), memory: { open: () => '' }, settlement: { loading: true, done: false, error: null, retry() {}, dismiss: () => false }, onClose() {}, onOpen() {} }); }
         const m = sb.mount(R.createElement(Host));
         await sb.turns();
         const text = () => sb.document.body.textContent;
@@ -7399,6 +7842,118 @@ def test_fe_outsourcing_member_change_ends_previous_rejection():
         await sb.turns();
         sameJson(posts, [[tok('1'), [opA]], [tok('2'), [opB]]], 'B 按自己的预检 P2 确认');
         assert(text().includes('外协登记已完成'), 'B 登记成功');
+        m.unmount();
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_fe_outsourcing_arrival_sync_exit_handler_memory_and_saved_close():
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        // 外协收发：真实 OutsourcingWorkspace / Records / Editor / 共享 command-session / 预检会话 / useQuery / 经办人记忆，只换外协契约的网络口。
+        // 列表把部分回厂写成“已回 X / 共 Y 件”；开窗按本机记忆预填经办人，改了已登记的内容才把原因标必填；
+        // 同步报工被报工核对拒绝时给“取消同步报工，只登记物流”的出口；确收后只写一次经办人记忆，按这次回执刷新列表：
+        // 刷新失败窗口保持并给「刷新保存结果」，重刷成功才关窗并显示保存提示。
+        const sb = createSandbox({});
+        const R = sb.ctx.React;
+        const stored = { aps_workbench_handler_v1: '李四' }, writes = [];
+        sb.ctx.localStorage = { getItem: key => key in stored ? stored[key] : null, setItem: (key, value) => { writes.push(value); stored[key] = value; } };
+        const receiptRef = ref(1601), opRef = ref(1602);
+        const target = { kind: 'single', batch: { business_code: 'B1', label: '轴' }, supplier: { label: '电镀厂' }, part: { business_code: 'P-1', label: '轴' },
+          operations: [{ operation_ref: opRef, sequence: 10, label: '电镀', business_code: 'OP-10', piece: null }] };
+        const receipt = { outsourcing_ref: receiptRef, latest_fact_ref: ref(1603), target, sent: '2026-10-09T08:00:00', planned: '2026-10-11T08:00:00',
+          returned: null, confirmedState: 'partially_returned', returned_quantity: 4, last_arrival_at: '2026-10-10T08:00:00', target_quantity: 10, remaining_quantity: 6,
+          state_label: '部分回厂', overdue: false, awaiting_return: true, issues: [], can_preview: true, reported_quantities: { [opRef]: 4 } };
+        const page = items => ({ number: 1, size: 10, total: items.length, pages: 1 });
+        let failList = false, listReads = 0;
+        const previews = [], posts = [];
+        sb.ctx.__wbStubs = {
+          'shared/network/transport.js': { requestKey: p => p + '-' + 'a'.repeat(48) },
+          'OutsourcingContract.js': {
+            read: async kind => {
+              if (kind === 'history') return { meta: { as_of: '2026-10-11T09:00:00', snapshot_ref: tok('h') }, data: { item: receipt, history: { items: [], page: page([]) } } };
+              listReads++;
+              if (failList) throw Object.assign(new Error('外协登记暂时读不到。'), { code: 'storage_failure' });
+              return { meta: { as_of: '2026-10-11T09:00:00', snapshot_ref: tok('l') }, data: { items: [receipt], page: page([receipt]) } };
+            },
+            preview: async input => {
+              previews.push(input);
+              if (previews.length === 1) throw Object.assign(new Error('这道工序在当前正式计划里没有可登记的安排：还没排产，或所在批次已从当前计划撤出。需要做时请重新排产。'), { code: 'plan_not_writable', status: 409,
+                fields: [{ path: 'sync_production_report', message: '这道工序在当前正式计划里没有可登记的安排：还没排产，或所在批次已从当前计划撤出。需要做时请重新排产。' }] });
+              const after = { ...receipt, confirmedState: 'returned', returned_quantity: 10, last_arrival_at: input.arrival_at, returned: input.arrival_at };
+              return { meta: { as_of: '2026-10-11T09:00:00' }, data: { outsourcing_ref: receiptRef, target, before: receipt, after, target_quantity: 10, remaining_quantity: 0,
+                reason: '外协回厂登记', production_reports: [], input, can_confirm: true, write_context: { write_token: tok('w') } } };
+            },
+            command: async (_kind, _action, _ref, body) => {
+              posts.push([body.write_token, body.input]);
+              failList = true;
+              return { receipt_ref: tok('r'), result: 'committed', data: { ...receipt, outsourcing_ref: receiptRef, confirmedState: 'returned', returned_quantity: 10,
+                production_reports: [], declared_operator: body.input.declared_operator, reason: '外协回厂登记', local_operator: 'u', confirmed_at: '2026-10-11T09:00:00' } };
+            },
+          },
+          'ResourceControls.jsx': { ...controlsStub(R), Field: ({ label, required, children }) => R.createElement('label', { 'data-field': label, 'data-required': String(Boolean(required)) }, label, children) },
+          'ResourceForms.jsx': {
+            SavedNotice: ({ notice }) => R.createElement('div', { 'data-saved-notice': 'true' }, notice.message),
+          },
+          'WorkbenchFormat.js': { dateTime: String },
+          'WorkbenchTerms.js': { outcomes: { done: x => x + '已完成。' }, data_as_of: x => '数据时点 ' + x },
+          'WorkbenchGuards.js': { useDirtyGuard: ({ owner }) => owner, confirmLeave: async () => true },
+          'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+        };
+        const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js',
+          'shared/session/preview-session.js', 'WorkbenchHandlerMemory.js', 'WorkbenchPageContext.jsx', 'OutsourcingContract.js', 'OutsourcingControls.jsx', 'OutsourcingWorkspace.jsx']);
+        const { Content } = getMod('OutsourcingWorkspace.jsx');
+        const m = sb.mount(R.createElement(Content, {}));
+        await sb.turns();
+        const text = () => sb.document.body.textContent;
+        const button = label => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === label) || null;
+        const labelled = label => sb.document.find(n => n.attributes['aria-label'] === label) || null;
+        const field = label => sb.document.find(n => n.attributes['data-field'] === label);
+        assert(text().includes('部分回厂') && text().includes('已回 4 / 共 10 件'), '列表写出部分回厂与已回件数');
+        sb.click(labelled('查看外协登记 OP-10'));
+        await sb.turns();
+        assert(text().includes('已报合格 4 件'), '详情并列显示成员已报合格数量');
+        sb.click(button('登记到货 / 更正'));
+        await sb.turns();
+        assert.equal(sb.handlers(labelled('外协经办人')).value, '李四', '开窗按本机记忆预填经办人');
+        assert.equal(sb.handlers(labelled('同步生成完工报工')).checked, true, '同步生成完工报工默认勾选');
+        assert(!labelled('外协确认状态'), '已有到货件数时不再选确认状态');
+        assert.equal(field('本次核实 / 更正原因').attributes['data-required'], 'false', '只登记到货时原因不必填');
+        sb.change(labelled('实际发出'), '2026-10-09T07:00:00');
+        assert.equal(field('本次核实 / 更正原因').attributes['data-required'], 'true', '改了已登记的发出时间时原因必填');
+        sb.change(labelled('实际发出'), receipt.sent);
+        sb.change(labelled('本次到货数量'), '6');
+        sb.change(labelled('到货时间'), '2026-10-11T08:00:00');
+        sb.click(button('预检核对'));
+        await sb.turns();
+        sameJson(previews[0], { declared_operator: '李四', outsourcing_ref: receiptRef, arrival_quantity: 6, arrival_at: '2026-10-11T08:00:00', sync_production_report: true },
+          '到货三项一起提交，不带原因');
+        assert(text().includes('这道工序在当前正式计划里没有可登记的安排：还没排产，或所在批次已从当前计划撤出。需要做时请重新排产。'), '显示报工核对的拒绝原因');
+        sb.click(button('取消同步报工，只登记物流'));
+        assert.equal(sb.handlers(labelled('同步生成完工报工')).checked, false, '出口把同步勾选取消');
+        assert(!button('取消同步报工，只登记物流'), '取消勾选后出口收起');
+        sb.click(button('预检核对'));
+        await sb.turns();
+        assert.equal(previews[1].sync_production_report, false, '只登记物流的预检');
+        assert(text().includes('这次只登记物流，不生成完工报工'), '预检说明只登记物流');
+        sb.click(button('确认保存外协登记'));
+        await sb.turns();
+        assert.equal(posts.length, 1);
+        sameJson(writes, ['李四'], '服务端确收后写一次经办人记忆');
+        assert(button('刷新保存结果'), '列表刷新失败时窗口保持并给「刷新保存结果」');
+        assert(!sb.document.find(n => n.attributes['data-saved-notice']), '刷新成功之前不显示保存提示');
+        failList = false;
+        const readsBefore = listReads;
+        sb.click(button('刷新保存结果'));
+        await sb.turns();
+        assert.equal(posts.length, 1, '刷新保存结果只重读，不重新提交');
+        assert(listReads > readsBefore, '刷新保存结果重读列表');
+        assert(!sb.document.find(n => n.attributes['data-modal']), '重刷成功即关窗');
+        assert(sb.document.find(n => n.attributes['data-saved-notice']).textContent.includes('外协登记已完成。'), '关窗后显示保存提示');
+        sameJson(writes, ['李四'], '经办人记忆只写一次');
         m.unmount();
         console.log(JSON.stringify({ ok: true }));
         """
@@ -7459,7 +8014,7 @@ def test_fe_field_editor_drafts_replay_and_save_and_continue_contracts():
                 executes.push({ path, write_token: body.write_token, request_key: body.request_key, input: JSON.stringify(body.input) });
                 const next = outcomes.shift();
                 if (next) throw next;
-                return { ok: true, result: 'committed', receipt_ref: tok('r'), data: {} };
+                return { ok: true, result: 'committed', receipt_ref: tok('r'), data: { machine_permissions_added: [] } };
               },
             }),
           },
@@ -7592,13 +8147,16 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
           const mkBatch = (token, setupHours) => ({
             meta: { source: 'production', snapshot_ref: token }, warnings: [],
             data: {
-              ref: bRef, business_code: 'B-1301', label: '轴', status: 'pending', protected: false, display_ready_status: 'yes',
+              ref: bRef, business_code: 'B-1301', label: '轴', plan_code: null, status: 'pending', display_ready_status: 'yes',
               fields: { quantity: 10, due_date: '2026-10-30', priority: 'normal', ready_status: 'yes', ready_date: null, remark: '' },
-              relationships: { part_no: 'P-1', part_name: '轴', completed_count: 0, gap_count: 0, material_requirement_count: 0, plan_reference_count: 0, execution_reference_count: 0 },
+              relationships: { part_no: 'P-1', part_name: '轴', completed_count: 0, gap_count: 0, material_requirement_count: 0, outsourcing_reference_count: 0, execution_reference_count: 0 },
+              plan_membership: { state: 'not_in_plan', version: null }, pinned: false, pin_action: { allowed: false, reason_code: 'not_in_plan', reason: '不在当前正式计划里，不能钉死。' }, split_lineage: { tier: 'main', parent: null, children: [] },
               materials: { count: 0, requirements: [] }, template: { operation_count: 1, diagnostics: [] }, issues: [],
-              operations: [{ ref: opRef, business_code: 'B-1301-10', sequence: 10, label: '车削', source: 'internal', editable: true, resources: {},
+              operations: [{ ref: opRef, business_code: 'B-1301-10', sequence: 10, label: '车削', source: 'internal', resources: {},
                 machine_ref: mRef, operator_ref: oRef, setup_hours: setupHours, unit_hours: 0.5, external_group: null, external_days: null, execution_state: 'pending', issues: [] }],
-              write_context: { write_token: token, capabilities: { 'batch.update': true, 'batch.delete': true, 'batch.operation_update': true, 'batch.materials_update': true, 'batch.sync_confirm': true }, blocked_reasons: [] },
+              write_context: { write_token: token, capabilities: { 'batch.update': true, 'batch.delete': true, 'batch.operation_update': true, 'batch.materials_update': true, 'batch.sync_confirm': true,
+              'batch.withdraw': false, 'batch.split_confirm': true, 'batch.unsplit_confirm': false }, blocked_reasons: [
+              { action: 'batch.withdraw', message: '这个批次不在当前正式计划里，不需要撤出。' }, { action: 'batch.unsplit_confirm', message: '这个批次不是拆批拆出的分卡或子卡，没有可撤销的拆批。' }] },
             },
           });
           let detailQueue = [], keySeq = 0;
@@ -7623,7 +8181,7 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
               }),
               command: async (kind, action, _r, body) => {
                 submits.push({ action, write_token: body.write_token, input: body.input });
-                return { ok: true, result: 'committed', receipt_ref: tok('r'), data: {} };
+                return { ok: true, result: 'committed', receipt_ref: tok('r'), data: {}, warnings: [] };
               },
             },
             'ResourceControls.jsx': controlsStub(R),
@@ -7682,6 +8240,9 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             assert.equal(submits.length, 1);
             assert.equal(submits[0].action, 'operation_update');
             assert.equal(submits[0].write_token, tok('2'), 'M1-⑤①: 单工序提交最新批次写票 T2');
+            // 宿主按这次回执重读列表与批次详情，读完才关窗；等读完再卸载，免得残留读取吃掉下一段的详情应答。
+            for (let i = 0; i < 50 && modal(opTitle); i++) await sb.turns(1);
+            assert(!modal(opTitle), 'M1-⑤①: 保存后刷新成功即关窗');
             m.unmount();
           }
 
@@ -7714,6 +8275,8 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             await sb.turns(3);
             assert.equal(submits.length, 1);
             assert.equal(submits[0].write_token, tok('2'), 'M1-⑤②: 恢复后提交新票 T2');
+            await sb.turns(3);
+            assert(!modal(opTitle), 'M1-⑤②: 保存后刷新成功即关窗');
             m.unmount();
           }
           unsubscribe();
@@ -7743,31 +8306,34 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             'shared/network/transport.js': { requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0') },
             'resource-api.js': {
               forNamespace: () => ({
-                listPage: async kind => ({
-                  meta: { source: 'production', snapshot_ref: tok('l') }, warnings: [],
-                  data: kind === 'operator'
-                    ? { entities: [operator(tok('t'))], page: page([1]), create_context: ctx(tok('k'), { 'operator.create': true }) }
-                    : { entities: [materialEntity()], page: page([1]), create_context: ctx(tok('1'), { 'material.create': true }) },
-                }),
+                listPage: async kind => {
+                  if (kind === 'material' && listFail) throw listFail;
+                  return {
+                    meta: { source: 'production', snapshot_ref: tok('l') }, warnings: [],
+                    data: kind === 'operator'
+                      ? { entities: [operator(tok('t'))], page: page([1]), create_context: ctx(tok('k'), { 'operator.create': true }) }
+                      : { entities: [materialEntity()], page: page([1]), create_context: ctx(listToken, { 'material.create': true }) },
+                  };
+                },
                 list: async kind => {
                   if (kind === 'machine') return { meta: { snapshot_ref: tok('l') }, warnings: [], data: { entities: [{ ref: mRef, business_code: 'M1', label: '车床' }], page: page([1]) } };
-                  if (listFail) throw listFail;
-                  return { meta: { source: 'production', snapshot_ref: tok('l') }, warnings: [], data: { entities: [], page: page([]), create_context: ctx(listToken, { 'material.create': true }) } };
+                  throw new Error('新增刷新走宿主 list.reloadAndWait(listPage)，不得发私有 api.list');
                 },
                 detail: async kind => ({ meta: { source: 'production', snapshot_ref: tok('d'), as_of: '2026-10-12T08:00:00' }, warnings: [], data: kind === 'material' ? materialEntity() : operator(detailToken) }),
+                machinePermissionChoices: async () => ({ operator_ref: opRef, op_types: [], machines: [{ machine_ref: mRef, business_code: 'M1', label: '车床', status: 'active', op_type_refs: [], qualified: true }] }),
                 machinePermissionsPreview: async (_ref, body) => {
                   previews.push(body.write_token); previewRows.push(body.machine_permissions);
                   if (previewFail) { const problem = previewFail; previewFail = null; throw problem; }
-                  return { preview_ref: tok(String(previews.length + 4)), rows: [{ entity_ref: mRef, business_code: 'M1', label: '车床', result: 'update', changes: { skill_level: ['normal', 'expert'] } }],
+                  return { preview_ref: tok(String(previews.length + 4)), rows: [{ entity_ref: mRef, business_code: 'M1', label: '车床', result: 'update', changes: { skill_level: { before: 'normal', after: 'expert' } } }],
                     write_context: ctx(tok(String(previews.length + 4)), { 'operator.machine_permissions': true }) };
                 },
                 command: async (kind, action, _r, body) => {
                   submits.push({ kind, action, write_token: body.write_token });
                   if (rejectTokens.has(body.write_token)) throw Object.assign(new Error('写入依据已过期'), { status: 409, code: 'stale_write', confirmedUncommitted: true });
-                  return { ok: true, result: 'committed', receipt_ref: tok('r'), data: { entity_ref: kind === 'operator' ? opRef : ref(1499) } };
+                  return { ok: true, result: 'committed', receipt_ref: tok('r'), data: { entity_ref: kind === 'operator' ? opRef : ref(1499) }, warnings: [] };
                 },
               }),
-              useCounts: () => ({ summary: { reload() {} } }),
+              useCounts: () => ({ summary: { reloadAndWait: async () => {} } }),
             },
             'ResourceControls.jsx': controlsStub(R),
             'ResourceTables.jsx': Object.assign(({ entities, onOpen }) => R.createElement('div', null, entities.map(row =>
@@ -7817,9 +8383,9 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
           };
           const saveButton = () => createModal().find(n => n.tagName === 'BUTTON' && n.textContent === '保存');
 
-          // ① 新增 409：取消重开仍锁住 T1，直接提交 0 条；刷新读到 T2 后恢复。
+          // ① 新增 409：取消重开仍锁住 T1，直接提交 0 条；刷新走宿主 list.reloadAndWait 读到 T2 后恢复。
           {
-            submits.length = 0; rejectTokens.clear(); rejectTokens.add(tok('1')); listFail = null;
+            submits.length = 0; rejectTokens.clear(); rejectTokens.add(tok('1')); listFail = null; listToken = tok('1');
             const m = await mountNode('material');
             await openCreate();
             fillCreate();
@@ -7832,6 +8398,7 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             assert.equal(saveButton().attributes['data-reason'], '当前资料已变化，请先点「刷新最新资料」核对后再保存。');
             await submitCreate();
             assert.equal(submits.length, 1, 'M1-⑥①: 重开后直接提交发出 0 条重复 T1 命令');
+            listToken = tok('2');
             sb.click(createModal().find(n => n.tagName === 'BUTTON' && n.textContent === '刷新最新资料'));
             await sb.turns(3);
             assert.equal(saveButton().disabled, false, 'M1-⑥①: 刷新读到 T2 后解锁');
@@ -7840,25 +8407,25 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             m.unmount();
           }
 
-          // ② 新增弹窗内刷新失败：取消重开仍锁住 T1，直接提交 0 条；再次刷新成功后恢复。
+          // ② A5 新增弹窗内刷新失败：直接走宿主同一个 list.reloadAndWait，失败时锁住保存并显示错误；
+          //    再次点「刷新最新资料」成功，一次清除宿主 list.error、更新可见列表并发布新票 T2 解锁保存！
           {
-            submits.length = 0; rejectTokens.clear();
-            listFail = Object.assign(new Error('新增依据刷新500'), { status: 500, code: 'internal_error' });
+            submits.length = 0; rejectTokens.clear(); listFail = null; listToken = tok('1');
             const m = await mountNode('material');
             await openCreate();
+            fillCreate();
+            listFail = Object.assign(new Error('新增依据刷新500'), { status: 500, code: 'internal_error' });
             sb.click(createModal().find(n => n.tagName === 'BUTTON' && n.textContent === '刷新最新资料'));
             await sb.turns(3);
             assert(createModal().textContent.includes('新增依据刷新500'));
-            await closeCreate();
-            await openCreate();
-            fillCreate();
-            assert.equal(saveButton().disabled, true, 'M1-⑥②: 刷新失败后取消重开保存仍锁住');
+            assert.equal(saveButton().disabled, true, 'M1-⑥②: 宿主列表刷新失败后保存锁住');
             assert.equal(saveButton().attributes['data-reason'], '最新资料尚未刷新成功，请再次刷新或取消关闭。');
             await submitCreate();
-            assert.equal(submits.length, 0, 'M1-⑥②: 重开后直接提交发出 0 条旧票 T1 命令');
-            listFail = null;
+            assert.equal(submits.length, 0, 'M1-⑥②: 失败期间直接提交发出 0 条旧票 T1 命令');
+            listFail = null; listToken = tok('2');
             sb.click(createModal().find(n => n.tagName === 'BUTTON' && n.textContent === '刷新最新资料'));
             await sb.turns(3);
+            assert(!createModal().textContent.includes('新增依据刷新500'), 'M1-⑥②: 宿主流单源刷新成功后清除残留 list.error');
             assert.equal(saveButton().disabled, false, 'M1-⑥②: 再次刷新成功后解锁');
             await submitCreate();
             sameJson(submits.map(row => row.write_token), [tok('2')], 'M1-⑥②: 恢复后提交新票 T2');
@@ -7994,7 +8561,9 @@ def test_fe_r_resource_live_dispatches_each_entry_receipt():
         _SANDBOX_PREAMBLE
         + r"""
         // ResourceLive 三种入口的回执接法：目录维护把回执和关闭都交回打开它的表单，有回执时另推进宿主版本让背景列表与汇总重读；
-        // 资源文件把回执交回资源页、关闭不用通知；全局日历文件不带回调，回执只推进宿主版本。
+        // 资料与全局日历文件导入确收后窗口留着，按回执写后读结算：等打开它的页面经 request.reload 重读完才关窗，
+        // 再把回执交回资源页（或经 onNotice 交给日历页提示），宿主版本不动；重读进行中锁住关闭，重读失败留窗，手动关闭补交回执一次。
+        // 批量删除回执直接交回资源页、保留回执窗。
         const sb = createSandbox({});
         const R = sb.ctx.React;
         let ws = null, catalog = null, file = null, calendarFile = null;
@@ -8030,32 +8599,71 @@ def test_fe_r_resource_live_dispatches_each_entry_receipt():
         sameJson(closed, ['catalog'], '目录维护关闭交回表单');
         assert.equal(open('catalog'), false);
         assert.equal(ws.externalRevision, 1, '目录维护无回执关闭不推进宿主版本');
-        // 资源文件：回执交回资源页，窗口留着显示回执；关闭不通知。
-        act(() => ws.host.openImport('machine', { refs: [], scope: {}, onCommitted: receipt => fileReceipts.push(receipt) }));
-        act(() => file.onCommitted('file-receipt'));
-        sameJson(fileReceipts, ['file-receipt'], '资源文件回执交回资源页');
-        assert(open('file'), '资源文件回执后窗口留着');
-        assert.equal(ws.externalRevision, 1, '资源文件回执不推进宿主版本');
+        // 资源导入：确收后等资源页按 request.reload 重读完才关窗并交回回执；重读进行中导入窗拿到 loading 的结算，关闭不生效。
+        const calNotices = [];
+        let reloads = 0, releaseReload = null;
+        const deferredReload = () => { reloads++; return new Promise(resolve => { releaseReload = resolve; }); };
+        const fileReceipt = { result: 'committed', receipt_ref: tok('f'), data: {} };
+        act(() => ws.host.openImport('machine', { refs: [], scope: {}, reload: deferredReload, onCommitted: receipt => fileReceipts.push(receipt) }));
+        assert.equal(file.settlement.loading, false, '导入确收前结算空闲');
+        act(() => file.onCommitted(fileReceipt));
+        await sb.turns(2);
+        assert.equal(reloads, 1, '资源导入确收后按 request.reload 重读资源页一次');
+        assert(open('file') && file.settlement.loading === true, '资源页重读进行中导入窗留着，结算为重读中');
+        sameJson(fileReceipts, [], '资源页重读完之前不交回回执');
         act(() => file.onClose());
-        assert.equal(open('file'), false, '资源文件关闭');
-        // 全局日历文件：没有回调，回执推进宿主版本。
-        act(() => ws.host.openCalendarFile('import', { refs: [], scope: {} }));
-        act(() => calendarFile.onCommitted('calendar-receipt'));
-        assert.equal(ws.externalRevision, 2, '全局日历文件回执推进宿主版本');
-        assert(open('calendar-file'), '全局日历文件回执后窗口留着');
-        act(() => calendarFile.onClose());
-        assert.equal(open('calendar-file'), false, '全局日历文件关闭');
+        assert(open('file'), '重读进行中关闭导入窗不生效');
+        releaseReload();
+        await sb.turns(2);
+        sameJson(fileReceipts, [fileReceipt], '资源页重读完后导入回执交回资源页一次');
+        assert.equal(open('file'), false, '资源页重读完后关窗');
+        assert.equal(ws.externalRevision, 1, '资源导入回执不推进宿主版本');
+        // 资源页重读失败：导入窗留着并带着结算错误（窗内给「刷新保存结果」）；手动关闭补交这张回执一次。
+        const fileReceipt2 = { result: 'committed', receipt_ref: tok('g'), data: {} };
+        act(() => ws.host.openImport('machine', { refs: [], scope: {}, reload: async () => { throw new Error('资源页重读失败'); }, onCommitted: receipt => fileReceipts.push(receipt) }));
+        act(() => file.onCommitted(fileReceipt2));
+        await sb.turns(2);
+        assert(open('file') && file.settlement.error && file.settlement.error.message === '资源页重读失败', '资源页重读失败时导入窗留着并带结算错误');
+        sameJson(fileReceipts, [fileReceipt], '资源页重读失败时不交回回执');
+        act(() => file.onClose());
+        sameJson(fileReceipts, [fileReceipt, fileReceipt2], '重读失败后手动关闭补交回执，只交一次');
+        assert.equal(open('file'), false, '手动关闭导入窗');
+        // 批量删除：回执直接交回资源页，保留回执窗直至手动关闭。
+        act(() => ws.host.openBulk('machine', { refs: [ref(2)], scope: {}, onCommitted: receipt => fileReceipts.push(receipt) }));
+        act(() => file.onCommitted('bulk-receipt'));
+        sameJson(fileReceipts, [fileReceipt, fileReceipt2, 'bulk-receipt'], '批量删除回执交回资源页');
+        assert(open('file'), '批量删除保留回执窗');
+        act(() => file.onClose());
+        assert.equal(open('file'), false, '批量删除回执窗手动关闭');
+        // 全局日历文件导入：等日历页按 request.reload 重读完（本月与资料汇总）才关窗并经 onNotice 交给日历页提示，宿主版本不动。
+        act(() => ws.host.openCalendarFile('import', { refs: [], scope: {}, reload: deferredReload, onNotice: item => calNotices.push(item) }));
+        act(() => calendarFile.onCommitted({
+          result: 'committed', receipt_ref: tok('d'),
+          warnings: [{ code: 'cal_warn', message: '含假期排班。' }],
+          data: { summary: { new: 2, update: 1, unchanged: 0 } },
+        }));
+        await sb.turns(2);
+        assert.equal(reloads, 2, '全局日历导入确收后按 request.reload 重读日历页一次');
+        assert(open('calendar-file') && calendarFile.settlement.loading === true, '日历页重读进行中导入窗留着');
+        assert.equal(calNotices.length, 0, '日历页重读完之前不给导入提示');
+        releaseReload();
+        await sb.turns(2);
+        assert.equal(open('calendar-file'), false, '日历页重读完后关窗');
+        assert.equal(ws.externalRevision, 1, '全局日历导入回执不推进宿主版本，页面自己的重读就是刷新');
+        assert.equal(calNotices.length, 1);
+        assert(calNotices[0].message.includes('新增 2 条') && calNotices[0].message.includes('更新 1 条'));
+        assert.equal(calNotices[0].issues.length, 1);
         sameJson(closed, ['catalog'], '其余入口关闭不通知目录维护');
         m.unmount();
 
         // 目录改名后背景列表跟着更新（真实 ResourceLive、资源页、表单、表格与写入会话，只替换资源读写和目录窗本身）：
-        // 设备编辑窗里维护设备组，只浏览就关闭不重读；改名确收后编辑窗还开着，背景列表已显示新组名、汇总重读，窗内未保存的名称保住，
-        // 取消编辑回到列表仍是新名。新增设备窗里维护设备组改名确收后，已填内容保住，用改名后读到的新票保存。
+        // 设备编辑窗里维护设备组，只浏览就关闭不重读；改名确收后编辑窗还开着，背景列表已显示新组名、编辑详情重读与汇总重读各自保真，窗内未保存的名称保住；
+        // 新增设备窗里维护设备组改名确收后直接消费宿主列表刷新交出的 create_context，零 api.list 双读，列表刷新期间保住草稿并禁用旧票提交。
         {
           const M1 = ref(1501), G1 = ref(1502), T1 = ref(1503);
           const server = { group: '一组', version: 1 };
-          const pageReads = [], countKeys = [], catalogChanges = [], submits = [];
-          let keySeq = 0, catalogProps = null;
+          const pageReads = [], listReads = [], detailReads = [], countKeys = [], catalogChanges = [], submits = [];
+          let keySeq = 0, catalogProps = null, pendingPageResolve = null, holdNextPage = false;
           const writeContext = (token, capabilities) => ({ write_token: token, capabilities, blocked_reasons: [] });
           const machine = () => ({ ref: M1, business_code: 'M-1501', label: '车床', status: 'active', issues: [], fields: { category: 'internal' },
             relationships: { op_types: [{ ref: T1, business_code: 'T-1', label: '车削', status: 'active' }], op_type_refs: [T1],
@@ -8065,19 +8673,26 @@ def test_fe_r_resource_live_dispatches_each_entry_receipt():
           const listing = () => envelope({ entities: [machine()], page: { number: 1, size: 20, total: 1, pages: 1 },
             create_context: writeContext(tok('klm'[server.version - 1]), { 'machine.create': true }) });
           const api = {
-            listPage: async (kind, scope) => { pageReads.push([kind, scope.snapshot_ref || null]); return listing(); },
-            list: async () => listing(),
-            detail: async () => envelope(machine()),
+            listPage: async (kind, scope) => {
+              pageReads.push([kind, scope.snapshot_ref || null]);
+              if (holdNextPage) {
+                holdNextPage = false;
+                await new Promise(resolve => { pendingPageResolve = resolve; });
+              }
+              return listing();
+            },
+            list: async (kind, scope) => { listReads.push([kind, scope]); return listing(); },
+            detail: async (kind, entityRef) => { detailReads.push([kind, entityRef]); return envelope(machine()); },
             command: async (kind, action, entityRef, body) => {
               submits.push({ action, write_token: body.write_token, input: body.input });
-              return { ok: true, result: 'committed', receipt_ref: tok('r'), data: { entity_ref: entityRef || ref(1509) } };
+              return { ok: true, result: 'committed', receipt_ref: tok('r'), data: { entity_ref: entityRef || ref(1509) }, warnings: [] };
             },
           };
           const sbLive = createSandbox({});
           const RL = sbLive.ctx.React;
           sbLive.ctx.__wbStubs = {
             'shared/network/transport.js': { requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0') },
-            'resource-api.js': { forNamespace: () => api, useCounts: key => { countKeys.push(key); return { summary: { reload() {} } }; } },
+            'resource-api.js': { forNamespace: () => api, useCounts: key => { countKeys.push(key); return { summary: { reloadAndWait: async () => {} } }; } },
             'ResourceCatalog.jsx': props => { catalogProps = props; return RL.createElement('div', { 'data-open': 'catalog' }); },
             'ResourceControls.jsx': Object.assign(controlsStub(RL), {
               // 关系选择器只留目录维护入口；关系显示读投影里的关系对象名称（ResourceControls.relationLabels 的口径）。
@@ -8141,6 +8756,8 @@ def test_fe_r_resource_live_dispatches_each_entry_receipt():
           assert(modal('编辑设备'), '编辑窗还开着');
           assert.equal(shownGroup(), '二组', '目录改名确收后背景列表显示新组名');
           sameJson(pageReads, [['machine', null], ['machine', null]], '背景列表丢开旧票重读一次');
+          assert.equal(detailReads.length, 2, '编辑表单目录改名后重读一次详情拿新写票');
+          sameJson(listReads, [], '编辑路径零多余 api.list 读取');
           sameJson(Array.from(new Set(countKeys)), ['0:0', '0:1'], '汇总随宿主版本重读');
           sameJson(catalogChanges, [[{ ref: G1, deleted: false, business_code: 'G-1', label: '二组', status: 'active', fields: {} }]], '目录改动原样交回设备组选择');
           assert.equal(input('编辑设备', 'label').value, '车床改', '编辑窗里未保存的名称保住');
@@ -8158,9 +8775,22 @@ def test_fe_r_resource_live_dispatches_each_entry_receipt():
           sbLive.change(modal('新增设备').find(n => n.tagName === 'SELECT' && n.attributes.name === 'status'), 'active');
           sbLive.click(button('维护设备组', modal('新增设备')));
           await sbLive.turns();
-          await renameGroup('三组');
+          holdNextPage = true;
+          server.group = '三组'; server.version += 1;
+          sbLive.ctx.ReactDOM.flushSync(() => catalogProps.onCommitted({ ok: true, result: 'committed', receipt_ref: tok('c'), data: { entity_ref: G1 } },
+            [{ ref: G1, deleted: false, business_code: 'G-1', label: '三组', status: 'active', fields: {} }]));
+          await sbLive.turns();
+          assert.equal(input('新增设备', 'business_code').value, 'M-NEW', '宿主列表刷新期间新增窗已填编号保住');
+          assert.equal(input('新增设备', 'label').value, '新车床', '宿主列表刷新期间新增窗已填名称保住');
+          assert.equal(button('保存', modal('新增设备')).disabled, true, '宿主列表刷新期间禁用旧票保存');
+          assert.equal(pendingPageResolve !== null, true, '宿主列表刷新正在进行');
+          pendingPageResolve();
+          pendingPageResolve = null;
+          await sbLive.turns();
           assert.equal(shownGroup(), '三组', '新增窗开着时背景列表显示新组名');
-          assert.equal(pageReads.length, 3, '背景列表随这次确收再重读一次');
+          assert.equal(pageReads.length, 3, '背景列表随这次确收仅重读一次');
+          sameJson(listReads, [], '新增表单目录改名后直接消费宿主列表 create_context，零 api.list 双读');
+          assert.equal(button('保存', modal('新增设备')).disabled, false, '宿主列表刷新完成后启用新票保存');
           assert.equal(input('新增设备', 'business_code').value, 'M-NEW', '新增窗已填编号保住');
           assert.equal(input('新增设备', 'label').value, '新车床', '新增窗已填名称保住');
           sbLive.submitForm(modal('新增设备').find(n => n.tagName === 'FORM'));
@@ -8189,7 +8819,7 @@ def test_fe_process_restored_sort_is_admitted_once_by_the_resource_host():
         let fileRequest = null;
         sb.ctx.__wbStubs = {
           // 准入失败时资源页按默认资料页打开，它的列表读取挂起不答。
-          'resource-api.js': { forNamespace: () => ({ listPage: () => new Promise(() => {}) }), useCounts: () => ({ summary: { reload() {} } }) },
+          'resource-api.js': { forNamespace: () => ({ listPage: () => new Promise(() => {}) }), useCounts: () => ({ summary: { reloadAndWait: async () => {} } }) },
           'shared/session/command-session.js': { useCommand: () => commandStub({ busy: false, phase: 'idle', unconfirmed: false }) },
           'shared/session/write-basis.js': { useWriteBasis: () => ({ current: null }) },
           'ProcessAPI.js': {
@@ -8202,7 +8832,7 @@ def test_fe_process_restored_sort_is_admitted_once_by_the_resource_host():
           'ResourceTableHeader.jsx': props => { headers[props.column.key] = props; return null; },
           'ProcessControls.jsx': ({ onAction, disabled }) => R.createElement('button', { type: 'button', disabled: Boolean(disabled), onClick: () => onAction('route', 'export') }, '导出工艺路线'),
           'ProcessFileActions.jsx': props => { fileRequest = props.request; return null; },
-          'ProcessCollectionActions.jsx': () => null, 'ProcessDetail.jsx': () => null,
+          'ProcessCollectionActions.jsx': () => null, 'ProcessSupplierReassignDialog.jsx': () => null, 'ProcessOpTypeMatchDialog.jsx': () => null, 'ProcessDetail.jsx': () => null,
           'ResourceControls.jsx': controlsStub(R), 'ResourceTables.jsx': Object.assign(() => null, { Pager: () => null }),
           'ResourceForms.jsx': { Feedback: () => null }, 'ResourceRail.jsx': () => null, 'ResourceMetrics.jsx': () => null,
           'MachineDowntimePanel.jsx': () => null, 'OperatorCalendarPanel.jsx': () => null, 'OperatorMachinePermissions.jsx': () => null,
@@ -8263,7 +8893,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
     report = _run_node(
         _SANDBOX_PREAMBLE
         + r"""
-        // FE5：个人日历范围清除、全局日历批量维护、基础资料文件批量操作，能否确认只看当前有没有已发布预检。
+        // FE5：个人日历按范围清除、全局日历批量维护、基础资料文件批量操作，能否确认只看当前有没有已发布预检。
         // 全部用真实 useCommand 与 usePublishedPreview，断言实际发了哪张票。
         const now = new Date(), curY = now.getFullYear(), curM = now.getMonth() + 1;
         const dateOf = d => curY + '-' + String(curM).padStart(2, '0') + '-' + String(d).padStart(2, '0');
@@ -8292,8 +8922,10 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
               const token = tok(String(++rangeSeq));
               rangeTokens.push(token);
               return sb.arrive({ meta: { snapshot_ref: tok('p') }, warnings: [], data: {
-                operator_ref: opRef, range: body.input, count: 1, days: [{ date: dateOf(1) }],
-                write_context: { write_token: token, capabilities: { 'operator.calendar_range_clear': true }, blocked_reasons: [] },
+                operator_ref: opRef, range: body.input, counts: { selected: 1, changed: 1 },
+                days: [{ date: dateOf(1), result: 'delete', after: null, before: { date: dateOf(1), explicit: true, calendar_ref: ref(1602), periods,
+                  day_type: 'workday', efficiency: 1, allow_normal: 'yes', allow_urgent: 'yes', remark: '' } }],
+                write_context: { write_token: token, capabilities: { 'operator.calendar_range': true }, blocked_reasons: [] },
               } });
             },
             command: async (_k, action, _r, body) => {
@@ -8326,7 +8958,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
           function OpHost() {
             return R.createElement(OperatorCalendarPanel, {
               entity: { ref: opRef, business_code: 'OP-1601' }, command: useCommand(opApi),
-              onClose() {}, refreshState: {}, onRefresh() {}, Feedback,
+              onClose() {}, reloadList: async () => {}, Feedback,
             });
           }
           const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
@@ -8335,7 +8967,9 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
           const openRange = async () => {
             const host = sb.mount(R.createElement(OpHost));
             await sb.turns(3);
-            sb.click(btn('按日期范围清除'));
+            sb.click(btn('按日期范围维护'));
+            await sb.turns(2);
+            sb.click(btn('清除单独设置，恢复默认'));
             await sb.turns(2);
             return host;
           };
@@ -8344,7 +8978,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
             await previewRange();
             sb.click(confirmBtn());
             await sb.turns(3);
-            sameJson(clears, [['calendar_range_clear', tok('1')]], 'FE5-①: 确认送范围预检票 P1');
+            sameJson(clears, [['calendar_range', tok('1')]], 'FE5-①: 确认送范围预检票 P1');
             assert(!confirmBtn(), 'FE5-①: P1 被拒后撤下，确认入口不再出现');
             const clearRejected = '这段日期的个人日历已变化，没有清除。';
             assert(sb.document.body.textContent.includes(clearRejected), 'FE5-①: 范围清除被拒的反馈可见');
@@ -8362,7 +8996,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
             assert(confirmBtn() && !confirmBtn().disabled, 'FE5-①: 重检普通 500 保留 P2，仍可确认');
             sb.click(confirmBtn());
             await sb.turns(3);
-            sameJson(clears, [['calendar_range_clear', tok('1')], ['calendar_range_clear', tok('2')]], 'FE5-①: P1 被拒后重新预检，实际送 P2');
+            sameJson(clears, [['calendar_range', tok('1')], ['calendar_range', tok('2')]], 'FE5-①: P1 被拒后重新预检，实际送 P2');
             host.unmount();
           }
           {
@@ -8392,7 +9026,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
               if (previewFail) { const problem = previewFail; previewFail = null; throw problem; }
               const n = ++previewSeq;
               return sb.arrive({ meta: { source: 'production' }, warnings: [], data: {
-                preview_ref: tok(String(n)), expires_at: '2099-10-12T10:00:00',
+                preview_ref: tok(String(n)), expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
                 counts: { selected: 2, changed: 2, unchanged: 0 },
                 request: { start_date: '2026-10-01', end_date: '2026-10-02', scope: 'all' },
                 days: [{ date: '2026-10-01', changed: true, before: {}, after: {} }, { date: '2026-10-02', changed: true, before: {}, after: {} }],
@@ -8415,7 +9049,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
             'resource-api.js': { forNamespace: () => calApi },
             'CalendarContract.js': { path: 'calendar', draft: () => ({ type: 'work', eff: '100', note: '', periods: [] }), sameDraft: () => true, input: () => ({ day_type: 'workday' }) },
             'ResourceControls.jsx': controlsStub(R),
-            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+            'CalendarFields.jsx': { Fields: () => null, Segment: () => null, Policy: () => null, fieldPaths: () => [] },
             'ResourceForms.jsx': { Feedback: () => null },
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'fe5-range', confirmLeave: async () => true },
@@ -8425,7 +9059,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
           const { useCommand } = getMod('shared/session/command-session.js');
           const { CalendarRangeDialog } = getMod('CalendarRangeDialog.jsx');
           function RangeHost() {
-            return R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: useCommand(calApi), onClose() {}, refreshState: {}, onRefresh() {} });
+            return R.createElement(CalendarRangeDialog, { month: { year: 2026, month: 10 }, defaultPeriods: [], command: useCommand(calApi), onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
           }
           const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
           const confirmBtn = () => btn('确认全部 2 天');
@@ -8498,13 +9132,13 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
             'WorkbenchTerms.js': { download_started: String },
             'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js',
-            'shared/ui/file-input.js', 'ResourceMaterialContract.js', 'ResourceMaterialActions.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/query.js',
+            'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ResourceMaterialContract.js', 'ResourceMaterialActions.jsx']);
           const { ResourceMaterialActions } = getMod('ResourceMaterialActions.jsx');
           const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
           const ack = () => sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox');
           const host = sb.mount(R.createElement(ResourceMaterialActions, {
-            mode: 'bulk', request: { snapshot_ref: tok('s'), scope: { size: 20 }, refs: [ref(1701)] }, onClose() {}, onCommitted() {},
+            mode: 'bulk', request: { snapshot_ref: tok('s'), scope: { size: 20 }, refs: [ref(1701)] }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onCommitted() {},
           }));
           sb.click(btn('开始预检'));
           await sb.turns(3);
@@ -8532,10 +9166,11 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
 
         // ④ 基础资料文件导入（同一流程承载基础资料文件、关联文件、日历文件三个宿主）：文件 A 确认被拒后选择文件 B，
         //    A 的拒绝立即消失、B 还没上传；换格式同样结束上一份文件的拒绝。之后预检才上传新文件，确认实际送新预检的票。
+        //    导入窗由真实宿主 ResourceLive 挂出（资源页换成只拿宿主入口的占位），确收后走宿主的写后读结算收尾。
         //    真实 useCommand + usePublishedPreview + ResourceForms.Feedback，只替换网络应答和无关外观。
         {
-          let keySeq = 0, previewSeq = 0, previewFail = null;
-          const uploads = [], confirms = [];
+          let keySeq = 0, previewSeq = 0, previewFail = null, ws = null, releaseReload = null;
+          const uploads = [], confirms = [], reloads = [], delivered = [];
           const expiresAt = new Date(Date.now() + 600000).toISOString();
           const rejection = '导入预检已过期，物料没有导入。请重新预检。';
           const fileApi = {
@@ -8545,7 +9180,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
               const token = tok(String(++previewSeq));
               return sb.arrive({ meta: { snapshot_ref: tok('i') }, warnings: [], data: {
                 preview_ref: token, operation: 'material.import', expires_at: expiresAt, can_confirm: true, summary: { rejected: 0 },
-                rows: [{ entity_ref: ref(1801), requires_confirmation: false }],
+                rows: [{ entity_ref: ref(1801), requires_confirmation: false, errors: [] }],
                 write_context: { write_token: token, capabilities: { 'material.import': true }, blocked_reasons: [] },
               } });
             },
@@ -8569,10 +9204,19 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
             'WorkbenchFormat.js': { number: String, dateTime: String },
             'WorkbenchTerms.js': { download_started: String, op_type_categories: {}, merge_modes: {}, outcomes: { done: verb => verb + '已完成。' } },
             'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'ResourceWorkspace.jsx': Object.assign(props => { ws = props; return null; }, { navigation: () => ({ context: null }) }),
+            'ProcessWorkspace.jsx': () => null,
+            'ResourceCalendar.jsx': () => null,
+            'ResourceCatalog.jsx': () => null,
+            'CalendarFileActions.jsx': () => null,
+            'RelationFileActions.jsx': () => null,
+            'ResourceFileActions.jsx': () => null,
+            'CalendarFileContract.js': { labels: {} },
+            'RelationFileContract.js': { labels: {} },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js',
-            'shared/ui/file-input.js', 'ResourceMaterialContract.js', 'ResourceForms.jsx', 'ResourceMaterialActions.jsx']);
-          const { ResourceMaterialActions } = getMod('ResourceMaterialActions.jsx');
+          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/query.js',
+            'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ResourceMaterialContract.js', 'ResourceForms.jsx', 'ResourceMaterialActions.jsx', 'ResourceLive.jsx']);
+          const { ResourceLive } = getMod('ResourceLive.jsx');
           const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
           const shows = text => sb.document.body.textContent.includes(text);
           const head = bytes => ({ arrayBuffer: async () => new Uint8Array(bytes).buffer });
@@ -8588,9 +9232,9 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
             sb.click(btn('确认导入'));
             await sb.turns(3);
           };
-          const host = sb.mount(R.createElement(ResourceMaterialActions, {
-            mode: 'import', request: { snapshot_ref: tok('s'), scope: { size: 20 }, refs: [] }, onClose() {}, onCommitted() {},
-          }));
+          const host = sb.mount(R.createElement(ResourceLive, { onNavigate() {}, initialContext: {} }));
+          sb.ctx.ReactDOM.flushSync(() => ws.host.openImport('material', { snapshot_ref: tok('s'), scope: { size: 20 }, refs: [], onNotice() {},
+            reload: () => new Promise(resolve => { reloads.push(1); releaseReload = resolve; }), onCommitted: receipt => delivered.push(receipt.receipt_ref) }));
           pick(xlsx('物料A.xlsx'));
           await preflightAndConfirm();
           sameJson(confirms, [tok('1')], 'FE4-④: 确认送文件 A 预检的票 P1');
@@ -8611,14 +9255,436 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
           sameJson(confirms, [tok('1'), tok('2')], 'FE4-④: 确认送文件 B 预检的票 P2');
           assert(shows(rejection), 'FE4-④: 文件 B 被拒的中文反馈可见');
           sb.click(btn('CSV (.csv)'));
-          assert(!shows(rejection), 'FE4-④: 换格式后，上一份文件的拒绝立即消失');
-          assert.equal(uploads.length, 3, 'FE4-④: 换格式不上传');
+          assert(shows(rejection), 'FE4-④: 切换模板下载格式不影响已选文件与既有拒绝反馈');
+          assert.equal(uploads.length, 3, 'FE4-④: 换模板格式不上传');
           pick(csv('物料C.csv'));
+          assert(!shows(rejection), 'FE4-④: 选择合规新文件 C 后，上一份文件的拒绝立即消失');
           await preflightAndConfirm();
           sameJson(uploads.at(-1), ['物料C.csv', 'csv'], 'FE4-④: 按新格式上传文件 C');
           sameJson(confirms, [tok('1'), tok('2'), tok('3')], 'FE4-④: 确认实际送文件 C 的新预检票 P3');
-          assert(shows('导入结果已确认。'), 'FE4-④: 文件 C 导入完成');
+          // 文件 C 确收：宿主按回执让资源页经 request.reload 重读；读回进行中窗内由 SavedResult 说明状态、「完成」锁住，
+          // 读回成功宿主当即关窗，把回执交回资源页一次，窗内不另出完成行。
+          await sb.turns(3);
+          sameJson([reloads.length, delivered], [1, []], 'FE4-④: 文件 C 确收后宿主按回执重读资源页一次，读回前不交回回执');
+          assert(shows('正在刷新当前页面…') && btn('完成').disabled, 'FE4-④: 读回当前页面期间窗内由 SavedResult 说明状态，「完成」锁住');
+          releaseReload();
+          await sb.turns(3);
+          assert(!sb.document.find(n => n.attributes && n.attributes['data-modal'] !== undefined), 'FE4-④: 读回成功宿主关窗');
+          sameJson(delivered, [tok('r')], 'FE4-④: 回执交回资源页一次');
           host.unmount();
+        }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_fe_file_import_followups_withdraw_issue_sheet_prune_and_one_step_export():
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        // 文件导入窗的四件事，真实 useCommand + usePublishedPreview + 真实窗口，只换网络应答与外观控件：
+        // ① 本地读文件失败撤下旧预检并统一提示；② 有问题项才给问题清单，点了按这份预检的编号下载 CSV；
+        // ③ 剔除报错行后按保留源重跑，之后「重新预检」也不重传文件，换票清勾选，「更换文件」回到上传；
+        // ④ 一次点击导出：过期整次重取一次（有读票续票、日历直接重取），存盘成功才带提示关窗，失败留窗。
+        let keySeq = 0;
+        const uploads = [], prunes = [], downloads = [], saved = [], closed = [], listCalls = [], exportBodies = [];
+        const queue = [];
+        const take = () => { const next = queue.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? next() : next; };
+        const expiresAt = new Date(Date.now() + 600000).toISOString();
+        const row = (number, errors = [], requires = false) => ({ row: number, business_code: 'MAT-' + number, entity_ref: null, action: 'create',
+          result: errors.length ? 'rejected' : 'new', before: null, after: {}, changes: {}, notes: [], reference_fields: [], reference_count: 0,
+          requires_confirmation: requires, errors: errors.map(message => ({ row: number, field: 'business_code', code: 'duplicate_entry', message })) });
+        const imported = (token, rows) => ({ meta: { snapshot_ref: null }, warnings: [], data: {
+          preview_ref: token, operation: 'material.import', expires_at: expiresAt, can_confirm: rows.every(item => !item.errors.length),
+          summary: { rejected: rows.filter(item => item.errors.length).length }, rows,
+          write_context: { write_token: token, capabilities: { 'material.import': true }, blocked_reasons: [] } } });
+        const fileApi = {
+          list: async (kind, scope) => { listCalls.push([kind, scope.snapshot_ref]); return { meta: { snapshot_ref: tok('t') }, warnings: [], data: {} }; },
+          preview: async (path, body) => {
+            if (path.endsWith('/preview-prune')) prunes.push([path, body.preview_ref]);
+            else if (path === 'imports/material/preview') uploads.push(body.get('file').name);
+            else exportBodies.push([path, body]);
+            return take();
+          },
+          download: async (path, scope) => { downloads.push([path, scope]); return take(); },
+          command: async () => { throw new Error('这个用例不确认导入'); },
+        };
+        const sb = createSandbox({});
+        const R = sb.ctx.React;
+        sb.ctx.FormData = class { constructor() { this.fields = new Map(); } append(key, value) { this.fields.set(key, value); } get(key) { return this.fields.get(key); } };
+        sb.ctx.__wbStubs = {
+          'shared/network/transport.js': {
+            requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0'), types: { csv: 'text/csv', xlsx: 'application/xlsx' },
+            download: async (path, query, options) => { downloads.push([path, query, options.types]); return take(); },
+            saveBlob: name => saved.push(name),
+          },
+          'resource-api.js': { forNamespace: () => fileApi },
+          'ResourceControls.jsx': controlsStub(R),
+          'ResourceForms.jsx': { Feedback: () => null },
+          'ResourceMaterialPreview.jsx': () => null,
+          'WorkbenchGuards.js': { useDirtyGuard: () => 'followups', confirmLeave: async () => true },
+          'WorkbenchFormat.js': { number: String, dateTime: String },
+          'WorkbenchTerms.js': { download_started: name => '已交给浏览器下载：' + name },
+          'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+        };
+        const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/query.js',
+          'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ResourceMaterialContract.js', 'CalendarFileContract.js', 'ResourceMaterialActions.jsx', 'CalendarFileActions.jsx']);
+        const { ResourceMaterialActions } = getMod('ResourceMaterialActions.jsx');
+        const { CalendarFileActions } = getMod('CalendarFileActions.jsx');
+        const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text) || null;
+        const usable = text => Boolean(btn(text)) && !btn(text).disabled;
+        const shows = text => sb.document.body.textContent.includes(text);
+        const ack = () => sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox') || null;
+        const xlsx = (name, reads) => ({ name, size: 16, slice: () => ({ arrayBuffer: async () => {
+          const next = reads.shift();
+          if (next === 'unreadable') throw new DOMException('The requested file could not be read.', 'NotReadableError');
+          return new Uint8Array([80, 75, 3, 4]).buffer;
+        } }) });
+        const pick = file => {
+          const input = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+          sb.ctx.ReactDOM.flushSync(() => sb.handlers(input).onChange({ target: { files: [file], value: file.name }, currentTarget: input }));
+        };
+        const importWindow = () => sb.mount(R.createElement(ResourceMaterialActions, {
+          mode: 'import', request: { snapshot_ref: tok('s'), scope: { size: 20 }, refs: [] }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose(notice) { closed.push(notice); }, onCommitted() {},
+        }));
+
+        // ①
+        {
+          const host = importWindow();
+          pick(xlsx('物料A.xlsx', ['ok', 'unreadable']));
+          queue.push(imported(tok('1'), [row(2)]));
+          sb.click(btn('开始预检'));
+          await sb.turns(3);
+          assert(usable('确认导入'), '①: 预检发布后可以确认');
+          sb.click(btn('重新预检'));
+          await sb.turns(3);
+          assert(!btn('确认导入'), '①: 重检时读不到文件，旧预检撤下');
+          assert(shows('重新预检没有完成，旧的预检结果已作废。改过文件请重新选择文件；没改过请确认软件仍在运行后重试。'), '①: 统一提示两种出路');
+          sameJson(uploads, ['物料A.xlsx'], '①: 读不到文件就不上传');
+          const fileInput1 = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+          sb.click(btn('更换文件'));
+          assert.equal(fileInput1._clicked, 1, '①: 点「更换文件」直接触发隐藏文件框');
+          // 原生取消（空列表）不破坏已有状态
+          sb.ctx.ReactDOM.flushSync(() => sb.handlers(fileInput1).onChange({ target: { files: [], value: '' }, currentTarget: fileInput1 }));
+          assert(shows('物料A.xlsx'), '①: 原生文件框点取消保留原文件');
+          pick(xlsx('物料A2.xlsx', ['ok']));
+          assert(!shows('重新预检没有完成') && shows('物料A2.xlsx'), '①: 选入新合规文件后替换来源并清除旧错');
+          host.unmount();
+        }
+
+        // ② ③
+        {
+          uploads.length = 0;
+          const host = importWindow();
+          pick(xlsx('物料B.xlsx', ['ok', 'ok']));
+          queue.push(imported(tok('2'), [row(2)]));
+          sb.click(btn('开始预检'));
+          await sb.turns(3);
+          assert(!btn('下载问题清单') && !btn('剔除报错行后重新预检'), '②: 全部通过时不出问题清单和剔错');
+          queue.push(imported(tok('3'), [row(2, ['文件里有重复的编号']), row(3, ['文件里有重复的编号']), row(4, [], true), row(5)]));
+          sb.click(btn('重新预检'));
+          await sb.turns(3);
+          assert(!ack(), '②: 整批不能提交时不出核对勾选');
+          assert(usable('下载问题清单') && usable('剔除报错行后重新预检'), '②: 有报错行也有可保留的行，两个按钮都给');
+          queue.push({ filename: '物料导入问题.csv', blob: {} });
+          sb.click(btn('下载问题清单'));
+          await sb.turns(3);
+          sameJson(downloads.at(-1), ['/api/workbench/v1/imports/material/import-errors', { preview_ref: tok('3') }, ['text/csv']], '②: 按这份预检的编号下载 CSV');
+          sameJson(saved, ['物料导入问题.csv'], '②: 交给浏览器保存');
+          assert(shows('已交给浏览器下载：物料导入问题.csv'), '②: 窗内提示已开始下载');
+          queue.push(imported(tok('4'), [row(4, [], true), row(5)]));
+          sb.click(btn('剔除报错行后重新预检'));
+          await sb.turns(3);
+          sameJson(prunes, [['imports/material/preview-prune', tok('3')]], '③: 剔错重检送当前预检的编号');
+          sameJson(uploads, ['物料B.xlsx', '物料B.xlsx'], '③: 剔错重检不重传文件');
+          assert(shows('已剔除第 2、3 行，共 2 行'), '③: 写明这次是按剔过报错行的内容预检，剔掉了原文件哪几行');
+          assert(!btn('下载问题清单'), '③: 剔后没有问题项');
+          assert.equal(ack().checked, false, '③: 剔后预检要核对关键项');
+          sb.change(ack(), '', true);
+          assert(usable('确认导入'), '③: 勾选后可以确认');
+          queue.push(imported(tok('5'), [row(4, [], true), row(5)]));
+          sb.click(btn('重新预检'));
+          await sb.turns(3);
+          sameJson(prunes.at(-1), ['imports/material/preview-prune', tok('4')], '③: 剔过之后的重新预检按保留源重跑');
+          sameJson(uploads, ['物料B.xlsx', '物料B.xlsx'], '③: 重新预检也不重传文件');
+          assert.equal(ack().checked, false, '③: 换票清掉旧的核对勾选');
+          // 库在两次预检之间变了：首次上传就存在的第 5 行因库内变化被拒，再点「重新预检」时这行也一并剔掉，说明里的行号跟着累计。
+          queue.push(imported(tok('7'), [row(4, [], true), row(5, ['库里已有这个编号'])]));
+          sb.click(btn('重新预检'));
+          await sb.turns(3);
+          assert(!ack() && shows('已剔除第 2、3 行，共 2 行'), '③: 有新报错行时整批不能提交，说明仍是上次剔掉的行');
+          queue.push(imported(tok('8'), [row(4, [], true)]));
+          sb.click(btn('重新预检'));
+          await sb.turns(3);
+          sameJson(prunes.at(-1), ['imports/material/preview-prune', tok('7')], '③: 又一次按保留源重跑');
+          assert(shows('已剔除第 2、3、5 行，共 3 行'), '③: 重跑时去掉的新报错行也写进说明');
+          const fileInput3 = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+          sb.click(btn('更换文件'));
+          assert.equal(fileInput3._clicked, 1, '③: 更换文件直接打开隐藏文件框');
+          // 误拖入多文件或非法后缀不破坏既有保留源与已发布预检票
+          sb.ctx.ReactDOM.flushSync(() => sb.handlers(fileInput3).onChange({ target: { files: [xlsx('a.xlsx', []), xlsx('b.xlsx', [])], value: '' }, currentTarget: fileInput3 }));
+          assert(Boolean(btn('确认导入')) && shows('一次只能上传一个文件。'), '③: 多文件错误提示但保留既有预检与保留源');
+          pick(xlsx('物料C.xlsx', ['ok']));
+          assert(!btn('确认导入') && shows('物料C.xlsx'), '③: 选入新合规文件后撤下旧预检并替换为本机新文件');
+          queue.push(imported(tok('6'), [row(2)]));
+          sb.click(btn('开始预检'));
+          await sb.turns(3);
+          sameJson(uploads.at(-1), '物料C.xlsx', '③: 换文件后重新上传');
+          assert.equal(prunes.length, 4, '③: 换文件后的预检不走保留源');
+          host.unmount();
+        }
+
+        // ④
+        {
+          saved.length = 0;
+          const exported = (token, count) => ({ meta: { snapshot_ref: tok('t') }, warnings: [], data: { export_ref: token, row_count: count, expires_at: expiresAt } });
+          const stale = () => Object.assign(new Error('导出依据已过期'), { code: 'snapshot_stale', status: 409 });
+          const host = sb.mount(R.createElement(ResourceMaterialActions, {
+            mode: 'export', request: { snapshot_ref: tok('s'), scope: { size: 20 }, refs: [] }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose(notice) { closed.push(notice); }, onCommitted() {},
+          }));
+          assert(!btn('开始预检') && !btn('下载文件'), '④: 导出没有单独的预检与下载两步');
+          queue.push(exported(tok('e'), 7), stale(), exported(tok('f'), 7), { filename: '物料清单.xlsx', contentType: 'application/xlsx', blob: {} });
+          sb.click(btn('导出'));
+          await sb.turns(6);
+          sameJson(exportBodies.map(([path, body]) => [path, body.selection, body.snapshot_ref]),
+            [['exports/material/preview', 'filtered', tok('s')], ['exports/material/preview', 'filtered', tok('t')]], '④: 默认当前筛选；过期续票后整次重取一次');
+          sameJson(listCalls, [['material', undefined]], '④: 只续一次列表读票');
+          sameJson(saved, ['物料清单.xlsx'], '④: 一次点击就存盘');
+          sameJson(closed, [{ message: '已交给浏览器下载：物料清单.xlsx（共 7 条）', issues: [] }], '④: 存盘成功才带提示关窗');
+          queue.push(exported(tok('g'), 7), Object.assign(new Error('下载没有完成'), { code: 'storage_failure', status: 500 }));
+          sb.click(btn('导出'));
+          await sb.turns(6);
+          assert(shows('下载没有完成') && closed.length === 1, '④: 下载失败留窗显示错误');
+          host.unmount();
+          exportBodies.length = 0; closed.length = 0;
+          const calendar = sb.mount(R.createElement(CalendarFileActions, {
+            kind: 'work_calendar', mode: 'export', request: { refs: [], scope: {}, month: { year: 2026, month: 10 } }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
+            onClose(notice) { closed.push(notice); }, onCommitted() {},
+          }));
+          queue.push(exported(tok('h'), 3), stale(), exported(tok('i'), 3), { filename: '工作日历清单.xlsx', contentType: 'application/xlsx', blob: {} });
+          sb.click(btn('导出'));
+          await sb.turns(6);
+          sameJson(exportBodies.map(([path, body]) => [path, body.range]),
+            [['calendar-files/work_calendar/export-preview', { start_date: '2026-10-01', end_date: '2026-10-31' }],
+             ['calendar-files/work_calendar/export-preview', { start_date: '2026-10-01', end_date: '2026-10-31' }]], '④: 日历按默认日期范围，过期直接重取一次');
+          sameJson(listCalls, [['material', undefined]], '④: 日历没有列表读票');
+          sameJson(closed, [{ message: '已交给浏览器下载：工作日历清单.xlsx（共 3 条）', issues: [] }], '④: 日历导出同样带提示关窗');
+          calendar.unmount();
+        }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_fe_one_step_export_hosts_close_window_and_show_saved_notice():
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        // 一次点击导出的收尾在宿主：真实宿主（资源页 ResourceLive + ResourceWorkspace、零件列表 ProcessWorkspace、批次 BatchWorkspace）
+        // + 真实导出窗，只换网络应答与外观控件。只有下载交给浏览器保存成功才关窗，宿主用保存提示件显示「已交给浏览器下载：…（共 N 条）」；
+        // 下载失败窗口不关、宿主不给提示。
+        const expiresAt = new Date(Date.now() + 600000).toISOString();
+        const downloadFailure = () => Object.assign(new Error('下载没有完成，请重试。'), { code: 'storage_failure', status: 500 });
+        const formsStub = R => {
+          const Forms = () => null;
+          Forms.Feedback = () => null;
+          Forms.Detail = () => null;
+          Forms.savedNotice = () => ({ message: '已保存', issues: [] });
+          Forms.SavedNotice = ({ notice, onClose }) => R.createElement('section', { 'data-saved-notice': 'true' },
+            R.createElement('p', null, notice.message), R.createElement('button', { type: 'button', onClick: onClose }, '关闭保存提示'));
+          return Forms;
+        };
+        const transportStub = (saved, keys) => ({
+          requestKey: p => p + '-' + (++keys.n).toString(16).padStart(48, '0'), types: { csv: 'text/csv', xlsx: 'application/xlsx' },
+          saveBlob: name => saved.push(name),
+        });
+        const shownNotices = sb => sb.document.findAll(n => n.attributes && n.attributes['data-saved-notice'] === 'true')
+          .map(n => n.find(child => child.tagName === 'P').textContent);
+        const modalOf = (sb, title) => sb.document.find(n => n.attributes && n.attributes['data-modal'] === title) || null;
+        const buttonIn = (node, text) => node.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+        const page = (sb, text) => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+        // 同一套收尾：先让下载失败，再让下载成功。
+        async function exportTwice(sb, title, exportLabel, saved, setFail, filename, message, where) {
+          sb.click(buttonIn(modalOf(sb, title), exportLabel));
+          await sb.turns(6);
+          assert(modalOf(sb, title) && modalOf(sb, title).textContent.includes('下载没有完成'), where + '：下载失败窗口不关并显示原因');
+          sameJson([saved, shownNotices(sb)], [[], []], where + '：下载失败不存盘、宿主不给提示');
+          setFail(false);
+          sb.click(buttonIn(modalOf(sb, title), exportLabel));
+          await sb.turns(6);
+          assert(!modalOf(sb, title), where + '：存盘成功才关窗');
+          sameJson([saved, shownNotices(sb)], [[filename], [message]], where + '：宿主用保存提示件显示这次下载');
+          sb.click(page(sb, '关闭保存提示'));
+          sameJson(shownNotices(sb), [], where + '：提示可以关掉');
+        }
+
+        // 资源页：工具栏「导出」由 ResourceLive 挂出真实物料导出窗，提示回到资源页原有的保存提示位。
+        {
+          const saved = [], keys = { n: 0 };
+          let fail = true;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const api = {
+            listPage: async () => ({ meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+              data: { entities: [], page: { number: 1, size: 20, total: 0 }, create_context: {} } }),
+            list: async () => ({ meta: { snapshot_ref: tok('t') }, warnings: [], data: {} }),
+            preview: async () => ({ meta: { snapshot_ref: tok('s') }, warnings: [], data: { export_ref: tok('e'), row_count: 7, expires_at: expiresAt } }),
+            download: async () => {
+              if (fail) throw downloadFailure();
+              return { filename: '物料清单.xlsx', contentType: 'application/xlsx', blob: {} };
+            },
+            detail: async () => { throw new Error('这个用例不读详情'); },
+            command: async () => { throw new Error('这个用例不提交'); },
+          };
+          const Tables = () => null;
+          Tables.Pager = () => null;
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': transportStub(saved, keys),
+            'resource-api.js': { forNamespace: () => api, useCounts: () => ({ summary: { reloadAndWait: async () => {} } }) },
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceForms.jsx': formsStub(R),
+            'ResourceTables.jsx': Tables,
+            'ResourceTableFilterModel.js': { rules: f => f },
+            'ProcessReadView.js': { read: v => v },
+            'ResourceRail.jsx': () => null,
+            'ResourceMetrics.jsx': () => null,
+            'WorkbenchPageContext.jsx': { useSnapshot() {} },
+            'OperatorMachinePermissions.jsx': () => null,
+            'MachineDowntimePanel.jsx': () => null,
+            'OperatorCalendarPanel.jsx': () => null,
+            'ProcessWorkspace.jsx': () => null,
+            'ResourceCalendar.jsx': () => null,
+            'ResourceCatalog.jsx': () => null,
+            'CalendarFileActions.jsx': () => null,
+            'RelationFileActions.jsx': () => null,
+            'ResourceFileActions.jsx': () => null,
+            'ResourceMaterialPreview.jsx': () => null,
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'export-host', confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String, dateTime: String },
+            'WorkbenchTerms.js': { download_started: name => '已交给浏览器下载：' + name },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js',
+            'shared/session/write-basis.js', 'shared/session/preview-session.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ResourceMaterialContract.js',
+            'CalendarFileContract.js', 'RelationFileContract.js', 'ResourceMaterialActions.jsx', 'ResourceWorkspace.jsx', 'ResourceLive.jsx']);
+          const { ResourceLive } = getMod('ResourceLive.jsx');
+          const m = sb.mount(R.createElement(ResourceLive, { onNavigate() {}, initialContext: {} }));
+          await sb.turns();
+          sb.click(page(sb, '导出'));
+          await sb.turns(2);
+          const title = sb.document.find(n => n.attributes && String(n.attributes['data-modal'] || '').startsWith('批量导出')).attributes['data-modal'];
+          await exportTwice(sb, title, '导出', saved, value => { fail = value; }, '物料清单.xlsx', '已交给浏览器下载：物料清单.xlsx（共 7 条）', '资源页');
+          m.unmount();
+        }
+
+        // 零件列表：「导出工时定额」由 ProcessWorkspace 挂出真实工艺文件窗。
+        {
+          const saved = [], keys = { n: 0 };
+          let fail = true;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const listPayload = () => ({ meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+            data: { entities: [], page: { number: 1, size: 20, total: 0, pages: 1 }, metrics: { counts: { total: 0, route: 0, source: 0, hours: 0, ready: 0 } },
+              create_context: { write_token: tok('c'), capabilities: { 'process.create': true }, blocked_reasons: [] } } });
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': transportStub(saved, keys),
+            'ProcessAPI.js': {
+              listPage: async () => listPayload(),
+              list: async () => listPayload(),
+              filePreview: async () => ({ meta: { snapshot_ref: tok('s') }, warnings: [], data: { export_ref: tok('e'), row_count: 3, expires_at: expiresAt } }),
+              fileDownload: async () => {
+                if (fail) throw downloadFailure();
+                return { filename: '零件工序工时.xlsx', contentType: 'application/xlsx', blob: {} };
+              },
+              command: async () => { throw new Error('这个用例不提交'); },
+            },
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceTableHeader.jsx': () => null,
+            'WorkbenchPageContext.jsx': { useSnapshot() {} },
+            'ResourceTables.jsx': { Pager: () => null },
+            'ProcessCollectionActions.jsx': () => null,
+            'ProcessSupplierReassignDialog.jsx': () => null,
+            'ProcessOpTypeMatchDialog.jsx': () => null,
+            'ProcessDetail.jsx': () => null,
+            'ProcessFilePreview.jsx': { ProcessFilePreview: () => null, ProcessFileReceipt: () => null },
+            'ResourceForms.jsx': formsStub(R),
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'export-host', confirmLeave: async () => true },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null, errorText: problem => problem.message },
+            'WorkbenchTerms.js': { refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', operation_sources: {}, download_started: name => '已交给浏览器下载：' + name },
+            'WorkbenchFormat.js': { number: String, dateTime: String },
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'resource-contract.js', 'ProcessContract.js', 'ResourceTableFilterModel.js', 'ProcessActionContract.js',
+            'ProcessReadView.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/session/query.js',
+            'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ProcessControls.jsx', 'ProcessFileContract.js', 'ResourceMaterialContract.js', 'ProcessFileActions.jsx',
+            'ProcessWorkspace.jsx',
+          ]);
+          const { ProcessWorkspace } = getMod('ProcessWorkspace.jsx');
+          const m = sb.mount(R.createElement(ProcessWorkspace, { onCommitted() {} }));
+          await sb.turns(3);
+          sb.click(page(sb, '导出工时定额'));
+          await sb.turns(2);
+          assert(modalOf(sb, '导出工时定额'), '零件列表：打开真实工时定额导出窗');
+          await exportTwice(sb, '导出工时定额', '导出', saved, value => { fail = value; }, '零件工序工时.xlsx', '已交给浏览器下载：零件工序工时.xlsx（共 3 条）', '零件列表');
+          m.unmount();
+        }
+
+        // 批次页：「批量导出」由 BatchWorkspace 挂出真实批次文件窗，提示用批次页原有的保存提示位。
+        {
+          const saved = [], keys = { n: 0 };
+          let fail = true;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const listPayload = () => ({ meta: { source: 'production', snapshot_ref: tok('l') }, warnings: [],
+            data: { entities: [], page: { number: 1, size: 20, total: 0, pages: 1 },
+              create_context: { write_token: tok('n'), capabilities: { 'batch.create': true }, blocked_reasons: [] } } });
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': transportStub(saved, keys),
+            'BatchAPI.js': {
+              listPage: async () => listPayload(),
+              list: async () => listPayload(),
+              exportPreview: async () => ({ meta: { snapshot_ref: tok('l') }, warnings: [], data: { export_ref: tok('e'), count: 2, expires_at: expiresAt } }),
+              downloadExport: async () => {
+                if (fail) throw downloadFailure();
+                return { filename: '批次清单.xlsx', contentType: 'application/xlsx', blob: {} };
+              },
+              detail: async () => { throw new Error('这个用例不读详情'); },
+              command: async () => { throw new Error('这个用例不提交'); },
+            },
+            'ResourceControls.jsx': controlsStub(R),
+            'BatchControls.jsx': { BaseFields: () => null, display: String, rawDateEntry: () => null, rawDateEntries: () => null },
+            'ResourceForms.jsx': formsStub(R),
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'WorkbenchPageContext.jsx': { useSnapshot() {} },
+            'WorkbenchFormat.js': { number: String, date: String, hours: String },
+            'WorkbenchTerms.js': {
+              refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', due_date: String, ready_date: String, download_started: name => '已交给浏览器下载：' + name,
+              operation_sources: { internal: '自制' }, execution_states: { pending: '待开工' },
+              batch_priorities: { normal: '普通' }, ready_statuses: { yes: '已齐套' }, batch_statuses: { pending: '待排' },
+            },
+            'BatchTable.jsx': () => null,
+            'BatchDetail.jsx': () => null,
+            'BatchForms.jsx': () => null,
+            'BatchOperationEditor.jsx': () => null,
+            'BatchMaterialEditor.jsx': () => null,
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+            'shared/session/write-basis.js', 'shared/session/subject-lifecycle.js', 'shared/session/query.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchContract.js', 'BatchFiles.jsx', 'BatchWorkspace.jsx',
+          ]);
+          const Guards = getMod('WorkbenchGuards.js').default;
+          const unsubscribe = Guards.subscribe(prompt => { if (prompt) Guards.resolvePrompt(prompt.id, true); });
+          const { BatchWorkspace } = getMod('BatchWorkspace.jsx');
+          const m = sb.mount(R.createElement(BatchWorkspace, { initialContext: {}, onNav: null }));
+          await sb.turns(3);
+          sb.click(page(sb, '批量导出'));
+          await sb.turns(2);
+          assert(modalOf(sb, '导出批次清单'), '批次页：打开真实批次导出窗');
+          await exportTwice(sb, '导出批次清单', '下载批次清单', saved, value => { fail = value; }, '批次清单.xlsx', '已交给浏览器下载：批次清单.xlsx（共 2 条）', '批次页');
+          unsubscribe();
+          m.unmount();
         }
         console.log(JSON.stringify({ ok: true }));
         """
@@ -8634,27 +9700,38 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
         // 新增依据归列表读取持有者，批次详情归按 batchRef 的详情读取持有者，两者共用会话的拒绝登记表。
         const bRef = ref(1501), opRef = ref(1502), mRef = ref(1503), oRef = ref(1504), matA = ref(1505), matNew = ref(1506), partRef = ref(1507);
         const requirement = (key, matRef, code) => ({ row_key: key, material_ref: matRef, business_code: code, label: code + '料', unit: 'kg', required_quantity: 5, available_quantity: 0,
-          operation_ref: null, stage_operation_label: null, review_required: false, arrivals: [], issues: [] });
+          operation_ref: null, review_required: false, arrivals: [], issues: [] });
         // 详情读票（meta.snapshot_ref）与详情写票（write_token）是两张票：默认按写票派生一个不同的读票串，用例需要时显式给出。
         const mkBatch = (token, setupHours, { withOp = true, materials = [requirement('rk-a', matA, 'MA')], snapshot = 'detail-' + token } = {}) => ({
           meta: { source: 'production', snapshot_ref: snapshot }, warnings: [],
           data: {
-            ref: bRef, business_code: 'B-1501', label: '轴', status: 'pending', protected: false, display_ready_status: 'yes',
+            ref: bRef, business_code: 'B-1501', label: '轴', plan_code: null, status: 'pending', display_ready_status: 'yes',
             fields: { quantity: 10, due_date: '2026-10-30', priority: 'normal', ready_status: 'yes', ready_date: null, remark: '' },
-            relationships: { part_no: 'P-1', part_name: '轴', completed_count: 0, gap_count: 0, material_requirement_count: materials.length, plan_reference_count: 0, execution_reference_count: 0 },
+            relationships: { part_no: 'P-1', part_name: '轴', completed_count: 0, gap_count: 0, material_requirement_count: materials.length, outsourcing_reference_count: 0, execution_reference_count: 0 },
+            plan_membership: { state: 'not_in_plan', version: null }, pinned: false, pin_action: { allowed: false, reason_code: 'not_in_plan', reason: '不在当前正式计划里，不能钉死。' }, split_lineage: { tier: 'main', parent: null, children: [] },
             materials: { count: materials.length, requirements: materials }, template: { operation_count: 1, diagnostics: [] }, issues: [],
-            operations: withOp ? [{ ref: opRef, business_code: 'B-1501-10', sequence: 10, label: '车削', source: 'internal', editable: true, resources: {},
+            operations: withOp ? [{ ref: opRef, business_code: 'B-1501-10', sequence: 10, label: '车削', source: 'internal', resources: {},
               machine_ref: mRef, operator_ref: oRef, setup_hours: setupHours, unit_hours: 0.5, external_group: null, external_days: null, execution_state: 'pending', issues: [] }] : [],
-            write_context: { write_token: token, capabilities: { 'batch.update': true, 'batch.delete': true, 'batch.operation_update': true, 'batch.materials_update': true, 'batch.sync_confirm': true }, blocked_reasons: [] },
+            write_context: { write_token: token, capabilities: { 'batch.update': true, 'batch.delete': true, 'batch.operation_update': true, 'batch.materials_update': true, 'batch.sync_confirm': true,
+              'batch.withdraw': false, 'batch.split_confirm': true, 'batch.unsplit_confirm': false }, blocked_reasons: [
+              { action: 'batch.withdraw', message: '这个批次不在当前正式计划里，不需要撤出。' }, { action: 'batch.unsplit_confirm', message: '这个批次不是拆批拆出的分卡或子卡，没有可撤销的拆批。' }] },
           },
         });
-        const listRow = code => ({ ref: ref(1600 + code.length), business_code: code, write_context: { capabilities: {}, blocked_reasons: [] } });
+        const defaultListRows = Array.from({ length: 52 }, (_, index) => ({
+          ref: index === 20 ? bRef : ref(1601 + index),
+          business_code: 'B-' + String(1481 + index),
+          write_context: { capabilities: {}, blocked_reasons: [] },
+        }));
         // 服务端当前的读快照：列表读取签 listSnapshot，详情预检只认 detailSnapshot、批量预检只认 listSnapshot，旧读票送进来就 409。
-        let listSnapshot = tok('l'), detailSnapshot = null, detailReads = 0;
-        const mkList = (token, page, codes) => ({ meta: { source: 'production', snapshot_ref: listSnapshot }, warnings: [],
-          data: { entities: codes.map(listRow), page: { number: page, size: 20, total: 40, pages: 2 }, create_context: { write_token: token, capabilities: { 'batch.create': true }, blocked_reasons: [] } } });
-        let detailQueue = [], commandOutcomes = [], materialDetailFail = null, operationChoicesFail = null, keySeq = 0, previewQueue = [];
-        const submits = [], listCalls = [], listPageCalls = [], listReads = [], pageViews = [], confirmedPreviews = [], previewCalls = [], listScopes = [];
+        let listSnapshot = tok('l'), detailSnapshot = null, detailReads = 0, liveListRows = null;
+        const currentRows = () => liveListRows || defaultListRows;
+        const retireDetail = refId => {
+          liveListRows = currentRows().filter(row => row.ref !== refId);
+          listSnapshot = tok('z');
+          throw Object.assign(new Error('该批次已不存在，请返回批次列表重新选择。'), { code: 'entity_not_found', status: 404, confirmedUncommitted: true });
+        };
+        let detailQueue = [], commandOutcomes = [], materialDetailFail = null, operationChoicesFail = null, keySeq = 0, previewQueue = [], listPageWait = null, listPageQueue = [];
+        const submits = [], submitInputs = [], listCalls = [], listPageCalls = [], listReads = [], detailRefs = [], selectionCalls = [], pageViews = [], confirmedPreviews = [], previewCalls = [], previewInputs = [], listScopes = [];
         const sb = createSandbox({});
         const R = sb.ctx.React;
         sb.ctx.__wbStubs = {
@@ -8662,22 +9739,54 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           'BatchAPI.js': {
             listPage: async scope => {
               listPageCalls.push(scope.page); listReads.push([scope.page, scope.snapshot_ref]);
-              return sb.arrive(mkList(tok('n'), scope.page, ['B-P' + scope.page + '-1', 'B-P' + scope.page + '-2']));
-            },
-            preview: async (action, _ref, _input, _scope, snapshot) => {
-              previewCalls.push([action, snapshot]);
-              if (snapshot !== (action === 'sync' ? detailSnapshot : listSnapshot)) {
+              if (scope.snapshot_ref !== undefined && scope.snapshot_ref !== listSnapshot) {
                 throw Object.assign(new Error('批次资料已更新，请刷新后重新核对。'), { code: 'snapshot_stale', status: 409, confirmedUncommitted: true });
               }
-              return sb.arrive(previewQueue.shift());
+              const capturedSnapshot = listSnapshot;
+              const size = scope.size;
+              const rows = currentRows();
+              const capturedRows = rows.slice((scope.page - 1) * size, scope.page * size);
+              const capturedTotal = rows.length;
+              const capturedPages = Math.max(1, Math.ceil(capturedTotal / size));
+              if (listPageWait) { const wait = listPageWait; listPageWait = null; await wait; }
+              if (listPageQueue.length) throw listPageQueue.shift();
+              return sb.arrive({
+                meta: { source: 'production', snapshot_ref: capturedSnapshot }, warnings: [],
+                data: { entities: capturedRows, page: { number: scope.page, size, total: capturedTotal, pages: capturedPages }, create_context: { write_token: tok('n'), capabilities: { 'batch.create': true }, blocked_reasons: [] } },
+              });
             },
-            list: async scope => { listCalls.push(scope.page); listScopes.push(scope); return sb.arrive(mkList(tok('m'), scope.page, ['B-P1-1'])); },
-            choices: async () => ({ data: { parts: [{ ref: partRef, business_code: 'P-1', label: '轴' }] } }),
-            detail: async () => {
-              detailReads += 1;
-              const next = detailQueue.length > 1 ? detailQueue.shift() : detailQueue[0];
+            selection: async scope => {
+              selectionCalls.push(scope.snapshot_ref);
+              if (scope.snapshot_ref !== listSnapshot) {
+                throw Object.assign(new Error('批次资料已更新，请刷新后重新核对。'), { code: 'snapshot_stale', status: 409, confirmedUncommitted: true });
+              }
+              return { data: { refs: currentRows().map(row => row.ref) } };
+            },
+            preview: async (action, _ref, input, _scope, snapshot) => {
+              previewCalls.push([action, snapshot]); previewInputs.push(input);
+              if (snapshot !== (['sync', 'split', 'unsplit'].includes(action) ? detailSnapshot : listSnapshot)) {
+                throw Object.assign(new Error('批次资料已更新，请刷新后重新核对。'), { code: 'snapshot_stale', status: 409, confirmedUncommitted: true });
+              }
+              const next = previewQueue.shift();
               if (next instanceof Error) throw next;
+              if (typeof next === 'function') return next();
               return sb.arrive(next);
+            },
+            list: async scope => {
+              listCalls.push(scope.page); listScopes.push(scope);
+              return sb.arrive({
+                meta: { snapshot_ref: listSnapshot },
+                data: { create_context: { write_token: tok('m') } },
+              });
+            },
+            choices: async () => ({ data: { parts: [{ ref: partRef, business_code: 'P-1', label: '轴' }] } }),
+            detail: async refId => {
+              detailReads += 1;
+              detailRefs.push(refId);
+              const next = detailQueue.length > 1 ? detailQueue.shift() : detailQueue[0];
+              const resolved = typeof next === 'function' ? await next(refId) : next;
+              if (resolved instanceof Error) throw resolved;
+              return sb.arrive(resolved);
             },
             operationChoices: async () => {
               if (operationChoicesFail) throw operationChoicesFail;
@@ -8694,10 +9803,11 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
             },
             command: async (kind, action, _r, body) => {
               submits.push({ action, write_token: body.write_token, request_key: body.request_key });
-              if (['sync_confirm', 'bulk_confirm'].includes(action)) confirmedPreviews.push([action, body.input.preview_ref]);
+              submitInputs.push(body.input);
+              if (action.endsWith('_confirm')) confirmedPreviews.push([action, body.input.preview_ref]);
               const outcome = commandOutcomes.length ? commandOutcomes.shift() : null;
-              if (outcome) throw outcome;
-              return { ok: true, result: 'committed', receipt_ref: tok('r'), data: {} };
+              if (outcome instanceof Error) throw outcome;
+              return outcome || { ok: true, result: 'committed', receipt_ref: tok('r'), data: action === 'create' ? { entity_ref: ref(999), business_code: body.input.business_code } : {} };
             },
           },
           // 批次列表的翻页带上当前列表快照（宿主 onPage 的口径），用来核对退役后重读列表丢掉了旧快照。
@@ -8710,7 +9820,11 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
               R.createElement('input', { 'aria-label': '数量', value: value.quantity, onChange: e => setValue({ ...value, quantity: e.target.value }) })),
             display: String, rawDateEntry: () => null, rawDateEntries: () => null,
           },
-          'ResourceForms.jsx': { Feedback: () => null },
+          'ResourceForms.jsx': {
+            Feedback: () => null,
+            savedNotice: () => ({ message: '已保存', issues: [] }),
+            SavedNotice: ({ notice }) => R.createElement('div', { 'data-saved-notice': 'true' }, notice.message),
+          },
           'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
           // 记下宿主可以记住的查看状态：离开再回来时恢复的就是它。
           'WorkbenchPageContext.jsx': { useSnapshot(view, ready) { if (ready) pageViews.push(view.read_view); } },
@@ -8719,9 +9833,15 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
             refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', due_date: String, ready_date: String,
             operation_sources: { internal: '自制' }, execution_states: { pending: '待开工' },
             batch_priorities: { normal: '普通' }, ready_statuses: { yes: '已齐套' }, batch_statuses: { pending: '待排' },
+            sync_outcomes: { keep: '不变', keep_batch: '保留批次修改', replace: '按新工艺替换', choose: '由你选择', remove: '删除', add: '新增' },
+            sync_dispositions: { kept: '保留', replaced: '按新工艺替换', added: '新增', removed: '删除', pending: '待选择' },
+            sync_choices: { use_template: '用新工艺', keep_batch: '保留批次现状' },
           },
-          'BatchTable.jsx': ({ rows, onOpen }) => R.createElement('div', { 'data-list-rows': rows.map(row => row.business_code).join(',') },
-            R.createElement('button', { type: 'button', onClick: () => onOpen(bRef) }, '打开批次 B-1501')),
+          'BatchTable.jsx': ({ rows, selected, onOpen }) => R.createElement('div', {
+            'data-list-rows': rows.map(row => row.business_code).join(','),
+            'data-selected-refs': selected.join(','),
+          },
+            rows.map(row => R.createElement('button', { key: row.ref, type: 'button', onClick: () => onOpen(row.ref) }, '打开批次 ' + row.business_code))),
           'BatchFiles.jsx': () => null,
         };
         const getMod = sb.load([
@@ -8730,7 +9850,9 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           'BatchForms.jsx', 'BatchOperationEditor.jsx', 'BatchMaterialEditor.jsx', 'BatchDetail.jsx', 'BatchWorkspace.jsx',
         ]);
         const Guards = getMod('WorkbenchGuards.js').default;
-        const unsubscribe = Guards.subscribe(p => { if (p) Guards.resolvePrompt(p.id, true); });
+        // 离开保护的提示一律放行，记下提示原文：用来核对哪些窗有草稿时会提醒。
+        const leavePrompts = [];
+        const unsubscribe = Guards.subscribe(p => { if (p) { leavePrompts.push(...p.messages); Guards.resolvePrompt(p.id, true); } });
         const { BatchWorkspace } = getMod('BatchWorkspace.jsx');
         const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
         const modal = title => sb.document.find(n => n.attributes && n.attributes['data-modal'] === title);
@@ -8744,6 +9866,48 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
         const close = async title => { sb.click(inModal(title, '取消') || inModal(title, '关闭')); await sb.turns(); assert(!modal(title), title + ' 已关闭'); };
         const saveOperation = async value => { sb.change(setupInput(), value); sb.submitForm(modal(opTitle).find(n => n.tagName === 'FORM')); await sb.turns(); };
         const mountDetail = async () => { const m = sb.mount(R.createElement(BatchWorkspace, { initialContext: { entity_ref: bRef }, onNav: null })); await sb.turns(); return m; };
+        const installFakeClock = ctx => {
+          const realNow = ctx.Date.now;
+          const realSetTimeout = ctx.setTimeout;
+          const realClearTimeout = ctx.clearTimeout;
+          let now = Date.parse('2026-10-12T10:00:00Z');
+          let nextId = 1;
+          const timers = new Map();
+          ctx.Date.now = () => now;
+          ctx.setTimeout = (fn, delay = 0, ...args) => {
+            const id = nextId++;
+            timers.set(id, { fn, args, at: now + Math.max(0, Number(delay) || 0) });
+            return id;
+          };
+          ctx.clearTimeout = id => { timers.delete(id); };
+          const advance = (ms, { fire = true } = {}) => {
+            now += ms;
+            if (!fire) return;
+            while (true) {
+              let due = null;
+              for (const [id, item] of timers) {
+                if (item.at <= now && (due === null || item.at < due.at || (item.at === due.at && id < due.id))) {
+                  due = { id, ...item };
+                }
+              }
+              if (due === null) break;
+              timers.delete(due.id);
+              due.fn(...due.args);
+            }
+          };
+          const restore = () => {
+            timers.clear();
+            ctx.Date.now = realNow;
+            ctx.setTimeout = realSetTimeout;
+            ctx.clearTimeout = realClearTimeout;
+          };
+          return {
+            isoAfter: ms => new Date(now + ms).toISOString(),
+            pendingCount: () => timers.size,
+            advance,
+            restore,
+          };
+        };
 
         // ① A2：基础信息刷新读到 T2（工序换型 3、物料改成 MB）后不采用就关窗：详情页与兄弟窗下次打开拿到整份新批次和新票。
         {
@@ -8889,7 +10053,8 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           const m = sb.mount(R.createElement(BatchWorkspace, { initialContext: { read_view: { scope: { query: '', page: 2, size: 20, sort: 'business_code', direction: 'asc', column_filters: {} } } }, onNav: null }));
           await sb.turns();
           const shownRows = () => sb.document.find(n => n.attributes && 'data-list-rows' in n.attributes).attributes['data-list-rows'];
-          assert.equal(shownRows(), 'B-P2-1,B-P2-2');
+          const expectedPage2 = defaultListRows.slice(20, 40).map(row => row.business_code).join(',');
+          assert.equal(shownRows(), expectedPage2);
           sb.click(btn('新增批次'));
           await sb.turns();
           sb.click(inModal('新增批次', '刷新最新资料'));
@@ -8897,7 +10062,7 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           sameJson(listCalls, [1], '⑥: 新增依据后台另读第 1 页');
           assert(inModal('新增批次', '采用最新资料'), '⑥: 第 1 页与图号候选双成功才显示核对');
           await close('新增批次');
-          assert.equal(shownRows(), 'B-P2-1,B-P2-2', '⑥: 用户正在看的第 2 页没有被换掉');
+          assert.equal(shownRows(), expectedPage2, '⑥: 用户正在看的第 2 页没有被换掉');
           sameJson(listPageCalls, [2], '⑥: 列表页没有重读');
           sb.click(btn('新增批次'));
           await sb.turns();
@@ -8927,9 +10092,10 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
                 await new Promise((res, rej) => { previewGate = { res, rej }; });
                 const n = ++previewSeq;
                 return { meta: { source: 'production' }, data: {
-                  entity_ref: splitRef, preview_ref: tok(String(n)), source_code: 'B-1511', original_quantity: 10, child_code: 'B-1511-' + n,
-                  quantity: input.quantity, remaining_quantity: 10 - input.quantity, materials: [],
-                  write_context: { write_token: tok(String(n)), expires_at: '2099-01-01T00:00:00', capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
+                  entity_ref: splitRef, preview_ref: tok(String(n)), source_code: 'B-1511', original_quantity: 10, child_code: 'B-1511-1',
+                  quantity: input.quantity, remaining_quantity: 10 - input.quantity, child_tier: 'sub', has_materials: false, startable_quantity: null, maximum_quantity: 9,
+                  as_of_date: '2026-10-10', materials: [], warnings: [], can_confirm: true,
+                  write_context: { write_token: tok(String(n)), expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(), capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
                 } };
               },
               command: async (_k, _a, _r, body) => { splitKeys.push(body.write_token); return { result: 'committed', receipt_ref: tok('r'), data: { child_ref: ref(1512) } }; },
@@ -8944,11 +10110,11 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           const quantityInput = () => sbS.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '本次先做数量');
           const mS = sbS.mount(Rs.createElement(BatchSplitPanel, { refs: [splitRef], day: '2026-10-12', disabled: false, guardOwner: 'split-owner', onCommitted() {}, onActivityChange() {} }));
           sbS.change(quantityInput(), '4');
-          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '查看可做数量'));
+          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检可开工数量'));
           await sbS.turns();
           previewGate.res(); await sbS.turns();
           assert(splitModal() && splitModal().textContent.includes('B-1511-1 先做 4 件'), 'U1: 首次预检发布 P1');
-          sbS.click(splitModal().find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检可做数量'));
+          sbS.click(splitModal().find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检可开工数量'));
           await sbS.turns();
           assert(splitModal() && splitModal().textContent.includes('B-1511-1 先做 4 件'), 'U1: 普通重新预检进行中不先撤下旧预检');
           previewGate.rej(Object.assign(new Error('拆分预检暂时失败'), { code: 'internal_error', status: 500 })); await sbS.turns();
@@ -8958,10 +10124,10 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           await sbS.turns();
           assert(!splitModal(), 'U1: 取消关掉确认窗、撤下旧预检');
           sbS.change(quantityInput(), '3');
-          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '查看可做数量'));
+          sbS.click(sbS.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检可开工数量'));
           await sbS.turns();
           previewGate.res(); await sbS.turns();
-          assert(splitModal().textContent.includes('B-1511-2 先做 3 件'), 'U1: 新数量签出新预检');
+          assert(splitModal().textContent.includes('B-1511-1 先做 3 件'), 'U1: 新数量签出新预检（没确认过拆批，仍编 -1）');
           sbS.click(splitModal().find(n => n.tagName === 'BUTTON' && n.textContent === '确认拆批并选择子批'));
           await sbS.turns();
           sameJson(splitKeys, [tok('2')], 'U1: 确认用与当前数量对应的新预检票');
@@ -8974,11 +10140,14 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           sbS.ctx.ReactDOM.createPortal = x => x;
           const Rs = sbS.ctx.React;
           const splitRef = ref(1521), sent = [];
-          const conflict = () => Object.assign(new Error('当前可开工 2 件，原批 10 件；拆分数量须大于 0、小于原批且不超过可开工数量。'),
+          const conflict = () => Object.assign(new Error('按 2026-10-12 前的到料可开工 2 件；原批 10 件要至少留 1 件，最多可拆 2 件。'),
             { code: 'constraint_conflict', status: 409, confirmedUncommitted: true, fields: [] });
           const timeout = () => Object.assign(new Error('保存超时'), { code: 'timeout', status: null, confirmedUncommitted: false });
-          let previewOutcomes = [], splitOutcomes = [], splitSnapshot = tok('s');
+          // 卡号按制度取主批第一个空着的分卡号：确认成功一张后下一张才编 -2；(d) 之前另一窗删掉了唯一的物料需求，预检 '5' 起没有物料需求。
+          let previewOutcomes = [], splitOutcomes = [], splitSnapshot = tok('s'), cards = 0;
           const previewSnapshots = [];
+          const share = quantity => ({ business_code: 'MAT-1', label: '钢板', child_required: quantity, source_required: 10 - quantity,
+            child_available: quantity, source_available: 10 - quantity, child_arrivals: [], source_arrivals: [] });
           sbS.ctx.__wbStubs = {
             'shared/network/transport.js': { requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0') },
             // 服务端当前的批次读快照是 splitSnapshot：详情读到它，拆分预检只认它，旧读票送进来就 409。
@@ -8989,16 +10158,19 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
                 if (snapshot !== splitSnapshot) throw Object.assign(new Error('批次资料已更新，请重新预检。'), { code: 'snapshot_stale', status: 409, confirmedUncommitted: true });
                 const next = previewOutcomes.shift();
                 if (next instanceof Error) throw next;
+                const materials = next === '5' ? [] : [share(input.quantity)];
                 return { meta: { source: 'production' }, data: {
-                  entity_ref: splitRef, preview_ref: tok(next), source_code: 'B-1521', original_quantity: 10, child_code: 'B-1521-' + next,
-                  quantity: input.quantity, remaining_quantity: 10 - input.quantity, materials: [],
-                  write_context: { write_token: tok(next), expires_at: '2099-01-01T00:00:00', capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
+                  entity_ref: splitRef, preview_ref: tok(next), source_code: 'B-1521', original_quantity: 10, child_code: 'B-1521-' + (cards + 1),
+                  quantity: input.quantity, remaining_quantity: 10 - input.quantity, child_tier: 'sub', has_materials: materials.length > 0,
+                  startable_quantity: materials.length ? 9 : null, maximum_quantity: 9, as_of_date: '2026-10-12', materials, warnings: [], can_confirm: true,
+                  write_context: { write_token: tok(next), expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(), capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
                 } };
               },
               command: async (_k, _a, _r, body) => {
                 sent.push([body.request_key, body.write_token]);
                 const outcome = splitOutcomes.shift();
                 if (outcome) throw outcome;
+                cards++;
                 return { result: 'committed', receipt_ref: tok('r'), data: { child_ref: ref(1522) } };
               },
             },
@@ -9020,24 +10192,24 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           // (a) 预检先做 5 件得到 P1；重新预检收到 constraint_conflict：P1 撤下，数量还是 5，否决原因留在主页面。
           sbS.change(quantityInput(), '5');
           previewOutcomes = ['1', conflict()];
-          sbS.click(panelButton('查看可做数量'));
+          sbS.click(panelButton('预检可开工数量'));
           await sbS.turns();
           assert(splitModal() && splitModal().textContent.includes('B-1521-1 先做 5 件'), '⑧a: 先发布 P1');
-          sbS.click(modalButton('重新预检可做数量'));
+          sbS.click(modalButton('重新预检可开工数量'));
           await sbS.turns();
           assert(!splitModal(), '⑧a: 重检判出原数量做不了，撤下 P1');
           assert.equal(quantityInput().value, '5', '⑧a: 保留输入的数量');
-          assert(sbS.document.body.textContent.includes('当前可开工 2 件'), '⑧a: 否决原因显示在主页面');
+          assert(sbS.document.body.textContent.includes('按 2026-10-12 前的到料可开工 2 件'), '⑧a: 否决原因显示在主页面');
           sameJson(sent, [], '⑧a: 旧预检发出 0 条确认');
           // (b) 改成 2 件得到 P2，确认超时成未决；再重新预检又被判做不了：P2 同样撤下，主页面仍按原键、原票重放。
           sbS.change(quantityInput(), '2');
           previewOutcomes = ['2', conflict()];
-          sbS.click(panelButton('查看可做数量'));
+          sbS.click(panelButton('预检可开工数量'));
           await sbS.turns();
           splitOutcomes = [timeout()];
           sbS.click(modalButton('确认拆批并选择子批'));
           await sbS.turns();
-          sbS.click(modalButton('重新预检可做数量'));
+          sbS.click(modalButton('重新预检可开工数量'));
           await sbS.turns();
           assert(!splitModal(), '⑧b: 未决时重检被判做不了，同样撤下 P2');
           assert.equal(quantityInput().value, '2', '⑧b: 保留输入的数量');
@@ -9045,7 +10217,7 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           await sbS.turns();
           sameJson(sent, [[sent[0][0], tok('2')], [sent[0][0], tok('2')]], '⑧b: 预检撤下后仍按原键、原票重放核对结果');
           mS.unmount();
-          // (c)(d) MAJOR 1：另一窗把批量从 5 改成 8（物料进入待复核），或移除唯一的物料需求，保存成功；原窗按原数量重新预检：
+          // (c) MAJOR 1：另一窗把批量从 5 改成 8（物料进入待复核），保存成功；原窗按原数量重新预检：
           //     先重读批次取到新读票，拆分预检据新事实明确否决——旧预检撤下、保留输入的数量，旧预检发出 0 条确认。
           //     新开一个面板，不沿用上面已确认成功的命令。
           const mM = sbS.mount(Rs.createElement(BatchSplitPanel, { refs: [splitRef], day: '2026-10-12', disabled: false, guardOwner: 'split-material', onCommitted() {}, onActivityChange() {} }));
@@ -9053,18 +10225,16 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           for (const [name, published, changed, rejection] of [
             ['⑧c 另一窗改批量', '3', tok('t'), Object.assign(new Error('批次数量或用料口径尚未核对，请在物料需求中核对并保存后再排产或拆批。'),
               { code: 'material_review_required', status: 409, confirmedUncommitted: true, fields: [] })],
-            ['⑧d 另一窗删唯一需求', '4', tok('u'), Object.assign(new Error('请先登记物料需求，再预览可开工数量。'),
-              { code: 'material_requirements_missing', status: 409, confirmedUncommitted: true, fields: [] })],
           ]) {
             const readBefore = splitSnapshot;
             previewSnapshots.length = 0;
             sbS.change(quantityInput(), '2');
             previewOutcomes = [published];
-            sbS.click(panelButton('查看可做数量'));
+            sbS.click(panelButton('预检可开工数量'));
             await sbS.turns();
-            assert(splitModal() && splitModal().textContent.includes('B-1521-' + published + ' 先做 2 件'), name + '：先发布旧预检');
+            assert(splitModal() && splitModal().textContent.includes('B-1521-2 先做 2 件'), name + '：先发布旧预检（B-1521-1 已拆出，按制度编 -2）');
             splitSnapshot = changed; previewOutcomes = [rejection];
-            sbS.click(modalButton('重新预检可做数量'));
+            sbS.click(modalButton('重新预检可开工数量'));
             await sbS.turns();
             sameJson(previewSnapshots, [readBefore, changed], name + '：重新预检用重读批次得到的新读票');
             assert(!splitModal(), name + '：重检被明确否决，撤下旧预检');
@@ -9073,12 +10243,119 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
             assert(!panelButton('确认拆批并选择子批'), name + '：确认入口随旧预检撤下');
             assert.equal(sent.length, sentBefore, name + '：旧预检发出 0 条确认');
           }
+          // (d) 另一窗移除唯一的物料需求，保存成功：批次成了没有物料需求的批次，按填的数量照样能拆。原窗重新预检先重读批次取到
+          //     新读票，发布新预检（不带物料分配表）换掉旧预检；确认只发新预检的票。
+          {
+            const readBefore = splitSnapshot;
+            previewSnapshots.length = 0;
+            sbS.change(quantityInput(), '2');
+            previewOutcomes = ['4'];
+            sbS.click(panelButton('预检可开工数量'));
+            await sbS.turns();
+            assert(splitModal() && splitModal().textContent.includes('B-1521-2 先做 2 件'), '⑧d 另一窗删唯一需求：先发布旧预检');
+            assert(splitModal().find(n => n.attributes && n.attributes['aria-label'] === '拆分物料分配'), '⑧d：旧预检带物料分配表');
+            splitSnapshot = tok('u'); previewOutcomes = ['5'];
+            sbS.click(modalButton('重新预检可开工数量'));
+            await sbS.turns();
+            sameJson(previewSnapshots, [readBefore, tok('u')], '⑧d：重新预检用重读批次得到的新读票');
+            assert(splitModal() && splitModal().textContent.includes('B-1521-2 先做 2 件'), '⑧d：按没有物料需求的规则发布新预检，换掉旧预检');
+            assert(!splitModal().find(n => n.attributes && n.attributes['aria-label'] === '拆分物料分配'), '⑧d：新预检不带物料分配表');
+            assert.equal(sent.length, sentBefore, '⑧d：重新预检本身不发确认');
+            sbS.click(modalButton('确认拆批并选择子批'));
+            await sbS.turns();
+            sameJson(sent.slice(sentBefore).map(item => item[1]), [tok('5')], '⑧d：确认只发新预检的票');
+          }
+          // (e) 排产拆批面板共用首次发送到期门：写票到期后定时器自动禁用按钮并拦截点击，实时 Date.now() 拦截未重绘点击，command.unconfirmed 照常重放。
+          {
+            let nextExpiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+            const sbExp = createSandbox({});
+            sbExp.ctx.ReactDOM.createPortal = x => x;
+            const Re = sbExp.ctx.React;
+            const expRef = ref(1529), expSent = [];
+            let expOutcome = null;
+            sbExp.ctx.__wbStubs = {
+              'shared/network/transport.js': { requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0') },
+              'BatchAPI.js': {
+                detail: async () => ({ meta: { source: 'production', snapshot_ref: tok('e') }, data: { ref: expRef } }),
+                preview: async (_a, _r, input) => ({ meta: { source: 'production' }, data: {
+                  entity_ref: expRef, preview_ref: tok('f'), source_code: 'B-1529', original_quantity: 10, child_code: 'B-1529-1',
+                  quantity: input.quantity, remaining_quantity: 10 - input.quantity, child_tier: 'sub', has_materials: false,
+                  startable_quantity: null, maximum_quantity: 9, as_of_date: '2026-10-12', materials: [], warnings: [], can_confirm: true,
+                  expires_at: nextExpiresAt,
+                  write_context: { write_token: tok('f'), expires_at: nextExpiresAt, capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
+                } }),
+                command: async (_k, _a, _r, body) => {
+                  expSent.push([body.request_key, body.write_token]);
+                  if (expOutcome) { const err = expOutcome; expOutcome = null; throw err; }
+                  return { result: 'committed', receipt_ref: tok('r'), data: { child_ref: ref(1530) } };
+                },
+              },
+              'ResourceControls.jsx': controlsStub(Re),
+              'WorkbenchFormat.js': { number: String },
+              'ResourceForms.jsx': { Feedback: () => null },
+            };
+            const getModE = sbExp.load(['shared/contract/kit.js', 'WorkbenchGuards.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'BatchSplitPanel.jsx']);
+            const { BatchSplitPanel: ExpSplitPanel } = getModE('BatchSplitPanel.jsx');
+            const expModal = () => sbExp.document.find(n => n.attributes && n.attributes['data-modal'] === '确认拆成两批');
+            const expInput = () => sbExp.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '本次先做数量');
+            const expBtn = label => sbExp.document.find(n => n.tagName === 'BUTTON' && n.textContent === label);
+            const expModalBtn = label => expModal().find(n => n.tagName === 'BUTTON' && n.textContent === label);
+            const clock = installFakeClock(sbExp.ctx);
+            let mExp = null;
+            try {
+              mExp = sbExp.mount(Re.createElement(ExpSplitPanel, { refs: [expRef], day: '2026-10-12', disabled: false, guardOwner: 'split-expiry', onCommitted() {}, onActivityChange() {} }));
+              // ① 短时写票到点触发定时器自动禁用并拦截首次确认
+              sbExp.change(expInput(), '3');
+              nextExpiresAt = clock.isoAfter(5000);
+              sbExp.click(expBtn('预检可开工数量'));
+              await sbExp.turns();
+              assert.equal(expModalBtn('确认拆批并选择子批').disabled, false, '⑧e①: 到期前拆批按钮可用');
+              assert.equal(clock.pendingCount(), 1, '⑧e①: 到期前已挂接到期定时器');
+              clock.advance(5001);
+              await sbExp.turns();
+              assert.equal(expModalBtn('确认拆批并选择子批').disabled, true, '⑧e①: expires_at 到点自动禁用确认按钮');
+              assert.equal(expModalBtn('确认拆批并选择子批').attributes['data-reason'], '当前预检已过期，请点「重新预检可开工数量」重新核对。');
+              assert(expModal().textContent.includes('当前预检已过期，请点「重新预检可开工数量」重新核对。'), '⑧e①: 窗内给出到期提示');
+              sbExp.click(expModalBtn('确认拆批并选择子批'));
+              await sbExp.turns();
+              sameJson(expSent, [], '⑧e①: 到期后点击不发首次确认请求');
+              // ② 定时器尚未触发但 Date.now() 已跨过 expires_at：点击入口由 checkExpired() 实时拦截并刷新为过期态
+              nextExpiresAt = clock.isoAfter(5000);
+              sbExp.click(expModalBtn('重新预检可开工数量'));
+              await sbExp.turns();
+              assert.equal(expModalBtn('确认拆批并选择子批').disabled, false, '⑧e②: 重新预检拿新票恢复按钮');
+              assert.equal(clock.pendingCount(), 1, '⑧e②: 新票挂接到期定时器');
+              clock.advance(5000, { fire: false });
+              assert.equal(expModalBtn('确认拆批并选择子批').disabled, false, '⑧e②: 定时器未触发前按钮尚未重绘');
+              sbExp.click(expModalBtn('确认拆批并选择子批'));
+              await sbExp.turns();
+              sameJson(expSent, [], '⑧e②: 定时器未触发时点击入口实时 Date.now() 拦截首次确认');
+              assert.equal(expModalBtn('确认拆批并选择子批').disabled, true, '⑧e②: 实时拦截后刷新按钮为过期禁用态');
+              assert.equal(clock.pendingCount(), 0, '⑧e②: 实时拦截重渲染后清理过期定时器');
+              // ③ 未决重放态（command.unconfirmed）即使写票过期仍按原请求键照常重放
+              nextExpiresAt = clock.isoAfter(5000);
+              sbExp.click(expModalBtn('重新预检可开工数量'));
+              await sbExp.turns();
+              expOutcome = timeout();
+              sbExp.click(expModalBtn('确认拆批并选择子批'));
+              await sbExp.turns();
+              assert.equal(expSent.length, 1, '⑧e③: 首次发送进入未决态');
+              clock.advance(5001);
+              await sbExp.turns();
+              assert.equal(expModalBtn('确认拆批并选择子批').disabled, false, '⑧e③: 未决重放态下写票到期不禁用确认按钮');
+              sbExp.click(expModalBtn('确认拆批并选择子批'));
+              await sbExp.turns();
+              assert.equal(expSent.length, 2, '⑧e③: 写票到期后 command.unconfirmed 照常放行重放');
+              assert.equal(expSent[1][0], expSent[0][0], '⑧e③: 重放沿用原请求键');
+            } finally {
+              try { if (mExp) mExp.unmount(); } finally { clock.restore(); }
+            }
+          }
           unsubscribeS();
           mM.unmount();
         }
         // ⑨ A4：只有打开批次的权威详情 404 才退役批次，由宿主处理。
         {
-          const gone = () => Object.assign(new Error('该批次已不存在，请返回批次列表重新选择。'), { code: 'entity_not_found', status: 404 });
           const listScope = { query: '', page: 1, size: 20, sort: 'business_code', direction: 'asc', column_filters: {} };
           // 详情页（含读取失败页）都有「返回列表」，列表页没有。
           const detailShown = () => Boolean(btn('返回列表'));
@@ -9086,66 +10363,84 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
           // (a) 没有弹窗：详情自己读到 404 就退出详情、把它移出勾选，并丢掉旧快照重读当前页。
           {
             listReads.length = 0; pageViews.length = 0;
-            detailQueue = [gone()];
+            detailQueue = [retireDetail];
             const m = sb.mount(R.createElement(BatchWorkspace, { initialContext: { read_view: { scope: listScope, selected_refs: [bRef] } }, onNav: null }));
-            await sb.turns();
-            sb.click(btn('批次列表下一页'));
-            await sb.turns();
-            sameJson(listReads, [[1, undefined], [2, tok('l')]], '⑨a: 翻页带上列表快照');
-            sb.click(btn('打开批次 B-1501'));
-            await sb.turns();
-            assert(!detailShown(), '⑨a: 详情读到 404 直接退出详情');
-            assert(sb.document.body.textContent.includes('该批次已不存在'), '⑨a: 退出后说明原因');
-            assert(sb.document.body.textContent.includes('已选 0 个批次'), '⑨a: 退役批次移出勾选');
-            sameJson(listReads.at(-1), [2, undefined], '⑨a: 丢掉旧快照重读当前页');
-            sameJson(remembered(), [null, []], '⑨a: 记住的查看状态不再指向旧批次');
-            m.unmount();
+            try {
+              await sb.turns();
+              sb.click(btn('批次列表下一页'));
+              await sb.turns();
+              sameJson(listReads, [[1, undefined], [2, tok('l')]], '⑨a: 翻页带上列表快照');
+              sb.click(btn('打开批次 B-1501'));
+              await sb.turns();
+              assert(!detailShown(), '⑨a: 详情读到 404 直接退出详情');
+              assert(sb.document.body.textContent.includes('该批次已不存在'), '⑨a: 退出后说明原因');
+              assert(sb.document.body.textContent.includes('已选 0 个批次'), '⑨a: 退役批次移出勾选');
+              sameJson(listReads, [[1, undefined], [2, tok('l')], [2, undefined]], '⑨a: 丢掉旧快照只重读当前页一次');
+              sameJson(remembered(), [null, []], '⑨a: 记住的查看状态不再指向旧批次');
+              assert(!btn('打开批次 B-1501'), '⑨a: 刷新后的列表不再显示已删批次');
+              const page2Rows = sb.document.find(n => n.attributes && 'data-list-rows' in n.attributes).attributes['data-list-rows'].split(',');
+              assert.equal(page2Rows[0], 'B-1502', '⑨a: 删除 B-1501 后第 2 页首行推进为 B-1502');
+            } finally {
+              m.unmount();
+              liveListRows = null;
+              listSnapshot = tok('l');
+            }
           }
           // (b) 弹窗开着：基础信息、单工序、物料三个编辑器整批读到 404 都交给宿主——弹窗留着原因、停供新写，宿主立即移出勾选、重读列表；
           //     关窗才退出详情，之后记住的查看状态不再指向它，旧票一条也没发。
           for (const [open, title, saveText] of [[openBase, baseTitle, '保存基础信息'], [openOperation, opTitle, '保存工序'], [openMaterials, matTitle, '核对并保存需求']]) {
             submits.length = 0; listReads.length = 0; pageViews.length = 0;
-            detailQueue = [mkBatch(tok('1'), 1), gone()];
+            detailQueue = [mkBatch(tok('1'), 1), retireDetail];
             const m = sb.mount(R.createElement(BatchWorkspace, { initialContext: { read_view: { scope: listScope, selected_refs: [bRef], entity_ref: bRef } }, onNav: null }));
-            await sb.turns();
-            await open();
-            const listReadsBefore = listReads.length;
-            sb.click(inModal(title, '刷新最新资料'));
-            await sb.turns();
-            assert(modal(title).textContent.includes('该批次已不存在'), title + '：弹窗留着退役原因');
-            const save = inModal(title, saveText);
-            assert.equal(save.disabled, true, title + '：停供新写');
-            assert.equal(save.attributes['data-reason'], '该批次已不存在，请关闭后返回批次列表。', title + '：按批次已不存在提示');
-            sb.submitForm(modal(title).find(n => n.tagName === 'FORM'));
-            await sb.turns();
-            assert(detailShown(), title + '：关窗前不退出详情，不打断用户正在核对的弹窗');
-            assert.equal(listReads.length, listReadsBefore + 1, title + '：宿主立即重读列表');
-            await close(title);
-            assert(!detailShown(), title + '：关窗后退出详情');
-            assert(sb.document.body.textContent.includes('已选 0 个批次'), title + '：退役批次已移出勾选');
-            sameJson(remembered(), [null, []], title + '：记住的查看状态不再指向旧批次');
-            sameJson(submits, [], title + '：旧票发出 0 条命令');
-            m.unmount();
+            try {
+              await sb.turns();
+              await open();
+              const listReadsBefore = listReads.length;
+              sb.click(inModal(title, '刷新最新资料'));
+              await sb.turns();
+              assert(modal(title).textContent.includes('该批次已不存在'), title + '：弹窗留着退役原因');
+              const save = inModal(title, saveText);
+              assert.equal(save.disabled, true, title + '：停供新写');
+              assert.equal(save.attributes['data-reason'], '该批次已不存在，请关闭后返回批次列表。', title + '：按批次已不存在提示');
+              sb.submitForm(modal(title).find(n => n.tagName === 'FORM'));
+              await sb.turns();
+              assert(detailShown(), title + '：关窗前不退出详情，不打断用户正在核对的弹窗');
+              assert.equal(listReads.length, listReadsBefore + 1, title + '：宿主立即重读列表');
+              await close(title);
+              assert(!detailShown(), title + '：关窗后退出详情');
+              assert(sb.document.body.textContent.includes('已选 0 个批次'), title + '：退役批次已移出勾选');
+              sameJson(remembered(), [null, []], title + '：记住的查看状态不再指向旧批次');
+              sameJson(submits, [], title + '：旧票发出 0 条命令');
+            } finally {
+              m.unmount();
+              liveListRows = null;
+              listSnapshot = tok('l');
+            }
           }
           // (c) 未决的单工序保存遇到整批 404：弹窗仍按原键、原票重放核对结果；关窗确认放弃后才退出详情，之后不再发命令。
           {
             submits.length = 0;
             const timeout = () => Object.assign(new Error('保存超时'), { code: 'timeout', status: null, confirmedUncommitted: false });
-            detailQueue = [mkBatch(tok('1'), 1), gone()];
+            detailQueue = [mkBatch(tok('1'), 1), retireDetail];
             const m = await mountDetail();
-            await openOperation();
-            commandOutcomes = [timeout(), timeout()];
-            await saveOperation('2');
-            sb.click(inModal(opTitle, '刷新最新资料'));
-            await sb.turns();
-            assert(detailShown(), '⑨c: 未决时关窗前不退出详情');
-            sb.submitForm(modal(opTitle).find(n => n.tagName === 'FORM'));
-            await sb.turns();
-            sameJson(submits.map(s => [s.request_key, s.write_token]), [[submits[0].request_key, tok('1')], [submits[0].request_key, tok('1')]], '⑨c: 退役后仍按原键、原票重放');
-            await close(opTitle);
-            assert(!detailShown(), '⑨c: 关窗后退出详情');
-            assert.equal(submits.length, 2, '⑨c: 关窗后不再发命令');
-            m.unmount();
+            try {
+              await openOperation();
+              commandOutcomes = [timeout(), timeout()];
+              await saveOperation('2');
+              sb.click(inModal(opTitle, '刷新最新资料'));
+              await sb.turns();
+              assert(detailShown(), '⑨c: 未决时关窗前不退出详情');
+              sb.submitForm(modal(opTitle).find(n => n.tagName === 'FORM'));
+              await sb.turns();
+              sameJson(submits.map(s => [s.request_key, s.write_token]), [[submits[0].request_key, tok('1')], [submits[0].request_key, tok('1')]], '⑨c: 退役后仍按原键、原票重放');
+              await close(opTitle);
+              assert(!detailShown(), '⑨c: 关窗后退出详情');
+              assert.equal(submits.length, 2, '⑨c: 关窗后不再发命令');
+            } finally {
+              m.unmount();
+              liveListRows = null;
+              listSnapshot = tok('l');
+            }
           }
           // (d) 工序候选读到 404 只退役这道工序：单工序弹窗按工序已不存在锁住；批次不退役，关窗后仍在详情，基础信息照常保存。
           {
@@ -9166,22 +10461,23 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
             m.unmount();
           }
         }
-        // ⑩ MAJOR 2：确认窗只展示宿主发布的预检；确认被明确判过期后宿主按票撤下它，窗里按「已失效、关闭后重新核对」锁住，再点发出 0 条。
-        // 按界面提示关窗重新核对，宿主给签票所用的那张读票记待续：先续读票、首次预检就带新读票，用户再确认才送新预检。
+        // ⑩ MAJOR 2：确认窗只展示宿主发布的预检；确认被明确判过期后宿主按票撤下它，同步窗引导同窗「重新预检」，其余动作按「关闭后重新核对」锁住，再点发出 0 条。
+        // 关窗重开或同窗重检时，宿主给签票所用的那张读票记待续：先续读票、首次预检就带新读票，用户再确认才送新预检。
         // 列表读票、详情读票、详情写票、预检确认票四者各不相同；桩只认服务端当前的读票，按实际送出的票作答。
         {
+          const freshExpiry = () => new Date(sb.ctx.Date.now() + 15 * 60 * 1000).toISOString();
           const syncPreview = name => ({ meta: { source: 'production' }, warnings: [], data: {
-            operation: 'batch.sync_confirm', entity_ref: bRef, preview_ref: tok(name), change_counts: { added: 0, removed: 0, updated: 0, unchanged: 1 },
-            changes: [], external_groups: { before: [], after: [] }, cleared_resources: [], warnings: [],
-            write_context: { write_token: tok(name), expires_at: '2099-01-01T00:00:00', capabilities: { 'batch.sync_confirm': true }, blocked_reasons: [] },
+            operation: 'batch.sync_confirm', entity_ref: bRef, business_code: 'B-1501', preview_ref: tok(name),
+            choice_counts: { total: 0, pending: 0 }, disposition_counts: { kept: 0, replaced: 0, added: 0, removed: 0 }, changes: [], external_groups: { before: [], after: [] },
+            materials: [], material_targets: [], problems: [], warnings: [], can_confirm: true, expires_at: freshExpiry(),
+            write_context: { write_token: tok(name), expires_at: freshExpiry(), capabilities: { 'batch.sync_confirm': true }, blocked_reasons: [] },
           } });
           const copyPreview = name => ({ meta: { source: 'production' }, warnings: [], data: {
-            operation: 'batch.bulk_confirm', action: 'copy', preview_ref: tok(name), count: 1, warnings: [],
+            operation: 'batch.bulk_confirm', action: 'copy', preview_ref: tok(name), count: 1, warnings: [], can_confirm: true, expires_at: freshExpiry(),
             rows: [{ entity_ref: bRef, before: mkBatch(tok('1'), 1).data, after: { ...mkBatch(tok('1'), 1).data, business_code: 'B-1501-C' } }],
-            write_context: { write_token: tok(name), expires_at: '2099-01-01T00:00:00', capabilities: { 'batch.bulk_confirm': true }, blocked_reasons: [] },
+            write_context: { write_token: tok(name), expires_at: freshExpiry(), capabilities: { 'batch.bulk_confirm': true }, blocked_reasons: [] },
           } });
           const staleWrite = () => Object.assign(new Error('批次资料已变化，请重新核对。'), { code: 'stale_write', status: 409, confirmedUncommitted: true });
-          const gone = () => Object.assign(new Error('该批次已不存在，请返回批次列表重新选择。'), { code: 'entity_not_found', status: 404, confirmedUncommitted: true });
           const syncTitle = '确认更新批次工序', syncButton = () => sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '预检工序更新');
           const copyTitle = '确认批量复制';
           // (a) 工序更新（详情读票）：S1 → P1 → 另一窗改了本批次 → 确认 409 → 关窗 → 点原按钮：先重读同一批次取到 S2，
@@ -9201,7 +10497,7 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
             await sb.turns();
             const locked = inModal(syncTitle, '确认更新工序');
             assert.equal(locked.disabled, true, '⑩a: 确认被拒后这份预检不能再确认');
-            assert.equal(locked.attributes['data-reason'], '当前预检已失效，请关闭后重新核对再确认。');
+            assert.equal(locked.attributes['data-reason'], '当前预检已失效，请点「重新预检」重新核对。');
             sb.click(locked);
             await sb.turns();
             sameJson(confirmedPreviews, [['sync_confirm', tok('p')]], '⑩a: 直接再点发出 0 条');
@@ -9225,19 +10521,24 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
             detailSnapshot = tok('a'); detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
             previewQueue = [syncPreview('p')];
             const m = await mountDetail();
-            sb.click(syncButton());
-            await sb.turns();
-            commandOutcomes = [staleWrite()];
-            sb.click(inModal(syncTitle, '确认更新工序'));
-            await sb.turns();
-            await close(syncTitle);
-            detailQueue = [gone()];
-            sb.click(syncButton());
-            await sb.turns();
-            assert(!btn('返回列表'), '⑩b: 重读批次 404，退出详情');
-            assert(sb.document.body.textContent.includes('该批次已不存在'), '⑩b: 退出后说明原因');
-            sameJson(previewCalls, [['sync', tok('a')]], '⑩b: 404 后不发出预检');
-            m.unmount();
+            try {
+              sb.click(syncButton());
+              await sb.turns();
+              commandOutcomes = [staleWrite()];
+              sb.click(inModal(syncTitle, '确认更新工序'));
+              await sb.turns();
+              await close(syncTitle);
+              detailQueue = [retireDetail];
+              sb.click(syncButton());
+              await sb.turns();
+              assert(!btn('返回列表'), '⑩b: 重读批次 404，退出详情');
+              assert(sb.document.body.textContent.includes('该批次已不存在'), '⑩b: 退出后说明原因');
+              sameJson(previewCalls, [['sync', tok('a')]], '⑩b: 404 后不发出预检');
+            } finally {
+              m.unmount();
+              liveListRows = null;
+              listSnapshot = tok('l');
+            }
           }
           // (c) 批量复制（列表读票）：列表停在第 2 页、按交期倒序、每页 50 条，列表读票 L1 → P1 → 另一窗改了所选批次 → 确认 409 → 关窗 →
           //     点原按钮：先按原筛选、排序与每页条数另读第 1 页取到 L2（正在看的第 2 页不重读），首次预检就带 L2 → P2 → 用户确认送 P2。
@@ -9269,6 +10570,867 @@ def test_fe_b_batch_write_basis_publishes_whole_detail_and_keeps_create_page():
             sameJson(confirmedPreviews, [['bulk_confirm', tok('x')], ['bulk_confirm', tok('y')]], '⑩c: 用户确认送 P2');
             m.unmount();
           }
+          const signed = name => ({ write_token: tok(name), expires_at: freshExpiry(), capabilities: {}, blocked_reasons: [] });
+          // (d) 详情拆批（详情读票）：先填数量再预检，预检送打开批次的详情读票和这次的数量；改数量就撤下旧预检，重新预检后才能确认。
+          {
+            previewCalls.length = 0; previewInputs.length = 0; confirmedPreviews.length = 0;
+            const splitPlan = (name, count) => ({ meta: { source: 'production' }, warnings: [], data: {
+              entity_ref: bRef, operation: 'batch.split_confirm', preview_ref: tok(name), source_code: 'B-1501', child_code: 'B-1501-1', child_tier: 'sub',
+              has_materials: false, original_quantity: 10, quantity: count, remaining_quantity: 10 - count, startable_quantity: null, maximum_quantity: 9, as_of_date: '2026-10-10', materials: [], warnings: [],
+              can_confirm: true, expires_at: freshExpiry(), write_context: signed(name),
+            } });
+            detailSnapshot = tok('a'); detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
+            previewQueue = [splitPlan('s', 4), splitPlan('t', 5)];
+            const m = await mountDetail();
+            sb.click(btn('拆批'));
+            await sb.turns();
+            const splitTitle = '拆批', quantity = () => modal(splitTitle).find(n => n.tagName === 'INPUT');
+            assert.equal(inModal(splitTitle, '确认拆批').attributes['data-reason'], '请先预检可开工数量。', '⑩d: 还没预检不能确认');
+            sb.change(quantity(), '4');
+            sb.click(inModal(splitTitle, '预检可开工数量'));
+            await sb.turns();
+            sameJson(previewCalls, [['split', tok('a')]], '⑩d: 拆批预检送打开批次的详情读票');
+            sameJson(previewInputs, [{ quantity: 4 }], '⑩d: 送这次填的数量');
+            assert(modal(splitTitle).textContent.includes('B-1501-1 先做 4 件'), '⑩d: 窗内显示拆批预检');
+            sb.change(quantity(), '5');
+            await sb.turns();
+            assert(!modal(splitTitle).textContent.includes('B-1501-1 先做 4 件'), '⑩d: 改数量撤下旧预检');
+            assert.equal(inModal(splitTitle, '确认拆批').attributes['data-reason'], '请先预检可开工数量。');
+            sb.click(inModal(splitTitle, '预检可开工数量'));
+            await sb.turns();
+            sameJson(previewInputs, [{ quantity: 4 }, { quantity: 5 }], '⑩d: 重新预检送改后的数量');
+            assert(modal(splitTitle).textContent.includes('B-1501-1 先做 5 件'), '⑩d: 窗内显示按新数量的预检');
+            sb.click(inModal(splitTitle, '确认拆批'));
+            await sb.turns();
+            sameJson(confirmedPreviews, [['split_confirm', tok('t')]], '⑩d: 确认送重新预检的那一份');
+            m.unmount();
+          }
+          // (e) 撤销拆批（详情读票）：分卡详情点「撤销拆批」，预检送打开批次的详情读票；
+          //     ① 母批正常存在：确收后切到 parentRef 读母批详情与第 1 页列表，刷新成功即关窗并留在母批详情；
+          //     ② 母批先 503 再 404：503 时弹窗留在 done 态且命令仅发 1 次；点「刷新保存结果」仍读 parentRef 并收到 404，
+          //        等待列表刷新完成后自动关窗退回批次列表（不滞留已删母批详情）并保留保存提示。
+          {
+            previewCalls.length = 0; confirmedPreviews.length = 0; detailRefs.length = 0;
+            const parentRef = ref(1599);
+            const card = mkBatch(tok('1'), 1, { snapshot: tok('a') });
+            card.data.split_lineage = { tier: 'sub', parent: { ref: parentRef, business_code: 'B-1500' }, children: [] };
+            card.data.write_context.capabilities['batch.unsplit_confirm'] = true;
+            card.data.write_context.blocked_reasons = card.data.write_context.blocked_reasons.filter(row => row.action !== 'batch.unsplit_confirm');
+            const parent = mkBatch(tok('2'), 1, { snapshot: tok('b') });
+            parent.data.ref = parentRef; parent.data.business_code = 'B-1500';
+            const unsplitPreview = () => ({ meta: { source: 'production' }, warnings: [], data: {
+              entity_ref: bRef, operation: 'batch.unsplit_confirm', preview_ref: tok('u'), child_code: 'B-1501', parent_ref: parentRef, parent_code: 'B-1500',
+              returned_quantity: 10, parent_quantity_before: 5, parent_quantity: 15, parent_ready_status: 'yes', parent_display_ready_status: 'yes', deleted_operation_count: 1, materials: [], warnings: [],
+              can_confirm: true, expires_at: freshExpiry(), write_context: signed('u'),
+            } });
+            detailSnapshot = tok('a'); detailQueue = [card, parent];
+            previewQueue = [unsplitPreview()];
+            const m = await mountDetail();
+            sb.click(btn('撤销拆批'));
+            await sb.turns();
+            const unsplitTitle = '撤销拆批 · B-1501';
+            assert(modal(unsplitTitle), '⑩e: 宿主发布撤销拆批预检');
+            sameJson(previewCalls, [['unsplit', tok('a')]], '⑩e: 撤销拆批预检送打开批次的详情读票');
+            commandOutcomes = [{ ok: true, result: 'committed', receipt_ref: tok('v'),
+              data: { entity_ref: bRef, parent_ref: parentRef, business_code: 'B-1500', parent_quantity: 15, deleted_refs: [bRef] } }];
+            sb.click(inModal(unsplitTitle, '确认撤销拆批'));
+            await sb.turns();
+            sameJson(confirmedPreviews, [['unsplit_confirm', tok('u')]], '⑩e: 确认送这份预检');
+            await sb.turns(3);
+            assert(!modal(unsplitTitle), '⑩e: 确认后刷新成功即关窗');
+            assert(sb.document.find(n => n.attributes && n.attributes['data-batch-detail'] === parentRef), '⑩e: 确认后打开原批详情');
+            sameJson(detailRefs, [bRef, parentRef], '⑩e: 撤销拆批确收后读取母批详情');
+            m.unmount();
+
+            submits.length = 0; detailRefs.length = 0;
+            const serviceDown = () => Object.assign(new Error('服务暂时不可用，请稍后重试。'), { code: 'service_unavailable', status: 503, confirmedUncommitted: false });
+            detailSnapshot = tok('a'); detailQueue = [card, serviceDown(), retireDetail];
+            previewQueue = [unsplitPreview()];
+            const m2 = await mountDetail();
+            try {
+              sb.click(btn('撤销拆批'));
+              await sb.turns();
+              assert(modal(unsplitTitle), '⑩e②: 宿主发布撤销拆批预检');
+              const listBeforeUnsplit = listPageCalls.length;
+              commandOutcomes = [{ ok: true, result: 'committed', receipt_ref: tok('w'),
+                data: { entity_ref: bRef, parent_ref: parentRef, business_code: 'B-1500', parent_quantity: 15, deleted_refs: [bRef] } }];
+              sb.click(inModal(unsplitTitle, '确认撤销拆批'));
+              await sb.turns();
+              assert.equal(submits.length, 1, '⑩e②: 撤销拆批命令仅发 1 次');
+              assert(modal(unsplitTitle), '⑩e②: 母批详情 503 后弹窗留在 done 态');
+              assert(inModal(unsplitTitle, '刷新保存结果'), '⑩e②: 母批详情 503 后保留刷新保存结果入口');
+              sameJson(detailRefs, [bRef, parentRef], '⑩e②: 撤销拆批确收后按 parentRef 读母批详情');
+              assert.equal(listPageCalls.length, listBeforeUnsplit, '⑩e②: 母批详情 503 尚未触发列表刷新');
+              let releaseUnsplitList = null;
+              listPageWait = new Promise(resolve => { releaseUnsplitList = resolve; });
+              sb.click(inModal(unsplitTitle, '刷新保存结果'));
+              await sb.turns();
+              sameJson(detailRefs, [bRef, parentRef, parentRef], '⑩e②: 点击刷新保存结果仍读 parentRef 并收到 404');
+              assert.equal(submits.length, 1, '⑩e②: 点击刷新保存结果不重提撤销拆批命令');
+              assert(modal(unsplitTitle), '⑩e②: 母批 404 后等待列表完成前弹窗保持打开');
+              assert(!sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑩e②: 列表完成前尚未弹出保存提示');
+              assert.equal(listPageCalls.length, listBeforeUnsplit + 1, '⑩e②: 母批 404 结算后才发一次第一页列表刷新');
+              releaseUnsplitList();
+              await sb.turns();
+              assert(!modal(unsplitTitle), '⑩e②: 列表刷新完成后自动关窗');
+              assert(!btn('返回列表'), '⑩e②: 已删母批不滞留在详情页，自动退回批次列表');
+              assert(sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑩e②: 自动关窗回列表后保留保存提示');
+              assert.equal(submits.length, 1, '⑩e②: 全程撤销拆批命令只发 1 次');
+            } finally {
+              m2.unmount();
+              liveListRows = null;
+              listSnapshot = tok('l');
+            }
+          }
+          // (f) A1 同步窗草稿解耦、撤票、同草稿重试与离开守卫：
+          //     ① 首次点击单选在途取消即弹出离开守卫，单选已反映本地草稿；
+          //     ② 已拿票 P1 后二次改选遇 503：旧票立即撤下，控件保留新选择、隐藏“确认后按上表更新”，点确认发出 0 次旧票，取消仍提醒离开；
+          //     ③ 点「重新预检」按完整新草稿拿到新票 P2 后确认只送 P2。
+          {
+            const op20 = { sequence: 20, piece_id: null, label: '铣削', source: 'internal', setup_hours: 1.25, unit_hours: 0.2, external_days: null,
+              external_group: null, machine_ref: null, operator_ref: null, supplier_ref: null, op_type_ref: null, resources: {} };
+            const op20New = { ...op20, label: '磨削', setup_hours: 0.5 };
+            const syncDraftPreview = ({ name, choice = null, materialChosen = false, targetKey = null, canConfirm = false } = {}) => ({
+              meta: { source: 'production' }, warnings: [], data: {
+                operation: 'batch.sync_confirm', entity_ref: bRef, business_code: 'B-1501',
+                preview_ref: canConfirm ? tok(name) : null,
+                choice_counts: { total: 1, pending: choice === null ? 1 : 0 },
+                disposition_counts: { kept: choice === 'keep_batch' ? 1 : 0, replaced: choice === 'use_template' ? 1 : 0, added: 0, removed: 1 },
+                changes: [
+                  { outcome: 'choose', choice, disposition: choice === null ? 'pending' : choice === 'keep_batch' ? 'kept' : 'replaced',
+                    sequence: 20, template_operation_ref: 't20', operation_ref: 'o20', before: op20,
+                    after: choice === null ? null : choice === 'keep_batch' ? op20 : op20New,
+                    candidates: choice === null ? { keep_batch: op20, use_template: op20New } : null,
+                    assignment: null, message: '请选择用新工艺还是保留批次现状。' },
+                  { outcome: 'remove', choice: null, disposition: 'removed', sequence: 30, template_operation_ref: null, operation_ref: 'o30',
+                    before: { ...op20, sequence: 30, label: '钻孔' }, after: null, candidates: null, assignment: null, message: '更新后删除。' },
+                ],
+                external_groups: { before: [], after: [] },
+                materials: [{ row_key: 'rk-1', business_code: 'MAT-1', label: '钢板', sequence: 30, handling: 'choose', target_key: targetKey, chosen: materialChosen }],
+                material_targets: [{ target_key: 't20', sequence: 20, label: '铣削' }],
+                problems: canConfirm ? [] : [{ code: 'choice_missing', message: '请完成全部选择。' }],
+                warnings: [], can_confirm: canConfirm,
+                expires_at: canConfirm ? freshExpiry() : null,
+                write_context: canConfirm ? signed(name) : null,
+              },
+            });
+            const radioFor = labelText => modal(syncTitle).findAll(n => n.tagName === 'LABEL').find(n => n.textContent === labelText).find(n => n.tagName === 'INPUT');
+            const matSelect = () => modal(syncTitle).find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === 'MAT-1更新后用在');
+            const serviceDown = () => Object.assign(new Error('服务暂时不可用，请稍后重试。'), { code: 'service_unavailable', status: 503, confirmedUncommitted: false });
+
+            // ① 首次点选在途取消即触发离开确认
+            previewCalls.length = 0; previewInputs.length = 0; confirmedPreviews.length = 0; leavePrompts.length = 0;
+            detailSnapshot = tok('a'); detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
+            let releaseInFlight = null;
+            previewQueue = [syncDraftPreview(), () => new Promise(resolve => { releaseInFlight = resolve; })];
+            const m1 = await mountDetail();
+            sb.click(syncButton());
+            await sb.turns();
+            assert(modal(syncTitle), '⑩f①: 打开带待选项的同步窗');
+            sb.change(radioFor('保留批次现状'), '', true);
+            await sb.turns();
+            assert.equal(radioFor('保留批次现状').checked, true, '⑩f①: 回包前单选立刻反映本地草稿');
+            await close(syncTitle);
+            sameJson(leavePrompts, ['批次变更确认尚未完成，离开会放弃本次填写和确认。'], '⑩f①: 首次选择在途取消弹出离开提醒');
+            if (releaseInFlight) releaseInFlight(syncDraftPreview({ choice: 'keep_batch' }));
+            await sb.turns();
+            m1.unmount();
+
+            // ② 拿票 P1 后二次改选遇 503：旧票被撤、点确认 0 次发出旧票；③ 点「重新预检」拿新票 P2 提交
+            previewCalls.length = 0; previewInputs.length = 0; confirmedPreviews.length = 0; leavePrompts.length = 0; commandOutcomes = [];
+            detailSnapshot = tok('a'); detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
+            previewQueue = [
+              syncDraftPreview(),
+              syncDraftPreview({ choice: 'keep_batch' }),
+              syncDraftPreview({ name: 'p', choice: 'keep_batch', materialChosen: true, targetKey: null, canConfirm: true }),
+              serviceDown(),
+              syncDraftPreview({ name: 'q', choice: 'use_template', materialChosen: true, targetKey: null, canConfirm: true }),
+            ];
+            const m2 = await mountDetail();
+            sb.click(syncButton());
+            await sb.turns();
+            sb.change(radioFor('保留批次现状'), '', true);
+            await sb.turns();
+            sb.change(matSelect(), '__start__');
+            await sb.turns();
+            assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑩f②: 两项选完拿到有效票 P1');
+            assert(modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f②: 有效票展示确认后更新说明');
+            // 二次改选“用新工艺”遇 503
+            sb.change(radioFor('用新工艺'), '', true);
+            await sb.turns();
+            assert.equal(radioFor('用新工艺').checked, true, '⑩f②: 503 失败后控件保留新选择“用新工艺”');
+            assert.equal(sb.handlers(matSelect()).value, '__start__', '⑩f②: 503 失败后保留已选用料去处“开工前”');
+            assert(!modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f②: 503 失败后隐藏“确认后按上表更新”');
+            const confirmAfter503 = inModal(syncTitle, '确认更新工序');
+            assert.equal(confirmAfter503.disabled, true, '⑩f②: 503 失败后确认按钮保持禁用，不恢复旧票 P1');
+            sb.click(confirmAfter503);
+            await sb.turns();
+            sameJson(confirmedPreviews, [], '⑩f②: 503 后点确认 0 次发出旧票 P1');
+            // 503 失败后，点「重新预检」按完整新草稿重试拿到新票 P2
+            const retryBtn = inModal(syncTitle, '重新预检');
+            assert(retryBtn && !retryBtn.disabled, '⑩f③: 503 后窗内提供可点击的「重新预检」按钮');
+            sb.click(retryBtn);
+            await sb.turns();
+            sameJson(previewInputs.at(-1), { choices: { o20: 'use_template' }, materials: { 'rk-1': null } }, '⑩f③: 重新预检送出当前完整草稿');
+            assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑩f③: 重新预检成功拿到新票 P2');
+            sb.click(inModal(syncTitle, '确认更新工序'));
+            await sb.turns();
+            sameJson(confirmedPreviews, [['sync_confirm', tok('q')]], '⑩f③: 确认只提交新票 P2');
+            m2.unmount();
+
+            // ④ 首次用料选“开工前”遇 503 失败后取消：草稿未丢，取消弹出离开确认
+            previewCalls.length = 0; previewInputs.length = 0; leavePrompts.length = 0;
+            detailSnapshot = tok('a'); detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
+            previewQueue = [syncDraftPreview(), serviceDown()];
+            const m3 = await mountDetail();
+            sb.click(syncButton());
+            await sb.turns();
+            sb.change(matSelect(), '__start__');
+            await sb.turns();
+            assert.equal(sb.handlers(matSelect()).value, '__start__', '⑩f④: 首次选用料遇 503 仍保留“开工前”');
+            await close(syncTitle);
+            sameJson(leavePrompts, ['批次变更确认尚未完成，离开会放弃本次填写和确认。'], '⑩f④: 503 失败后取消仍弹出离开确认');
+            m3.unmount();
+
+            // ⑤ 同步窗遇到 choice_unexpected 与 material_choice_unexpected（HTTP 200 can_confirm: false 且剪枝后窗内 0 个选择控件）：
+            //    宿主持有的 syncDraft 剪枝后与 submittedSync 不再同引用，窗内 0 个选择控件时仍显示并启用「重新预检」，
+            //    禁用原因指向「重新预检」，点「重新预检」发出剪枝后干净请求拿到写票并成功确认。
+            const zeroControlSyncPreview = ({ code, message, canConfirm = false, name = 'z', expiresAt = freshExpiry() }) => ({
+              meta: { source: 'production' }, warnings: [], data: {
+                operation: 'batch.sync_confirm', entity_ref: bRef, business_code: 'B-1501',
+                preview_ref: canConfirm ? tok(name) : null,
+                choice_counts: { total: 0, pending: 0 },
+                disposition_counts: { kept: 1, replaced: 0, added: 0, removed: 0 },
+                changes: [
+                  { outcome: 'keep', choice: null, disposition: 'kept', sequence: 20, template_operation_ref: 't20', operation_ref: 'o20',
+                    before: op20, after: op20, candidates: null, assignment: null, message: null },
+                ],
+                external_groups: { before: [], after: [] },
+                materials: [],
+                material_targets: [],
+                problems: canConfirm ? [] : [{ code, message }],
+                warnings: [], can_confirm: canConfirm,
+                expires_at: canConfirm ? expiresAt : null,
+                write_context: canConfirm ? { ...signed(name), expires_at: expiresAt } : null,
+              },
+            });
+            for (const [label, trigger, code, message, ticketName] of [
+              ['choice_unexpected', () => sb.change(radioFor('保留批次现状'), '', true), 'choice_unexpected',
+                '提交的工序选择里有不需要选的工序，资料可能已变化。请按这次预检重新选择。', 'c'],
+              ['material_choice_unexpected', () => sb.change(matSelect(), 't20'), 'material_choice_unexpected',
+                '提交的物料去处里有不需要选的物料，资料可能已变化。请按这次预检重新选择。', 'm'],
+            ]) {
+              previewCalls.length = 0; previewInputs.length = 0; confirmedPreviews.length = 0; commandOutcomes = [];
+              detailSnapshot = tok('a'); detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
+              previewQueue = [
+                syncDraftPreview(),
+                zeroControlSyncPreview({ code, message, canConfirm: false }),
+                zeroControlSyncPreview({ canConfirm: true, name: ticketName }),
+              ];
+              const mPrune = await mountDetail();
+              sb.click(syncButton());
+              await sb.turns();
+              trigger();
+              await sb.turns();
+              assert.equal(modal(syncTitle).findAll(n => n.tagName === 'INPUT' && n.attributes.type === 'radio').length, 0, '⑩f⑤(' + label + '): 剪枝后窗内 0 个单选');
+              assert.equal(modal(syncTitle).findAll(n => n.tagName === 'SELECT').length, 0, '⑩f⑤(' + label + '): 剪枝后窗内 0 个下拉');
+              assert(!modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f⑤(' + label + '): 剪枝后不显示确认后按上表更新');
+              const confirmBtn = inModal(syncTitle, '确认更新工序');
+              assert.equal(confirmBtn.disabled, true, '⑩f⑤(' + label + '): 剪枝后确认禁用');
+              assert.equal(confirmBtn.attributes['data-reason'], '当前预检与当前选择不一致，请点「重新预检」重新核对。', '⑩f⑤(' + label + '): 禁用原因指向重新预检');
+              const repreviewBtn = inModal(syncTitle, '重新预检');
+              assert(repreviewBtn && !repreviewBtn.disabled, '⑩f⑤(' + label + '): 0 个选择控件仍显示并启用「重新预检」');
+              sb.click(repreviewBtn);
+              await sb.turns();
+              sameJson(previewInputs.at(-1), { choices: {}, materials: {} }, '⑩f⑤(' + label + '): 点「重新预检」发出剪枝后干净请求');
+              assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑩f⑤(' + label + '): 重新预检拿到写票后可确认');
+              assert(modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f⑤(' + label + '): 拿票后显示确认后按上表更新');
+              assert(!inModal(syncTitle, '重新预检'), '⑩f⑤(' + label + '): 写票有效且无未决剪枝时不显示重新预检');
+              sb.click(inModal(syncTitle, '确认更新工序'));
+              await sb.turns();
+              sameJson(confirmedPreviews, [['sync_confirm', tok(ticketName)]], '⑩f⑤(' + label + '): 拿票后确认成功');
+              mPrune.unmount();
+            }
+
+            // ⑥ 同步窗写票到期后隐藏“确认后按上表更新”、禁用原因指向「重新预检」、定时器未触发时由 checkExpired() 实时拦截、点击「重新预检」恢复签票并确认成功
+            {
+              previewCalls.length = 0; previewInputs.length = 0; confirmedPreviews.length = 0; commandOutcomes = [];
+              detailSnapshot = tok('a'); detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
+              const clock = installFakeClock(sb.ctx);
+              let mExp = null;
+              try {
+                previewQueue = [
+                  zeroControlSyncPreview({ canConfirm: true, name: 'x', expiresAt: clock.isoAfter(5000) }),
+                  zeroControlSyncPreview({ canConfirm: true, name: 'y', expiresAt: clock.isoAfter(10000) }),
+                  zeroControlSyncPreview({ canConfirm: true, name: 'z', expiresAt: clock.isoAfter(15 * 60 * 1000) }),
+                ];
+                mExp = await mountDetail();
+                sb.click(syncButton());
+                await sb.turns();
+                assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑩f⑥: 到期前可确认');
+                assert(modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f⑥: 到期前显示确认后按上表更新');
+                assert.equal(clock.pendingCount(), 1, '⑩f⑥: 到期前挂接到期定时器');
+                // 到点触发定时器自动刷新为过期态
+                clock.advance(5001);
+                await sb.turns();
+                assert(!modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f⑥: 写票到期后隐藏“确认后按上表更新”');
+                const expiredConfirm = inModal(syncTitle, '确认更新工序');
+                assert.equal(expiredConfirm.disabled, true, '⑩f⑥: 写票到期后禁用确认按钮');
+                assert.equal(expiredConfirm.attributes['data-reason'], '当前预检已过期，请点「重新预检」重新核对。', '⑩f⑥: 到期禁用原因指向重新预检');
+                sb.click(expiredConfirm);
+                await sb.turns();
+                sameJson(confirmedPreviews, [], '⑩f⑥: 到期后点确认发出 0 条');
+                // 点击「重新预检」拿到新票 y（expiresAt = 初始 + 10000，距当前 now=初始+5001 尚余 4999ms）
+                const repreviewAfterExpiry = inModal(syncTitle, '重新预检');
+                assert(repreviewAfterExpiry && !repreviewAfterExpiry.disabled, '⑩f⑥: 写票到期后提供可点击的「重新预检」');
+                sb.click(repreviewAfterExpiry);
+                await sb.turns();
+                assert(modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f⑥: 重新预检拿新票后恢复显示确认后按上表更新');
+                assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑩f⑥: 重新预检后恢复可确认');
+                assert.equal(clock.pendingCount(), 1, '⑩f⑥: 新票重新挂接到期定时器');
+                // 定时器尚未触发但 Date.now() 已跨过 expires_at：点击确认由 checkExpired() 实时拦截并刷新过期态
+                clock.advance(5000, { fire: false });
+                assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑩f⑥: 定时器未触发前按钮尚未重绘');
+                sb.click(inModal(syncTitle, '确认更新工序'));
+                await sb.turns();
+                sameJson(confirmedPreviews, [], '⑩f⑥: 定时器未触发时 checkExpired() 实时拦截首次确认');
+                assert(!modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f⑥: 实时拦截后隐藏“确认后按上表更新”');
+                assert.equal(inModal(syncTitle, '确认更新工序').disabled, true, '⑩f⑥: 实时拦截后禁用确认按钮');
+                assert.equal(inModal(syncTitle, '确认更新工序').attributes['data-reason'], '当前预检已过期，请点「重新预检」重新核对。', '⑩f⑥: 实时拦截后禁用原因指向重新预检');
+                assert.equal(clock.pendingCount(), 0, '⑩f⑥: 实时拦截重渲染后清理过期定时器');
+                // 再次点击「重新预检」拿到新票 z 并成功确认
+                const repreviewAfterCheck = inModal(syncTitle, '重新预检');
+                assert(repreviewAfterCheck && !repreviewAfterCheck.disabled, '⑩f⑥: 实时拦截后提供可点击的「重新预检」');
+                sb.click(repreviewAfterCheck);
+                await sb.turns();
+                assert(modal(syncTitle).textContent.includes('确认后按上表更新'), '⑩f⑥: 再次重新预检拿新票后恢复显示确认后按上表更新');
+                assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑩f⑥: 再次重新预检后恢复可确认');
+                sb.click(inModal(syncTitle, '确认更新工序'));
+                await sb.turns();
+                sameJson(confirmedPreviews, [['sync_confirm', tok('z')]], '⑩f⑥: 恢复后确认提交新票');
+              } finally {
+                try { if (mExp) mExp.unmount(); } finally { clock.restore(); }
+              }
+            }
+          }
+        }
+        // ⑪ 撤出窗与拆批确认窗的草稿走和编辑窗同一套离开保护；撤出确认被判写票过期（409）后，窗内提示关窗重开，
+        //    重开时宿主先沿详情重读取到新写票再开窗，不拿旧票重交。
+        {
+          const inPlan = token => {
+            const batch = mkBatch(token, 1, { materials: [] });
+            batch.data.plan_membership = { state: 'in_plan', version: 3 };
+            batch.data.write_context.capabilities['batch.withdraw'] = true;
+            batch.data.write_context.blocked_reasons = batch.data.write_context.blocked_reasons.filter(row => row.action !== 'batch.withdraw');
+            return batch;
+          };
+          const withdrawTitle = '从当前计划撤出 · B-1501', withdrawDraft = '撤出登记尚未完成，离开会放弃本次填写。';
+          const operatorInput = () => modal(withdrawTitle).find(n => n.tagName === 'INPUT');
+          const reasonInput = () => modal(withdrawTitle).find(n => n.tagName === 'TEXTAREA');
+          const confirmWithdraw = () => inModal(withdrawTitle, '确认撤出');
+          submits.length = 0; leavePrompts.length = 0; commandOutcomes = [];
+          detailQueue = [inPlan(tok('1')), inPlan(tok('2'))];
+          const m = await mountDetail();
+          const readsAtOpen = detailReads;
+          sb.click(btn('从当前计划撤出'));
+          await sb.turns();
+          assert(modal(withdrawTitle).textContent.includes('当前计划：在当前正式计划里（当前正式计划第 3 版）'), '⑪: 撤出窗显示当前计划');
+          // (a) 只填了经办人：还不能确认，但已是草稿，取消时提醒。
+          sb.change(operatorInput(), '张三');
+          await sb.turns();
+          assert.equal(confirmWithdraw().attributes['data-reason'], '请填写经办人和撤出原因。', '⑪a: 两项都填了才能确认');
+          await close(withdrawTitle);
+          sameJson(leavePrompts, [withdrawDraft], '⑪a: 只填一项关窗也提醒');
+          // (b) 重开填两项确认，后端判写票过期：窗内保留填写、提示关窗重开，再点不发出。
+          sb.click(btn('从当前计划撤出'));
+          await sb.turns();
+          assert.equal(detailReads, readsAtOpen, '⑪b: 写票仍可用时直接开窗，不重读');
+          assert.equal(operatorInput().value, '', '⑪b: 重开是新的填写');
+          sb.change(operatorInput(), '张三');
+          sb.change(reasonInput(), '客户取消');
+          await sb.turns();
+          commandOutcomes = [Object.assign(new Error('批次资料已变化，请重新核对。'), { code: 'stale_write', status: 409, confirmedUncommitted: true, fields: [] })];
+          sb.submitForm(modal(withdrawTitle).find(n => n.tagName === 'FORM'));
+          await sb.turns();
+          sameJson(submits.map(row => [row.action, row.write_token]), [['withdraw', tok('1')]], '⑪b: 按详情写票提交');
+          assert.equal(confirmWithdraw().attributes['data-reason'], '批次资料已变化，请关闭后重新打开撤出，会先读取最新资料。', '⑪b: 过期后提示关窗重开');
+          assert.equal(operatorInput().value, '张三', '⑪b: 过期提示不清掉填写');
+          sb.submitForm(modal(withdrawTitle).find(n => n.tagName === 'FORM'));
+          await sb.turns();
+          assert.equal(submits.length, 1, '⑪b: 旧票不再提交');
+          leavePrompts.length = 0;
+          await close(withdrawTitle);
+          sameJson(leavePrompts, [withdrawDraft], '⑪b: 有填写的过期窗关闭时提醒');
+          // (c) 按提示重开：宿主先重读详情取到新写票再开窗，确认送新写票。
+          sb.click(btn('从当前计划撤出'));
+          await sb.turns();
+          assert.equal(detailReads, readsAtOpen + 1, '⑪c: 写票被拒后重开先重读详情');
+          assert(modal(withdrawTitle), '⑪c: 重读后打开撤出窗');
+          assert.equal(confirmWithdraw().attributes['data-reason'], '请填写经办人和撤出原因。', '⑪c: 新写票可用，只差填写');
+          sb.change(operatorInput(), '李四');
+          sb.change(reasonInput(), '客户取消');
+          await sb.turns();
+          sb.submitForm(modal(withdrawTitle).find(n => n.tagName === 'FORM'));
+          await sb.turns();
+          sameJson(submits.map(row => [row.action, row.write_token]), [['withdraw', tok('1')], ['withdraw', tok('2')]], '⑪c: 确认送重读得到的新写票');
+          m.unmount();
+        }
+        {
+          // (d) 详情拆批：填了数量就是确认窗草稿，取消时提醒；没填就直接关。
+          leavePrompts.length = 0;
+          detailQueue = [mkBatch(tok('1'), 1, { materials: [] })];
+          const m = await mountDetail();
+          const splitTitle = '拆批';
+          sb.click(btn('拆批'));
+          await sb.turns();
+          await close(splitTitle);
+          sameJson(leavePrompts, [], '⑪d: 没填数量直接关');
+          sb.click(btn('拆批'));
+          await sb.turns();
+          sb.change(modal(splitTitle).find(n => n.tagName === 'INPUT'), '3');
+          await sb.turns();
+          await close(splitTitle);
+          sameJson(leavePrompts, ['批次变更确认尚未完成，离开会放弃本次填写和确认。'], '⑪d: 填了数量关窗提醒');
+          m.unmount();
+        }
+        // ⑫ Batch 3 R4 收口回归：
+        // (a) BatchMaterialEditor 既有行未改 arrivals 仅改需求量时提交体不含 arrivals；修改 arrivals 后才提交 arrivals；
+        //     201 笔归并存量行在草稿里删 1 笔到 200 笔时「新增一次到料」可用，补回第 201 笔后重新禁用。
+        {
+          submits.length = 0; submitInputs.length = 0; commandOutcomes = [];
+          const matWithArrivals = {
+            row_key: 'rk-arr', material_ref: matA, business_code: 'MA', label: '钢材A', unit: 'kg',
+            required_quantity: 10, available_quantity: 2, operation_ref: null, review_required: false,
+            arrivals: [{ arrival_date: '2026-10-20', quantity: 3 }], issues: [],
+          };
+          const b1 = mkBatch(tok('1'), 1, { materials: [matWithArrivals] });
+          const b2 = mkBatch(tok('2'), 1, { materials: [{ ...matWithArrivals, required_quantity: 12 }] });
+          detailQueue = [b1, b2, b2];
+          const m = await mountDetail();
+          await openMaterials();
+          const reqInput = () => modal(matTitle).find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === 'MA需求量');
+          sb.change(reqInput(), '12');
+          sb.submitForm(modal(matTitle).find(n => n.tagName === 'FORM'));
+          await sb.turns();
+          assert(!modal(matTitle), '⑫a: 首次保存并双路刷新后已关窗');
+          assert(btn('维护物料需求') && !btn('维护物料需求').disabled, '⑫a: 首次关窗后详情操作按钮已恢复');
+          assert.equal(submitInputs.length, 1, '⑫a: 仅改需求量保存成功');
+          assert.equal(submitInputs[0].rows[0].required_quantity, 12);
+          assert.equal(Object.prototype.hasOwnProperty.call(submitInputs[0].rows[0], 'arrivals'), false, '⑫a: 既有行未改 arrivals 提交体不含 arrivals 键');
+          await openMaterials();
+          const arrQtyInput = () => modal(matTitle).find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === 'MA第1次到料数量');
+          sb.change(arrQtyInput(), '4');
+          sb.submitForm(modal(matTitle).find(n => n.tagName === 'FORM'));
+          await sb.turns();
+          assert(!modal(matTitle), '⑫a: 二次保存并双路刷新后已关窗');
+          assert(btn('维护物料需求') && !btn('维护物料需求').disabled, '⑫a: 二次关窗后详情操作按钮已恢复');
+          assert.equal(submitInputs.length, 2, '⑫a: 修改到料数量保存成功');
+          sameJson(submitInputs[1].rows[0].arrivals, [{ arrival_date: '2026-10-20', quantity: 4 }], '⑫a: 修改 arrivals 后提交最新 arrivals');
+          m.unmount();
+
+          const matOver200 = {
+            row_key: 'rk-201', material_ref: matA, business_code: 'MA', label: '钢材A', unit: 'kg',
+            required_quantity: 201, available_quantity: 0, operation_ref: null, review_required: false,
+            arrivals: Array.from({ length: 201 }, () => ({ arrival_date: '2026-10-20', quantity: 1 })), issues: [],
+          };
+          detailQueue = [mkBatch(tok('3'), 1, { materials: [matOver200] })];
+          const m201 = await mountDetail();
+          await openMaterials();
+          assert.equal(inModal(matTitle, '新增一次到料').disabled, true, '⑫a: 201 笔存量行达到存量上限时禁用新增一次到料');
+          sb.click(inModal(matTitle, '移除到料'));
+          await sb.turns();
+          assert.equal(inModal(matTitle, '新增一次到料').disabled, false, '⑫a: 201 笔存量行删 1 笔到 200 笔时允许补回第 201 笔');
+          sb.click(inModal(matTitle, '新增一次到料'));
+          await sb.turns();
+          assert.equal(inModal(matTitle, '新增一次到料').disabled, true, '⑫a: 补回第 201 笔后再次禁用新增一次到料');
+          m201.unmount();
+        }
+        // (b) 同步窗 done（刷新失败 503 留窗）与 command.unconfirmed 下隐藏“确认后按上表更新”和“请点「重新预检」重新核对”/重检按钮；
+        //     详情 404 退役（subjectRetired=true）后同步窗与详情拆批窗禁用重检与首次确认。
+        {
+          const syncTitle = '确认更新批次工序', splitTitle = '拆批';
+          const syncButton = () => sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '预检工序更新');
+          const serviceDown = () => Object.assign(new Error('服务暂时不可用，请稍后重试。'), { code: 'service_unavailable', status: 503, confirmedUncommitted: false });
+          const staleWrite = () => Object.assign(new Error('批次资料已变化，请重新核对。'), { code: 'stale_write', status: 409, confirmedUncommitted: true });
+          const timeout = () => Object.assign(new Error('确认超时'), { code: 'timeout', status: null, confirmedUncommitted: false });
+          const mkSyncRes = (name, expiresAt) => ({
+            meta: { source: 'production' }, warnings: [], data: {
+              operation: 'batch.sync_confirm', entity_ref: bRef, business_code: 'B-1501', preview_ref: tok(name),
+              choice_counts: { total: 0, pending: 0 }, disposition_counts: { kept: 1, replaced: 0, added: 0, removed: 0 },
+              changes: [], external_groups: { before: [], after: [] }, materials: [], material_targets: [],
+              problems: [], warnings: [], can_confirm: true, expires_at: expiresAt,
+              write_context: { write_token: tok(name), expires_at: expiresAt, capabilities: { 'batch.sync_confirm': true }, blocked_reasons: [] },
+            },
+          });
+          const mkSplitRes = (name, count) => ({
+            meta: { source: 'production' }, warnings: [], data: {
+              entity_ref: bRef, operation: 'batch.split_confirm', preview_ref: tok(name), source_code: 'B-1501', child_code: 'B-1501-1', child_tier: 'sub',
+              has_materials: false, original_quantity: 10, quantity: count, remaining_quantity: 10 - count, startable_quantity: null, maximum_quantity: 9,
+              as_of_date: '2026-10-10', materials: [], warnings: [], can_confirm: true, expires_at: new Date(sb.ctx.Date.now() + 15 * 60 * 1000).toISOString(),
+              write_context: { write_token: tok(name), expires_at: new Date(sb.ctx.Date.now() + 15 * 60 * 1000).toISOString(), capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] },
+            },
+          });
+          const clock = installFakeClock(sb.ctx);
+          let m = null;
+          try {
+            // ① done + 刷新保存结果 503 留窗（即使写票随后到期也不出现重检或确认后更新提示）；
+            //    另一窗删除批次后点「刷新保存结果」：详情先收到 404 才发列表查询，
+            //    等待列表刷新完成前保持弹窗且未弹保存提示；列表完成后自动关窗回列表、保留保存提示，
+            //    已删批次不在渲染行与 selected 中，且「全选当前筛选」使用删除后的新 snapshot_ref。
+            submits.length = 0; confirmedPreviews.length = 0; selectionCalls.length = 0; commandOutcomes = [];
+            const otherRef = ref(1699);
+            const rowB = { ref: bRef, business_code: 'B-1501', write_context: { capabilities: {}, blocked_reasons: [] } };
+            const rowOther = { ref: otherRef, business_code: 'B-1699', write_context: { capabilities: {}, blocked_reasons: [] } };
+            const selectedSeed = [bRef, otherRef];
+            const listScope = { query: '', page: 1, size: 20, sort: 'business_code', direction: 'asc', column_filters: {} };
+            listSnapshot = tok('l');
+            liveListRows = [rowB, rowOther];
+            detailSnapshot = tok('a');
+            detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') }), serviceDown(), retireDetail];
+            previewQueue = [mkSyncRes('p', clock.isoAfter(5000))];
+            m = sb.mount(R.createElement(BatchWorkspace, {
+              initialContext: { read_view: { scope: listScope, selected_refs: selectedSeed, entity_ref: bRef } },
+              onNav: null,
+            }));
+            await sb.turns();
+            sb.click(syncButton());
+            await sb.turns();
+            assert(modal(syncTitle).textContent.includes('确认后按上表更新'), '⑫b①: 确认前显示确认后按上表更新');
+            sb.click(inModal(syncTitle, '确认更新工序'));
+            await sb.turns();
+            assert(modal(syncTitle), '⑫b①: 刷新保存结果 503 后窗口留在 done 态');
+            assert(!modal(syncTitle).textContent.includes('确认后按上表更新'), '⑫b①: done 留窗隐藏确认后按上表更新');
+            assert(!modal(syncTitle).textContent.includes('请点「重新预检」重新核对'), '⑫b①: done 留窗隐藏重新预检提示');
+            assert(!inModal(syncTitle, '重新预检'), '⑫b①: done 留窗隐藏重新预检按钮');
+            clock.advance(5001);
+            await sb.turns();
+            assert(!modal(syncTitle).textContent.includes('请点「重新预检」重新核对'), '⑫b①: done 留窗跨过期后仍不显示重新预检提示');
+            assert(!inModal(syncTitle, '重新预检'), '⑫b①: done 留窗跨过期后仍不显示重新预检按钮');
+            let releaseList = null;
+            listPageWait = new Promise(resolve => { releaseList = resolve; });
+            const listCountBeforeRetry = listPageCalls.length, detailReadsBeforeRetry = detailReads;
+            sb.click(inModal(syncTitle, '刷新保存结果'));
+            await sb.turns();
+            assert.equal(detailReads, detailReadsBeforeRetry + 1, '⑫b①: 刷新保存结果重读一次详情并收到 404');
+            assert.equal(listPageCalls.length, listCountBeforeRetry + 1, '⑫b①: 详情 404 结算后发出一次列表查询');
+            assert(modal(syncTitle), '⑫b①: 放行列表前弹窗保持打开');
+            assert(!sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b①: 放行列表前尚未显示保存提示');
+            releaseList();
+            await sb.turns();
+            assert(!modal(syncTitle), '⑫b①: 详情 404 且列表刷新完成后自动关窗');
+            assert(!btn('返回列表'), '⑫b①: 详情 404 退役收尾自动退出详情回列表');
+            assert(sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b①: 自动关窗回列表后保留保存提示');
+            assert.equal(listPageCalls.length, listCountBeforeRetry + 1, '⑫b①: 仅刷一次列表不被 404 退役中止');
+            assert.equal(detailReads, detailReadsBeforeRetry + 1, '⑫b①: 不对已删批次死刷 404 详情');
+            const tableNode = sb.document.find(n => n.attributes && 'data-list-rows' in n.attributes);
+            assert.equal(tableNode.attributes['data-list-rows'], 'B-1699', '⑫b①: 回列表后已删批次不在渲染行中');
+            assert.equal(tableNode.attributes['data-selected-refs'], otherRef, '⑫b①: 404 后未删的 otherRef 保留在 selected 中且已删批次已移出');
+            sb.click(btn('清除选择'));
+            await sb.turns();
+            assert.equal(sb.document.find(n => n.attributes && 'data-selected-refs' in n.attributes).attributes['data-selected-refs'], '', '⑫b①: 清除选择后勾选清空');
+            sb.click(btn('全选当前筛选'));
+            await sb.turns();
+            sameJson(selectionCalls, [tok('z')], '⑫b①: 全选当前筛选使用删除后的新 snapshot_ref');
+            assert.equal(sb.document.find(n => n.attributes && 'data-selected-refs' in n.attributes).attributes['data-selected-refs'], otherRef, '⑫b①: 新票全选重新选回 otherRef 且不含已删批次');
+            m.unmount(); m = null;
+
+            // 补验⑥：详情 404 → 列表 503 → 点「刷新保存结果」成功（只新增列表读取、对已删详情零追加读取）
+            submits.length = 0;
+            listSnapshot = tok('l');
+            liveListRows = [rowB, rowOther];
+            detailSnapshot = tok('a');
+            detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') }), retireDetail];
+            previewQueue = [mkSyncRes('p', clock.isoAfter(15 * 60 * 1000))];
+            m = sb.mount(R.createElement(BatchWorkspace, {
+              initialContext: { read_view: { scope: listScope, selected_refs: selectedSeed, entity_ref: bRef } },
+              onNav: null,
+            }));
+            await sb.turns();
+            sb.click(syncButton());
+            await sb.turns();
+            listPageQueue = [serviceDown()];
+            const detailReadsBefore404 = detailReads, listReadsBefore404 = listReads.length;
+            sb.click(inModal(syncTitle, '确认更新工序'));
+            await sb.turns();
+            assert.equal(submits.length, 1, '⑫b①-404+503: 命令仅提交 1 次');
+            assert.equal(detailReads, detailReadsBefore404 + 1, '⑫b①-404+503: 详情重读 1 次并收到 404');
+            sameJson(listReads.slice(listReadsBefore404), [[1, undefined]], '⑫b①-404+503: 详情 404 后发 1 次无旧票第 1 页列表请求并遇 503');
+            assert(modal(syncTitle) && inModal(syncTitle, '刷新保存结果'), '⑫b①-404+503: 列表 503 留在 done 窗');
+            assert(!sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b①-404+503: 列表失败尚未弹保存提示');
+            const detailReadsBeforeListRetry = detailReads, listReadsBeforeListRetry = listReads.length;
+            sb.click(inModal(syncTitle, '刷新保存结果'));
+            await sb.turns();
+            assert.equal(detailReads, detailReadsBeforeListRetry, '⑫b①-404+503: 点刷新保存结果对已删详情零追加读取');
+            sameJson(listReads.slice(listReadsBeforeListRetry), [[1, undefined]], '⑫b①-404+503: 点刷新保存结果只新增 1 次无旧票第 1 页列表读取');
+            assert(!modal(syncTitle), '⑫b①-404+503: 列表恢复成功后自动关窗');
+            assert(!btn('返回列表'), '⑫b①-404+503: 自动退出已删详情回列表');
+            assert(sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b①-404+503: 自动关窗后显示保存提示');
+            assert.equal(sb.document.find(n => n.attributes && 'data-list-rows' in n.attributes).attributes['data-list-rows'], 'B-1699', '⑫b①-404+503: 回列表后仅保留未删行');
+            assert.equal(sb.document.find(n => n.attributes && 'data-selected-refs' in n.attributes).attributes['data-selected-refs'], otherRef, '⑫b①-404+503: 未删批次保留在勾选');
+            assert.equal(submits.length, 1, '⑫b①-404+503: 全程命令仅提交 1 次');
+            m.unmount(); m = null;
+
+            // ③④ 列表 503 后手动关窗补刷并补交保存提示：（a）直接关窗；（b）点「刷新保存结果」遇详情 503 后再关窗
+            const rowNew = { ref: ref(1698), business_code: 'B-NEW', write_context: { capabilities: {}, blocked_reasons: [] } };
+            for (const [tag, retryDetail503] of [['③直接关窗', false], ['④重试详情503后关窗', true]]) {
+              submits.length = 0;
+              listSnapshot = tok('l');
+              liveListRows = [rowB];
+              detailSnapshot = tok('a');
+              detailQueue = [
+                mkBatch(tok('1'), 1, { snapshot: tok('a') }),
+                () => {
+                  liveListRows = [rowB, rowNew];
+                  listSnapshot = tok('y');
+                  return mkBatch(tok('2'), 1, { snapshot: tok('b') });
+                },
+                ...(retryDetail503 ? [serviceDown()] : []),
+              ];
+              previewQueue = [mkSyncRes('p', clock.isoAfter(15 * 60 * 1000))];
+              m = sb.mount(R.createElement(BatchWorkspace, {
+                initialContext: { read_view: { scope: listScope, selected_refs: [], entity_ref: bRef } },
+                onNav: null,
+              }));
+              await sb.turns();
+              sb.click(syncButton());
+              await sb.turns();
+              listPageQueue = [serviceDown()];
+              const listReadsBeforeSave = listReads.length;
+              sb.click(inModal(syncTitle, '确认更新工序'));
+              await sb.turns();
+              assert.equal(submits.length, 1, '⑫b' + tag + ': 命令仅提交 1 次');
+              assert(modal(syncTitle) && inModal(syncTitle, '刷新保存结果'), '⑫b' + tag + ': 详情 200 列表 503 留窗');
+              sameJson(listReads.slice(listReadsBeforeSave), [[1, undefined]], '⑫b' + tag + ': 保存后已发 1 次无旧票第 1 页列表请求');
+              if (retryDetail503) {
+                const readsBeforeRetry = detailRefs.length;
+                sb.click(inModal(syncTitle, '刷新保存结果'));
+                await sb.turns();
+                sameJson(detailRefs.slice(readsBeforeRetry), [bRef], '⑫b' + tag + ': 点击刷新保存结果对原批次重读一次详情');
+                assert(modal(syncTitle) && inModal(syncTitle, '刷新保存结果'), '⑫b' + tag + ': 重试遇详情 503 继续留窗');
+                sameJson(listReads.slice(listReadsBeforeSave), [[1, undefined]], '⑫b' + tag + ': 详情 503 时不重发列表请求');
+              }
+              assert(!sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b' + tag + ': 读回失败留窗时尚未给保存提示');
+              await close(syncTitle);
+              assert(btn('返回列表'), '⑫b' + tag + ': 有效批次手动关窗后留在详情页');
+              assert(sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b' + tag + ': 读回失败后手动关窗补交这张回执的保存提示');
+              sameJson(listReads.slice(listReadsBeforeSave), [[1, undefined], [1, undefined]], '⑫b' + tag + ': 关窗补发 1 次无旧票第 1 页列表请求');
+              sb.click(btn('返回列表'));
+              await sb.turns();
+              assert.equal(sb.document.find(n => n.attributes && 'data-list-rows' in n.attributes).attributes['data-list-rows'], 'B-1501,B-NEW', '⑫b' + tag + ': 返回列表后新行可见');
+              assert.equal(submits.length, 1, '⑫b' + tag + ': 全程命令仅提交 1 次');
+              m.unmount(); m = null;
+            }
+
+            // ⑤ 详情 200、列表在途时（写后读进行中）锁住全部关闭入口：点关闭不生效、弹窗留着、不补发请求；
+            //    放行原列表后自动关窗并显示保存提示，请求总数始终为 1，新行可见
+            submits.length = 0;
+            listSnapshot = tok('l');
+            liveListRows = [rowB];
+            detailSnapshot = tok('a');
+            detailQueue = [
+              mkBatch(tok('1'), 1, { snapshot: tok('a') }),
+              () => {
+                liveListRows = [rowB, rowNew];
+                listSnapshot = tok('y');
+                return mkBatch(tok('2'), 1, { snapshot: tok('b') });
+              },
+            ];
+            previewQueue = [mkSyncRes('p', clock.isoAfter(15 * 60 * 1000))];
+            m = sb.mount(R.createElement(BatchWorkspace, {
+              initialContext: { read_view: { scope: listScope, selected_refs: [], entity_ref: bRef } },
+              onNav: null,
+            }));
+            await sb.turns();
+            sb.click(syncButton());
+            await sb.turns();
+            let releaseInFlightList = null;
+            listPageWait = new Promise(resolve => { releaseInFlightList = resolve; });
+            const listReadsBeforeInFlight = listReads.length;
+            sb.click(inModal(syncTitle, '确认更新工序'));
+            await sb.turns();
+            assert.equal(submits.length, 1, '⑫b⑤: 命令仅提交 1 次');
+            assert(modal(syncTitle), '⑫b⑤: 列表在途时弹窗保持打开');
+            sameJson(listReads.slice(listReadsBeforeInFlight), [[1, undefined]], '⑫b⑤: 详情 200 后发出 1 次无旧票第 1 页列表请求');
+            assert.equal(modal(syncTitle).attributes['data-locked'], 'true', '⑫b⑤: 写后读进行中弹窗锁住关闭');
+            assert.equal(inModal(syncTitle, '关闭').disabled, true, '⑫b⑤: 写后读进行中关闭按钮禁用');
+            sb.click(inModal(syncTitle, '关闭'));
+            await sb.turns();
+            assert(modal(syncTitle), '⑫b⑤: 写后读进行中点关闭不生效，弹窗留着');
+            sameJson(listReads.slice(listReadsBeforeInFlight), [[1, undefined]], '⑫b⑤: 列表在途点关闭不补发新请求');
+            assert(!sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b⑤: 列表读回之前不给保存提示');
+            releaseInFlightList();
+            await sb.turns();
+            sameJson(listReads.slice(listReadsBeforeInFlight), [[1, undefined]], '⑫b⑤: 放行原列表后请求总数仍仅 1 次');
+            assert(!modal(syncTitle), '⑫b⑤: 列表读回后自动关窗');
+            assert(btn('返回列表'), '⑫b⑤: 自动关窗后留在详情页');
+            assert(sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true'), '⑫b⑤: 列表读回后显示保存提示');
+            sb.click(btn('返回列表'));
+            await sb.turns();
+            assert.equal(sb.document.find(n => n.attributes && 'data-list-rows' in n.attributes).attributes['data-list-rows'], 'B-1501,B-NEW', '⑫b⑤: 原回包新行正常可见');
+            assert.equal(submits.length, 1, '⑫b⑤: 全程命令仅提交 1 次');
+            m.unmount(); m = null;
+            liveListRows = null;
+            listSnapshot = tok('l');
+
+            // ② command.unconfirmed 下隐藏确认后更新与重新预检提示，跨过期后仍按原键重放
+            submits.length = 0; confirmedPreviews.length = 0; commandOutcomes = [timeout(), { ok: true, result: 'committed', receipt_ref: tok('r'), data: {} }];
+            detailSnapshot = tok('a');
+            detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') })];
+            previewQueue = [mkSyncRes('q', clock.isoAfter(5000))];
+            m = await mountDetail();
+            sb.click(syncButton());
+            await sb.turns();
+            sb.click(inModal(syncTitle, '确认更新工序'));
+            await sb.turns();
+            assert(!modal(syncTitle).textContent.includes('确认后按上表更新'), '⑫b②: unconfirmed 隐藏确认后按上表更新');
+            assert(!modal(syncTitle).textContent.includes('请点「重新预检」重新核对'), '⑫b②: unconfirmed 隐藏重新预检提示');
+            assert(!inModal(syncTitle, '重新预检'), '⑫b②: unconfirmed 隐藏重新预检按钮');
+            assert.equal(inModal(syncTitle, '确认更新工序').disabled, false, '⑫b②: unconfirmed 保持重放按钮可用');
+            clock.advance(5001);
+            await sb.turns();
+            assert(!modal(syncTitle).textContent.includes('请点「重新预检」重新核对'), '⑫b②: unconfirmed 写票到期后仍不显示重新预检提示');
+            assert(!inModal(syncTitle, '重新预检'), '⑫b②: unconfirmed 写票到期后仍不显示重新预检按钮');
+            sb.click(inModal(syncTitle, '确认更新工序'));
+            await sb.turns(3);
+            assert.equal(submits.length, 2, '⑫b②: unconfirmed 写票到期后照常按原键重放');
+            assert.equal(submits[1].request_key, submits[0].request_key, '⑫b②: 重放沿用原请求键');
+            m.unmount(); m = null;
+
+            // ③ 同步窗 409 后点「重新预检」重读详情遇 404（subjectRetired=true）：禁用首次确认、隐藏重检并无提醒关窗退回列表
+            submits.length = 0; previewCalls.length = 0; leavePrompts.length = 0; commandOutcomes = [staleWrite()];
+            detailSnapshot = tok('a');
+            detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') }), retireDetail];
+            previewQueue = [mkSyncRes('r', clock.isoAfter(15 * 60 * 1000))];
+            m = await mountDetail();
+            sb.click(syncButton());
+            await sb.turns();
+            sb.click(inModal(syncTitle, '确认更新工序'));
+            await sb.turns();
+            sb.click(inModal(syncTitle, '重新预检'));
+            await sb.turns();
+            assert.equal(inModal(syncTitle, '确认更新工序').disabled, true, '⑫b③: 404 退役后同步窗禁用首次确认');
+            assert.equal(inModal(syncTitle, '确认更新工序').attributes['data-reason'], '该批次已不存在，请关闭后返回批次列表。');
+            assert(!inModal(syncTitle, '重新预检'), '⑫b③: 404 退役后同步窗隐藏重新预检按钮');
+            assert(!modal(syncTitle).textContent.includes('请点「重新预检」重新核对'), '⑫b③: 404 退役后同步窗隐藏重新预检提示');
+            assert(inModal(syncTitle, '关闭'), '⑫b③: 404 退役后取消按钮改为关闭');
+            await close(syncTitle);
+            assert(!btn('返回列表'), '⑫b③: 退役同步窗关闭后退出详情回列表');
+            sameJson(leavePrompts, [], '⑫b③: 退役同步窗无未决提交时关闭不弹离开提醒');
+            m.unmount(); m = null;
+            liveListRows = null;
+            listSnapshot = tok('l');
+
+            // ④ 详情拆批窗 409 后点「预检可开工数量」重读详情遇 404（subjectRetired=true）：禁用输入、预检按钮与首次确认
+            leavePrompts.length = 0; commandOutcomes = [staleWrite()];
+            detailSnapshot = tok('a');
+            detailQueue = [mkBatch(tok('1'), 1, { snapshot: tok('a') }), retireDetail];
+            previewQueue = [mkSplitRes('s', 4)];
+            m = await mountDetail();
+            sb.click(btn('拆批'));
+            await sb.turns();
+            sb.change(modal(splitTitle).find(n => n.tagName === 'INPUT'), '4');
+            sb.click(inModal(splitTitle, '预检可开工数量'));
+            await sb.turns();
+            sb.click(inModal(splitTitle, '确认拆批'));
+            await sb.turns();
+            sb.click(inModal(splitTitle, '预检可开工数量'));
+            await sb.turns();
+            assert.equal(modal(splitTitle).find(n => n.tagName === 'INPUT').disabled, true, '⑫b④: 404 退役后拆批数量框禁用');
+            assert.equal(inModal(splitTitle, '预检可开工数量').disabled, true, '⑫b④: 404 退役后禁用预检可开工数量');
+            assert.equal(inModal(splitTitle, '确认拆批').disabled, true, '⑫b④: 404 退役后禁用首次确认拆批');
+            assert.equal(inModal(splitTitle, '确认拆批').attributes['data-reason'], '该批次已不存在，请关闭后返回批次列表。');
+            await close(splitTitle);
+            assert(!btn('返回列表'), '⑫b④: 退役拆批窗关闭后退出详情回列表');
+            sameJson(leavePrompts, [], '⑫b④: 退役拆批窗关闭不弹离开提醒');
+            m.unmount(); m = null;
+          } finally {
+            liveListRows = null;
+            listSnapshot = tok('l');
+            try { if (m) m.unmount(); } finally { clock.restore(); }
+          }
+        }
+        // (c) useWriteExpiry 渲染与 useEffect 之间跨期单次补刷（不死循环）
+        //     + BatchFiles 接入共享 useWriteExpiry 在重绘前跨期点击「确认导入」由 checkExpired() 实时拦截（0 次请求）。
+        {
+          const sbW = createSandbox({});
+          const RW = sbW.ctx.React;
+          const importSubmits = [];
+          let nextFileExpiry = null;
+          sbW.ctx.__wbStubs = {
+            'BatchAPI.js': {
+              importPreview: async () => ({
+                data: {
+                  preview_ref: tok('f'), can_confirm: true, count: 1, rows: [], deleted: [], warnings: [],
+                  expires_at: nextFileExpiry,
+                  write_context: { write_token: tok('w'), expires_at: nextFileExpiry, capabilities: { 'batch.import_confirm': true }, blocked_reasons: [] },
+                },
+              }),
+            },
+            'BatchControls.jsx': { display: String, rawDateEntry: () => null, rawDateEntries: () => null },
+            'ResourceControls.jsx': controlsStub(RW),
+            'ResourceForms.jsx': { Feedback: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'bf-r4', confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String, hours: String, date: String },
+            'WorkbenchTerms.js': { download_started: String, operation_sources: {}, execution_states: {}, batch_priorities: {}, ready_statuses: {}, batch_statuses: {} },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+          };
+          const getModW = sbW.load(['shared/contract/kit.js', 'shared/ui/file-input.js', 'shared/session/query.js', 'shared/session/preview-session.js', 'shared/session/write-basis.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchContract.js', 'BatchPreviewBodies.jsx', 'BatchFiles.jsx']);
+          const { useWriteExpiry } = getModW('shared/session/write-basis.js');
+          const { BatchFiles } = getModW('BatchFiles.jsx');
+          const { useSnapshotTicket } = getModW('shared/session/query.js');
+          const clock = installFakeClock(sbW.ctx);
+          let mProbe = null, mFiles = null;
+          try {
+            // ① 渲染与 useEffect 之间时钟跨过 expires_at：自动单次补刷禁用且绝不死循环
+            let probeRenders = 0;
+            const probeExpiry = clock.isoAfter(5000);
+            function ExpiryProbe() {
+              probeRenders += 1;
+              const { expired } = useWriteExpiry(probeExpiry);
+              if (probeRenders === 1) clock.advance(5000, { fire: false });
+              return RW.createElement('button', { type: 'button', disabled: expired }, expired ? '已过期' : '有效');
+            }
+            mProbe = sbW.mount(RW.createElement(ExpiryProbe));
+            await sbW.turns();
+            assert.equal(probeRenders, 2, '⑫c①: 渲染与 useEffect 间跨期仅补刷 1 次（不死循环）');
+            assert.equal(sbW.document.find(n => n.tagName === 'BUTTON').disabled, true, '⑫c①: 补刷后按钮立即可见为禁用态');
+            assert.equal(clock.pendingCount(), 0, '⑫c①: 补刷后不残留定时器');
+            mProbe.unmount(); mProbe = null;
+
+            // ② BatchFiles 重绘前跨过 expires_at 点击「确认导入」被 checkExpired() 实时拦截（0 次请求）
+            nextFileExpiry = clock.isoAfter(5000);
+            const fileCmd = commandStub({
+              phase: 'idle', busy: false, refreshing: false, revoked: false, unconfirmed: false,
+              isUnconfirmed: () => false, frozen: () => null, error: null, reset: () => true, abandon() {},
+              runRefresh: fn => fn(), clearRejection() {},
+              submit: async (...args) => { importSubmits.push(args); }, replay: async () => {},
+            });
+            function FilesHost() {
+              const ticket = useSnapshotTicket(tok('s'), async () => tok('s'));
+              return RW.createElement(BatchFiles, { mode: 'import', scope: {}, selected: [], ticket, command: fileCmd, onClose() {}, onCommitted() {} });
+            }
+            mFiles = sbW.mount(RW.createElement(FilesHost));
+            await sbW.turns();
+            const fileInput = sbW.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+            sbW.ctx.ReactDOM.flushSync(() => sbW.handlers(fileInput).onChange({ target: { files: [{ name: 'b.xlsx', size: 128 }], value: 'b.xlsx' } }));
+            await sbW.turns();
+            sbW.click(sbW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检'));
+            await sbW.turns(3);
+            const confirmBtn = () => sbW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认导入');
+            assert.equal(confirmBtn().disabled, false, '⑫c②: 到期前确认导入可用');
+            assert.equal(clock.pendingCount(), 1, '⑫c②: 共享 useWriteExpiry 已挂接到期定时器');
+            clock.advance(5000, { fire: false });
+            assert.equal(confirmBtn().disabled, false, '⑫c②: 定时器未触发前按钮尚未重绘');
+            sbW.click(confirmBtn());
+            await sbW.turns();
+            sameJson(importSubmits, [], '⑫c②: 重绘前跨期点击确认导入被 checkExpired() 实时拦截（0 次请求）');
+            assert.equal(confirmBtn().disabled, true, '⑫c②: 实时拦截后立即刷新为过期禁用态');
+            assert.equal(confirmBtn().attributes['data-reason'], '当前预检已过期，请重新预检后再确认。');
+            assert.equal(clock.pendingCount(), 0, '⑫c②: 实时拦截重渲染后清理过期定时器');
+            mFiles.unmount(); mFiles = null;
+          } finally {
+            try { if (mProbe) mProbe.unmount(); if (mFiles) mFiles.unmount(); } finally { clock.restore(); }
+          }
         }
         unsubscribe();
         console.log(JSON.stringify({ ok: true }));
@@ -9288,17 +11450,22 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
         // ① ② ③ 值班台
         {
           const X = ref(1401), T1 = tok('a'), T2 = tok('b');
+          const batchA = ref(1402), batchB = ref(1403);
           const mkItem = (token, status = 'new') => ({
             item_ref: X, subject: '交期风险', category: 'delivery', risk: { message: '可能超期' },
             handling: { status, owner: '张三', deadline: '2026-10-20', action: '跟进', remark: '说明', completed_at: '', completion_evidence: '', evidence_reference_text: '', evidence_ref: null, history_count: 0 },
             allowed_transitions: ['new', 'following'], navigation: [], source: { batch_ref: null },
+            transition_rules: status === 'closed'
+              ? { reopen: { required_fields: ['reason'] }, transitions: {} }
+              : { reopen: null, transitions: { new: { backward: status !== 'new', required_fields: status !== 'new' ? ['remark'] : [] }, following: { backward: false, required_fields: ['owner', 'deadline', 'action'] } } },
             write_context: { write_token: token, capabilities: { transition: true, reopen: true } },
           });
           const itemRes = item => ({ meta: { source: 'production', snapshot_ref: tok('s') }, data: { item } });
           const historyRes = (item, page) => ({ meta: { source: 'production', snapshot_ref: tok('s') }, data: { item, history: { items: [], page: { number: page, size: 20, total: 30, pages: 2 } } } });
           const stale = () => Object.assign(new Error('这条记录状态已变化。'), { code: 'stale_write', status: 409, confirmedUncommitted: true, fields: [] });
           function dashboard() {
-            const env = { inScope: true, detailQueue: [], detailCalls: [], commands: [], nextCommand: null };
+            const env = { inScope: true, detailQueue: [], detailCalls: [], commands: [], nextCommand: null,
+              historyToken: T1, historyFailures: [], historyReads: [], listSnap: tok('s'), listHold: null, unlocks: 0, snapshot: null, analysis: null };
             const sb = createSandbox({});
             const R = sb.ctx.React;
             let keySeq = 0;
@@ -9312,19 +11479,26 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
                 equal: (a, b) => JSON.stringify(a) === JSON.stringify(b),
                 check(ok, msg) { if (!ok) throw new Error(msg || 'check failed'); },
                 scope: v => ({ category: 'all', status: 'all', query: '', sort: 'subject', direction: 'asc', page: 1, size: 20, source: 'production', ...v }),
-                list: async (q, _signal, checkItemRef) => ({
-                  meta: { source: 'production', snapshot_ref: tok('s') },
-                  data: {
-                    as_of: '2026-10-12T10:00:00', plan: null, analysis: null, analysis_error: null,
-                    categories: { delivery: {} }, items: [{ item_ref: X, subject: '交期风险', category: 'delivery' }],
-                    page: { number: 1, size: 20, total: 1, pages: 1 },
-                    checked_item: checkItemRef ? { item_ref: checkItemRef, in_scope: env.inScope } : null,
-                    candidate_catalog: { state: 'unavailable', runs: [], issues: [] },
-                  },
-                }),
+                list: async (q, _signal, checkItemRef) => {
+                  if (env.listHold) await env.listHold;
+                  return {
+                    meta: { source: 'production', snapshot_ref: env.listSnap },
+                    data: {
+                      as_of: '2026-10-12T10:00:00', plan: null, analysis: env.analysis, analysis_error: null,
+                      categories: { delivery: {} }, items: [{ item_ref: X, subject: '交期风险', category: 'delivery' }],
+                      page: { number: 1, size: 20, total: 1, pages: 1 },
+                      checked_item: checkItemRef ? { item_ref: checkItemRef, in_scope: env.inScope } : null,
+                      candidate_catalog: { state: 'unavailable', runs: [], issues: [] },
+                    },
+                  };
+                },
                 detail: async (_selected, q, historyPage) => {
                   env.detailCalls.push(historyPage === undefined ? 'detail' : 'history-' + historyPage);
-                  if (historyPage !== undefined) return sb.arrive(historyRes(mkItem(T1), historyPage));
+                  if (historyPage !== undefined) {
+                    env.historyReads.push({ page: historyPage, snap: q.snapshot_ref });
+                    if (env.historyFailures.length) throw env.historyFailures.shift();
+                    return sb.arrive(historyRes(mkItem(env.historyToken), historyPage));
+                  }
                   const next = env.detailQueue.length ? env.detailQueue.shift() : itemRes(mkItem(T1));
                   if (next instanceof Error) throw next;
                   return sb.arrive(next);
@@ -9346,14 +11520,15 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
                   R.createElement('button', { type: 'button', onClick: onHistory }, '查看处置历史')),
               },
               'ResourceControls.jsx': controlsStub(R),
-              'WorkbenchPageContext.jsx': { useSnapshot() {} },
+              'WorkbenchPageContext.jsx': { useSnapshot(value, ok) { env.snapshot = { value, ok }; }, usePageLocate: () => ({ unlockSidebar() { env.unlocks++; } }) },
               'WorkbenchCaption.jsx': { useCaption() {} },
               'WorkbenchReferences.jsx': { WorkbenchReference: () => null, WorkbenchError: () => null },
-              'OutsourcingWorkspace.jsx': () => null,
               'WorkbenchFormat.js': { dateTime: String },
               'WorkbenchTerms.js': { delivery_coverage: String, outcomes: { done: (a, b) => a + b } },
-              'DashboardAnalysisPanels.jsx': { Workspace: () => null },
-              'DashboardCandidates.jsx': () => null,
+              'DashboardAnalysisPanels.jsx': { Workspace: ({ onSelect }) => R.createElement('div', null,
+                R.createElement('button', { type: 'button', onClick: () => onSelect(batchA) }, '分析批次 A'),
+                R.createElement('button', { type: 'button', onClick: () => onSelect(batchB) }, '分析批次 B')) },
+              'DashboardCandidates.jsx': ({ onSelectBatch }) => R.createElement('button', { type: 'button', onClick: () => onSelectBatch(batchB) }, '对比批次 B'),
               'DashboardCandidateComparisonAPI.js': { context: v => v },
             };
             const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchGuards.js', 'resource-contract.js', 'shared/session/command-session.js', 'DashboardSession.js', 'DashboardHandling.jsx', 'DashboardHistory.jsx', 'DashboardWorkspace.jsx']);
@@ -9484,6 +11659,111 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
             sameJson(d.commands, [{ action: 'reopen', token: T2 }], '用宿主现值的票发出重开命令');
             d.dispose();
           }
+
+          // ⑤ 选中条目的活动读取只由页签决定：处置清单页签只认清单详情 D，处置历史页签只认处置历史 H，另一路停用后留着的结果不抢占写入依据；
+          // 处置历史读取失败就撤下屏上条目、不发布页面快照。点当前页签（含键盘停在当前页签）不解锁侧栏，换页签才解锁。
+          const tabOf = (sb, label) => sb.document.find(n => n.tagName === 'BUTTON' && n.attributes.role === 'tab' && n.textContent === label);
+          const pressKey = async (d, el, key) => {
+            d.sb.ctx.ReactDOM.flushSync(() => d.sb.handlers(el).onKeyDown({ key, altKey: false, ctrlKey: false, metaKey: false, preventDefault() {} }));
+            await d.sb.turns();
+          };
+          const historySection = d => d.sb.document.find(n => n.tagName === 'SECTION' && n.attributes['aria-label'] === '处置历史');
+          {
+            const d = dashboard();
+            d.sb.document.getElementById = id => d.sb.document.find(n => n.attributes && n.attributes.id === id);
+            await d.sb.turns();
+            await d.click(btnIn(d.sb, '详情'));
+            assert.equal(d.unlocks, 1, '点开条目解锁侧栏');
+            await d.click(tabOf(d.sb, '处置清单'));
+            await pressKey(d, tabOf(d.sb, '处置清单'), 'Home');
+            assert.equal(d.unlocks, 1, '点当前页签、键盘停在当前页签都不改侧栏记忆键，不解锁');
+            d.historyToken = T2;
+            await d.click(tabOf(d.sb, '处置历史'));
+            assert.equal(d.unlocks, 2, '换到处置历史页签解锁一次');
+            await pressKey(d, tabOf(d.sb, '处置历史'), 'Home');
+            assert.equal(d.unlocks, 3, '键盘换到处置清单页签解锁一次');
+            sameJson(d.detailCalls, ['detail', 'history-1'], '回到处置清单沿用这一身份已读回的清单详情，不重读');
+            assert.equal(d.detailToken(), T1, '处置清单页签只认清单详情 D，处置历史留着的 H 不抢占');
+            await d.click(btnIn(d.sb, '登记处置'));
+            await d.click(d.submit());
+            sameJson(d.commands, [{ action: 'transition', token: T1 }], '写入依据取自活动读取 D 的票');
+            d.dispose();
+          }
+          {
+            const d = dashboard();
+            await d.sb.turns();
+            await d.click(btnIn(d.sb, '详情'));
+            assert.equal(d.snapshot.ok, true, '清单详情读回后发布页面快照');
+            d.historyFailures.push(Object.assign(new Error('处置历史暂时读不出来。'), { status: 500, code: 'storage_failure' }));
+            await d.click(btnIn(d.sb, '查看处置历史'));
+            assert(historySection(d).textContent.includes('处置历史暂时读不出来。'), '处置历史读取失败如实显示');
+            assert(!btnIn(d.sb, '登记处置', historySection(d)) && !historySection(d).find(n => n.attributes && 'data-handling-status' in n.attributes),
+              '处置历史读取失败：停用的清单详情留着的 D 不顶替，屏上条目撤下');
+            assert.equal(d.snapshot.ok, false, '活动读取失败时不发布页面快照');
+            d.dispose();
+          }
+          // ⑤' 分析批次：真换了分析批次、或要顺带清掉方案对比里选的批次才解锁侧栏；没有方案对比批次时点已选的分析批次不改侧栏记忆键，不解锁。
+          {
+            const d = dashboard();
+            await d.sb.turns();
+            d.analysis = { issues: [] };
+            await d.click(d.sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新值班台'));
+            await d.click(tabOf(d.sb, '影响分析'));
+            const base = d.unlocks;
+            await d.click(btnIn(d.sb, '分析批次 A'));
+            assert.equal(d.unlocks, base + 1, '选中分析批次解锁一次');
+            await d.click(btnIn(d.sb, '分析批次 A'));
+            assert.equal(d.unlocks, base + 1, '没有方案对比批次时点已选的分析批次不解锁');
+            await d.click(btnIn(d.sb, '分析批次 B'));
+            assert.equal(d.unlocks, base + 2, '换分析批次解锁一次');
+            await d.click(tabOf(d.sb, '方案对比'));
+            await d.click(btnIn(d.sb, '对比批次 B'));
+            await d.click(tabOf(d.sb, '影响分析'));
+            assert.equal(d.unlocks, base + 5, '换页签与选方案对比批次各解锁一次');
+            await d.click(btnIn(d.sb, '分析批次 B'));
+            assert.equal(d.unlocks, base + 6, '点已选的分析批次要清掉方案对比批次时解锁一次');
+            await d.click(btnIn(d.sb, '分析批次 B'));
+            assert.equal(d.unlocks, base + 6, '方案对比批次已清掉后再点已选的分析批次不解锁');
+            d.dispose();
+          }
+
+          // ⑥ 刷新与处置写后重读把处置历史交接回第 1 页：列表在途时不拿屏上的旧读票先读第 1 页，新列表读回后只按新读票读一次第 1 页。
+          const holdList = d => { let release; d.listHold = new Promise(resolve => { release = resolve; }); return async () => { d.listHold = null; release(); await d.sb.turns(); }; };
+          {
+            const d = dashboard();
+            await d.sb.turns();
+            await d.click(btnIn(d.sb, '详情'));
+            await d.click(btnIn(d.sb, '查看处置历史'));
+            await d.click(btnIn(d.sb, '历史第 2 页'));
+            sameJson(d.historyReads, [{ page: 1, snap: tok('s') }, { page: 2, snap: tok('s') }]);
+            const release = holdList(d); d.listSnap = tok('n'); d.historyToken = T2;
+            await d.click(d.sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新值班台'));
+            assert.equal(d.historyReads.length, 2, '刷新列表在途时不拿旧读票先读处置历史第 1 页');
+            await release();
+            sameJson(d.historyReads.slice(2), [{ page: 1, snap: tok('n') }], '新列表读回后随它回到第 1 页，只按新读票读一次');
+            await d.click(tabOf(d.sb, '处置清单'));
+            sameJson(d.detailCalls.slice(-1), ['detail'], '回到处置清单在新读票下自己读一次清单详情，不等处置历史让位');
+            assert.equal(d.detailToken(), T1, '新读票下的处置清单只认清单详情的票');
+            d.dispose();
+          }
+          {
+            const d = dashboard();
+            await d.sb.turns();
+            await d.click(btnIn(d.sb, '详情'));
+            await d.click(btnIn(d.sb, '查看处置历史'));
+            await d.click(btnIn(d.sb, '历史第 2 页'));
+            await d.click(btnIn(d.sb, '登记处置', historySection(d)));
+            const release = holdList(d); d.listSnap = tok('w');
+            await d.click(d.submit());
+            const receipt = () => d.sb.document.find(n => n.attributes && n.attributes['data-modal'] === '处置结果');
+            sameJson(d.commands, [{ action: 'transition', token: T1 }]);
+            assert(receipt(), '写后重读在途时处置结果窗还开着');
+            assert.equal(d.historyReads.length, 2, '处置写后重读在途时不拿旧读票先读处置历史第 1 页');
+            await release();
+            assert(!receipt(), '写后重读读回后关窗');
+            sameJson(d.historyReads.slice(2), [{ page: 1, snap: tok('w') }], '写后重读读回后随新列表回到第 1 页，只按新读票读一次');
+            d.dispose();
+          }
         }
 
         // ④ 试调：草稿保存票被拒后，再让新增窗的来源预检票被拒，原草稿的旧票仍不能发；刷新草稿读回后才恢复。
@@ -9491,12 +11771,14 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           const D1 = ref(1411), plan = ref(1412), T = tok('t'), P = tok('p');
           const drafts = [];
           let holdRead = false, releaseRead = null, failRead = false, unknownResult = false;
+          let draftValidation = { constraints_status: 'blocked', issues: [{ code: 'machine_overlap', severity: 'blocker', message: '设备重叠' }] };
           const draftRes = () => ({
             meta: { as_of: '2026-10-10T08:00:00', snapshot_ref: tok('s') },
             data: {
               draft_ref: D1, status: 'editing', name: '', base: { plan_ref: plan }, base_identity: { kind: 'official', plan_ref: plan, version: 1, display_name: '正式采用方案' }, baseline: { plan_ref: plan, version: 1 },
+              baseline_freshness: { current: true, baseline: { plan_ref: plan, version: 1 }, current_official: { plan_ref: plan, version: 1 }, message: null },
               time_scope: { start: '2026-10-10T08:00:00', end: '2026-10-12T08:00:00' }, comparison: { delivery_summary: {} },
-              validation: { constraints_status: 'valid' }, task_count: 2, tasks: [{ task_ref: ref(1416) }, { task_ref: ref(1417) }], unplanned_operations: [],
+              validation: draftValidation, task_count: 2, tasks: [{ task_ref: ref(1416) }, { task_ref: ref(1417) }], unplanned_operations: [],
               write_context: { write_token: T, capabilities: { 'trial.save': true, 'trial.discard': true } },
             },
           });
@@ -9552,7 +11834,6 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
             await click(btnIn(sb, '保存试调方案', sb.document.find(n => n.tagName === 'FOOTER')));
             const save = modal('保存试调方案');
             sb.change(save.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '试调方案名称'), '方案一');
-            sb.change(checkbox(save), true, true);
             await sb.turns();
             return btnIn(sb, '确认保存试调方案', modal('保存试调方案'));
           };
@@ -9560,27 +11841,24 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           assert.equal(confirmSave.disabled, false);
           await click(confirmSave);
           sameJson(sent, [{ action: 'save', token: T }], '草稿保存票 T 被明确拒绝');
+          assert.equal(btnIn(sb, '确认保存试调方案', modal('保存试调方案')).attributes['data-reason'], '当前试调草稿或正式计划已更新，请点击「刷新草稿」后再提交', '草稿保存票被撤销：主按钮说明不能提交的原因');
           await click(btnIn(sb, '取消', modal('保存试调方案')));
           await click(btnIn(sb, '新增试调'));
           const create = modal('从原来源新增试调');
           assert(create, '新增窗已打开并预检原来源');
-          sb.change(checkbox(create), true, true);
-          await sb.turns();
+          assert.equal(checkbox(create), null, '新增窗没有确认勾选');
           await click(btnIn(sb, '确认新增草稿', modal('从原来源新增试调')));
           sameJson(sent.map(s => s.token), [T, P], '新增预检签出的票 P 被明确拒绝');
           assert.equal(btnIn(sb, '确认新增草稿', modal('从原来源新增试调')).disabled, true, '被拒的新增预检撤下，不能再确认');
           assert(modal('从原来源新增试调').textContent.includes('资料已变化。'), '新增被拒的原因照常显示');
           await click(btnIn(sb, '核对原来源', modal('从原来源新增试调')));
           assert(!modal('从原来源新增试调').textContent.includes('资料已变化。'), '重新核对原来源发布新预检，结束上一笔新增拒绝的反馈');
-          assert.equal(checkbox(modal('从原来源新增试调')).checked, false, '重新核对原来源发布新预检：勾选复位');
-          assert.equal(btnIn(sb, '确认新增草稿', modal('从原来源新增试调')).disabled, true, '新预检要重新勾选才能确认');
-          sb.change(checkbox(modal('从原来源新增试调')), true, true);
-          await sb.turns();
           assert.equal(btnIn(sb, '确认新增草稿', modal('从原来源新增试调')).disabled, false, '拒绝之后读回的同串票新预检不受上一笔拒绝连坐');
           assert.equal(sent.length, 2);
           await click(btnIn(sb, '取消', modal('从原来源新增试调')));
           confirmSave = await openSave();
           assert.equal(confirmSave.disabled, true, '新增预检被拒不会覆盖草稿票的拒绝：原草稿的旧票仍不能发');
+          assert.equal(confirmSave.attributes['data-reason'], '当前试调草稿或正式计划已更新，请点击「刷新草稿」后再提交', '关窗重开并改方案名清掉单次报错后，仍说明撤票原因');
           assert.equal(drafts.length, 1);
           holdRead = true;
           await click(btnIn(sb, '刷新草稿', modal('保存试调方案')));
@@ -9589,9 +11867,8 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           holdRead = false; releaseRead();
           await sb.turns();
           assert.equal(drafts.length, 2, '刷新草稿读回同一串票');
-          sb.change(checkbox(modal('保存试调方案')), true, true);
-          await sb.turns();
           assert.equal(btnIn(sb, '确认保存试调方案', modal('保存试调方案')).disabled, false, '拒绝之后读回的草稿恢复保存资格');
+          assert.equal(btnIn(sb, '确认保存试调方案', modal('保存试调方案')).attributes['data-reason'], '', '拒绝之后读回的草稿撤下撤票原因');
           // 保存结果未知后在保存窗点“刷新草稿”：页面的受守卫读取只确认离开一次；读回失败不放弃未决保存，读回成功才放弃。
           unknownResult = true;
           await click(btnIn(sb, '确认保存试调方案', modal('保存试调方案')));
@@ -9610,11 +11887,9 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           assert.equal(prompts.length, asked + 2, '再次刷新同样只确认一次');
           assert.equal(drafts.length, 3, '这次刷新读回了草稿');
           assert(!btnIn(sb, '重试核对上次结果', modal('保存试调方案')), '读回成功才放弃结果未知的保存');
-          assert.equal(checkbox(modal('保存试调方案')).checked, false, '读回成功后保存确认复位');
+          assert.equal(checkbox(modal('保存试调方案')), null, '保存窗没有确认勾选');
           // 保存被明确拒绝后刷新草稿：开始刷新不清这笔拒绝，读回当前草稿的新详情才结束它。
           unknownResult = false;
-          sb.change(checkbox(modal('保存试调方案')), true, true);
-          await sb.turns();
           await click(btnIn(sb, '确认保存试调方案', modal('保存试调方案')));
           sameJson(sent.map(s => s.token), [T, P, T, T], '按读回的票再次保存，被明确拒绝');
           assert(modal('保存试调方案').textContent.includes('资料已变化。'), '保存被拒的原因照常显示');
@@ -9625,13 +11900,26 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           await sb.turns();
           assert.equal(drafts.length, 4, '这次刷新读回了草稿');
           assert(!modal('保存试调方案').textContent.includes('资料已变化。'), '读回当前草稿的新详情，结束上一笔保存拒绝的反馈');
+          // 无校验问题且无未安排工序时，普通保存窗不渲染风险确认复选框，填名称即可确认保存。
+          draftValidation = { constraints_status: 'valid', issues: [] };
+          await click(btnIn(sb, '刷新草稿', modal('保存试调方案')));
+          assert.equal(drafts.length, 5, '刷新读回无校验问题的草稿');
+          assert.equal(checkbox(modal('保存试调方案')), null, '无校验问题且无未安排工序时普通保存窗无复选框');
+          await click(btnIn(sb, '取消', modal('保存试调方案')));
+          await click(btnIn(sb, '保存试调方案', sb.document.find(n => n.tagName === 'FOOTER')));
+          const cleanSave = modal('保存试调方案');
+          assert.equal(checkbox(cleanSave), null, '重开无问题草稿的普通保存窗无复选框');
+          assert.equal(btnIn(sb, '确认保存试调方案', cleanSave).disabled, true, '未填名称不能确认保存');
+          sb.change(cleanSave.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '试调方案名称'), '方案二');
+          await sb.turns();
+          assert.equal(btnIn(sb, '确认保存试调方案', modal('保存试调方案')).disabled, false, '无校验问题且无未安排工序时填名称即可确认保存');
           unsubscribe();
           m.unmount();
         }
 
-        // ⑤ 候选采用预检（真实 RunAdoptionAPI，只替换传输应答）：同一不可变候选的任务数固定，哪份预检在用由勾选与实际发出的票分辨。
-        // 同一候选普通重检 500 保留上次预检与勾选；成功发布新预检才复位勾选，之后确认发出的是新预检的票；
-        // 原因/经办人的字段 422 能就地改正：保留预检与勾选，改正后凭同一张票重发；非字段的明确终拒按票撤下预检，直接触发确认不发命令，
+        // ⑤ 候选采用预检（真实 RunAdoptionAPI，只替换传输应答）：同一不可变候选的任务数固定，哪份预检在用由实际发出的票分辨。
+        // 同一候选普通重检 500 保留上次预检；成功发布新预检后确认发出的是新预检的票；
+        // 原因/经办人的字段 422 能就地改正：保留预检，改正后凭同一张票重发；非字段的明确终拒按票撤下预检，直接触发确认不发命令，
         // 重检取得新预检后确认实际发出新票；结果未知按原键核对；结果未知期间换了候选，晚到的旧候选预检不发布、不放弃未决意图；
         // 确认离开后发布的新预检放弃未决意图；另一页采用了新正式计划后重检，普通候选得 409 snapshot_stale：撤下预检、显示原因、不能确认。
         {
@@ -9648,13 +11936,13 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           const moved = () => Object.assign(new Error(movedMessage), { code: 'snapshot_stale', status: 409, confirmedUncommitted: true, fields: [], conflicts: [] });
           const sb = createSandbox({});
           const R = sb.ctx.React;
+          sb.ctx.localStorage = { getItem: () => '李工', setItem() {} };
           sb.ctx.__wbStubs = {
             'shared/network/transport.js': {
               requestKey: p => p + '-' + String(++keySeq).padStart(48, '0'),
               preview: () => new Promise((resolve, reject) => { previews.push({ resolve: data => resolve({ data }), reject }); }),
               command: async (path, body) => { adopts.push({ token: body.write_token, key: body.request_key, reason: body.input.reason }); return adoptAnswer(); },
             },
-            'WorkbenchHandlerMemory.js': { read: () => ({ value: '李工' }), write() {}, useHint: () => '' },
             'WorkbenchTerms.js': { handler: '经办人' },
             'ResourceControls.jsx': controlsStub(R),
           };
@@ -9665,7 +11953,6 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           const props = candidateRef => ({ candidateRef, candidateDisplay: { candidate_ref: candidateRef, label: '候选' }, candidateCatalog: [], onNavigate() {} });
           const m = sb.mount(R.createElement(RunAdoptionAction, props(C1)));
           const dialog = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '确认正式采用');
-          const consent = () => dialog().find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox');
           const reason = () => dialog().find(n => n.tagName === 'TEXTAREA');
           const confirm = () => btnIn(sb, '确认正式采用', dialog());
           const answer = async (value) => { const req = previews.at(-1); if (value instanceof Error) req.reject(value); else req.resolve(value); await sb.turns(); };
@@ -9676,24 +11963,20 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           sb.click(btnIn(sb, '采用前核对'));
           await answer(mkPreview(C1, tok('1')));
           sb.change(reason(), '按候选采用');
-          sb.change(consent(), true, true);
           await sb.turns();
-          assert(dialog().textContent.includes('11 道') && consent().checked === true && confirm().disabled === false);
+          assert(dialog().textContent.includes('11 道') && confirm().disabled === false, '取得预检、经办人已预填即可确认');
           sb.click(btnIn(sb, '重新预检', dialog()));
           await answer(Object.assign(new Error('预检暂时读不出来。'), { status: 500, code: 'storage_failure', confirmedUncommitted: false, fields: [] }));
           assert(dialog().textContent.includes('预检暂时读不出来。'), '重检失败照常报错');
           assert(dialog().textContent.includes('11 道'), '同一候选普通重检 500：上次预检保留');
-          assert.equal(consent().checked, true, '同一候选普通重检 500：勾选保留');
           assert.equal(confirm().disabled, false, '上次仍有效的预检照样可确认');
           sb.click(btnIn(sb, '重新预检', dialog()));
           await answer(mkPreview(C1, tok('2')));
-          assert(dialog().textContent.includes('11 道') && consent().checked === false, '同一候选成功发布新预检（任务数不变）才复位勾选');
-          sb.change(consent(), true, true);
           adoptAnswer = rejected('采用原因或声明操作人为空、过长或含无效字符。', [{ path: 'reason', message: '采用原因过长。' }]);
           sb.click(confirm());
           await sb.turns();
-          sameJson(adopts.map(a => a.token), [tok('2')], '重新勾选后确认发出的是新预检 P2 的票');
-          assert(dialog().textContent.includes('11 道') && consent().checked === true, '原因的字段 422 能就地改正：预检与勾选保留');
+          sameJson(adopts.map(a => a.token), [tok('2')], '同一候选成功发布新预检（任务数不变）后，确认发出的是新预检 P2 的票');
+          assert(dialog().textContent.includes('11 道') && confirm().disabled === false, '原因的字段 422 能就地改正：预检保留');
           sb.change(reason(), '按候选采用，原因改短');
           await sb.turns();
           assert.equal(confirm().disabled, false, '改正原因后凭同一份预检照样可确认');
@@ -9701,7 +11984,7 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           sb.click(confirm());
           await sb.turns();
           sameJson(adopts.map(a => [a.token, a.reason]), [[tok('2'), '按候选采用'], [tok('2'), '按候选采用，原因改短']], '字段错误改正后凭同一张票重发');
-          assert(!dialog().textContent.includes('11 道') && confirm().disabled === true && consent().disabled === true, '预检票遭明确终拒：撤下原预检');
+          assert(!dialog().textContent.includes('11 道') && confirm().disabled === true, '预检票遭明确终拒：撤下原预检');
           assert(dialog().textContent.includes('计划已变化。'), '撤下预检后照样显示这次拒绝');
           sb.click(confirm());
           await sb.turns();
@@ -9711,7 +11994,6 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           assert(dialog().textContent.includes('计划已变化。'), '开始重检不清上一笔采用拒绝的反馈');
           await answer(mkPreview(C1, tok('3')));
           assert(!dialog().textContent.includes('计划已变化。'), '重检发布新预检，结束上一笔采用拒绝的反馈');
-          sb.change(consent(), true, true);
           adoptAnswer = timeout;
           sb.click(confirm());
           await sb.turns();
@@ -9729,25 +12011,20 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           await sb.turns();
           await answer(mkPreview(C1, tok('4')));
           assert.equal(previews.length, lateRequest);
-          assert(dialog().textContent.includes('11 道') && consent().checked === true, '换了候选后晚到的旧候选预检不发布：在用的仍是 P3 与它的勾选');
+          assert(dialog().textContent.includes('11 道'), '换了候选后晚到的旧候选预检不发布：在用的仍是 P3');
           assert(dialog().textContent.includes('重试核对上次结果'), '晚到的旧候选预检不放弃未决意图');
           sb.click(btnIn(sb, '重新预检', dialog()));
           await sb.turns();
           await answer(mkPreview(C2, tok('5')));
           assert(!dialog().textContent.includes('重试核对上次结果'), '确认离开后发布的新预检放弃了未决意图');
           assert(!dialog().textContent.includes('采用超时'), '确认离开后发布的新预检结束上一笔结果未知的采用失败');
-          assert.equal(consent().checked, false, '新候选的预检发布：勾选复位');
-          sb.change(consent(), true, true);
-          await sb.turns();
-          assert.equal(confirm().disabled, false, '新候选的预检勾选后可以确认');
+          assert.equal(confirm().disabled, false, '新候选的预检发布后可以确认');
           // 另一页采用了新正式计划，原页重检同一候选：普通候选得 409 snapshot_stale。
           sb.click(btnIn(sb, '重新预检', dialog()));
           await sb.turns();
           await answer(moved());
           assert(dialog().textContent.includes(movedMessage), '显示不能采用的原因');
           assert(!dialog().textContent.includes('11 道'), '重检被明确否决：撤下在用的预检');
-          assert.equal(consent().checked, false, '撤下预检：勾选随之撤下');
-          assert.equal(consent().disabled, true, '撤下预检后不能勾选');
           assert.equal(confirm().disabled, true, '撤下预检后不能确认');
           const sent = adopts.length;
           sb.click(confirm());
@@ -9757,13 +12034,13 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           m.unmount();
         }
 
-        // ⑥ 试调采用预检（真实 TrialAdoptionAPI，只替换传输应答）：同一已保存方案普通重检 500 保留预检与勾选；结果未知按原键核对；
+        // ⑥ 试调采用预检（真实 TrialAdoptionAPI，只替换传输应答）：改原因不撤预检；同一已保存方案普通重检 500 保留预检；结果未知按原键核对；
         // 另一页采用了新正式计划，原页重检同一已保存方案，收到 can_adopt:false 与空写票：显示原因、不能确认，直接触发确认也不发命令。
         {
           const S1 = ref(1431), DR = ref(1432), PLAN = ref(1433);
           const previews = [], adopts = [];
           let adoptAnswer = null, keySeq = 0;
-          const data = { scenario_ref: S1, draft_ref: DR, name: '试调方案', task_count: 5, scenario_task_count: 5, baseline: { plan_ref: PLAN, version: 1 }, tasks: [] };
+          const data = { scenario_ref: S1, draft_ref: DR, name: '试调方案', task_count: 5, scenario_task_count: 5, baseline: { plan_ref: PLAN, version: 1 }, tasks: [], unplanned_operations: [], comparison: { preparation_common: { closed_out_operations: [] } } };
           const ready = token => ({
             scenario_ref: S1, draft_ref: DR, task_count: 5, scenario_task_count: 5, baseline: { plan_ref: PLAN, version: 1 },
             validation: { status: 'valid', can_adopt: true, issues: [] },
@@ -9775,13 +12052,13 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
             write_context: { write_token: null, expires_at: null, capabilities: { 'trial.scenario.adopt': false }, blocked_reasons: [moved] } };
           const sb = createSandbox({});
           const R = sb.ctx.React;
+          sb.ctx.localStorage = { getItem: () => '李工', setItem() {} };
           sb.ctx.__wbStubs = {
             'shared/network/transport.js': {
               requestKey: p => p + '-' + String(++keySeq).padStart(48, '0'),
               preview: () => new Promise((resolve, reject) => { previews.push({ resolve: value => resolve({ data: value }), reject }); }),
               command: async (path, body) => { adopts.push({ token: body.write_token, key: body.request_key }); return adoptAnswer(); },
             },
-            'WorkbenchHandlerMemory.js': { read: () => ({ value: '李工' }), write() {}, useHint: () => '' },
             'WorkbenchTerms.js': { handler: '经办人' },
             'ResourceControls.jsx': controlsStub(R),
           };
@@ -9791,21 +12068,18 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           const { TrialAdoptionAction } = getMod('TrialAdoptionAction.jsx');
           const m = sb.mount(R.createElement(TrialAdoptionAction, { data, disabled: false, onAdopted() {}, onNavigate() {} }));
           const dialog = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '确认正式采用试调方案');
-          const consent = () => dialog().find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox');
           const confirm = () => btnIn(sb, '确认正式采用', dialog());
           const answer = async value => { const req = previews.at(-1); if (value instanceof Error) req.reject(value); else req.resolve(value); await sb.turns(); };
           sb.click(btnIn(sb, '采用方案'));
           await answer(ready(tok('t')));
           sb.change(dialog().find(n => n.tagName === 'TEXTAREA'), '按试调采用');
-          sb.change(consent(), true, true);
           await sb.turns();
           assert(confirm().disabled === false);
           sb.change(dialog().find(n => n.tagName === 'TEXTAREA'), '按试调采用，补充说明');
           await sb.turns();
-          assert.equal(consent().checked, true, '改采用原因不撤勾选：原因与经办人只在确认时送，勾选属于它指向的那份预检');
+          assert.equal(confirm().disabled, false, '改采用原因不撤预检：原因与经办人只在确认时送');
           sb.click(btnIn(sb, '重新预检', dialog()));
           await answer(Object.assign(new Error('试调预检暂时读不出来。'), { status: 500, code: 'storage_failure', confirmedUncommitted: false, fields: [] }));
-          assert.equal(consent().checked, true, '同一来源普通重检 500：勾选保留');
           assert.equal(confirm().disabled, false, '同一来源普通重检 500：上次预检保留、照样可确认');
           adoptAnswer = () => { throw Object.assign(new Error('采用超时'), { code: 'timeout', status: null, confirmedUncommitted: false, fields: [] }); };
           sb.click(confirm());
@@ -9821,8 +12095,6 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           assert(dialog().textContent.includes(moved.message), '显示不能采用的原因');
           assert(!dialog().textContent.includes('采用超时'), '确认离开后发布的新预检结束上一笔结果未知的采用失败');
           assert(dialog().textContent.includes('本次采用预检未通过'), '预检结论如实显示');
-          assert.equal(consent().checked, false, '业务阻断：勾选复位');
-          assert.equal(consent().disabled, true, '业务阻断：不能勾选');
           assert.equal(confirm().disabled, true, '业务阻断：不能确认');
           assert(!dialog().textContent.includes('重试核对上次结果'), '确认离开后发布的新预检放弃了未决意图');
           sb.click(confirm());
@@ -9835,6 +12107,8 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
         // ⑥b 试调采用确收后，已打开的采用记录跟着更新（真实宿主 TrialWorkspace、采用控件与采用记录读取，只替换读取与传输应答）：
         // 打开已保存试调的“采用记录”是空历史，改了采用状态与每页条数；在当前页采用，回执里的正式版、原因和经办人立即可见；
         // 打开着的采用记录丢弃旧读票、保留筛选与每页条数，从第一页无票重读，显示这次的新版本；采用只发一次，页面不在读完前提前宣告。
+        // 试调是从排产记录带 return_to 打开的（地址栏直达，history.state 起初为空）：采用记录里点「查看正式计划」经试调页的导航
+        // 打开这次采用写入的正式计划，原样带上试调的 return_to，不报错。
         {
           const S1 = ref(1461), DR = ref(1462), PLAN1 = ref(1463), PLAN2 = ref(1464), RECEIPT = 'd'.repeat(32);
           const baseline = { plan_ref: PLAN1, version: 1 };
@@ -9861,13 +12135,13 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
             deltas: Object.fromEntries(Object.keys(prepBefore).map(key => [key, prepBefore[key].value === null
               ? { value: null, state: 'unavailable', direction: 'neutral', reference_value: null, selected_value: 0 }
               : { value: 0, state: 'comparable', direction: 'equal', reference_value: 0, selected_value: 0 }])),
-            role_totals: { before: prepRoles(null), after: prepRoles('retained') }, coverage: { before: prepCoverage('unknown'), after: prepCoverage('retained') } };
+            role_totals: { before: prepRoles(null), after: prepRoles('retained') }, coverage: { before: prepCoverage('unknown'), after: prepCoverage('retained') }, closed_out_operations: [] };
           const changeSide = { changed_machine_count: 0, conflict: false, conflict_count: 0, count: 0, covered_operation_refs: [OP], events: [], issues: [],
             known_changed_machine_count: 0, known_count: 0, metric_version: 'type_changeover_v2', source: 'saved_arrangement_sequence', state: 'complete', unknown_count: 0 };
           const changeovers = { metric_version: 'type_changeover_v2', scope: 'complete_trial', before: changeSide, after: changeSide };
           const scenario = () => ({ meta: { as_of: '2026-10-12T08:00:00' }, data: {
             scenario_ref: S1, draft_ref: DR, name: '试调方案', status: 'saved', base: { plan_ref: PLAN1 }, base_identity: { kind: 'official', plan_ref: PLAN1, version: 1, display_name: '正式采用方案' }, baseline,
-            task_count: 1, scenario_task_count: 1, unplanned_operations: [], change_history: [], resources: { machines: [], operators: [], authorizations: [] },
+            task_count: 1, scenario_task_count: 1, unplanned_operations: [], change_history: [], impacts: [], capacity: { resources: [] }, resources: { machines: [], operators: [], authorizations: [] },
             tasks: [{ task_ref: ref(1465), operation_ref: ref(1466), batch_id: 'B1', sequence: 10, process_label: '车削', piece_id: null }],
             time_scope: { start: '2026-10-12T08:00:00', end: '2026-10-13T08:00:00' }, validation: { constraints_status: 'valid', issues: [] },
             comparison: { delivery_summary: none, changed_operations: 0, moved_operations: 0, changeovers: 0, changeover_reason: null,
@@ -9884,6 +12158,7 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           const sb = createSandbox({});
           const R = sb.ctx.React;
           sb.ctx.history = { state: null, replaceState(next) { this.state = next; } };
+          sb.ctx.localStorage = { getItem: () => '李工', setItem() {} };
           sb.ctx.__wbStubs = {
             'shared/network/transport.js': {
               requestKey: p => p + '-' + String(++keySeq).padStart(48, '0'),
@@ -9903,15 +12178,13 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
             'TrialControls.jsx': Object.assign(Object.fromEntries(Object.entries(controlsStub(R)).filter(([k]) => k !== 'default')), {
               Download: () => null, Tabs: () => null, Table: () => null, timeLabel: String, number: String, percent: String,
             }),
-            'TrialViewState.js': { useView: () => ({ value: { result_tab: 'adoptions' }, change: () => true, reset() {} }), defaults: () => ({ result_tab: 'adoptions' }), Notice: () => null },
-            'TrialGantt.jsx': Object.assign(() => null, { resourceNames: () => value => value }),
+            'TrialViewState.js': { useView: () => ({ value: { result_tab: 'adoptions' }, change: () => true, reset() {} }), Notice: () => null },
+            'TrialGantt.jsx': Object.assign(() => null, { resourceNames: () => value => value, drawableResourceLanes: () => ({ batch: new Set(), machine: new Set(), operator: new Set() }) }),
             'TrialDetails.jsx': () => null,
             'TrialCatalog.jsx': { Directory: () => null, Create: () => null },
             'RunOperationEffort.jsx': { Effort: () => null },
-            'WorkbenchHandlerMemory.js': { read: () => ({ value: '李工' }), write() {}, useHint: () => '' },
             'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
             'WorkbenchCaption.jsx': { useCaption() {} },
-            'WorkbenchPageContext.jsx': { useNavigate: () => () => {} },
             'DecisionHistoryAPI.js': { historyOrigin: () => null },
             'ResourceControls.jsx': controlsStub(R),
           };
@@ -9920,9 +12193,11 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
             'TrialResults.jsx', 'RunAdoptionAPI.js', 'TrialAdoptionAPI.js', 'TrialAdoptionControls.jsx', 'TrialAdoptionState.js', 'TrialAdoptionAction.jsx', 'TrialWorkspace.jsx']);
           const Guards = getMod('WorkbenchGuards.js').default;
           const unsubscribe = Guards.subscribe(p => { if (p) Guards.resolvePrompt(p.id, true); });
-          const { TrialWorkspaceSession } = getMod('TrialWorkspace.jsx');
+          const { WorkbenchTrialWorkspace } = getMod('TrialWorkspace.jsx');
           const { TrialAdoptionAction } = getMod('TrialAdoptionAction.jsx');
-          const m = sb.mount(R.createElement(TrialWorkspaceSession, { initialTarget: { scenario_ref: S1 }, onNavigate() {}, onTargetChange() {},
+          const back = { view: 'analysis', context: { source: 'run_history', history_topic: 'run_catalog' } }, navigations = [];
+          const m = sb.mount(R.createElement(WorkbenchTrialWorkspace, { initialTarget: { scenario_ref: S1, return_to: back },
+            onNavigate: async (view, context) => { navigations.push([view, context]); }, onTargetChange() {},
             renderAdoption: props => R.createElement(TrialAdoptionAction, props) }));
           await sb.turns();
           const records = () => sb.document.find(n => n.attributes && n.attributes['aria-label'] === '本试调方案的采用记录');
@@ -9939,7 +12214,6 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           await sb.turns();
           const dialog = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '确认正式采用试调方案');
           sb.change(dialog().find(n => n.tagName === 'TEXTAREA'), '按试调采用');
-          sb.change(dialog().find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), true, true);
           await sb.turns();
           sb.click(btnIn(sb, '确认正式采用', dialog()));
           await sb.turns();
@@ -9951,13 +12225,19 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           assert(records().textContent.includes('共 1 次采用') && records().textContent.includes('正式计划第 2 版'), '采用记录显示这次采用的新版本');
           assert.equal(scenarioReads.length, 2, '试调详情照常重读一次');
           assert(!sb.document.body.textContent.includes('采用结果已更新'), '页面不在读完前提前宣告采用结果已更新');
+          assert(!sb.ctx.history.state.workbench, '地址栏直达的试调页没有工作台导航条目');
+          sb.click(btnIn(sb, '查看正式计划', records()));
+          await sb.turns();
+          sameJson(navigations, [['gantt', { plan_ref: PLAN2, return_to: back }]], '「查看正式计划」打开这次采用的正式计划，原样带上试调的 return_to');
+          assert(!records().find(n => n.attributes && n.attributes.role === 'alert'), '直达试调页打开正式计划不报错');
           unsubscribe();
           m.unmount();
         }
 
-        // ⑦ 定额校准采用（真实 CalibrationAdoptionAPI，只替换传输应答）：一页取得预检并勾选，另一页改了模板定额，原页重检。
-        // 回包里的建议行与发起预检时的绑定事实不一致，按过期码 calibration_source_changed 报出：撤下预检与勾选、显示中文原因，
-        // 直接触发确认不发命令；普通重检 500 保留预检与勾选；刷新所选模板读回新依据后重新预检，确认实际发出新预检的票。
+        // ⑦ 定额校准采用（真实 CalibrationAdoptionAPI，只替换传输应答）：开窗自动预检（预检不收填写），另一页改了模板定额，原页重检。
+        // 回包里的建议行与发起预检时的绑定事实不一致，按过期码 calibration_source_changed 报出：撤下预检、显示中文原因，
+        // 直接触发确认不发命令；普通重检 500 保留预检；刷新所选模板读回新依据后重新预检，确认实际发出新预检的票；
+        // 确收后按回执重读，落到页面就关窗，操作区留下成功提示。
         {
           const TPL = ref(1441);
           const rowV1 = { template_operation_ref: TPL, template_revision: 1, template_snapshot: tok('v'), part_ref: ref(1442), part_no: 'P-1441', part_name: '轴',
@@ -9965,19 +12245,20 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
             candidate_count: 3, excluded_count: 0, sample_refs: [], sample_revisions: [], exclusion_reasons: [], method_version: 'm1' };
           const rowV2 = { ...rowV1, template_revision: 2, template_snapshot: tok('w'), old_unit_hours: 1.8 };
           const filled = { reason: '按完工记录核定', declared_operator: '张工' };
-          const previewOf = (suggestion, token) => ({ template_operation_ref: TPL, suggestion, generated_at: '2026-10-10T08:00:00', input: filled, samples: [],
+          const previewOf = (suggestion, token) => ({ template_operation_ref: TPL, suggestion, generated_at: '2026-10-10T08:00:00', samples: [],
             latest_adoption: null, effect_scope: 'future_template_use_only', validation: { status: 'valid', can_adopt: true, issues: [] },
             write_context: { write_token: token, expires_at: null, capabilities: { 'calibration.adopt': true }, blocked_reasons: [] } });
           const previews = [], adopts = [];
-          let keySeq = 0;
+          let keySeq = 0, stageReads = 0;
           const sb = createSandbox({});
           const R = sb.ctx.React;
+          sb.ctx.localStorage = { getItem: () => null, setItem() {} };
           sb.ctx.__wbStubs = {
             'shared/network/transport.js': {
               requestKey: p => p + '-' + String(++keySeq).padStart(48, '0'),
-              preview: () => new Promise((resolve, reject) => { previews.push({ resolve: value => resolve({ data: value }), reject }); }),
+              preview: (path, body) => new Promise((resolve, reject) => { previews.push({ body, resolve: value => resolve({ data: value }), reject }); }),
               command: async (path, body) => {
-                adopts.push(body.write_token);
+                adopts.push({ token: body.write_token, input: body.input });
                 return { ok: true, result: 'committed', receipt_ref: 'e'.repeat(32), data: { template_operation_ref: TPL, adoption_ref: ref(1443),
                   old_unit_hours: 1.8, new_unit_hours: 1.5, template_revision_before: 2, template_revision_after: 3, adopted_at: '2026-10-10T08:01:00',
                   declared_operator: filled.declared_operator, application_operator: 'local', reason: filled.reason } };
@@ -9994,30 +12275,30 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           const Guards = getMod('WorkbenchGuards.js').default;
           const unsubscribe = Guards.subscribe(p => { if (p) Guards.resolvePrompt(p.id, true); });
           const { CalibrationAdoptionAction } = getMod('CalibrationAdoptionAction.jsx');
-          const props = row => ({ selected: TPL, detail: { suggestion: row, samples: [] }, loading: false, detailError: null, stale: false,
-            onStageRefresh: async () => ({ commit: () => true }), onCommitted() {} });
+          const details = new Map([[rowV1, { suggestion: rowV1, samples: [] }], [rowV2, { suggestion: rowV2, samples: [] }]]);
+          const props = row => ({ selected: TPL, detail: details.get(row), loading: false, stale: false,
+            onStageRefresh: async () => { stageReads++; return { inScope: true, commit: () => true }; } });
           const m = sb.mount(R.createElement(CalibrationAdoptionAction, props(rowV1)));
           const dialog = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '预检并采用模板定额');
-          const consent = () => dialog().find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox');
           const confirm = () => btnIn(sb, '确认采用', dialog());
+          const passed = () => dialog().textContent.includes('检查通过，可以采用。');
           const inspect = () => sb.click(btnIn(sb, '检查是否可采用', dialog()));
           const answer = async value => { const req = previews.at(-1); if (value instanceof Error) req.reject(value); else req.resolve(value); await sb.turns(); };
           sb.click(btnIn(sb, '预检采用'));
+          await answer(previewOf(rowV1, tok('c')));
+          sameJson(previews.map(p => p.body), [{}], '开窗即自动预检，预检不带原因与经办人');
           sb.change(dialog().find(n => n.tagName === 'TEXTAREA' && n.attributes['aria-label'] === '采用原因'), filled.reason);
           sb.change(dialog().find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '经办人'), filled.declared_operator);
-          inspect();
-          await answer(previewOf(rowV1, tok('c')));
-          sb.change(consent(), true, true);
           await sb.turns();
-          assert.equal(confirm().disabled, false, '取得预检并勾选后可确认');
+          assert(passed() && confirm().disabled === false, '改填写不撤预检，填好后可确认');
           inspect();
           await answer(Object.assign(new Error('定额预检暂时读不出来。'), { status: 500, code: 'storage_failure', confirmedUncommitted: false, fields: [] }));
-          assert.equal(consent().checked, true, '普通重检 500：勾选保留');
-          assert.equal(confirm().disabled, false, '普通重检 500：上次预检保留、照样可确认');
+          assert(passed(), '普通重检 500：上次预检保留');
+          assert.equal(confirm().disabled, false, '普通重检 500：上次预检照样可确认');
           inspect();
           await answer(previewOf(rowV2, tok('d')));
           assert(dialog().textContent.includes('模板、原定额或完工记录已变化，请点「刷新所选模板」后重新预检。'), '模板依据已变：显示中文原因');
-          assert(consent() === null, '模板依据已变：预检与勾选一并撤下');
+          assert(!passed(), '模板依据已变：预检撤下');
           assert.equal(confirm().disabled, true, '模板依据已变：不能确认');
           sb.click(confirm());
           await sb.turns();
@@ -10028,33 +12309,38 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           await sb.turns();
           inspect();
           await answer(previewOf(rowV2, tok('d')));
-          sb.change(consent(), true, true);
-          await sb.turns();
+          const readsBefore = stageReads;
           sb.click(confirm());
           await sb.turns();
-          sameJson(adopts, [tok('d')], '读回新依据后重新预检，确认实际发出新预检的票');
-          assert(sb.document.find(n => n.attributes && n.attributes['data-modal'] === '模板采用结果'), '确认成功显示采用结果');
+          sameJson(adopts, [{ token: tok('d'), input: filled }], '读回新依据后重新预检，确认实际发出新预检的票与这次的填写');
+          assert.equal(stageReads, readsBefore + 1, '确收后按回执重读一次');
+          assert(!dialog(), '重读落到页面就关窗');
+          assert(sb.document.body.textContent.includes('采用新定额 1.5 小时'), '操作区留下这次采用的成功提示');
           unsubscribe();
           m.unmount();
         }
 
         // ⑦b 定额校准采用的两项填写（真实 CalibrationAdoptionAPI/State/Controls；输入框与总错误框用真实 ResourceControls.Field/ErrorBox
-        // 和 WorkbenchReferences.WorkbenchError，只替换传输与弹窗、按钮外观）：原因已填、经办人留空就点「检查是否可采用」，
-        // 预检与采用都不发请求；“请填写经办人。”只在经办人输入框下出现一次，总错误框不重复。
+        // 和 WorkbenchReferences.WorkbenchError，只替换传输与弹窗、按钮外观）：开窗自动预检；原因已填、经办人留空就点「确认采用」，
+        // 采用请求不发出；“请填写经办人。”只在经办人输入框下出现一次，总错误框不重复。
         {
           const TPL = ref(1451);
           const row = { template_operation_ref: TPL, template_revision: 1, template_snapshot: tok('v'), part_ref: ref(1452), part_no: 'P-1451', part_name: '轴',
             sequence: 10, operation_label: '车削', source: 'internal', old_unit_hours: 2, suggested_unit_hours: 1.5, sample_count: 3, eligible_sample_count: 3,
             candidate_count: 3, excluded_count: 0, sample_refs: [], sample_revisions: [], exclusion_reasons: [], method_version: 'm1' };
+          const previewData = { template_operation_ref: TPL, suggestion: row, generated_at: '2026-10-10T08:00:00', samples: [],
+            latest_adoption: null, effect_scope: 'future_template_use_only', validation: { status: 'valid', can_adopt: true, issues: [] },
+            write_context: { write_token: tok('c'), expires_at: null, capabilities: { 'calibration.adopt': true }, blocked_reasons: [] } };
           const posts = [];
           const sb = createSandbox({});
           const R = sb.ctx.React;
           const looks = controlsStub(R);
+          sb.ctx.localStorage = { getItem: () => null, setItem() {} };
           sb.ctx.__wbStubs = {
             'shared/network/transport.js': {
               requestKey: p => p + '-' + '1'.padStart(48, '0'),
-              preview: async path => { posts.push(path); throw new Error('不应发出预检'); },
-              command: async path => { posts.push(path); throw new Error('不应发出采用'); },
+              preview: async path => { posts.push(['preview', path]); return { data: previewData }; },
+              command: async path => { posts.push(['adopt', path]); throw new Error('不应发出采用'); },
             },
             // 弹窗与按钮的焦点、滚动管理依赖真实浏览器，换成测试外观；Field、ErrorBox 仍取真实 ResourceControls。
             'ResourceControls.jsx': { Modal: looks.Modal, Button: looks.Button },
@@ -10065,22 +12351,280 @@ def test_d1_dashboard_trial_and_adoption_write_basis_survive_close_reopen():
           const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'WorkbenchGuards.js', 'shared/session/command-session.js', 'WorkbenchReferences.jsx',
             'ResourceControls.jsx', 'CalibrationAPI.js', 'CalibrationAdoptionAPI.js', 'CalibrationAdoptionControls.jsx', 'CalibrationAdoptionState.js', 'CalibrationAdoptionAction.jsx']);
           const { CalibrationAdoptionAction } = getMod('CalibrationAdoptionAction.jsx');
-          const m = sb.mount(R.createElement(CalibrationAdoptionAction, { selected: TPL, detail: { suggestion: row, samples: [] }, loading: false, detailError: null, stale: false,
-            onStageRefresh: async () => ({ commit: () => true }), onCommitted() {} }));
+          const detail = { suggestion: row, samples: [] };
+          const m = sb.mount(R.createElement(CalibrationAdoptionAction, { selected: TPL, detail, loading: false, stale: false,
+            onStageRefresh: async () => ({ inScope: true, commit: () => true }) }));
           const dialog = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '预检并采用模板定额');
           const field = path => dialog().find(n => n.attributes && n.attributes['data-field-path'] === path);
           sb.click(btnIn(sb, '预检采用'));
-          sb.change(dialog().find(n => n.tagName === 'TEXTAREA' && n.attributes['aria-label'] === '采用原因'), '按完工记录核定');
-          sb.click(btnIn(sb, '检查是否可采用', dialog()));
           await sb.turns();
-          assert.equal(posts.length, 0, '经办人留空：预检不发请求');
+          sb.change(dialog().find(n => n.tagName === 'TEXTAREA' && n.attributes['aria-label'] === '采用原因'), '按完工记录核定');
+          await sb.turns();
+          sameJson(posts.map(p => p[0]), ['preview'], '开窗自动预检一次，不等经办人');
+          sb.click(btnIn(sb, '确认采用', dialog()));
+          await sb.turns();
+          sameJson(posts.map(p => p[0]), ['preview'], '经办人留空：采用请求不发出');
           assert.equal(dialog().textContent.split('请填写经办人。').length - 1, 1, '经办人的提示只出现一次');
           assert(field('declared_operator').textContent.includes('请填写经办人。'), '提示标在经办人输入框下');
           assert(!field('reason').textContent.includes('请填写'), '已填的采用原因不标错');
           assert(!dialog().find(n => n.attributes && n.attributes.role === 'alert'), '总错误框不重复这项提示');
+          m.unmount();
+        }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_b4_adoptions_need_no_consent_remember_handler_after_receipt_and_calibration_closes_after_reread():
+    """Batch 4 T7.2/T7.3/T7.5：三类正式采用没有同意勾选、原因选填；经办人记忆按“开窗初值 + 确收后写”（真实
+    WorkbenchHandlerMemory 写进沙箱 localStorage）；定额校准开窗自动预检、改填写不撤预检，确收后按该次回执由宿主重读，
+    读到才关窗并留可关闭的成功提示，重读失败窗口保持并可「刷新保存结果」（只重读不重提交），旧窗口晚到的重读不关窗。"""
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        const btnIn = (sb, text, scope) => (scope || sb.document).find(n => n.tagName === 'BUTTON' && n.textContent === text);
+        const KEY = 'aps_workbench_handler_v1';
+        // 沙箱的 window 就是 ctx：localStorage 桩记下每次写入，failWrite 为真时模拟本机存储写不进去。
+        function memoryStore(sb, initial) {
+          const store = { values: new Map([[KEY, initial]]), writes: [], failWrite: false };
+          sb.ctx.localStorage = {
+            getItem: key => store.values.has(key) ? store.values.get(key) : null,
+            setItem: (key, value) => { if (store.failWrite) throw new Error('quota'); store.writes.push(value); store.values.set(key, value); },
+          };
+          return store;
+        }
+        const checkbox = scope => scope.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox');
+        const timeout = () => { throw Object.assign(new Error('采用超时'), { code: 'timeout', status: null, confirmedUncommitted: false, fields: [] }); };
+        const stale = () => { throw Object.assign(new Error('计划已变化。'), { code: 'stale_write', status: 409, confirmedUncommitted: true, fields: [] }); };
+
+        // ① 候选采用：没有同意勾选，不填原因也能确认；结果未知与明确被拒都不写记忆，确收后才用冻结的经办人写一次；
+        //    本机存储写不进去只提示，已确认的结果照常。
+        {
+          const C1 = ref(1501);
+          const previews = [], adopts = [];
+          let adoptAnswer = null, keySeq = 0;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const store = memoryStore(sb, '李工');
+          const committed = { ok: true, result: 'committed', receipt_ref: 'a'.repeat(32), data: { candidate_ref: C1, run_ref: ref(1502), official_plan: { plan_ref: ref(1503), version: 4 }, row_count: 11 } };
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': {
+              requestKey: p => p + '-' + String(++keySeq).padStart(48, '0'),
+              preview: () => new Promise((resolve, reject) => { previews.push({ resolve: data => resolve({ data }), reject }); }),
+              command: async (path, body) => { adopts.push(body); return adoptAnswer(); },
+            },
+            'WorkbenchTerms.js': { handler: '经办人' },
+            'ResourceControls.jsx': controlsStub(R),
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchHandlerMemory.js', 'shared/session/command-session.js',
+            'RunAdoptionAPI.js', 'RunAdoptionControls.jsx', 'RunAdoptionAction.jsx']);
+          const Guards = getMod('WorkbenchGuards.js').default;
+          const unsubscribe = Guards.subscribe(p => { if (p) Guards.resolvePrompt(p.id, true); });
+          const { RunAdoptionAction } = getMod('RunAdoptionAction.jsx');
+          const m = sb.mount(R.createElement(RunAdoptionAction, { candidateRef: C1, candidateDisplay: { candidate_ref: C1, label: '候选' }, candidateCatalog: [], onAdopted() {}, onNavigate() {} }));
+          const dialog = () => sb.document.find(n => n.attributes && (n.attributes['data-modal'] === '确认正式采用' || n.attributes['data-modal'] === '正式采用结果'));
+          const confirm = () => btnIn(sb, '确认正式采用', dialog());
+          const operator = () => dialog().find(n => n.tagName === 'INPUT');
+          const preview = async token => {
+            previews.at(-1).resolve({ candidate_ref: C1, run_ref: ref(1502), task_count: 11, baseline: { plan_ref: ref(1504), version: 3 },
+              validation: { status: 'valid', can_adopt: true, issues: [] },
+              write_context: { write_token: token, expires_at: null, capabilities: { 'scheduling.candidate.adopt': true }, blocked_reasons: [] } });
+            await sb.turns();
+          };
+          sb.click(btnIn(sb, '采用前核对'));
+          await preview(tok('1'));
+          assert.equal(checkbox(dialog()), null, '候选采用窗没有同意勾选');
+          assert(dialog().textContent.includes('采用原因（选填）'), '采用原因标明选填');
+          assert.equal(confirm().disabled, false, '预检通过、经办人已按本机记忆预填：不填原因也能确认');
+          sb.change(operator(), '王工');
+          adoptAnswer = stale;
+          sb.click(confirm());
+          await sb.turns();
+          sameJson(adopts.map(body => body.input), [{ declared_operator: '王工' }], '不带 confirm，不填原因就不带原因');
+          assert.equal(store.writes.length, 0, '明确被拒：不写经办人记忆');
+          sb.click(btnIn(sb, '重新预检', dialog()));
+          await sb.turns();
+          await preview(tok('2'));
+          adoptAnswer = timeout;
+          sb.click(confirm());
+          await sb.turns();
+          assert(dialog().textContent.includes('重试核对上次结果'));
+          assert.equal(store.writes.length, 0, '结果未知：不写经办人记忆');
+          adoptAnswer = () => committed;
+          sb.click(btnIn(sb, '重试核对上次结果', dialog()));
+          await sb.turns();
+          sameJson(store.writes, ['王工'], '确收后用冻结的经办人写一次');
+          assert(dialog().textContent.includes('已确认：本次生成第 4 版正式计划') && dialog().textContent.includes('未填写，系统已自动记录采用说明')
+            && dialog().textContent.includes('王工'), '结果如实显示：原因没填、经办人是这次提交的');
+          sb.click(btnIn(sb, '完成', dialog()));
+          await sb.turns();
+          sb.click(btnIn(sb, '采用前核对'));
+          await preview(tok('3'));
+          assert.equal(operator().value, '王工', '重新开窗读一次记忆初值');
+          store.failWrite = true;
+          sb.click(confirm());
+          await sb.turns();
+          sameJson(adopts.at(-1).input, { declared_operator: '王工' });
+          assert(dialog().textContent.includes('已确认') && !dialog().textContent.includes('重试核对上次结果'), '记忆写不进去：已确认的命令照常是已确认');
+          assert(dialog().textContent.includes('本机经办人记忆无法写入，下次仍需手填。'), '记忆写不进去只提示');
+          unsubscribe();
+          m.unmount();
+        }
+
+        // ② 试调采用：没有同意勾选，不填原因也能确认；结果未知不写记忆，确收后写一次。
+        {
+          const S1 = ref(1511), DR = ref(1512), PLAN = ref(1513);
+          const previews = [], adopts = [];
+          let adoptAnswer = null, keySeq = 0;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const store = memoryStore(sb, '李工');
+          const data = { scenario_ref: S1, draft_ref: DR, name: '试调方案', task_count: 5, scenario_task_count: 5, baseline: { plan_ref: PLAN, version: 1 }, tasks: [], unplanned_operations: [], comparison: { preparation_common: { closed_out_operations: [] } } };
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': {
+              requestKey: p => p + '-' + String(++keySeq).padStart(48, '0'),
+              preview: () => new Promise((resolve, reject) => { previews.push({ resolve: value => resolve({ data: value }), reject }); }),
+              command: async (path, body) => { adopts.push(body); return adoptAnswer(); },
+            },
+            'WorkbenchTerms.js': { handler: '经办人' },
+            'ResourceControls.jsx': controlsStub(R),
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchHandlerMemory.js', 'shared/session/command-session.js', 'RunAdoptionAPI.js',
+            'TrialAdoptionAPI.js', 'TrialAdoptionControls.jsx', 'TrialAdoptionState.js', 'TrialAdoptionAction.jsx']);
+          const Guards = getMod('WorkbenchGuards.js').default;
+          const unsubscribe = Guards.subscribe(p => { if (p) Guards.resolvePrompt(p.id, true); });
+          const { TrialAdoptionAction } = getMod('TrialAdoptionAction.jsx');
+          const m = sb.mount(R.createElement(TrialAdoptionAction, { data, disabled: false, onAdopted() {}, onNavigate() {} }));
+          const dialog = () => sb.document.find(n => n.attributes && (n.attributes['data-modal'] === '确认正式采用试调方案' || n.attributes['data-modal'] === '试调方案采用结果'));
+          sb.click(btnIn(sb, '采用方案'));
+          await sb.turns();
+          previews.at(-1).resolve({ scenario_ref: S1, draft_ref: DR, task_count: 5, scenario_task_count: 5, baseline: { plan_ref: PLAN, version: 1 },
+            validation: { status: 'valid', can_adopt: true, issues: [] },
+            write_context: { write_token: tok('t'), expires_at: null, capabilities: { 'trial.scenario.adopt': true }, blocked_reasons: [] } });
+          await sb.turns();
+          assert.equal(checkbox(dialog()), null, '试调采用窗没有同意勾选');
+          assert.equal(btnIn(sb, '确认正式采用', dialog()).disabled, false, '不填原因也能确认');
+          adoptAnswer = timeout;
+          sb.click(btnIn(sb, '确认正式采用', dialog()));
+          await sb.turns();
+          assert.equal(store.writes.length, 0, '结果未知：不写经办人记忆');
+          adoptAnswer = () => ({ ok: true, result: 'committed', receipt_ref: 'b'.repeat(32), data: { scenario_ref: S1, draft_ref: DR, official_plan: { plan_ref: ref(1514), version: 2 }, row_count: 5 } });
+          sb.click(btnIn(sb, '重试核对上次结果', dialog()));
+          await sb.turns();
+          sameJson(adopts.map(body => body.input), [{ declared_operator: '李工' }, { declared_operator: '李工' }], '不带 confirm，结果未知按原键原输入核对');
+          sameJson(store.writes, ['李工'], '确收后写一次');
+          assert(dialog().textContent.includes('未填写，系统已自动记录采用说明'), '结果如实说明原因没填');
+          unsubscribe();
+          m.unmount();
+        }
+
+        // ③ 定额校准采用：开窗即自动预检（预检不带填写）；改原因不撤预检；没有同意勾选；确收后写记忆，宿主按该次回执重读：
+        //    重读失败窗口保持、显示已确认结果与「刷新保存结果」，回执窗的刷新只重读不重提交，读到就关窗并留可关闭的成功提示；
+        //    重读等待期间换了所选模板，旧窗口晚到的重读结果不关窗、不落页面。
+        {
+          const TPL = ref(1521), TPL2 = ref(1525);
+          const row = { template_operation_ref: TPL, template_revision: 1, template_snapshot: tok('v'), part_ref: ref(1522), part_no: 'P-1521', part_name: '轴',
+            sequence: 10, operation_label: '车削', source: 'internal', old_unit_hours: 2, suggested_unit_hours: 1.5, sample_count: 5, eligible_sample_count: 5,
+            candidate_count: 5, excluded_count: 0, sample_refs: [], sample_revisions: [], exclusion_reasons: [], method_version: 'm1' };
+          const previewOf = token => ({ template_operation_ref: TPL, suggestion: row, generated_at: '2026-10-10T08:00:00', samples: [], latest_adoption: null,
+            effect_scope: 'future_template_use_only', validation: { status: 'valid', can_adopt: true, issues: [] },
+            write_context: { write_token: token, expires_at: null, capabilities: { 'calibration.adopt': true }, blocked_reasons: [] } });
+          const previews = [], adopts = [], rereads = [], commits = [];
+          let keySeq = 0;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const store = memoryStore(sb, '张工');
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': {
+              requestKey: p => p + '-' + String(++keySeq).padStart(48, '0'),
+              preview: (path, body) => new Promise((resolve, reject) => { previews.push({ body, resolve: value => resolve({ data: value }), reject }); }),
+              command: async (path, body) => {
+                adopts.push(body);
+                return { ok: true, result: 'committed', receipt_ref: String(adopts.length).repeat(32), data: { template_operation_ref: TPL, adoption_ref: ref(1523),
+                  old_unit_hours: 2, new_unit_hours: 1.5, template_revision_before: 1, template_revision_after: 2, adopted_at: '2026-10-10T08:01:00',
+                  declared_operator: body.input.declared_operator, application_operator: 'local', reason: body.input.reason || '采用实绩中位数校准定额' } };
+              },
+            },
+            'ResourceControls.jsx': controlsStub(R),
+            'CalibrationControls.jsx': { text: String, amount: String, unitHours: value => value + ' 小时' },
+            'WorkbenchFormat.js': { dateTime: String },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'WorkbenchTerms.js': { outcomes: { stale: '已过期', done: (action, message) => action + '已完成。' + message } },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchHandlerMemory.js', 'shared/session/command-session.js', 'CalibrationAPI.js',
+            'RunAdoptionAPI.js', 'CalibrationAdoptionAPI.js', 'CalibrationAdoptionControls.jsx', 'CalibrationAdoptionState.js', 'CalibrationAdoptionAction.jsx']);
+          const Guards = getMod('WorkbenchGuards.js').default;
+          const unsubscribe = Guards.subscribe(p => { if (p) Guards.resolvePrompt(p.id, true); });
+          const { CalibrationAdoptionAction } = getMod('CalibrationAdoptionAction.jsx');
+          // 宿主的暂存读取：每次调用登记一笔，由测试决定读到（交回 commit）还是失败。
+          // 同真实宿主（CalibrationWorkspace.stageRefresh）：落页面时所选模板已换就不落、交回 false。
+          let hostSelected = TPL;
+          const onStageRefresh = () => {
+            const target = hostSelected;
+            return new Promise((resolve, reject) => {
+              rereads.push({ resolve: () => resolve({ inScope: true, commit: () => { if (hostSelected !== target) return false; commits.push(rereads.length); return true; } }), reject });
+            });
+          };
+          const props = selected => ({ selected, detail: { suggestion: { ...row, template_operation_ref: selected }, samples: [] }, loading: false, stale: false, onStageRefresh });
+          const m = sb.mount(R.createElement(CalibrationAdoptionAction, props(TPL)));
+          const modal = title => sb.document.find(n => n.attributes && n.attributes['data-modal'] === title);
+          const dialog = () => modal('预检并采用模板定额');
+          const action = () => sb.document.find(n => n.attributes && n.attributes['data-calibration-adoption'] === 'true');
+          const dismiss = () => sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '关闭采用提示');
+          sb.click(btnIn(sb, '预检采用'));
+          await sb.turns();
+          assert.equal(previews.length, 1, '开窗即自动预检');
+          sameJson(previews[0].body, {}, '预检不带原因与经办人');
+          previews[0].resolve(previewOf(tok('c')));
+          await sb.turns();
+          assert.equal(checkbox(dialog()), null, '校准采用窗没有同意勾选');
+          assert.equal(dialog().find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '经办人').value, '张工', '经办人按本机记忆预填');
+          sb.change(dialog().find(n => n.tagName === 'TEXTAREA' && n.attributes['aria-label'] === '采用原因'), '按完工记录核定');
+          await sb.turns();
+          assert.equal(previews.length, 1, '改原因不重新预检');
+          assert.equal(btnIn(sb, '确认采用', dialog()).disabled, false, '改原因不撤预检，照样可确认');
           sb.click(btnIn(sb, '确认采用', dialog()));
           await sb.turns();
-          assert.equal(posts.length, 0, '没有预检：直接触发确认也不发采用请求');
+          sameJson(adopts.map(body => [body.write_token, body.input]), [[tok('c'), { reason: '按完工记录核定', declared_operator: '张工' }]], '采用请求带这次的填写，不带 confirm');
+          sameJson(store.writes, ['张工'], '确收后写一次经办人记忆');
+          assert.equal(rereads.length, 1, '确收后宿主按该次回执重读一次');
+          assert(modal('模板采用结果'), '重读期间窗口显示已确认的结果');
+          rereads[0].reject(Object.assign(new Error('模板列表读取失败'), { status: 500, code: 'storage_failure', confirmedUncommitted: false, fields: [] }));
+          await sb.turns();
+          const receipt = modal('模板采用结果');
+          assert(receipt && receipt.textContent.includes('模板列表读取失败') && receipt.textContent.includes('已保存成功，但校准列表和所选模板还没刷新到最新'), '重读失败：窗口保持，显示已确认结果与失败原因');
+          assert.equal(dismiss(), null, '重读失败：操作区没有成功提示');
+          sb.click(btnIn(sb, '刷新保存结果', receipt));
+          await sb.turns();
+          assert.equal(rereads.length, 2, '回执窗的刷新只重读');
+          assert.equal(adopts.length, 1, '回执窗的刷新不重提交');
+          rereads[1].resolve();
+          await sb.turns();
+          assert.equal(modal('模板采用结果'), null, '读到并落到页面：关窗');
+          sameJson(commits, [2], '这次重读落到了页面');
+          assert(dismiss() && action().textContent.includes('采用已完成。新定额 1.5 小时，以后仍可继续修订'), '操作区留下可关闭的成功提示');
+          sb.click(dismiss());
+          await sb.turns();
+          assert(dismiss() === null && !action().textContent.includes('采用已完成。'), '成功提示可以关掉');
+          // 旧窗口晚到的重读：再采用一次，重读等待期间换了所选模板，晚到的读取不落页面、不关窗。
+          sb.click(btnIn(sb, '预检采用'));
+          await sb.turns();
+          previews.at(-1).resolve(previewOf(tok('d')));
+          await sb.turns();
+          sb.click(btnIn(sb, '确认采用', dialog()));
+          await sb.turns();
+          sameJson(adopts.at(-1).input, { declared_operator: '张工' }, '不填原因就不带原因');
+          assert.equal(rereads.length, 3);
+          hostSelected = TPL2;
+          m.render(R.createElement(CalibrationAdoptionAction, props(TPL2)));
+          await sb.turns();
+          rereads[2].resolve();
+          await sb.turns();
+          sameJson(commits, [2], '换了所选模板：晚到的重读不落页面');
+          assert(modal('模板采用结果'), '晚到的重读不关窗');
+          assert.equal(dismiss(), null, '晚到的重读不给成功提示');
+          unsubscribe();
           m.unmount();
         }
         console.log(JSON.stringify({ ok: true }));
@@ -10594,10 +13138,10 @@ def test_s2_system_config_and_backup_rejection_survives_acknowledge_until_reread
 
         // 1. 系统配置：保存用 T1 被明确判过期，点「确认结果」只清反馈；没重读八项配置之前，表单和提交都不能再发 T1。
         {
-          let hostReads = 0, cfgReads = 0, nextSave = null;
+          let hostReads = 0, cfgReads = 0, nextSave = null, heldHost = null;
           const saves = [];
           const { sb, mount, button } = maintenanceSandbox({
-            host: async () => { hostReads++; return { ...readyHost }; },
+            host: async () => { hostReads++; if (heldHost) await heldHost; return { ...readyHost }; },
             read: async kind => {
               assert.equal(kind, 'config');
               cfgReads++;
@@ -10642,21 +13186,61 @@ def test_s2_system_config_and_backup_rejection_survives_acknowledge_until_reread
           sb.change(keepDays(), '9');
           const reread = button('保存维护配置');
           assert(!reread.disabled && reread.attributes['data-reason'] === '', '重读配置后恢复保存资格');
-          nextSave = () => ({ kind: 'config', command: { ok: true, result: 'committed', receipt_ref: tok('r'), replayed: false, warnings: [] } });
+          // 配置保存回执带回已保存的八项（后端 data.config）：确收后草稿的比较基线立即换成它，不再算未保存。
+          const savedValues = { ...cfgValues, auto_backup_keep_days: 9 };
+          nextSave = () => ({ kind: 'config', command: { ok: true, result: 'committed', receipt_ref: tok('r'), replayed: false, warnings: [],
+            data: { config: { values: savedValues, stored_values: Object.fromEntries(Object.entries(savedValues).map(([k, v]) => [k, String(v)])), defaulted_fields: [] }, audit_persisted: true } } });
+          assert(sb.document.body.textContent.includes('有未保存修改'), '保存前草稿有未保存修改');
           sb.submitForm(form());
           await sb.turns();
           sameJson(saves.map(s => s.token), [cfgToken, cfgToken], '重读后的同串票可以再保存');
           assert.notEqual(saves[1].requestKey, saves[0].requestKey, '被明确拒绝的保存已结束，新保存换新键');
+          assert.equal(keepDays().value, '9', '保存确收后草稿保持已保存的值');
+          assert(!sb.document.body.textContent.includes('有未保存修改'), '保存确收后按回执里的八项同步比较基线，不再算未保存');
+          assert.equal(button('放弃草稿').disabled, true, '保存确收后没有可放弃的草稿');
+          // 「确认结果」清掉反馈横幅（本工作台没接确收后的自动重读，相当于重读一直没落定）：已存基线稳在确收的八项，
+          // 不退回保存前那次读取，不冒出假的未保存草稿；切走页签再回来，草稿按已存基线复位到的也是确收值。
+          const savedNote = () => keepDays().parentNode.parentNode.textContent;
+          sb.click(button('确认结果'));
+          await sb.turns();
+          assert(!button('确认结果'), '「确认结果」清掉了这次保存的反馈横幅');
+          assert(!sb.document.body.textContent.includes('有未保存修改'), '清掉横幅后已存基线仍是确收的八项，没有假的未保存草稿');
+          assert(savedNote().includes('已存值：9'), '清掉横幅后已存值仍是确收的 9 天：' + savedNote());
+          assert.equal(button('放弃草稿').disabled, true, '清掉横幅后仍没有可放弃的草稿');
+          await m.switchTab('overview');
+          await m.switchTab('config');
+          assert.equal(cfgReads, 2, '切回配置页签没有重读');
+          assert.equal(keepDays().value, '9', '切走再回来草稿复位到确收的 9 天，不退回保存前读到的 7 天');
+          assert(savedNote().includes('已存值：9'), '切走再回来已存值仍是确收的 9 天：' + savedNote());
+          assert(!sb.document.body.textContent.includes('有未保存修改'), '切走再回来仍没有假的未保存草稿');
+          // 配置没变（unchanged）的保存一到终态就放开执行锁，再按需查一次维护状态：那次只读查询挂着时结果区照常可确认，不显示“正在执行维护操作”。
+          let releaseHost = null;
+          heldHost = new Promise(resolve => { releaseHost = resolve; });
+          nextSave = () => ({ kind: 'config', command: { ok: true, result: 'unchanged', receipt_ref: tok('u'), replayed: false, warnings: [],
+            data: { config: { values: savedValues, stored_values: Object.fromEntries(Object.entries(savedValues).map(([k, v]) => [k, String(v)])), defaulted_fields: [] }, audit_persisted: false } } });
+          const hostReadsBeforeUnchanged = hostReads;
+          sb.submitForm(form());
+          await sb.turns();
+          assert.equal(saves.length, 3, '配置没改也照样发出这次保存');
+          assert.equal(hostReads, hostReadsBeforeUnchanged + 1, '配置没变才再查一次维护状态');
+          assert(sb.document.body.textContent.includes('配置没有变化，没有写入新的操作记录。'), '回执已到终态并显示在结果区');
+          assert(sb.document.body.textContent.includes('正在查询维护状态'), '维护状态查询还挂着，由它自己的忙态提示');
+          assert(button('确认结果'), '维护状态查询挂着时执行锁已放开，「确认结果」可用');
+          assert(!sb.document.body.textContent.includes('正在执行维护操作'), '维护状态查询挂着时不再显示正在执行维护操作');
+          heldHost = null; releaseHost();
+          await sb.turns();
+          assert(!sb.document.body.textContent.includes('正在查询维护状态'), '维护状态查询落定后忙态提示撤下');
+          assert(!sb.document.body.textContent.includes('有未保存修改'), 'unchanged 回执带回的八项与草稿一致，仍没有未保存修改');
           m.unmount();
         }
 
         // 2. 系统备份：删除被明确判过期只锁这一文件行，新增被判过期锁这次清单的新增；「确认结果」不恢复资格，重新读取清单才恢复。
-        //    文件命令不带 request_key；结果未知不是拒绝，按无筛选维护记录核对，不登记、不重放。
+        //    文件命令不带 request_key；结果未知不是拒绝，按提交前定号的精确 job_ref 查询核对，不登记、不重放。
         {
-          let hostReads = 0, nextCommand = null;
-          const listReads = [], commands = [];
+          let hostReads = 0, nextCommand = null, lookupPhase = 'pending', heldHost = null;
+          const listReads = [], commands = [], jobLookups = [];
           const { sb, mount, button } = maintenanceSandbox({
-            host: async () => { hostReads++; return { ...readyHost }; },
+            host: async () => { hostReads++; if (heldHost) await heldHost; return { ...readyHost }; },
             read: async (kind, input) => {
               if (kind === 'logs') return sb.arrive({ meta: { snapshot_ref: tok('l'), as_of: '2026-10-12T08:00:00' }, data: { rows: [], sources: [], page: { number: 1, size: 10, total: 0, pages: 1 } } });
               assert.equal(kind, 'backups');
@@ -10665,6 +13249,16 @@ def test_s2_system_config_and_backup_rejection_survives_acknowledge_until_reread
                 rows: [{ ...backupRow }], sources: [], page: { number: 1, size: 10, total: 1, pages: 1 },
                 capabilities: { create: true, delete: true, restore: true, blocked_reason: '', restore_reason: '' },
                 create_context: { write_token: createToken } } });
+            },
+            lookupJob: async jobRef => {
+              jobLookups.push(jobRef);
+              if (lookupPhase === 'pending') {
+                return { kind: 'not_recorded', host: readyHost, message: '外部维护记录里暂未查到这次操作，请稍后再次核对结果。' };
+              }
+              return {
+                kind: 'file_operation', host: readyHost,
+                operation: { job_ref: jobRef, action: 'delete', state: 'succeeded', state_label: '已完成', terminal: true, code: 'deleted', message: '已删除所选备份文件。', updated_at: '2026-10-12T08:01:00', audit_persisted: true, filename: backupRow.filename, note: '', history: [] },
+              };
             },
             command: async (...args) => { commands.push(args); return nextCommand(); },
           });
@@ -10683,9 +13277,18 @@ def test_s2_system_config_and_backup_rejection_survives_acknowledge_until_reread
           openRow();
           nextCommand = () => { throw staleWrite(); };
           const hostReadsBeforeDelete = hostReads;
+          // 文件命令被明确拒绝（文件没变）也是一到终态就放开执行锁，再按需查一次维护状态：那次只读查询挂着时「确认结果」可用，不显示“正在执行维护操作”。
+          let releaseHost = null;
+          heldHost = new Promise(resolve => { releaseHost = resolve; });
           await confirm('删除备份', '确认删除');
           sameJson(commands.map(c => [c[0], c[1], c.length]), [['delete', rowToken, 3]], '删除送出该行的票，文件命令不带 request_key');
           assert.equal(hostReads, hostReadsBeforeDelete + 1, '被拒后只查了维护状态');
+          assert(sb.document.body.textContent.includes('正在查询维护状态'), '文件命令被拒后的维护状态查询还挂着，由它自己的忙态提示');
+          assert(button('确认结果'), '文件命令被拒后维护状态查询挂着时执行锁已放开，「确认结果」可用');
+          assert(!sb.document.body.textContent.includes('正在执行维护操作'), '文件命令被拒后维护状态查询挂着时不再显示正在执行维护操作');
+          heldHost = null; releaseHost();
+          await sb.turns();
+          assert(!sb.document.body.textContent.includes('正在查询维护状态'), '维护状态查询落定后忙态提示撤下');
           assert.equal(listReads.length, 1, '被拒后没有重读清单');
           sb.click(button('确认结果'));
           await sb.turns();
@@ -10717,15 +13320,1280 @@ def test_s2_system_config_and_backup_rejection_survives_acknowledge_until_reread
           openRow();
           assert.equal(button('删除备份').attributes['data-reason'], '', '重读清单后恢复该行的删除资格');
           assert.equal(button('恢复备份').attributes['data-reason'], '');
-          // 结果未知：从无筛选维护记录核对，核对后该行的票没有被当成过期。
+          // 结果未知：按提交前定号的精确 job_ref 查询核对，核对后该行的票没有被当成过期。
           nextCommand = () => { throw Object.assign(new Error('无法连接本机服务'), { code: 'timeout', status: null, confirmedUncommitted: false }); };
           await confirm('删除备份', '确认删除');
           sameJson(commands.map(c => [c[0], c[1], c.length]), [['delete', rowToken, 3], ['create', createToken, 3], ['delete', rowToken, 3]]);
-          sameJson(listReads.at(-1), { ...emptyFilters, page: 1, page_size: 50, snapshot_ref: '' }, '结果未知时按无筛选维护记录核对');
+          assert.equal(jobLookups.length, 1, '结果未知时按精确 job_ref 查询核对');
+          assert.equal(jobLookups[0], commands[2][2].job_ref, '核对查询使用提交前生成的同一 job_ref');
+          assert.equal(button('已核对维护记录').disabled, true, 'not_recorded 绝不是已核对终态');
+          lookupPhase = 'terminal';
+          sb.click(button('再次核对结果'));
+          await sb.turns();
+          assert.equal(button('已核对维护记录').disabled, false, '查得真实终态后解锁确认');
           sb.click(button('已核对维护记录'));
           await sb.turns();
           assert.equal(button('删除备份').attributes['data-reason'], '', '结果未知不是明确拒绝，不锁该行');
           assert.equal(commands.length, 3, '核对过程不重放文件命令');
+          m.unmount();
+        }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_page_refresh_and_retry_unlock_sidebar_only_when_remembered_place_moves():
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        // 侧栏记忆只在用户真的挪动了记住的位置时解锁：读取失败后的重试按原范围、原页码纯重读，不解锁；
+        // 「刷新」回到第 1 页并收起选中，原先不在第 1 页或有选中时才算挪动位置、才解锁，已在第 1 页且没有选中时原地刷新保锁。
+        const unavailable = message => Object.assign(new Error(message), { status: 503, code: 'storage_failure', retryable: true });
+        const byLabel = (sb, label) => sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === label);
+        const act = async (sb, fn) => { sb.ctx.ReactDOM.flushSync(fn); await sb.turns(); };
+        const clickAndSettle = async (sb, el) => { sb.click(el); await sb.turns(); };
+
+        // 1. 批次页：「刷新批次列表」与列表读取失败后的「刷新」。
+        {
+          let unlocks = 0, failNext = false, table = null, pager = null;
+          const reads = [];
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'BatchAPI.js': {
+              listPage: async scope => {
+                reads.push({ page: scope.page, snapshot_ref: scope.snapshot_ref });
+                if (failNext) { failNext = false; throw unavailable('批次列表没有读出来。'); }
+                return { meta: { source: 'production', snapshot_ref: tok(reads.length % 10) }, warnings: [],
+                  data: { entities: [], page: { number: scope.page, size: 20, total: 30, pages: 2 },
+                    create_context: { write_token: tok('n'), capabilities: { 'batch.create': true }, blocked_reasons: [] } } };
+              },
+              detail: async () => { throw new Error('这个用例不读详情'); },
+            },
+            'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: props => { pager = props; return null; } }),
+            'ResourceForms.jsx': { SavedNotice: () => null, savedNotice: () => ({ message: '', issues: [] }) },
+            'WorkbenchPageContext.jsx': { useSnapshot() {}, usePageLocate: () => ({ consumeEntry() {}, unlockSidebar() { unlocks++; } }) },
+            'BatchTable.jsx': props => { table = props; return null; },
+            'BatchDetail.jsx': () => null, 'BatchForms.jsx': () => null, 'BatchOperationEditor.jsx': () => null,
+            'BatchMaterialEditor.jsx': () => null, 'BatchFiles.jsx': () => null, 'BatchWithdrawDialog.jsx': () => null,
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchGuards.js', 'shared/session/command-session.js', 'shared/session/query.js', 'BatchContract.js', 'BatchWorkspace.jsx']);
+          const { BatchWorkspace } = getMod('BatchWorkspace.jsx');
+          const m = sb.mount(R.createElement(BatchWorkspace, { initialContext: {}, onNav: null }));
+          await sb.turns();
+          assert.equal(reads.length, 1);
+          await clickAndSettle(sb, byLabel(sb, '刷新批次列表'));
+          assert.equal(reads.length, 2, '第 1 页刷新照常重读');
+          assert.equal(unlocks, 0, '已在第 1 页时刷新不挪动记住的位置，保锁');
+          await act(sb, () => pager.onPage(2));
+          assert.equal(unlocks, 1, '翻页解锁');
+          await clickAndSettle(sb, byLabel(sb, '刷新批次列表'));
+          sameJson(reads.at(-1), { page: 1 }, '刷新回到第 1 页、换新读快照');
+          assert.equal(unlocks, 2, '不在第 1 页时刷新挪回第 1 页，解锁');
+          failNext = true;
+          await act(sb, () => pager.onPage(2));
+          assert.equal(unlocks, 3);
+          assert.equal(table.error.code, 'storage_failure', '第 2 页读取失败，表格显示错误');
+          await act(sb, () => table.onRetry());
+          sameJson(reads.at(-1), { page: 2 }, '重试按原页码重读，丢掉旧读快照');
+          assert.equal(table.error, null, '重读成功后错误撤下');
+          assert.equal(unlocks, 3, '读取失败后的重试不是用户改位置，不解锁');
+          m.unmount();
+        }
+
+        // 2. 零件工艺列表：「刷新工艺列表」与列表读取失败后的「刷新」；当前页零件的 ref 集合复用后，勾选提示、表头取消全选与快照发布照旧。
+        {
+          let unlocks = 0, failNext = false, pager = null;
+          const reads = [], snapshots = [];
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const part = page => ({ ref: ref(800 + page), business_code: 'P-' + page, label: '零件 ' + page, issues: [],
+            relationships: { operation_count: 1, pending_counts: {} }, workflow: { stage: 'route', route: { state: 'missing' }, source: { state: 'locked' }, hours: { state: 'locked' } } });
+          sb.ctx.__wbStubs = {
+            'ProcessAPI.js': {
+              listPage: async (kind, scope) => {
+                reads.push({ page: scope.page, snapshot_ref: scope.snapshot_ref });
+                if (failNext) { failNext = false; throw unavailable('零件工艺没有读出来。'); }
+                return { meta: { source: 'production', snapshot_ref: tok(reads.length % 10) }, warnings: [],
+                  data: { entities: [part(scope.page)], page: { number: scope.page, size: 20, total: 30, pages: 2 }, metrics: { counts: { total: 30, route: 0, source: 0, hours: 0, ready: 0 } },
+                    create_context: { write_token: tok('n'), capabilities: {}, blocked_reasons: [] } } };
+              },
+            },
+            'ResourceControls.jsx': Object.assign(controlsStub(R), { EmptyState: ({ title, action }) => R.createElement('div', { 'data-empty': title || '' }, title, action) }),
+            'ResourceTables.jsx': { Pager: props => { pager = props; return null; } },
+            'ResourceTableHeader.jsx': () => null,
+            'ResourceForms.jsx': { SavedNotice: () => null },
+            'WorkbenchPageContext.jsx': { useSnapshot(value, enabled) { if (enabled) snapshots.push(value); }, usePageLocate: () => ({ unlockSidebar() { unlocks++; } }) },
+            'ProcessControls.jsx': () => null, 'ProcessFileActions.jsx': () => null, 'ProcessCollectionActions.jsx': () => null,
+            'ProcessOpTypeMatchDialog.jsx': () => null, 'ProcessSupplierReassignDialog.jsx': () => null, 'ProcessDetail.jsx': () => null,
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js', 'ProcessContract.js', 'ProcessReadView.js', 'ProcessWorkspace.jsx']);
+          const { ProcessWorkspace } = getMod('ProcessWorkspace.jsx');
+          const m = sb.mount(R.createElement(ProcessWorkspace, { onCommitted() {} }));
+          await sb.turns();
+          assert.equal(reads.length, 1);
+          await clickAndSettle(sb, byLabel(sb, '刷新工艺列表'));
+          assert.equal(reads.length, 2, '第 1 页刷新照常重读');
+          assert.equal(unlocks, 0, '已在第 1 页时刷新不挪动记住的位置，保锁');
+          await act(sb, () => pager.onPage(2));
+          assert.equal(unlocks, 1, '翻页解锁');
+          await clickAndSettle(sb, byLabel(sb, '刷新工艺列表'));
+          sameJson(reads.at(-1), { page: 1 }, '刷新回到第 1 页、换新读快照');
+          assert.equal(unlocks, 2, '不在第 1 页时刷新挪回第 1 页，解锁');
+          failNext = true;
+          await act(sb, () => pager.onPage(2));
+          assert.equal(unlocks, 3);
+          const retry = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新');
+          assert(retry, '第 2 页读取失败，表格给出重试入口');
+          await clickAndSettle(sb, retry);
+          sameJson(reads.at(-1), { page: 2 }, '重试按原页码重读，丢掉旧读快照');
+          assert(!sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新'), '重读成功后错误撤下');
+          assert.equal(unlocks, 3, '读取失败后的重试不是用户改位置，不解锁');
+          const checkbox = label => sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === label);
+          const selection = () => sb.document.find(n => n.tagName === 'B' && n.attributes['data-process-selection-count'] !== undefined).parentNode.textContent;
+          sb.change(checkbox('选择 P-2'), '', true);
+          await sb.turns();
+          assert.equal(selection(), '已选 1 项', '勾的是当前页的零件，不提示非当前页');
+          await act(sb, () => pager.onPage(1));
+          assert.equal(selection(), '已选 1 项 · 含非当前页记录', '翻到别的页，提示勾选里含非当前页记录');
+          sb.change(checkbox('全选当前页'), '', true);
+          await sb.turns();
+          assert.equal(selection(), '已选 2 项 · 含非当前页记录');
+          sb.change(checkbox('全选当前页'), '', false);
+          await sb.turns();
+          assert.equal(selection(), '已选 1 项 · 含非当前页记录', '表头取消全选只去掉当前页的零件，别页的勾选留着');
+          await clickAndSettle(sb, sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '查看 P-1'));
+          assert.equal(snapshots.at(-1).read_view.entity_ref, ref(801), '打开的零件在当前页里，浏览位置带着它发布');
+          m.unmount();
+        }
+
+        // 3. 系统维护记录：「刷新清单」。
+        {
+          let unlocks = 0, pager = null;
+          const reads = [];
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const logRow = { key: 'k'.repeat(16), type: 'runtime', status: 'recorded', level: 'INFO', file: 'aps.log', time: '2026-10-12T08:00:00',
+            summary: '启动完成', body: '', content_truncated: false };
+          sb.ctx.__wbStubs = {
+            'SystemMaintenanceAPI.js': {
+              blocked: () => '',
+              read: async (kind, q) => {
+                reads.push({ page: q.page, snapshot_ref: q.snapshot_ref });
+                return { meta: { snapshot_ref: tok('m'), as_of: '2026-10-12T08:00:00' }, data: { rows: [logRow], sources: [], page: { number: q.page, size: 10, total: 15, pages: 2 } } };
+              },
+            },
+            'SystemMaintenanceControls.jsx': { Button: controlsStub(R).Button, ErrorBox: controlsStub(R).ErrorBox, Confirm: () => null },
+            'SystemRestoreStatus.js': { labels: {} },
+            'shared/ui/icons.jsx': { SMIcon: () => null },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: props => { pager = props; return null; } }),
+            'WorkbenchPageContext.jsx': { usePageLocate: () => ({ unlockSidebar() { unlocks++; } }) },
+            'WorkbenchFormat.js': { dateTime: String, number: String },
+            'WorkbenchTerms.js': { data_as_of: String },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/query.js', 'shared/session/paged-read.js', 'SystemMaintenanceRecords.jsx']);
+          const { SystemMaintenanceRecords } = getMod('SystemMaintenanceRecords.jsx');
+          const m = sb.mount(R.createElement(SystemMaintenanceRecords, {
+            kind: 'logs', pageSize: 10, onPageSize() {}, revision: 0, active: true, onReadContext() {}, onNavigate() {},
+            initialContext: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null },
+            command: { locked: false, unconfirmedFile: null, ledger: getMod('shared/session/write-basis.js').createBasisLedger(), clearOutcome() {}, verifyUnconfirmedFile() {}, execute() {} },
+          }));
+          await sb.turns();
+          const detailOpen = () => Boolean(sb.document.find(n => n.attributes && n.attributes['aria-label'] === '日志详情'));
+          assert.equal(reads.length, 1);
+          await clickAndSettle(sb, byLabel(sb, '刷新清单'));
+          assert.equal(reads.length, 2, '第 1 页刷新照常重读');
+          assert.equal(unlocks, 0, '已在第 1 页且没有选中记录时刷新不挪动记住的位置，保锁');
+          await clickAndSettle(sb, sb.document.find(n => n.tagName === 'TR' && n.textContent.includes('启动完成')));
+          assert(detailOpen(), '选中一条记录打开详情');
+          assert.equal(unlocks, 1, '选中记录解锁');
+          await clickAndSettle(sb, byLabel(sb, '刷新清单'));
+          assert(!detailOpen(), '刷新收起选中的记录');
+          assert.equal(unlocks, 2, '有选中记录时刷新收起它，解锁');
+          await act(sb, () => pager.onPage(2));
+          assert.equal(unlocks, 3, '翻页解锁');
+          await clickAndSettle(sb, byLabel(sb, '刷新清单'));
+          sameJson(reads.at(-1), { page: 1, snapshot_ref: '' }, '刷新回到第 1 页、换新读快照');
+          assert.equal(unlocks, 4, '不在第 1 页时刷新挪回第 1 页，解锁');
+          await clickAndSettle(sb, byLabel(sb, '刷新清单'));
+          assert.equal(unlocks, 4, '回到第 1 页后再刷新，保锁');
+          m.unmount();
+        }
+
+        // 4. 资料总览：「刷新资料」与读取失败后的「刷新基础资料」（同一个刷新）。
+        {
+          let unlocks = 0, failList = false, table = null, pager = null, detail = null;
+          const reads = [];
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const rowRef = ref(9991);
+          const row = { key: 'part:' + rowRef, ref: rowRef, domain: 'part', business_code: 'P-01', label: '主轴', status: 'attention', filled_fields: 2, checked_fields: 3,
+            relation_count: 1, issue_count: 1, summary: '零件无有效模板工序', target: { view: 'process', context: { source: 'production', kind: 'part', entity_ref: rowRef } } };
+          const overview = { stats: { entities: 1, issues: 1, affected: 1, relations: 1 }, domains: Array.from({ length: 8 }, () => ({ count: 0, attention: 0, unknown: 0 })) };
+          sb.ctx.__wbStubs = {
+            'ResourceControls.jsx': Object.assign(controlsStub(R), { MetricValue: ({ children }) => R.createElement('span', null, children) }),
+            'MasterOverviewTable.jsx': {
+              Table: props => { table = props; return R.createElement('div', { 'data-mo-rows': props.data.rows.length }); },
+              Tabs: () => null,
+              Pager: props => { pager = props; return null; },
+            },
+            'MasterOverviewDetail.jsx': props => { detail = props; return null; },
+            'MasterOverviewAPI.js': {
+              list: async (scope, page) => {
+                reads.push({ page });
+                if (failList) { failList = false; throw unavailable('资料总览没有读出来。'); }
+                return { meta: { snapshot_ref: tok('m'), as_of: '2026-10-10T08:00:00' },
+                  data: { rows: [row], overview, selected_detail: null, default_op_type_category: 'internal', page: { number: page, size: 20, total: 21, pages: 2 }, scope } };
+              },
+              detail: async (scope, selected, section, page) => ({ data: { entity: { domain: selected.domain, ref: selected.entity_ref }, scope, section, rows: [],
+                counts: { issues: 0, relations: 0, fields: 0 }, page: { number: page, size: 10, total: 0, pages: 1 } } }),
+              locate: async () => { throw new Error('这个用例不定位'); },
+              export: async () => ({}),
+            },
+            'shared/network/transport.js': { saveBlob() {} },
+            'WorkbenchPageContext.jsx': { useSnapshot() {}, usePageLocate: () => ({ unlockSidebar() { unlocks++; } }) },
+            'WorkbenchTerms.js': { data_as_of: s => s, download_started: s => s },
+            'WorkbenchFormat.js': { dateTime: s => s },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/query.js', 'MasterOverviewContract.js', 'MasterOverviewWorkspace.jsx']);
+          const { MasterOverviewWorkspace } = getMod('MasterOverviewWorkspace.jsx');
+          const m = sb.mount(R.createElement(MasterOverviewWorkspace, { onNavigate() {}, initialContext: {} }));
+          await sb.turns();
+          const refresh = () => clickAndSettle(sb, byLabel(sb, '刷新资料'));
+          assert.equal(reads.length, 1);
+          await refresh();
+          assert.equal(reads.length, 2, '第 1 页刷新照常重读');
+          assert.equal(unlocks, 0, '已在第 1 页且没有打开详情时刷新不挪动记住的位置，保锁');
+          await act(sb, () => table.onSelect(row, null));
+          assert.equal(detail.selected.entity_ref, rowRef, '选中资料打开详情');
+          assert.equal(unlocks, 1, '选中资料解锁');
+          await refresh();
+          assert.equal(detail.selected, null, '刷新收起详情');
+          assert.equal(unlocks, 2, '详情开着时刷新收起它，解锁');
+          await act(sb, () => table.onSelect(row, null));
+          await act(sb, () => detail.onSection('relations'));
+          await act(sb, () => detail.onPage(2));
+          assert.equal([detail.section, detail.page].join('|'), 'relations|2', '详情停在相关项第 2 页');
+          await act(sb, () => detail.onBack());
+          assert.equal(unlocks, 6);
+          assert.equal([detail.selected, detail.section, detail.page].join('|'), '|issues|1', '关掉详情把详情页签与页码复位到待维护项第 1 页');
+          await refresh();
+          assert.equal(unlocks, 6, '关掉详情后在第 1 页刷新：没有选中资料，页签与页码已复位，保锁');
+          await act(sb, () => pager.onPage(2));
+          assert.equal(unlocks, 7, '翻页解锁');
+          await refresh();
+          sameJson(reads.at(-1), { page: 1 }, '刷新回到第 1 页');
+          assert.equal(unlocks, 8, '不在第 1 页时刷新挪回第 1 页，解锁');
+          failList = true;
+          await refresh();
+          assert.equal(table.error.code, 'storage_failure', '第 1 页读取失败，清单显示错误');
+          assert.equal(unlocks, 8, '已在第 1 页且没有打开详情时刷新保锁');
+          await act(sb, () => table.onRetry());
+          sameJson(reads.at(-1), { page: 1 });
+          assert.equal(table.error, null, '重读成功后错误撤下');
+          assert.equal(unlocks, 8, '第 1 页读取失败后的重试不挪动记住的位置，不解锁');
+          m.unmount();
+        }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_shard_a_route_raw_import_orthogonality_receipts_and_drawer_observer():
+    """锁定分片 A 三组前端契约：ProcessRouteEntry 紧凑原文保真、共享导入正交状态与统一回执、WorkbenchDetailPanel 容器状态观测。"""
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        // 1. ProcessRouteEntry: 未编辑路线内容（含切换文本/逐行模式）时提交已存紧凑 route_raw；明确编辑后提交新文本。
+        {
+          const pRef = ref(9901), previewBodies = [];
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const partRead = {
+            meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+            data: {
+              ref: pRef, business_code: 'P-COMPACT', label: '轴',
+              fields: { route_raw: '104面铣200钳工', route_parsed: 'yes', remark: '' },
+              operations: [
+                { ref: ref(9902), sequence: 104, label: '面铣', status: 'active' },
+                { ref: ref(9903), sequence: 200, label: '钳工', status: 'active' },
+              ],
+              external_groups: [], issues: [], relationships: { batch_count: 0, operation_count: 2 },
+              write_context: { write_token: tok('w'), capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
+            },
+          };
+          sb.ctx.__wbStubs = {
+            'ProcessAPI.js': {
+              routePreview: async (_ref, body) => {
+                previewBodies.push(body);
+                return {
+                  meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+                  data: {
+                    can_confirm_route: true, normalized_input: body.route_raw,
+                    counts: { operations: 2, recognized: 2, unknown: 0 }, diagnostics: [],
+                    baseline: { operation_count: 2, external_group_count: 0, has_published_template: true },
+                    changes: { added: [], removed: [], retained: [104, 200], text_corrected: [], same_sequence_changed: [] },
+                    operations: [
+                      { sequence: 104, op_type_name: '面铣', op_type_ref: ref(9910), source_suggestion: 'internal', supplier_label: null, external_days: null, basis: '', issues: [], pending: null },
+                      { sequence: 200, op_type_name: '钳工', op_type_ref: ref(9911), source_suggestion: 'internal', supplier_label: null, external_days: null, basis: '', issues: [], pending: null },
+                    ],
+                    affected_groups: [],
+                    write_context: { write_token: tok('t'), capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
+                  },
+                };
+              },
+            },
+            'resource-api.js': { forNamespace: () => ({ list: async () => ({ data: { entities: [], page: { total: 0 } } }) }) },
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceForms.jsx': { Feedback: () => null },
+            'WorkbenchGuards.js': { confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String, dateTime: String },
+            'WorkbenchTerms.js': { refresh_latest: '刷新最新资料', operation_sources: { internal: '自制', external: '外协' } },
+            'ProcessStageEditor.jsx': {
+              usePage: rows => ({ rows, page: { number: 1, size: 50, total: rows.length, pages: 1 }, setNumber() {} }),
+              Pager: () => null, Groups: () => null, Review: () => null, Pending: () => null,
+              advancedDetail: () => false,
+            },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/preview-session.js', 'ProcessContract.js', 'ProcessRouteDraft.js', 'ProcessRouteEntry.jsx']);
+          const { ProcessRouteEntry } = getMod('ProcessRouteEntry.jsx');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const cmd = commandStub({ phase: 'idle', busy: false, unconfirmed: false, isUnconfirmed: () => false, runRefresh: fn => fn(), reset: () => true, clearRejection() {}, submit: async () => {} });
+          const Host = () => R.createElement(ProcessRouteEntry, {
+            basis: useWriteBasis(cmd.ledger, partRead), command: cmd, guardOwner: 'r-compact',
+            onClose() {}, onDirty() {}, onReloadPart: async () => null, reloadingPart: false,
+            settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, active: true, disabled: false, subjectRetired: false,
+          });
+          const m = sb.mount(R.createElement(Host));
+          assert.equal(sb.document.find(n => n.tagName === 'TEXTAREA').value, '104: 面铣；200: 钳工');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检路线'));
+          await sb.turns(3);
+          assert.equal(previewBodies[0].route_raw, '104面铣200钳工', '未编辑时预检提交已存紧凑 route_raw');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '逐行表格'));
+          await sb.turns(3);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '整条录入'));
+          await sb.turns(3);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检路线'));
+          await sb.turns(3);
+          assert.equal(previewBodies.at(-1).route_raw, '104面铣200钳工', '模式切换投影不视为编辑，继续保真已存原文');
+          sb.change(sb.document.find(n => n.tagName === 'TEXTAREA'), '104: 面铣\n200: 钳工');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检路线'));
+          await sb.turns(3);
+          assert.equal(previewBodies.at(-1).route_raw, '104: 面铣\n200: 钳工', '用户明确编辑后提交新文本');
+          // 编辑后再撤回为基线文本：无黏性 routeEdited，实时净差异归零后仍提交存量紧凑 route_raw
+          sb.change(sb.document.find(n => n.tagName === 'TEXTAREA'), '104: 面铣；200: 钳工');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检路线'));
+          await sb.turns(3);
+          assert.equal(previewBodies.at(-1).route_raw, '104面铣200钳工', '编辑后撤回原值，实时净差异归零仍保真存量紧凑 route_raw');
+          m.unmount();
+        }
+
+        // 2. useImportFlow 单所有者一次结算 + 无消费导出清创 + BatchFiles 唯一预检按钮与回执窗保留 + ProcessFileActions / Calendar import。
+        {
+          let keySeq = 0;
+          const closedRoute = [], committedRoute = [], closedBatch = [], committedBatch = [], closedCal = [], committedCal = [];
+          const expiresAt = new Date(Date.now() + 600000).toISOString();
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.FormData = class { constructor() { this.fields = new Map(); } append(k, v) { this.fields.set(k, v); } get(k) { return this.fields.get(k); } };
+          const xlsx = name => ({ name, size: 32, slice: () => ({ arrayBuffer: async () => new Uint8Array([80, 75, 3, 4]).buffer }) });
+          const badTxt = { name: 'notes.txt', size: 12 };
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0'), types: { csv: 'text/csv', xlsx: 'application/xlsx' }, saveBlob() {} },
+            'ProcessAPI.js': {
+              filePreview: async () => ({
+                warnings: [],
+                data: {
+                  kind: 'route', preview_ref: tok('p'), expires_at: expiresAt, can_confirm: true, instructions: '核对后确认。',
+                  rows: [{ row: 2, business_code: 'P-1', errors: [] }],
+                  summary: { new: 1, update: 0, unchanged: 0, delete: 0, rejected: 0 },
+                  affected_groups: [{ ref: ref(9920) }],
+                  write_context: { write_token: tok('p'), capabilities: { 'process_route_import.confirm': true }, blocked_reasons: [] },
+                },
+              }),
+              command: async () => ({
+                ok: true, result: 'committed', receipt_ref: tok('r'),
+                warnings: [{ code: 'info', message: '已保留原外协设置。' }],
+                data: { kind: 'route', rows: [], summary: { new: 1, update: 2, unchanged: 0 }, affected_refs: [] },
+              }),
+            },
+            'BatchAPI.js': {
+              importPreview: async () => ({
+                warnings: [],
+                data: {
+                  preview_ref: tok('b'), expires_at: expiresAt, can_confirm: true, count: 2,
+                  rows: [], deleted: [], warnings: [],
+                  write_context: { write_token: tok('b'), capabilities: { 'batch.import_confirm': true }, blocked_reasons: [] },
+                },
+              }),
+              command: async () => ({
+                ok: true, result: 'committed', receipt_ref: tok('c'),
+                warnings: [{ code: 'operations_not_generated', message: '部分新批次工艺未齐，未自动生成工序。' }],
+                data: { items: [{ result: 'committed' }, { result: 'unchanged' }], count: 2, deleted_count: 1, deleted_refs: [], mode: 'replace' },
+              }),
+            },
+            'resource-api.js': {
+              forNamespace: () => ({
+                preview: async () => ({
+                  warnings: [],
+                  data: {
+                    preview_ref: tok('k'), expires_at: expiresAt, can_confirm: true,
+                    rows: [{ row: 2, errors: [], requires_confirmation: false }],
+                    summary: { new: 2, update: 1, unchanged: 0, rejected: 0 },
+                    write_context: { write_token: tok('k'), capabilities: { 'work_calendar.import': true }, blocked_reasons: [] },
+                  },
+                }),
+                command: async () => ({
+                  ok: true, result: 'committed', receipt_ref: tok('d'),
+                  warnings: [{ code: 'cal_warn', message: '含假期排班。' }],
+                  data: { rows: [], summary: { new: 2, update: 1, unchanged: 0 } },
+                }),
+              }),
+            },
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceForms.jsx': { Feedback: () => null },
+            'ProcessFilePreview.jsx': {
+              ProcessFilePreview: ({ groups, onGroups }) => R.createElement('button', { type: 'button', 'data-toggle-group': '1', onClick: () => onGroups(groups.length ? [] : [ref(9920)]) }, '解组:' + groups.length),
+              ProcessFileReceipt: () => null,
+            },
+            'ResourceMaterialPreview.jsx': () => null,
+            'BatchControls.jsx': { display: String, rawDateEntry: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'g-orth', confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String, dateTime: String },
+            'WorkbenchTerms.js': { download_started: String, batch_priorities: {}, ready_statuses: {}, batch_statuses: {}, due_date: String, plan_memberships: {} },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null, errorText: e => e.message },
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'resource-contract.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/query.js',
+            'shared/session/preview-session.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx',
+            'ProcessActionContract.js', 'ProcessFileContract.js', 'ResourceMaterialContract.js', 'CalendarFileContract.js',
+            'ProcessFileActions.jsx', 'BatchContract.js', 'BatchFiles.jsx', 'ResourceMaterialActions.jsx',
+          ]);
+          const shellMod = getMod('shared/ui/ImportDialogShell.jsx');
+          const flowMod = getMod('shared/session/useImportFlow.js');
+          assert.equal(shellMod.ImportDialogShell, undefined, 'ImportDialogShell 无生产消费的聚合导出已移除');
+          assert.equal(flowMod.SINGLE_FILE_MESSAGE, undefined, 'useImportFlow 停止导出无消费的 SINGLE_FILE_MESSAGE');
+          assert.equal(flowMod.detectUploadFormat, undefined, 'useImportFlow 停止导出无消费的 detectUploadFormat');
+          assert.equal(flowMod.checkSingleFile, undefined, 'useImportFlow 停止导出无消费的 checkSingleFile');
+          const { ProcessFileActions } = getMod('ProcessFileActions.jsx');
+          const { BatchFiles } = getMod('BatchFiles.jsx');
+          const { ResourceFileActionFlow } = getMod('ResourceMaterialActions.jsx');
+          const CalendarFile = getMod('CalendarFileContract.js').default;
+          const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+
+          // 2a. ProcessFileActions 正交验证 + 单所有者只触发一次 onCommitted（不暗自追加 onClose）
+          const mP = sb.mount(R.createElement(ProcessFileActions, {
+            kind: 'route', mode: 'import', request: { refs: [], scope: {}, snapshot_ref: tok('s'), page_size: 20 }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
+            onClose: done => closedRoute.push(done), onCommitted: receipt => committedRoute.push(receipt),
+          }));
+          const pickInto = files => {
+            const input = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+            sb.ctx.ReactDOM.flushSync(() => sb.handlers(input).onChange({ target: { files, value: '' }, currentTarget: input }));
+          };
+          pickInto([xlsx('route.xlsx')]);
+          sb.click(btn('开始预检'));
+          await sb.turns(3);
+          sb.click(sb.document.find(n => n.attributes['data-toggle-group'] === '1'));
+          assert(sb.document.body.textContent.includes('解组:1'));
+          sb.click(btn('CSV (.csv)'));
+          assert(sb.document.body.textContent.includes('解组:1') && Boolean(btn('确认导入')), '切换模板格式保留预检与解组勾选');
+          pickInto([xlsx('a.xlsx'), xlsx('b.xlsx')]);
+          assert(sb.document.body.textContent.includes('一次只能上传一个文件。') && sb.document.body.textContent.includes('解组:1') && Boolean(btn('确认导入')));
+          pickInto([badTxt]);
+          assert(sb.document.body.textContent.includes('请选择 CSV 或 XLSX 文件。') && sb.document.body.textContent.includes('解组:1') && Boolean(btn('确认导入')));
+          sb.click(btn('确认导入'));
+          await sb.turns(3);
+          assert.equal(committedRoute.length, 1, 'useImportFlow 对同一回执只触发唯一一次 onCommitted');
+          assert.equal(closedRoute.length, 0, 'useImportFlow 不再在 onCommitted 后暗自追加 onClose');
+          assert.equal(committedRoute[0].data.summary.new, 1);
+          assert.equal(committedRoute[0].data.summary.update, 2);
+          mP.unmount();
+
+          // 2b. BatchFiles 首次选文件唯一预检按钮 + 确认后只发一次 onCommitted、保留回执窗展示汇总
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useSnapshotTicket } = getMod('shared/session/query.js');
+          const batchScope = {};
+          const BatchHost = () => {
+            const command = useCommand(sb.ctx.__wbStubs['BatchAPI.js']);
+            const ticket = useSnapshotTicket(tok('s'), async () => tok('s'));
+            return R.createElement(BatchFiles, { mode: 'import', scope: batchScope, selected: [], ticket, command,
+              onClose: done => closedBatch.push(done), onCommitted: receipt => committedBatch.push(receipt) });
+          };
+          const mB = sb.mount(R.createElement(BatchHost));
+          pickInto([xlsx('batches.xlsx')]);
+          await sb.turns(2);
+          assert(Boolean(btn('开始预检')) && !btn('重新预检'), 'BatchFiles 首次选文件仅显示唯一「开始预检」按钮，无重复「重新预检」');
+          sb.click(btn('开始预检'));
+          await sb.turns(3);
+          assert(Boolean(btn('重新预检')) && Boolean(btn('确认导入')), '已有预检时提供「重新预检」与「确认导入」');
+          pickInto([badTxt]);
+          assert(sb.document.body.textContent.includes('请选择 .xlsx 格式的 Excel 文件。') && Boolean(btn('确认导入')), 'BatchFiles 误选非法后缀保留原预检');
+          sb.click(btn('确认导入'));
+          await sb.turns(3);
+          assert.equal(committedBatch.length, 1, 'BatchFiles 确收只触发唯一一次 onCommitted');
+          assert.equal(closedBatch.length, 0, 'BatchFiles 回执窗保持打开，不自动触发 onClose');
+          assert(sb.document.body.textContent.includes('写入 1 个批次') && sb.document.body.textContent.includes('清除 1 个批次') && sb.document.body.textContent.includes('不变 1 个批次'));
+          sb.click(btn('关闭'));
+          await sb.turns(2);
+          assert.equal(closedBatch.length, 1, '手动点击关闭走 requestClose 一次收口');
+          mB.unmount();
+
+          // 2c. ResourceFileActionFlow (Calendar import) -> 单所有者只发一次 onCommitted（不暗自追加 onClose）
+          const mC = sb.mount(R.createElement(ResourceFileActionFlow, {
+            mode: 'import', request: { refs: [], scope: {} }, contract: CalendarFile.create('work_calendar'), settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
+            onClose: done => closedCal.push(done), onCommitted: receipt => committedCal.push(receipt),
+          }));
+          pickInto([xlsx('cal.xlsx')]);
+          sb.click(btn('开始预检'));
+          await sb.turns(3);
+          sb.click(btn('确认导入'));
+          await sb.turns(3);
+          assert.equal(committedCal.length, 1, 'ResourceFileActionFlow 确收只触发唯一一次 onCommitted');
+          assert.equal(closedCal.length, 0, 'ResourceFileActionFlow 不再暗自追加 onClose');
+          assert.equal(committedCal[0].data.summary.new, 2);
+          assert.equal(committedCal[0].data.summary.update, 1);
+          mC.unmount();
+        }
+
+        // 3. WorkbenchDetailPanel 接共享并排预算（shared/ui/detail-stack.js）：容器内容宽 < --wb-main-min + --wb-detail-w + 实际 column-gap 时堆叠，
+        //    从容器计算样式读；同一次挂载提交里的滚入判断已是实测堆叠；ResizeObserver 维护 data-detail-stacked，卸载清理。
+        {
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = { 'ResourceControls.jsx': controlsStub(R) };
+          // 沙盒没有样式表：按 00-tokens.css 与 .wb-detail-layout 给出并排预算 token、两栏间距与（为 0 的）边框内边距的计算值。
+          const tokens = { '--wb-main-min': '720px', '--wb-detail-w': '320px' };
+          let box = { columnGap: '16px', borderLeftWidth: '0px', borderRightWidth: '0px', paddingLeft: '0px', paddingRight: '0px' };
+          sb.ctx.getComputedStyle = () => ({ getPropertyValue: name => tokens[name], ...box });
+          const getMod = sb.load(['WorkbenchDetailPanel.jsx']);
+          const { WorkbenchDetailPanel } = getMod('WorkbenchDetailPanel.jsx');
+          const layout = sb.document.body.appendChild(sb.document.createElement('div'));
+          layout.className = 'wb-detail-layout';
+          layout._rect = { top: 0, left: 0, bottom: 500, right: 1055, width: 1055, height: 500 };
+          const proto = Object.getPrototypeOf(layout), scrollIntoView = proto.scrollIntoView, scrolled = [];
+          proto.scrollIntoView = function () { scrolled.push(this); };
+          const root18 = sb.ctx.ReactDOM.createRoot(layout);
+          sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(WorkbenchDetailPanel, { title: '详情', detailKey: 'k1', onClose() {} }, '内容')));
+          proto.scrollIntoView = scrollIntoView;
+          assert.equal(layout.getAttribute('data-detail-stacked'), 'true', '容器宽 1055px < 并排预算 1056px（720 + 320 + 16），初测为堆叠');
+          assert.equal(scrolled.length, 1, '标题已在视口内，仍按同一次挂载提交里的实测堆叠把抽屉滚到顶部');
+          assert.equal(sb.ctx.__resizeObservers.length, 1);
+          layout._rect = { top: 0, left: 0, bottom: 500, right: 1056, width: 1056, height: 500 };
+          sb.ctx.__resizeObservers[0].trigger();
+          assert.equal(layout.getAttribute('data-detail-stacked'), 'false', '容器宽到 1056px 后 ResizeObserver 切回并排');
+          sb.ctx.ReactDOM.flushSync(() => root18.unmount());
+          assert.equal(layout.getAttribute('data-detail-stacked'), null, '卸载后清理 data-detail-stacked');
+          assert.equal(sb.ctx.__resizeObservers[0]._disconnected, true, '卸载后断开 ResizeObserver');
+          // 内容宽扣除容器自身的边框与内边距（甘特展开浮层带边框与内边距）：外框 1061px、左右边框各 1px、内边距各 12px，
+          //   内容 1035px < 720 + 320 + 12 = 1052 → 堆叠；按外框宽算会误判为并排。
+          box = { columnGap: '12px', borderLeftWidth: '1px', borderRightWidth: '1px', paddingLeft: '12px', paddingRight: '12px' };
+          layout._rect = { top: 0, left: 0, bottom: 500, right: 1061, width: 1061, height: 500 };
+          const framed = sb.ctx.ReactDOM.createRoot(layout);
+          sb.ctx.ReactDOM.flushSync(() => framed.render(R.createElement(WorkbenchDetailPanel, { title: '详情', detailKey: 'k2', onClose() {} }, '内容')));
+          assert.equal(layout.getAttribute('data-detail-stacked'), 'true', '外框 1061px 扣除边框与内边距后内容 1035px < 1052px，堆叠');
+          sb.ctx.ReactDOM.flushSync(() => framed.unmount());
+          // 两栏间距取容器实际的 column-gap（报表结果区写 0）：容器 1049px ≥ 720 + 320 + 0 = 1040 → 并排；按固定 16px 间距算会误判为堆叠。
+          box = { columnGap: '0px', borderLeftWidth: '0px', borderRightWidth: '0px', paddingLeft: '0px', paddingRight: '0px' };
+          layout._rect = { top: 0, left: 0, bottom: 500, right: 1049, width: 1049, height: 500 };
+          const gapless = sb.ctx.ReactDOM.createRoot(layout);
+          sb.ctx.ReactDOM.flushSync(() => gapless.render(R.createElement(WorkbenchDetailPanel, { title: '详情', detailKey: 'k3', onClose() {} }, '内容')));
+          assert.equal(layout.getAttribute('data-detail-stacked'), 'false', '间距为 0 时 1049px ≥ 1040px，并排');
+          sb.ctx.ReactDOM.flushSync(() => gapless.unmount());
+        }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_r3_a3_a5_a6_route_fidelity_resource_single_refresh_and_detail_route_notice():
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        // 1. A3：工艺原文草稿跨表格视图切换与非路线远端刷新 100% 保真；表格实际修改后才走 rows 模式。
+        {
+          const partRef = ref(9951);
+          const previewBodies = [];
+          const mkPart = (snap, remark = '') => ({
+            meta: { source: 'production', snapshot_ref: snap },
+            warnings: [],
+            data: {
+              ref: partRef, business_code: 'P-A3', label: 'A3保真件',
+              fields: { route_raw: '104面铣200钳工', route_parsed: 'yes', remark },
+              operations: [
+                { ref: ref(9952), sequence: 104, label: '面铣', status: 'active' },
+                { ref: ref(9953), sequence: 200, label: '钳工', status: 'active' },
+              ],
+              external_groups: [],
+              workflow: { stage: 'route', ready: false, route: { state: 'confirmed', confirmed_at: '2026-10-01T08:00:00Z' }, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null } },
+            },
+          });
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'ProcessAPI.js': {
+              routePreview: async (_ref, body) => {
+                previewBodies.push(JSON.parse(JSON.stringify(body)));
+                const ops = body.mode === 'rows'
+                  ? body.rows.map(r => ({ sequence: r.seq, op_type_name: r.op_type_name, op_type_ref: ref(9954), source_suggestion: 'internal', supplier_label: null, external_days: null, basis: '测试', issues: [], pending: null }))
+                  : [
+                      { sequence: 104, op_type_name: '面铣', op_type_ref: ref(9954), source_suggestion: 'internal', supplier_label: null, external_days: null, basis: '测试', issues: [], pending: null },
+                      { sequence: 200, op_type_name: '钳工', op_type_ref: ref(9955), source_suggestion: 'internal', supplier_label: null, external_days: null, basis: '测试', issues: [], pending: null },
+                    ];
+                return {
+                  warnings: [],
+                  data: {
+                    can_confirm_route: true, counts: { operations: ops.length, recognized: ops.length, unknown: 0 }, diagnostics: [],
+                    normalized_input: '104: 面铣；200: 钳工',
+                    baseline: { operation_count: 2, external_group_count: 0, has_published_template: true },
+                    changes: { added: [], removed: [], retained: [104, 200], text_corrected: [], same_sequence_changed: [] },
+                    operations: ops, affected_groups: [],
+                    write_context: { write_token: tok('w'), capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
+                  },
+                };
+              },
+            },
+            'resource-api.js': { forNamespace: () => ({ list: async () => ({ data: { entities: [], page: { total: 0 } } }) }) },
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceForms.jsx': { Feedback: () => null },
+            'WorkbenchGuards.js': { confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String, dateTime: String },
+            'WorkbenchTerms.js': { refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', operation_sources: { internal: '自制', external: '外协' } },
+            'ProcessStageEditor.jsx': {
+              usePage: rows => ({ rows, page: { number: 1, size: 50, total: rows.length, pages: 1 }, setNumber() {} }),
+              Pager: () => null, Groups: () => null, Pending: () => null,
+              Review: ({ onAccept, disabled }) => R.createElement('button', { type: 'button', disabled, onClick: onAccept }, '采用最新资料'),
+              advancedDetail: (a, b) => a !== b,
+            },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/preview-session.js', 'ProcessContract.js', 'ProcessRouteDraft.js', 'ProcessRouteEntry.jsx']);
+          const { ProcessRouteEntry } = getMod('ProcessRouteEntry.jsx');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const cmd = commandStub({ phase: 'idle', busy: false, unconfirmed: false, isUnconfirmed: () => false, runRefresh: fn => fn(), reset: () => true, clearRejection() {}, submit: async () => {} });
+          let basisRef = null, nextFresh = mkPart(tok('2'), '仅改了零件备注');
+          const initPart = mkPart(tok('1'), '');
+          const Host = () => {
+            basisRef = useWriteBasis(cmd.ledger, initPart);
+            return R.createElement(ProcessRouteEntry, {
+              basis: basisRef, command: cmd, guardOwner: 'g-a3',
+              onClose() {}, onDirty() {},
+              onReloadPart: async () => ({ fresh: nextFresh, commit: () => { basisRef.publish(nextFresh); return true; } }),
+              reloadingPart: false, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, active: true, disabled: false, subjectRetired: false,
+            });
+          };
+          const m = sb.mount(R.createElement(Host));
+          const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+
+          // 编辑为两行等价文本 -> 切逐行表格查看 -> 直接预检：提交的仍是两行新原文
+          sb.change(sb.document.find(n => n.tagName === 'TEXTAREA'), '104: 面铣\n200: 钳工');
+          sb.click(btn('逐行表格'));
+          await sb.turns(3);
+          sb.click(btn('预检路线'));
+          await sb.turns(3);
+          assert.deepEqual(previewBodies.at(-1), { mode: 'text', route_raw: '104: 面铣\n200: 钳工', snapshot_ref: tok('1') }, '表格未改时预检保真两行字面原文');
+
+          // 表格改后撤回原行 -> 切回整条录入：原文仍为两行，不被 D.serialize 改写
+          const row2Op = () => sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '第 2 行工种');
+          sb.change(row2Op(), '钻孔');
+          sb.change(row2Op(), '钳工');
+          sb.click(btn('整条录入'));
+          await sb.turns(2);
+          assert.equal(sb.document.find(n => n.tagName === 'TEXTAREA').value, '104: 面铣\n200: 钳工', '表格撤回原行切回整条录入保留字面两行原文');
+          sb.click(btn('预检路线'));
+          await sb.turns(3);
+          assert.deepEqual(previewBodies.at(-1), { mode: 'text', route_raw: '104: 面铣\n200: 钳工', snapshot_ref: tok('1') });
+
+          // 远端仅修改零件备注（route_raw 与活跃工序均未变）：刷新与本地草稿零冲突，直接接纳新写票、不出「采用最新资料」人工核对，
+          // 零 routePreview、完整保留两行原文，并提示录入内容保留。
+          const callsBeforeRefresh = previewBodies.length;
+          sb.click(btn('刷新最新资料'));
+          await sb.turns(3);
+          assert.equal(btn('采用最新资料'), null, '远端非路线刷新零冲突自动接纳，不出人工核对');
+          assert(sb.document.body.textContent.includes('已刷新详情，录入内容保留；请核对后重新预检。'), '自动接纳后提示录入内容保留');
+          assert.equal(previewBodies.length, callsBeforeRefresh, '远端非路线刷新接纳不重发 routePreview');
+          assert.equal(sb.document.find(n => n.tagName === 'TEXTAREA').value, '104: 面铣\n200: 钳工', '远端非路线刷新完整保留本地两行原文');
+          sb.click(btn('预检路线'));
+          await sb.turns(3);
+          assert.deepEqual(previewBodies.at(-1), { mode: 'text', route_raw: '104: 面铣\n200: 钳工', snapshot_ref: tok('2') }, '采用新写票后预检带新 snapshot_ref 与两行原文');
+
+          // 切逐行表格实际修改行 -> 预检走 mode: 'rows'
+          sb.click(btn('逐行表格'));
+          await sb.turns(2);
+          sb.change(row2Op(), '钻孔');
+          sb.click(btn('预检路线'));
+          await sb.turns(3);
+          assert.deepEqual(previewBodies.at(-1), {
+            mode: 'rows',
+            rows: [{ seq: 104, op_type_name: '面铣' }, { seq: 200, op_type_name: '钻孔' }],
+            snapshot_ref: tok('2'),
+          }, '表格实际修改后预检走 rows 模式');
+          m.unmount();
+        }
+
+        // 2. A5：跨类别编辑确收零不可见 listPage、operator_calendar 留窗零多余 detail、ResourceCatalog 开新增窗零重复 list；
+        //    B 档：useImportFlow 去掉 default 导出。
+        {
+          const M1 = ref(9961), OT1 = ref(9962), OP1 = ref(9963);
+          const listPageKinds = [], detailKinds = [], catalogListCalls = [];
+          let keySeq = 0;
+          const ctx = (token, caps) => ({ write_token: token, capabilities: caps, blocked_reasons: [] });
+          const machine = {
+            ref: M1, business_code: 'M-1', label: '车床1', status: 'active', issues: [], fields: { category: 'internal', remark: '' },
+            relationships: { op_types: [{ ref: OT1, business_code: 'OT-1', label: '车削', status: 'active' }], op_type_refs: [OT1], group: null, group_ref: null, counts: {} },
+            write_context: ctx(tok('m'), { 'machine.update': true, 'machine.delete': true }),
+          };
+          const opType = {
+            ref: OT1, business_code: 'OT-1', label: '车削', status: null, issues: [], fields: { category: 'internal', default_merge_mode: null, remark: '旧备注' },
+            relationships: {},
+            write_context: ctx(tok('t'), { 'op_type.update': true, 'op_type.delete': true }),
+          };
+          const operator = {
+            ref: OP1, business_code: 'OP-1', label: '张三', status: 'active', issues: [], fields: { remark: '' },
+            relationships: { skills: [], skill_refs: [], skills_declared: true, shift_profile: null, shift_profile_ref: null, machine_permissions: [] },
+            write_context: ctx(tok('o'), { 'operator.update': true, 'operator.delete': true }),
+          };
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey: p => p + '-' + (++keySeq).toString(16).padStart(48, '0') },
+            'resource-api.js': {
+              forNamespace: ns => ({
+                listPage: async kind => {
+                  listPageKinds.push(kind);
+                  const entity = kind === 'operator' ? operator : machine;
+                  return {
+                    meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+                    data: { entities: [entity], page: { number: 1, size: 20, total: 1, pages: 1 }, create_context: ctx(tok('c'), { [kind + '.create']: true }) },
+                  };
+                },
+                list: async kind => {
+                  catalogListCalls.push(kind);
+                  return {
+                    meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+                    data: { entities: [], page: { number: 1, size: 20, total: 0, pages: 1 }, create_context: ctx(tok('g'), { [kind + '.create']: true }) },
+                  };
+                },
+                detail: async (kind, entityRef) => {
+                  detailKinds.push([kind, entityRef]);
+                  return {
+                    meta: { source: 'production', snapshot_ref: tok('d'), as_of: '2026-10-12T08:00:00' }, warnings: [],
+                    data: kind === 'op_type' ? opType : kind === 'operator' ? operator : machine,
+                  };
+                },
+                command: async (_kind, _action, entityRef) => ({
+                  ok: true, result: 'committed', receipt_ref: tok(String(++keySeq)), warnings: [],
+                  data: { entity_ref: entityRef },
+                }),
+              }),
+              useCounts: () => ({ summary: { reloadAndWait: async () => {} } }),
+            },
+            'ResourceControls.jsx': Object.assign(controlsStub(R), {
+              Relation: ({ entity, field, onOpen }) => {
+                const items = field === 'op_type_refs' ? entity.relationships.op_types : [];
+                return R.createElement('span', null, items.map(item => onOpen
+                  ? R.createElement('button', { key: item.ref, type: 'button', onClick: () => onOpen(item.ref) }, '打开关联 ' + item.label)
+                  : item.label));
+              },
+            }),
+            'ResourceTables.jsx': Object.assign(({ entities, onOpen }) => R.createElement('div', null, entities.map(row =>
+              R.createElement('button', { key: row.ref, type: 'button', onClick: () => onOpen(row.ref) }, '查看 ' + row.business_code))), { Pager: () => null }),
+            'ResourceTableFilterModel.js': { rules: f => f },
+            'ProcessReadView.js': { read: v => v },
+            'ResourceRail.jsx': () => null, 'ResourceMetrics.jsx': () => null, 'ResourceDetailRelations.jsx': () => null,
+            'MachineDowntimePanel.jsx': () => null, 'OperatorMachinePermissions.jsx': () => null,
+            // 个人日历面板自己按回执结算：确收后重读本月，并经宿主交来的 reloadList 重读宿主列表。
+            'OperatorCalendarPanel.jsx': ({ entity, command, reloadList }) => R.createElement('div', { 'data-op-cal': true },
+              R.createElement('button', { type: 'button', onClick: async () => {
+                await command.submit('operator', 'calendar_upsert', entity.ref, entity.write_context, { date: '2026-10-12', fields: {} });
+                await reloadList();
+              } }, '保存单日日历')),
+            'WorkbenchPageContext.jsx': { useSnapshot() {} },
+            'WorkbenchFormat.js': { dateTime: String, number: String },
+            'WorkbenchTerms.js': {
+              op_type_categories: { internal: '自制', external: '外协' }, merge_modes: { merged: '整段合并' },
+              refresh_latest: '刷新最新资料', accept_latest: '采用最新资料', personal_calendar: '个人日历',
+              data_as_of: String, outcomes: { done: x => x + '完成', stale: '已变化' },
+            },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'ResourceCatalogModel.js': { names: { machine_group: '设备组' }, memberCount: () => 0, draft: () => ({ business_code: '', label: '', status: 'active', remark: '' }), isDirty: () => false, input: () => ({}) },
+            'ResourceCatalogEditor.jsx': Object.assign(() => R.createElement('div', { 'data-cat-editor': true }), { Facts: () => null, fieldPaths: () => [] }),
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'resource-contract.js', 'shared/session/command-session.js',
+            'shared/session/preview-session.js', 'shared/session/subject-lifecycle.js', 'shared/session/query.js',
+            'shared/session/write-basis.js', 'shared/session/useImportFlow.js',
+            'ResourceForms.jsx', 'ResourceWorkspace.jsx', 'ResourceCatalog.jsx',
+          ]);
+          assert.equal(getMod('shared/session/useImportFlow.js').default, undefined, 'useImportFlow 已移除无消费 default 导出');
+          const { ResourceWorkspace } = getMod('ResourceWorkspace.jsx');
+          const { ResourceCatalog } = getMod('ResourceCatalog.jsx');
+          const host = { attachedFiles: () => [], supports: () => false, openCatalog() {} };
+          const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+
+          // 2a. 跨类别编辑（设备 -> 可做工种 -> 编辑保存）：确收后只刷 machine 列表，绝不发 listPage('op_type')
+          const mMac = sb.mount(R.createElement(ResourceWorkspace, { host, initialNode: 'machine', admittedTarget: { context: null }, onNavigate() {} }));
+          await sb.turns(3);
+          sb.click(btn('查看 M-1'));
+          await sb.turns(3);
+          sb.click(btn('打开关联 车削'));
+          await sb.turns(3);
+          sb.click(btn('编辑'));
+          await sb.turns(3);
+          const editModal = sb.document.find(n => n.attributes && n.attributes['data-modal'] === '编辑自制工种');
+          sb.change(editModal.find(n => n.tagName === 'TEXTAREA' && n.attributes.name === 'remark'), '新产能备注');
+          sb.submitForm(editModal.find(n => n.tagName === 'FORM'));
+          await sb.turns(4);
+          assert(!listPageKinds.includes('op_type'), '跨类别编辑确收后绝不向不可见目标类别发 listPage');
+          assert(listPageKinds.filter(k => k === 'machine').length >= 2, '跨类别编辑确收后刷新当前可见宿主列表 machine');
+          assert(detailKinds.filter(([k, r]) => k === 'op_type' && r === OT1).length >= 2, '确收后读取所改记录详情');
+          mMac.unmount();
+
+          // 2b. operator_calendar 留窗确收：只刷 operator 列表，不发多余 api.detail
+          detailKinds.length = 0; listPageKinds.length = 0;
+          const mOp = sb.mount(R.createElement(ResourceWorkspace, { host, initialNode: 'operator', admittedTarget: { context: null }, onNavigate() {} }));
+          await sb.turns(3);
+          sb.click(btn('查看 OP-1'));
+          await sb.turns(3);
+          assert.equal(detailKinds.length, 1, '打开人员详情读 1 次 detail');
+          sb.click(btn('编辑个人日历'));
+          await sb.turns(2);
+          sb.click(btn('保存单日日历'));
+          await sb.turns(4);
+          assert.equal(detailKinds.length, 1, 'operator_calendar 留窗确收后不再多余重读 api.detail');
+          assert.equal(listPageKinds.filter(k => k === 'operator').length, 2, '留窗确收后仅刷新可见人员列表');
+          mOp.unmount();
+
+          // 2c. ResourceCatalog 开新增窗直接消费已读列表的 create_context，零重复 api.list
+          const mCat = sb.mount(R.createElement(ResourceCatalog, { kind: 'machine_group', onClose() {}, onCommitted() {} }));
+          await sb.turns(3);
+          assert.equal(catalogListCalls.length, 1, '目录首次挂载读 1 次列表');
+          sb.click(btn('新增设备组'));
+          await sb.turns(2);
+          assert.equal(catalogListCalls.length, 1, '目录开新增窗直接消费宿主已读列表 create_context，不重发 api.list');
+          assert(sb.document.find(n => n.attributes && n.attributes['data-cat-editor'] === 'true'), '新增编辑器已打开');
+          mCat.unmount();
+        }
+
+        // 3. A6：ProcessDetail 导入路线文件确收后与列表共用 ProcessFileContract.routeImportNotice 提示摘要（含「不变 1 条」）；
+        //    读回这道零件后宿主自动关掉导入窗，完成提示交到详情页（窗内不出完成行）。
+        {
+          const pRef = ref(9971);
+          const partData = {
+            meta: { source: 'production', snapshot_ref: tok('s') }, warnings: [],
+            data: {
+              ref: pRef, business_code: 'P-A6', label: 'A6详情导入件',
+              fields: { route_raw: '10: 车削', route_parsed: 'yes', remark: '' },
+              relationships: { batch_count: 0, operation_count: 1 }, issues: [], external_groups: [], supplier_candidates: {},
+              operations: [],
+              workflow: { stage: 'route', ready: false, route: { state: 'confirmed', confirmed_at: '2026-10-01T08:00:00Z' }, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null } },
+            },
+          };
+          let fileActionProps = null;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'ProcessAPI.js': { detail: async () => partData },
+            'shared/session/command-session.js': { useCommand: () => commandStub({ phase: 'idle', busy: false, unconfirmed: false, isUnconfirmed: () => false, reset: () => true, runRefresh: fn => fn() }) },
+            'ProcessStageEditor.jsx': {
+              location: () => ({}), usePage: () => ({ rows: [], page: { number: 1, size: 20 }, setNumber() {} }),
+              useFocus() {}, Search: () => null, Pager: () => null, Confirmation: () => null, Groups: () => null, value: String,
+            },
+            'ProcessControls.jsx': ({ onAction }) => R.createElement('button', { type: 'button', onClick: () => onAction('route', 'import') }, '导入工艺路线'),
+            'ProcessSourceEditor.jsx': () => null,
+            'ProcessHoursEditor.jsx': () => null,
+            'ProcessRouteEntry.jsx': () => null,
+            'ProcessFileActions.jsx': props => { fileActionProps = props; return R.createElement('div', { 'data-file-modal': true }); },
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceForms.jsx': {
+              Feedback: () => null,
+              SavedNotice: ({ notice }) => R.createElement('div', { 'data-saved-notice': true }, notice.message),
+            },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'g-a6' },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/subject-lifecycle.js',
+            'ProcessContract.js', 'ProcessActionContract.js', 'ProcessFileContract.js', 'ProcessDetail.jsx',
+          ]);
+          const { ProcessDetail } = getMod('ProcessDetail.jsx');
+          const m = sb.mount(R.createElement(ProcessDetail, { partRef: pRef, onClose() {}, onCommitted() {} }));
+          await sb.turns(3);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导入工艺路线'));
+          await sb.turns(2);
+          assert(fileActionProps && fileActionProps.kind === 'route' && fileActionProps.mode === 'import');
+          const fileModal = () => sb.document.find(n => n.attributes && n.attributes['data-file-modal'] === 'true');
+          assert(fileModal(), '详情挂出路线导入窗');
+          sb.ctx.ReactDOM.flushSync(() => fileActionProps.onCommitted({
+            ok: true, result: 'committed', receipt_ref: tok('r'), warnings: [],
+            data: { kind: 'route', summary: { new: 0, update: 0, unchanged: 1 }, rows: [] },
+          }));
+          await sb.turns(3);
+          const notice = sb.document.find(n => n.attributes && n.attributes['data-saved-notice'] === 'true');
+          assert(notice && notice.textContent === '工艺路线导入已完成：不变 1 条。', '详情路线导入弹出与列表同源的回执摘要：' + (notice && notice.textContent));
+          assert(!fileModal(), '读回这道零件后宿主自动关掉路线导入窗');
+          m.unmount();
+        }
+
+        // 4. R4 分片 A：资料总览「工种」顶栏维护按钮单按钮精确路由（选中外协 / 纯外协匹配集 / 第1页全外协但全集含自制双用）。
+        {
+          const extRef = ref(9981), intRef = ref(9982);
+          const extRow = {
+            key: 'opType:' + extRef, ref: extRef, domain: 'opType', business_code: 'EXT-01', label: '镀铬',
+            status: 'attention', filled_fields: 2, checked_fields: 3, relation_count: 0, issue_count: 1,
+            summary: '外协周期算法未设置', target: { view: 'process', context: { source: 'production', kind: 'op_type', entity_ref: extRef, category: 'external' } },
+          };
+          const intRow = {
+            key: 'opType:' + intRef, ref: intRef, domain: 'opType', business_code: 'INT-01', label: '车削',
+            status: 'checked', filled_fields: 3, checked_fields: 3, relation_count: 0, issue_count: 0,
+            summary: '暂无待维护项。', target: { view: 'process', context: { source: 'production', kind: 'op_type', entity_ref: intRef, category: 'internal' } },
+          };
+          const overview = { stats: { entities: 2, issues: 1, affected: 1, relations: 0 }, domains: Array.from({ length: 8 }, () => ({ count: 0, attention: 0, unknown: 0 })) };
+          let listResp = null, holdList = false, releaseList = null, failList = false;
+          let tableSelect = null;
+          const navigated = [];
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'ResourceControls.jsx': Object.assign(controlsStub(R), { MetricValue: ({ children }) => R.createElement('span', null, children) }),
+            'MasterOverviewTable.jsx': {
+              Table: ({ data, onSelect }) => { tableSelect = onSelect; return R.createElement('div', { 'data-mo-rows': data.rows.length }); },
+              Tabs: () => null,
+              Pager: () => null,
+            },
+            'MasterOverviewDetail.jsx': () => null,
+            'MasterOverviewAPI.js': {
+              list: async scope => {
+                if (failList) throw Object.assign(new Error('资料总览没有读出来。'), { status: 500, code: 'storage_failure', retryable: true });
+                if (holdList) await new Promise(resolve => { releaseList = resolve; });
+                return { meta: { snapshot_ref: tok('m'), as_of: '2026-10-10T08:00:00' }, data: { ...listResp, scope } };
+              },
+              detail: async (scope, selected) => ({ data: { entity: { domain: selected.domain, ref: selected.entity_ref }, scope, section: 'issues', rows: [], counts: { issues: 0, relations: 0, fields: 0 }, page: { number: 1, size: 10, total: 0, pages: 1 } } }),
+              locate: async scope => ({ meta: { snapshot_ref: tok('m'), as_of: '2026-10-10T08:00:00' }, data: { ...listResp, scope } }),
+              export: async () => ({}),
+            },
+            'shared/network/transport.js': { saveBlob() {} },
+            'WorkbenchPageContext.jsx': { useSnapshot() {} },
+            'WorkbenchTerms.js': { data_as_of: s => s, download_started: s => s },
+            'WorkbenchFormat.js': { dateTime: s => s },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/query.js', 'MasterOverviewContract.js', 'MasterOverviewWorkspace.jsx']);
+          const { MasterOverviewWorkspace } = getMod('MasterOverviewWorkspace.jsx');
+          const opScope = { view: 'entities', domain: 'opType', status: 'all', query: '', sort: 'business_code', direction: 'asc', size: 20, column_filters: {} };
+          const maintainButton = () => {
+            const buttons = sb.document.findAll(n => n.tagName === 'BUTTON' && n.textContent === '维护基础资料');
+            assert.equal(buttons.length, 1, '资料总览顶栏仅保留单颗「维护基础资料」按钮');
+            return buttons[0];
+          };
+          const clickMaintain = () => sb.click(maintainButton());
+
+          // 4a. 第 1 页全外协，但分页前全集含自制/双用（后端 default_op_type_category === 'internal'）：
+          // 无选中时跳 internal；选中外协行时跳 external。
+          listResp = { rows: [extRow], overview, selected_detail: null, default_op_type_category: 'internal', page: { number: 1, size: 20, total: 21, pages: 2 } };
+          const m1 = sb.mount(R.createElement(MasterOverviewWorkspace, {
+            onNavigate: (view, context) => { navigated.push({ view, context }); },
+            initialContext: { read_view: { scope: opScope, page: 1, selected: null, section: 'issues', detail_page: 1 } },
+          }));
+          await sb.turns(4);
+          clickMaintain();
+          await sb.turns(2);
+          sameJson(navigated[0], { view: 'process', context: { source: 'production', kind: 'op_type', category: 'internal' } }, '第1页全外协但全集含非外协时无选中跳 internal');
+          sb.ctx.ReactDOM.flushSync(() => tableSelect(extRow, null));
+          await sb.turns(2);
+          clickMaintain();
+          await sb.turns(2);
+          sameJson(navigated[1], { view: 'process', context: { source: 'production', kind: 'op_type', category: 'external' } }, '选中外协工种行时顶栏按钮精准跳 external');
+          m1.unmount();
+
+          // 4b. 恢复纯外协工种搜索（后端 default_op_type_category === 'external'）：清单读回前工种分类未知，
+          // 按钮禁用并写明原因、不偷跳 internal；读回后无选中直接跳 external。
+          listResp = { rows: [extRow], overview, selected_detail: null, default_op_type_category: 'external', page: { number: 1, size: 20, total: 1, pages: 1 } };
+          holdList = true;
+          const m2 = sb.mount(R.createElement(MasterOverviewWorkspace, {
+            onNavigate: (view, context) => { navigated.push({ view, context }); },
+            initialContext: { read_view: { scope: { ...opScope, query: 'EXT-' }, page: 1, selected: null, section: 'issues', detail_page: 1 } },
+          }));
+          await sb.turns(4);
+          assert(releaseList, '恢复读取挂起中');
+          assert.equal(maintainButton().disabled, true, '清单读回前工种分类未知，维护按钮禁用');
+          assert.equal(maintainButton().attributes['data-reason'], '正在读取工种分类，请稍候。', '挂起期间按钮写明在读取工种分类');
+          holdList = false;
+          releaseList();
+          await sb.turns(4);
+          assert.equal(maintainButton().disabled, false, '清单读回后维护按钮可用');
+          clickMaintain();
+          await sb.turns(2);
+          sameJson(navigated[2], { view: 'process', context: { source: 'production', kind: 'op_type', category: 'external' } }, '纯外协工种清单读回后无选中跳 external');
+          m2.unmount();
+
+          // 4c. 混合工种页（后端 default_op_type_category === 'internal'）：点选清单里实际返回的行，选中行的分类优先于默认分类。
+          listResp = { rows: [extRow, intRow], overview, selected_detail: null, default_op_type_category: 'internal', page: { number: 1, size: 20, total: 2, pages: 1 } };
+          const m3 = sb.mount(R.createElement(MasterOverviewWorkspace, {
+            onNavigate: (view, context) => { navigated.push({ view, context }); },
+            initialContext: { read_view: { scope: opScope, page: 1, selected: null, section: 'issues', detail_page: 1 } },
+          }));
+          await sb.turns(4);
+          sb.ctx.ReactDOM.flushSync(() => tableSelect(extRow, null));
+          await sb.turns(2);
+          clickMaintain();
+          await sb.turns(2);
+          sameJson(navigated[3], { view: 'process', context: { source: 'production', kind: 'op_type', category: 'external' } }, '混合页选中外协行跳 external');
+          sb.ctx.ReactDOM.flushSync(() => tableSelect(intRow, null));
+          await sb.turns(2);
+          clickMaintain();
+          await sb.turns(2);
+          sameJson(navigated[4], { view: 'process', context: { source: 'production', kind: 'op_type', category: 'internal' } }, '混合页改选自制行跳 internal');
+          m3.unmount();
+
+          // 4d. 工种清单读取失败且没有选中行：分类未知，按钮禁用并提示先刷新资料。
+          failList = true;
+          const m4 = sb.mount(R.createElement(MasterOverviewWorkspace, {
+            onNavigate: (view, context) => { navigated.push({ view, context }); },
+            initialContext: { read_view: { scope: opScope, page: 1, selected: null, section: 'issues', detail_page: 1 } },
+          }));
+          await sb.turns(4);
+          assert.equal(maintainButton().disabled, true, '读取失败时维护按钮禁用');
+          assert.equal(maintainButton().attributes['data-reason'], '工种列表读取失败，请先刷新资料后再进入维护。', '读取失败时按钮提示先刷新资料');
+          assert.equal(navigated.length, 5, '分类未知时没有发生任何跳转');
+          m4.unmount();
+        }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_r2_dirty_guards_skip_read_only_checks_and_settled_saves_show_one_status_line():
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        const future = () => new Date(Date.now() + 15 * 60 * 1000).toISOString();
+        let keySeq = 0;
+        const requestKey = prefix => prefix + '-' + (++keySeq).toString(16).padStart(48, '0');
+        const held = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+
+        // 1. 批量删除零件：删除预检与其上的核对勾选都是只读核对。预检进行中、预检可确认并勾选核对后，离开守卫都不算有草稿；
+        //    确认删除送出后（提交在途）才守。离开守卫用真实 WorkbenchGuards。
+        {
+          const W1 = tok('1'), S1 = tok('a');
+          const bulk = { meta: { source: 'production' }, warnings: [],
+            data: { preview_ref: 'p1', expires_at: future(), can_confirm: true, summary: { rejected: 0 }, rows: [],
+              write_context: { write_token: W1, capabilities: { 'process_bulk.confirm': true }, blocked_reasons: [] } } };
+          let bulkAnswer = null, sendAnswer = null;
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey },
+            'ProcessAPI.js': {
+              bulkPreview: () => bulkAnswer.promise,
+              list: async () => ({ meta: { source: 'production', snapshot_ref: S1 }, warnings: [], data: {} }),
+              command: () => sendAnswer.promise,
+            },
+            'ProcessActionPreview.jsx': () => null,
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceForms.jsx': { Feedback: () => null },
+          };
+          const getMod = sb.load(['shared/session/write-basis.js', 'shared/session/command-session.js', 'WorkbenchGuards.js', 'ProcessCollectionActions.jsx']);
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const Guards = getMod('WorkbenchGuards.js').default;
+          const { ProcessCollectionActions } = getMod('ProcessCollectionActions.jsx');
+          const api = sb.ctx.__wbStubs['ProcessAPI.js'];
+          const listRead = { meta: { source: 'production', snapshot_ref: S1 }, warnings: [], data: { create_context: { write_token: tok('c'), capabilities: { 'process.create': true }, blocked_reasons: [] } } };
+          const request = { mode: 'bulk', source: 'production', scope: {}, snapshot_ref: S1, page_size: 30, refs: [ref(3501), ref(3502)] };
+          function Host() {
+            const command = useCommand(api);
+            return R.createElement(ProcessCollectionActions, { request, command, basis: useWriteBasis(command.ledger, listRead), onClose() {}, onCommitted() {}, onOpen() {} });
+          }
+          const button = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+          const m = sb.mount(R.createElement(Host));
+          bulkAnswer = held();
+          sb.click(button('检查删除范围'));
+          await sb.turns();
+          assert(sb.document.body.textContent.includes('正在检查完整删除范围'), '1: 删除预检进行中');
+          assert.equal(Guards.hasDirty(), false, '1: 删除预检进行中不算草稿');
+          bulkAnswer.resolve(bulk);
+          await sb.turns();
+          sb.change(sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), '', true);
+          assert.equal(button('确认删除').disabled, false, '1: 预检可确认并已勾选核对');
+          assert.equal(Guards.hasDirty(), false, '1: 可确认的删除预检与核对勾选不算草稿');
+          sendAnswer = held();
+          sb.click(button('确认删除'));
+          await sb.turns();
+          assert.equal(Guards.hasDirty(), true, '1: 确认删除送出后守住提交在途');
+          sendAnswer.resolve({ ok: true, result: 'committed', receipt_ref: tok('r'), replayed: false, warnings: [], data: { rows: [], deleted_count: 2 } });
+          await sb.turns();
+          assert.equal(Guards.hasDirty(), false, '1: 删除确收后不再守');
+          m.unmount();
+        }
+
+        // 2. 拆批面板：数量留空时按最多可拆数量预检。预检进行中与预检发布后，数量框仍是空的，离开守卫都不算有草稿。
+        {
+          const sb = createSandbox({});
+          sb.ctx.ReactDOM.createPortal = x => x;
+          const R = sb.ctx.React;
+          const splitRef = ref(3511), quantities = [];
+          let previewAnswer = null;
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey },
+            'BatchAPI.js': {
+              detail: async () => ({ meta: { source: 'production', snapshot_ref: tok('s') }, data: { ref: splitRef } }),
+              preview: (_action, _ref, input) => { quantities.push(input.quantity); return previewAnswer.promise; },
+            },
+            'ResourceControls.jsx': controlsStub(R),
+            'WorkbenchFormat.js': { number: String },
+            'ResourceForms.jsx': { Feedback: () => null },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchGuards.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'BatchSplitPanel.jsx']);
+          const Guards = getMod('WorkbenchGuards.js').default;
+          const { BatchSplitPanel } = getMod('BatchSplitPanel.jsx');
+          const m = sb.mount(R.createElement(BatchSplitPanel, { refs: [splitRef], day: '2026-10-12', disabled: false, guardOwner: 'split-blank', onCommitted() {}, onActivityChange() {} }));
+          assert.equal(sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '本次先做数量').value, '', '2: 数量留空');
+          previewAnswer = held();
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检可开工数量'));
+          await sb.turns();
+          sameJson(quantities, [null], '2: 留空按最多可拆数量预检');
+          assert.equal(Guards.hasDirty(), false, '2: 留空数量的默认预检进行中不算草稿');
+          const material = { business_code: 'MAT-1', label: '钢板', child_required: 6, source_required: 4, child_available: 6, source_available: 4, child_arrivals: [], source_arrivals: [] };
+          previewAnswer.resolve({ meta: { source: 'production' }, data: {
+            entity_ref: splitRef, preview_ref: tok('p'), source_code: 'B-3511', original_quantity: 10, child_code: 'B-3511-1',
+            quantity: 6, remaining_quantity: 4, child_tier: 'sub', has_materials: true, startable_quantity: 6, maximum_quantity: 9,
+            as_of_date: '2026-10-12', materials: [material], warnings: [], can_confirm: true,
+            write_context: { write_token: tok('w'), expires_at: future(), capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] } } });
+          await sb.turns();
+          const modal = sb.document.find(n => n.attributes && n.attributes['data-modal'] === '确认拆成两批');
+          assert(modal && modal.textContent.includes('B-3511-1 先做 6 件'), '2: 默认预检已发布');
+          assert.equal(Guards.hasDirty(), false, '2: 留空数量的默认预检发布后不算草稿');
+          m.unmount();
+        }
+
+        // 3. 系统维护配置：保存确收后、确收触发的配置重读读到之前，草稿就是已保存的八项；这时切到别的页签，离开守卫不算有草稿。
+        {
+          const cfgValues = { auto_backup_enabled: 'yes', auto_backup_interval_minutes: 60, auto_backup_cleanup_enabled: 'yes', auto_backup_keep_days: 7,
+            auto_backup_cleanup_interval_minutes: 120, auto_log_cleanup_enabled: 'yes', auto_log_cleanup_keep_days: 30, auto_log_cleanup_interval_minutes: 180 };
+          const savedValues = { ...cfgValues, auto_backup_keep_days: 9 };
+          const emptyFilters = { query: '', type: '', status: '', level: '', file: '', start: '', end: '' };
+          const recordContexts = { backups: { filters: emptyFilters, page: 1, selection: null }, logs: { filters: emptyFilters, page: 1, selection: null } };
+          const configRead = (values, token) => ({ data: { values: { ...values }, defaulted_fields: [], write_context: { write_token: token } } });
+          const reads = [];
+          let changes = 0;
+          const sb = createSandbox({});
+          sb.ctx.crypto = { getRandomValues: v => { v.fill(++keySeq); return v; } };
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'SystemMaintenanceAPI.js': {
+              host: async () => ({ state: 'ready', restart_required: false, operations_available: true, job_ref: null }),
+              read: kind => { assert.equal(kind, 'config'); const next = reads.shift(); return next.then ? next : Promise.resolve(sb.arrive(next)); },
+              command: async () => ({ kind: 'config', command: { ok: true, result: 'committed', receipt_ref: tok('r'), replayed: false, warnings: [],
+                data: { config: { values: savedValues, stored_values: Object.fromEntries(Object.entries(savedValues).map(([k, v]) => [k, String(v)])), defaulted_fields: [] }, audit_persisted: true } } }),
+            },
+            'SystemRestoreStatus.js': { labels: { succeeded: '已完成' }, hostLabels: { ready: '就绪' } },
+            'SystemRestorePanel.jsx': () => null,
+            'shared/ui/icons.jsx': { SMIcon: () => null },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null, WorkbenchError: controlsStub(R).ErrorBox, errorText: e => e.message },
+            'WorkbenchFormat.js': { dateTime: String, number: String },
+            'WorkbenchTerms.js': { data_as_of: String },
+            'ResourceControls.jsx': Object.assign(controlsStub(R), { EmptyState: () => null }),
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/network/transport.js', 'shared/session/command-session.js', 'shared/session/query.js', 'WorkbenchGuards.js',
+            'SystemMaintenanceAPI.js', 'SystemMaintenanceControls.jsx', 'SystemMaintenanceRecords.jsx', 'SystemMaintenanceConfig.jsx', 'SystemMaintenanceWorkspace.jsx']);
+          const Guards = getMod('WorkbenchGuards.js').default;
+          const { SystemMaintenanceWorkspace } = getMod('SystemMaintenanceWorkspace.jsx');
+          // 宿主（SystemLive）在保存确收改动了数据时推进 revision，配置页按新 revision 重读八项配置。
+          const page = (tab, revision) => R.createElement(SystemMaintenanceWorkspace, {
+            tab, theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+            revision, onChanged() { changes++; }, onReadSuspendedChange() {}, recordContexts, onRecordContext() {}, children: null,
+          });
+          reads.push(configRead(cfgValues, tok('1')));
+          const m = sb.mount(page('config', 0));
+          await sb.turns();
+          const keepDays = () => sb.document.find(n => n.tagName === 'INPUT' && n.attributes.id === 'sm-maintenance-auto_backup_keep_days');
+          sb.change(keepDays(), '9');
+          assert.equal(Guards.hasDirty(), true, '3: 改了配置还没保存时守住草稿');
+          sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
+          await sb.turns();
+          assert.equal(changes, 1, '3: 保存确收改动了数据，交宿主推进 revision');
+          const reread = held();
+          reads.push(reread.promise);
+          m.render(page('config', 1));
+          await sb.turns();
+          assert.equal(reads.length, 0, '3: 确收触发的配置重读已发出、还没读到');
+          assert.equal(keepDays().value, '9', '3: 草稿保持已保存的值');
+          assert.equal(Guards.hasDirty(), false, '3: 确收之后、重读读到之前，已保存的草稿不算未保存');
+          m.render(page('overview', 1));
+          await sb.turns();
+          assert.equal(Guards.hasDirty(), false, '3: 这时切到别的页签，离开守卫不算有草稿');
+          reread.resolve(sb.arrive(configRead(savedValues, tok('2'))));
+          await sb.turns();
+          assert.equal(Guards.hasDirty(), false, '3: 重读读到已保存的八项后仍不算草稿');
+          // 草稿没改时点「刷新配置」：只读的配置重读进行中也不算草稿。
+          m.render(page('config', 1));
+          await sb.turns();
+          const manual = held();
+          reads.push(manual.promise);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新配置'));
+          await sb.turns();
+          assert(sb.document.body.textContent.includes('正在读取八项维护配置'), '3: 手动刷新配置进行中');
+          assert.equal(Guards.hasDirty(), false, '3: 草稿没改时手动刷新配置进行中不算草稿');
+          manual.resolve(sb.arrive(configRead(savedValues, tok('3'))));
+          await sb.turns();
+          m.unmount();
+        }
+
+        // 4. 停机计划（MINOR #13）：保存确收到写后读结算落定期间，「已保存、正在刷新 / 还没刷新到最新」只由 SavedResult 说一次，
+        //    Feedback 不再同时写一行保存完成。Feedback 与 SavedResult 都是真实组件。
+        {
+          const mRef = ref(3521);
+          const downtimes = token => ({
+            data: { entity_ref: mRef, rows: [], reasons: { maintenance: '维保' },
+              write_context: { write_token: token, capabilities: { 'machine.downtime_create': true }, blocked_reasons: [] } },
+            meta: { source: 'production', snapshot_ref: token },
+          });
+          const reads = [];
+          const dtApi = {
+            downtimes: () => { const next = reads.shift(); return next.then ? next : Promise.resolve(next); },
+            command: async () => ({ ok: true, result: 'committed', receipt_ref: tok('r'), replayed: false, warnings: [], data: {} }),
+          };
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey },
+            'resource-api.js': { forNamespace: () => dtApi },
+            'ResourceControls.jsx': controlsStub(R),
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'md-13', confirmLeave: async () => true },
+            'WorkbenchFormat.js': { dateTime: String },
+          };
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchDatePickerModel.js', 'shared/session/command-session.js', 'shared/session/subject-lifecycle.js', 'MachineDowntimePanel.jsx']);
+          const { MachineDowntimePanel } = getMod('MachineDowntimePanel.jsx');
+          const committed = [];
+          reads.push(downtimes(tok('1')));
+          const m = sb.mount(R.createElement(MachineDowntimePanel, { entity: { ref: mRef, business_code: 'M3' }, onClose() {}, onCommitted: receipt => committed.push(receipt.receipt_ref) }));
+          await sb.turns(3);
+          const modal = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '停机计划 · M3');
+          const statusLines = () => modal().findAll(n => n.attributes && n.attributes.role === 'status').map(n => n.textContent);
+          const first = held();
+          reads.push(first.promise);
+          const inputs = sb.document.findAll(n => n.tagName === 'INPUT');
+          sb.change(inputs[0], '2026-10-12T08:00:00');
+          sb.change(inputs[1], '2026-10-12T10:00:00');
+          sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
+          await sb.turns(4);
+          sameJson(statusLines(), ['正在刷新停机记录…'], '4: 写后读进行中只有 SavedResult 一条状态行');
+          first.reject(Object.assign(new Error('停机回读503'), { status: 503, code: 'service_unavailable' }));
+          await sb.turns(4);
+          sameJson(statusLines(), [], '4: 读回失败时不再另写一行保存完成');
+          assert(modal().textContent.includes('已保存成功，但停机记录还没刷新到最新。请点「刷新保存结果」核对。'), '4: 读回失败由 SavedResult 说明已保存、还没刷新');
+          const second = held();
+          reads.push(second.promise);
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新保存结果'));
+          await sb.turns(2);
+          sameJson(statusLines(), ['正在刷新停机记录…'], '4: 重新读回进行中仍只有 SavedResult 一条状态行');
+          second.resolve(downtimes(tok('3')));
+          await sb.turns(4);
+          sameJson(committed, [tok('r')], '4: 读回后把回执交给宿主一次');
+          sameJson(statusLines(), [], '4: 结算落定、表单复位后不留状态行');
           m.unmount();
         }
         console.log(JSON.stringify({ ok: true }));

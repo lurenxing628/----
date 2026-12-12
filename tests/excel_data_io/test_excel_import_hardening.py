@@ -401,7 +401,7 @@ def test_report_and_calibration_xlsx_exporters_preserve_cr_and_crlf(
                     "summary": summary([], []),
                     "plan": {"display_name": cr_text, "plan_ref": "b" * 48},
                 },
-                [{"note": cr_text}],
+                [{"note": cr_text, "processing_hours_applicable": True}],
                 {"as_of": "2026-09-21T16:46:05", "snapshot_ref": "a" * 48},
                 "xlsx",
                 decision,

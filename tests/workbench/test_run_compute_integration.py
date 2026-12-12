@@ -14,21 +14,22 @@ from tests.workbench.run_compute_support import admitted_dispositions, compute_a
 from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
 
 
-@pytest.mark.parametrize("hold", ["old_lock_mark", "window"])
+@pytest.mark.parametrize("hold", ["recorded_retention", "window"])
 def test_only_the_hold_window_keeps_an_original_arrangement(run_case, hold):
     """本次显式填的不重排时段照样保持原安排（08:00-10:00 原样留下）；
-    正式计划里旧的锁定标记（旧版「锁定近期排程」顺带打上的）不再起作用，这道工序照常按现在的工时重排（3 件 × 0.25 小时）。"""
+    正式计划行上记下的保留原因（上次按不重排时段保留）不延续到这次，这道工序照常按现在的工时重排（3 件 × 0.25 小时）。"""
     case = run_case
     successor = case.operation(seq=2)
     case.plan(1, [case.op_id])
     settings = case.settings(hold_window={"start": "2026-09-09T09:00:00", "end": "2026-09-09T09:01:00"})
-    if hold == "old_lock_mark":
-        case.conn.execute("UPDATE Schedule SET lock_status='locked'")
+    if hold == "recorded_retention":
+        case.conn.execute("UPDATE Schedule SET retention_reason='hold_window'")
         settings = case.settings()
     case.conn.commit()
     result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections()))
     held = hold == "window"
-    assert result.schedule_input.seeds.frozen_op_ids == ({case.op_id} if held else set())
+    selected_input = result.candidate_inputs[result.candidate_comparison.selection.selected_candidate_key]
+    assert selected_input.seeds.frozen_op_ids == ({case.op_id} if held else set())
     expected = (datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 10) if held else datetime(2026, 9, 9, 8, 45))
     for outcome in result.candidate_outcomes.values():
         payload = outcome.validated_payload
@@ -119,8 +120,9 @@ def test_compute_consumes_captured_calendar_rows_once_and_next_run_sees_changes(
         conn.set_trace_callback(statements.append)
         try:
             result: Any = compute_admitted(conn, case.settings(), projections, dispositions)
-            signature = result.schedule_input.facts.calendar(
-                frozenset(op.operator_id for op in result.schedule_input.operations if op.operator_id is not None)
+            selected_input = result.candidate_inputs[result.candidate_comparison.selection.selected_candidate_key]
+            signature = selected_input.facts.calendar(
+                frozenset(op.operator_id for op in selected_input.operations if op.operator_id is not None)
             ).certified_decode_checkpoint_snapshot()
         finally:
             conn.set_trace_callback(None)

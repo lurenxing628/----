@@ -111,7 +111,7 @@ def test_stale_manual_report_returns_stale_write_even_after_other_tab_reports_fu
     assert resp_partial.status_code == 409
     assert resp_partial.get_json()['error']['code'] == 'stale_write'
     # 另一标签页再把剩余 9 件报满（整道工序已完工）：持旧写票提交仍先核验写票，稳定返回 409 stale_write 而非 constraint_conflict。
-    api.create(case.values(9, actual_start='2026-09-09T09:00:00', actual_end='2026-09-09T11:00:00', effective_processing_hours=1.0))
+    api.create(case.values(9, actual_start='2026-09-09T10:00:00', actual_end='2026-09-09T12:00:00', effective_processing_hours=1.0))
     before = all_rows(case.conn)
     resp_full = api.client.post(
         BASE + '/tasks/' + stale_detail_full['task_ref'] + '/reports',
@@ -145,3 +145,248 @@ def test_stale_void_token_returns_stale_write_when_downstream_impact_appears_aft
     assert resp.status_code == 409
     assert resp.get_json()['error']['code'] == 'stale_write'
     assert all_rows(case.conn) == before
+
+
+def _void_progress_client(conn, clock_box):
+    from flask import Blueprint, Flask, g
+
+    from web.routes.workbench.batches import register_batch_routes
+    from web.routes.workbench.execution import register_execution_routes
+    from web.routes.workbench.field_progress import register_field_progress_routes
+    from web.runtime_host import install_wall_clock
+
+    app = Flask('void-progress-e2e')
+    install_wall_clock(app, lambda: clock_box[0])
+    app.config['TESTING'] = True
+    bp = Blueprint('workbench', __name__)
+    register_execution_routes(bp)
+    register_field_progress_routes(bp)
+    register_batch_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def bind_db():
+        g.db = conn
+
+    return app.test_client()
+
+
+def test_void_preview_commit_tolerates_cancelled_pause_and_rejects_live_progress_change(ledger_case):
+    """普通报工撤销签票后，另一窗口误登记暂停随即取消（展示、影响、结算不变）原票仍 200 committed；
+    若暂停未取消，原票返回 409 stale_write。"""
+    from datetime import datetime
+
+    case, conn = ledger_case, ledger_case.conn
+    clock = [datetime(2026, 9, 9, 12, 0, 0)]
+    client = _void_progress_client(conn, clock)
+    task_ref = case.task(1, case.op_id)
+    op_ref = conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+
+    r1 = case.command('create', task_ref, case.values(
+        2, actual_start='2026-09-09T08:00:00', actual_end='2026-09-09T09:00:00', effective_processing_hours=1.0
+    ))['data']['rows'][0]
+    r2 = case.command('create', task_ref, case.values(
+        2, actual_start='2026-09-09T10:00:00', actual_end='2026-09-09T11:00:00', effective_processing_hours=1.0
+    ))['data']['rows'][0]
+
+    r2_payload = {'original_revision_ref': r2['revision_ref'], 'reason': '撤销第二班误报', 'declared_operator': '班长'}
+    prev_r2 = success(client.post(BASE + '/reports/' + r2['report_ref'] + '/void-preview', json={'input': r2_payload}))['data']
+    assert prev_r2['can_confirm'] is True
+
+    # 另一窗口误登记暂停，随后立即取消（展示、影响、结算均不变）。
+    paused = success(client.post(
+        BASE + '/operations/' + op_ref + '/pause',
+        json={'request_key': 'void-noise-pause-001', 'input': {'reason': '误点暂停', 'declared_operator': '调度员'}},
+    ))
+    pause_ref = paused['data']['pause_ref']
+    clock[0] = datetime(2026, 9, 9, 12, 5, 0)
+    success(client.post(
+        BASE + '/operations/' + op_ref + '/pause/cancel',
+        json={'request_key': 'void-noise-cancel-01', 'input': {'pause_ref': pause_ref}},
+    ))
+
+    committed = success(client.post(
+        BASE + '/reports/' + r2['report_ref'] + '/void',
+        json={
+            'request_key': 'void-r2-after-cancel-1',
+            'write_token': prev_r2['write_context']['write_token'],
+            'input': r2_payload,
+        },
+    ))
+    assert committed['result'] == 'committed'
+    assert [row.report_ref for row in case.task_projection(task_ref).reports] == [r1['report_ref']]
+
+    # 对照：签票后另一窗口登记暂停未取消，持原票确认返回 409 stale_write。
+    r1_payload = {'original_revision_ref': r1['revision_ref'], 'reason': '尝试撤销第一班', 'declared_operator': '班长'}
+    prev_r1 = success(client.post(BASE + '/reports/' + r1['report_ref'] + '/void-preview', json={'input': r1_payload}))['data']
+    assert prev_r1['can_confirm'] is True
+    clock[0] = datetime(2026, 9, 9, 12, 10, 0)
+    success(client.post(
+        BASE + '/operations/' + op_ref + '/pause',
+        json={'request_key': 'void-real-pause-0001', 'input': {'reason': '真实让机', 'declared_operator': '调度员'}},
+    ))
+    before = all_rows(conn)
+    stale_resp = client.post(
+        BASE + '/reports/' + r1['report_ref'] + '/void',
+        json={
+            'request_key': 'void-r1-stale-pause-1',
+            'write_token': prev_r1['write_context']['write_token'],
+            'input': r1_payload,
+        },
+    )
+    assert stale_resp.status_code == 409
+    assert stale_resp.get_json()['error']['code'] == 'stale_write'
+    assert all_rows(conn) == before
+
+
+def test_void_reopen_pause_pinned_short_circuits_preview_and_repin_after_preview_returns_stale_write(
+    ledger_case, monkeypatch
+):
+    """撤销会恢复暂停且批次已钉死时，预览立即 409 constraint_conflict 且零次读取整批工艺关系与校准依据；
+    签票后再钉死提交报 409 stale_write 零写入，既有同键回执继续优先重放。"""
+    from datetime import datetime
+
+    from core.services.workbench.execution import production_report_void as void_mod
+
+    case, conn = ledger_case, ledger_case.conn
+    op2_id = case.op('OP2', seq=2)
+    case.plan(2, [case.op_id, op2_id])
+    op_ref = conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+    b1_ref = case.ref('batch', 'B1')
+    task_ref = case.task(2, case.op_id)
+
+    clock = [datetime(2026, 9, 9, 12, 0, 0)]
+    client = _void_progress_client(conn, clock)
+
+    # R1(08:00-09:00) -> 12:00 暂停 P1 -> R2(13:00-14:00) 复工关闭 P1 -> 钉死 B1
+    case.command('create', task_ref, case.values(
+        2, actual_start='2026-09-09T08:00:00', actual_end='2026-09-09T09:00:00', effective_processing_hours=1.0
+    ))
+    success(client.post(
+        BASE + '/operations/' + op_ref + '/pause',
+        json={'request_key': 'e2e-reopen-p1-00001', 'input': {'reason': '让急单', 'declared_operator': '调度员'}},
+    ))
+    r2 = case.command('create', task_ref, case.values(
+        2, actual_start='2026-09-09T13:00:00', actual_end='2026-09-09T14:00:00', effective_processing_hours=1.0
+    ))['data']['rows'][0]
+    success(client.post(
+        '/api/workbench/v1/entities/batch/' + b1_ref + '/pin',
+        json={'request_key': 'e2e-reopen-pin-0001', 'input': {'pinned': True}},
+    ))
+
+    r2_proj = case.report_projection(r2['report_ref'])
+    void_payload = {'original_revision_ref': r2_proj.revision_ref, 'reason': '误报复工', 'declared_operator': '班长'}
+
+    # 1. 已钉死状态下预览：立即 409 constraint_conflict，零次读取整批工艺关系与校准配额依据。
+    orig_prepare = void_mod.ReportDependencies.prepare
+    orig_quota = void_mod.adopted_quota_impacts
+    monkeypatch.setattr(
+        void_mod.ReportDependencies, 'prepare', lambda *_a, **_kw: pytest.fail('已钉死预览短路前不应读取整批工艺关系')
+    )
+    monkeypatch.setattr(
+        void_mod, 'adopted_quota_impacts', lambda *_a, **_kw: pytest.fail('已钉死预览短路前不应读取校准配额依据')
+    )
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        blocked_prev = client.post(BASE + '/reports/' + r2['report_ref'] + '/void-preview', json={'input': void_payload})
+    finally:
+        conn.set_trace_callback(None)
+    assert blocked_prev.status_code == 409
+    assert blocked_prev.get_json()['error']['code'] == 'constraint_conflict'
+    assert '钉死' in blocked_prev.get_json()['error']['message']
+    assert not any('Calibration' in stmt for stmt in statements), statements
+    monkeypatch.setattr(void_mod.ReportDependencies, 'prepare', orig_prepare)
+    monkeypatch.setattr(void_mod, 'adopted_quota_impacts', orig_quota)
+
+    # 2. 解钉后预览拿票 -> 确认前重新钉死 -> 提交返回 409 stale_write 且零写入。
+    success(client.post(
+        '/api/workbench/v1/entities/batch/' + b1_ref + '/pin',
+        json={'request_key': 'e2e-reopen-unpin-01', 'input': {'pinned': False}},
+    ))
+    ok_prev = success(client.post(BASE + '/reports/' + r2['report_ref'] + '/void-preview', json={'input': void_payload}))['data']
+    assert ok_prev['can_confirm'] is True
+    success(client.post(
+        '/api/workbench/v1/entities/batch/' + b1_ref + '/pin',
+        json={'request_key': 'e2e-reopen-repin-01', 'input': {'pinned': True}},
+    ))
+    before = all_rows(conn)
+    stale_commit = client.post(
+        BASE + '/reports/' + r2['report_ref'] + '/void',
+        json={'request_key': 'e2e-reopen-stale-01', 'write_token': ok_prev['write_context']['write_token'], 'input': void_payload},
+    )
+    assert stale_commit.status_code == 409
+    assert stale_commit.get_json()['error']['code'] == 'stale_write'
+    assert all_rows(conn) == before
+
+    # 3. 再次解钉并提交成功，之后同键重放仍优先返回原回执。
+    success(client.post(
+        '/api/workbench/v1/entities/batch/' + b1_ref + '/pin',
+        json={'request_key': 'e2e-reopen-unpin-02', 'input': {'pinned': False}},
+    ))
+    ok_prev2 = success(client.post(BASE + '/reports/' + r2['report_ref'] + '/void-preview', json={'input': void_payload}))['data']
+    commit_body = {
+        'request_key': 'e2e-reopen-commit-1',
+        'write_token': ok_prev2['write_context']['write_token'],
+        'input': void_payload,
+    }
+    saved = success(client.post(BASE + '/reports/' + r2['report_ref'] + '/void', json=commit_body))
+    assert saved['result'] == 'committed'
+    replay = success(client.post(BASE + '/reports/' + r2['report_ref'] + '/void', json={**commit_body, 'write_token': 'expired'}))
+    assert replay['replayed'] is True and replay['receipt_ref'] == saved['receipt_ref']
+
+
+def test_void_allows_zero_qty_auxiliary_report_when_downstream_active_and_isolates_prior_plan_adopted_base(field_api):
+    """后道已有实际报工时，撤销本版 0 数量辅助记录且前道仍完工不冲突放行；同工序混有版前/本版报工时撤销各自按版前底座与本版分流。"""
+    api, case = field_api, field_api.case
+    next_op = case.op('OP2', seq=2)
+    case.plan(2, [case.op_id, next_op], start='2026-09-09T11:00:00', end='2026-09-09T12:00:00')
+    tasks = {task['sequence']: task for task in api.read()['data']['tasks']}
+    api.create(case.values(0, actual_start='2026-09-09T08:00:00', actual_end='2026-09-09T08:30:00',
+                           effective_processing_hours=0.5), tasks[1])
+    api.create(case.values(10, actual_start='2026-09-09T08:30:00', actual_end='2026-09-09T10:00:00',
+                           effective_processing_hours=1.5), tasks[1])
+    api.create(case.values(5, actual_start='2026-09-09T11:00:00', actual_end='2026-09-09T12:00:00',
+                           effective_processing_hours=1.0), tasks[2])
+
+    op1_reports = api.detail(api.read()['data']['tasks'][0])['execution']['reports']
+    zero_rec = next(row for row in op1_reports if row['completed_quantity'] == 0)
+    full_rec = next(row for row in op1_reports if row['completed_quantity'] == 10)
+
+    # 撤销 0 数量辅助报工后前道仍 complete（完工 10:00 <= 后道开工 11:00），不再被旧 downstream_execution_exists 误拦。
+    zero_payload, zero_prev = preview(api, zero_rec, '撤销多余 0 件辅助记录')
+    assert zero_prev['can_confirm'] is True and zero_prev['downstream_impacts'] == []
+    assert success(api.client.post(
+        BASE + '/reports/' + zero_rec['report_ref'] + '/void',
+        json=api.body(zero_prev['write_context'], zero_payload),
+    ))['result'] == 'committed'
+
+    # 撤销支撑完工的主报工仍被后道真实执行拦截。
+    full_rec = api.detail(api.read()['data']['tasks'][0])['execution']['reports'][0]
+    _, full_prev = preview(api, full_rec, '尝试撤回主完工记录')
+    assert full_prev['can_confirm'] is False
+    assert {item['code'] for item in full_prev['downstream_impacts']} == {'downstream_requires_completion'}
+
+    # 版前单（v2）+ 本版后建单（v3）：撤销本版单不触发 adopted_conflicts，撤销版前单继续触发 adopted_conflicts。
+    case.plan(3, [case.op_id, next_op], start='2026-09-09T11:00:00', end='2026-09-09T12:00:00')
+    op2_task_v3 = next(task for task in api.read()['data']['tasks'] if task['sequence'] == 2)
+    api.create(case.values(5, actual_start='2026-09-09T12:00:00', actual_end='2026-09-09T13:00:00',
+                           effective_processing_hours=1.0), op2_task_v3)
+    op2_reports = api.detail(op2_task_v3)['execution']['reports']
+    v2_rec = next(row for row in op2_reports if row['recorded_against_plan_ref'] == case.plan_ref(2))
+    v3_rec = next(row for row in op2_reports if row['recorded_against_plan_ref'] == case.plan_ref(3))
+
+    v3_payload, v3_prev = preview(api, v3_rec, '撤销 v3 本版后建报工')
+    assert v3_prev['can_confirm'] is True and v3_prev['downstream_impacts'] == []
+    _, v2_prev = preview(api, v2_rec, '尝试撤销 v2 版前已采用报工')
+    assert v2_prev['can_confirm'] is False
+    assert 'adopted_execution_basis_changed' in {item['code'] for item in v2_prev['downstream_impacts']}
+    assert 'adopted_completion_required' not in {item['code'] for item in v2_prev['downstream_impacts']}
+    assert success(api.client.post(
+        BASE + '/reports/' + v3_rec['report_ref'] + '/void',
+        json=api.body(v3_prev['write_context'], v3_payload),
+    ))['result'] == 'committed'

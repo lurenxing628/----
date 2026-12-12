@@ -116,9 +116,10 @@ def test_operation_detail_is_a_point_lookup(ledger_case, monkeypatch):
 
     ((detail_sql, detail_params),) = statements
     detail_plan = _query_plan(case.conn, detail_sql, detail_params)
-    # 单道工序只核这一道是否在对照范围（仍在 V 里，或它所属的那一批已结案退出），计划基准行按工序反向点查计划行的
-    # 部分索引，跳转身份按工序反向点查全量 (operation_ref, version) 索引；不按版本扫整版，也不扫整表。
-    assert any("idx_schedule_operation_ref_version (operation_ref=? AND version=?)" in step for step in detail_plan)
+    # 单道工序只核这一道是否在对照范围（仍在 V 里按 (version, operation_ref) 唯一索引点查，或它所属的那一批已结案
+    # 退出），计划基准行按工序反向点查计划行的部分索引，跳转身份按工序反向点查全量 (operation_ref, version) 索引；
+    # 不按版本扫整版，也不扫整表。
+    assert any("idx_schedule_version_op_ref_unique (version=? AND operation_ref=?)" in step for step in detail_plan)
     for index in ("idx_schedule_planned_op_ver", "idx_schedule_operation_ref_version"):
         assert any(index + " (operation_ref=? AND version<?)" in step for step in detail_plan), detail_plan
     assert not any(re.search(r"idx_schedule_version_(page|span)|^SCAN TABLE", step) for step in detail_plan), detail_plan
@@ -407,9 +408,9 @@ def test_csv_export_streams_after_the_read_slot_with_the_download_headers(
     with _tracked_slot(monkeypatch) as held:
         original = exports._cell
 
-        def cell(key, value):
+        def cell(key, value, **kwargs):
             encoded.append((case.conn.in_transaction, bool(held)))
-            return original(key, value)
+            return original(key, value, **kwargs)
 
         monkeypatch.setattr(exports, "_cell", cell)
         response = client.get(ANALYTICS + "/export", query_string={"snapshot_ref": token, "format": "csv"})
@@ -657,13 +658,17 @@ def test_records_export_prechecks_active_report_cap_preserving_event_budget_empt
     ledger_case, monkeypatch
 ):
     from core.models.workbench_report import ReportPage
+    from core.services.execution.ledger_reader import ReportEventLimit
     from core.services.report.report_engine import ReportEngine
+    from core.services.workbench.execution.ledger import ExecutionLedgerService, LedgerWindow
+    from core.services.workbench.report import exports as report_exports
     from core.services.workbench.report import facts as report_facts
+    from core.services.workbench.report import queries as report_queries
 
     case = ledger_case
     client = _client(case)
 
-    # 1. 空记录导出保持 422 empty_export（active_cnt == 0 不误触 413）。
+    # 1. 空记录导出保持 422 empty_export（有效报工 0 条不误触 413）。
     empty_snap = client.get(ANALYTICS, query_string={"topic": "records"}).get_json()["meta"]["snapshot_ref"]
     empty_export = client.get(
         ANALYTICS + "/export",
@@ -677,21 +682,17 @@ def test_records_export_prechecks_active_report_cap_preserving_event_budget_empt
         case.task(1, case.op_id),
         case.values(1, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=0.5),
     )
-    case.command(
+    second = case.command(
         "create",
         case.task(1, case.op_id),
         case.values(1, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=0.5),
-    )
+    )["data"]["rows"][0]
     records_snap = client.get(ANALYTICS, query_string={"topic": "records"}).get_json()["meta"]["snapshot_ref"]
     filtered_snap = client.get(ANALYTICS, query_string={"topic": "records", "query": "B1"}).get_json()["meta"]["snapshot_ref"]
     official_snap = client.get(CATALOG + "official-review").get_json()["meta"]["snapshot_ref"]
     util_snap = client.get(CATALOG + "utilization").get_json()["meta"]["snapshot_ref"]
 
-    # B3-m28 + R2-m07：正常无后置筛选 records 导出复用已选计划行主键 schedule_id、透传唯一一次 ensure_export_size 决定，并向 workspace_window 显式传 event_limit=None。
-    from core.services.workbench.execution.ledger import ExecutionLedgerService
-    from core.services.workbench.report import exports as report_exports
-    from core.services.workbench.report import queries as report_queries
-
+    # 无后置筛选 records 导出：台账按报工事件预算分块装载，导出上限按装载出的有效报工条数只判一次。
     export_size_calls = []
     window_limits = []
     real_ensure = report_exports.ensure_export_size
@@ -701,55 +702,49 @@ def test_records_export_prechecks_active_report_cap_preserving_event_budget_empt
         export_size_calls.append(count)
         return real_ensure(count)
 
-    def tracked_window(self, scope, plan_ref, operation_refs, *, include_history, event_limit):
+    def tracked_window(self, scope, operation_refs, *, comparison_plan_ref, include_history, event_limit):
         window_limits.append(event_limit)
         return real_window(
-            self, scope, plan_ref, operation_refs, include_history=include_history, event_limit=event_limit
+            self, scope, operation_refs, comparison_plan_ref=comparison_plan_ref, include_history=include_history,
+            event_limit=event_limit,
         )
 
     with monkeypatch.context() as patch:
         patch.setattr(report_facts, "ensure_export_size", tracked_ensure)
         patch.setattr(report_queries, "ensure_export_size", tracked_ensure)
         patch.setattr(ExecutionLedgerService, "workspace_window", tracked_window)
-        with _statements(case.conn) as ok_statements:
-            ok_records = client.get(
-                ANALYTICS + "/export",
-                query_string={"topic": "records", "format": "csv", "snapshot_ref": records_snap},
-            )
+        ok_records = client.get(
+            ANALYTICS + "/export",
+            query_string={"topic": "records", "format": "csv", "snapshot_ref": records_snap},
+        )
     assert ok_records.status_code == 200
     assert export_size_calls == [2]
-    assert window_limits == [None]
-    (selected_plan_sql,) = [sql for sql in ok_statements if "WITH selected_plan(" in sql]
-    assert "JOIN Schedule s ON s.id = c.schedule_id" in selected_plan_sql
-    assert "basis_kind = 'planned'" not in selected_plan_sql
+    assert [(limit.limit, limit.effective_reports) for limit in window_limits] == [(report_facts.MAX_WINDOW_REPORTS, False)]
+    assert all(isinstance(limit, ReportEventLimit) for limit in window_limits)
 
-    # 2. 无后置筛选 records 导出：event_cnt <= MAX_WINDOW_REPORTS 且 active_cnt > EXPORT_STREAM_MAX_ROWS 时，
-    #    仅执行单条按工序索引聚合计数 SQL，零修订查询、零明细排序，直接返 413 export_too_large。
+    # 2. 无后置筛选 records 导出：有效报工条数超过导出上限时，在台账投影前直接返 413 export_too_large。
     b1_ref = case.ref("batch", "B1")
     b1_records_snap = client.get(ANALYTICS, query_string={"topic": "records", "batch_ref": b1_ref}).get_json()["meta"]["snapshot_ref"]
     with monkeypatch.context() as patch:
         patch.setattr(ReportEngine, "EXPORT_DIRECT_MAX_ROWS", 0)
         patch.setattr(ReportEngine, "EXPORT_STREAM_MAX_ROWS", 1)
-        with _statements(case.conn) as statements:
-            too_many = client.get(
-                ANALYTICS + "/export",
-                query_string={"topic": "records", "format": "csv", "snapshot_ref": records_snap},
-            )
-        assert too_many.status_code == 413 and too_many.get_json()["error"]["code"] == "export_too_large"
-        (count_sql,) = [sql for sql in statements if "WorkbenchProductionReports" in sql]
-        assert "SUM(p.revision_count + p.voided)" in count_sql
-        assert any("idx_wb_execution_reports_operation" in step for step in _query_plan(case.conn, count_sql, ()))
-        assert not any("WorkbenchProductionReportRevisions" in sql for sql in statements), statements
-        assert not any("JOIN Schedule t ON" in sql for sql in statements), statements
-        assert _history_scans(case.conn, statements) == ["SCAN TABLE OperationExecutionStates AS e"]
+        with patch.context() as unprojected:
+            unprojected.setattr(LedgerWindow, "project", lambda *_a, **_k: pytest.fail("must reject before projecting"))
+            with _statements(case.conn) as statements:
+                too_many = client.get(
+                    ANALYTICS + "/export",
+                    query_string={"topic": "records", "format": "csv", "snapshot_ref": records_snap},
+                )
+            assert too_many.status_code == 413 and too_many.get_json()["error"]["code"] == "export_too_large"
+            assert _history_scans(case.conn, statements) == ["SCAN TABLE OperationExecutionStates AS e"]
 
-        with _statements(case.conn) as batch_statements:
-            batch_too_many = client.get(
-                ANALYTICS + "/export",
-                query_string={"topic": "records", "batch_ref": b1_ref, "format": "csv", "snapshot_ref": b1_records_snap},
-            )
-        assert batch_too_many.status_code == 413 and batch_too_many.get_json()["error"]["code"] == "export_too_large"
-        assert _history_scans(case.conn, batch_statements) == []
+            with _statements(case.conn) as batch_statements:
+                batch_too_many = client.get(
+                    ANALYTICS + "/export",
+                    query_string={"topic": "records", "batch_ref": b1_ref, "format": "csv", "snapshot_ref": b1_records_snap},
+                )
+            assert batch_too_many.status_code == 413 and batch_too_many.get_json()["error"]["code"] == "export_too_large"
+            assert _history_scans(case.conn, batch_statements) == []
 
         # 3. 带后置筛选 records 导出及目录报表 CSV 导出：统一在 ReportPage.order 全量排序前拦下 413 export_too_large，且绝不进入查询专用的 ReportPage.apply。
         patch.setattr(ReportPage, "order", lambda *_a, **_k: pytest.fail("must reject before sorting"))
@@ -765,7 +760,7 @@ def test_records_export_prechecks_active_report_cap_preserving_event_budget_empt
         )
         assert util_csv_too_many.status_code == 413 and util_csv_too_many.get_json()["error"]["code"] == "export_too_large"
 
-    # 4. official-review 导出按工序数（1 道 <= 1）而非报工数（2 条 > 1）判限，不受 records 20,000 上限影响。
+    # 4. official-review 导出按工序数（1 道 <= 1）而非报工数（2 条 > 1）判限，不受 records 导出上限影响。
     with monkeypatch.context() as patch:
         patch.setattr(ReportEngine, "EXPORT_DIRECT_MAX_ROWS", 0)
         patch.setattr(ReportEngine, "EXPORT_STREAM_MAX_ROWS", 1)
@@ -773,33 +768,19 @@ def test_records_export_prechecks_active_report_cap_preserving_event_budget_empt
         official_xlsx = client.get(CATALOG + "official-review/export", query_string={"snapshot_ref": official_snap})
         assert official_ok.status_code == 200 and official_xlsx.status_code == 200
 
-    # 5. B3-M02 真实生产阈值回归：同一导出范围内 21,000 条有效报工 + 15,000 条已撤销报工
-    #    （有效行 21,000 <= 50,000 但 > 20,000；总事件 21,000 + 15,000*2 = 51,000 > 50,000）时，
-    #    records 导出优先返回 413 query_too_large 而非 export_too_large。
-    op_ref, task_ref = case.conn.execute(
-        "SELECT operation_ref, task_ref FROM Schedule WHERE version = 1"
-    ).fetchone()
-    plan_ref = case.plan_ref(1)
-    bulk_rows = [
-        (f"{idx:048x}", f"BULK-A-{idx}", op_ref, task_ref, plan_ref, 0)
-        for idx in range(1, 20999)
-    ] + [
-        (f"{idx + 30000:048x}", f"BULK-V-{idx}", op_ref, task_ref, plan_ref, 1)
-        for idx in range(1, 15001)
-    ]
-    with case.conn:
-        case.conn.executemany(
-            "INSERT INTO WorkbenchProductionReports("
-            "report_ref, report_no, report_no_generated, operation_ref, "
-            "recorded_against_task_ref, recorded_against_plan_ref, source, "
-            "recorded_at, revision_count, voided, completed_quantity"
-            ") VALUES (?, ?, 0, ?, ?, ?, 'manual', '2026-09-09T10:00:00', 1, ?, 1)",
-            bulk_rows,
-        )
-    bulk_snap = client.get(ANALYTICS, query_string={"topic": "records"}).get_json()["meta"]["snapshot_ref"]
-    over_budget = client.get(
-        ANALYTICS + "/export",
-        query_string={"topic": "records", "format": "csv", "snapshot_ref": bulk_snap},
-    )
-    assert over_budget.status_code == 413 and over_budget.get_json()["error"]["code"] == "query_too_large"
-    assert report_facts.MAX_WINDOW_REPORTS == 50000 and ReportEngine.EXPORT_STREAM_MAX_ROWS == 20000
+    # 5. 报工事件预算先于导出上限：更正一次后 2 条有效报工共 3 个报工事件（每次保存的修订各算一个）。
+    #    预算不够装下这些事件时返 413 query_too_large；预算够、有效报工超过导出上限时才返 export_too_large。
+    case.command("correct", second["report_ref"], {
+        "original_revision_ref": second["revision_ref"], "reason": "按现场记录改完工时刻",
+        "actual_end": "2026-09-09T10:30:00"})
+    corrected_snap = client.get(ANALYTICS, query_string={"topic": "records"}).get_json()["meta"]["snapshot_ref"]
+    for budget, code in ((2, "query_too_large"), (3, "export_too_large")):
+        with monkeypatch.context() as patch:
+            patch.setattr(report_facts, "MAX_WINDOW_REPORTS", budget)
+            patch.setattr(ReportEngine, "EXPORT_DIRECT_MAX_ROWS", 0)
+            patch.setattr(ReportEngine, "EXPORT_STREAM_MAX_ROWS", 1)
+            limited = client.get(
+                ANALYTICS + "/export",
+                query_string={"topic": "records", "format": "csv", "snapshot_ref": corrected_snap},
+            )
+        assert limited.status_code == 413 and limited.get_json()["error"]["code"] == code, (budget, limited.get_json())

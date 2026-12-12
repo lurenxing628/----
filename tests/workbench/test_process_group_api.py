@@ -46,6 +46,11 @@ def _update_resource_via_api(api, kind, code, payload):
     )
 
 
+def _keep_backup_supplier(api):
+    """全厂至少要留一家可用供应商：另备一家与本零件工序无关的可用供应商，停用工序所用的供应商才不被这条保护拦下。"""
+    api.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('PROC-S-KEEP','备用外协厂',2,'active')")
+
+
 @pytest.mark.parametrize("action", ("route_confirm", "source_confirm", "hours_confirm", "groups_confirm"))
 def test_single_part_write_context_ignores_unrelated_template_changes(stage_api, action):
     api = stage_api
@@ -128,7 +133,8 @@ def test_merged_group_ignores_retained_member_days_in_current_diagnostics(stage_
     assert operation["external_days_source"] == "group" and not operation["issues"]
     assert api.rows("PartOperations", "part_no=? AND source='external'", (PART,))[0]["ext_days"] == 9.5
     path = "/api/workbench/v1/entities/batch/" + api.ref("batch", "PROC-B")
-    assert success(api.client.get(path))["data"]["template"]["complete"]
+    template = success(api.client.get(path))["data"]["template"]
+    assert template["ready"] and template["diagnostics"] == [] and "complete" not in template
     with api.database() as conn:
         overview = MasterOverviewService(conn)
         scope, _ = overview.read(as_of=datetime.now(), bind_snapshot=lambda _state, _as_of: None)
@@ -170,10 +176,11 @@ def test_batch_detail_ignores_retained_member_days_of_merged_context(unscheduled
 
 
 @pytest.mark.parametrize("status_code", ["inactive", "pending_review"])
-def test_supplier_service_status_change_invalidates_confirmations_and_surfaces_diagnostics(stage_api, status_code):
+def test_supplier_status_change_settles_referencing_parts_both_ways_and_surfaces_diagnostics(stage_api, status_code):
     from core.services.workbench.master.overview import MasterOverviewService
 
     api = stage_api
+    _keep_backup_supplier(api)
     api.prepare()
     api.confirm("hours_confirm", api.hours())
     assert api.detail()["data"]["workflow"]["ready"]
@@ -194,11 +201,26 @@ def test_supplier_service_status_change_invalidates_confirmations_and_surfaces_d
     assert external["confirmation"]["hours"]["state"] == "unconfirmed"
     assert any(row["code"] == "supplier_invalid" for row in external["issues"])
     path = "/api/workbench/v1/entities/batch/" + api.ref("batch", "PROC-B")
-    assert not success(api.client.get(path))["data"]["template"]["complete"]
+    template = success(api.client.get(path))["data"]["template"]
+    assert not template["ready"] and "complete" not in template
+    assert any("供应商" in item["message"] for item in template["diagnostics"])
+
+    # 重新启用后资料又齐了：同一次资源写入当场结算，零件与工序的章自动盖回，不需要人再去保存。
+    _update_resource_via_api(api, "supplier", "PROC-S", {"fields": {"status": "active"}})
+    entity = api.detail()["data"]
+    assert entity["workflow"]["ready"]
+    assert all(entity["workflow"][stage]["confirmed_at"] for stage in ("route", "source", "hours"))
+    external = next(row for row in entity["operations"] if row["source"] == "external")
+    assert external["confirmation"]["source"]["state"] == "confirmed"
+    assert external["confirmation"]["hours"]["state"] == "confirmed"
+    assert not external["issues"]
+    template = success(api.client.get(path))["data"]["template"]
+    assert template["ready"] and template["diagnostics"] == []
 
 
 def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
     api = unscheduled_stage_api
+    _keep_backup_supplier(api)
     with api.database() as conn:
         conn.execute(
             "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('PROC-S2','另一热处理厂',3.25,'active')"
@@ -237,9 +259,9 @@ def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
     detail = api.detail()["data"]
     assert detail["external_groups"][0]["total_days"] == 8.125
     assert detail["operations"][1]["external_days_source"] == "group"
-    assert detail["workflow"]["source"]["state"] == "confirmed" and not detail["workflow"]["ready"]
+    assert detail["workflow"]["source"]["state"] == "confirmed" and detail["workflow"]["ready"]
     assert api.rows("PartOperations", "part_no=? AND seq=20", (PART,))[0]["ext_days"] == 3.25
-    api.confirm("hours_confirm", api.hours())
+    assert api.confirm("hours_confirm", api.hours())["result"] == "unchanged"
     assert api.detail()["data"]["workflow"]["ready"]
 
     part_row = api.rows("Parts", "part_no=?", (PART,))[0]
@@ -247,31 +269,21 @@ def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
     op_rows = api.rows("PartOperations", "part_no=? AND status='active'", (PART,))
     assert all(row["source_confirmed_at"] and row["hours_confirmed_at"] for row in op_rows)
 
-    # 通过正规外协段写入口修改周期后再改回原值 8.125：仍保持未确认，必须重新执行 hours_confirm 才恢复 ready。
+    # 通过正规外协段写入口修改周期后再改回原值 8.125：资料始终齐全，结算保持 ready，无需二次确认。
     api.confirm("groups_confirm", edit(api, days=9.5))
     changed = api.detail()["data"]
-    assert not changed["workflow"]["ready"]
-    assert changed["workflow"]["hours"]["state"] == "unconfirmed"
-    assert all(
-        row["confirmation"]["hours"]["state"] == "unconfirmed"
-        for row in changed["operations"]
-        if row["source"] == "external"
-    )
-    assert all(
-        row["confirmation"]["hours"]["state"] == "confirmed"
-        for row in changed["operations"]
-        if row["source"] == "internal"
-    )
+    assert changed["workflow"]["ready"]
+    assert changed["workflow"]["hours"]["state"] == "confirmed"
+    assert all(row["confirmation"]["hours"]["state"] == "confirmed" for row in changed["operations"])
     api.confirm("groups_confirm", edit(api, days=8.125))
     reverted = api.detail()["data"]
     assert reverted["external_groups"][0]["total_days"] == 8.125
-    assert not reverted["workflow"]["ready"]
-    assert reverted["workflow"]["hours"]["state"] == "unconfirmed"
-    api.confirm("hours_confirm", api.hours())
+    assert reverted["workflow"]["ready"]
+    assert reverted["workflow"]["hours"]["state"] == "confirmed"
     assert api.detail()["data"]["workflow"]["ready"]
 
     detail = success(api.client.get(path))
-    assert detail["data"]["template"]["complete"]
+    assert detail["data"]["template"]["ready"] and detail["data"]["template"]["diagnostics"] == []
     preview = success(
         api.client.post(path + "/sync-preview", json={"input": {}, "snapshot_ref": detail["meta"]["snapshot_ref"]})
     )["data"]
@@ -289,11 +301,13 @@ def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
     operations = success(api.client.get(path))["data"]["operations"]
     external = [row for row in operations if row["source"] == "external"]
     assert len(external) == 2 and {row["resources"]["supplier"]["business_code"] for row in external} == {"PROC-S"}
-    # 预检的 after 行与确认后的批次工序同形：字段是批次工序的子集，分件号、资源与比较用的 *_ref 逐道一致。
-    after = {row["sequence"]: row["after"] for row in preview["changes"] if row["after"] is not None}
+    # 预检里按模板插入的工序（新增、替换）的 after 行与确认后的批次工序同形：字段是批次工序的子集，分件号、资源与
+    # 比较用的 *_ref 逐道一致。
+    after = {row["sequence"]: row["after"] for row in preview["changes"] if row["outcome"] in ("replace", "add")}
+    inserted = {row["sequence"]: row for row in operations if row["sequence"] in after}
     keys = ("piece_id", "resources", "machine_ref", "operator_ref", "supplier_ref", "op_type_ref")
-    assert all(set(after[row["sequence"]]) <= set(row) for row in operations)
-    assert {row["sequence"]: {key: row[key] for key in keys} for row in operations} == {
+    assert set(inserted) == set(after) and all(set(after[sequence]) <= set(row) for sequence, row in inserted.items())
+    assert {sequence: {key: row[key] for key in keys} for sequence, row in inserted.items()} == {
         sequence: {key: row[key] for key in keys} for sequence, row in after.items()}
 
     # separate 组保留默认供应商 PROC-S，但成员工序全部指派给 PROC-S2：
@@ -310,7 +324,7 @@ def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
     _update_resource_via_api(api, "supplier", "PROC-S", {"fields": {"status": "inactive"}})
     assert api.detail()["data"]["workflow"]["ready"]
     detail = success(api.client.get(path))
-    assert detail["data"]["template"]["complete"]
+    assert detail["data"]["template"]["ready"] and detail["data"]["template"]["diagnostics"] == []
     success(api.client.post(path + "/sync-preview", json={"input": {}, "snapshot_ref": detail["meta"]["snapshot_ref"]}))
 
     _update_resource_via_api(api, "supplier", "PROC-S2", {"fields": {"status": "inactive"}})
@@ -465,10 +479,10 @@ def test_hours_confirm_rejections_point_at_member_cycles_group_totals_and_zero_h
     _field_rejection(api.post("hours_confirm", api.body("hours_confirm", payload)), "group_cycle_only",
                      ["operations." + operations[20] + ".external_days"])
 
-    # 未确认的零单件工时要先确认：指回每一道零工时工序的单件工时格。
-    payload = {**api.hours(), "confirm_zero_unit_hours": False}
-    _field_rejection(api.post("hours_confirm", api.body("hours_confirm", payload)),
-                     "zero_unit_hours_confirmation_required", ["operations." + operations[30] + ".unit_hours"])
+    # 单件工时为 0 直接通过，不再接受多余的 confirm_zero_unit_hours 键。
+    extra = {**api.hours(), "confirm_zero_unit_hours": False}
+    rejected(api.post("hours_confirm", api.body("hours_confirm", extra)), "invalid_input", 400)
+    assert api.confirm("hours_confirm", api.hours())["result"] in ("committed", "unchanged")
 
     # 外协段改成逐序后，外协工序的周期不能留空。
     api.execute("UPDATE ExternalGroups SET merge_mode='separate' WHERE group_id='PROC-G'")

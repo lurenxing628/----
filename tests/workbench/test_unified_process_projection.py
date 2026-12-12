@@ -1,18 +1,27 @@
 """Shared saved facts keep objective units, origins and full scopes in one export."""
 
+import csv
+import io
+import json
+from contextlib import nullcontext
 from copy import deepcopy
+from datetime import date, datetime
 from types import SimpleNamespace
 
 import pytest
+from openpyxl import load_workbook
 
+from core.infrastructure.transaction import TransactionManager
 from core.models.objective import best_score_schema
+from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.scheduler.run.optimizer.process_evidence import POINT_BUDGET, sample_elapsed_points
 from core.services.scheduler.run.optimizer.shared_budget import SharedSearchBudget
-from core.services.scheduler.run.optimizer.shared_process import (
-    UNIFIED_PROCESS_VERSION,
-    build_shared_process,
-    numeric_score,
-)
+from core.services.scheduler.run.optimizer.shared_process import UNIFIED_PROCESS_VERSION, build_shared_process
+from core.services.workbench.batch.facts import BatchFacts
+from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
+from core.services.workbench.batch.scope import BatchFactScope
+from core.services.workbench.facts.decision_selection_explanation import objective_winner_reason_text
 from core.services.workbench.facts.unified_process import prepare_unified_process, project_unified_process
 from core.services.workbench.run.decision_process import (
     normalize_process_filters,
@@ -21,13 +30,21 @@ from core.services.workbench.run.decision_process import (
     resolve_process_filters,
 )
 from core.services.workbench.run.decision_process_export import process_csv, process_export_tables
+from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.shared_schedule_archive import (
     _failure,
     _result,
     arrangement_search,
     observation_events,
     observe_arrangement,
+    search_winner_event_ids,
 )
+from tests.workbench.run_candidate_adoption_support import INTENT
+from tests.workbench.run_candidate_adoption_support import service as adoption_service
+from tests.workbench.run_candidate_support import BASE, api, compute
+from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.test_run_decision_api import decision
+from tests.workbench.test_run_decision_impact_api import detail
 
 
 def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run():
@@ -36,7 +53,7 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     run_ref, first_ref, viewer_ref = reference(900), reference(901), reference(902)
     full_operations = [reference(index) for index in range(1, 701)]
     scopes = {"1": {"scheduled_operation_refs": full_operations[:1], "complete_batch_refs": [reference(800)],
-                    "objective_scope": "completed_batches_only", "components_known": False, "is_complete": False},
+                    "objective_scope": "unknown", "components_known": False, "is_complete": False},
               "2": {"scheduled_operation_refs": full_operations, "complete_batch_refs": [reference(800), reference(801)],
                     "objective_scope": "all_batches", "components_known": True, "is_complete": True}}
     events = [{"event_id": index, "event_type": "archive_observation", "elapsed_ms": elapsed,
@@ -149,10 +166,11 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     for direction in (projected, tardiness, changeover):
         assert direction["summary"]["first_improvement_elapsed_ms"] == direction["summary"]["last_improvement_elapsed_ms"] == 35
 
+    run_options = {"primary_objective": "min_overdue", "target_objectives": targets}
     source = SimpleNamespace(run={"run_ref": run_ref}, rows=[{"candidate_ref": row["candidate_ref"]} for row in candidates],
-        saved_process=process, selected_ref=first_ref, scope={"selected_candidate_ref": first_ref,
-        "reference": {"candidate_ref": viewer_ref}, "run_options": {"primary_objective": "min_overdue", "target_objectives": targets}},
-        baseline={"candidate_ref": viewer_ref})
+        saved_process=process, selected_ref=first_ref, context={"run_options": run_options},
+        scope={"selected_candidate_ref": first_ref, "reference": {"candidate_ref": viewer_ref}, "run_options": run_options},
+        baseline={"candidate_ref": viewer_ref}, basis={"strategy_cards": None, "objective_winner_reasons": {}})
     source._candidate_reference = lambda ref: None if ref is None else next(row for row in candidates if row["candidate_ref"] == ref)
     source.saved_candidate_catalog = lambda ref, fields=None: {key: value for key, value in next(
         row for row in candidates if row["candidate_ref"] == ref).items() if fields is None or key in fields}
@@ -232,6 +250,10 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     assert len(all_filtered_tables["范围成员"][1]) == len(tables["范围成员"][1])
     for target in rows("目标预算"):
         assert target["首次真实评分改善（毫秒）"] == target["最后真实评分改善（毫秒）"] == 35
+        assert target["方向无赢家原因码"] is None and target["方向无赢家原因"] is None
+    # 普通无正式版首排（strategy_cards is None）保留档案代表 final 且不输出无赢家原因。
+    assert first_page["progress"]["winner_reason_code"] is None and first_page["progress"]["winner_reason_text"] is None
+    assert "final" in first_page["progress"]["points"][-1]["flags"]
     members = rows("范围成员")
     assert len(members) == sum(len(scope[key]) for scope in scopes.values() for key in ("scheduled_operation_refs", "complete_batch_refs"))
     assert [row["成员永久编号"] for row in members
@@ -275,7 +297,10 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     shared = arrangement_search("min_overdue")
     shared.phase = "initial_construct"
     observe_arrangement(shared, "min_overdue", worse, order=worse_order, origin="real_arrangement", elapsed_ms=10)
-    initial = build_shared_process(shared, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"])
+    initial = build_shared_process(
+        shared.ledger, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"],
+        winner_event_ids=search_winner_event_ids(shared),
+    )
     observed = observation_events(shared)
     assert observed[0]["initialized_objectives"] == targets and observed[0]["improved_objectives"] == []
     for target in initial["targets"].values():
@@ -287,7 +312,10 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     observed = observation_events(shared)
     assert observed[1]["improved_objectives"] == targets
     assert observed[2]["content_reused"] and observed[2]["improved_objectives"] == []
-    actual = build_shared_process(shared, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"])
+    actual = build_shared_process(
+        shared.ledger, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"],
+        winner_event_ids=search_winner_event_ids(shared),
+    )
     for target in actual["targets"].values():
         assert target["first_improvement_elapsed_ms"] == target["last_improvement_elapsed_ms"] == 15
         assert [(point["elapsed_ms"], point["source_event_id"]) for point in target["points"]
@@ -295,17 +323,34 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
         assert "strict_improvement" not in target["points"][0]["flags"]
         assert target["points"][-1]["elapsed_ms"] == 100 and target["points"][-1]["flags"] == ["final"]
 
-    # The same real collector at the last bucket boundary loses its 999ms point while keeping the saved time.
+    # Within POINT_BUDGET, all points (including 999ms strict_improvement and 1000ms final) are preserved.
     sampled = arrangement_search("min_overdue")
     observe_arrangement(sampled, "min_overdue", worse, order=worse_order, origin="real_arrangement", elapsed_ms=10)
     observe_arrangement(sampled, "min_overdue", better, order=better_order, origin="real_arrangement", elapsed_ms=999)
-    sampled_process = build_shared_process(sampled, runtime_ms=1000, stop_reason="completed", decode_stats={}, budget_stats=process["budget"])
+    sampled_process = build_shared_process(
+        sampled.ledger, runtime_ms=1000, stop_reason="completed", decode_stats={}, budget_stats=process["budget"],
+        winner_event_ids=search_winner_event_ids(sampled),
+    )
     for target in sampled_process["targets"].values():
         assert target["first_improvement_elapsed_ms"] == target["last_improvement_elapsed_ms"] == 999
-        assert target["sampling"]["event_total_count"] == 3 and target["sampling"]["retained_point_count"] == 2
-        assert [point["elapsed_ms"] for point in target["points"]] == [10, 1000]
-        assert all("strict_improvement" not in point["flags"] for point in target["points"])
+        assert target["sampling"]["event_total_count"] == 3 and target["sampling"]["retained_point_count"] == 3
+        assert [point["elapsed_ms"] for point in target["points"]] == [10, 999, 1000]
+        assert "strict_improvement" in target["points"][1]["flags"]
         assert target["points"][-1]["flags"] == ["final"]
+
+    # Above POINT_BUDGET, sampler keeps mandatory milestones plus the last non-milestone point per bucket.
+    over_points = [
+        {"elapsed_ms": 0, "flags": ["first_valid"]},
+        *({"elapsed_ms": i * 2, "flags": ["strict_improvement"] if i == 100 else []} for i in range(1, POINT_BUDGET + 25)),
+        {"elapsed_ms": 1000, "flags": ["final"]},
+    ]
+    kept, meta = sample_elapsed_points(over_points, elapsed_ms=1000)
+    assert meta["event_total_count"] == len(over_points)
+    assert meta["bucket_count"] == POINT_BUDGET - 2
+    assert meta["retained_point_count"] == len(kept) <= POINT_BUDGET
+    assert len(kept) < len(over_points)
+    assert kept[0]["flags"] == ["first_valid"] and kept[-1]["flags"] == ["final"]
+    assert kept[1]["elapsed_ms"] > over_points[1]["elapsed_ms"]
 
     # Only strict changes within the same known partial scope count; a new scope initializes separately. (A decode
     # reports every operation it leaves out as a failure, so its scope is never unknown within a known run.)
@@ -322,21 +367,29 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
     assert partial_observed[1]["partial_group_improved_objectives"] == targets
     assert partial_observed[2]["partial_group_improved_objectives"] == []
     assert partial_observed[2]["score_scope"] != partial_observed[1]["score_scope"]
-    partial_process = build_shared_process(partial, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"])
+    partial_process = build_shared_process(
+        partial.ledger, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"],
+        winner_event_ids=search_winner_event_ids(partial),
+    )
+    partial_events_by_id = {ev["event_id"]: ev for ev in partial_process["events"]}
     for target in partial_process["targets"].values():
         assert target["first_improvement_elapsed_ms"] == target["last_improvement_elapsed_ms"] == 15
         assert [point["elapsed_ms"] for point in target["points"] if "strict_improvement" in point["flags"]] == [15]
         assert target["points"][-1]["flags"] == ["final"]
+        for point in target["points"]:
+            source = partial_events_by_id[point["source_event_id"]]
+            assert point["scope_ref"] == source["scope_ref"]
+            if "final" not in point["flags"]:
+                assert point["elapsed_ms"] == source["elapsed_ms"]
 
-    # Point provenance must match the actual improving event, even when its score is unchanged.
-    for mismatch in ({"elapsed_ms": 16}, {"score_scope": partial_observed[2]["score_scope"]}):
-        inconsistent = SimpleNamespace(archive=partial.archive, events=partial.events, actions=partial.actions,
-            bridges=partial.bridges, evidence_event_ids=partial.evidence_event_ids,
-            trajectories={name: [{**partial.trajectories[name][1], **mismatch}] for name in targets})
-        invalid = build_shared_process(inconsistent, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"])
-        for target in invalid["targets"].values():
-            assert target["first_improvement_elapsed_ms"] is target["last_improvement_elapsed_ms"] is None
-            assert all("strict_improvement" not in point["flags"] for point in target["points"])
+    # Explicit winner_event_ids drives the final point directly from the ledger's recorded event.
+    overridden = build_shared_process(
+        partial.ledger, runtime_ms=100, stop_reason="completed", decode_stats={}, budget_stats=process["budget"],
+        winner_event_ids={name: partial_observed[0]["event_id"] for name in targets},
+    )
+    for target in overridden["targets"].values():
+        assert target["points"][-1]["source_event_id"] == partial_observed[0]["event_id"]
+        assert target["points"][-1]["flags"] == ["final"]
 
     # A restored archive entry refreshes its evidence_event_ids to the restoring event. The archive keeps one
     # payload here, so the better entry evicts the first and another decision reproducing it restores it.
@@ -360,7 +413,73 @@ def test_shared_process_projection_and_export_keep_actual_objectives_and_one_run
         assert restored_archive.entry(first_id).evidence_origin["origin"] == "restored_decode"
 
 
-def test_numeric_score_keeps_only_finite_numbers_in_their_positions():
-    score = [2, 1.5, True, float("nan"), float("inf"), 10 ** 400, "3"]
-    assert numeric_score(score, components_known=True) == [2, 1.5, None, None, None, None, None]
-    assert numeric_score(score, components_known=False) == [2] + [None] * 6
+def test_missing_material_strategy_cards_project_unavailable_scores_and_export_consistently(candidate_case):
+    """真实缺料三卡运行：三方向均输出 score_components_unavailable、保留观察点、无伪 final、未知评分分量为 null，API 与 CSV/XLSX 一致。"""
+    case = candidate_case
+    _, v1_refs = compute(case, case.settings("B1"))
+    adopter = adoption_service(case.conn)
+    checked = adopter.preview(v1_refs[0])
+    assert checked["validation"]["can_adopt"] is True
+    assert adopter.adopt(v1_refs[0], checked["write_context"]["write_token"], "missing-mat-adopt-v1", INTENT)["result"] == "committed"
+
+    case.batch("B2", quantity=3, due_date="2026-09-12")
+    op_b2 = case.operation("B2", seq=1, setup_hours=0, unit_hours=1.0)
+    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
+    case.conn.commit()
+    op_b2_ref = case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1", (str(op_b2),)).fetchone()[0]
+    with TransactionManager(case.conn).transaction():
+        b2_ref = case.ref("batch", "B2")
+        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True, mode="single_instance", target_ref=b2_ref)
+        WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, b2_ref, normalize_material_changes({
+            "removed_keys": [],
+            "rows": [{"row_key": None, "material_ref": case.ref("material", "STEEL"), "required_quantity": 3,
+                      "available_quantity": 0, "operation_ref": op_b2_ref, "arrivals": []}],
+        }))
+
+    accepted = case.accept(key="missing-mat-run-v2-key", settings=case.settings("B1", "B2", material_strategy="stage"))
+    executed = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert executed is not None
+    run_ref, refs = executed["run_ref"], [row["candidate_ref"] for row in executed["candidates"]]
+    raw = json.loads(case.conn.execute("SELECT process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (run_ref,)).fetchone()[0])
+    targets, code = raw["target_objectives"], "score_components_unavailable"
+    expected_text = objective_winner_reason_text(code)
+
+    client, _ = api(case)
+    query = {"selected_candidate_ref": refs[0], "reference_candidate_ref": refs[-1]}
+    overview = decision(client, run_ref, **query)
+    assert len(overview["data"]["candidates"]) == 3
+    basis = overview["data"]["selection_basis"]
+    assert basis["objective_winners"] == dict.fromkeys(targets, None)
+    assert basis["objective_winner_reasons"] == dict.fromkeys(targets, code)
+    assert raw["scopes"] and all(not s["components_known"] and not s["is_complete"] and s["objective_scope"] == "unknown" for s in raw["scopes"].values())
+
+    export_path = BASE + "/runs/" + run_ref + "/decision/export"
+    for objective in targets:
+        resp = detail(client, run_ref, "process", **dict(query, objective=objective, record_kind="progress", size=50))
+        progress = resp["data"]["progress"]
+        assert (progress["winner_reason_code"], progress["winner_reason_text"]) == (code, expected_text)
+        assert raw["targets"][objective]["best_entry_id"] is None and len(progress["points"]) >= 1
+        assert all("final" not in pt["flags"] and pt["primary_value"] is None and pt["score"][0] == 0 and all(v is None for v in pt["score"][1:]) for pt in progress["points"])
+        csv_resp = client.get(export_path, query_string=dict(query, objective=objective, record_kind="progress", snapshot_ref=resp["meta"]["snapshot_ref"], section="process", format="csv"))
+        assert csv_resp.status_code == 200, csv_resp.get_json()
+        csv_rows = list(csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig"))))
+        csv_budget, = [r for r in csv_rows if r["record_kind"] == "objective_budget"]
+        assert (csv_budget["优化方向"], csv_budget["方向无赢家原因码"], csv_budget["方向无赢家原因"]) == (objective, code, expected_text)
+        csv_points = [r for r in csv_rows if r["record_kind"] == "progress_point"]
+        assert len(csv_points) == len(progress["points"])
+        assert all(r["业务主值"] == "" and r["评分分量0"] == "0" and all(r[f"评分分量{i}"] == "" for i in range(1, 6)) and "最终" not in r["进步标记"] for r in csv_points)
+
+    xlsx_resp = client.get(export_path, query_string=dict(query, snapshot_ref=overview["meta"]["snapshot_ref"], section="all", format="xlsx"))
+    assert xlsx_resp.status_code == 200, xlsx_resp.get_json()
+    book = load_workbook(io.BytesIO(xlsx_resp.data), read_only=True, data_only=False)
+    try:
+        sheet_rows = lambda name: (lambda it, h: [dict(zip(h, c)) for c in it])(book[name].iter_rows(min_row=2), [c.value for c in next(book[name].iter_rows(max_row=1))])
+        b_rows, p_rows = sheet_rows("目标预算"), sheet_rows("进步事件")
+        assert [r["优化方向"].value for r in b_rows] == targets
+        for row in b_rows:
+            for col, val in (("方向无赢家原因码", code), ("方向无赢家原因", expected_text)):
+                assert (row[col].value, row[col].data_type, row[col].number_format) == (val, "s", "@")
+        assert len(p_rows) == sum(len(raw["targets"][obj]["points"]) for obj in targets)
+        assert all(r["业务主值"].value is None and r["评分分量0"].value == 0 and all(r[f"评分分量{i}"].value is None for i in range(1, 6)) and "最终" not in str(r["进步标记"].value) for r in p_rows)
+    finally:
+        book.close()

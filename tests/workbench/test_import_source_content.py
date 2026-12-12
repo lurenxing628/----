@@ -10,7 +10,8 @@ from core.models.workbench_execution import ProductionReport
 from core.models.workbench_field_report_source import PreparedFieldReportSource
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.services.execution.projection import generated_report_content_index, project_execution
-from core.services.workbench.execution.field_report_files import FieldReportFileService
+from core.services.workbench.execution.field_file_cohort import FieldFileTargets
+from core.services.workbench.execution.field_report_files import FieldReportFileService, PreviewPresentation
 from tests.workbench.plan_catalog_support import ensure_history_head
 
 
@@ -31,34 +32,36 @@ _TASK_REF = "a" * 48
 _AMBIGUOUS = "内容相同的导入报工无法唯一对应，请填写原报工编号。"
 
 
-def _report_row(row=2, report_no=""):
-    """一行按模板解码出来的报工：当前任务的身份列齐全，设备人员留空。"""
+def _report_row(row=2, report_no="", *, operation_ref=""):
+    """一行按模板解码出来的报工：当前任务的身份列（含工序永久编号）齐全，设备人员留空。"""
     return {"row": row, "values": {"report_no": report_no, "batch_id": "B1", "operation_label": "1 Turning",
             "completed_quantity": 1, "actual_start": "2026-10-01T08:00:00", "actual_end": "2026-10-01T09:00:00",
             "effective_processing_hours": 1.0, "machine_label": "", "operator_label": "", "remark": "original",
-            "task_ref": _TASK_REF, "operation_scope": "共同工序", "piece_id": ""}, "errors": []}
+            "task_ref": _TASK_REF, "operation_scope": "共同工序", "piece_id": "", "operation_ref": operation_ref},
+            "errors": []}
 
 
-def _task(operation_ref: str, reports=(), *, generated_excel_report_nos=()):
-    """批量 10 件的自制共同工序，执行投影与生成单号内容索引均由生产聚合按 ``reports`` 真实算出。"""
+def _targets(operation_ref: str, reports=(), *, generated_excel_report_nos=()):
+    """文件里唯一的任务编号是这道批量 10 件的自制共同工序在当前正式计划里的在用任务；空单号内容索引由生产聚合按
+    ``reports`` 真实算出。"""
     operation = {"operation_ref": operation_ref, "id": 1, "identity_active": True, "source": "internal",
                  "piece_id": None, "batch_quantity": 10}
     execution = project_execution(operation, list(reports), current_task_ref=_TASK_REF,
-                                  comparison_task_ref=None, plan_identity=None)
+                                  comparison_task_ref=None, plan_identity=None,
+                                  open_pause=None, finish_estimate=None, has_effective_pause=False)
     generated = frozenset(generated_excel_report_nos)
     active_rows = [{"report_no_generated": 1 if report.report_no in generated else 0} for report in reports]
-    return {
-        "task_ref": _TASK_REF,
-        "operation_ref": operation_ref,
-        "batch_id": "B1",
-        "operation_label": "1 Turning",
-        "piece_id": None,
-        "execution": execution,
-        "generated_report_index": generated_report_content_index(
+    source = {"task_ref": _TASK_REF, "operation_ref": operation_ref, "batch_id": "B1", "seq": 1,
+              "op_type_name": "Turning", "piece_id": None}
+    return FieldFileTargets(
+        sources={_TASK_REF: source},
+        current_tasks={operation_ref: _TASK_REF},
+        content_indexes={operation_ref: generated_report_content_index(
             {"active_reports": {operation_ref: active_rows}, "projections": {operation_ref: execution}},
             operation_ref,
-        ),
-    }
+        )},
+        before_projections={operation_ref: execution},
+    )
 
 
 def _saved_report(operation_ref: str, report_no: str, payload: dict, *, seed: str = "1") -> ProductionReport:
@@ -78,6 +81,7 @@ def _saved_report(operation_ref: str, report_no: str, payload: dict, *, seed: st
         remark=payload.get("remark", ""),
         recorded_at="2026-10-01T09:00:00",
         revision_ref=seed * 47 + "a",
+        temporary_cover=False,
     )
 
 
@@ -116,61 +120,71 @@ def _operation_ref(service: FieldReportFileService) -> str:
 
 def test_field_source_number_is_stable_and_reuses_one_saved_old_report(service):
     op_ref = _operation_ref(service)
-    source = PreparedFieldReportSource.build([_report_row()], {})
+    source = PreparedFieldReportSource.build([_report_row(operation_ref=op_ref)], {})
     proposal, retry = source.parsed()[0], source.parsed()[0]
     proposal["errors"].append({"row": 2, "message": "proposal-only"})
     assert proposal is not retry and retry["errors"] == [] and source.parsed()[0]["errors"] == []
-    _rows, first, positions, _preloaded, generated = service._items_from_classified([_task(op_ref)], service.classify_source(source))
-    assert first == service._items_from_classified([_task(op_ref)], service.classify_source(source))[1]
-    assert positions == [2] and first[0]["payload"]["report_no"] == "BG-X-" + source.source_ref + "-2"
-    assert generated == {"BG-X-" + source.source_ref + "-2"}
-    old = _saved_report(op_ref, "BG-X-" + "b" * 32 + "-2", first[0]["payload"])
-    next_source = PreparedFieldReportSource.build([_report_row()], {})
-    rows, recovered, _positions, _preloaded, recovered_generated = service._items_from_classified(
-        [_task(op_ref, [old], generated_excel_report_nos={old.report_no})],
+    first_preview = PreviewPresentation()
+    first = service._items_from_classified(
+        _targets(op_ref), service.classify_source(source), preview=first_preview
+    )
+    assert first.items == service._items_from_classified(
+        _targets(op_ref), service.classify_source(source)
+    ).items
+    assert first_preview.positions == [2] and first.items[0]["payload"]["report_no"] == "BG-X-" + source.source_ref + "-2"
+    assert [row["result"] for row in first.rows] == ["pending"]
+    assert first.generated_report_nos == {"BG-X-" + source.source_ref + "-2"}
+    old = _saved_report(op_ref, "BG-X-" + "b" * 32 + "-2", first.items[0]["payload"])
+    next_source = PreparedFieldReportSource.build([_report_row(operation_ref=op_ref)], {})
+    recovered = service._items_from_classified(
+        _targets(op_ref, [old], generated_excel_report_nos={old.report_no}),
         service.classify_source(next_source),
     )
-    assert [row["result"] for row in rows] == ["pending"]
-    assert recovered[0]["payload"]["report_no"] == old.report_no
-    assert recovered_generated == set()
+    assert all("result" not in row for row in recovered.rows)
+    assert recovered.items[0]["payload"]["report_no"] == old.report_no
+    assert recovered.generated_report_nos == set()
     # 手填形如 BG-X-<32hex>-2（不在 generated_excel_report_nos 中）绝不被新空单号行误认回
-    manual_bg_x = _saved_report(op_ref, "BG-X-" + "b" * 32 + "-2", first[0]["payload"])
-    _rows, created, _positions, _preloaded, created_generated = service._items_from_classified(
-        [_task(op_ref, [manual_bg_x])], service.classify_source(next_source)
+    manual_bg_x = _saved_report(op_ref, "BG-X-" + "b" * 32 + "-2", first.items[0]["payload"])
+    created = service._items_from_classified(
+        _targets(op_ref, [manual_bg_x]), service.classify_source(next_source)
     )
-    assert created[0]["payload"]["report_no"] == "BG-X-" + next_source.source_ref + "-2"
-    assert created_generated == {"BG-X-" + next_source.source_ref + "-2"}
-    _rows, supplied, _positions, _preloaded, supplied_generated = service._items_from_classified(
-        [_task(op_ref, [old], generated_excel_report_nos={old.report_no})],
-        service.classify_rows([_report_row(report_no="user-report-number")], source_ref=next_source.source_ref, parsed_times={}),
+    assert created.items[0]["payload"]["report_no"] == "BG-X-" + next_source.source_ref + "-2"
+    assert created.generated_report_nos == {"BG-X-" + next_source.source_ref + "-2"}
+    supplied = service._items_from_classified(
+        _targets(op_ref, [old], generated_excel_report_nos={old.report_no}),
+        service.classify_rows([_report_row(report_no="user-report-number", operation_ref=op_ref)], source_ref=next_source.source_ref, parsed_times={}),
     )
-    assert supplied[0]["payload"]["report_no"] == "user-report-number"
-    assert supplied_generated == set()
+    assert supplied.items[0]["payload"]["report_no"] == "user-report-number"
+    assert supplied.generated_report_nos == set()
 
 
 def test_field_source_requires_original_number_for_ambiguous_old_reports(service):
     op_ref = _operation_ref(service)
     first_old, second_old = _old_import(op_ref, "b"), _old_import(op_ref, "c", seed="2")
-    rows, items, positions, _preloaded, _generated = service._items_from_classified(
-        [_task(op_ref, [first_old, second_old], generated_excel_report_nos={first_old.report_no, second_old.report_no})],
-        service.classify_rows([_report_row()], source_ref="d" * 32, parsed_times={}),
+    preview = PreviewPresentation()
+    prepared = service._items_from_classified(
+        _targets(op_ref, [first_old, second_old], generated_excel_report_nos={first_old.report_no, second_old.report_no}),
+        service.classify_rows([_report_row(operation_ref=op_ref)], source_ref="d" * 32, parsed_times={}),
+        preview=preview,
     )
-    assert items == [] and positions == []
-    assert [row["result"] for row in rows] == ["rejected"]
-    assert rows[0]["errors"] == [{"row": 2, "message": _AMBIGUOUS, "code": "invalid_input"}]
+    assert prepared.items == [] and preview.positions == []
+    assert [row["result"] for row in prepared.rows] == ["rejected"]
+    assert prepared.rows[0]["errors"] == [{"row": 2, "message": _AMBIGUOUS, "code": "invalid_input"}]
 
 
 def test_field_source_rejects_two_blank_rows_claiming_one_old_report(service):
     """两行空单号内容相同、库里只有一条同内容的旧导入报工：分不清哪行是它，不能把两行合成一条。"""
     op_ref = _operation_ref(service)
     old = _old_import(op_ref, "b")
-    rows, items, positions, _preloaded, _generated = service._items_from_classified(
-        [_task(op_ref, [old], generated_excel_report_nos={old.report_no})],
-        service.classify_rows([_report_row(2), _report_row(3)], source_ref="d" * 32, parsed_times={}),
+    preview = PreviewPresentation()
+    prepared = service._items_from_classified(
+        _targets(op_ref, [old], generated_excel_report_nos={old.report_no}),
+        service.classify_rows([_report_row(2, operation_ref=op_ref), _report_row(3, operation_ref=op_ref)], source_ref="d" * 32, parsed_times={}),
+        preview=preview,
     )
-    assert items == [] and positions == []
-    assert [row["result"] for row in rows] == ["rejected", "rejected"]
-    assert [row["errors"] for row in rows] == [
+    assert prepared.items == [] and preview.positions == []
+    assert [row["result"] for row in prepared.rows] == ["rejected", "rejected"]
+    assert [row["errors"] for row in prepared.rows] == [
         [{"row": number, "message": _AMBIGUOUS, "code": "invalid_input"}] for number in (2, 3)]
 
 
@@ -199,10 +213,12 @@ def test_field_source_blank_row_beside_explicit_old_number_gets_new_number(servi
     op_ref = _operation_ref(service)
     old = _old_import(op_ref, "b")
     _persist_generated_report(service.execution_repo.conn, old)
-    rows, items, positions, _preloaded, generated = service._items_from_classified(
-        [_task(op_ref, [old], generated_excel_report_nos={old.report_no})],
-        service.classify_rows([_report_row(2, report_no=old.report_no), _report_row(3)], source_ref="d" * 32, parsed_times={}),
+    preview = PreviewPresentation()
+    prepared = service._items_from_classified(
+        _targets(op_ref, [old], generated_excel_report_nos={old.report_no}),
+        service.classify_rows([_report_row(2, report_no=old.report_no, operation_ref=op_ref), _report_row(3, operation_ref=op_ref)], source_ref="d" * 32, parsed_times={}),
+        preview=preview,
     )
-    assert [row["result"] for row in rows] == ["pending", "pending"] and positions == [2, 3]
-    assert [item["payload"]["report_no"] for item in items] == [old.report_no, "BG-X-" + "d" * 32 + "-3"]
-    assert generated == {"BG-X-" + "d" * 32 + "-3"}
+    assert [row["result"] for row in prepared.rows] == ["pending", "pending"] and preview.positions == [2, 3]
+    assert [item["payload"]["report_no"] for item in prepared.items] == [old.report_no, "BG-X-" + "d" * 32 + "-3"]
+    assert prepared.generated_report_nos == {"BG-X-" + "d" * 32 + "-3"}

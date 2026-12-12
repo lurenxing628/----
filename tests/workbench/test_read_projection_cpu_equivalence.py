@@ -10,8 +10,13 @@ from core.services.capacity.plan_calendar_intervals import instant
 from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.workbench.facts.candidate_archive import load_adoption_candidate
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline
-from core.services.workbench.facts.candidate_delivery import captured_actual_operation_ids, project_delivery_detail
+from core.services.workbench.facts.candidate_delivery import (
+    captured_actual_operation_refs,
+    closed_out_delivery,
+    last_operations,
+)
 from core.services.workbench.facts.candidate_facts import GenerationFacts
+from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import (
     operation_labels,
@@ -19,13 +24,13 @@ from core.services.workbench.facts.candidate_tasks import (
     validate_candidate_tasks,
 )
 from core.services.workbench.facts.decision_delivery import project_decision_delivery
-from core.services.workbench.facts.decision_read_models import expand_resource_tasks
+from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
 from core.services.workbench.facts.resource_projection import resource_cohort
 from core.services.workbench.run.candidate_baseline import _comparison_labels
 from core.services.workbench.run.decision_source import DecisionSource
 from core.shared.local_datetime import format_local_datetime, parse_local_datetime
-from core.shared.strict_json import canonical_json
 from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
+from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.execution_ledger_support import all_rows
 from tests.workbench.execution_ledger_support import ledger_case as ledger_fixture  # noqa: F401
 from tests.workbench.run_candidate_support import candidate_case as candidate_fixture  # noqa: F401
@@ -39,17 +44,18 @@ def _operation_ref(case):
 
 def _task_reads(monkeypatch):
     calls = []
-    original = WorkbenchExecutionRepository.task_rows
+    for kind in ("in_use", "archived"):
+        original = getattr(WorkbenchExecutionRepository, kind + "_task_rows")
 
-    def read(repo, operation_refs, plan_ref):
-        calls.append(plan_ref)
-        return original(repo, operation_refs, plan_ref)
+        def read(repo, operation_refs, plan_ref, kind=kind, original=original):
+            calls.append((kind, plan_ref))
+            return original(repo, operation_refs, plan_ref)
 
-    monkeypatch.setattr(WorkbenchExecutionRepository, "task_rows", read)
+        monkeypatch.setattr(WorkbenchExecutionRepository, kind + "_task_rows", read)
     return calls
 
 
-def test_same_plan_load_keeps_partial_report_and_shared_current_comparison_rows(ledger_case, monkeypatch):
+def test_same_plan_load_keeps_partial_report_and_binds_current_and_comparison_tasks(ledger_case, monkeypatch):
     case = ledger_case
     plan_ref = case.plan_ref(1)
     case.command("create", case.task(1, case.op_id), case.values(4))
@@ -57,16 +63,35 @@ def test_same_plan_load_keeps_partial_report_and_shared_current_comparison_rows(
     before = all_rows(case.conn)
     with case.ledger.read_snapshot() as scope:
         facts = case.ledger.load(scope, [_operation_ref(case)], comparison_plan_ref=plan_ref)
-        assert calls == [plan_ref]
-        current, comparison = facts["current_tasks"], facts["comparison_tasks"]
-        assert canonical_json(current) == canonical_json(comparison)
-        assert current is comparison
-        ref = next(iter(current))
-        assert current[ref] is comparison[ref]
+        # 对照计划就是当前正式计划时，在用任务与版本归档任务仍各读各的映射。
+        assert calls == [("in_use", plan_ref), ("archived", plan_ref)]
+        ref = _operation_ref(case)
+        # 对照任务按工序交出任务编号。
+        assert {key: row["task_ref"] for key, row in facts["current_tasks"].items()} == facts["comparison_tasks"]
         row = project_loaded_fact_map(facts).by_ref[ref]
         assert row.current_task_ref == row.comparison_task_ref == case.task(1, case.op_id)
         assert (row.known_completed_quantity, row.remaining_quantity, row.execution_state) == (4, 6, "partial")
     assert all_rows(case.conn) == before
+
+
+def _delete_batch(conn, batch_id):
+    """未开工的批次先从当前正式版撤出，再连同工序一起删除：工序身份失效，已发布版本的排程行与版本批次头仍在。"""
+    withdraw_batch(conn, batch_id)
+    delete_batch(conn, batch_id)
+
+
+@pytest.mark.parametrize("retire", [withdraw_batch, _delete_batch], ids=["withdrawn", "deleted"])
+def test_retired_batch_keeps_its_archived_task_but_has_no_current_task(ledger_case, retire):
+    case = ledger_case
+    ref, v1_task = _operation_ref(case), case.task(1, case.op_id)
+    retire(case.conn, "B1")
+    case.conn.commit()
+    with case.ledger.read_snapshot() as scope:
+        facts = case.ledger.load(scope, [ref], comparison_plan_ref=case.plan_ref(1))
+        row = project_loaded_fact_map(facts).by_ref[ref]
+        # 回看 V1 仍对照它发布时的任务；B1 已退出当前在用底盘，没有可登记的当前任务。
+        assert (row.current_task_ref, row.comparison_task_ref) == (None, v1_task)
+        assert case.ledger.current_task_map(scope, [ref]) == {}
 
 
 def test_different_plan_load_keeps_both_historical_task_mappings(ledger_case, monkeypatch):
@@ -79,10 +104,10 @@ def test_different_plan_load_keeps_both_historical_task_mappings(ledger_case, mo
     with case.ledger.read_snapshot() as scope:
         facts = case.ledger.load(scope, [_operation_ref(case)], comparison_plan_ref=old)
         ref = next(iter(facts["operations"]))
-        assert calls == [current, old]
+        assert calls == [("in_use", current), ("archived", old)]
         assert facts["current_tasks"][ref]["task_ref"] == case.task(2, case.op_id)
-        assert facts["comparison_tasks"][ref]["task_ref"] == case.task(1, case.op_id)
-        assert facts["current_tasks"][ref]["start_time"] != facts["comparison_tasks"][ref]["start_time"]
+        assert facts["comparison_tasks"][ref] == case.task(1, case.op_id)
+        assert facts["current_tasks"][ref]["start_time"] != scope.archived_tasks[old][ref]["start_time"]
     assert all_rows(case.conn) == before
 
 
@@ -149,7 +174,7 @@ def test_cross_layer_schema_checks_share_leaf_contracts_in_one_snapshot(candidat
 
 def _admission(case):
     _, candidates = compute(case)
-    run, _, _, scope, _, capture, _, _ = load_adoption_candidate(
+    run, _, _, scope, _, capture, _, _, _ = load_adoption_candidate(
         candidates[0], store=CandidateStore(case.conn)
     )
     assert scope is not None
@@ -159,7 +184,7 @@ def _admission(case):
 def test_admission_decodes_saved_execution_once_without_replaying_disposition_or_history(candidate_case, monkeypatch):
     from collections import Counter
 
-    from core.services.workbench.facts import production_capture
+    from core.services.workbench.facts import archived_capture, production_capture
 
     scope, capture, accepted_at = _admission(candidate_case)
     ref = capture["execution"][0]["operation_ref"]
@@ -172,6 +197,7 @@ def test_admission_decodes_saved_execution_once_without_replaying_disposition_or
         return decode(archive, name)
 
     monkeypatch.setattr(production_capture, "table_rows", table)
+    monkeypatch.setattr(archived_capture, "table_rows", table)
     facts = GenerationFacts(capture)
     first = AdmissionBaseline(capture, facts, scope)
     second = AdmissionBaseline(capture, facts, scope)
@@ -194,8 +220,7 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
     base_labels = original.base_operation_labels(ref, archived_op)
     base_snapshot = copy.deepcopy(base_labels)
     assert first is second is base_labels
-    AdmissionBaseline(capture, original, scope)
-    compared_labels = _comparison_labels(original, ref)
+    compared_labels = _comparison_labels(AdmissionBaseline(capture, original, scope), ref)
     assert compared_labels is not base_labels
     assert compared_labels["execution_at_generation"] is not base_labels["execution_at_generation"]
     with pytest.raises(WorkbenchCommandRejected) as binding:
@@ -227,12 +252,12 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
     assert again.scheduled_op_ids == validated.scheduled_op_ids
     assert validated.raw_tasks is rows and saved_intervals == intervals
     delivery = project_decision_delivery(
-        original, repeated, capture["input"].settings["batch_refs"], deferred_ids=frozenset(), candidate=candidate,
-        intervals=saved_intervals, actual_ids=captured_actual_operation_ids(original),
+        original, repeated, capture["input"].settings["batch_refs"], deferred_refs=frozenset(),
+        incomplete_batch_ids=frozenset(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"]),
+        intervals=saved_intervals, closed_out=closed_out_delivery(original, frozenset()), actual_refs=captured_actual_operation_refs(original),
     )
     source = DecisionSource(store, run_ref)
-    assert not source._candidate_sources
-    occupancy, occupancy_intervals, _ = expand_resource_tasks(repeated, intervals, {})
+    occupancy, occupancy_intervals, _ = expand_resource_tasks(repeated, build_segments_by_row(repeated, intervals, {}))
     assert source.resource_cohort["resources"] == resource_cohort([occupancy], task_intervals=[occupancy_intervals])
     assert source.delivery(candidate["candidate_ref"]) == delivery
     scheduled_reads, read_scheduled = [], candidate_projection.scheduled_ids
@@ -245,23 +270,34 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
         # Both readers of a candidate's validated operations: the saved task check and adoption archive check.
         task_probe.setattr(candidate_tasks, "scheduled_ids", read_ids)
         task_probe.setattr(candidate_archive, "scheduled_ids", read_ids)
-        rich = source.tasks(candidate["candidate_ref"])
-        ready_source = source.candidate_source(candidate["candidate_ref"])
+        ready_source = read_candidate_source(store, candidate["candidate_ref"])
+        rich = ready_source.tasks
         summary = candidate_projection.candidate_summary(
             candidate,
             scope,
             scheduled_op_ids=ready_source.scheduled_op_ids,
             closed_out_ids=ready_source.closed_out_op_ids,
+            unplanned_summary=candidate_projection.unplanned_reason_summary(
+                candidate["artifact"],
+                scope,
+                missing_resource_policy=capture["input"].settings["missing_resource_policy"],
+                scheduled_op_ids=ready_source.scheduled_op_ids,
+                closed_out_op_ids=ready_source.closed_out_op_ids,
+                hard_reason_by_op={},
+                group_by_op_id={},
+            ),
         )
         assert summary["completeness"] == "complete"
+        assert summary == source.saved_candidate_catalog(candidate["candidate_ref"])
         assert scheduled_reads == [candidate["candidate_ref"]]
-        assert ready_source is source._candidate_sources[candidate["candidate_ref"]]
-        assert ready_source.task_intervals is source._task_intervals[candidate["candidate_ref"]]
+        assert ready_source.task_intervals == source.task_intervals(candidate["candidate_ref"]) == intervals
     assert rich == repeated
-    assert source.tasks(candidate["candidate_ref"]) is rich
-    # 候选比较用的交付明细不落盘：读取时以保存的交付行现算，只覆盖受理批次。
+    assert ready_source.tasks is rich
+    # 候选比较用的交付明细读逐批详情保存的那一行：交付行旁是从这侧已排任务按任务序号取出的并列末道工序，只覆盖受理批次。
     detail = source.delivery_detail(candidate["candidate_ref"])
-    assert detail == project_delivery_detail(repeated, delivery)
+    assert detail == [{**row, "last_operations": last_operations(
+        row, [task for task in repeated if task["batch_ref"] == row["batch_ref"]])} for row in delivery]
+    assert source._saved_run is None
     saved_rows = {row["batch_ref"]: row for row in delivery}
     assert {row["batch_ref"] for row in detail} == set(saved_rows) == set(capture["input"].settings["batch_refs"])
     assert all({key: value for key, value in row.items() if key != "last_operations"} == saved_rows[row["batch_ref"]]

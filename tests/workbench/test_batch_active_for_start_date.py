@@ -116,6 +116,23 @@ def test_start_date_rule_only_adds_to_a_status_filter_without_completed(ledger_c
     assert _selected(ledger_case, refs, column_filters=every, active_for_start_date="2026-09-10") == ["B1", "B2", "B3", "B4"]
 
 
+def test_unclosed_completed_rule_reads_the_latest_chassis_from_version_batch_heads(ledger_case):
+    """“仍在当前正式计划里”按在用底盘判定（与结案退出同一条规则）：底盘批次按最新版的版本批次头一次取出，
+    不读也不扫计划行。"""
+    refs = _closeout_case(ledger_case)
+    statements = []
+    ledger_case.conn.set_trace_callback(statements.append)
+    try:
+        _selected(ledger_case, refs, column_filters=DEFAULT_STATUS, active_for_start_date="2026-09-10")
+    finally:
+        ledger_case.conn.set_trace_callback(None)
+    sql = next(statement for statement in statements if "bd.derived_status='completed'" in statement)
+    plan = [row[3] for row in ledger_case.conn.execute("EXPLAIN QUERY PLAN " + sql)]
+    assert any(detail.startswith("SEARCH TABLE ScheduleVersionBatches AS v") and "(version=?)" in detail
+               for detail in plan), plan
+    assert not any("TABLE Schedule " in detail + " " for detail in plan), plan
+
+
 @pytest.mark.parametrize("value", ["2026-02-30", "2026/09/10", "2026-9-10", "", 20260910])
 def test_invalid_start_date_is_rejected_at_the_batch_scope_boundary(ledger_case, value):
     app = Flask("batch-active-start-date")

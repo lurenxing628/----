@@ -68,6 +68,7 @@ def test_zero_unit_hours_reports_evaluate_quota_and_reuse_planned_end_interval(
 
     case = dashboard_case
     case.conn.execute("UPDATE BatchOperations SET unit_hours=0 WHERE id=?", (case.op,))
+    case.conn.execute("UPDATE Schedule SET unit_hours=0 WHERE version=1 AND op_id=?", (case.op,))
     case.conn.commit()
     case.report(quantity=2, effective_processing_hours=reported_hours, actual_end="2026-09-09T10:00:00")
     reader = WorkbenchDashboardService(case.conn)
@@ -89,9 +90,11 @@ def test_zero_unit_hours_reports_evaluate_quota_and_reuse_planned_end_interval(
     assert item["source"]["risk_codes"] == expected_risks
     assert item["source"]["hours"] == {
         "effective_processing_hours": reported_hours,
+        "known_effective_processing_hours": reported_hours,
+        "unknown_hour_reports": 0,
         "quota_processing_hours": 0.0,
         "overrun": expected_overrun,
-        "basis": "complete_report_processing_hours_vs_operation_unit_hours_times_target",
+        "basis": "reported_processing_hours_vs_frozen_plan_quota",
         "setup_or_elapsed_hours_included": False,
     }
 
@@ -110,6 +113,10 @@ def test_processing_hours_overrun_compares_exact_120_percent_of_quota(
     case = dashboard_case
     case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (unit_hours, case.op))
     case.conn.execute("UPDATE Batches SET quantity=? WHERE batch_id='DB1'", (target,))
+    case.conn.execute(
+        "UPDATE Schedule SET unit_hours=?, quantity=? WHERE version=1 AND op_id=?",
+        (unit_hours, target, case.op),
+    )
     case.conn.commit()
     for quantity, hours in reports:
         case.report(quantity=quantity, effective_processing_hours=hours)

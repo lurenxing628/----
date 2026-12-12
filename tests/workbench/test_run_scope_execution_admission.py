@@ -131,9 +131,9 @@ def test_outside_partial_blocks_preview_and_fresh_and_stale_admission(scope_serv
     assert stale_authorization["write_context"]["capabilities"]["scheduling.run"] is True
     task, middle, end = report_partial(case, base_url)
     assert_rejected_without_writes(case, base_url, dispatched, case.settings("B2"),
-                                   "execution_ledger_requires_reconciliation")
+                                   "wip_eta_expired")
     assert_rejected_without_writes(case, base_url, dispatched, case.settings("B1", "B2"),
-                                   "execution_review_required")
+                                   "wip_eta_expired")
     before = all_rows(case.conn)
     status, outcome = request(base_url, "/scheduling/runs", {"input_ref": stale_check["input_ref"],
         "write_token": stale_authorization["write_context"]["write_token"],

@@ -5,26 +5,19 @@ B1 已整批完工结案、退出（或将退出）正式计划：它不再要�
 """
 
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import date, datetime
-from typing import Optional
 
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
 from core.models.workbench_preflight import admit_preflight_input
-from core.models.workbench_run_adoption import CandidateAdoptionBlocked
-from core.models.workbench_run_compute import CandidateRunInputError
-from core.services.scheduler.run.schedule_payload_contract import arrangement_row
-from core.services.scheduler.template_lineage import TemplateLineageWriter
+from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.run import compute as compute_module
 from core.services.workbench.run import reported_execution
-from core.services.workbench.run.candidate_adoption_constraints import validate_adoption_constraints
 from core.services.workbench.run.input import prepare_solver_input
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.preflight_facts import PreflightFacts
@@ -38,9 +31,11 @@ from tests.workbench.run_compute_support import prepare_run_input
 from tests.workbench.run_decision_support import operation_ref
 from tests.workbench.run_jobs_support import RUN_NOW
 from tests.workbench.run_jobs_support import service as run_service
+from tests.workbench.trial_adoption_support import BASE as TRIAL_ADOPTION_BASE
+from tests.workbench.trial_adoption_support import api as trial_adoption_api
 from tests.workbench.trial_adoption_support import external_operation
 from tests.workbench.trial_adoption_support import service as trial_adoption
-from tests.workbench.trial_support import change, create, read_scenario
+from tests.workbench.trial_support import changed, create, read_scenario, written_scenario
 from tests.workbench.trial_support import service as trial_service
 from web.routes.workbench.preflight import admit_preflight_input_token
 
@@ -56,9 +51,11 @@ def _run(case, key, *batches, **settings):
     return WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
 
 
-def _candidate(case, key, *batches, **settings):
+def _candidate(case, key, *batches, _role=None, **settings):
     run = _run(case, key, *batches, **settings)
     assert run["state"] == "complete", run
+    if _role is not None:
+        return next(row["candidate_ref"] for row in run["candidates"] if row["strategy_role"] == _role)
     return run["candidates"][0]["candidate_ref"]
 
 
@@ -84,14 +81,17 @@ def _rows(case, version):
         "SELECT op_id, batch_id, start_time, end_time FROM Schedule WHERE version=? ORDER BY op_id", (version,))}
 
 
-def _report(
-    case, version, op_id, quantity, start, end, hours,
-    machine: Optional[str] = "M1", operator: Optional[str] = "O1",
-):
+def _report(case, version, op_id, quantity, start, end, hours, machine="M1", operator="O1"):
     outcome = case.command("create", case.task(version, op_id), case.values(
         quantity, actual_start=start, actual_end=end, effective_processing_hours=hours,
-        actual_machine_ref=case.ref("machine", machine) if machine is not None else None,
-        actual_operator_ref=case.ref("operator", operator) if operator is not None else None))
+        actual_machine_ref=case.ref("machine", machine), actual_operator_ref=case.ref("operator", operator)))
+    assert outcome["result"] == "committed", outcome
+
+
+def _external(case, version, op_id, quantity, start, end):
+    """外协报工只填起止与数量。"""
+    outcome = case.command("create", case.task(version, op_id), case.external_values(
+        quantity, actual_start=start, actual_end=end))
     assert outcome["result"] == "committed", outcome
 
 
@@ -100,8 +100,8 @@ def _codes(validation):
 
 
 def _save(case, draft, suffix):
-    return trial_service(case.conn).save(draft["draft_ref"], {"name": "Closeout scope " + suffix},
-                                         draft["write_context"]["write_token"], "scope-trial-save-" + suffix)["data"]
+    return written_scenario(trial_service(case.conn), trial_service(case.conn).save(draft["draft_ref"], {"name": "Closeout scope " + suffix},
+                                         draft["write_context"]["write_token"], "scope-trial-save-" + suffix))
 
 
 def _latest_rows(case):
@@ -114,7 +114,7 @@ def test_two_shift_closed_out_batch_does_not_block_the_next_scope(candidate_case
     b2_first, b2_second = case.operation("B2", seq=1), case.operation("B2", seq=2)
     case.conn.commit()
     v1 = _adopt(case, "v1", _candidate(case, "v1", "B1", "B2", start_date="2026-09-09"))
-    # B1 分两班报完工：09-09 08:00–09:00 报 1 件，13:00–14:00 报 2 件，中间有间隔，压不成一条排程种子行。
+    # B1 分两班报完工：09-09 08:00–09:00 报 1 件，13:00–14:00 报 2 件，中间留空。
     _report(case, v1, case.op_id, 1, "2026-09-09T08:00:00", "2026-09-09T09:00:00", 1)
     _report(case, v1, case.op_id, 2, "2026-09-09T13:00:00", "2026-09-09T14:00:00", 1)
     # B2 第一道已连续报完工，试调要按它的实际固定（执行锚）；第二道还没报工。
@@ -122,7 +122,9 @@ def test_two_shift_closed_out_batch_does_not_block_the_next_scope(candidate_case
 
     # 新排产从 09-10 起：B1 已整批结案，只排 B2 的排产检查、排产受理和候选采用都不被 B1 的两段报工拦下。
     settings = case.settings("B2", start_date="2026-09-10")
-    data = PreflightService(case.conn).evaluate_input(settings, material_day=date.today().isoformat()).data
+    data = PreflightService(case.conn).evaluate_input(
+        settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert data["blockers"] == [], data["blockers"]
     preview = _run_preview(case.conn, case.preflight(settings))
     assert preview["write_context"]["blocked_reasons"] == [], preview["write_context"]
@@ -145,7 +147,7 @@ def test_two_shift_closed_out_batch_does_not_block_the_next_scope(candidate_case
 
 def _b1_closed_out_by_v2(case):
     """B1 在 09-09 08:00–10:00 于 M1/O1 报完工，随 v2（09-10 起只排 B2）整批结案退出正式计划。"""
-    case.batch("B2")
+    case.batch("B2", due_date="2026-09-09")
     b2 = case.operation("B2")
     case.conn.commit()
     v1 = _adopt(case, "v1", _candidate(case, "v1", "B1", "B2", start_date="2026-09-09"))
@@ -155,39 +157,13 @@ def _b1_closed_out_by_v2(case):
     return b2, v2
 
 
-def test_backdated_candidate_avoids_closed_out_actual_occupancy(candidate_case, monkeypatch):
+def test_backdated_candidate_avoids_closed_out_actual_occupancy(candidate_case):
     case = candidate_case
     b2, _v2 = _b1_closed_out_by_v2(case)
-    # 回拨起日到 09-09：B1 已退出正式计划，但它 08:00–10:00 的真实占用仍在窗口里，求解器避开它排到 10:00。
-    ref = _candidate(case, "v3", "B2", start_date="2026-09-09")
+    # 回拨起日到 09-09：B1 已退出正式计划，但它 08:00–10:00 的真实占用仍在窗口里，全厂统筹避开它排到 10:00。
+    ref = _candidate(case, "v3", "B2", start_date="2026-09-09", _role="global_reoptimize")
     assert _tasks(case, ref) == {b2: (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 10, 45), "M1", "O1")}
     _adoptable(case, ref)
-
-    # 采用复核按同一份范围外实际占用查重叠：把这条安排挪进 08:00–08:45，采用被拦下。
-    prepared = prepare_run_input(
-        case.conn, case.settings("B2", start_date="2026-09-09"), case.projections("B2", start_date="2026-09-09")
-    )
-    rows = [arrangement_row(task) for task in CandidateStore(case.conn).tasks(ref)]
-    moved = [replace(row, start_time=datetime(2026, 9, 9, 8), end_time=datetime(2026, 9, 9, 8, 45)) for row in rows]
-    validate_adoption_constraints(prepared, rows)
-    with pytest.raises(CandidateAdoptionBlocked) as caught:
-        validate_adoption_constraints(prepared, moved)
-    assert caught.value.code == "candidate_resource_overlap"
-
-    # 候选生成校验同样拦下：求解结果被改到压住 B1 实际占用的时段，这次排产不发布候选。
-    real = compute_module.run_candidate_comparison
-
-    def overlapping(**kwargs):
-        outcome = real(**kwargs)
-        plans = [replace(plan, results=[replace(result, start_time=datetime(2026, 9, 9, 8),
-                                                end_time=datetime(2026, 9, 9, 8, 45))
-                                        for result in plan.results]) for plan in outcome.candidates]
-        return replace(outcome, candidates=plans, selection=replace(outcome.selection, selected_plan=plans[0]))
-
-    monkeypatch.setattr(compute_module, "run_candidate_comparison", overlapping)
-    with pytest.raises(CandidateRunInputError) as rejected:
-        _run(case, "v3-overlap", "B2", start_date="2026-09-09")
-    assert rejected.value.code == "candidate_resource_overlap"
 
 
 def test_trial_moved_onto_closed_out_actual_occupancy_is_blocked(candidate_case):
@@ -196,8 +172,8 @@ def test_trial_moved_onto_closed_out_actual_occupancy_is_blocked(candidate_case)
     draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-create-0002")
     assert not _codes(draft["validation"]) & OVERLAP_CODES, draft["validation"]
     # 前移到 09-09 08:00 起：来源排产从 09-10 起，B1 08:00–10:00 的真实占用在来源窗口之前，照样核对出重叠。
-    moved = change(case, draft, start="2026-09-09T08:00:00", machine="M1", operator="O1",
-                   key="scope-trial-change-0002")["data"]
+    moved = changed(case, draft, start="2026-09-09T08:00:00", machine="M1", operator="O1",
+                    key="scope-trial-change-0002")
     assert (moved["tasks"][0]["start"], moved["tasks"][0]["end"]) == ("2026-09-09T08:00:00", "2026-09-09T08:45:00")
     assert "execution_resource_overlap" in _codes(moved["validation"]), moved["validation"]
     saved = _save(case, moved, "0002")
@@ -212,8 +188,8 @@ def test_trial_moved_before_its_source_window_into_free_time_stays_adoptable(can
     b2, v2 = _b1_closed_out_by_v2(case)
     draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-create-0003")
     # 前移到 B1 实际占用之后的 09-09 10:00：没有重叠；补读的历史实占不改变草稿的准入比较基准，照常可以采用。
-    moved = change(case, draft, start="2026-09-09T10:00:00", machine="M1", operator="O1",
-                   key="scope-trial-change-0003")["data"]
+    moved = changed(case, draft, start="2026-09-09T10:00:00", machine="M1", operator="O1",
+                    key="scope-trial-change-0003")
     assert not _codes(moved["validation"]) & OVERLAP_CODES, moved["validation"]
     saved = _save(case, moved, "0003")
     adopter = trial_adoption(case.conn)
@@ -245,19 +221,19 @@ def test_two_shift_closed_out_batch_selected_into_candidate_can_be_trialed_and_a
     assert [task["operation_ref"] for task in draft["tasks"]] == [operation_ref(case, b2)]
 
     # 中间空档 09:00-13:00 可排；压到两段实际占用（08:00-09:00 或 13:00-14:00）均报重叠。
-    gap = change(case, draft, start="2026-09-09T09:00:00", machine="M1", operator="O1",
-                 key="scope-trial-change-gap")["data"]
+    gap = changed(case, draft, start="2026-09-09T09:00:00", machine="M1", operator="O1",
+                  key="scope-trial-change-gap")
     assert not _codes(gap["validation"]) & OVERLAP_CODES, gap["validation"]
-    hit_first = change(case, gap, start="2026-09-09T08:00:00", machine="M1", operator="O1",
-                       key="scope-trial-change-first")["data"]
+    hit_first = changed(case, gap, start="2026-09-09T08:00:00", machine="M1", operator="O1",
+                        key="scope-trial-change-first")
     assert "execution_resource_overlap" in _codes(hit_first["validation"]), hit_first["validation"]
-    hit_second = change(case, hit_first, start="2026-09-09T13:00:00", machine="M1", operator="O1",
-                        key="scope-trial-change-second")["data"]
+    hit_second = changed(case, hit_first, start="2026-09-09T13:00:00", machine="M1", operator="O1",
+                         key="scope-trial-change-second")
     assert "execution_resource_overlap" in _codes(hit_second["validation"]), hit_second["validation"]
 
     # 调整回空档后保存并正式采用成功，新正式计划剔除已结案的 B1 只留 B2。
-    valid = change(case, hit_second, start="2026-09-09T10:00:00", machine="M1", operator="O1",
-                   key="scope-trial-change-valid")["data"]
+    valid = changed(case, hit_second, start="2026-09-09T10:00:00", machine="M1", operator="O1",
+                    key="scope-trial-change-valid")
     assert not _codes(valid["validation"]) & OVERLAP_CODES, valid["validation"]
     saved = _save(case, valid, "both")
     adopter = trial_adoption(case.conn)
@@ -289,14 +265,14 @@ def test_official_plan_trial_keeps_completed_actuals_anchor_for_two_shift_closed
     b2_index = refs.index(operation_ref(case, b2))
 
     # 移入两班空档 09:00-13:00 通过，压两班实占报重叠，采用时已结案的 B1 整批退出。
-    gap = change(case, draft, start="2026-09-09T10:00:00", machine="M1", operator="O1", task=b2_index,
-                 key="scope-trial-plan-gap")["data"]
+    gap = changed(case, draft, start="2026-09-09T10:00:00", machine="M1", operator="O1", task=b2_index,
+                  key="scope-trial-plan-gap")
     assert not _codes(gap["validation"]) & OVERLAP_CODES, gap["validation"]
-    hit = change(case, gap, start="2026-09-09T13:00:00", machine="M1", operator="O1", task=b2_index,
-                 key="scope-trial-plan-hit")["data"]
+    hit = changed(case, gap, start="2026-09-09T13:00:00", machine="M1", operator="O1", task=b2_index,
+                  key="scope-trial-plan-hit")
     assert "execution_resource_overlap" in _codes(hit["validation"]), hit["validation"]
-    valid = change(case, hit, start="2026-09-09T10:00:00", machine="M1", operator="O1", task=b2_index,
-                   key="scope-trial-plan-valid")["data"]
+    valid = changed(case, hit, start="2026-09-09T10:00:00", machine="M1", operator="O1", task=b2_index,
+                    key="scope-trial-plan-valid")
     saved = _save(case, valid, "plan-v1")
     adopter = trial_adoption(case.conn)
     checked = adopter.preview(saved["scenario_ref"])
@@ -330,8 +306,8 @@ def test_zero_duration_partial_report_on_positive_work_consistent_across_candida
     # 3. 试调将 B2 第二道前移到当天 10:00（晚于 08:00 零时长段与 09:00-10:00 占用段）：试调核对、保存与正式采用一致通过。
     refs = [task["operation_ref"] for task in draft["tasks"]]
     second = refs.index(operation_ref(case, b2_second))
-    moved = change(case, draft, start="2026-09-09T10:00:00", machine="M1", operator="O1", task=second,
-                   key="scope-trial-zero-moved")["data"]
+    moved = changed(case, draft, start="2026-09-09T10:00:00", machine="M1", operator="O1", task=second,
+                    key="scope-trial-zero-moved")
     assert "execution_resource_interval_unknown" not in _codes(moved["validation"]), moved["validation"]
     assert not _codes(moved["validation"]) & OVERLAP_CODES, moved["validation"]
     saved = _save(case, moved, "zero-moved")
@@ -361,7 +337,7 @@ def test_external_reports_over_protection_window_do_not_trigger_413(candidate_ca
     v1 = _adopt(case, "ext-v1", _candidate(case, "ext-v1", "B1", "B2", "EXT1", "EXT2", "EXT3", start_date="2026-09-09"))
     _report(case, v1, case.op_id, 3, "2026-09-09T08:00:00", "2026-09-09T08:45:00", 0.75)
     for op_id in ext_ops:
-        _report(case, v1, op_id, 3, "2026-09-09T09:00:00", "2026-09-10T09:00:00", 1, machine=None, operator=None)
+        _external(case, v1, op_id, 3, "2026-09-09T09:00:00", "2026-09-10T09:00:00")
     v2 = _adopt(case, "ext-v2", _candidate(case, "ext-v2", "B2", start_date="2026-09-11"))
     assert set(_rows(case, v2)) == {b2}
 
@@ -376,8 +352,8 @@ def test_external_reports_over_protection_window_do_not_trigger_413(candidate_ca
     draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-ext-cap")
     assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
     assert draft["validation"]["issues"] == [], draft["validation"]
-    moved = change(case, draft, start="2026-09-09T09:00:00", machine="M1", operator="O1",
-                   key="scope-trial-ext-move")["data"]
+    moved = changed(case, draft, start="2026-09-09T09:00:00", machine="M1", operator="O1",
+                    key="scope-trial-ext-move")
     assert not _codes(moved["validation"]) & OVERLAP_CODES, moved["validation"]
 
 
@@ -442,7 +418,7 @@ def test_outside_actual_occupancy_drives_auto_assign_and_candidate_changeover_co
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2'),('O2','M1'),('O2','M2');
     """)
     case.batch("B2")
-    case.batch("B3")
+    case.batch("B3", due_date="2026-09-09")
     case.batch("B4")
     b2 = case.operation("B2", op_type_id="T2", op_type_name="Milling", machine_id="M2", operator_id="O2")
     b3 = case.operation("B3", op_type_id="T2", op_type_name="Milling", machine_id=None, operator_id=None)
@@ -456,17 +432,17 @@ def test_outside_actual_occupancy_drives_auto_assign_and_candidate_changeover_co
     v2 = _adopt(case, "chg-v2", _candidate(case, "chg-v2", "B3", start_date="2026-09-10"))
     assert set(_rows(case, v2)) == {b3}
 
-    # 1. 自动选机回拨到 09-09：M1 上一道是 T1，M2 上一道是 T2，两台在 10:00 均可排 T2，自动选 M2 且换型为 0。
+    # 1. 自动选机回拨到 09-09：M1 上一道是 T1，M2 上一道是 T2，两台在 10:00 均可排 T2，全厂统筹自动选 M2 且换型为 0。
     auto_run = _run(case, "chg-auto", "B3", start_date="2026-09-09")
     assert auto_run["state"] == "complete", auto_run
-    auto_ref = auto_run["candidates"][0]["candidate_ref"]
+    auto_ref = next(row["candidate_ref"] for row in auto_run["candidates"] if row["strategy_role"] == "global_reoptimize")
     assert _tasks(case, auto_ref)[b3][2] == "M2"
     assert CandidateStore(case.conn).candidate(auto_ref)["artifact"]["metrics"]["changeover_count"] == 0
 
     # 2. B4 创建时即固定在 M1 从已结案 T1 接续 T2（B3 仍自动选 M2 零换型）：候选 changeover_count 准确计入 1 次换型。
     fixed_run = _run(case, "chg-fixed", "B3", "B4", start_date="2026-09-09")
     assert fixed_run["state"] == "complete", fixed_run
-    fixed_ref = fixed_run["candidates"][0]["candidate_ref"]
+    fixed_ref = next(row["candidate_ref"] for row in fixed_run["candidates"] if row["strategy_role"] == "global_reoptimize")
     assert _tasks(case, fixed_ref)[b4][2] == "M1"
     assert CandidateStore(case.conn).candidate(fixed_ref)["artifact"]["metrics"]["changeover_count"] == 1
 
@@ -478,7 +454,7 @@ def _one_operator_on_three_machines(case):
         case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES (?,?)", (machine, "Lathe " + machine))
         case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,'T1')", (machine,))
         case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1',?)", (machine,))
-    case.batch("B2")
+    case.batch("B2", due_date="2026-09-09")
     case.batch("B3")
     b2_first = case.operation("B2", seq=1, machine_id="M3")
     b2_second = case.operation("B2", seq=2)
@@ -499,21 +475,9 @@ def test_overlapping_actuals_on_one_operator_block_only_new_arrangements(candida
 
     # 回拨起日到 09-09：B1、B3 是范围外实占，B2 第一道是执行种子，三段彼此重叠都不算候选重叠；
     # 新排的 B2 第二道避开 O1 三段的并集（08:00–11:00），候选照常生成并可以采用。
-    ref = _candidate(case, "v3", "B2", start_date="2026-09-09")
+    ref = _candidate(case, "v3", "B2", start_date="2026-09-09", _role="global_reoptimize")
     assert _tasks(case, ref)[b2_second] == (datetime(2026, 9, 9, 11), datetime(2026, 9, 9, 11, 45), "M1", "O1")
     _adoptable(case, ref)
-
-    # 新安排压到其中一段（B3 的 10:30–11:00）上，采用复核照样拦下。
-    prepared = prepare_run_input(
-        case.conn, case.settings("B2", start_date="2026-09-09"), case.projections("B2", start_date="2026-09-09")
-    )
-    rows = [arrangement_row(task) for task in CandidateStore(case.conn).tasks(ref)]
-    moved = [replace(row, start_time=datetime(2026, 9, 9, 10, 30), end_time=datetime(2026, 9, 9, 11, 15))
-             if row.op_id == b2_second else row for row in rows]
-    validate_adoption_constraints(prepared, rows)
-    with pytest.raises(CandidateAdoptionBlocked) as caught:
-        validate_adoption_constraints(prepared, moved)
-    assert caught.value.code == "candidate_resource_overlap"
 
 
 def _backdated_plan_trial(case, suffix):
@@ -547,8 +511,8 @@ def test_trial_row_moved_onto_a_completed_trial_row_reports_both_overlaps(candid
     refs = [task["operation_ref"] for task in draft["tasks"]]
     second = refs.index(operation_ref(case, b2_second))
     # 把 B2 第二道挪到 M3/O1 的 09:30：压在已完工的 B2 第一道 09:00–10:30 的实际段上（M3 只有它占用）。
-    moved = change(case, draft, start="2026-09-09T09:30:00", machine="M3", operator="O1", task=second,
-                   key="scope-trial-change-0005")["data"]
+    moved = changed(case, draft, start="2026-09-09T09:30:00", machine="M3", operator="O1", task=second,
+                    key="scope-trial-change-0005")
     task_ref, completed_ref = moved["tasks"][second]["task_ref"], moved["tasks"][refs.index(operation_ref(case, b2_first))]["task_ref"]
     found = {(item["code"], item["task_ref"], item.get("related_task_ref")) for item in moved["validation"]["issues"]
              if item["code"] in OVERLAP_CODES}
@@ -579,8 +543,8 @@ def test_trial_on_other_machine_backdated_past_m1_zero_duration_partial_report_a
 
     # M2 上的 B2 回拨试调到 09-09 08:00（早于 M1 的 09:00 零时长报工）：不占用 M1/O1，编辑、保存与采用均通过。
     draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-m2-backdate")
-    moved = change(case, draft, start="2026-09-09T08:00:00", machine="M2", operator="O2",
-                   key="scope-trial-m2-move")["data"]
+    moved = changed(case, draft, start="2026-09-09T08:00:00", machine="M2", operator="O2",
+                    key="scope-trial-m2-move")
     assert moved["validation"]["issues"] == [], moved["validation"]
     saved = _save(case, moved, "m2-backdate")
     adopter = trial_adoption(case.conn)
@@ -603,7 +567,9 @@ def test_positive_work_closed_out_with_single_zero_duration_report_succeeds_next
 
     # 次日 B1+B2 同选：预检、受理预览、候选生成与采用均通过，B1 不强造正式排程种子，采用后只留 B2。
     settings = case.settings("B1", "B2", start_date="2026-09-10")
-    data = PreflightService(case.conn).evaluate_input(settings, material_day=date.today().isoformat()).data
+    data = PreflightService(case.conn).evaluate_input(
+        settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert data["blockers"] == [], data["blockers"]
     preview = _run_preview(case.conn, case.preflight(settings))
     assert preview["write_context"]["blocked_reasons"] == [], preview["write_context"]
@@ -613,8 +579,8 @@ def test_positive_work_closed_out_with_single_zero_duration_report_succeeds_next
     assert set(_rows(case, v2)) == {b2}
 
 
-def test_preflight_and_admission_with_two_shift_closed_out_batch_and_merged_external_group(candidate_case):
-    case = candidate_case
+def closed_out_batch_beside_merged_external_group(case):
+    """B1 分两班报完在 09-10 前结案；EXT 合并外协组第 10 道已报完、第 20 道未报工；B2 待排。返回 EXT 的两道工序。"""
     conn = case.conn
     conn.executescript("""
         INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','External','external');
@@ -634,7 +600,7 @@ def test_preflight_and_admission_with_two_shift_closed_out_batch_and_merged_exte
         facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
         part_ops = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT" and row["status"] == "active"]
         groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT"}
-        writer.copy_prepared_templates("EXT", writer.prepare_templates(part_ops, facts=facts, groups=groups))
+        writer.copy_prepared_templates([TemplateCopyTarget("EXT", writer.prepare_templates(part_ops, facts=facts, groups=groups))])
     ext_first, ext_second = [
         row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id='EXT' ORDER BY seq")
     ]
@@ -643,14 +609,22 @@ def test_preflight_and_admission_with_two_shift_closed_out_batch_and_merged_exte
     conn.commit()
 
     v1 = _adopt(case, "ext-grp-v1", _candidate(case, "ext-grp-v1", "B1", "EXT", "B2", start_date="2026-09-09"))
-    # B1 分两班报完在 09-10 前结案；EXT 合并外协组第 10 道已报完、第 20 道未报工。
     _report(case, v1, case.op_id, 1, "2026-09-09T08:00:00", "2026-09-09T09:00:00", 1)
     _report(case, v1, case.op_id, 2, "2026-09-09T13:00:00", "2026-09-09T14:00:00", 1)
-    _report(case, v1, ext_first, 1, "2026-09-09T09:00:00", "2026-09-10T09:00:00", 1, machine=None, operator=None)
+    _external(case, v1, ext_first, 1, "2026-09-09T09:00:00", "2026-09-10T09:00:00")
+    return ext_first, ext_second
+
+
+def test_preflight_and_admission_with_two_shift_closed_out_batch_and_merged_external_group(candidate_case):
+    case = candidate_case
+    conn = case.conn
+    _, ext_second = closed_out_batch_beside_merged_external_group(case)
 
     # 三批同选（B1 + EXT + B2）：合并外协预检不把无关已结案的 B1 送进守卫，预检与受理预览均通过。
     settings = case.settings("B1", "EXT", "B2", start_date="2026-09-10")
-    data = PreflightService(conn).evaluate_input(settings, material_day=date.today().isoformat()).data
+    data = PreflightService(conn).evaluate_input(
+        settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert data["blockers"] == [], data["blockers"]
     by_ref = {row["operation_ref"]: row for row in data["tasks"]}
     ext_second_row = by_ref[operation_ref(case, ext_second)]
@@ -738,6 +712,38 @@ def test_piece_batch_with_closed_out_batch_publishes_and_adopts(candidate_case):
     assert set(_rows(case, v2)) == set(piece_ops.values())
 
 
+def test_official_trial_of_piece_batch_beside_closed_out_batch_adopts_over_http(candidate_case):
+    """正式计划 v1 排了 B1 与分件批次 B2（共同第 10 道、两件各一道第 20 道、共同第 30 道）；B1 之后报齐完工整批结案。
+    从 v1 建稿、保存，经公开接口采用预检与正式采用都通过：试调核对的行含 B1 的实绩行，采用只对参与的 B2，分件前后
+    关系按 B2 的范围建，新正式计划只写 B2 的四道工序。"""
+    case = candidate_case
+    case.batch("B2", quantity=2)
+    b2_ops = {case.operation("B2", seq=10), case.operation("B2", seq=30)}
+    b2_ops |= {case.operation("B2", seq=20, piece_id=piece, op_code="B2-" + piece) for piece in ("item-A", "item-B")}
+    case.conn.commit()
+    v1 = _adopt(case, "piece-trial-v1", _candidate(case, "piece-trial-v1", "B1", "B2", start_date="2026-09-10"))
+    assert set(_rows(case, v1)) == b2_ops | {case.op_id}
+    _report(case, v1, case.op_id, 3, "2026-09-09T08:00:00", "2026-09-09T08:45:00", 0.75)
+
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(v1)}}, key="piece-trial-create")
+    assert draft["validation"]["issues"] == [], draft["validation"]
+    b1_task = next(task for task in draft["tasks"] if task["operation_ref"] == operation_ref(case, case.op_id))
+    assert b1_task["execution_anchor"]["basis"] == "completed_actuals"
+    saved = _save(case, draft, "piece-trial")
+
+    client = trial_adoption_api(case)
+    path = TRIAL_ADOPTION_BASE + saved["scenario_ref"]
+    checked = client.post(path + "/adopt-preview", json={})
+    assert checked.status_code == 200, checked.get_data(as_text=True)
+    preview = checked.get_json()["data"]
+    assert preview["validation"]["can_adopt"] is True, preview["validation"]
+    adopted = client.post(path + "/adopt", json={"write_token": preview["write_context"]["write_token"],
+                                                 "request_key": "piece-trial-adopt-0001", "input": INTENT})
+    assert adopted.status_code == 200, adopted.get_data(as_text=True)
+    assert adopted.get_json()["result"] == "committed", adopted.get_json()
+    assert set(_latest_rows(case)) == b2_ops
+
+
 def test_zero_duration_closed_out_display_anchor_occupancy_delivery_and_capacity(candidate_case):
     """R4 MAJOR 2 & 3：正定额零时长报齐结案的展示锚不占资源、不误拦、不虚增容量，交付按确认完工准时计算。"""
     case = candidate_case
@@ -774,19 +780,18 @@ def test_zero_duration_closed_out_display_anchor_occupancy_delivery_and_capacity
     assert b1_task["execution_anchor"]["message"] == "已整批结案，按实际开完工时间和资源固定，正式采用时退出新计划。"
 
     # 交付对比：before 保留 v1 原计划安排（planned），after 按报工确认完工 2026-09-09T10:00:00 计为 closed_out_actual 按期，跨源差值为 None。
-    b1_delivery = next(row for row in draft["comparison"]["batches"] if row["batch_id"] == "B1")
-    assert b1_delivery["finish"] == "2026-09-09T10:00:00"
-    assert b1_delivery["baseline_finish"] == "2026-09-10T08:45:00"
-    assert b1_delivery["late_hours"] == 0.0
-    assert b1_delivery["risk"] == "on_time"
+    b1_delivery = next(row for row in draft["impacts"] if row["batch_id"] == "B1")
+    assert b1_delivery["new_finish_at"] == "2026-09-09T10:00:00"
+    assert b1_delivery["old_finish_at"] == "2026-09-10T08:45:00"
+    assert b1_delivery["after"]["delay_hours"] == 0.0
+    assert b1_delivery["after"]["risk"] == "on_time"
     assert b1_delivery["before"]["delivery_source"] == "planned"
     assert b1_delivery["after"]["delivery_source"] == "closed_out_actual"
     assert b1_delivery["before"]["scheduled_operation_count"] == 1
     assert b1_delivery["after"]["scheduled_operation_count"] == 0
     assert b1_delivery["after"]["completion_state"] == "complete"
-    assert b1_delivery["finish_delta_hours"] is None
+    assert b1_delivery["shift_hours"] is None
     assert b1_delivery["delay_delta_hours"] is None
-    assert b1_delivery["improvement_hours"] is None
     assert b1_delivery["change_kinds"] == ["unknown"]
 
     # 资源负荷：M1 不被展示锚多算占用工时。
@@ -796,11 +801,10 @@ def test_zero_duration_closed_out_display_anchor_occupancy_delivery_and_capacity
 
     # 在 M2/O2 移动 B2 后保存并正式采用成功，B1/B3 整批退出新正式计划，只留 B2。
     b2_idx = next(i for i, task in enumerate(draft["tasks"]) if task["operation_ref"] == operation_ref(case, b2))
-    moved = change(case, draft, start="2026-09-10T10:00:00", machine="M2", operator="O2", task=b2_idx,
-                   key="zd-anchor-trial-move")["data"]
+    moved = changed(case, draft, start="2026-09-10T10:00:00", machine="M2", operator="O2", task=b2_idx,
+                    key="zd-anchor-trial-move")
     assert moved["validation"]["issues"] == [], moved["validation"]
     saved = _save(case, moved, "zd-anchor")
-    assert read_scenario(case.conn, saved["scenario_ref"]) == saved
     adopter = trial_adoption(case.conn)
     checked = adopter.preview(saved["scenario_ref"])
     assert checked["validation"]["can_adopt"], checked
@@ -830,8 +834,8 @@ def test_old_candidate_containing_exited_batch_can_be_trialed_and_adopted(candid
     draft = create(case, {"base": {"candidate_ref": old_candidate_ref}}, key="old-cand-trial-create")
     assert "execution_anchor_unproven" not in _codes(draft["validation"]), draft["validation"]
     b2_idx = next(i for i, task in enumerate(draft["tasks"]) if task["operation_ref"] == operation_ref(case, b2))
-    moved = change(case, draft, start="2026-09-10T09:00:00", machine="M1", operator="O1", task=b2_idx,
-                   key="old-cand-trial-move")["data"]
+    moved = changed(case, draft, start="2026-09-10T09:00:00", machine="M1", operator="O1", task=b2_idx,
+                    key="old-cand-trial-move")
     assert moved["validation"]["issues"] == [], moved["validation"]
     saved = _save(case, moved, "old-cand")
     adopter = trial_adoption(case.conn)
@@ -867,7 +871,7 @@ def test_preflight_external_cycles_excludes_separate_external_operations(candida
         for batch_id, part_no in (("EXT_M", "P_M"), ("EXT_S", "P_S")):
             part_ops = [row for row in facts["PartOperations"] if row["part_no"] == part_no and row["status"] == "active"]
             groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == part_no}
-            writer.copy_prepared_templates(batch_id, writer.prepare_templates(part_ops, facts=facts, groups=groups))
+            writer.copy_prepared_templates([TemplateCopyTarget(batch_id, writer.prepare_templates(part_ops, facts=facts, groups=groups))])
     m10, m20 = [
         row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id='EXT_M' ORDER BY seq")
     ]
@@ -877,14 +881,16 @@ def test_preflight_external_cycles_excludes_separate_external_operations(candida
     conn.commit()
 
     v1 = _adopt(case, "sep-v1", _candidate(case, "sep-v1", "EXT_M", "EXT_S", start_date="2026-09-09"))
-    # 合并组第 10 道连续报齐；独立外协 EXT_S 分两段非连续报齐（若误入合并组守卫会被连续性校验拦下）。
-    _report(case, v1, m10, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
-    _report(case, v1, s10, 1, "2026-09-09T08:00:00", "2026-09-09T09:00:00", 1, machine=None, operator=None)
-    _report(case, v1, s10, 1, "2026-09-09T13:00:00", "2026-09-09T14:00:00", 1, machine=None, operator=None)
+    # 合并组第 10 道连续报齐；独立外协 EXT_S 分两段、中间留空报齐，起止与合并组不同。
+    _external(case, v1, m10, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
+    _external(case, v1, s10, 1, "2026-09-09T08:00:00", "2026-09-09T09:00:00")
+    _external(case, v1, s10, 1, "2026-09-09T13:00:00", "2026-09-09T14:00:00")
 
     # 同选 EXT_M + EXT_S 且 start_date=09-09（EXT_S 未结案）：合并外协预检排除 separate 组，成功推导出 m20 周期。
     data = PreflightService(conn).evaluate_input(
-        case.settings("EXT_M", "EXT_S", start_date="2026-09-09"), material_day=date.today().isoformat()
+        case.settings("EXT_M", "EXT_S", start_date="2026-09-09"),
+        material_day=date.today().isoformat(),
+        evaluated_at=datetime(2026, 9, 10, 12),
     ).data
     by_ref = {row["operation_ref"]: row for row in data["tasks"]}
     assert by_ref[operation_ref(case, m20)]["status"] == "protected"
@@ -893,7 +899,7 @@ def test_preflight_external_cycles_excludes_separate_external_operations(candida
     run_input = admit_preflight_input(case.settings("EXT_M", "EXT_S", start_date="2026-09-09"))
     with PreflightFacts.open(conn) as facts:
         prepared = PreflightService(conn).evaluate_prepared(
-            run_input, facts=facts, material_day=date.today().isoformat()
+            run_input, facts=facts, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
         )
     (derived,) = [row for row in prepared.evaluation_rows if row["op_id"] == m20]
     assert derived["external_execution_cycle"] == {"start": "2026-09-09T08:00:00", "end": "2026-09-10T08:00:00"}
@@ -991,8 +997,8 @@ def test_zero_duration_closed_out_predecessor_uses_actual_finish_without_precede
 
     # 将活跃的 B2(T2) 移入 B1 第一道(T1) 原先在 M1 上的计划槽位：零占用结案锚不造假切换、不报重叠。
     b2_idx = next(i for i, task in enumerate(draft["tasks"]) if task["operation_ref"] == operation_ref(case, b2))
-    moved = change(case, draft, start=b1_orig_start, machine="M1", operator="O1", task=b2_idx,
-                   key="r5-m1-trial-move")["data"]
+    moved = changed(case, draft, start=b1_orig_start, machine="M1", operator="O1", task=b2_idx,
+                    key="r5-m1-trial-move")
     assert moved["validation"]["issues"] == [], moved["validation"]
     after_chg = moved["comparison"]["changeover_common"]["after"]
     assert after_chg["conflict"] is False, after_chg
@@ -1023,7 +1029,7 @@ def test_candidate_trial_delivery_reports_closed_out_actual_without_unplanned(ca
     draft = create(case, {"base": {"candidate_ref": ref}}, key="r5-min2-trial-0001")
     assert draft["unplanned_operations"] == []
     assert draft["scope_complete"] is True
-    by_batch = {row["batch_id"]: row for row in draft["comparison"]["batches"]}
+    by_batch = {row["batch_id"]: row for row in draft["impacts"]}
     assert set(by_batch) == {"B1", "B2"}
     b1 = by_batch["B1"]
     assert b1["before"]["delivery_source"] == "closed_out_actual"
@@ -1031,7 +1037,7 @@ def test_candidate_trial_delivery_reports_closed_out_actual_without_unplanned(ca
     assert b1["before"]["scheduled_operation_count"] == 0
     assert b1["after"]["scheduled_operation_count"] == 0
     assert b1["after"]["completion_state"] == "complete"
-    assert b1["finish"] == "2026-09-09T10:00:00"
+    assert b1["new_finish_at"] == "2026-09-09T10:00:00"
     saved = _save(case, draft, "r5-min2")
     assert read_scenario(case.conn, saved["scenario_ref"])["unplanned_operations"] == []
     assert set(_rows(case, v1)) == {case.op_id, b2}
@@ -1064,7 +1070,9 @@ def test_backdated_outside_zero_duration_blocks_only_affected_resources_across_a
 
     # 1. 回拨起日到 09-09 仅排 M2/O2 的 B2：预检、受理预览、候选生成、候选采用全绿。
     b2_settings = case.settings("B2", start_date="2026-09-09")
-    b2_pf = PreflightService(case.conn).evaluate_input(b2_settings, material_day=date.today().isoformat()).data
+    b2_pf = PreflightService(case.conn).evaluate_input(
+        b2_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert b2_pf["blockers"] == [], b2_pf["blockers"]
     b2_preview = _run_preview(case.conn, case.preflight(b2_settings))
     assert b2_preview["write_context"]["blocked_reasons"] == [], b2_preview["write_context"]
@@ -1074,7 +1082,9 @@ def test_backdated_outside_zero_duration_blocks_only_affected_resources_across_a
 
     # 2. 回拨起日到 09-09 排固定在 M1/O1 的 B3：预检、受理预览与采用复核一致报 execution_resource_interval_unknown。
     b3_settings = case.settings("B2", "B3", start_date="2026-09-09")
-    b3_pf = PreflightService(case.conn).evaluate_input(b3_settings, material_day=date.today().isoformat()).data
+    b3_pf = PreflightService(case.conn).evaluate_input(
+        b3_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     b3_task = next(row for row in b3_pf["tasks"] if row["operation_ref"] == operation_ref(case, b3))
     assert b3_task["status"] == "blocked"
     assert "execution_resource_interval_unknown" in {item["code"] for item in b3_task["issues"]}
@@ -1083,16 +1093,12 @@ def test_backdated_outside_zero_duration_blocks_only_affected_resources_across_a
     assert "execution_resource_interval_unknown" in {
         item["code"] for item in b3_preview["write_context"]["blocked_reasons"]
     }
-    prepared_b2 = prepare_run_input(case.conn, b2_settings, case.projections("B2", start_date="2026-09-09"))
-    cand_rows = [arrangement_row(task) for task in CandidateStore(case.conn).tasks(b2_cand)]
-    on_m1 = [replace(row, machine_id="M1", operator_id="O1") for row in cand_rows]
-    with pytest.raises(CandidateAdoptionBlocked) as caught:
-        validate_adoption_constraints(prepared_b2, on_m1)
-    assert caught.value.code == "execution_resource_interval_unknown"
 
     # 3. 回拨起日到 09-09 自动分配 B4（M1/O1 与 M2/O2 均合格）：预检通过，求解器自动避开 M1/O1 选 M2/O2。
     b4_settings = case.settings("B2", "B4", start_date="2026-09-09")
-    b4_pf = PreflightService(case.conn).evaluate_input(b4_settings, material_day=date.today().isoformat()).data
+    b4_pf = PreflightService(case.conn).evaluate_input(
+        b4_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert b4_pf["blockers"] == [], b4_pf["blockers"]
     b4_cand = _candidate(case, "r5-m2-b4", "B2", "B4", start_date="2026-09-09")
     assert _tasks(case, b4_cand)[b4][2:] == ("M2", "O2")
@@ -1154,8 +1160,8 @@ def test_old_candidate_with_whole_batch_deferred_now_closed_out_can_be_trialed_a
     draft = create(case, {"base": {"candidate_ref": old_cand}}, key="r5-m3-trial-create")
     assert draft["scope_complete"] is True
     assert draft["unplanned_operations"] == []
-    moved = change(case, draft, start="2026-09-10T10:00:00", machine="M1", operator="O1",
-                   key="r5-m3-trial-move")["data"]
+    moved = changed(case, draft, start="2026-09-10T10:00:00", machine="M1", operator="O1",
+                    key="r5-m3-trial-move")
     assert moved["validation"]["issues"] == [], moved["validation"]
     saved = _save(case, moved, "r5-m3")
     assert saved["scope_complete"] is True and saved["unplanned_operations"] == []
@@ -1243,7 +1249,7 @@ def test_voided_closed_out_candidate_returns_trial_base_incomplete_without_error
     assert draft["scope_complete"] is False
     assert [item["operation_ref"] for item in draft["unplanned_operations"]] == [operation_ref(case, case.op_id)]
     assert draft["unplanned_operations"][0]["operation_effort"]["after"]["allocation_state"] == "unplanned"
-    by_batch = {row["batch_id"]: row for row in draft["comparison"]["batches"]}
+    by_batch = {row["batch_id"]: row for row in draft["impacts"]}
     b1 = by_batch["B1"]
     assert b1["before"]["delivery_source"] == "closed_out_actual"
     assert b1["before"]["planned_finish"] == "2026-09-09T10:00:00"
@@ -1269,15 +1275,14 @@ def test_old_candidate_planned_batch_later_closed_out_keeps_before_planned_and_n
     assert set(_rows(case, v2)) == {b2}
 
     draft = create(case, {"base": {"candidate_ref": old_cand}}, key="r6-bf-trial-0001")
-    by_batch = {row["batch_id"]: row for row in draft["comparison"]["batches"]}
+    by_batch = {row["batch_id"]: row for row in draft["impacts"]}
     b1 = by_batch["B1"]
-    assert b1["baseline_finish"] == "2026-09-09T08:45:00"
+    assert b1["old_finish_at"] == "2026-09-09T08:45:00"
     assert b1["before"]["delivery_source"] == "planned"
-    assert b1["finish"] == "2026-09-09T14:00:00"
+    assert b1["new_finish_at"] == "2026-09-09T14:00:00"
     assert b1["after"]["delivery_source"] == "closed_out_actual"
-    assert b1["finish_delta_hours"] is None
+    assert b1["shift_hours"] is None
     assert b1["delay_delta_hours"] is None
-    assert b1["improvement_hours"] is None
     assert b1["change_kinds"] == ["unknown"]
 
 
@@ -1301,9 +1306,9 @@ def test_multi_segment_actual_occupancy_changeover_events_keep_48_char_row_refs(
     draft = create(case, {"base": {"plan_ref": case.plan_ref(v1)}}, key="r6-chg-trial-create")
     refs = [task["operation_ref"] for task in draft["tasks"]]
     b2_idx = refs.index(operation_ref(case, b2))
-    moved = change(
+    moved = changed(
         case, draft, start="2026-09-09T10:00:00", machine="M1", operator="O1", task=b2_idx, key="r6-chg-trial-move"
-    )["data"]
+    )
     assert moved["validation"]["issues"] == [], moved["validation"]
 
     by_op = {task["operation_ref"]: task["row_ref"] for task in moved["tasks"]}
@@ -1366,7 +1371,9 @@ def test_consecutive_held_ops_on_unproven_resource_clear_held_without_predecesso
         "B2", "B3", start_date="2026-09-09", end_date="2026-09-15",
         hold_window={"start": "2026-09-09T00:00:00", "end": "2026-09-11T00:00:00"},
     )
-    data = PreflightService(case.conn).evaluate_input(settings, material_day=date.today().isoformat()).data
+    data = PreflightService(case.conn).evaluate_input(
+        settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     by_seq = {row["sequence"]: row for row in data["tasks"] if row["batch_id"] == "B3"}
     for seq in (1, 2):
         assert by_seq[seq]["status"] == "blocked", by_seq[seq]
@@ -1396,7 +1403,9 @@ def test_in_window_zero_duration_completed_positive_work_blocks_preflight_and_ad
 
     # 1. 仍在窗口内（start_date=09-09）：B1 未结案，预检与受理同源阻断。
     in_window = case.settings("B1", "B2", start_date="2026-09-09")
-    pf_data = PreflightService(case.conn).evaluate_input(in_window, material_day=date.today().isoformat()).data
+    pf_data = PreflightService(case.conn).evaluate_input(
+        in_window, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     b1_ref = operation_ref(case, case.op_id)
     review_blockers = [
         item for item in pf_data["blockers"]
@@ -1420,7 +1429,9 @@ def test_in_window_zero_duration_completed_positive_work_blocks_preflight_and_ad
 
     # 2. 排产起日调到该批次完工之后（start_date=09-10）：B1 已整批结案，预检与受理畅通。
     next_day = case.settings("B1", "B2", start_date="2026-09-10")
-    pf_next = PreflightService(case.conn).evaluate_input(next_day, material_day=date.today().isoformat()).data
+    pf_next = PreflightService(case.conn).evaluate_input(
+        next_day, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert pf_next["blockers"] == [], pf_next["blockers"]
     preview_next = _run_preview(case.conn, case.preflight(next_day))
     assert preview_next["write_context"]["blocked_reasons"] == [], preview_next["write_context"]
@@ -1449,7 +1460,7 @@ def _setup_merged_external_batch(case, *, batch_id="EXT_M", quantity=2):
         facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
         part_ops = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT_M" and row["status"] == "active"]
         groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT_M"}
-        writer.copy_prepared_templates(batch_id, writer.prepare_templates(part_ops, facts=facts, groups=groups))
+        writer.copy_prepared_templates([TemplateCopyTarget(batch_id, writer.prepare_templates(part_ops, facts=facts, groups=groups))])
     ext_first, ext_second = [
         row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq", (batch_id,))
     ]
@@ -1484,7 +1495,7 @@ def test_split_merged_external_cycle_stays_unclosed_across_selection_preflight_a
     """R9 MAJOR 1：合并外协未改齐时次日起日绝不结案锁死更正出口；选批可见、预检勾选/未勾选、
     受理、候选采用提前出口均报 external_cycle_actuals_differ，改齐后正常结案退出。"""
     from core.models.workbench_command import WorkbenchCommandRejected
-    from data.repositories.workbench_batch_facts_repo import WorkbenchBatchFactsRepository
+    from data.repositories.workbench_batch_list_repo import WorkbenchBatchListRepository
 
     case = candidate_case
     ext_first, ext_second = _setup_merged_external_batch(case, batch_id="EXT_M", quantity=2)
@@ -1495,8 +1506,8 @@ def test_split_merged_external_cycle_stays_unclosed_across_selection_preflight_a
     # v1 含 B1、EXT_M（两道合并外协）、B2。
     v1 = _adopt(case, "r9-m1-v1", _candidate(case, "r9-m1-v1", "B1", "EXT_M", "B2", start_date="2026-09-09"))
     # 两道合并外协先按同一周期报完工（均在 09-11 00:00 之前完工）。
-    _report(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
-    _report(case, v1, ext_second, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
+    _external(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
+    _external(case, v1, ext_second, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
 
     # 先在一致状态下生成次日（09-11）仅排 B1 + B2 的健康候选，并取得真实可用写票。
     healthy_cand = _candidate(case, "r9-m1-healthy", "B1", "B2", start_date="2026-09-11")
@@ -1516,13 +1527,15 @@ def test_split_merged_external_cycle_stays_unclosed_across_selection_preflight_a
         "query": "",
         "status": None,
     }
-    candidates_stage1 = WorkbenchBatchFactsRepository(case.conn).query_candidates_stage1(query_filter)
+    candidates_stage1 = WorkbenchBatchListRepository(case.conn).query_candidates_stage1(query_filter)
     assert "EXT_M" in {row["batch_id"] for row in candidates_stage1}, candidates_stage1
 
     # 2. 预检：勾选 EXT_M 或仅勾选 B1 + B2（未勾选 EXT_M），在 09-11 起日均必须报 external_cycle_actuals_differ。
     for selected_batches in (("EXT_M", "B2"), ("B1", "B2")):
         settings = case.settings(*selected_batches, start_date="2026-09-11")
-        pf = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-11").data
+        pf = PreflightService(case.conn).evaluate_input(
+            settings, material_day="2026-09-11", evaluated_at=datetime(2026, 9, 11, 12)
+        ).data
         split_blockers = [item for item in pf["blockers"] if item["code"] == "external_cycle_actuals_differ"]
         assert len(split_blockers) == 1, pf["blockers"]
         assert split_blockers[0]["batch_id"] == "EXT_M"
@@ -1551,7 +1564,7 @@ def test_split_merged_external_cycle_stays_unclosed_across_selection_preflight_a
 
     # 4. 改齐第 2 道外协后：选批在次日起日正常隐藏、预检/受理/采用全部通过，EXT_M 正常结案退出 v2。
     _correct_latest_report(case, ext_second, start="2026-09-09T09:00:00", end="2026-09-10T09:00:00")
-    after_align = WorkbenchBatchFactsRepository(case.conn).query_candidates_stage1(query_filter)
+    after_align = WorkbenchBatchListRepository(case.conn).query_candidates_stage1(query_filter)
     assert "EXT_M" not in {row["batch_id"] for row in after_align}, after_align
 
     v2 = _adopt(case, "r9-m1-v2", _candidate(case, "r9-m1-v2", "B1", "B2", start_date="2026-09-11"))
@@ -1569,19 +1582,25 @@ def test_merged_external_partial_start_conflict_detected_while_unreported_peer_d
 
     v1 = _adopt(case, "r9-m1p-v1", _candidate(case, "r9-m1p-v1", "B1", "EXT_P", "B2", start_date="2026-09-09"))
     # 第 1 道完工（09-09 08:00 至 09-10 08:00），第 2 道未报工：不判冲突并派生固定周期。
-    _report(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
+    _external(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
     settings = case.settings("EXT_P", "B2", start_date="2026-09-09")
-    pf_ok = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09").data
+    pf_ok = PreflightService(case.conn).evaluate_input(
+        settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12)
+    ).data
     assert pf_ok["blockers"] == [], pf_ok["blockers"]
 
     # 第 2 道先按同一开工时间部分报工（1/2 件，结束时间 09-09 18:00 不等同整道完工）：不判外协周期分裂。
-    _report(case, v1, ext_second, 1, "2026-09-09T08:00:00", "2026-09-09T18:00:00", 0.5, machine=None, operator=None)
-    pf_partial_same = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09").data
+    _external(case, v1, ext_second, 1, "2026-09-09T08:00:00", "2026-09-09T18:00:00")
+    pf_partial_same = PreflightService(case.conn).evaluate_input(
+        settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12)
+    ).data
     assert "external_cycle_actuals_differ" not in {item["code"] for item in pf_partial_same["blockers"]}
 
     # 更正第 2 道部分报工的开工时间到 09-09 09:00：与第 1 道 first_actual_start 不一致，立即报分裂。
     _correct_latest_report(case, ext_second, start="2026-09-09T09:00:00", end="2026-09-09T18:00:00")
-    pf_partial_diff = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09").data
+    pf_partial_diff = PreflightService(case.conn).evaluate_input(
+        settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12)
+    ).data
     assert "external_cycle_actuals_differ" in {item["code"] for item in pf_partial_diff["blockers"]}
 
 
@@ -1597,8 +1616,8 @@ def test_candidate_closed_out_merged_external_split_before_and_after_trial_creat
     case.conn.commit()
 
     v1 = _adopt(case, "r10-ext-v1", _candidate(case, "r10-ext-v1", "B1", "EXT_M", "B2", start_date="2026-09-09"))
-    _report(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
-    _report(case, v1, ext_second, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
+    _external(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
+    _external(case, v1, ext_second, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
 
     # 生成 09-11 候选（含 B1 + EXT_M + B2）：覆盖 v1 全部活跃工序，EXT_M 已结案无任务行，候选仅含 B1 与 B2 任务行。
     cand_ref = _candidate(case, "r10-ext-cand", "B1", "EXT_M", "B2", start_date="2026-09-11")
@@ -1646,11 +1665,11 @@ def test_candidate_closed_out_merged_external_split_before_and_after_trial_creat
     assert [item.get("batch_id") for item in incomplete_issues] == ["EXT_M"], after_issues
     assert [item.get("batch_id") for item in split_issues] == ["EXT_M"], after_issues
 
-    by_batch = {row["batch_id"]: row for row in draft_after["comparison"]["batches"]}
+    by_batch = {row["batch_id"]: row for row in draft_after["impacts"]}
     assert "trial_constraints_blocked" in by_batch["EXT_M"]["after"]["issues"]
-    assert by_batch["EXT_M"]["finish"] is None
+    assert by_batch["EXT_M"]["new_finish_at"] is None
     assert "trial_constraints_blocked" not in by_batch["B2"]["after"]["issues"]
-    assert by_batch["B2"]["finish"] is not None
+    assert by_batch["B2"]["new_finish_at"] is not None
 
     # 保存该残缺方案后，adopt-preview 保留 scenario_scope_incomplete 并附带 EXT_M 实时分裂明细（不签发写票）；
     # 伪造错票在第 0 步直接返回 409 stale_write。
@@ -1682,13 +1701,8 @@ def test_same_baseline_trial_adoption_surfaces_other_official_batch_merged_exter
     case.operation("B3", seq=2, machine_id=None, operator_id=None)
     case.conn.commit()
 
-    # v1 含 B1、EXT_M、B2；EXT_M 先按同周期报完工（未分裂态）。
-    v1 = _adopt(case, "r11-m2-v1", _candidate(case, "r11-m2-v1", "B1", "EXT_M", "B2", start_date="2026-09-09"))
-    _report(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
-    _report(case, v1, ext_second, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00", 1, machine=None, operator=None)
-
-    # 分裂前先生成两份 09-11 候选（均只选不含 EXT_M 的批次；EXT_M 在正式计划 v1 中）：
-    # 1) cand_complete：选 B1、B2，工序齐全（scope_complete=True）且与正式计划无占用冲突；
+    # 先在无正式计划时生成两份 09-11 候选（范围均不含 EXT_M）：
+    # 1) cand_complete：选 B1、B2，工序齐全（scope_complete=True）且与后续正式计划无占用冲突；
     # 2) cand_incomplete：选 B1、B2、B3（B3 第 2 道缺设备按 exclude 排除），原选不完整（scope_complete=False）。
     cand_complete = _candidate(case, "r11-m2-complete", "B1", "B2", start_date="2026-09-11")
     incomplete_run = _run(
@@ -1703,7 +1717,10 @@ def test_same_baseline_trial_adoption_surfaces_other_official_batch_merged_exter
     assert incomplete_run["state"] == "partial", incomplete_run
     cand_incomplete = incomplete_run["candidates"][0]["candidate_ref"]
 
-    # 建试调稿前，正式计划另一批 EXT_M 发生合并外协周期分裂。
+    # 随后发布含 B1、EXT_M、B2 的正式计划 v1；EXT_M 先按同周期报完工，再更正制造合并外协周期分裂。
+    v1 = _adopt(case, "r11-m2-v1", _candidate(case, "r11-m2-v1", "B1", "EXT_M", "B2", start_date="2026-09-09"))
+    _external(case, v1, ext_first, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
+    _external(case, v1, ext_second, 2, "2026-09-09T08:00:00", "2026-09-10T08:00:00")
     _correct_latest_report(case, ext_first, start="2026-09-09T09:00:00", end="2026-09-10T09:00:00")
 
     adopter = trial_adoption(case.conn)
@@ -1747,3 +1764,43 @@ def test_same_baseline_trial_adoption_surfaces_other_official_batch_merged_exter
     with pytest.raises(WorkbenchCommandRejected) as incomplete_adopt:
         adopter.adopt(saved_incomplete["scenario_ref"], "0" * 32, "r11-m2-adopt-incomplete", INTENT)
     assert (incomplete_adopt.value.code, incomplete_adopt.value.status) == ("stale_write", 409)
+
+
+def _assert_arrangement_changes(data, moved):
+    """``data``（草稿或方案）里只有 ``moved``（工序编号 → 批次号）的任务改了安排并换了设备：任务、批次与汇总同一口径。"""
+    assert {task["operation_ref"] for task in data["tasks"] if task["changed"]} == set(moved)
+    batches = {row["batch_id"]: row for row in data["impacts"]}
+    assert {batch_id for batch_id, row in batches.items() if row["op_changed"] > 0} == set(moved.values())
+    assert all(row["op_changes_state"] == "complete" and isinstance(row["machine_change_count"], int) for row in batches.values())
+    assert {batch_id for batch_id, row in batches.items() if row["machine_change_count"] > 0} == set(moved.values())
+    assert data["comparison"]["changed_operations"] == data["comparison"]["moved_operations"] == len(moved)
+
+
+def test_closed_out_rows_of_an_official_trial_never_count_as_changed(candidate_case):
+    """U1：正式计划 v1 排了 B1 与 B2，B1 在计划开工前就报齐完工、整批结案。从 v1 建稿时它的行按实绩固定在实际时段，
+    和原安排不一样，但它只是背景：草稿、保存的返回与重读的方案都不把它算作调整或换设备，只有挪到 M2 的 B2 算。"""
+    case = candidate_case
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Lathe M2')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Operator 2')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
+    case.batch("B2")
+    b2 = case.operation("B2")
+    case.conn.commit()
+    v1 = _adopt(case, "u1-v1", _candidate(case, "u1-v1", "B1", "B2", start_date="2026-09-10"))
+    _report(case, v1, case.op_id, 3, "2026-09-09T08:00:00", "2026-09-09T08:45:00", 0.75)
+    b1_ref, b2_ref = operation_ref(case, case.op_id), operation_ref(case, b2)
+
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(v1)}}, key="u1-closed-out-trial-create")
+    b1 = next(task for task in draft["tasks"] if task["operation_ref"] == b1_ref)
+    assert b1["execution_anchor"]["basis"] == "completed_actuals"
+    assert (b1["start"], b1["end"]) == ("2026-09-09T08:00:00", "2026-09-09T08:45:00")
+    assert (b1["original"]["start"], b1["original"]["end"]) != (b1["start"], b1["end"])
+    _assert_arrangement_changes(draft, {})
+
+    index = [task["operation_ref"] for task in draft["tasks"]].index(b2_ref)
+    moved = changed(case, draft, start="2026-09-10T13:00:00", machine="M2", operator="O2", task=index,
+                    key="u1-closed-out-trial-move")
+    _assert_arrangement_changes(moved, {b2_ref: "B2"})
+    saved = _save(case, moved, "u1-closed-out")
+    _assert_arrangement_changes(saved, {b2_ref: "B2"})

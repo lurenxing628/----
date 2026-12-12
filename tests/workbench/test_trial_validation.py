@@ -1,7 +1,7 @@
 """Real calendar, qualification, execution ledger and editable business conflicts."""
 
-import json
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Optional
@@ -12,22 +12,26 @@ from flask import Blueprint, Flask, g
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_execution import ProductionReport
 from core.models.workbench_preflight import HoldWindowSpec, RunDates
+from core.services.execution.projection import project_execution
 from core.services.personnel.operator_qualification import OperatorQualificationError, OperatorQualificationService
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
-from core.services.workbench.batch.service import WorkbenchBatchService
-from core.services.workbench.facts.trial_origin import OfficialTrialSource
+from core.services.workbench.facts.run_input_codec import restore_execution_projection
+from core.services.workbench.facts.trial_source_official import OfficialTrialSource, PublishedVersion
 from core.services.workbench.run import schedule_occupancy_constraints
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.schedule_occupancy_constraints import collect_occupancy_issues
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from core.services.workbench.trial import constraints, facts
 from core.services.workbench.trial.constraints import admitted_spans, build_trial_intervals
-from core.services.workbench.trial.occupancy import reported_archive
+from core.services.workbench.trial.occupancy import reported_projection
 from core.services.workbench.trial.protection import TrialProtection
 from core.shared.local_datetime import datetime_to_us
+from tests.workbench.batch_support import delete_batch, withdraw_batch
+from tests.workbench.decision_history_support import api as history_api
+from tests.workbench.decision_history_support import read as history_read
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.identity_metadata_support import insert_row
 from tests.workbench.plan_catalog_support import insert_schedule_rows, update_schedule_rows
@@ -38,15 +42,21 @@ from tests.workbench.trial_adoption_support import service as adoption_service
 from tests.workbench.trial_support import (
     candidate,
     change,
+    changed,
     create,
     official,
     read_draft,
     read_scenario,
+    record_template_births,
+    revise_template_hours,
     service,
+    settle_part_template,
     snapshot,
+    sync_operations,
+    written_draft,
+    written_scenario,
 )
 from tests.workbench.trial_support import trial_case as trial_case
-from web.routes.workbench.batches import register_batch_routes
 from web.runtime_host import install_wall_clock
 
 
@@ -57,12 +67,12 @@ def codes(data):
 def test_resources_and_start_one_change_and_conflict_remains_editable(trial_case):
     case = trial_case
     draft = create(case)
-    conflicted = change(case, draft, operator="O1")["data"]
+    conflicted = changed(case, draft, operator="O1")
     assert "machine_authorization_missing" in codes(conflicted)
     assert conflicted["validation"]["constraints_status"] == "blocked"
     assert set(conflicted["validation"]) == {"constraints_status", "issues"}
     assert conflicted["tasks"][0]["edit_context"]["can_change"] is True
-    fixed = change(case, conflicted, key="trial-change-00000002")["data"]
+    fixed = changed(case, conflicted, key="trial-change-00000002")
     assert fixed["validation"]["constraints_status"] == "valid", fixed["validation"]
     rows = case.conn.execute("SELECT before_json,after_json FROM WorkbenchTrialChanges ORDER BY revision").fetchall()
     assert len(rows) == 2
@@ -125,15 +135,44 @@ def test_captured_qualifications_match_live_rules_across_work_types_without_sql(
             assert ("machine_authorization_missing" in task_codes) is (state == "unauthorized")
 
 
-def test_old_lock_mark_no_longer_blocks_trial_changes(trial_case):
-    """正式计划里的锁定标记（旧版「锁定近期排程」顺带打上的）不再起作用：没报工、不在不重排时段里的工序试调照常能改。"""
+def test_stored_retention_reason_does_not_block_trial_changes(trial_case):
+    """正式计划行记下的保留原因（来源排产按不重排时段原样保留）只说明那一版为什么留着它，试调不拿它当依据：第 1 版在
+    开着 3 天不重排时段时由试调采用成第 2 版，时段里的 B1 按同一条规则记为时段保留；之后关掉不重排时段，从第 2 版
+    建稿，没报工、不在这次来源不重排时段里的 B1 照常能改。"""
     case = trial_case
-    draft = create(case)
-    case.conn.execute("UPDATE Schedule SET lock_status='locked'")
+    case.config(freeze_window_enabled="yes", freeze_window_days=3)
+    case.batch("B2")
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": b2_op, "machine_id": "M2", "operator_id": "O2",
+         "start_time": "2026-09-15T08:00:00", "end_time": "2026-09-15T11:00:00"},
+    ])
     case.conn.commit()
-    refreshed = read_draft(case.conn, draft["draft_ref"])
-    assert refreshed["tasks"][0]["edit_context"] == {"blocked_reasons": [], "can_change": True}
-    task = change(case, refreshed)["data"]["tasks"][0]
+    held = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="held-reason-create-v1")
+    b2_index = next(index for index, task in enumerate(held["tasks"]) if task["batch_id"] == "B2")
+    moved = changed(case, held, start="2026-09-15T13:00:00", machine="M3", operator="O3", task=b2_index,
+                    key="held-reason-change-v1")
+    saved = service(case.conn).save(moved["draft_ref"], {"name": "Held B1"}, moved["write_context"]["write_token"],
+                                    "held-reason-save-v1")["data"]
+    adopter = adoption_service(case.conn)
+    checked = adopter.preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"] is True, checked["validation"]
+    v2 = adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"], "held-reason-adopt-v1",
+                       INTENT)["data"]["official_plan"]
+    assert dict(case.conn.execute("SELECT op_id,retention_reason FROM Schedule WHERE version=?", (v2["version"],))) == {
+        case.op_id: "hold_window", b2_op: "none"}
+
+    case.config(freeze_window_enabled="no")
+    draft = create(case, {"base": {"plan_ref": v2["plan_ref"]}}, key="held-reason-create-v2")
+    b1_index = next(index for index, task in enumerate(draft["tasks"]) if task["batch_id"] == "B1")
+    assert draft["tasks"][b1_index]["edit_context"] == {
+        "blocked_reasons": [],
+        "can_change": True,
+        "pause_constraint": None,
+    }
+    task = changed(case, draft, task=b1_index, key="held-reason-change-v2")["tasks"][b1_index]
     assert task["changed"] is True and task["start"] == "2026-09-09T13:00:00"
 
 
@@ -148,7 +187,10 @@ def test_fixed_and_unique_execution_projection_protect_changes(trial_case):
     refreshed = read_draft(case.conn, draft["draft_ref"])
     assert refreshed["tasks"][0]["edit_context"]["can_change"] is False
     assert refreshed["tasks"][0]["execution"]["execution_state"] == "complete"
-    assert not codes(refreshed) & {"operator_skill_missing", "machine_authorization_missing"}
+    # 建稿时还没报工、之后才完工的行没有建稿完工锚：它仍是普通计划预约，照常核设备人员资格，并报建稿依据已变。
+    assert {"operator_skill_missing", "machine_authorization_missing", "scenario_execution_anchor_outdated"} <= codes(
+        refreshed
+    )
     before = snapshot(case.conn)
     with pytest.raises(WorkbenchCommandRejected) as error:
         change(case, refreshed)
@@ -156,59 +198,24 @@ def test_fixed_and_unique_execution_projection_protect_changes(trial_case):
     assert snapshot(case.conn) == before
 
 
-def _sync_operations(case, batch_id, key):
-    """经公开的批次工序同步（sync-preview → sync-confirm，即 batch.sync_confirm）按工艺模板重建批次全部工序，
-    旧工序连同永久编号一并退役；返回按工序号排列的新工序编号。"""
-    app = Flask("trial-batch-sync")
-    install_wall_clock(app, datetime.now)
-    app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"] = case.app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"]
-    blueprint = Blueprint("workbench", __name__)
-    register_batch_routes(blueprint)
-    app.register_blueprint(blueprint)
-
-    @app.before_request
-    def bind():
-        g.db = case.conn
-
-    client = app.test_client()
-    path = "/api/workbench/v1/entities/batch/" + case.ref("batch", batch_id)
-    snapshot_ref = client.get(path).get_json()["meta"]["snapshot_ref"]
-    preview = client.post(path + "/sync-preview", json={"input": {}, "snapshot_ref": snapshot_ref})
-    assert preview.status_code == 200, preview.get_json()
-    data = preview.get_json()["data"]
-    confirmed = client.post(path + "/sync-confirm", json={"request_key": key, "write_token": data["write_context"]["write_token"],
-                                                           "input": {"preview_ref": data["preview_ref"]}})
-    assert confirmed.status_code == 200 and confirmed.get_json()["result"] == "committed", confirmed.get_json()
-    return [row[0] for row in case.conn.execute("SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq", (batch_id,))]
-
-
-def _confirm_p1_template(conn, stamp):
-    conn.execute(
-        "UPDATE Parts SET route_parsed='yes', route_confirmed_at=?, source_confirmed_at=?, hours_confirmed_at=? "
-        "WHERE part_no='P1'",
-        (stamp, stamp, stamp),
-    )
-
-
 def _merged_external_members(case):
-    """B1 的工艺补进合并外协组 G 的第 2、3 道，经公开的批次工序同步按模板重建 B1：第 1 道也换成按模板新建的工序，
-    ``case.op_id`` 随之指向它；返回两道合并外协工序编号。"""
+    """B1 的工艺补进合并外协组 G 的第 2、3 道，经公开的批次工序同步按模板补齐 B1：第 1 道生于这份工艺、与它一致，原样
+    保留（``case.op_id`` 不变），第 2、3 道按模板新建；返回两道合并外协工序编号。"""
     case.conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
     case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
                       "VALUES ('G','P1',2,3,'merged',1,'S1')")
-    stamp = "2026-09-09T00:00:00.000000Z"
-    _confirm_p1_template(case.conn, stamp)
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,"
-                      "source_confirmed_at,hours_confirmed_at) VALUES ('P1',1,'T1','Turning','internal',0,1,?,?)",
-                      (stamp, stamp))
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
     for seq in (2, 3):
         case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,"
-                          "ext_group_id,setup_hours,unit_hours,source_confirmed_at,hours_confirmed_at) "
-                          "VALUES ('P1',?,'T1','Turning','external','S1','G',0,0,?,?)", (seq, stamp, stamp))
-    case.conn.commit()
-    case.op_id, *members = _sync_operations(case, "B1", "trial-merged-external-sync-01")
+                          "ext_group_id,setup_hours,unit_hours) "
+                          "VALUES ('P1',?,'T1','Turning','external','S1','G',0,0)", (seq,))
+    settle_part_template(case.conn)
+    record_template_births(case.conn, "B1")
+    kept, *members = sync_operations(case, "B1", "trial-merged-external-sync-01")
+    assert kept == case.op_id
     return members
 
 
@@ -228,9 +235,8 @@ def _mixed_external_cycle(case):
     case.conn.commit()
     case.command('create', case.task(1, case.op_id), case.values(3, actual_end='2026-09-09T11:00:00',
                                                               effective_processing_hours=3))
-    case.command('create', case.task(1, members[0]), case.values(3, actual_start='2026-09-09T11:00:00',
-        actual_end='2026-09-10T11:30:00', effective_processing_hours=1,
-        actual_machine_ref=None, actual_operator_ref=None))
+    case.command('create', case.task(1, members[0]), case.external_values(3, actual_start='2026-09-09T11:00:00',
+        actual_end='2026-09-10T11:30:00'))
     return members, movable
 
 
@@ -238,7 +244,9 @@ def test_confirmed_merged_return_replaces_estimate_in_real_trial_adoption(trial_
     case = trial_case
     members, _ = _mixed_external_cycle(case)
     settings = case.settings('B2')
-    checked = PreflightService(case.conn).evaluate_input(settings, material_day=date.today().isoformat()).data
+    checked = PreflightService(case.conn).evaluate_input(
+        settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert checked['blockers'] == []
     prepared = prepare_run_input(case.conn, settings, case.projections('B2'))
     assert prepared.normalized_batch_ids == ['B2'] and not prepared.execution_guard.execution_completed_op_ids
@@ -270,8 +278,8 @@ def test_confirmed_merged_return_replaces_estimate_in_real_trial_adoption(trial_
     assert {task['sequence']: task['operation_effort']['after']['requirement_role'] for task in group} == {
         2: 'completed', 3: 'retained'}
     index = next(index for index, task in enumerate(draft['tasks']) if task['batch_id'] == 'B2')
-    draft = change(case, draft, task=index, start='2026-09-11T08:00:00',
-                   machine='M2', operator='O2', key='merged-legacy-trial-change-01')['data']
+    draft = changed(case, draft, task=index, start='2026-09-11T08:00:00',
+                    machine='M2', operator='O2', key='merged-legacy-trial-change-01')
     saved = service(case.conn).save(draft['draft_ref'], {'name': 'Merged cycle trial'},
         draft['write_context']['write_token'], 'merged-legacy-trial-save-01')['data']
     checked = adoption_service(case.conn).preview(saved['scenario_ref'])
@@ -301,36 +309,56 @@ def test_confirmed_merged_return_replaces_estimate_in_real_trial_adoption(trial_
         assert list(case.conn.execute('SELECT * FROM ' + table)) == old
 
 
-def _report(start, end, hours, machine: Optional[str] = "MR1", operator: Optional[str] = "OR1"):
-    return {"actual_start": start, "actual_end": end, "effective_processing_hours": hours,
-            "actual_machine_ref": machine, "actual_operator_ref": operator}
+def _report(
+    start,
+    end,
+    hours,
+    quantity=1,
+    machine: Optional[str] = "MR1",
+    operator: Optional[str] = "OR1",
+    ref="rep-1",
+):
+    return ProductionReport(
+        ref, "R-" + ref, "op-ref", "task-ref", "plan-ref", "internal", start, end, quantity, hours, machine, operator,
+        "", "2026-09-09T10:00:00", "rev-" + ref, False,
+    )
 
 
-def _execution(state, reports=(), first=None, finish=None):
-    return {"execution_state": state, "reports": list(reports), "first_actual_start": first, "confirmed_finish": finish,
-            "target_quantity": 3}
+def _execution(reports=(), *, op_ref="op-ref", target_quantity=3):
+    items = [
+        replace(r, operation_ref=op_ref, report_ref=f"rep-{i}", report_no=f"R-rep-{i}", revision_ref=f"rev-{i}")
+        for i, r in enumerate(reports, 1)
+    ]
+    return project_execution(
+        {"operation_ref": op_ref, "identity_active": 1, "source": "internal", "piece_id": None, "batch_quantity": target_quantity},
+        items,
+        current_task_ref=None,
+        comparison_task_ref=None,
+        plan_identity=None,
+        open_pause=None,
+        finish_estimate=None,
+        has_effective_pause=False,
+    ).to_dict()
 
 
-def _trial_row(name, op_id, window, execution):
+def _trial_row(name, op_id, window, execution, *, original_window=None):
+    orig = original_window or window
+    arrangement = {"start": orig[0], "end": orig[1], "machine_ref": "MR1", "operator_ref": "OR1",
+                   "machine_id": "M1", "operator_id": "O1"}
     current = {"start": window[0], "end": window[1], "machine_ref": "MR1", "operator_ref": "OR1",
                "machine_id": "M1", "operator_id": "O1"}
     return {"row_ref": "row-" + name, "source_row_ref": "src-" + name, "operation_ref": "op-" + name,
-            "task_ref": "task-" + name,
-            "original": {
-                "operation": {"source": "internal", "id": op_id},
-                "arrangement": current,
-                "execution": execution,
-                "source_basis_kind": "planned",
-            },
-            "current": current}
+            "task_ref": "task-" + name, "current": current,
+            "original": {"operation": {"source": "internal", "id": op_id}, "arrangement": arrangement,
+                         "execution": execution, "source_basis_kind": "planned", "source_retention_reason": "none"}}
 
 
-def _live_issues(rows, others=(), schedule=()):
+def _live_issues(rows, others=(), schedule=(), *, live_executions=None):
     """一次现场资源核验：每道工序都有在用来源编号，当前正式计划的安排都在 M1/O1，报工资源经现场永久编号换回业务编号。"""
     operations = [(row["operation_ref"], row["original"]["operation"]["id"], 1, row["original"]["execution"])
                   for row in rows]
     operations.extend(others)
-    latest_schedule = {
+    chassis_rows = {
         op_id: {
             "op_id": op_id,
             "start_us": datetime_to_us(datetime.fromisoformat(start)),
@@ -338,11 +366,18 @@ def _live_issues(rows, others=(), schedule=()):
             "is_point_event": 1 if start == end else 0,
             "machine_id": "M1",
             "operator_id": "O1",
+            "retention_reason": "none",
         }
         for op_id, start, end in schedule
     }
-    live = {"execution": {ref: execution for ref, _, _, execution in operations},
-            "execution_reported": {ref: reported_archive(execution) for ref, _, _, execution in operations},
+    admission_executions = {ref: execution for ref, _, _, execution in operations}
+    executions = {**admission_executions, **(live_executions or {})}
+    live = {"execution": executions,
+            "execution_reported": {
+                ref: reported_projection(restore_execution_projection(ex), ex) for ref, ex in executions.items()
+            },
+            "chassis_execution_facts": {}, "continuation_tails": {},
+            "baseline": {"plan_ref": None},
             "execution_operations": {
                 ref: {"operation_ref": ref, "identity_active": 1, "id": op_id,
                       "source": "internal", "setup_hours": 0, "unit_hours": unit_hours}
@@ -350,65 +385,95 @@ def _live_issues(rows, others=(), schedule=()):
             },
             "origin": SimpleNamespace(
                 unarranged={},
-                source=OfficialTrialSource({}, RunDates(datetime(2026, 9, 9), date(2026, 9, 9)), HoldWindowSpec.default()),
+                released_deferred_refs=frozenset(),
+                source=OfficialTrialSource({}, RunDates(datetime(2026, 9, 9), date(2026, 9, 9)), HoldWindowSpec.default(),
+                                            PublishedVersion(tuple, dict)),
                 admission_operations={},
                 admission_refs_by_op_id={},
-                admission={"facts": {"tables": {"BatchOperations": [], "WorkbenchPlanSourceRefs": []}}},
+                admission={"facts": {"tables": {"BatchOperations": [], "WorkbenchPlanSourceRefs": []}},
+                           "execution": admission_executions},
             ),
-            "preflight_facts": SimpleNamespace(refs={("machine", "M1"): "MR1", ("operator", "O1"): "OR1"},
-                                               operation_refs={op_id: ref for ref, op_id, _, _ in operations})}
-    reported = live["execution_reported"]
+            "preflight_facts": SimpleNamespace(
+                entity_keys_by_ref={("machine", "MR1"): "M1", ("operator", "OR1"): "O1"},
+                operation_refs={op_id: ref for ref, op_id, _, _ in operations})}
     cutoff = min(
         datetime.fromisoformat(row["current"]["start"]) for row in rows
     ).replace(hour=0, minute=0, second=0, microsecond=0)
     return collect_occupancy_issues(
         rows,
         live,
-        trial_intervals=build_trial_intervals(rows, reported=reported, current_spans=admitted_spans(rows)),
-        latest_schedule=latest_schedule,
+        active_refs=frozenset(row["operation_ref"] for row in rows),
+        trial_intervals=build_trial_intervals(
+            rows, live["origin"], reported=live["execution_reported"], cycles={}, standing=frozenset(),
+            current_spans=admitted_spans(rows, edited={}), edited={}, continuation_tails={},
+            admitted_paused_ops=frozenset(),
+        ),
+        chassis_rows=chassis_rows,
         since=cutoff,
     )
 
 
 def _resource_codes(*, unit_hours, reports, finish="2026-09-09T10:00:00"):
-    done = _execution("complete", reports, "2026-09-09T10:00:00", finish)
-    row = _trial_row("trial", 8, ("2026-09-09T09:00:00", "2026-09-09T12:00:00"), _execution("unreported"))
+    done = _execution(reports, op_ref="op-actual")
+    assert done["execution_state"] == "complete" and done["confirmed_finish"] == finish
+    row = _trial_row("trial", 8, ("2026-09-09T09:00:00", "2026-09-09T12:00:00"), _execution(op_ref="op-trial"))
     return sorted(item["code"] for item in _live_issues(
         [row], [("op-actual", 7, unit_hours, done)], [(7, "2026-09-09T10:00:00", finish)]))
 
 
 def test_completed_point_work_zero_duration_reports_hold_no_resources():
     point = "2026-09-09T10:00:00"
-    assert _resource_codes(unit_hours=0, reports=[_report(point, point, 0)]) == []
-    mixed = [_report(point, point, 0), _report(point, "2026-09-09T11:00:00", 1)]
+    assert _resource_codes(unit_hours=0, reports=[_report(point, point, 0, quantity=3)]) == []
+    mixed = [_report(point, point, 0, quantity=1), _report(point, "2026-09-09T11:00:00", 1, quantity=2)]
     assert _resource_codes(unit_hours=0, reports=mixed, finish="2026-09-09T11:00:00") == [
         "execution_resource_overlap", "machine_overlap", "operator_overlap"]
     # 正工时工序的零时长报工不是合法点报工，占用区间无法证明。
-    assert _resource_codes(unit_hours=1, reports=[_report(point, point, 0)]) == ["execution_resource_interval_unknown"]
+    assert _resource_codes(unit_hours=1, reports=[_report(point, point, 0, quantity=3)]) == ["execution_resource_interval_unknown"]
 
 
-def test_moved_completed_row_real_production_only_reports_execution_overlap():
-    done = _execution("complete", [_report("2026-09-09T08:00:00", "2026-09-09T09:00:00", 1)],
-                      "2026-09-09T08:00:00", "2026-09-09T09:00:00")
+def test_moved_completed_row_real_production_keeps_trial_actual_overlap():
+    # 建稿时 X、Y 均未报工；X 先从 8–9 点移槽至 13–14 点，建稿后现场经真实有效报工归约完成 3 件（8–9 点）。
+    done = _execution([_report("2026-09-09T08:00:00", "2026-09-09T09:00:00", 1, quantity=3)], op_ref="op-x")
+    assert done["execution_state"] == "complete" and done["known_completed_quantity"] == 3
 
     def issues(window):
-        moved = _trial_row("x", 1, ("2026-09-09T13:00:00", "2026-09-09T14:00:00"), done)
-        rows = [moved, _trial_row("y", 2, window, _execution("unreported"))]
-        found = _live_issues(rows, schedule=[(1, "2026-09-09T08:00:00", "2026-09-09T09:00:00"),
-                                             (2, "2026-09-09T10:00:00", "2026-09-09T11:00:00")])
-        return {(item["code"], item["task_ref"]) for item in found}
+        moved = _trial_row(
+            "x", 1, ("2026-09-09T13:00:00", "2026-09-09T14:00:00"), _execution(op_ref="op-x"),
+            original_window=("2026-09-09T08:00:00", "2026-09-09T09:00:00"),
+        )
+        rows = [moved, _trial_row("y", 2, window, _execution(op_ref="op-y"))]
+        found = _live_issues(
+            rows,
+            schedule=[(1, "2026-09-09T08:00:00", "2026-09-09T09:00:00"),
+                      (2, "2026-09-09T10:00:00", "2026-09-09T11:00:00")],
+            live_executions={"op-x": done},
+        )
+        return {(item["code"], item["task_ref"], item.get("related_task_ref")) for item in found}
 
-    # X 的保存安排挪离了现场种子：它 8–9 点的真实分段只算真实生产重叠，不算设备人员安排重叠。
-    assert issues(("2026-09-09T08:30:00", "2026-09-09T09:30:00")) == {("execution_resource_overlap", "task-y")}
+    # X 无完工锚但建稿后现场已报齐 8–9 点，其已发生实绩段保留在自身历史实占上：Y 撞上该时段同时报真实生产重叠与对 task-x 的人机重叠。
+    assert issues(("2026-09-09T08:30:00", "2026-09-09T09:30:00")) == {
+        ("execution_resource_overlap", "task-y", None),
+        ("machine_overlap", "task-y", "task-x"),
+        ("operator_overlap", "task-y", "task-x"),
+    }
     assert issues(("2026-09-09T10:00:00", "2026-09-09T11:00:00")) == set()
 
 
 def test_too_many_issues_counts_distinct_issues(monkeypatch):
     # 释放未知与时间无关，每行只计一次：同资源上一道未完工工序的多条报工不再把去重前的条数撑过上限。
     monkeypatch.setattr(schedule_occupancy_constraints, "MAX_OCCUPANCY_ISSUES", 10)
-    started = _execution("partial", [_report("2026-09-08T08:00:00", "2026-09-08T09:00:00", 1)] * 3, "2026-09-08T08:00:00")
+    started = _execution(
+        [
+            _report("2026-09-08T08:00:00", "2026-09-08T09:00:00", 1, quantity=1),
+            _report("2026-09-08T09:00:00", "2026-09-08T10:00:00", 1, quantity=1),
+            _report("2026-09-08T10:00:00", "2026-09-08T11:00:00", 1, quantity=1),
+        ],
+        op_ref="op-started",
+        target_quantity=4,
+    )
+    assert started["execution_state"] == "partial"
     rows = [_trial_row(str(hour), hour, (f"2026-09-09T{hour:02d}:00:00", f"2026-09-09T{hour:02d}:30:00"),
-                       _execution("unreported")) for hour in range(8, 13)]
+                       _execution(op_ref=f"op-{hour}")) for hour in range(8, 13)]
     found = _live_issues(rows, [("op-started", 7, 1, started)], [(7, "2026-09-08T08:00:00", "2026-09-08T09:00:00")])
     assert [item["code"] for item in found] == ["execution_resource_release_unknown"] * 5
     assert {item["task_ref"] for item in found} == {row["task_ref"] for row in rows}
@@ -416,7 +481,7 @@ def test_too_many_issues_counts_distinct_issues(monkeypatch):
     monkeypatch.setattr(schedule_occupancy_constraints, "MAX_OCCUPANCY_ISSUES", 3)
     with pytest.raises(WorkbenchCommandRejected) as error:
         _live_issues([_trial_row(str(index), index, ("2026-09-09T08:00:00", "2026-09-09T11:00:00"),
-                                 _execution("unreported")) for index in range(1, 4)])
+                                 _execution(op_ref=f"op-{index}")) for index in range(1, 4)])
     assert (error.value.code, error.value.status) == ("validation_too_large", 413)
 
 
@@ -439,108 +504,52 @@ def test_completed_outside_work_occupies_its_actual_reports_not_its_old_reservat
     draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}})
     # 当前计划在 M1/O1 给 B2 预留到 11 点，实际 8–9 点已在 M2/O2 完工：M1/O1 9 点后已经空出来。
     assert not codes(draft) & {"machine_overlap", "operator_overlap", "execution_resource_overlap"}, draft["validation"]
-    moved = change(case, draft, start="2026-09-09T08:00:00")["data"]
+    moved = changed(case, draft, start="2026-09-09T08:00:00")
     assert {"machine_overlap", "operator_overlap", "execution_resource_overlap"} <= codes(moved)
 
 
-def test_live_validation_parses_each_stage_execution_once(trial_case, monkeypatch):
+def test_live_validation_aligns_reports_and_reads_the_corrected_completion(trial_case):
+    """B1 真实排产采用后分两段换机报齐，后段（09:00–11:00 在 M2/O2）先登记、前段（08:00–09:00 在 M1/O1）后登记：建稿按
+    报工单号把各段实际时刻和人机对上，按完工实绩固定，各段只占自己的设备人员。之后后段完工更正为 10:30：旧稿重读按
+    现场更正后的完工占用并报锚过期，建稿时的完工仍是 11:00。"""
     case = trial_case
-    case.batch("B2")
-    outside = case.operation("B2", unit_hours=1 / 3)
-    case.plan(1, [outside], start="2026-09-09T12:00:00", end="2026-09-09T13:00:00")
+    version = _adopted_candidate(case, "aligned-reports", "B1", start_date="2026-09-09")
     m1, o1 = case.ref("machine", "M1"), case.ref("operator", "O1")
     m2, o2 = case.ref("machine", "M2"), case.ref("operator", "O2")
-    case.command("create", case.task(1, outside), case.values(3, actual_start="2026-09-09T12:00:00",
-        actual_end="2026-09-09T13:00:00", effective_processing_hours=1, actual_machine_ref=m2, actual_operator_ref=o2))
-    case.plan(2, [case.op_id], start="2026-09-09T08:00:00", end="2026-09-09T11:00:00")
-    # 后段先登记、前段后登记：DTO 报告按登记顺序，typed report_segments 按实际时间顺序，按 report_ref 对齐不串位。
-    later = case.command("create", case.task(2, case.op_id), case.values(2, actual_start="2026-09-09T09:00:00",
-        actual_end="2026-09-09T11:00:00", effective_processing_hours=2,
-        actual_machine_ref=m2, actual_operator_ref=o2))["data"]["rows"][0]
-    earlier = case.command("create", case.task(2, case.op_id), case.values(1, actual_start="2026-09-09T08:00:00",
-        actual_end="2026-09-09T09:00:00", effective_processing_hours=1))["data"]["rows"][-1]
-    refs = {op_id: case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1",
-                                     (str(op_id),)).fetchone()[0] for op_id in (case.op_id, outside)}
-    projected = []
-    archived = []
-
-    def observe_projection(projection, snapshot, _build=facts.reported_projection):
-        built = _build(projection, snapshot)
-        projected.append((projection, built))
-        return built
-
-    monkeypatch.setattr(facts, "reported_projection", observe_projection)
-    monkeypatch.setattr(
-        constraints,
-        "reported_archive",
-        lambda execution, _parse=constraints.reported_archive: archived.append(execution) or _parse(execution),
-    )
-
-    def projections_for(op_id):
-        return [(projection, built) for projection, built in projected if projection.operation_ref == refs[op_id]]
-
-    draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}})
-    # 正式计划建草稿核验两次（preview、create）：现场侧直接从 typed ExecutionProjection 构造并复用 _cache，
-    # 原始侧与现场共享同一 snapshot 对象，全程 0 次触发 reported_archive 重解析 DTO。
-    assert archived == []
-    assert len({id(projection) for projection, _ in projected}) == len(projected)
-    assert len(projections_for(case.op_id)) == 2 and len(projections_for(outside)) == 2
-    _, built_op = projections_for(case.op_id)[-1]
-    assert [(report["report_ref"], span) for report, span in built_op.spans] == [
-        (later["report_ref"], (datetime(2026, 9, 9, 9), datetime(2026, 9, 9, 11))),
-        (earlier["report_ref"], (datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 9))),
-    ]
-    assert built_op.segments == (
-        (datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 9), m1, o1),
-        (datetime(2026, 9, 9, 9), datetime(2026, 9, 9, 11), m2, o2),
-    )
-
-    del projected[:], archived[:]
+    later = _created_report(case.command("create", case.task(version, case.op_id), case.values(
+        2, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=2,
+        actual_machine_ref=m2, actual_operator_ref=o2)))
+    earlier = _created_report(case.command("create", case.task(version, case.op_id), case.values(
+        1, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1)))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(version)}}, key="aligned-reports-draft")
+    task = _task_of(draft, "B1", 1)
+    assert {report["report_ref"]: (report["actual_start"], report["actual_end"], report["actual_machine_ref"],
+                                   report["actual_operator_ref"]) for report in task["execution"]["reports"]} == {
+        later["report_ref"]: ("2026-09-09T09:00:00", "2026-09-09T11:00:00", m2, o2),
+        earlier["report_ref"]: ("2026-09-09T08:00:00", "2026-09-09T09:00:00", m1, o1),
+    }
+    assert (task["execution_anchor"]["end"], task["execution_anchor"]["basis"]) == (
+        "2026-09-09T11:00:00", "completed_actuals")
     reread = read_draft(case.conn, draft["draft_ref"])
     assert not codes(reread) & {"machine_overlap", "operator_overlap", "execution_resource_overlap"}, reread["validation"]
-    # 读取已保存草稿时：现场侧每道工序通过 reported_projection 复用 typed 缓存 1 次；
-    # v2 为 planned 原安排（R9 MAJOR 4），原侧直接走 planned_occupancy，全程 0 次触发 reported_archive。
-    assert len(projections_for(case.op_id)) == 1 and len(projections_for(outside)) == 1
-    assert {"parsed_times", "report_segments", "actual_period"} <= set(
-        projections_for(case.op_id)[0][0].__dict__["_cache"]
-    )
-    assert archived == []
+    for kind, key, hours in (("machine", "M1", 1.0), ("operator", "O1", 1.0), ("machine", "M2", 2.0),
+                             ("operator", "O2", 2.0)):
+        assert _occupied_hours(reread, case, kind, key) == pytest.approx(hours)
 
-    del projected[:], archived[:]
-    case.command("correct", later["report_ref"], {
+    corrected = case.command("correct", later["report_ref"], {
         "original_revision_ref": later["revision_ref"],
         "actual_end": "2026-09-09T10:30:00",
         "effective_processing_hours": 1.5,
         "reason": "更正后段完工时间",
     })
+    assert corrected["result"] == "committed", corrected
     after_correct = read_draft(case.conn, draft["draft_ref"])
-    assert archived == []
-    assert projections_for(case.op_id)[0][1].seed == (datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 10, 30))
-    assert after_correct["tasks"][0]["execution_at_creation"]["confirmed_finish"] == "2026-09-09T11:00:00"
-    assert after_correct["tasks"][0]["execution"]["confirmed_finish"] == "2026-09-09T10:30:00"
-    assert "scenario_execution_anchor_outdated" in codes(after_correct)
-
-    # 正式计划行本身为 execution_seed 时，读取已保存草稿才对原侧独立走 reported_archive 解析 1 次。
-    publish_official_plan(
-        case.conn,
-        3,
-        [
-            {
-                "op_id": case.op_id,
-                "machine_id": "M1",
-                "operator_id": "O1",
-                "start_time": "2026-09-09T08:00:00",
-                "end_time": "2026-09-09T10:30:00",
-                "lock_status": "locked",
-                "basis_kind": "execution_seed",
-            }
-        ],
-    )
-    case.conn.commit()
-    seed_draft = create(case, {"base": {"plan_ref": case.plan_ref(3)}}, key="live-val-seed-draft")
-    del projected[:], archived[:]
-    read_draft(case.conn, seed_draft["draft_ref"])
-    assert [execution["operation_ref"] for execution in archived] == [refs[case.op_id]]
+    task = _task_of(after_correct, "B1", 1)
+    assert task["execution_at_creation"]["confirmed_finish"] == "2026-09-09T11:00:00"
+    assert task["execution"]["confirmed_finish"] == "2026-09-09T10:30:00"
+    assert "scenario_execution_anchor_outdated" in _task_codes(after_correct, task), after_correct["validation"]
+    assert _occupied_hours(after_correct, case, "machine", "M2") == pytest.approx(1.5)
+    assert _occupied_hours(after_correct, case, "operator", "O2") == pytest.approx(1.5)
 
 
 def test_started_internal_report_without_operator_reports_resource_and_release_unknown(trial_case):
@@ -574,45 +583,52 @@ def test_operation_deleted_after_draft_reports_identity_changed(trial_case):
     assert "operation_identity_changed" not in codes(draft)
     b2_ref = case.ref("batch", "B2")
     task, = [task for task in draft["tasks"] if task["batch_ref"] == b2_ref]
-    with TransactionManager(case.conn).transaction():
-        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
-                               mode="single_instance", target_ref=b2_ref)
-        batch_service = WorkbenchBatchService(case.conn)
-        change_item = batch_service.preparation(scope).prepare("delete", {}, b2_ref)
-        batch_service.apply_prepared(change_item)
-    # 建草稿后这道未入正式计划的批次通过公开批次服务删除，它的永久编号已停用：只有它报“已删除或被替换”。
+    delete_batch(case.conn, "B2")
+    # 建草稿后这道未入正式计划的批次经公开批量删除删掉，它的永久编号已停用：只有它报“已删除或被替换”，
+    # 其卡片 execution 冻结在建稿准入时点，不再带入现场删除后的 target_quantity_unknown / operation_retired。
     reread = read_draft(case.conn, draft["draft_ref"])
     assert [item["task_ref"] for item in reread["validation"]["issues"]
             if item["code"] == "operation_identity_changed"] == [task["task_ref"]]
     retired_task, = [item for item in reread["tasks"] if item["task_ref"] == task["task_ref"]]
-    retired_gaps = [item["code"] for item in retired_task["execution"]["data_gaps"]]
-    assert retired_gaps == ["target_quantity_unknown", "operation_retired"]
+    assert [item["code"] for item in retired_task["edit_context"]["blocked_reasons"]] == [
+        "operation_identity_changed"
+    ]
+    assert retired_task["execution"] == task["execution_at_creation"]
+    assert retired_task["execution"]["data_gaps"] == []
     # 停用的行不再占资源，但资源窗口仍覆盖全部当前行（含这一行）的最早开始到最晚结束。
     assert (reread["capacity"]["start"], reread["capacity"]["end"]) == (
         min(item["start"] for item in reread["tasks"]), max(item["end"] for item in reread["tasks"]))
-    assert "operation_source_invalid" not in retired_gaps
 
 
-def test_outside_completed_predecessor_bounds_start_by_its_confirmed_finish(trial_case):
+def _plan_after_completed_first(case, version, second, start, end):
+    """第 ``version`` 版正式计划：已完工的第 1 道按实绩（08:00 至 10:00）作执行种子行保留，第 2 道排在 ``start`` 至 ``end``。"""
+    publish_official_plan(case.conn, version, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1", "basis_kind": "execution_seed",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+        {"op_id": second, "machine_id": "M1", "operator_id": "O1", "start_time": start, "end_time": end},
+    ])
+    case.conn.commit()
+
+
+def test_completed_predecessor_bounds_start_by_its_confirmed_finish(trial_case):
+    """正式计划只会整批排进批次的全部工序：前一道已完工时按实绩作执行种子行留在这一版里，试调按它锚定的实绩完工判先后。"""
     case = trial_case
     second = case.operation(seq=2, unit_hours=1)
-    case.plan(1, [case.op_id], start="2026-09-09T08:00:00", end="2026-09-09T11:00:00")
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": second, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T14:00:00"},
+    ])
+    case.conn.commit()
     case.command("create", case.task(1, case.op_id), case.values(3, actual_start="2026-09-09T08:00:00",
                                                                   actual_end="2026-09-09T10:00:00"))
-    # 前一道不在草稿里、现场已确认 10 点完工：9 点开工早于它完工，10 点开工不冲突。
-    case.plan(2, [second], start="2026-09-09T09:00:00", end="2026-09-09T12:00:00")
+    # 前一道已确认 10 点完工：9 点开工早于它完工，10 点开工不冲突。
+    _plan_after_completed_first(case, 2, second, "2026-09-09T09:00:00", "2026-09-09T12:00:00")
     assert "precedence_violation" in codes(create(case, {"base": {"plan_ref": case.plan_ref(2)}}))
-    case.plan(3, [second], start="2026-09-09T10:00:00", end="2026-09-09T13:00:00")
+    _plan_after_completed_first(case, 3, second, "2026-09-09T10:00:00", "2026-09-09T13:00:00")
     late = create(case, {"base": {"plan_ref": case.plan_ref(3)}}, key="trial-create-00000002")
     assert not codes(late) & {"precedence_violation", "predecessor_missing"}, late["validation"]
-
-
-def test_outside_unconfirmed_predecessor_is_missing(trial_case):
-    case = trial_case
-    second = case.operation(seq=2, unit_hours=1)
-    case.plan(1, [second], start="2026-09-09T09:00:00", end="2026-09-09T12:00:00")
-    # 前一道不在草稿里、现场也没有它整道完工的记录：定不了后一道的开工时间。
-    assert "predecessor_missing" in codes(create(case, {"base": {"plan_ref": case.plan_ref(1)}}))
 
 
 def test_report_without_end_is_unfinished_and_blocks_release(trial_case):
@@ -626,7 +642,7 @@ def test_report_without_end_is_unfinished_and_blocks_release(trial_case):
     draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}})
     # 数量已满但缺终点不算整道完工：M1/O1 的释放时间未知，不能借整道首尾推测。
     assert "execution_resource_release_unknown" in codes(draft)
-    assert "execution_resource_release_unknown" not in codes(change(case, draft)["data"])
+    assert "execution_resource_release_unknown" not in codes(changed(case, draft))
 
 
 def test_completed_multi_resource_seed_occupies_each_report_segment(trial_case):
@@ -681,39 +697,32 @@ def test_trial_downtime_validation_reports_active_overlap_and_ignores_cancelled_
     assert "calendar_unproven" not in codes(overlapped)
 
 
-@pytest.mark.parametrize("periods_json", ["{", '[{"start":"25:00","end":"26:00","day_offset":0}]'])
-def test_trial_corrupt_calendar_storage_fails_the_read_instead_of_becoming_an_issue(trial_case, periods_json):
-    # 当天工作日历的时段存坏了（读不出来，或内容不合时段规则）是存储损坏（500），不是试调排得对不对，不能混进试调问题列表。
+def test_hold_window_zero_duration_point_arrangement_is_editable_with_override_warning(trial_case):
+    # 不重排时段里的合法零工时点事件（准备/单件工时均为 0）作为窗口种子保留且允许试调改动（改后出黄灯、可保存可采用）。
     case = trial_case
-    draft = create(case)
-    case.conn.execute(
-        "INSERT INTO WorkCalendar(date,day_type,periods_json,efficiency,allow_normal,allow_urgent) "
-        "VALUES ('2026-09-09','workday',?,1.0,'yes','yes')",
-        (periods_json,),
-    )
-    case.conn.commit()
-    with pytest.raises(WorkbenchCommandRejected) as caught:
-        read_draft(case.conn, draft["draft_ref"])
-    assert (caught.value.code, caught.value.status) == ("storage_failure", 500)
-
-
-@pytest.mark.parametrize(("unit_hours", "unavailable", "blocked"), [(0, False, ["task_frozen"]), (0.25, True, [])])
-def test_hold_window_point_arrangement_without_matching_evidence_is_locked_point_evidence_unproven(
-        trial_case, unit_hours, unavailable, blocked):
-    # 不重排时段里的零工时原安排：工时确实为零就原样保留；有实际工时却排成零时长，在正式计划里找不到对应依据，
-    # 整段不保留，报 locked_point_evidence_unproven（领域拒绝），不能正式采用。
-    case = trial_case
-    point = case.operation(seq=2, setup_hours=0, unit_hours=unit_hours)
+    point = case.operation(seq=2, setup_hours=0, unit_hours=0)
     case.config(freeze_window_enabled="yes", freeze_window_days=2)
     intent = official(case)
     insert_schedule_rows(case.conn, 1, [{"op_id": point, "machine_id": "M1", "operator_id": "O1",
                                          "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T11:00:00"}])
     case.conn.commit()
     data = read_draft(case.conn, create(case, intent)["draft_ref"])
-    assert [row["message"] for row in data["validation"]["issues"] if row["code"] == "locked_point_evidence_unproven"] == (
-        ["正式采用要原样保留来源排产不重排时段里的原安排，但其中零工时原安排在正式计划里找不到对应依据，"
-         "不能正式采用。请重新做排产检查，或把不重排时段改短或不设后再试。"] if unavailable else [])
-    assert [[reason["code"] for reason in task["edit_context"]["blocked_reasons"]] for task in data["tasks"]] == [blocked] * 2
+    assert [task["edit_context"] for task in data["tasks"]] == [
+        {"can_change": True, "blocked_reasons": [], "pause_constraint": None}
+    ] * 2
+    moved = changed(case, data, start="2026-09-14T11:00:00", machine="M1", operator="O1", task=1,
+                    key="hold-point-move-01")
+    assert moved["validation"]["constraints_status"] == "warning"
+    assert [row["code"] for row in moved["validation"]["issues"]] == ["hold_window_override"]
+    saved = written_scenario(service(case.conn), service(case.conn).save(
+        moved["draft_ref"], {"name": "Moved point seed"}, moved["write_context"]["write_token"], "hold-point-save-01"
+    ))
+    assert saved["frozen_operation_refs"] == [moved["tasks"][0]["operation_ref"]]
+    adopter = adoption_service(case.conn)
+    checked = adopter.preview(saved["scenario_ref"])
+    assert checked["validation"]["status"] == "warning" and checked["validation"]["can_adopt"] is True
+    adopted = adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"], "hold-point-adopt-01", INTENT)
+    assert adopted["result"] == "committed", adopted
 
 
 def _external_trial(case):
@@ -740,7 +749,7 @@ def _external_trial(case):
 def test_adjusting_an_external_start_moves_its_return_by_the_cycle(trial_case):
     case = trial_case
     draft, task = _external_trial(case)
-    moved = change(case, draft, start="2026-09-12T11:00:00", machine=None, operator=None, task=task)["data"]
+    moved = changed(case, draft, start="2026-09-12T11:00:00", machine=None, operator=None, task=task)
     assert (moved["tasks"][task]["start"], moved["tasks"][task]["end"]) == ("2026-09-12T11:00:00", "2026-09-14T11:00:00")
 
 
@@ -753,7 +762,7 @@ def test_moving_a_point_outside_the_shift_is_point_calendar_conflict(trial_case)
     case.conn.commit()
     draft = create(case, intent)
     task = next(index for index, row in enumerate(draft["tasks"]) if row["start"] == row["end"])
-    moved = change(case, draft, start="2026-09-10T09:00:00", machine="M1", operator="O1", task=task)["data"]
+    moved = changed(case, draft, start="2026-09-10T09:00:00", machine="M1", operator="O1", task=task)
     assert moved["tasks"][task]["start"] == moved["tasks"][task]["end"] == "2026-09-10T09:00:00"
     # 班次 08:00-16:00：20:00 的点时间不在允许班次内，拒绝而不推迟完工。
     with pytest.raises(WorkbenchCommandRejected) as caught:
@@ -864,12 +873,12 @@ def test_saved_scenario_adopt_preview_reports_outdated_anchor_after_report_void(
         ),
     )["data"]["rows"][0]
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="r8-min1-trial-create")
-    saved = service(case.conn).save(
+    saved = written_scenario(service(case.conn), service(case.conn).save(
         draft["draft_ref"],
         {"name": "Saved before void"},
         draft["write_context"]["write_token"],
         "r8-min1-trial-save",
-    )["data"]
+    ))
     b1_scenario_task = next(row for row in saved["tasks"] if row["batch_id"] == "B1")
 
     # 保存方案后撤销 B1 报工，adopt-preview 保留顶层 snapshot_stale 同时带出 B1 的 scenario_execution_anchor_outdated。
@@ -909,7 +918,7 @@ def test_partial_report_on_sibling_batch_preserves_merged_external_anchor(trial_
 
     draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="r8-min2-batch-isolation")
     issue_codes = codes(draft)
-    assert "execution_anchor_unproven" in issue_codes, draft["validation"]
+    assert "wip_eta_expired" in issue_codes, draft["validation"]
     assert "scenario_execution_anchor_outdated" not in issue_codes, draft["validation"]
 
     derived = next(task for task in draft["tasks"] if task["batch_id"] == "B1" and task["sequence"] == 3)
@@ -981,17 +990,17 @@ def test_partial_report_anchor_error_isolates_faulty_batch_delivery_from_healthy
     )
     draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="r9-maj5-batch-delivery")
     assert draft["validation"]["constraints_status"] == "blocked"
-    anchor_issues = [item for item in draft["validation"]["issues"] if item["code"] == "execution_anchor_unproven"]
+    anchor_issues = [item for item in draft["validation"]["issues"] if item["code"] == "wip_eta_expired"]
     assert len(anchor_issues) == 1
     b2_trial_task = next(task for task in draft["tasks"] if task["batch_id"] == "B2")
     assert anchor_issues[0]["batch_id"] == "B2"
     assert anchor_issues[0]["task_ref"] == b2_trial_task["task_ref"]
 
-    by_batch = {row["batch_id"]: row for row in draft["comparison"]["batches"]}
+    by_batch = {row["batch_id"]: row for row in draft["impacts"]}
     assert "trial_constraints_blocked" in by_batch["B2"]["after"]["issues"]
-    assert by_batch["B2"]["finish"] is None
+    assert by_batch["B2"]["new_finish_at"] is None
     assert "trial_constraints_blocked" not in by_batch["B1"]["after"]["issues"]
-    assert by_batch["B1"]["finish"] is not None
+    assert by_batch["B1"]["new_finish_at"] is not None
 
 
 def test_voiding_second_report_to_partial_reports_outdated_anchor_while_remark_edit_does_not(trial_case):
@@ -1040,15 +1049,15 @@ def test_voiding_second_report_to_partial_reports_outdated_anchor_while_remark_e
     )["data"]["rows"][0]
 
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="r9-min3-trial-create")
-    saved = service(case.conn).save(
+    saved = written_scenario(service(case.conn), service(case.conn).save(
         draft["draft_ref"],
         {"name": "Two reports completed"},
         draft["write_context"]["write_token"],
         "r9-min3-trial-save",
-    )["data"]
+    ))
     b1_scenario_task = next(row for row in saved["tasks"] if row["batch_id"] == "B1")
 
-    # 1. 仅更正备注（起止时间与资源未变）：不误报 scenario_execution_anchor_outdated，只报 snapshot_stale。
+    # 1. 仅更正备注（起止时间与资源未变）：不误报 scenario_execution_anchor_outdated，也不再误报 snapshot_stale，仍可采用。
     corrected = case.command(
         "correct",
         rep2["report_ref"],
@@ -1068,9 +1077,8 @@ def test_voiding_second_report_to_partial_reports_outdated_anchor_while_remark_e
     assert corrected["result"] == "committed", corrected
     rep2_rev = corrected["data"]["rows"][0]["revision_ref"]
     checked_remark = trial_adopter(case.conn).preview(saved["scenario_ref"])
-    assert checked_remark["validation"]["can_adopt"] is False
-    remark_codes = [item["code"] for item in checked_remark["validation"]["issues"]]
-    assert remark_codes == ["snapshot_stale"], checked_remark["validation"]["issues"]
+    assert checked_remark["validation"]["can_adopt"] is True, checked_remark["validation"]
+    assert checked_remark["validation"]["issues"] == []
 
     # 2. 撤销第 2 笔报工（剩 partial 1/3）：adopt-preview 保留 snapshot_stale 同时交付带 task_ref 的 scenario_execution_anchor_outdated。
     voided = case.command(
@@ -1149,14 +1157,7 @@ def test_split_merged_external_cycle_blocks_trial_and_surfaces_in_stale_adoption
     rep_second = case.command(
         "create",
         case.task(1, members[1]),
-        case.values(
-            3,
-            actual_start="2026-09-09T11:00:00",
-            actual_end="2026-09-10T11:30:00",
-            effective_processing_hours=1,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(3, actual_start="2026-09-09T11:00:00", actual_end="2026-09-10T11:30:00"),
     )["data"]["rows"][0]
 
     # 1. 分裂前保存一份覆盖全版（含 B1 与 B2）的试调方案，以及一份仅含 B2 候选的试调方案（B1 在试调行外、但仍在正式计划中）。
@@ -1192,15 +1193,18 @@ def test_split_merged_external_cycle_blocks_trial_and_surfaces_in_stale_adoption
     )
     assert corrected["result"] == "committed", corrected
 
-    # 3. 两种已保存方案在 adopt-preview 均保留 snapshot_stale，并一并附带 B1 的 external_cycle_actuals_differ 诊断。
-    for saved in (saved_full, saved_b2):
-        checked = adoption_service(case.conn).preview(saved["scenario_ref"])
-        assert checked["validation"]["can_adopt"] is False
-        issues = checked["validation"]["issues"]
-        assert issues[0]["code"] == "snapshot_stale", issues
-        split_issues = [item for item in issues if item["code"] == "external_cycle_actuals_differ"]
-        assert len(split_issues) == 1, issues
-        assert split_issues[0]["batch_id"] == "B1"
+    # 3. 含 B1 的全版方案报 snapshot_stale 并附带 B1 分裂诊断；仅含 B2 的方案由外批现场复核直接报 B1 的 external_cycle_actuals_differ。
+    checked_full = adoption_service(case.conn).preview(saved_full["scenario_ref"])
+    assert checked_full["validation"]["can_adopt"] is False
+    full_issues = checked_full["validation"]["issues"]
+    assert full_issues[0]["code"] == "snapshot_stale", full_issues
+    full_splits = [item for item in full_issues if item["code"] == "external_cycle_actuals_differ"]
+    assert len(full_splits) == 1 and full_splits[0]["batch_id"] == "B1", full_issues
+
+    checked_b2 = adoption_service(case.conn).preview(saved_b2["scenario_ref"])
+    assert checked_b2["validation"]["can_adopt"] is False
+    b2_splits = [item for item in checked_b2["validation"]["issues"] if item["code"] == "external_cycle_actuals_differ"]
+    assert len(b2_splits) == 1 and b2_splits[0]["batch_id"] == "B1", checked_b2["validation"]["issues"]
 
     # 4. 分裂后新建试调：B1 不结案、不生成 completed_actuals 锚，产出带 batch_id 与首成员 task_ref 的 external_cycle_actuals_differ，且不连坐 B2 交付。
     draft_after = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="r9-maj1-trial-after-split")
@@ -1211,10 +1215,10 @@ def test_split_merged_external_cycle_blocks_trial_and_surfaces_in_stale_adoption
     assert split_issues[0]["batch_id"] == "B1"
     assert split_issues[0]["task_ref"] == first_ext_task["task_ref"]
     assert "execution_anchor" not in first_ext_task
-    by_batch = {row["batch_id"]: row for row in draft_after["comparison"]["batches"]}
+    by_batch = {row["batch_id"]: row for row in draft_after["impacts"]}
     assert "trial_constraints_blocked" in by_batch["B1"]["after"]["issues"]
     assert "trial_constraints_blocked" not in by_batch["B2"]["after"]["issues"]
-    assert by_batch["B2"]["finish"] is not None
+    assert by_batch["B2"]["new_finish_at"] is not None
 
     # 5. 现场把第二道回厂时间也更正回 11:30，两道一致、分裂消除：分裂诊断是每次核对的实时结果，不随草稿准入冻结，
     #    重读分裂时建的草稿不再带它。
@@ -1233,15 +1237,19 @@ def test_split_merged_external_cycle_blocks_trial_and_surfaces_in_stale_adoption
     assert "external_cycle_actuals_differ" not in codes(reread), reread["validation"]
 
 
-def test_split_merged_cycle_added_after_an_unreported_candidate_surfaces_in_its_trial(trial_case):
-    """旧候选只排了 B1 还没报工的第 1 道；之后 B1 的工艺补进合并外协组，经公开批次工序同步按模板重建 B1（旧工序随之
-    退役），新工序排进正式计划并报工，两道回厂时间不一致。来源工序都没报工也照样按 B1 的全部现有工序判分裂：基于这份
-    候选的建稿预检、建稿、打开草稿和交付对比都报出 external_cycle_actuals_differ，旧工序另报 operation_identity_changed。
-    保存后同版采用预检按原工序已被替换返回 scenario_work_changed，报工再变也一样；正式计划换版则点查版本直接返回
-    snapshot_stale。"""
+def test_split_merged_cycle_in_a_batch_replaced_before_the_draft_stays_out_of_its_trial(trial_case):
+    """旧候选只排了 B1 还没报工的第 1 道；之后 B1 的工艺补进合并外协组、又改了第 1 道的工时，经公开批次工序同步按模板
+    补齐 B1 并替换第 1 道（旧工序随之退役），新工序排进正式计划并报工，两道回厂时间不一致。旧工序在建稿前已被替换，不参与本次试调：基于这份候选的建稿
+    预检、建稿、打开草稿都不报 B1 的分裂与身份问题，旧任务只读并说明已删除或被替换，交付对比不拦 B1。整稿没有参与的
+    工序，保存后采用预检返回 no_eligible_operations；报工再变按现场已变返回 snapshot_stale，并补报试调以外 B1 的
+    分裂；正式计划换版则点查版本直接返回 trial_baseline_changed。"""
     case = trial_case
     base = candidate(case)
     members = _merged_external_members(case)
+    # 第 1 道换型 1.5 小时、单件半小时，整批 3 件的总工时与原来一样是 3 小时。
+    revise_template_hours(case.conn, "late-merged-split-template-hours", {1: {"setup_hours": 1.5, "unit_hours": 0.5}})
+    case.op_id, *kept = sync_operations(case, "B1", "late-merged-split-resync-01")
+    assert kept == members
     case.plan(1, [case.op_id, *members], end="2026-09-09T11:00:00")
     update_schedule_rows(
         case.conn, 1, where="op_id IN (?, ?)", params=tuple(members),
@@ -1249,9 +1257,8 @@ def test_split_merged_cycle_added_after_an_unreported_candidate_surfaces_in_its_
     )
     case.conn.commit()
     reports = [
-        case.command("create", case.task(1, member), case.values(
-            3, actual_start="2026-09-09T11:00:00", actual_end="2026-09-10T11:30:00", effective_processing_hours=1,
-            actual_machine_ref=None, actual_operator_ref=None))["data"]["rows"][0]
+        case.command("create", case.task(1, member), case.external_values(
+            3, actual_start="2026-09-09T11:00:00", actual_end="2026-09-10T11:30:00"))["data"]["rows"][0]
         for member in members
     ]
     corrected = case.command("correct", reports[1]["report_ref"], {
@@ -1259,42 +1266,35 @@ def test_split_merged_cycle_added_after_an_unreported_candidate_surfaces_in_its_
         "reason": "现场先更正第二道回厂时间", "declared_operator": "班组长"})
     assert corrected["result"] == "committed", corrected
 
-    def split_issues(issues):
-        found = [item for item in issues if item["code"] == "external_cycle_actuals_differ"]
-        # 分裂的两道都不在试调行里：带批次，不带任务编号。
-        assert [(item["batch_id"], "task_ref" in item) for item in found] == [("B1", False)], issues
-        return found
-
     def adoption_codes(scenario_ref):
         checked = adoption_service(case.conn).preview(scenario_ref)
         assert checked["validation"]["can_adopt"] is False
         return [item["code"] for item in checked["validation"]["issues"]]
 
     preview = service(case.conn).preview_create(base)
-    split_issues(preview["validation"]["issues"])
-    assert [item["code"] for item in preview["validation"]["issues"]].count("operation_identity_changed") == 1
+    assert preview["validation"]["issues"] == [], preview["validation"]
     created = service(case.conn).create(base, preview["write_context"]["write_token"], "late-merged-split-trial-create")
-    assert created["ok"] is True, created
-    draft = created["data"]
-    old_task, = draft["tasks"]
-    assert old_task["sequence"] == 1
-    for data in (draft, read_draft(case.conn, draft["draft_ref"])):
-        issues = data["validation"]["issues"]
-        assert data["validation"]["constraints_status"] == "blocked"
-        split_issues(issues)
-        assert [item["task_ref"] for item in issues if item["code"] == "operation_identity_changed"] == [old_task["task_ref"]]
-        assert "trial_constraints_blocked" in data["comparison"]["batches"][0]["after"]["issues"]
+    draft = written_draft(service(case.conn), created)
+    task, = draft["tasks"]
+    assert task["sequence"] == 1
+    assert created["data"]["revision"] == 1 and created["data"]["status"] == "editing", created
+    assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
+    assert draft["validation"]["issues"] == [], draft["validation"]
+    assert task["edit_context"]["can_change"] is False
+    assert task["edit_context"]["blocked_reasons"][0]["code"] == "operation_identity_changed"
+    assert draft["impacts"][0]["after"] is None and draft["impacts"][0]["membership_state"] == "reference_only"
 
     saved = service(case.conn).save(draft["draft_ref"], {"name": "Late merged split"},
                                     draft["write_context"]["write_token"], "late-merged-split-trial-save")["data"]
-    assert adoption_codes(saved["scenario_ref"]) == ["scenario_work_changed"]
+    assert adoption_codes(saved["scenario_ref"]) == ["no_eligible_operations"]
     remarked = case.command("correct", reports[1]["report_ref"], {
         "original_revision_ref": corrected["data"]["rows"][0]["revision_ref"], "remark": "补记备注",
         "reason": "只补备注", "declared_operator": "班组长"})
     assert remarked["result"] == "committed", remarked
-    assert adoption_codes(saved["scenario_ref"]) == ["scenario_work_changed"]
+    # 外批只补报工备注不再误报 snapshot_stale，仍按无参与工序返回 no_eligible_operations；正式计划换版则直接返回 trial_baseline_changed。
+    assert adoption_codes(saved["scenario_ref"]) == ["no_eligible_operations"]
     case.plan(2, [case.op_id])
-    assert adoption_codes(saved["scenario_ref"]) == ["snapshot_stale"]
+    assert adoption_codes(saved["scenario_ref"]) == ["trial_baseline_changed"]
 
 
 def test_trial_staleness_isolates_healthy_delivery_while_invalidating_changed_or_voided_confirmed_batch(trial_case):
@@ -1339,9 +1339,9 @@ def test_trial_staleness_isolates_healthy_delivery_while_invalidating_changed_or
 
     def batch_map(draft_ref):
         reread = read_draft(case.conn, draft_ref)
-        return reread, {row["batch_id"]: row for row in reread["comparison"]["batches"]}
+        return reread, {row["batch_id"]: row for row in reread["impacts"]}
 
-    # 2. 仅修改 B1 报工备注（触发 trial_facts_changed，但 B1 完工时刻未变）：两类草稿中 B1 均保留确认交付 10:00。
+    # 2. 仅修改 B1 报工备注（不再触发 trial_facts_changed，且 B1 完工时刻未变）：两类草稿中 B1 均保留确认交付 10:00。
     remark_res = case.command(
         "correct",
         b1_rep["report_ref"],
@@ -1356,10 +1356,10 @@ def test_trial_staleness_isolates_healthy_delivery_while_invalidating_changed_or
     b1_rev = remark_res["data"]["rows"][0]["revision_ref"]
     for draft in (draft_plan, draft_cand):
         reread, by_batch = batch_map(draft["draft_ref"])
-        assert "trial_facts_changed" in codes(reread)
-        assert by_batch["B1"]["finish"] == "2026-09-09T10:00:00"
+        assert "trial_facts_changed" not in codes(reread)
+        assert by_batch["B1"]["new_finish_at"] == "2026-09-09T10:00:00"
         assert "trial_constraints_blocked" not in by_batch["B1"]["after"]["issues"]
-        assert by_batch["B2"]["finish"] is not None
+        assert by_batch["B2"]["new_finish_at"] is not None
 
     # 3. 兄弟批 B2 新增部分报工：B2 交付变 unknown，但健康结案批 B1 不受连坐仍保留确认交付 10:00。
     b2_rep = case.command(
@@ -1376,10 +1376,10 @@ def test_trial_staleness_isolates_healthy_delivery_while_invalidating_changed_or
     )["data"]["rows"][0]
     for draft in (draft_plan, draft_cand):
         reread, by_batch = batch_map(draft["draft_ref"])
-        assert "trial_facts_changed" in codes(reread)
-        assert by_batch["B1"]["finish"] == "2026-09-09T10:00:00"
+        assert "trial_facts_changed" not in codes(reread)
+        assert by_batch["B1"]["new_finish_at"] == "2026-09-09T10:00:00"
         assert "trial_constraints_blocked" not in by_batch["B1"]["after"]["issues"]
-        assert by_batch["B2"]["finish"] is None
+        assert by_batch["B2"]["new_finish_at"] is None
         assert "trial_constraints_blocked" in by_batch["B2"]["after"]["issues"]
 
     # 撤掉 B2 部分报工恢复 B2 健康。
@@ -1404,25 +1404,31 @@ def test_trial_staleness_isolates_healthy_delivery_while_invalidating_changed_or
     b1_rev = corr_res["data"]["rows"][0]["revision_ref"]
     for draft in (draft_plan, draft_cand):
         _reread, by_batch = batch_map(draft["draft_ref"])
-        assert by_batch["B1"]["finish"] is None
-        assert by_batch["B1"]["completion_state"] == "unknown"
+        assert by_batch["B1"]["new_finish_at"] is None
+        assert by_batch["B1"]["after"]["completion_state"] == "unknown"
         assert "trial_constraints_blocked" in by_batch["B1"]["after"]["issues"]
-        assert by_batch["B2"]["finish"] is not None
+        assert by_batch["B2"]["new_finish_at"] is not None
         assert "trial_constraints_blocked" not in by_batch["B2"]["after"]["issues"]
 
-    # 5. 撤销 B1 报工：B1 交付同样失效为 unknown，B2 保持健康。
+    # 5. 撤销 B1 报工：有槽草稿 B1 失效为 unknown，无槽结案草稿 B1 暴露 1 道普通未安排缺口（incomplete），两者均阻断且无完工时刻；B2 保持健康。
     void_res = case.command(
         "report_void",
         b1_rep["report_ref"],
         {"original_revision_ref": b1_rev, "reason": "撤销误报", "declared_operator": "班组长"},
     )
     assert void_res["result"] == "committed", void_res
-    for draft in (draft_plan, draft_cand):
+    for draft, expected_state, expected_unscheduled in (
+        (draft_plan, "unknown", 0),
+        (draft_cand, "incomplete", 1),
+    ):
         _reread, by_batch = batch_map(draft["draft_ref"])
-        assert by_batch["B1"]["finish"] is None
-        assert by_batch["B1"]["completion_state"] == "unknown"
-        assert "trial_constraints_blocked" in by_batch["B1"]["after"]["issues"]
-        assert by_batch["B2"]["finish"] is not None
+        b1_after = by_batch["B1"]["after"]
+        assert by_batch["B1"]["new_finish_at"] is None
+        assert b1_after["completion_state"] == expected_state
+        assert b1_after["unscheduled_operation_count"] == expected_unscheduled
+        assert b1_after["ordinary_unscheduled_operation_count"] == expected_unscheduled
+        assert "trial_constraints_blocked" in b1_after["issues"]
+        assert by_batch["B2"]["new_finish_at"] is not None
         assert "trial_constraints_blocked" not in by_batch["B2"]["after"]["issues"]
 
 
@@ -1496,8 +1502,8 @@ def test_voided_completed_anchor_reverts_to_envelope_occupancy_and_detects_overl
 
 
 def test_operation_synced_into_unplanned_batch_after_draft_keeps_draft_and_adoption_check_working(trial_case):
-    """候选草稿含未入正式计划、未报工的 B1 与可调的 B2；建稿并保存方案后，B1 的工艺新增一道工序，经公开批次工序同步
-    （batch.sync_confirm）按模板重建 B1：活库结案闭包里出现草稿准入范围外的新工序。草稿读取与 B2 调整照常核对，
+    """候选草稿含未入正式计划、未报工的 B1 与可调的 B2；建稿并保存方案后，B1 的工艺改了第 1 道的工时、新增一道工序，经
+    公开批次工序同步（batch.sync_confirm）按模板替换第 1 道、新建第 2 道：活库结案闭包里出现草稿准入范围外的新工序。草稿读取与 B2 调整照常核对，
     不因结案判定缺新工序的执行投影报 500；B1 的原工序已替换，只报 operation_identity_changed；采用预检不误报
     snapshot_stale，按原工序已变（scenario_work_changed）如实阻断。"""
     case = trial_case
@@ -1513,26 +1519,26 @@ def test_operation_synced_into_unplanned_batch_after_draft_keeps_draft_and_adopt
                                     draft["write_context"]["write_token"], "synced-op-trial-save-01")["data"]
     editing = create(case, intent, key="synced-op-trial-create-2")
 
-    # 现场在工艺里新增第 2 道，再把 B1 按模板同步：原工序连同永久编号退役，B1 换成两道新工序，不排程、不报工。
-    stamp = "2026-09-09T00:00:00.000000Z"
-    _confirm_p1_template(case.conn, stamp)
+    # B1 的工序生于这份工艺；现场之后改了第 1 道的工时、新增第 2 道，再把 B1 按模板同步：原工序连同永久编号退役，
+    # B1 换成两道新工序，不排程、不报工。
     for seq in (1, 2):
-        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,"
-                          "source_confirmed_at,hours_confirmed_at) VALUES ('P1',?,'T1','Turning','internal',0,1,?,?)",
-                          (seq, stamp, stamp))
-    case.conn.commit()
-    assert len(_sync_operations(case, "B1", "synced-op-trial-sync-01")) == 2
+        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
+                          " VALUES ('P1',?,'T1','Turning','internal',0,1)", (seq,))
+    settle_part_template(case.conn)
+    record_template_births(case.conn, "B1")
+    revise_template_hours(case.conn, "synced-op-trial-template-hours", {1: {"unit_hours": 0.5}})
+    assert len(sync_operations(case, "B1", "synced-op-trial-sync-01")) == 2
 
     refreshed = read_draft(case.conn, editing["draft_ref"])
-    assert "trial_facts_changed" in codes(refreshed), refreshed["validation"]
+    assert "trial_facts_changed" not in codes(refreshed), refreshed["validation"]
     b1_task, = [task for task in refreshed["tasks"] if task["batch_id"] == "B1"]
     assert [item.get("task_ref") for item in refreshed["validation"]["issues"]
             if item["code"] == "operation_identity_changed"] == [b1_task["task_ref"]]
     movable = next(index for index, task in enumerate(refreshed["tasks"]) if task["batch_id"] == "B2")
-    changed = change(case, refreshed, task=movable, machine="M2", operator="O2", start="2026-09-09T13:00:00",
-                     key="synced-op-trial-change-1")
-    assert changed["result"] == "committed", changed
-    assert changed["data"]["tasks"][movable]["start"] == "2026-09-09T13:00:00"
+    changed_view = changed(case, refreshed, task=movable, machine="M2", operator="O2", start="2026-09-09T13:00:00",
+                           key="synced-op-trial-change-1")
+    assert changed_view["revision"] == refreshed["revision"] + 1, changed_view["revision"]
+    assert changed_view["tasks"][movable]["start"] == "2026-09-09T13:00:00"
 
     checked = adoption_service(case.conn).preview(saved["scenario_ref"])
     adoption_codes = [item["code"] for item in checked["validation"]["issues"]]
@@ -1570,13 +1576,13 @@ def _report_as_planned(case, version, op_id):
 def test_old_candidate_whose_synced_batch_closed_out_keeps_replaced_rows_out_of_closeout(trial_case, b2_reported):
     """旧候选含 B1、B2；之后经公开批次工序同步（batch.sync_confirm）替换 B1 的工序，新工序随第 1 版排产并报完工，
     再随第 2 版（09-10 起只排 B2）整批结案退出。从旧候选预检、建稿、读稿都成功：B1 的旧工序已被替换，不算结案成员、
-    不伪造结案实绩锚，只报 operation_identity_changed 并阻断 B1 的交付；兄弟批次 B2 不受连坐，已报工时照常按实绩固定。"""
+    不伪造结案实绩锚；它在建稿前已退出，不参与本次试调，只读并说明已删除或被替换，不报核对问题、不拦 B1 的交付；兄弟
+    批次 B2 不受连坐，已报工时照常按实绩固定。"""
     case = trial_case
-    stamp = "2026-09-09T00:00:00.000000Z"
-    _confirm_p1_template(case.conn, stamp)
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,"
-                      "source_confirmed_at,hours_confirmed_at) VALUES ('P1',1,'T1','Turning','internal',0,1,?,?)",
-                      (stamp, stamp))
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    settle_part_template(case.conn)
+    record_template_births(case.conn, "B1")
     case.batch("B2")
     b2 = case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
@@ -1585,7 +1591,8 @@ def test_old_candidate_whose_synced_batch_closed_out_keeps_replaced_rows_out_of_
     assert old["state"] == "complete", old
     intent = {"base": {"candidate_ref": old["candidates"][0]["candidate_ref"]}}
 
-    b1_new, = _sync_operations(case, "B1", "synced-closeout-sync-01")
+    revise_template_hours(case.conn, "synced-closeout-template-hours", {1: {"unit_hours": 0.5}})
+    b1_new, = sync_operations(case, "B1", "synced-closeout-sync-01")
     v1 = _adopted_candidate(case, "v1", "B1", "B2", start_date="2026-09-09")
     _report_as_planned(case, v1, b1_new)
     v2 = _adopted_candidate(case, "v2", "B2", start_date="2026-09-10")
@@ -1594,25 +1601,19 @@ def test_old_candidate_whose_synced_batch_closed_out_keeps_replaced_rows_out_of_
         _report_as_planned(case, v2, b2)
 
     preview = service(case.conn).preview_create(intent)
-    draft = service(case.conn).create(intent, preview["write_context"]["write_token"], "synced-closeout-trial-create")
-    assert draft["ok"] is True, draft
-    draft = draft["data"]
-    reread = read_draft(case.conn, draft["draft_ref"])
-    previewed = preview["validation"]["issues"]
-    assert [item["code"] for item in previewed].count("operation_identity_changed") == 1, previewed
-    assert "execution_anchor_unproven" not in {item["code"] for item in previewed}, previewed
-    for data in (draft, reread):
-        b1_task, = [task for task in data["tasks"] if task["batch_id"] == "B1"]
-        b2_task, = [task for task in data["tasks"] if task["batch_id"] == "B2"]
-        assert "execution_anchor" not in b1_task
-        assert (b2_task.get("execution_anchor") or {}).get("basis") == ("completed_actuals" if b2_reported else None)
-        issues = data["validation"]["issues"]
-        assert [item["task_ref"] for item in issues if item["code"] == "operation_identity_changed"] == [b1_task["task_ref"]], issues
-        assert "execution_anchor_unproven" not in {item["code"] for item in issues}, issues
-        by_batch = {row["batch_id"]: row for row in data["comparison"]["batches"]}
-        assert "trial_constraints_blocked" in by_batch["B1"]["after"]["issues"]
-        assert "trial_constraints_blocked" not in by_batch["B2"]["after"]["issues"]
-        assert by_batch["B2"]["finish"] is not None
+    draft = written_draft(service(case.conn), service(case.conn).create(
+        intent, preview["write_context"]["write_token"], "synced-closeout-trial-create"))
+    assert preview["validation"]["issues"] == [], preview["validation"]
+    b1_task, = [task for task in draft["tasks"] if task["batch_id"] == "B1"]
+    b2_task, = [task for task in draft["tasks"] if task["batch_id"] == "B2"]
+    assert "execution_anchor" not in b1_task
+    assert b1_task["edit_context"]["blocked_reasons"][0]["code"] == "operation_identity_changed"
+    assert (b2_task.get("execution_anchor") or {}).get("basis") == ("completed_actuals" if b2_reported else None)
+    assert draft["validation"]["issues"] == [], draft["validation"]
+    by_batch = {row["batch_id"]: row for row in draft["impacts"]}
+    assert by_batch["B1"]["after"] is None and by_batch["B1"]["membership_state"] == "reference_only"
+    assert "trial_constraints_blocked" not in by_batch["B2"]["after"]["issues"]
+    assert by_batch["B2"]["new_finish_at"] is not None
 
 
 def test_invalid_base_date_adoption_conflict_keeps_its_field_and_never_an_operation_id(trial_case):
@@ -1622,8 +1623,8 @@ def test_invalid_base_date_adoption_conflict_keeps_its_field_and_never_an_operat
     case.conn.execute("UPDATE Batches SET due_date='2026-02-30' WHERE batch_id='B1'")
     case.conn.commit()
     draft = create(case, key="invalid-due-trial-create")
-    saved = service(case.conn).save(draft["draft_ref"], {"name": "Invalid due date"},
-                                    draft["write_context"]["write_token"], "invalid-due-trial-save-1")["data"]
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": "Invalid due date"},
+                                    draft["write_context"]["write_token"], "invalid-due-trial-save-1"))
     adopter = adoption_service(case.conn)
 
     checked = adopter.preview(saved["scenario_ref"])
@@ -1655,20 +1656,19 @@ def _apply_materials(case, batch_id, changes):
 
 
 @pytest.mark.parametrize("source", ["candidate", "official"])
-def test_replaced_deferred_member_blocks_its_batch_and_adoption_on_every_source(trial_case, source):
-    """来源（旧候选，或它采用成的正式计划）里 B1 已排、B2 整批待料未排。之后现场清料，经公开批次工序同步替换 B2 的工序，
-    新工序排产完工并随新版整批结案退出。从来源建稿与重读：B2 仍按原待料成员留在试调里，报 operation_identity_changed
-    阻断 B2 的交付，未安排清单如实写已删除或被替换；保存后采用预检与确认都按 scenario_work_changed 拦下。"""
+def test_replaced_deferred_member_stays_out_of_a_later_trial_on_every_source(trial_case, source):
+    """来源（旧候选，或它采用成的正式计划）里 B1 已排、B2 整批待料未排。之后现场清料、工艺改了工时，经公开批次工序
+    同步替换 B2 的工序（正式计划来源的 B2 在当前计划里，先从当前计划撤出）。新工序排产完工并随新版整批结案退出后再
+    从来源建稿与重读：B2 的待料工序在建稿前已被替换，不参与本次试调，未安排清单如实写已删除或被
+    替换，不报核对问题、不拦 B2 的交付；B1 照常保存、核对并正式采用，新正式版只写 B1，不复活 B2 的待料。"""
     case = trial_case
-    stamp = "2026-09-09T00:00:00.000000Z"
-    _confirm_p1_template(case.conn, stamp)
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,"
-                      "source_confirmed_at,hours_confirmed_at) VALUES ('P1',1,'T1','Turning','internal',0,1,?,?)",
-                      (stamp, stamp))
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    settle_part_template(case.conn)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.batch("B2")
     waiting = case.operation("B2", machine_id="M2", operator_id="O2")
-    case.conn.commit()
+    record_template_births(case.conn, "B2")
     waiting_ref, b2_ref = _operation_ref(case, waiting), case.ref("batch", "B2")
     _apply_materials(case, "B2", {"removed_keys": [], "rows": [{
         "row_key": None, "material_ref": case.ref("material", "STEEL"), "required_quantity": 3,
@@ -1686,85 +1686,61 @@ def test_replaced_deferred_member_blocks_its_batch_and_adoption_on_every_source(
         assert checked["validation"]["can_adopt"], checked["validation"]
         adopted = candidate_adoption(case.conn).adopt(candidate_ref, checked["write_context"]["write_token"],
                                                       "replaced-deferred-adopt-old", INTENT)["data"]["official_plan"]
-        deferred = case.conn.execute("SELECT deferred_operation_ids_json FROM ScheduleHistory WHERE version=?",
-                                     (adopted["version"],)).fetchone()[0]
-        assert json.loads(deferred) == [waiting]
+        deferred = [row[0] for row in case.conn.execute(
+            "SELECT operation_ref FROM ScheduleDeferredOperations WHERE version=?", (adopted["version"],))]
+        assert deferred == [waiting_ref]
         intent = {"base": {"plan_ref": adopted["plan_ref"]}}
-        pre_sync_preview = service(case.conn).preview_create(intent)
-        pre_sync_draft = service(case.conn).create(
-            intent, pre_sync_preview["write_context"]["write_token"], "replaced-deferred-pre-sync-create"
-        )["data"]
-        pre_sync_changed = change(
-            case, pre_sync_draft, start="2026-09-09T13:00:00", machine="M2", operator="O2",
-            key="replaced-deferred-pre-sync-change",
-        )["data"]
-        pre_sync_saved = service(case.conn).save(
-            pre_sync_changed["draft_ref"], {"name": "Pre-sync adoptable"},
-            pre_sync_changed["write_context"]["write_token"], "replaced-deferred-pre-sync-save",
-        )["data"]
-        pre_sync_checked = adoption_service(case.conn).preview(pre_sync_saved["scenario_ref"])
-        assert pre_sync_checked["validation"]["can_adopt"] is True, pre_sync_checked["validation"]
-        pre_sync_token = pre_sync_checked["write_context"]["write_token"]
-        assert pre_sync_token
+        withdraw_batch(case.conn, "B2")
 
-    # 现场到料齐套、把用料改为开工前用料（解除对待料工序的绑定），再按模板同步 B2：待料工序连同永久编号退役，
-    # 新工序排进下一版并报完工，再随次日起排的新版整批结案退出。
+    # 现场到料齐套、把用料改为开工前用料（解除对待料工序的绑定），工艺改了工时，再按模板同步 B2：待料工序连同永久
+    # 编号退役，新工序排进下一版并报完工，再随次日起排的新版整批结案退出。
     _apply_materials(case, "B2", {"removed_keys": [], "rows": [{
         "row_key": material_row_key(b2_ref, 1), "material_ref": case.ref("material", "STEEL"), "required_quantity": 3,
         "available_quantity": 3, "operation_ref": None, "arrivals": []}]})
-    replacement, = _sync_operations(case, "B2", "replaced-deferred-sync-01")
-    if source == "official":
-        with pytest.raises(WorkbenchCommandRejected) as live_blocked:
-            adoption_service(case.conn).adopt(
-                pre_sync_saved["scenario_ref"], pre_sync_token, "replaced-deferred-live-adopt-01", INTENT
-            )
-        assert (live_blocked.value.code, live_blocked.value.status) == ("scenario_work_changed", 409)
+    revise_template_hours(case.conn, "replaced-deferred-template-hours", {1: {"unit_hours": 0.5}})
+    replacement, = sync_operations(case, "B2", "replaced-deferred-sync-01")
     v1 = _adopted_candidate(case, "replaced-deferred-v1", "B1", "B2", start_date="2026-09-09")
     _report_as_planned(case, v1, replacement)
     _adopted_candidate(case, "replaced-deferred-v2", "B1", start_date="2026-09-10")
 
     preview = service(case.conn).preview_create(intent)
-    draft = service(case.conn).create(intent, preview["write_context"]["write_token"], "replaced-deferred-create")
-    assert draft["ok"] is True, draft
-    draft = draft["data"]
+    draft = written_draft(service(case.conn), service(case.conn).create(
+        intent, preview["write_context"]["write_token"], "replaced-deferred-create"))
     saved = service(case.conn).save(draft["draft_ref"], {"name": "Replaced deferred member"},
                                     draft["write_context"]["write_token"], "replaced-deferred-save-01")["data"]
     for data in (preview, draft, read_scenario(case.conn, saved["scenario_ref"])):
-        identity = [item for item in data["validation"]["issues"] if item["code"] == "operation_identity_changed"]
-        assert identity == [dict(identity[0], batch_id="B2")] and "task_ref" not in identity[0], data["validation"]
-        assert data["validation"]["constraints_status"] == "blocked"
+        assert data["validation"]["issues"] == [], data["validation"]
+        assert data["validation"]["constraints_status"] == "valid"
     for data in (draft, read_scenario(case.conn, saved["scenario_ref"])):
         assert {task["batch_id"] for task in data["tasks"]} == {"B1"}
         unplanned, = data["unplanned_operations"]
-        assert unplanned["operation_ref"] == waiting_ref and unplanned["reason"]["code"] == "operation_identity_changed"
-        by_batch = {row["batch_id"]: row for row in data["comparison"]["batches"]}
-        assert "trial_constraints_blocked" in by_batch["B2"]["after"]["issues"]
-        assert by_batch["B2"]["finish"] is None and by_batch["B2"]["after"]["completion_state"] != "complete"
+        assert unplanned["operation_ref"] == waiting_ref and unplanned["reason"] == {
+            "code": "operation_identity_changed", "message": "这道工序在基础方案中没有安排，之后已删除或被替换。"}
+        by_batch = {row["batch_id"]: row for row in data["impacts"]}
+        assert by_batch["B2"]["after"] is None and by_batch["B2"]["membership_state"] == "reference_only"
+        assert by_batch["B2"]["op_changed"] == 0
 
     adopter = adoption_service(case.conn)
     checked = adopter.preview(saved["scenario_ref"])
-    assert checked["validation"]["can_adopt"] is False
-    assert [item["code"] for item in checked["validation"]["issues"]] == ["scenario_work_changed"]
-    assert [item["code"] for item in checked["write_context"]["blocked_reasons"]] == ["scenario_work_changed"]
-    assert checked["write_context"]["write_token"] is None
-    version = case.conn.execute("SELECT MAX(version) FROM ScheduleHistory").fetchone()[0]
-    with pytest.raises(WorkbenchCommandRejected) as blocked:
-        adopter.adopt(saved["scenario_ref"], "0" * 32, "replaced-deferred-adopt-01", INTENT)
-    assert (blocked.value.code, blocked.value.status) == ("stale_write", 409)
-    assert case.conn.execute("SELECT MAX(version) FROM ScheduleHistory").fetchone()[0] == version
+    assert checked["validation"]["can_adopt"] is True, checked["validation"]
+    adopted = adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"], "replaced-deferred-adopt-01",
+                            INTENT)
+    assert adopted["result"] == "committed", adopted
+    version = adopted["data"]["official_plan"]["version"]
+    assert {row[0] for row in case.conn.execute("SELECT batch_id FROM Schedule WHERE version=?", (version,))} == {"B1"}
+    assert case.conn.execute("SELECT COUNT(*) FROM ScheduleDeferredOperations WHERE version=?", (version,)).fetchone()[0] == 0
 
 
 def test_retired_row_leaves_live_constraints_so_its_healthy_sibling_keeps_resources_and_actual_delivery(trial_case):
     """旧候选里 B1 占 M1/O1 09-10 08:00–11:00、B2 在 M2/O2。之后经公开工序同步替换 B1，新工序在 9 月 9 日完工并随 9 月 10 日
-    起排的新版整批结案退出；兄弟批次 B2 留在新版，在 M1/O1 报了 08:00–08:45 的有效完工。从旧候选建稿与重读：B1 只报
-    operation_identity_changed，它作废的旧安排不再占 M1/O1，B2 没有虚假的设备、人员重叠，照常按确认完工时间交付；
-    资源页与核对同一范围，草稿、重读、保存与保存后回读的 M1/O1 都没有重叠。"""
+    起排的新版整批结案退出；兄弟批次 B2 留在新版，在 M1/O1 报了 08:00–08:45 的有效完工。从旧候选建稿与重读：B1 在建稿前
+    已被替换，不参与本次试调，只读并说明已删除或被替换；它作废的旧安排不再占 M1/O1，B2 没有虚假的设备、人员重叠，照常按
+    确认完工时间交付；资源页与核对同一范围，草稿、重读、保存与保存后回读的 M1/O1 都没有重叠。"""
     case = trial_case
-    stamp = "2026-09-09T00:00:00.000000Z"
-    _confirm_p1_template(case.conn, stamp)
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,"
-                      "source_confirmed_at,hours_confirmed_at) VALUES ('P1',1,'T1','Turning','internal',0,1,?,?)",
-                      (stamp, stamp))
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    settle_part_template(case.conn)
+    record_template_births(case.conn, "B1")
     case.batch("B2")
     b2 = case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
@@ -1773,7 +1749,8 @@ def test_retired_row_leaves_live_constraints_so_its_healthy_sibling_keeps_resour
     assert old["state"] == "complete", old
     intent = {"base": {"candidate_ref": old["candidates"][0]["candidate_ref"]}}
 
-    b1_new, = _sync_operations(case, "B1", "retired-row-sync-01")
+    revise_template_hours(case.conn, "retired-row-template-hours", {1: {"unit_hours": 0.5}})
+    b1_new, = sync_operations(case, "B1", "retired-row-sync-01")
     v1 = _adopted_candidate(case, "retired-row-v1", "B1", "B2", start_date="2026-09-09")
     _report_as_planned(case, v1, b1_new)
     v2 = _adopted_candidate(case, "retired-row-v2", "B2", start_date="2026-09-10")
@@ -1783,10 +1760,9 @@ def test_retired_row_leaves_live_constraints_so_its_healthy_sibling_keeps_resour
     assert reported["result"] == "committed", reported
 
     preview = service(case.conn).preview_create(intent)
-    draft = service(case.conn).create(intent, preview["write_context"]["write_token"], "retired-row-trial-create")
-    assert draft["ok"] is True, draft
-    draft = draft["data"]
-    for data in (preview, draft, read_draft(case.conn, draft["draft_ref"])):
+    draft = written_draft(service(case.conn), service(case.conn).create(
+        intent, preview["write_context"]["write_token"], "retired-row-trial-create"))
+    for data in (preview, draft):
         issues = data["validation"]["issues"]
         assert not {"machine_overlap", "operator_overlap", "execution_resource_overlap"} & {item["code"] for item in issues}, issues
         if "tasks" not in data:
@@ -1794,27 +1770,105 @@ def test_retired_row_leaves_live_constraints_so_its_healthy_sibling_keeps_resour
         b1_task, = [task for task in data["tasks"] if task["batch_id"] == "B1"]
         b2_task, = [task for task in data["tasks"] if task["batch_id"] == "B2"]
         assert (b1_task["machine_ref"], b1_task["start"]) == (case.ref("machine", "M1"), "2026-09-10T08:00:00")
-        assert [item.get("task_ref") for item in issues if item["code"] == "operation_identity_changed"] == [b1_task["task_ref"]]
-        assert not [item for item in issues if b2_task["task_ref"] in (item.get("task_ref"), item.get("related_task_ref"))], issues
+        assert b1_task["edit_context"]["blocked_reasons"][0]["code"] == "operation_identity_changed"
+        assert issues == [], issues
         assert b2_task["execution_anchor"]["basis"] == "completed_actuals"
-        by_batch = {row["batch_id"]: row for row in data["comparison"]["batches"]}
-        assert "trial_constraints_blocked" in by_batch["B1"]["after"]["issues"]
+        by_batch = {row["batch_id"]: row for row in data["impacts"]}
+        assert by_batch["B1"]["after"] is None and by_batch["B1"]["membership_state"] == "reference_only"
         assert "trial_constraints_blocked" not in by_batch["B2"]["after"]["issues"]
-        assert by_batch["B2"]["finish"] == "2026-09-10T08:45:00"
-    saved = service(case.conn).save(draft["draft_ref"], {"name": "Retired row resources"},
-                                    draft["write_context"]["write_token"], "retired-row-trial-save")["data"]
-    for data in (draft, read_draft(case.conn, draft["draft_ref"]), saved):
+        assert by_batch["B2"]["new_finish_at"] == "2026-09-10T08:45:00"
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": "Retired row resources"},
+                                    draft["write_context"]["write_token"], "retired-row-trial-save"))
+    for data in (draft, saved):
         assert data["comparison"]["changeovers"] == 0 and data["comparison"]["changeover_reason"] is None, data["comparison"]
-    for data in (draft, read_draft(case.conn, draft["draft_ref"]), saved, read_scenario(case.conn, saved["scenario_ref"])):
+    for data in (read_draft(case.conn, draft["draft_ref"]), saved):
         resources = {(row["resource_type"], row["resource_ref"]): row for row in data["capacity"]["resources"]}
         for key in (("machine", case.ref("machine", "M1")), ("operator", case.ref("operator", "O1"))):
             assert resources[key]["overlap_hours"] == 0.0, resources[key]
             assert resources[key]["window_metrics"]["conflict"] is False, resources[key]
 
 
+def _replaceable_b1_candidate(case, key):
+    """候选含 B1（M1/O1 上 09-09 08:00–11:00，未报工）与 B2（M2/O2 上 08:00–08:45）；B1 的工序生于 P1 的工艺模板，之后
+    模板的单件工时改成半小时，B1 可经公开工序同步按模板替换。返回从这份候选建稿的意图。"""
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    settle_part_template(case.conn)
+    record_template_births(case.conn, "B1")
+    revise_template_hours(case.conn, key + "-template-hours", {1: {"unit_hours": 0.5}})
+    case.batch("B2")
+    case.operation("B2", machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    accepted = case.accept(key=key + "-candidate-run", settings=case.settings("B1", "B2"))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert run["state"] == "complete", run
+    return {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}
+
+
+def _b1_index(data):
+    return next(index for index, task in enumerate(data["tasks"]) if task["batch_id"] == "B1")
+
+
+def _assert_b1_frozen_at_base(case, data, label):
+    """B1 已退出本次试调：卡片停在重放前底稿 M1/O1 09-09 08:00–11:00（来源安排）、未变，只读并说明已删除或被替换，不计
+    当前汇总；展示与容量窗口只到它的底稿，不被末次手调撑到 16:00。"""
+    task = data["tasks"][_b1_index(data)]
+    assert (task["machine_ref"], task["operator_ref"], task["start"], task["end"]) == (
+        case.ref("machine", "M1"), case.ref("operator", "O1"), "2026-09-09T08:00:00", "2026-09-09T11:00:00"), label
+    assert task["changed"] is False, label
+    assert task["edit_context"]["blocked_reasons"][0]["code"] == "operation_identity_changed", label
+    assert task["operation_effort"]["counted_in_after"] is False, label
+    assert data["capacity"]["end"] == data["time_scope"]["end"] == "2026-09-09T11:00:00", label
+
+
+def test_member_moved_then_replaced_freezes_at_its_pre_replay_base_on_every_read(trial_case):
+    """B1 建稿时在 M1 08:00、保留原安排，手调到 M2 13:00 后经公开工序同步（sync-preview → sync-confirm）替换：草稿重读、
+    普通保存与方案重开都把它冻结在重放前底稿 M1 08:00、未变，展示窗口不被末次手调撑到 16:00，调整记录照常保留；从该
+    方案另起草稿时这条调整不沿用，并说明该工序已删除或被替换。"""
+    case = trial_case
+    draft = create(case, _replaceable_b1_candidate(case, "moved-replaced"), key="moved-replaced-create")
+    assert draft["tasks"][_b1_index(draft)]["operation_effort"]["after"]["requirement_role"] == "retained"
+    moved = changed(case, draft, task=_b1_index(draft), key="moved-replaced-change")
+    assert moved["tasks"][_b1_index(moved)]["start"] == "2026-09-09T13:00:00"
+    assert moved["time_scope"]["end"] == "2026-09-09T16:00:00"
+    sync_operations(case, "B1", "moved-replaced-sync")
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "Moved then replaced", "moved-replaced-save")
+    for label, data in (("draft_get", reread), ("scenario_get", saved)):
+        _assert_b1_frozen_at_base(case, data, label)
+        assert len(data["change_history"]) == 1, (label, data["change_history"])
+    derived = create(case, scenario_ref=saved["scenario_ref"], key="moved-replaced-derive")
+    skipped, = derived["derivation"]["skipped"]
+    assert derived["derivation"]["carried"] == 0
+    assert "B1" in skipped["label"] and "已删除或被替换" in skipped["reason"], skipped
+
+
+def test_derived_row_replayed_then_moved_again_and_replaced_returns_to_its_pre_replay_base(trial_case):
+    """派生稿第一版把 B1 重放到 M2 13:00，再手调到 M3 13:00 后经公开工序同步替换：重读、保存与重开都回到重放前底稿
+    M1 08:00（来源安排），既不停在末次手调的 M3，也不停在重放出的 M2。"""
+    case = trial_case
+    root = create(case, _replaceable_b1_candidate(case, "derived-replaced"), key="derived-replaced-root-create")
+    moved = changed(case, root, task=_b1_index(root), key="derived-replaced-root-change")
+    scenario = _save(case, moved, "Root moved", "derived-replaced-root-save")
+    derived = create(case, scenario_ref=scenario["scenario_ref"], key="derived-replaced-derive")
+    replayed = derived["tasks"][_b1_index(derived)]
+    assert derived["derivation"]["carried"] == 1
+    assert (replayed["machine_ref"], replayed["start"]) == (case.ref("machine", "M2"), "2026-09-09T13:00:00")
+    again = changed(case, derived, task=_b1_index(derived), machine="M3", operator="O3",
+                    key="derived-replaced-change")
+    assert again["tasks"][_b1_index(again)]["machine_ref"] == case.ref("machine", "M3")
+    sync_operations(case, "B1", "derived-replaced-sync")
+
+    reread = read_draft(case.conn, derived["draft_ref"])
+    saved = _save(case, reread, "Derived replaced", "derived-replaced-save")
+    for label, data in (("draft_get", reread), ("scenario_get", saved)):
+        _assert_b1_frozen_at_base(case, data, label)
+
+
 def test_candidate_draft_and_its_reread_bind_the_same_live_batch_closure_after_batch_recreated(trial_case, monkeypatch):
-    """旧候选含 B1、B2；之后 B2 经公开批次服务删除，再以同一批次号重建（新永久编号）。候选建稿与草稿重读读同一份活库批次
-    闭包，都含重建后的 B2；旧 B2 的工序仍按永久编号报 operation_identity_changed。"""
+    """旧候选含 B1、B2；之后 B2 经公开批量删除删掉，再以同一批次号重建（新永久编号）。候选建稿与草稿重读读同一份活库批次
+    闭包，都含重建后的 B2；旧 B2 的工序仍按永久编号只读列出，说明已删除或被替换，不参与本次试调、不报核对问题。"""
     from core.services.workbench.facts.production_capture import ProductionFactsCapture
 
     case = trial_case
@@ -1826,11 +1880,7 @@ def test_candidate_draft_and_its_reread_bind_the_same_live_batch_closure_after_b
     assert old["state"] == "complete", old
     intent = {"base": {"candidate_ref": old["candidates"][0]["candidate_ref"]}}
     old_b2_ref = case.ref("batch", "B2")
-    with TransactionManager(case.conn).transaction():
-        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
-                               mode="single_instance", target_ref=old_b2_ref)
-        batch_service = WorkbenchBatchService(case.conn)
-        batch_service.apply_prepared(batch_service.preparation(scope).prepare("delete", {}, old_b2_ref))
+    delete_batch(case.conn, "B2")
     case.batch("B2")
     case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
@@ -1848,16 +1898,13 @@ def test_candidate_draft_and_its_reread_bind_the_same_live_batch_closure_after_b
     created = bound[-1]
     reread = read_draft(case.conn, draft["draft_ref"])
     assert created == bound[-1] == frozenset({"B1", "B2"})
-    for data in (draft, reread):
-        b2_task, = [task for task in data["tasks"] if task["batch_id"] == "B2"]
-        assert [item.get("task_ref") for item in data["validation"]["issues"]
-                if item["code"] == "operation_identity_changed"] == [b2_task["task_ref"]]
+    b2_task, = [task for task in reread["tasks"] if task["batch_id"] == "B2"]
+    assert b2_task["edit_context"]["blocked_reasons"][0]["code"] == "operation_identity_changed"
+    assert reread["validation"]["issues"] == [], reread["validation"]
 
 
-def test_build_trial_intervals_reuses_original_point_witness_in_place(trial_case, monkeypatch):
-    """W4-R7：真实零时长正式计划建稿产生的原位零工时见证在原位读取与移回原位时直接复用，移到新时刻才重新生成见证。"""
-    from core.services.workbench.trial import constraints
-
+def test_zero_duration_point_row_stays_a_point_event_when_reread_moved_and_restored(trial_case):
+    """W4-R7：真实零时长正式计划建稿产生的零工时安排在原位读取、移到新时刻与移回原位时都仍是点事件，原安排保留原时刻。"""
     case = trial_case
     point = case.operation(seq=2, setup_hours=0, unit_hours=0)
     intent = official(case)
@@ -1880,38 +1927,17 @@ def test_build_trial_intervals_reuses_original_point_witness_in_place(trial_case
     assert draft["tasks"][task_idx]["event_kind"] == "point"
     assert draft["tasks"][task_idx]["start"] == draft["tasks"][task_idx]["end"] == "2026-09-09T11:00:00"
 
-    calls = []
-    orig = constraints._point_witness
-
-    def tracked(span, arrangement, *, original):
-        result = orig(span, arrangement, original=original)
-        if original["operation"]["id"] == point:
-            calls.append(result)
-        return result
-
-    monkeypatch.setattr(constraints, "_point_witness", tracked)
-
-    # 1. 原位重新读取：只在计算 original_interval 时构造 1 次见证，build_trial_intervals 原位复用，不重复构造。
     reread = read_draft(case.conn, draft["draft_ref"])
-    assert len(calls) == 1
-    assert calls[0] is not None and calls[0].at == datetime(2026, 9, 9, 11, 0)
     assert reread["tasks"][task_idx]["event_kind"] == "point"
     assert reread["tasks"][task_idx]["start"] == reread["tasks"][task_idx]["end"] == "2026-09-09T11:00:00"
 
-    # 2. 移动零工时到新时刻：original_interval 1 次 + 移动后新位置 1 次，共 2 次，且交出新见证时刻。
-    calls.clear()
-    moved = change(case, reread, start="2026-09-10T09:00:00", machine="M1", operator="O1", task=task_idx)["data"]
-    assert len(calls) == 2
-    assert calls[0] is not None and calls[0].at == datetime(2026, 9, 9, 11, 0)
-    assert calls[1] is not None and calls[1].at == datetime(2026, 9, 10, 9, 0)
+    moved = changed(case, reread, start="2026-09-10T09:00:00", machine="M1", operator="O1", task=task_idx)
     assert moved["tasks"][task_idx]["event_kind"] == "point"
     assert moved["tasks"][task_idx]["start"] == moved["tasks"][task_idx]["end"] == "2026-09-10T09:00:00"
     assert moved["tasks"][task_idx]["original"]["event_kind"] == "point"
     assert moved["tasks"][task_idx]["original"]["start"] == "2026-09-09T11:00:00"
 
-    # 3. 移回原位：adjusted 计算 1 次 original_interval 后，evaluate_adjusted 直接原位复用，只调 1 次 _point_witness。
-    calls.clear()
-    restored = change(
+    restored = changed(
         case,
         moved,
         start="2026-09-09T11:00:00",
@@ -1919,9 +1945,7 @@ def test_build_trial_intervals_reuses_original_point_witness_in_place(trial_case
         operator="O1",
         task=task_idx,
         key="trial-change-point-restore-01",
-    )["data"]
-    assert len(calls) == 1
-    assert calls[0] is not None and calls[0].at == datetime(2026, 9, 9, 11, 0)
+    )
     assert restored["tasks"][task_idx]["event_kind"] == "point"
     assert restored["tasks"][task_idx]["start"] == restored["tasks"][task_idx]["end"] == "2026-09-09T11:00:00"
 
@@ -1997,17 +2021,16 @@ def test_public_trial_capacity_exposes_top_level_downtime_windows_and_cross_day_
         },
     )
     assert created_resp.status_code == 200, created_resp.get_json()
-    draft_data = created_resp.get_json()["data"]
-    draft_ref = draft_data["draft_ref"]
+    draft_ref = created_resp.get_json()["data"]["draft_ref"]
 
     reread_resp = client.get("/api/workbench/v1/trial/drafts/" + draft_ref)
     assert reread_resp.status_code == 200, reread_resp.get_json()
-    for payload in (draft_data, reread_resp.get_json()["data"]):
-        m1_cap = next(r for r in payload["capacity"]["resources"] if r["resource_ref"] == m1_ref)
-        assert m1_cap["calendar"]["downtime_windows"] == [
-            {"start": "2026-09-09T09:00:00.123456", "end": "2026-09-09T10:00:00.234567"},
-            {"start": "2026-09-09T22:30:00.111111", "end": "2026-09-10T01:30:00.222222"},
-        ]
+    draft_data = reread_resp.get_json()["data"]
+    m1_cap = next(r for r in draft_data["capacity"]["resources"] if r["resource_ref"] == m1_ref)
+    assert m1_cap["calendar"]["downtime_windows"] == [
+        {"start": "2026-09-09T09:00:00.123456", "end": "2026-09-09T10:00:00.234567"},
+        {"start": "2026-09-09T22:30:00.111111", "end": "2026-09-10T01:30:00.222222"},
+    ]
 
     # R3-OD-14a & R4-OD-13a：跨日移动仅对新跨度调用 1 次 adoption_input，且同一行只执行 1 次冻结保护检查、实例无 _holds 伪缓存。
     validator_attr_sets = []
@@ -2043,6 +2066,7 @@ def test_public_trial_capacity_exposes_top_level_downtime_windows_and_cross_day_
                 "start": "2026-09-11T08:00:00",
                 "machine_ref": m1_ref,
                 "operator_ref": case.ref("operator", "O1"),
+                "cascade_downstream": False,
             },
         },
     )
@@ -2052,3 +2076,734 @@ def test_public_trial_capacity_exposes_top_level_downtime_windows_and_cross_day_
     assert len(settings_spans) == 1
     assert settings_spans[0][0] == datetime(2026, 9, 11, 8, 0)
     assert checked_task_refs == [target_task_ref]
+
+
+def _task_of(data, batch_id, sequence):
+    return next(task for task in data["tasks"] if task["batch_id"] == batch_id and task["sequence"] == sequence)
+
+
+def _task_codes(data, task):
+    return {item["code"] for item in data["validation"]["issues"] if item.get("task_ref") == task["task_ref"]}
+
+
+def _occupied_hours(data, case, kind, key):
+    return next(
+        row["occupied_hours"] for row in data["capacity"]["resources"]
+        if row["resource_type"] == kind and row["resource_ref"] == case.ref(kind, key)
+    )
+
+
+def _void(case, report, reason):
+    voided = case.command("report_void", report["report_ref"], {
+        "original_revision_ref": report["revision_ref"], "reason": reason, "declared_operator": "班组长"})
+    assert voided["result"] == "committed", voided
+
+
+def test_sibling_partial_report_keeps_each_completed_anchor_of_the_batch(trial_case):
+    """同批第 1 道已完工、第 2 道登记部分报工后又更正第 1 道的实际设备人员：执行锚逐道解析，第 2 道不连带第 1 道。
+
+    旧稿重读：第 1 道报 scenario_execution_anchor_outdated，但仍按现场新实绩固定，不按标准工时、可开工日与齐套重算，
+    实占记在新设备人员上；第 2 道预计完工已过又没登记暂停，是未证在制，只占已证实的 11:00–12:00 历史段，不再按
+    11:00–14:00 旧预约占 M1（与范围外在制同口径）；新建草稿：第 1 道固定在新实绩锚，只有第 2 道单独报 wip_eta_expired。"""
+    case = trial_case
+    second = case.operation("B1", seq=2, unit_hours=1)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": second, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T14:00:00"},
+    ])
+    case.conn.commit()
+    done = case.command("create", case.task(1, case.op_id), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00",
+        effective_processing_hours=1))["data"]["rows"][0]
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="per-op-anchor-old-draft")
+    assert _task_of(draft, "B1", 1)["execution_anchor"]["machine_ref"] == case.ref("machine", "M1")
+    case.command("create", case.task(1, second), case.values(
+        1, actual_start="2026-09-09T11:00:00", actual_end="2026-09-09T12:00:00", effective_processing_hours=1))
+    corrected = case.command("correct", done["report_ref"], {
+        "original_revision_ref": done["revision_ref"], "actual_machine_ref": case.ref("machine", "M2"),
+        "actual_operator_ref": case.ref("operator", "O2"), "reason": "现场更正第 1 道实际设备人员"})
+    assert corrected["result"] == "committed", corrected
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    first = _task_of(reread, "B1", 1)
+    assert "scenario_execution_anchor_outdated" in _task_codes(reread, first), reread["validation"]
+    assert not _task_codes(reread, first) & {
+        "calendar_duration_conflict", "before_ready_date", "material_not_ready", "before_material_date",
+        "execution_anchor_unproven",
+    }, reread["validation"]
+    assert _occupied_hours(reread, case, "machine", "M2") == pytest.approx(1.0)
+    assert _occupied_hours(reread, case, "operator", "O2") == pytest.approx(1.0)
+    assert _occupied_hours(reread, case, "machine", "M1") == pytest.approx(1.0)
+
+    fresh = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="per-op-anchor-new-draft")
+    first, later = _task_of(fresh, "B1", 1), _task_of(fresh, "B1", 2)
+    assert {key: first["execution_anchor"][key] for key in ("start", "end", "machine_ref", "operator_ref", "basis")} == {
+        "start": "2026-09-09T08:00:00", "end": "2026-09-09T09:00:00", "machine_ref": case.ref("machine", "M2"),
+        "operator_ref": case.ref("operator", "O2"), "basis": "completed_actuals",
+    }
+    assert (first["start"], first["end"]) == ("2026-09-09T08:00:00", "2026-09-09T09:00:00")
+    assert "execution_anchor" not in later
+    unproven = [item for item in fresh["validation"]["issues"] if item["code"] == "wip_eta_expired"]
+    assert [(item["batch_id"], item["task_ref"]) for item in unproven] == [("B1", later["task_ref"])]
+    assert "calendar_duration_conflict" not in _task_codes(fresh, first), fresh["validation"]
+
+
+def test_zero_duration_anchor_corrected_to_positive_occupies_its_actual_hour_everywhere(trial_case):
+    """零时长完工建稿后报工补正为 09:00–10:00：旧稿重读、保存返回、方案重开与同现场新稿在同一容量窗口里都记这 1 小时实占。"""
+    case = trial_case
+    case.batch("B2")
+    point = case.operation("B2", seq=1, setup_hours=0, unit_hours=0)
+    after = case.operation("B2", seq=2, unit_hours=1 / 3)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": point, "machine_id": "M2", "operator_id": "O2",
+         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T10:00:00"},
+        {"op_id": after, "machine_id": "M2", "operator_id": "O2",
+         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T12:00:00"},
+    ])
+    case.conn.commit()
+    m2, o2 = case.ref("machine", "M2"), case.ref("operator", "O2")
+    zero = case.command("create", case.task(1, point), case.values(
+        3, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=0,
+        actual_machine_ref=m2, actual_operator_ref=o2))["data"]["rows"][0]
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="zero-anchor-corrected-draft")
+    anchor = _task_of(draft, "B2", 1)["execution_anchor"]
+    assert (anchor["start"], anchor["end"], anchor["basis"]) == (
+        "2026-09-09T10:00:00", "2026-09-09T10:00:00", "completed_actuals")
+    assert _occupied_hours(draft, case, "machine", "M2") == pytest.approx(1.0)
+    corrected = case.command("correct", zero["report_ref"], {
+        "original_revision_ref": zero["revision_ref"], "actual_start": "2026-09-09T09:00:00",
+        "effective_processing_hours": 1, "reason": "零时长报工补正为实际加工时段"})
+    assert corrected["result"] == "committed", corrected
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    point_task = _task_of(reread, "B2", 1)
+    assert (point_task["start"], point_task["end"]) == ("2026-09-09T10:00:00", "2026-09-09T10:00:00")
+    assert "scenario_execution_anchor_outdated" in _task_codes(reread, point_task), reread["validation"]
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": "Corrected point"},
+                                    reread["write_context"]["write_token"], "zero-anchor-corrected-save"))
+    fresh = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="zero-anchor-corrected-fresh")
+    assert (_task_of(fresh, "B2", 1)["start"], _task_of(fresh, "B2", 1)["end"]) == (
+        "2026-09-09T09:00:00", "2026-09-09T10:00:00")
+    for data in (reread, saved, fresh):
+        assert (data["capacity"]["start"], data["capacity"]["end"]) == ("2026-09-09T08:00:00", "2026-09-09T12:00:00")
+        assert _occupied_hours(data, case, "machine", "M2") == pytest.approx(2.0)
+        assert _occupied_hours(data, case, "operator", "O2") == pytest.approx(2.0)
+
+
+def test_revoked_completed_anchor_rechecks_release_of_unreleased_production(trial_case):
+    """建稿时按完工实绩固定的工序报工被撤销后，它退回普通安排：同设备上另一道已开工未完工的实际生产让旧稿重读与新稿
+    都报 execution_resource_release_unknown。"""
+    case = trial_case
+    case.batch("B2")
+    started = case.operation("B2", unit_hours=1 / 3)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": started, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T12:00:00"},
+    ])
+    case.conn.commit()
+    done = case.command("create", case.task(1, case.op_id), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00",
+        effective_processing_hours=1))["data"]["rows"][0]
+    case.command("create", case.task(1, started), case.values(
+        1, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T09:20:00", effective_processing_hours=1 / 3))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="revoked-anchor-release-draft")
+    first = _task_of(draft, "B1", 1)
+    assert first["execution_anchor"]["basis"] == "completed_actuals"
+    assert "execution_resource_release_unknown" not in _task_codes(draft, first), draft["validation"]
+    _void(case, done, "撤销第 1 道完工报工")
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    first = _task_of(reread, "B1", 1)
+    assert {"scenario_execution_anchor_outdated", "execution_resource_release_unknown"} <= _task_codes(reread, first), (
+        reread["validation"])
+    fresh = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="revoked-anchor-release-fresh")
+    assert "execution_resource_release_unknown" in _task_codes(fresh, _task_of(fresh, "B1", 1)), fresh["validation"]
+
+
+def test_revoked_anchor_before_the_source_window_reads_outside_actuals_from_its_start(trial_case):
+    """建稿时按来源窗口前的完工实绩固定的工序（它的批次在来源起日前整批完工）报工被撤销后，旧稿重读把范围外实占的补读
+    起点拉到它的起点：它的原安排与窗口前范围外的已完工报工重叠，报 execution_resource_overlap。"""
+    case = trial_case
+    case.batch("B9")
+    outside = case.operation("B9", unit_hours=1 / 3)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-08T08:00:00", "end_time": "2026-09-08T11:00:00"},
+        {"op_id": outside, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-08T11:00:00", "end_time": "2026-09-08T12:00:00"},
+    ])
+    case.conn.commit()
+    case.command("create", case.task(1, outside), case.values(
+        3, actual_start="2026-09-08T08:30:00", actual_end="2026-09-08T09:30:00", effective_processing_hours=1))
+    # 当前正式计划从 9 月 9 日排起，只排 B1；B9 已在上一版做完，不在当前计划里，是范围外的真实生产。B1 的完工报工登记在
+    # 当前计划上，撤销它不牵动别的正式计划。
+    publish_official_plan(case.conn, 2, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+    ])
+    case.conn.commit()
+    done = case.command("create", case.task(2, case.op_id), case.values(
+        3, actual_start="2026-09-08T08:00:00", actual_end="2026-09-08T09:00:00",
+        effective_processing_hours=1))["data"]["rows"][0]
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="revoked-early-anchor-draft")
+    first = _task_of(draft, "B1", 1)
+    assert (first["start"], first["end"]) == ("2026-09-08T08:00:00", "2026-09-08T09:00:00")
+    assert "execution_resource_overlap" not in codes(draft), draft["validation"]
+    _void(case, done, "撤销窗口前的完工报工")
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    first = _task_of(reread, "B1", 1)
+    assert (first["start"], first["end"]) == ("2026-09-08T08:00:00", "2026-09-08T09:00:00")
+    assert {"scenario_execution_anchor_outdated", "execution_resource_overlap"} <= _task_codes(reread, first), (
+        reread["validation"])
+
+
+def _resource_row(data, case, kind, key):
+    return next(
+        row for row in data["capacity"]["resources"]
+        if row["resource_type"] == kind and row["resource_ref"] == case.ref(kind, key)
+    )
+
+
+def _save(case, data, name, key):
+    return written_scenario(service(case.conn), service(case.conn).save(data["draft_ref"], {"name": name}, data["write_context"]["write_token"], key))
+
+
+def _created_report(outcome):
+    """The report a committed ledger ``create`` command just appended."""
+    assert outcome["result"] == "committed", outcome
+    return outcome["data"]["rows"][-1]
+
+
+def _two_batch_plan(case, key):
+    """B1（3 小时）与 B2（1 小时）都在 M1/O1 上真实排产并经公开候选采用：B1 排 08:00–11:00，B2 紧接着排 11:00–12:00。"""
+    case.batch("B2")
+    other = case.operation("B2", unit_hours=1 / 3)
+    case.conn.commit()
+    version = _adopted_candidate(case, key, "B1", "B2", start_date="2026-09-09")
+    assert [tuple(row) for row in case.conn.execute(
+        "SELECT op_id,machine_id,operator_id,start_time,end_time FROM Schedule WHERE version=? ORDER BY start_time",
+        (version,))] == [
+        (case.op_id, "M1", "O1", "2026-09-09T08:00:00", "2026-09-09T11:00:00"),
+        (other, "M1", "O1", "2026-09-09T11:00:00", "2026-09-09T12:00:00")]
+    return version
+
+
+def _split_report(case, version):
+    """B1 分段换机报齐：08:00–09:00 在 M1/O1，09:00–11:00 在 M2/O2，首尾时刻与首段人机恰好等于它的预约。"""
+    case.command("create", case.task(version, case.op_id), case.values(
+        1, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1))
+    case.command("create", case.task(version, case.op_id), case.values(
+        2, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=2,
+        actual_machine_ref=case.ref("machine", "M2"), actual_operator_ref=case.ref("operator", "O2")))
+
+
+def test_unanchored_reservation_keeps_its_own_occupancy_after_split_reports_complete_it(trial_case):
+    """没有建稿锚的普通预约 B1（M1/O1 08:00–11:00）在试调里与挪到 09:00–10:00 的 B2 重叠 1 小时；之后 B1 分段换机报齐。
+    B1 仍是普通预约：旧稿重读、保存返回与方案重开中，M1/O1 保持安排累计/占用并集/重叠 4/3/1h，同时 M2/O2 各完整保留
+    已发生的 09:00–11:00（2.0h）真实占用。"""
+    case = trial_case
+    version = _two_batch_plan(case, "split-reservation")
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(version)}}, key="split-reported-reservation-draft")
+    other = next(index for index, task in enumerate(draft["tasks"]) if task["batch_id"] == "B2")
+    draft = changed(case, draft, task=other, start="2026-09-09T09:00:00", machine="M1", operator="O1",
+                    key="split-reported-reservation-change")
+    assert {"machine_overlap", "operator_overlap"} <= codes(draft), draft["validation"]
+    _split_report(case, version)
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    assert "execution_anchor" not in _task_of(reread, "B1", 1)
+    saved = _save(case, reread, "Split reported reservation", "split-reported-reservation-save")
+    for data in (reread, saved):
+        assert {"machine_overlap", "operator_overlap"} <= codes(data), data["validation"]
+        for kind, key in (("machine", "M1"), ("operator", "O1")):
+            row = _resource_row(data, case, kind, key)
+            assert (row["arranged_hours"], row["occupied_hours"], row["overlap_hours"]) == pytest.approx((4.0, 3.0, 1.0))
+        for kind, key in (("machine", "M2"), ("operator", "O2")):
+            row = _resource_row(data, case, kind, key)
+            assert (row["arranged_hours"], row["occupied_hours"], row["overlap_hours"]) == pytest.approx((2.0, 2.0, 0.0))
+            assert row["segments"] == [
+                {"start": "2026-09-09T09:00:00", "end": "2026-09-09T11:00:00", "concurrent_operations": 1}
+            ]
+
+
+def test_adopted_trial_history_counts_its_saved_reservations_not_reports_after_adoption(trial_case):
+    """从同一份合法正式计划建无冲突的试调，保存并经公开采用；之后 B1 分段换机报齐。公开历史按这次采用的条目读：M1/O1
+    在 08:00–11:00 各占 3 小时、08:00–16:00 各占 4 小时，都是方案保存的预约，不是采用之后的报工。"""
+    case = trial_case
+    version = _two_batch_plan(case, "adopted-history")
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(version)}}, key="adopted-history-draft")
+    assert draft["validation"]["issues"] == [], draft["validation"]
+    saved = _save(case, draft, "Adopted history", "adopted-history-save")
+    checked = adoption_service(case.conn).preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"], checked["validation"]
+    adopted = adoption_service(case.conn).adopt(saved["scenario_ref"], checked["write_context"]["write_token"],
+                                                "adopted-history-adopt", INTENT)
+    assert adopted["result"] == "committed", adopted
+    _split_report(case, adopted["data"]["official_plan"]["version"])
+
+    client, _statements = history_api(case)
+    for end, hours in (("2026-09-09T11:00:00", 3), ("2026-09-09T16:00:00", 4)):
+        entry = history_read(client, timeline="official", selected_entry_ref="adoption:" + adopted["receipt_ref"],
+                             range_start="2026-09-09T08:00:00", range_end=end,
+                             metric_keys=["machine_occupied_hours", "operator_occupied_hours"])["data"]["selection"]["entry"]
+        assert {kind: entry["metrics"][kind + "_occupied_hours"]["value"] for kind in ("machine", "operator")} == {
+            "machine": pytest.approx(hours), "operator": pytest.approx(hours)}
+
+
+def test_unanchored_reservation_still_meets_its_machine_downtime_after_reported_elsewhere(trial_case):
+    """没有建稿锚的预约改到 M2 13:00–16:00，命中 M2 13:00–14:00 的停机；之后这道工序在 M1 08:00–09:00 报齐。预约仍是
+    普通预约，旧稿重读照常报 machine_downtime。"""
+    case = trial_case
+    draft = changed(case, create(case))
+    assert (draft["tasks"][0]["start"], draft["tasks"][0]["end"]) == ("2026-09-09T13:00:00", "2026-09-09T16:00:00")
+    case.conn.execute(
+        "INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,status) "
+        "VALUES ('M2','2026-09-09 13:00:00','2026-09-09 14:00:00',?,?,'maintenance','active')",
+        (datetime_to_us(datetime(2026, 9, 9, 13)), datetime_to_us(datetime(2026, 9, 9, 14))),
+    )
+    case.conn.commit()
+    assert "machine_downtime" in codes(read_draft(case.conn, draft["draft_ref"]))
+    case.command("create", case.task(1, case.op_id), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1))
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    assert "execution_anchor" not in reread["tasks"][0]
+    assert "machine_downtime" in codes(reread), reread["validation"]
+
+
+def test_completed_anchor_corrected_into_an_unseedable_completion_keeps_its_actual_hours(trial_case):
+    """建稿时 B1 按 08:00–10:00 的完工实绩固定（标准工时 3 小时）；之后后段报工更正为 10:00 起止同刻，B1 仍有效完工（共
+    1 小时），但标准工时为正的工序有起止同刻的报工，压不成求解种子（中间留空的两段可以）。旧稿重读报
+    scenario_execution_anchor_outdated，按这 1 小时实占计，不按标准工时重算，不误报 calendar_duration_conflict。"""
+    case = trial_case
+    case.plan(1, [case.op_id])
+    case.command("create", case.task(1, case.op_id), case.values(
+        1, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1))
+    later = _created_report(case.command("create", case.task(1, case.op_id), case.values(
+        2, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=1)))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="unseedable-completion-draft")
+    anchor = draft["tasks"][0]["execution_anchor"]
+    assert (anchor["start"], anchor["end"], anchor["basis"]) == (
+        "2026-09-09T08:00:00", "2026-09-09T10:00:00", "completed_actuals")
+    corrected = case.command("correct", later["report_ref"], {
+        "original_revision_ref": later["revision_ref"], "actual_start": "2026-09-09T10:00:00",
+        "effective_processing_hours": 0, "reason": "后段只在 10 点登记了数量"})
+    assert corrected["result"] == "committed", corrected
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    found = codes(reread)
+    assert {"scenario_execution_anchor_outdated", "execution_anchor_unproven"} <= found, reread["validation"]
+    assert "calendar_duration_conflict" not in found, reread["validation"]
+    assert _occupied_hours(reread, case, "machine", "M1") == pytest.approx(1)
+    assert _occupied_hours(reread, case, "operator", "O1") == pytest.approx(1)
+
+
+def test_anchored_predecessor_bounds_its_successor_by_its_corrected_finish(trial_case):
+    """建稿时第 1 道按 08:00–09:00 的完工实绩固定，第 2 道在稿里挪到 09:00 开工；之后第 1 道报工更正为 10:00 完工，它仍
+    是有效完工。第 2 道按第 1 道本阶段的确认完工时刻受约束：旧稿重读、保存返回与方案重开都报 precedence_violation。"""
+    case = trial_case
+    second = case.operation(seq=2, unit_hours=1)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": second, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T14:00:00"},
+    ])
+    case.conn.commit()
+    done = _created_report(case.command("create", case.task(1, case.op_id), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1)))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="anchored-predecessor-draft")
+    assert _task_of(draft, "B1", 1)["execution_anchor"]["end"] == "2026-09-09T09:00:00"
+    later = next(index for index, task in enumerate(draft["tasks"]) if task["sequence"] == 2)
+    draft = changed(case, draft, task=later, start="2026-09-09T09:00:00", machine="M1", operator="O1")
+    assert "precedence_violation" not in codes(draft), draft["validation"]
+    corrected = case.command("correct", done["report_ref"], {
+        "original_revision_ref": done["revision_ref"], "actual_end": "2026-09-09T10:00:00",
+        "effective_processing_hours": 2, "reason": "第 1 道实际 10 点才完工"})
+    assert corrected["result"] == "committed", corrected
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "Corrected predecessor", "anchored-predecessor-save")
+    for data in (reread, saved):
+        first, successor = _task_of(data, "B1", 1), _task_of(data, "B1", 2)
+        assert [(item["task_ref"], item["related_task_ref"]) for item in data["validation"]["issues"]
+                if item["code"] == "precedence_violation"] == [(successor["task_ref"], first["task_ref"])]
+
+
+def test_unanchored_predecessor_bounds_its_successor_by_its_draft_arrangement(trial_case):
+    """没有建稿锚的第 1 道在稿里排 13:00–16:00、第 2 道排 10:00–13:00，草稿内先后颠倒；之后第 1 道在现场 08:00–09:00
+    报齐。第 1 道仍是普通预约，按草稿安排的终点约束第 2 道：旧稿重读仍报 precedence_violation。"""
+    case = trial_case
+    second = case.operation(seq=2, unit_hours=1)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": second, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T14:00:00"},
+    ])
+    case.conn.commit()
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="unanchored-predecessor-draft")
+    first = next(index for index, task in enumerate(draft["tasks"]) if task["sequence"] == 1)
+    later = next(index for index, task in enumerate(draft["tasks"]) if task["sequence"] == 2)
+    draft = changed(case, draft, task=first, start="2026-09-09T13:00:00", machine="M1", operator="O1")
+    draft = changed(case, draft, task=later, start="2026-09-09T10:00:00", machine="M2", operator="O2",
+                    key="trial-change-00000002")
+    assert "precedence_violation" in codes(draft), draft["validation"]
+    case.command("create", case.task(1, case.op_id), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1))
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    assert "execution_anchor" not in _task_of(reread, "B1", 1)
+    assert "precedence_violation" in codes(reread), reread["validation"]
+
+
+_POINT_KEYS = ("event_kind", "duration_seconds", "occupies_resources")
+
+
+def _zero_anchor_case(case, request_key):
+    """B2 的真零工时第 1 道（准备与单件工时都为 0）在 M2/O2 10:00 零时长报齐后建稿：它按这次零时长完工固定。返回
+    (草稿, 这条零时长报工)。"""
+    case.batch("B2")
+    point = case.operation("B2", seq=1, setup_hours=0, unit_hours=0)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": point, "machine_id": "M2", "operator_id": "O2",
+         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T10:00:00"},
+    ])
+    case.conn.commit()
+    zero = _created_report(case.command("create", case.task(1, point), case.values(
+        3, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=0,
+        actual_machine_ref=case.ref("machine", "M2"), actual_operator_ref=case.ref("operator", "O2"))))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key=request_key)
+    task = _task_of(draft, "B2", 1)
+    assert {key: task[key] for key in _POINT_KEYS} == {"event_kind": "point", "duration_seconds": 0,
+                                                       "occupies_resources": False}
+    return draft, zero
+
+
+def _assert_point_anchor_withdrawn(data):
+    """The zero-length completed anchor no longer stands: the current task drops the point keys and keeps its old
+    zero-length arrangement, its anchor and the anchor's outdated issue; its original arrangement stays a point."""
+    task = _task_of(data, "B2", 1)
+    assert not set(_POINT_KEYS) & set(task), task
+    assert task["start"] == task["end"] == "2026-09-09T10:00:00"
+    assert {key: task["original"][key] for key in _POINT_KEYS} == {"event_kind": "point", "duration_seconds": 0,
+                                                                   "occupies_resources": False}
+    assert task["original"]["start"] == task["original"]["end"] == "2026-09-09T10:00:00"
+    assert (task["execution_anchor"]["start"], task["execution_anchor"]["end"], task["execution_anchor"]["basis"]) == (
+        "2026-09-09T10:00:00", "2026-09-09T10:00:00", "completed_actuals")
+    assert "scenario_execution_anchor_outdated" in _task_codes(data, task), data["validation"]
+
+
+def test_completion_corrected_to_one_instant_after_its_candidate_is_a_current_point_through_adoption(trial_case):
+    """真零工时工序（准备与单件工时都为 0）先在 M2/O2 报 09:00–10:00，排出候选后这笔报工更正为 10:00 零时长完工，再从
+    该候选建稿。原安排仍是候选排的 09:00–10:00；当前侧按这次零时长完工固定，由当前侧的完工事实证明是点事件：建稿、
+    重读、保存返回与方案重开都带当前点三键，工时给出标准工时 0 与目标量 3，没有 duration_reason；采用后新正式计划里
+    它是点事件。"""
+    case = trial_case
+    case.batch("B2")
+    point = case.operation("B2", seq=1, setup_hours=0, unit_hours=0)
+    case.conn.commit()
+    version = _adopted_candidate(case, "current-point-v1", "B1", "B2", start_date="2026-09-09")
+    report = _created_report(case.command("create", case.task(version, point), case.values(
+        3, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=1,
+        actual_machine_ref=case.ref("machine", "M2"), actual_operator_ref=case.ref("operator", "O2"))))
+    accepted = case.accept(key="current-point-candidate-run", settings=case.settings("B1", "B2"))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert run["state"] == "complete", run
+    corrected = case.command("correct", report["report_ref"], {
+        "original_revision_ref": report["revision_ref"], "actual_start": "2026-09-09T10:00:00",
+        "effective_processing_hours": 0, "reason": "零工时工序按完工时刻登记"})
+    assert corrected["result"] == "committed", corrected
+
+    draft = create(case, {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}, key="current-point-draft")
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "Current point", "current-point-save")
+    for data in (reread, saved):
+        task = _task_of(data, "B2", 1)
+        assert {key: task[key] for key in _POINT_KEYS} == {"event_kind": "point", "duration_seconds": 0,
+                                                           "occupies_resources": False}, task
+        assert task["start"] == task["end"] == "2026-09-09T10:00:00"
+        assert (task["original"]["start"], task["original"]["end"]) == ("2026-09-09T09:00:00", "2026-09-09T10:00:00")
+        assert not set(_POINT_KEYS) & set(task["original"])
+        assert task["duration_reason"] is None
+        assert (task["hours"]["total_hours"], task["hours"]["quantity"]) == (0, 3)
+        assert _task_codes(data, task) == set(), data["validation"]
+    checked = adoption_service(case.conn).preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"], checked["validation"]
+    adopted = adoption_service(case.conn).adopt(saved["scenario_ref"], checked["write_context"]["write_token"],
+                                                "current-point-adopt", INTENT)
+    assert adopted["result"] == "committed", adopted
+    assert tuple(case.conn.execute("SELECT start_time,end_time,is_point_event FROM Schedule WHERE version=? AND op_id=?",
+                                   (adopted["data"]["official_plan"]["version"], point)).fetchone()) == (
+        "2026-09-09T10:00:00", "2026-09-09T10:00:00", 1)
+
+
+@pytest.mark.parametrize("revision", ["corrected_to_an_hour", "voided"])
+def test_zero_duration_completed_anchor_no_longer_standing_is_no_current_point(trial_case, revision):
+    """真零工时工序建稿时按零时长完工固定；之后这条报工补正为 09:00–10:00（1 小时），或被撤销。当前任务不再是点：旧稿重读、
+    保存返回与方案重开都撤下当前点事件三键，原安排仍是原点，执行锚与它的失效原因照常保留。"""
+    case = trial_case
+    draft, zero = _zero_anchor_case(case, "zero-anchor-withdrawn-" + revision)
+    if revision == "voided":
+        _void(case, zero, "撤销零时长完工报工")
+    else:
+        corrected = case.command("correct", zero["report_ref"], {
+            "original_revision_ref": zero["revision_ref"], "actual_start": "2026-09-09T09:00:00",
+            "effective_processing_hours": 1, "reason": "零时长报工补正为实际加工时段"})
+        assert corrected["result"] == "committed", corrected
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "Withdrawn point " + revision, "zero-anchor-withdrawn-save-" + revision)
+    for data in (reread, saved):
+        _assert_point_anchor_withdrawn(data)
+
+
+@pytest.mark.parametrize(
+    ("mode", "machine_key", "operator_key", "expected_kind", "expected_key"),
+    [
+        ("machine_only", "M3", None, "machine", "M3"),
+        ("operator_only", None, "O3", "operator", "O3"),
+        ("both_missing", None, None, None, None),
+    ],
+)
+def test_one_sided_resource_report_retains_known_occupancy_and_skips_double_missing(
+    trial_case, mode, machine_key, operator_key, expected_kind, expected_key
+):
+    """经公开报工入口登记 06:00–07:00 单边资源（仅 M3 或仅 O3）时，草稿 GET、保存回执与方案重开均保真计入该侧 1.0h
+    实际占用并将 time_scope.start 扩至 06:00；双缺 (None, None) 保留原报工告警与保护，但不生成空身份资源行、不扩容量窗。"""
+    case = trial_case
+    case.plan(1, [case.op_id], start="2026-09-09T08:00:00", end="2026-09-09T11:00:00")
+    outcome = case.command(
+        "create",
+        case.task(1, case.op_id),
+        case.values(
+            1,
+            actual_start="2026-09-09T06:00:00",
+            actual_end="2026-09-09T07:00:00",
+            effective_processing_hours=1,
+            actual_machine_ref=None if machine_key is None else case.ref("machine", machine_key),
+            actual_operator_ref=None if operator_key is None else case.ref("operator", operator_key),
+        ),
+    )
+    assert outcome["result"] == "committed", outcome
+
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="one-sided-draft-" + mode)
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "One sided " + mode, "one-sided-save-" + mode)
+    for data in (reread, saved):
+        assert all(row["resource_ref"] is not None for row in data["capacity"]["resources"])
+        common = data["capacity"]["resource_common"]
+        if expected_kind is not None:
+            missing_kind = "operator" if expected_kind == "machine" else "machine"
+            assert data["capacity"]["state"] == "partial"
+            assert common[expected_kind]["state"] == "complete"
+            assert common[missing_kind]["state"] == "partial"
+            assert "resource_identity_unknown" in {item["code"] for item in common[missing_kind]["issues"]}
+            assert data["time_scope"]["start"] == "2026-09-09T06:00:00"
+            row = _resource_row(data, case, expected_kind, expected_key)
+            assert (row["arranged_hours"], row["occupied_hours"], row["overlap_hours"]) == pytest.approx((1.0, 1.0, 0.0))
+            assert row["segments"] == [
+                {"start": "2026-09-09T06:00:00", "end": "2026-09-09T07:00:00", "concurrent_operations": 1}
+            ]
+        else:
+            assert data["capacity"]["state"] == "available"
+            assert common["machine"]["state"] == "complete"
+            assert common["operator"]["state"] == "complete"
+            assert data["time_scope"]["start"] == "2026-09-09T08:00:00"
+            refs = {(row["resource_type"], row["resource_ref"]) for row in data["capacity"]["resources"]}
+            assert refs == {("machine", case.ref("machine", "M1")), ("operator", case.ref("operator", "O1"))}
+
+
+def test_trial_capacity_state_available_for_full_known_and_external_only(trial_case):
+    """全已知完整班表（两侧 complete）与纯外协（两侧 not_applicable）时，试调顶层 capacity.state 均为 available。"""
+    case = trial_case
+    case.plan(1, [case.op_id], start="2026-09-09T08:00:00", end="2026-09-09T11:00:00")
+    outcome = case.command(
+        "create",
+        case.task(1, case.op_id),
+        case.values(
+            1,
+            actual_start="2026-09-09T06:00:00",
+            actual_end="2026-09-09T07:00:00",
+            effective_processing_hours=1,
+            actual_machine_ref=case.ref("machine", "M3"),
+            actual_operator_ref=case.ref("operator", "O3"),
+        ),
+    )
+    assert outcome["result"] == "committed", outcome
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="full-known-cap-draft")
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "Full known cap", "full-known-cap-save")
+    for data in (reread, saved):
+        assert data["capacity"]["state"] == "available"
+        assert data["capacity"]["resource_common"]["machine"]["state"] == "complete"
+        assert data["capacity"]["resource_common"]["operator"]["state"] == "complete"
+
+    # 先把 v1 里已报 1/3 的 B1 经合法报工结案，再发布纯外协批次 v2，验证纯外协两侧 not_applicable 时顶层仍为 available。
+    close_out = case.command(
+        "create",
+        case.task(1, case.op_id),
+        case.values(
+            2,
+            actual_start="2026-09-09T07:00:00",
+            actual_end="2026-09-09T09:00:00",
+            effective_processing_hours=2,
+            actual_machine_ref=case.ref("machine", "M3"),
+            actual_operator_ref=case.ref("operator", "O3"),
+        ),
+    )
+    assert close_out["result"] == "committed", close_out
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
+    case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
+    case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('PEXT','External only')")
+    insert_row(case.conn, "ExternalGroups", dict(group_id="EG", part_no="PEXT", start_seq=1, end_seq=1,
+               merge_mode="separate", total_days=None, supplier_id="S1"))
+    insert_row(case.conn, "PartOperations", dict(part_no="PEXT", seq=1, op_type_id="EXT", op_type_name="Heat treatment",
+               source="external", supplier_id="S1", ext_group_id="EG", ext_days=2, setup_hours=None, unit_hours=None,
+               status="active"))
+    case.batch("BEXT", part_no="PEXT")
+    ext_op = case.operation(batch="BEXT", seq=1, op_type_id="EXT", op_type_name="Heat treatment", source="external",
+                            supplier_id="S1", machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=2)
+    publish_official_plan(case.conn, 2, [
+        {"op_id": ext_op, "machine_id": None, "operator_id": None,
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-11T08:00:00"},
+    ])
+    case.conn.commit()
+    ext_draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="ext-only-cap-draft")
+    ext_reread = read_draft(case.conn, ext_draft["draft_ref"])
+    ext_saved = _save(case, ext_reread, "External only cap", "ext-only-cap-save")
+    for data in (ext_reread, ext_saved):
+        assert data["capacity"]["state"] == "available"
+        assert data["capacity"]["resource_common"]["machine"]["state"] == "not_applicable"
+        assert data["capacity"]["resource_common"]["operator"]["state"] == "not_applicable"
+
+
+def test_morning_actuals_do_not_hide_afternoon_planned_overlap_between_summary_and_details(trial_case):
+    """两道工序建稿后各在早班（06:00–07:00）报齐完工、没有完工锚，仍是普通预约：下午预约 08:00–11:00 与 09:00–12:00
+    在同一资源重叠 2.0h，资源容量汇总冲突工时（自然窗与班内窗）与 sweep_conflict_spans 冲突明细均为 2.0h，早班实绩
+    彼此重叠不计冲突。"""
+    from core.services.workbench.facts.resource_calendar import ResourceCalendar
+    from core.services.workbench.facts.resource_projection import ResourceTaskIndex, calendar_period_bounds
+
+    case = trial_case
+    case.batch("B2")
+    op2 = case.operation("B2", unit_hours=1.0)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": op2, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T14:00:00"},
+    ])
+    case.conn.commit()
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="morning-actual-afternoon-overlap-draft")
+    b2_index = next(index for index, task in enumerate(draft["tasks"]) if task["batch_id"] == "B2")
+    draft = changed(
+        case,
+        draft,
+        task=b2_index,
+        start="2026-09-09T09:00:00",
+        machine="M1",
+        operator="O1",
+        key="morning-actual-afternoon-overlap-change",
+    )
+    for target_op in (case.op_id, op2):
+        res = case.command(
+            "create",
+            case.task(1, target_op),
+            case.values(
+                3,
+                actual_start="2026-09-09T06:00:00",
+                actual_end="2026-09-09T07:00:00",
+                effective_processing_hours=1,
+            ),
+        )
+        assert res["result"] == "committed", res
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "Morning actual afternoon overlap", "morning-actual-afternoon-overlap-save")
+    for data in (reread, saved):
+        for kind, key in (("machine", "M1"), ("operator", "O1")):
+            row = _resource_row(data, case, kind, key)
+            assert row["overlap_hours"] == pytest.approx(2.0)
+            assert row["window_metrics"]["overlap_hours"] == pytest.approx(2.0)
+            assert row["window_metrics"]["overlap_span_hours"] == pytest.approx(2.0)
+            assert row["window_metrics"]["span_overlap_hours"] == pytest.approx(2.0)
+            assert row["window_metrics"]["conflict"] is True
+
+    # 同源核验 ResourceTaskIndex 汇总与 period_details（sweep_conflict_spans）在班内与自然窗逐段一致：
+    # 早班 06:00–07:00 两道实绩并行免报，08:00–09:00 同工序实绩与自身预约去重免报，09:00–11:00 跨工序预约重叠精确 2.0h。
+    machine = {"ref": "M1-ref", "kind": "machine"}
+    operator = {"ref": "O1-ref", "kind": "operator"}
+    rows = [
+        {"row_ref": "r1", "segment_index": 0, "operation_ref": "op1", "batch_ref": "b1", "batch_label": "B1",
+         "process_label": "P1", "start": "2026-09-09T06:00:00", "end": "2026-09-09T07:00:00", "source": "internal",
+         "retention_reason": "none", "machine": machine, "operator": operator},
+        {"row_ref": "r1", "segment_index": 1, "operation_ref": "op1", "batch_ref": "b1", "batch_label": "B1",
+         "process_label": "P1", "start": "2026-09-09T08:00:00", "end": "2026-09-09T09:00:00", "source": "internal",
+         "retention_reason": "none", "machine": machine, "operator": operator},
+        {"row_ref": "r1", "segment_index": None, "operation_ref": "op1", "batch_ref": "b1", "batch_label": "B1",
+         "process_label": "P1", "start": "2026-09-09T08:00:00", "end": "2026-09-09T11:00:00", "source": "internal",
+         "retention_reason": "none", "machine": machine, "operator": operator},
+        {"row_ref": "r2", "segment_index": 0, "operation_ref": "op2", "batch_ref": "b2", "batch_label": "B2",
+         "process_label": "P1", "start": "2026-09-09T06:00:00", "end": "2026-09-09T07:00:00", "source": "internal",
+         "retention_reason": "none", "machine": machine, "operator": operator},
+        {"row_ref": "r2", "segment_index": None, "operation_ref": "op2", "batch_ref": "b2", "batch_label": "B2",
+         "process_label": "P1", "start": "2026-09-09T09:00:00", "end": "2026-09-09T12:00:00", "source": "internal",
+         "retention_reason": "none", "machine": machine, "operator": operator},
+    ]
+    intervals = {
+        (row["row_ref"], row["segment_index"]): (
+            datetime.fromisoformat(row["start"]),
+            datetime.fromisoformat(row["end"]),
+        )
+        for row in rows
+    }
+    actual_refs = frozenset({("r1", 0), ("r1", 1), ("r2", 0)})
+    day_start, day_end = datetime(2026, 9, 9, 0, 0), datetime(2026, 9, 10, 0, 0)
+    cal = ResourceCalendar([
+        {
+            "date": "2026-09-09",
+            "start": day_start,
+            "end": day_end,
+            "state": "available",
+            "windows": [{
+                "start": datetime(2026, 9, 9, 8, 0),
+                "end": datetime(2026, 9, 9, 17, 0),
+                "policy_date": "2026-09-09",
+                "allow_normal": True,
+                "allow_urgent": True,
+            }],
+            "issues": [],
+        }
+    ])
+    index = ResourceTaskIndex(
+        rows,
+        day_start,
+        day_end,
+        task_intervals=intervals,
+        actual_occupancy_refs=actual_refs,
+    )
+    wm = index.window(machine, cal)
+    assert wm["overlap_hours"] == pytest.approx(2.0)
+    assert wm["overlap_span_hours"] == pytest.approx(2.0)
+    assert wm["span_overlap_hours"] == pytest.approx(2.0)
+    assert wm["conflict"] is True
+    day_bound, = calendar_period_bounds(cal, day_start, day_end, "day", start=None, end=None)
+    detail, _spans = index.period_details(machine, cal, day_bound)
+    expected_conflict = [{
+        "start": "2026-09-09T09:00:00",
+        "end": "2026-09-09T11:00:00",
+        "operation_refs": ["op1", "op2"],
+        "row_refs": ["r1", "r2"],
+    }]
+    assert detail["conflicts"] == expected_conflict
+    assert detail["reservation_overlaps"] == expected_conflict

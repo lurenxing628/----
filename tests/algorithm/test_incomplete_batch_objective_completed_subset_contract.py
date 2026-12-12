@@ -181,7 +181,7 @@ def test_prepared_evaluation_keeps_completion_dynamic_and_prepares_static_facts_
             patch.object(evaluation_completion, "_failure_batches", wraps=evaluation_completion._failure_batches) as failure_batches:
         prepared = prepare_evaluation_context(batches=batches, expected_operations=operations, seed_results=[seed])
         metrics = [compute_metrics(results, prepared=prepared, seed_occupancies_by_op_id=seed_occupancies,
-                                   outside_occupancies=(), failure_details=details)
+                                   historical_occupancies=(), failure_details=details)
                    for results, details in scenarios]
         assert [(item, item.public_dict()) for item in metrics] == expected_metrics
         assert (expected_keys.call_count, due_states.call_count, due_limits.call_count) == (1, 3, 3)

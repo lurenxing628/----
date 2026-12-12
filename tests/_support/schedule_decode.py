@@ -8,26 +8,29 @@ from __future__ import annotations
 
 from dataclasses import fields
 from datetime import date
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, cast
 
 from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import DISABLED_RESOURCE_POOL, ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
-from core.algorithm_runtime.operation_effort import internal_required_hours
+from core.algorithm_runtime.operation_effort import internal_operation_effort
 from core.algorithms.evaluation import ScheduleMetrics, compute_metrics
 from core.algorithms.evaluation_completion import prepare_evaluation_context
 from core.algorithms.greedy.dispatch.sgs_graph import graph_priority_key_map
 from core.models.batch import Batch
+from core.models.objective import target_objectives_for
 from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.models.schedule_config_runtime_snapshot import ScheduleConfigSnapshot, snapshot_from_values
+from core.models.target_quantity import target_quantity
 from core.services.scheduler.run.optimizer.config import resolve_optimizer_config, strategy_weights
 from core.services.scheduler.run.optimizer.shared_budget import SharedSearchBudget
 from core.services.scheduler.run.optimizer.shared_decode import (
+    DecodeAccounting,
     DecodedEvaluation,
     SharedDecodeSession,
     decode_and_metrics,
 )
-from core.services.scheduler.run.schedule_shared_search import open_shared_search
+from core.services.scheduler.run.schedule_shared_search import SharedProcessLedger, open_shared_search
 
 # The scheduling window end a test without one decodes with: well past any test scenario.
 NO_END_DATE = date(2099, 12, 31)
@@ -53,16 +56,44 @@ def unbounded_search_budget() -> SharedSearchBudget:
                               target_objectives=("min_overdue",), configured_seconds=float("inf"))
 
 
+def shared_process_ledger(
+    objective_name: str = "min_overdue",
+    *,
+    clock: Callable[[], float] = _clock,
+    started_at: float = 0.0,
+    deadline: float = float("inf"),
+    configured_seconds: Optional[float] = None,
+) -> SharedProcessLedger:
+    seconds = deadline - started_at if configured_seconds is None else configured_seconds
+    return SharedProcessLedger(
+        budget=SharedSearchBudget(
+            clock=clock,
+            started_at=started_at,
+            deadline=deadline,
+            target_objectives=target_objectives_for(objective_name),
+            configured_seconds=seconds,
+        ),
+        accounting=DecodeAccounting(),
+    )
+
+
 def required_hours_by_op_id(operations: Sequence[OpForScheduleAlgo], batches: Mapping[str, Batch]) -> Dict[int, float]:
-    """The run input's standard hours of the internal operations, by the production formula
-    (``internal_required_hours``, the hours ``prepare_solver_input`` takes from ``internal_operation_effort``)."""
-    return {op.id: internal_required_hours(op, batches[op.batch_id]) for op in operations if op.source == "internal"}
+    """The run input's standard hours of the internal operations, via ``internal_operation_effort``."""
+    result: Dict[int, float] = {}
+    for op in operations:
+        if op.source != "internal":
+            continue
+        batch = batches[op.batch_id]
+        _, qty = target_quantity(op.piece_id, batch.quantity)
+        effort = internal_operation_effort(op, batch, remaining_quantity=None, slot_quantity=cast(int, qty))
+        result[op.id] = float(cast(float, effort.required_standard_hours))
+    return result
 
 
 def prepared_metrics(results: List[ScheduleResult], batches: Dict[str, Batch], *,
                      expected_operations: Iterable[OpForScheduleAlgo], failure_details: Iterable[Dict[str, Any]],
                      seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
-                     outside_occupancies: Tuple[ResourceOccupancy, ...] = (),
+                     historical_occupancies: Tuple[ResourceOccupancy, ...] = (),
                      seed_results: Iterable[ScheduleResult] = ()) -> ScheduleMetrics:
     """The metrics a run with these inputs gives ``results``: its evaluation facts are prepared from the inputs
     (``prepare_evaluation_context``), as the shared search prepares them once per run."""
@@ -70,7 +101,7 @@ def prepared_metrics(results: List[ScheduleResult], batches: Dict[str, Batch], *
                                           seed_results=seed_results)
     return compute_metrics(results, prepared=prepared, failure_details=failure_details,
                            seed_occupancies_by_op_id=seed_occupancies_by_op_id,
-                           outside_occupancies=outside_occupancies)
+                           historical_occupancies=historical_occupancies)
 
 
 def production_decode(scheduler: Any, **kwargs: Any) -> DecodedEvaluation:
@@ -94,11 +125,11 @@ def production_decode_in_session(scheduler: Any, *, operations: Any, batches: An
     session = open_shared_search(
         objective_name=objective_name, scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=list(seed_results),
-        outside_occupancies=(),
+        historical_occupancies=(),
         downtime_map={} if machine_downtimes is None else machine_downtimes, resource_pool=resource_pool,
         graph_ready_context=graph_ready_context, start_dt=start_dt, end_date=end_date,
-        readiness_gate_enabled=readiness_gate_enabled, clock=_clock, started_at=0.0, deadline=float("inf"),
-        configured_seconds=float("inf"),
+        readiness_gate_enabled=readiness_gate_enabled,
+        ledger=shared_process_ledger(objective_name),
     ).decode_session
     if graph_ready_context is not None:
         decode_kwargs.setdefault("graph_enabled", True)
@@ -134,4 +165,4 @@ def decode_in_session(session: SharedDecodeSession, *, objective_name: str = "mi
 
 
 __all__ = ["NO_END_DATE", "config_snapshot", "decode_in_session", "prepared_metrics",
-           "production_decode", "production_decode_in_session", "required_hours_by_op_id"]
+           "production_decode", "production_decode_in_session", "required_hours_by_op_id", "shared_process_ledger"]

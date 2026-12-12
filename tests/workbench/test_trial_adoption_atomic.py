@@ -123,15 +123,27 @@ def test_adoption_history_entry_digests_the_checked_scenario_with_one_archive_re
     token = preview(case, saved)
     reads = []
     with monkeypatch.context() as patch:
-        for name in ("scenario_scalar_header", "scenario_archives", "iter_scenario_rows"):
+        for name in (
+            "scenario_scalar_header",
+            "scenario_snapshot_archive",
+            "scenario_resources_json",
+            "scenario_archives",
+            "scenario_header_without_resources",
+            "iter_scenario_rows",
+        ):
             def counted(repo, ref, _read=getattr(WorkbenchTrialRepository, name), _name=name):
                 reads.append(_name)
                 return _read(repo, ref)
             patch.setattr(WorkbenchTrialRepository, name, counted)
         adopted = service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT)
     assert adopted["ok"] and not adopted["replayed"], adopted
-    # 核对与写历史条目在同一个写事务里：方案标量头、正文归档与各行各只读一次，条目直接用核对读出的方案。
-    assert sorted(reads) == ["iter_scenario_rows", "scenario_archives", "scenario_scalar_header"]
+    # 核对与写历史条目在同一个写事务里：方案标量头、快照正文、各行与门禁通过后的资源正文各只读一次，条目直接用核对读出的方案。
+    assert reads == [
+        "scenario_scalar_header",
+        "scenario_snapshot_archive",
+        "iter_scenario_rows",
+        "scenario_resources_json",
+    ]
     entry = case.conn.execute(
         "SELECT entry_ref, objective_json, static_condition_digest, default_7d_calendar_digest"
         " FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,),
@@ -153,7 +165,7 @@ def test_adoption_history_entry_digests_the_checked_scenario_with_one_archive_re
 
 
 def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(trial_case):
-    from tests.workbench.trial_support import change, create
+    from tests.workbench.trial_support import changed, create
     from tests.workbench.trial_support import service as trial_service
 
     case = trial_case
@@ -171,10 +183,12 @@ def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(t
         case, {"base": {"plan_ref": case.plan_ref(1)}}, changed=False, suffix="frozen-02"
     )
     violated_preview = service(case.conn).preview(frozen_invalid["scenario_ref"])
+    assert violated_preview["validation"]["status"] == "blocked"
     assert violated_preview["validation"]["can_adopt"] is False
     blocked_codes = {row["code"] for row in violated_preview["write_context"]["blocked_reasons"]}
     assert blocked_codes == {"operator_missing"}
-    assert all("不重排时段" in row["message"] for row in violated_preview["validation"]["issues"])
+    issues = violated_preview["validation"]["issues"]
+    assert len(issues) > 0 and all(row["severity"] == "blocker" for row in issues)
 
     with pytest.raises(WorkbenchCommandRejected) as bad_token:
         service(case.conn).adopt(
@@ -196,10 +210,10 @@ def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(t
     case.conn.commit()
     mixed_draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="cq-trial-create-mixed-01")
     b2_index = next(idx for idx, row in enumerate(mixed_draft["tasks"]) if row["batch_id"] == "B2")
-    mixed_changed = change(
+    mixed_changed = changed(
         case, mixed_draft, start="2026-09-15T13:00:00", machine="M3", operator="O3",
         task=b2_index, key="cq-trial-change-mixed-01",
-    )["data"]
+    )
     mixed_saved = trial_service(case.conn).save(
         mixed_changed["draft_ref"], {"name": "Mixed frozen and live"},
         mixed_changed["write_context"]["write_token"], "cq-trial-save-mixed-01",
@@ -212,6 +226,34 @@ def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(t
             mixed_saved["scenario_ref"], live_token, "trial-adopt-frozen-violation-01", INTENT
         )
     assert rejected.value.code == "scenario_constraint_unproven"
+
+
+def test_adopted_trial_records_hold_window_retention_by_the_candidate_rule(trial_case):
+    """采用复核按来源排产不重排时段原样保留的安排写进正式计划时，与候选采用同一条规则记为时段保留；挪过的安排没有保留原因。"""
+    from tests.workbench.trial_support import changed, create
+    from tests.workbench.trial_support import service as trial_service
+
+    case = trial_case
+    case.config(freeze_window_enabled="yes", freeze_window_days=3)
+    case.batch("B2", due_date="2026-09-25")
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": b2_op, "machine_id": "M2", "operator_id": "O2",
+         "start_time": "2026-09-15T08:00:00", "end_time": "2026-09-15T11:00:00"},
+    ])
+    case.conn.commit()
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="cq-trial-create-held-01")
+    b2_index = next(idx for idx, row in enumerate(draft["tasks"]) if row["batch_id"] == "B2")
+    moved = changed(case, draft, start="2026-09-15T13:00:00", machine="M3", operator="O3", task=b2_index,
+                    key="cq-trial-change-held-01")
+    saved = trial_service(case.conn).save(moved["draft_ref"], {"name": "Held B1, moved B2"},
+                                          moved["write_context"]["write_token"], "cq-trial-save-held-01")["data"]
+    adopted = service(case.conn).adopt(saved["scenario_ref"], preview(case, saved), KEY, INTENT)
+    version = adopted["data"]["official_plan"]["version"]
+    assert dict(case.conn.execute("SELECT op_id,retention_reason FROM Schedule WHERE version=?", (version,))) == {
+        case.op_id: "hold_window", b2_op: "none"}
 
 
 def test_adoption_records_a_new_slot_type_name_as_the_scenario_saved_it(trial_case):
@@ -258,7 +300,7 @@ def test_adoption_preview_omits_scope_complete_and_in_lock_expiry_skips_heavy_va
 
 
 def test_trial_adoption_bm5_token_order_and_aod3_single_in_lock_token_resolve(trial_case, monkeypatch):
-    """BM-5 + AOD-3：未开通时坏票先返 stale_write、合法票返 503；锁内 confirm_live + confirm_snapshot 仅解析一次令牌。"""
+    """BM-5 + AOD-3：未开通时坏票先返 stale_write、合法票返 409；锁内 confirm_live + confirm_snapshot 仅解析一次令牌。"""
     from web.routes.workbench import write_context
 
     case = trial_case

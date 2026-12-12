@@ -456,16 +456,43 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
     }
 
 
-def test_run_side_resources_enforces_view_check_and_immutability_triggers(tmp_path: Path) -> None:
+def test_schedule_rows_reference_the_version_batch_head(tmp_path: Path) -> None:
+    """排程行按 ``(version, batch_id)`` 引用这一版的版本批次头：版本里没有这一批的批次头，就写不进这一批的排程行。"""
+    from core.shared.refs import new_ref
+    from tests.workbench.plan_catalog_support import (
+        END,
+        START,
+        ensure_history_head,
+        insert_schedule_row,
+        seed_operation,
+    )
+
+    conn = get_connection(str(build_fresh_database(tmp_path)))
+    try:
+        insert_schedule_row(conn, 1, seed_operation(conn), START, END)
+        ensure_history_head(conn, 2)
+        columns = ", ".join(
+            row[1] for row in conn.execute("PRAGMA table_info(Schedule)") if row[1] not in ("id", "version", "task_ref")
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            conn.execute(
+                f"INSERT INTO Schedule(version, task_ref, {columns}) SELECT 2, ?, {columns} FROM Schedule WHERE version = 1",
+                (new_ref(),),
+            )
+    finally:
+        conn.close()
+
+
+def test_run_catalog_machines_are_permanent(tmp_path: Path) -> None:
     db_path = build_fresh_database(tmp_path)
     conn = get_connection(str(db_path))
     run_ref = "b" * 48
-    request_key = "req-side-resources-0001"
+    request_key = "req-catalog-machines-0001"
     try:
         conn.execute(
             """INSERT INTO WorkbenchCommandReceipts(
                 request_key, receipt_ref, action, context_ref, outcome_json, input_json, committed_at_utc
-            ) VALUES (?, ?, 'scheduling.run', 'in-side-res', '{"result":"committed"}', '{}', '2026-10-18T08:00:00Z')""",
+            ) VALUES (?, ?, 'scheduling.run', 'in-catalog-machines', '{"result":"committed"}', '{}', '2026-10-18T08:00:00Z')""",
             (request_key, "c" * 32),
         )
         conn.execute(
@@ -473,48 +500,14 @@ def test_run_side_resources_enforces_view_check_and_immutability_triggers(tmp_pa
                 run_ref, request_key, input_ref, normalized_input_json,
                 revisions_json, conditions_archive_json, execution_json, dispositions_json,
                 accepted_at, state
-            ) VALUES (?, ?, 'in-side-res', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00', 'queued')""",
+            ) VALUES (?, ?, 'in-catalog-machines', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00', 'queued')""",
             (run_ref, request_key),
-        )
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO WorkbenchRunSideResources("
-                "run_ref, side_key, resource_view, window_rows_json, day_filter_summaries_json, drill_bounds_json"
-                ") VALUES (?, 'official', 'invalid_view', '{}', '{}', '{}')",
-                (run_ref,),
-            )
-        conn.execute(
-            "INSERT INTO WorkbenchRunSideResources("
-            "run_ref, side_key, resource_view, window_rows_json, day_filter_summaries_json, drill_bounds_json"
-            ") VALUES (?, 'official', 'selected_batches', '{}', '{}', '{}')",
-            (run_ref,),
-        )
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO WorkbenchRunSideResourceDays("
-                "run_ref, side_key, resource_view, resource_ref, group_key, period_json"
-                ") VALUES (?, 'official', 'invalid_view', ?, 'day:2026-10-18T00:00:00/2026-10-19T00:00:00', '{}')",
-                (run_ref, "d" * 48),
-            )
-        conn.execute(
-            "INSERT INTO WorkbenchRunSideResourceDays("
-            "run_ref, side_key, resource_view, resource_ref, group_key, period_json"
-            ") VALUES (?, 'official', 'selected_batches', ?, 'day:2026-10-18T00:00:00/2026-10-19T00:00:00', '{}')",
-            (run_ref, "d" * 48),
         )
         conn.execute(
             "INSERT INTO WorkbenchRunCatalogMachines(run_ref, machine_ref, label) VALUES (?, ?, 'M1')",
             (run_ref, "e" * 48),
         )
         conn.commit()
-        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
-            conn.execute("UPDATE WorkbenchRunSideResources SET window_rows_json='{\"x\":1}' WHERE run_ref=?", (run_ref,))
-        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
-            conn.execute("DELETE FROM WorkbenchRunSideResources WHERE run_ref=?", (run_ref,))
-        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
-            conn.execute("UPDATE WorkbenchRunSideResourceDays SET period_json='{\"x\":1}' WHERE run_ref=?", (run_ref,))
-        with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
-            conn.execute("DELETE FROM WorkbenchRunSideResourceDays WHERE run_ref=?", (run_ref,))
         with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
             conn.execute("UPDATE WorkbenchRunCatalogMachines SET label='M2' WHERE run_ref=?", (run_ref,))
         with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):

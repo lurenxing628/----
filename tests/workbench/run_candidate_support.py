@@ -40,7 +40,7 @@ def candidate_case(tmp_path):
     conn = connect(path)
     assert conn.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
     assert schema_contract_issues(SchemaStructure(conn)) == []
-    # Historical locked plans in this fixture were made for an explicit 08:00-16:00 shift.
+    # Historical retained plans in this fixture were made for an explicit 08:00-16:00 shift.
     conn.execute("INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
                  ('[{"start":"08:00","end":"16:00","day_offset":0}]',))
     conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")
@@ -190,10 +190,10 @@ def stored_candidate_artifact(conn, ref):
             "operator_id": row["operator_id"],
             "start_us": row["start_us"],
             "end_us": row["end_us"],
-            "locked": bool(row["locked"]),
+            "retention_reason": row["retention_reason"],
         }
         for row in conn.execute(
-            "SELECT op_id,source,machine_id,operator_id,start_us,end_us,locked "
+            "SELECT op_id,source,machine_id,operator_id,start_us,end_us,retention_reason "
             "FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal",
             (ref,),
         )

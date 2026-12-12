@@ -6,7 +6,8 @@ import pytest
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_calibration import CalibrationQuery
-from core.services.scheduler.template_lineage import TemplateLineageWriter
+from core.services.process.workflow_settlement import settle_part_workflows
+from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.scheduler.template_lineage_query import lineage_problems
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.scope import BatchFactScope
@@ -43,11 +44,12 @@ def ledger_fixture(tmp_path):
 @pytest.fixture(name="lineage_case")
 def lineage_case(ledger_case):
     case = ledger_case
-    case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('P1',1,'T1','Turning','internal',0,1)"
-    )
-    case.conn.commit()
+    with TransactionManager(case.conn).transaction(begin_immediate=True):
+        case.conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "VALUES ('P1',1,'T1','Turning','internal',0,1)"
+        )
+        settle_part_workflows(case.conn, ["P1"], now=NOW)
     case.lineage_repo = WorkbenchTemplateLineageRepository(case.conn)
     case.template_id = case.conn.execute("SELECT id FROM PartOperations WHERE part_no='P1'").fetchone()[0]
     return case
@@ -75,7 +77,7 @@ def create(case, code="COPY-001", *, quantity=10):
         facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["part_no"] == "P1" and row["status"] == "active"]
         groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P1"}
-        writer.copy_prepared_templates(code, writer.prepare_templates(rows, facts=facts, groups=groups))
+        writer.copy_prepared_templates([TemplateCopyTarget(code, writer.prepare_templates(rows, facts=facts, groups=groups))])
     return case.conn.execute("SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq", (code,)).fetchone()[0]
 
 

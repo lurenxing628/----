@@ -29,6 +29,19 @@ assert.equal(trials.length,1); assert.equal(trials[0].label,'调整此工序');
 assert.deepEqual(trials[0].taskOrigin,{plan_ref:data.plan.plan_ref,operation_ref:task.operation_ref,task_ref:task.task_ref});
 assert.strictEqual(JSON.stringify(data),before);
 assert.strictEqual(view.queries.length,0);
+// 工序详情的滚动位置：从未选中到第一次选中（F5、前进后退、页内返回恢复的焦点）不清零，交给壳层恢复；页内从一道工序换到另一道时回到顶部。
+{
+  const detailPrepared=h.prepare(PlanGanttModel,data), detailGraph=GanttGraph.create(data.gantt_graph), other=data.tasks[1];
+  const detailProps=value=>({data,prepared:detailPrepared,graph:detailGraph,selected:value,onSelect:()=>{},renderTrial:()=>null,scope:{},query:'',disabled:false});
+  const inspectorHost=h.mount(PlanDetailsUI.TaskDetail,detailProps(null)); await inspectorHost.settle();
+  const aside=()=>h.walk(inspectorHost.tree).find(node=>node.type==='aside'&&node.props['data-wb-scroll-key']==='plan-inspector').dom;
+  aside().scrollTop=180;
+  inspectorHost.render(detailProps({task,before:false})); await inspectorHost.settle();
+  assert.equal(aside().scrollTop,180,'The first selection keeps the inspector scroll the shell restored');
+  inspectorHost.render(detailProps({task:other,before:false})); await inspectorHost.settle();
+  assert.equal(aside().scrollTop,0,'Switching to another operation starts its detail at the top');
+  inspectorHost.unmount();
+}
 const routeData=h.processFixture();
 routeData.tasks[0].piece_id=null; routeData.gantt_graph.nodes[0].piece_id=null;
 const sibling={...routeData.gantt_graph.nodes[1],task_ref:h.reference(90),operation_ref:h.reference(91),piece_id:'piece-b',predecessor_operation_refs:[routeData.tasks[0].operation_ref]};
@@ -42,20 +55,20 @@ const candidateRunRef=h.reference(302), candidateEffort={source:'internal',quant
   standard:{basis:'archived_operation_standard',setup_standard_hours:0.25,unit_standard_hours:0.75,target_quantity:1,remaining_quantity:1,standard_total_hours:1,
     state:'complete',reason:null,evidence_source:{kind:'admission',run_ref:candidateRunRef}}};
 // 候选任务按后端真实形状（core/services/workbench/facts/candidate_tasks.py 的 _task_dto_base）：批次、设备、人员都带永久编号与归档名称。
-const selected=routeData.tasks[1], candidateTask={...selected,row_ref:selected.task_ref,batch_ref:h.reference(410),batch_label:selected.batch_id,part_label:'法兰盘',locked:false,
+const selected=routeData.tasks[1], candidateTask={...selected,row_ref:selected.task_ref,batch_ref:h.reference(410),batch_label:selected.batch_id,part_label:'法兰盘',retention_reason:'none',
   due_date:'2026-05-15',due_state:'specified',due_issue:null,
   machine:{ref:selected.machine_ref,label:'Machine 1'},operator:{ref:selected.operator_ref,label:'Operator 1'},
   occupied_machine_refs:[selected.machine_ref],occupied_operator_refs:[selected.operator_ref],occupied_segments:[],
   data_gaps:[],source:'internal',supplier:null,execution_at_generation:null,operation_effort:candidateEffort};
 // 原安排段按后端真实形状（core/services/workbench/facts/candidate_baseline.py 的 segment）：区间、资源、来源与实占，
-// 没有候选独有的字段（锁定、缺口列表、批次与执行快照等）。
+// 没有候选独有的字段（保留原因、缺口列表、批次与执行快照等）。
 const baselineSegment=(side,rowRef)=>({row_ref:rowRef,start:side.start,end:side.end,
   elapsed_hours:(PointGanttModel.instant(side.end)-PointGanttModel.instant(side.start))/3600000,
   machine:side.machine,operator:side.operator,source:side.source,supplier:side.supplier,effective_processing_hours:null,
   occupied_machine_refs:side.occupied_machine_refs,occupied_operator_refs:side.occupied_operator_refs,occupied_segments:side.occupied_segments});
 // 比较行按后端真实三层（core/models/workbench_run_baseline.py 的 RunBaselineComparison.to_dict）：外层是工序标签、状态、差异与缺口，不展开整条候选任务；
-// 候选一侧按 core/services/workbench/run/candidate_baseline.py 的 candidate_interval 投影：原安排段的字段之外带锁定标记与自己的缺口列表。
-const candidateSide=task=>({...baselineSegment(task,task.row_ref),locked:task.locked,data_gaps:task.data_gaps});
+// 候选一侧按 core/services/workbench/run/candidate_baseline.py 的 candidate_interval 投影：原安排段的字段之外带保留原因与自己的缺口列表。
+const candidateSide=task=>({...baselineSegment(task,task.row_ref),retention_reason:task.retention_reason,data_gaps:task.data_gaps});
 // 同一道工序两侧都在是可对照（matched）行：task 给外层工序标签，candidate、baseline 是两侧段的来源（这里两侧起止相同），changed 列出两侧占用不同的资源种类。
 const matchedRow=(task,candidate,baseline,changed=[])=>({operation_ref:task.operation_ref,row_ref:candidate.row_ref,batch_ref:task.batch_ref,batch_label:task.batch_label,
   part_label:task.part_label,piece_id:task.piece_id,sequence:task.sequence,process_label:task.process_label,execution_at_generation:task.execution_at_generation,
@@ -111,12 +124,14 @@ const generationFacts=h.walk(generation).filter(node=>node.type==='dd').map(node
 assert(generationFacts.includes('快速计算 · 优先级优先') && generationFacts.includes('10 秒'),'The saved computing mode and total budget read their admitted values');
 assert(generationFacts.some(text=>text.startsWith('保留开工和完工记录')),'The saved completed_policy reads the shared execution-record wording');
 assert(!h.walk(generation).some(node=>node.type==='dt'&&h.text(node)==='实际工时 / 成本'),'Candidate metrics must not invent an unavailable actual-hours/cost metric');
-const candidateLayout=value=>{const M=RunCandidateModel,B=RunBaselineModel,candidate=M.selectPrepared(M.groupPrepared(M.prepare(value),'machine'),'',null,null);
-  return B.layoutPrepared(B.selectPrepared(candidate,B.groupPrepared(B.prepare(null),'machine'),'',null,false));};
+const candidateLayout=value=>{const M=RunCandidateModel,B=RunBaselineModel,facts=M.prepare(value),candidate=M.selectPrepared(M.groupPrepared(facts,'machine',null),'',null);
+  return B.layoutPrepared(B.selectPrepared(candidate,B.groupPrepared(B.prepare(null),'machine',null,facts.range),'',null,false));};
 const formalData={tasks:[candidateTask],unplanned_operations:[],task_span:{start:candidateTask.start,end:candidateTask.end},time_scope:candidateScope,
   candidate:{candidate_ref:h.reference(405),label:'受理时正式计划 v1'},generation:{algorithm:null,baseline:{version:1}},
   reference:{kind:'admission_official',label:'受理时正式计划 v1'},gantt_graph:routeData.gantt_graph,delivery_risks:{items:[]},task_count:1};
-const formalGantt=h.render(RunCandidateGantt,{data:formalData,prepared:h.prepare(RunCandidateModel,formalData),query:'',selected:candidateTask,comparison:null,onQuery:()=>{},onSelect:()=>{},subject:'正式计划'});
+const emptyBaseline={enabled:false,result:null,retainedResult:null,error:null,busy:false,toggle(){},retry(){}};
+const emptyBaselineProps={canCompare:false,changedOps:new Set(),baseline:emptyBaseline,changedOnly:false,onChangedOnlyChange:()=>{},onBaselineSelect:()=>{},selectedSegment:null,baselineSelected:null,locateRequest:null,onConsumeLocate:()=>{},expanded:false,onToggleExpanded:()=>{}};
+const formalGantt=h.render(RunCandidateGantt,{data:formalData,prepared:h.prepare(RunCandidateModel,formalData),query:'',selected:candidateTask,...emptyBaselineProps,onQuery:()=>{},onSelect:()=>{},subject:'正式计划'});
 assert(h.text(formalGantt).includes('正式归档'));
 assert(!h.text(formalGantt).includes('算法排产结果'),'The official archive does not claim a newly computed algorithm result');
 const focusedTask={...candidateTask,machine:{ref:h.reference(501),label:'Focus Machine'},operator:{ref:h.reference(502),label:'Focus Operator'},
@@ -125,10 +140,22 @@ const focusedTask={...candidateTask,machine:{ref:h.reference(501),label:'Focus M
   occupied_machine_refs:[h.reference(504)],occupied_operator_refs:[h.reference(505)],occupied_segments:[]};
 const focusedData={...formalData,tasks:[focusedTask,otherResource],task_count:2}, sourceBefore=JSON.stringify(focusedData);
 for (const kind of ['machine','operator']) {
-  const focusedGantt=h.render(RunCandidateGantt,{data:focusedData,prepared:h.prepare(RunCandidateModel,focusedData),query:'',selected:null,comparison:null,onQuery:()=>{},onSelect:()=>{},resourceFocus:{kind,ref:focusedTask[kind].ref},subject:'正式计划'});
+  const focusedGantt=h.render(RunCandidateGantt,{data:focusedData,prepared:h.prepare(RunCandidateModel,focusedData),query:'',selected:null,...emptyBaselineProps,onQuery:()=>{},onSelect:()=>{},resourceFocus:{kind,ref:focusedTask[kind].ref},subject:'正式计划'});
   const lanes=h.walk(focusedGantt).filter(node=>node.type==='canvas'&&node.props['data-candidate-lane']);
   assert.equal(lanes.length,1,'A resource drill renders only the requested actual resource');
   assert.equal(lanes[0].props['data-item-count'],1); assert(lanes[0].props['aria-label'].includes(focusedTask[kind].label));
+}
+// 入口资源收窄的画板定位每次入口只消费一次：滚到过资源行之后，用户在画板里滚动，同一候选原地刷新（新的一份读取结果）不再把画板拉回资源行。
+{
+  const focusProps={data:focusedData,prepared:h.prepare(RunCandidateModel,focusedData),query:'',selected:null,...emptyBaselineProps,onQuery:()=>{},onSelect:()=>{},
+    resourceFocus:{kind:'machine',ref:focusedTask.machine.ref},subject:'正式计划'};
+  const focusHost=h.mount(RunCandidateGantt,focusProps); await focusHost.settle();
+  const focusBoard=()=>h.walk(focusHost.tree).find(node=>node.props['data-candidate-gantt-scroll']);
+  const scrolled=focusBoard(); scrolled.dom.scrollTop=300; scrolled.props.onScroll({currentTarget:scrolled.dom}); await focusHost.settle();
+  const refreshed={...focusedData};
+  focusHost.render({...focusProps,data:refreshed,prepared:h.prepare(RunCandidateModel,refreshed)}); await focusHost.settle();
+  assert.equal(focusBoard().dom.scrollTop,300,'An in-place refresh keeps the board where the user scrolled after the resource focus was consumed');
+  focusHost.unmount();
 }
 // R10 MAJOR 2 前端：多段实绩任务在候选与原安排对照叠层中均按 occupied_segments 分段入泳道，钻取第二段设备/人员精准生成并定位目标泳道。
 {
@@ -147,18 +174,18 @@ for (const kind of ['machine','operator']) {
   const multiData={...formalData,tasks:[multiSegTask,otherResource],task_count:2,task_span:{start:seg1.start,end:seg2.end}};
   for (const [kind,target] of [['machine',m2],['operator',o2]]) {
     const focus={kind,ref:target.ref};
-    const drilled=h.render(RunCandidateGantt,{data:multiData,prepared:h.prepare(RunCandidateModel,multiData),query:'',selected:null,comparison:null,onQuery:()=>{},onSelect:()=>{},resourceFocus:focus,subject:'正式计划'});
+    const drilled=h.render(RunCandidateGantt,{data:multiData,prepared:h.prepare(RunCandidateModel,multiData),query:'',selected:null,...emptyBaselineProps,onQuery:()=>{},onSelect:()=>{},resourceFocus:focus,subject:'正式计划'});
     const lanes=h.walk(drilled).filter(node=>node.type==='canvas'&&node.props['data-candidate-lane']);
     assert.equal(lanes.length,1,'Multi-segment drill renders only the target segment lane');
     assert.equal(lanes[0].props['data-item-count'],1); assert(lanes[0].props['aria-label'].includes(target.label));
     const prepared=RunCandidateModel.prepare(multiData);
-    const selected=RunCandidateModel.selectPrepared(RunCandidateModel.groupPrepared(prepared,kind),'',null,focus);
+    const selected=RunCandidateModel.selectPrepared(RunCandidateModel.groupPrepared(prepared,kind,focus),'',null);
     assert.deepEqual(Array.from(selected.groups.keys()),[target.ref]);
     const bar=selected.groups.get(target.ref).normal[0][0];
     assert.strictEqual(bar.task,multiSegTask);
     assert.equal(bar.start,PointGanttModel.instant(seg2.start)); assert.equal(bar.end,PointGanttModel.instant(seg2.end));
     const baselinePrepared=RunBaselineModel.prepare({comparisons:[matchedRow(multiSegTask,multiSegTask,baselineSegment(multiSegTask,h.reference(516)))]});
-    const baselineGrouped=RunBaselineModel.groupPrepared(baselinePrepared,kind,focus);
+    const baselineGrouped=RunBaselineModel.groupPrepared(baselinePrepared,kind,focus,prepared.range);
     assert.deepEqual(Array.from(baselineGrouped.groups.keys()),[target.ref]);
     assert.equal(baselineGrouped.groups.get(target.ref).before.length,1);
     assert.equal(baselineGrouped.groups.get(target.ref).before[0].start,PointGanttModel.instant(seg2.start));
@@ -174,7 +201,7 @@ for (const kind of ['machine','operator']) {
     const movedBaseline=baselineSegment(movedOriginal,h.reference(519));
     const moved=kind==='machine'?{machine:m2,operator:o1,occupied_machine_refs:[m2.ref],occupied_operator_refs:[o1.ref]}:{machine:m1,operator:o2,occupied_machine_refs:[m1.ref],occupied_operator_refs:[o2.ref]};
     const movedComparison=matchedRow(movedOriginal,{...movedOriginal,...moved},movedBaseline,[kind]);
-    const movedGrouped=RunBaselineModel.groupPrepared(RunBaselineModel.prepare({comparisons:[movedComparison]}),kind,focus);
+    const movedGrouped=RunBaselineModel.groupPrepared(RunBaselineModel.prepare({comparisons:[movedComparison]}),kind,focus,prepared.range);
     assert.strictEqual(movedGrouped.comparisons[0].comparison.baseline_segment,movedBaseline,'The focused resource filter keeps the matched original arrangement');
     assert.equal(movedGrouped.groups.size,0,'The original on the other resource is not drawn on the focused canvas');
     // 聚焦资源时对照列表只列至少一侧占用这台资源的工序：原安排在目标上、新安排移走的同样保留；两侧都在别处的不列出。
@@ -182,13 +209,13 @@ for (const kind of ['machine','operator']) {
       baselineSegment({...movedOriginal,...moved},h.reference(522)),[kind]);
     const unrelated=matchedRow({...otherResource,operation_ref:h.reference(523)},otherResource,baselineSegment(otherResource,h.reference(524)));
     const focusedFacts=RunBaselineModel.prepare({comparisons:[movedComparison,movedAway,unrelated]});
-    const focusedGrouped=RunBaselineModel.groupPrepared(focusedFacts,kind,focus);
+    const focusedGrouped=RunBaselineModel.groupPrepared(focusedFacts,kind,focus,prepared.range);
     assert.deepEqual(focusedGrouped.comparisons.map(entry=>entry.comparison),[movedComparison,movedAway],'Unrelated operations on other resources leave the focused comparison list');
     assert.deepEqual(Array.from(focusedGrouped.groups.keys()),[target.ref]); assert.strictEqual(focusedGrouped.groups.get(target.ref).before[0].comparison,movedAway);
-    assert.equal(RunBaselineModel.groupPrepared(focusedFacts,kind,null).comparisons.length,3,'Without a focus every comparison stays listed');
+    assert.equal(RunBaselineModel.groupPrepared(focusedFacts,kind,null,prepared.range).comparisons.length,3,'Without a focus every comparison stays listed');
     assert.deepEqual(RunCandidateModel.matching(prepared,'second machine',null),[multiSegTask]);
     assert.deepEqual(RunCandidateModel.matching(prepared,'second operator',null),[multiSegTask]);
-    const searchedBaseline=RunBaselineModel.selectPrepared(selected,RunBaselineModel.groupPrepared(baselinePrepared,kind,null),'second operator',null,true);
+    const searchedBaseline=RunBaselineModel.selectPrepared(selected,RunBaselineModel.groupPrepared(baselinePrepared,kind,null,prepared.range),'second operator',null,true);
     assert.equal(searchedBaseline.comparisons.length,1);
   }
   // 右侧详情与悬停文案同一语义：选中第 2 段时写出这一段的序号、起止、设备人员与它们的永久编号，并保留整道起止。
@@ -206,49 +233,70 @@ for (const kind of ['machine','operator']) {
     assert.equal(fact(wholeTree,'实占段'),undefined); assert.equal(fact(wholeTree,'开始'),RunCandidateModel.timeLabel(seg1.start));
     assert(!h.walk(wholeTree).some(node=>node.type==='code'&&h.text(node)===o2.ref),'The whole operation lists only its own resource refs');
   }
-  // R11 MAJOR 2：同设备两段按查看时间窗精准定位对应分段，且泳道内键盘 ArrowRight/ArrowLeft 可逐段切换。
+  // R11 MAJOR 2：同设备两段按查看时间窗只画与窗相交的那一段（另一段不上轴），且泳道内键盘 ArrowRight/ArrowLeft 可逐段切换。
   const sameSeg1={start:'2026-05-11T08:00:00',end:'2026-05-11T09:00:00',machine:m1,operator:o1};
   const sameSeg2={start:'2026-05-11T09:00:00',end:'2026-05-11T10:00:00',machine:m1,operator:o2};
   const sameMachineTask={...multiSegTask,row_ref:h.reference(517),occupied_machine_refs:[m1.ref],occupied_operator_refs:[o1.ref,o2.ref],occupied_segments:[sameSeg1,sameSeg2]};
   const sameBaseRowRef=h.reference(518);
-  for (const [scopeStart,scopeEnd,expectedStart] of [
-    [sameSeg1.start,sameSeg1.end,sameSeg1.start],
-    [sameSeg2.start,sameSeg2.end,sameSeg2.start]
-  ]) {
+  for (const [scopeStart,scopeEnd,shown] of [[sameSeg1.start,sameSeg1.end,0],[sameSeg2.start,sameSeg2.end,1]]) {
     const scopedData={...formalData,tasks:[sameMachineTask],task_count:1,task_span:{start:sameSeg1.start,end:sameSeg2.end},time_scope:{range_start:scopeStart,range_end:scopeEnd}};
-    const scopedCand=RunCandidateModel.selectPrepared(RunCandidateModel.groupPrepared(RunCandidateModel.prepare(scopedData),'machine'),'',null,null);
-    const scopedBase=RunBaselineModel.groupPrepared(RunBaselineModel.prepare({comparisons:[matchedRow(sameMachineTask,sameMachineTask,baselineSegment(sameMachineTask,sameBaseRowRef))]}),'machine',null);
+    const scopedFacts=RunCandidateModel.prepare(scopedData);
+    const scopedCand=RunCandidateModel.selectPrepared(RunCandidateModel.groupPrepared(scopedFacts,'machine',null),'',null);
+    const scopedBase=RunBaselineModel.groupPrepared(RunBaselineModel.prepare({comparisons:[matchedRow(sameMachineTask,sameMachineTask,baselineSegment(sameMachineTask,sameBaseRowRef))]}),'machine',null,scopedFacts.range);
     const scopedLayout=RunBaselineModel.layoutPrepared(RunBaselineModel.selectPrepared(scopedCand,scopedBase,'',null,true),800);
-    // 整道身份落在读取范围内的那一段；每段另有自己的身份。
-    assert.equal(scopedLayout.barLocations.get(SegmentLaneModel.barKey(sameMachineTask.row_ref,null)).item.start,PointGanttModel.instant(expectedStart));
-    assert.equal(scopedLayout.barLocations.get(SegmentLaneModel.barKey(sameBaseRowRef,null,true)).item.start,PointGanttModel.instant(expectedStart));
-    assert.equal(scopedLayout.barLocations.get(SegmentLaneModel.barKey(sameMachineTask.row_ref,1)).item.start,PointGanttModel.instant(sameSeg2.start));
-    assert.equal(scopedLayout.barLocations.get(SegmentLaneModel.barKey(sameBaseRowRef,1,true)).item.start,PointGanttModel.instant(sameSeg2.start));
+    assert.deepEqual([scopedLayout.start,scopedLayout.end],[PointGanttModel.instant(scopeStart),PointGanttModel.instant(scopeEnd)],'The explicit window locks the axis');
+    // 整道身份与这一段的身份落在窗内那一段上，窗外的另一段在候选与原安排两侧都不上轴。
+    const located=key=>{const location=scopedLayout.barLocations.get(key);return location?location.item.segIndex:'off-axis';};
+    for (const baseline of [false,true]) {
+      const ref=baseline?sameBaseRowRef:sameMachineTask.row_ref;
+      assert.deepEqual([null,0,1].map(segIndex=>located(SegmentLaneModel.barKey(ref,segIndex,baseline))),[shown,shown?'off-axis':0,shown?1:'off-axis']);
+    }
   }
   const sameLaneData={...formalData,tasks:[sameMachineTask],task_count:1,task_span:{start:sameSeg1.start,end:sameSeg2.end}};
   // 键盘切段、读屏说明、定位按钮、L 键与 4 倍缩放横向滚动都读父层保存的同一对（所选安排行，实占段序号）；甘特条自己不留光标。
-  const segmentPicks=[], sameProps={data:sameLaneData,prepared:h.prepare(RunCandidateModel,sameLaneData),query:'',selected:sameMachineTask,selectedSegment:0,comparison:null,onQuery:()=>{},
+  const segmentPicks=[], sameProps={data:sameLaneData,prepared:h.prepare(RunCandidateModel,sameLaneData),query:'',selected:sameMachineTask,...emptyBaselineProps,selectedSegment:0,onQuery:()=>{},
     onSelect:(task,segment)=>segmentPicks.push([task&&task.row_ref,segment]),subject:'正式计划'};
-  const mountedSame=h.mount(RunCandidateGantt,sameProps); await mountedSame.settle();
+  const SameHost=props=>{
+    const [locateRequest,setLocateRequest]=h.runtime.React.useState(null);
+    const seqRef=h.runtime.React.useRef(0);
+    return h.runtime.React.createElement(RunCandidateGantt,{
+      ...props,
+      locateRequest,
+      onConsumeLocate:seq=>setLocateRequest(prev=>(prev&&prev.seq===seq?null:prev)),
+      onLocateCandidate:(rowRef,segIndex)=>{ seqRef.current+=1; setLocateRequest({side:'candidate',rowRef,segIndex,revealPage:true,crossPage:false,seq:seqRef.current}); },
+    });
+  };
+  const mountedSame=h.mount(SameHost,sameProps); await mountedSame.settle();
   const sameLane=()=>h.walk(mountedSame.tree).find(node=>node.type==='canvas'&&node.props['data-candidate-lane']);
   const laneText=()=>sameLane().props['aria-label'], laneKey=key=>sameLane().props.onKeyDown({key,preventDefault:()=>{}});
   assert(laneText().includes('第 1 / 2 段实占')&&laneText().includes('First Operator'),laneText());
   // 同一道工序两段落在同一台设备：画两条段条（data-item-count），泳道标题与读屏都只算一道安排。
   assert.equal(sameLane().props['data-item-count'],2); assert(laneText().includes('，1 道安排'),laneText());
   assert(h.text(h.walk(mountedSame.tree).find(node=>node.props.className==='rc-lane-label')).endsWith('· 1 道'),'The candidate lane heading counts the operation once');
-  laneKey('ArrowRight'); assert.deepEqual(segmentPicks.at(-1),[sameMachineTask.row_ref,1],'ArrowRight asks the parent to select the second segment');
+  laneKey('ArrowRight'); await mountedSame.settle();
+  assert.equal(segmentPicks.length,0,'ArrowRight moves the keyboard cursor without triggering onSelect');
+  assert(laneText().includes('第 2 / 2 段实占')&&laneText().includes('Second Operator'),laneText());
+  laneKey('Enter'); assert.deepEqual(segmentPicks.at(-1),[sameMachineTask.row_ref,1],'Enter activates the focused second segment');
   mountedSame.render({...sameProps,selectedSegment:1}); await mountedSame.settle();
   assert(laneText().includes('第 2 / 2 段实占')&&laneText().includes('Second Operator'),laneText());
-  laneKey('ArrowLeft'); assert.deepEqual(segmentPicks.at(-1),[sameMachineTask.row_ref,0],'ArrowLeft returns to the first segment');
-  laneKey('End'); assert.deepEqual(segmentPicks.at(-1),[sameMachineTask.row_ref,1]);
+  laneKey('ArrowLeft'); await mountedSame.settle();
+  assert(laneText().includes('第 1 / 2 段实占')&&laneText().includes('First Operator'),laneText());
+  laneKey('Enter'); assert.deepEqual(segmentPicks.at(-1),[sameMachineTask.row_ref,0],'Enter activates the focused first segment');
+  laneKey('End'); await mountedSame.settle();
+  laneKey('Enter'); assert.deepEqual(segmentPicks.at(-1),[sameMachineTask.row_ref,1]);
   const sameSection=()=>h.walk(mountedSame.tree).find(node=>node.type==='section'&&node.props['aria-label']==='正式计划甘特图');
   const sameScroll=()=>h.walk(mountedSame.tree).find(node=>node.props['data-candidate-gantt-scroll']).dom;
   const sectionKey=key=>sameSection().props.onKeyDown({key,target:{closest:()=>null},preventDefault:()=>{},defaultPrevented:false});
   const locateButton=()=>h.walk(mountedSame.tree).find(node=>node.type==='button'&&node.props['aria-label']==='定位选中正式计划任务');
   assert.equal(sameScroll().scrollLeft,0); assert.equal(locateButton().props.disabled,false,'A selected segment can be located');
   sectionKey('+'); await mountedSame.settle();
-  // 2 倍时第二段起点恰在视口右边界：画布按半开区间不绘它，定位与绘条同一口径滚到它。
-  assert.equal(sameScroll().scrollLeft,400,'At 2x zoom the selected segment starting on the right edge scrolls into view');
+  // 2 倍缩放保持视口中心时刻（09:00）：1200px 轨道居中 scrollLeft=300，第二段 [600, 1200) 已在视口 [300, 900) 内；
+  assert.equal(sameScroll().scrollLeft,300,'At 2x zoom viewport preserves center time so the second segment stays in view');
+  // 若视口滚回 0（第二段起点恰在右边界 600，画布按半开区间不绘它），切换选中到第二段按绘条同口径居中滚入视口。
+  sameScroll().scrollLeft=0;
+  mountedSame.render({...sameProps,selectedSegment:0}); await mountedSame.settle();
+  mountedSame.render({...sameProps,selectedSegment:1}); await mountedSame.settle();
+  assert.equal(sameScroll().scrollLeft,600,'At 2x zoom the selected segment starting on the right edge scrolls into view');
   sectionKey('+'); await mountedSame.settle();
   const zoomed=sameScroll().scrollLeft;
   assert(zoomed>0,'At 4x zoom the selected second segment scrolls into the horizontal viewport instead of staying at 0');
@@ -325,8 +373,33 @@ for (const kind of ['machine','operator']) {
       delivery_risks:{items:[],summary:{closed_out_batch_count:0,completed_actual_batch_count:0}}};
     h.serve({['GET /api/workbench/v1/scheduling/candidates/'+compareData.candidate.candidate_ref+'/baseline']:()=>h.route.envelope({comparisons:[baselineComparison,addedComparison],
       generation:{accepted_at:'2026-05-11T10:00:00'},baseline:{captured_task_count:1,reason:null},execution_affected_count:1,data_gaps:[]})});
+    const ControlledCandidateGantt = props => {
+      const RunBaselineControls = h.module('RunBaselineControls.jsx');
+      const canCompare = Boolean(props.comparison && props.comparison.baseline.comparison_available);
+      const changedOps = h.runtime.React.useMemo(() => new Set(props.comparison ? props.comparison.operations.changed_operation_refs : []), [props.comparison]);
+      const rawBaseline = RunBaselineControls.useBaseline(props.data, canCompare);
+      const [changedOnly, setChangedOnly] = h.runtime.React.useState(false);
+      const [baselineSelected, setBaselineSelected] = h.runtime.React.useState(null);
+      const baseline = { ...rawBaseline, toggle: next => { rawBaseline.toggle(next); if (!next) setBaselineSelected(null); } };
+      const chosenBaseline = !props.selected && baseline.enabled && baseline.result && baselineSelected && baselineSelected.baselineResult === baseline.result ? baselineSelected.item : null;
+      return h.runtime.React.createElement(RunCandidateGantt, {
+        ...props,
+        canCompare,
+        changedOps,
+        baseline,
+        changedOnly: canCompare && changedOnly,
+        onChangedOnlyChange: setChangedOnly,
+        baselineSelected: chosenBaseline,
+        locateRequest: null,
+        onConsumeLocate: () => {},
+        expanded: false,
+        onToggleExpanded: () => {},
+        onSelect: (task, seg, open) => { if (task) setBaselineSelected(null); props.onSelect(task, seg, open); },
+        onBaselineSelect: item => setBaselineSelected(item ? { item, baselineResult: baseline.result } : null),
+      });
+    };
     const comparison={baseline:{available:true,comparison_available:true,reason:null},operations:{operation_count:2,changed_operation_refs:[addedComparison.operation_ref]}};
-    const mountedBase=h.mount(RunCandidateGantt,{data:compareData,prepared:h.prepare(RunCandidateModel,compareData),query:'',selected:null,selectedSegment:null,comparison,onQuery:()=>{},onSelect:()=>{},subject:'候选'}); await mountedBase.settle();
+    const mountedBase=h.mount(ControlledCandidateGantt,{data:compareData,prepared:h.prepare(RunCandidateModel,compareData),query:'',selected:null,selectedSegment:null,comparison,onQuery:()=>{},onSelect:()=>{},subject:'候选'}); await mountedBase.settle();
     h.walk(mountedBase.tree).find(node=>node.type==='input'&&node.props.type==='checkbox'&&!node.props['aria-label']).props.onChange({target:{checked:true}});
     await mountedBase.settle();
     const baseLane=()=>h.walk(mountedBase.tree).find(node=>node.type==='canvas'&&node.props['data-baseline-lane']);
@@ -340,8 +413,11 @@ for (const kind of ['machine','operator']) {
     assert(baseText().includes('，1 道安排'),'Two original segments of one operation count as one arrangement: '+baseText());
     await baseKey('ArrowRight');
     assert(baseText().includes('原安排 · B1')&&baseText().includes('第 1 / 2 段实占')&&baseText().includes('First Operator'),baseText());
+    assert.equal(baseLocate().props.disabled,true,'ArrowRight moves the baseline cursor without selecting yet');
     await baseKey('ArrowRight');
     assert(baseText().includes('第 2 / 2 段实占')&&baseText().includes('Second Operator'),baseText());
+    await baseKey('Enter');
+    assert.equal(baseLocate().props.disabled,false,'Enter selects the focused baseline segment');
     h.walk(mountedBase.tree).find(node=>node.type==='button'&&h.text(node)==='批次').props.onClick({currentTarget:{},preventDefault:()=>{}}); await mountedBase.settle();
     assert.equal(baseLane().props['data-item-count'],1,'The batch view draws the original arrangement as one whole bar');
     assert(baseText().includes('第 2 / 2 段实占')&&baseText().includes('Second Operator'),baseText());
@@ -411,7 +487,33 @@ for (const kind of ['machine','operator']) {
     const comparison={baseline:{comparison_available:true},operations:{changed_operation_refs:[]}};
     const inspectProps={data:inspectData,prepared:h.prepare(RunCandidateModel,inspectData),query:'',selected:null,selectedSegment:null,comparison,
       onQuery:()=>{},onSelect:()=>{},resourceFocus:inspectFocus,subject:'候选'};
-    const mountedInspect=h.mount(RunCandidateGantt,inspectProps);
+    const ControlledInspectGantt = props => {
+      const RunBaselineControls = h.module('RunBaselineControls.jsx');
+      const canCompare = Boolean(props.comparison && props.comparison.baseline.comparison_available);
+      const changedOps = h.runtime.React.useMemo(() => new Set(props.comparison ? props.comparison.operations.changed_operation_refs : []), [props.comparison]);
+      const rawBaseline = RunBaselineControls.useBaseline(props.data, canCompare);
+      const [changedOnly, setChangedOnly] = h.runtime.React.useState(false);
+      const [baselineSelected, setBaselineSelected] = h.runtime.React.useState(null);
+      const baseline = { ...rawBaseline, toggle: next => { rawBaseline.toggle(next); if (!next) setBaselineSelected(null); } };
+      h.runtime.React.useEffect(() => { if (props.selected) setBaselineSelected(null); }, [props.selected]);
+      const chosenBaseline = !props.selected && baseline.enabled && baseline.result && baselineSelected && baselineSelected.baselineResult === baseline.result ? baselineSelected.item : null;
+      return h.runtime.React.createElement(RunCandidateGantt, {
+        ...props,
+        canCompare,
+        changedOps,
+        baseline,
+        changedOnly: canCompare && changedOnly,
+        onChangedOnlyChange: setChangedOnly,
+        baselineSelected: chosenBaseline,
+        locateRequest: null,
+        onConsumeLocate: () => {},
+        expanded: false,
+        onToggleExpanded: () => {},
+        onSelect: (task, seg, open) => { if (task) setBaselineSelected(null); props.onSelect(task, seg, open); },
+        onBaselineSelect: item => setBaselineSelected(item ? { item, baselineResult: baseline.result } : null),
+      });
+    };
+    const mountedInspect=h.mount(ControlledInspectGantt,inspectProps);
     try {
       await mountedInspect.settle();
       h.walk(mountedInspect.tree).find(node=>node.type==='input'&&node.props.type==='checkbox'&&!node.props['aria-label']).props.onChange({target:{checked:true}});
@@ -466,7 +568,7 @@ for (const kind of ['machine','operator']) {
       h.serve({['GET /api/workbench/v1/scheduling/candidates/'+scrollData.candidate.candidate_ref+'/baseline']:()=>h.route.envelope({comparisons:scrollComparisons,
         generation:{accepted_at:'2026-05-11T07:00:00'},baseline:{captured_task_count:25,reason:null},execution_affected_count:0,data_gaps:[]})});
       const scrollComparison={baseline:{comparison_available:true},operations:{changed_operation_refs:[]}};
-      const mountedScroll=h.mount(RunCandidateGantt,{data:scrollData,prepared:h.prepare(RunCandidateModel,scrollData),query:'',selected:null,selectedSegment:null,
+      const mountedScroll=h.mount(ControlledInspectGantt,{data:scrollData,prepared:h.prepare(RunCandidateModel,scrollData),query:'',selected:null,selectedSegment:null,
         comparison:scrollComparison,onQuery:()=>{},onSelect:()=>{},subject:'候选'});
       try {
         await mountedScroll.settle();
@@ -537,42 +639,27 @@ for (const kind of ['machine','operator']) {
 }
 assert.strictEqual(JSON.stringify(focusedData),sourceBefore,'A resource drill keeps the complete saved arrangements immutable');
 const external={...candidateTask,source:'external',machine:null,operator:null,supplier:{ref:h.reference(403),label:'外协商A'},occupied_machine_refs:[],occupied_operator_refs:[],data_gaps:[]};
-assert.equal(RunCandidateModel.resourceLabel(external,'machine'),'不适用（外协工序）');
+assert.equal(RunCandidateModel.resourceLabel(external,'machine'),'不适用');
 assert.equal(RunCandidateModel.resourceLabel(external,'supplier'),'外协商A');
 assert.equal(RunCandidateModel.resourceLabel({...external,row_ref:null,status:'unscheduled'},'operator'),'尚未安排');
 // MINOR 5：候选与原安排共享同一套可搜索字段规则，分件标识与外协供应商名称在两侧均可命中。
 {
-  const pieceTask={...candidateTask,row_ref:h.reference(560),operation_ref:h.reference(561),piece_id:'piece-a',
-    quantity:1,batch_quantity:3,quantity_reason:null,quantity_basis:'piece',
-    execution_at_generation:{target_quantity:1,known_completed_quantity:0,remaining_quantity:1,execution_state:'unreported',data_quality:'complete',target_basis:'piece',
-      first_actual_start:null,confirmed_finish:null,unknown_record_count:0,records_complete:true,quantity_complete:true,completion_basis:null},
-    data_gaps:[]};
+  const pieceTask={...candidateTask,row_ref:h.reference(560),operation_ref:h.reference(561),piece_id:'piece-a',data_gaps:[]};
   const supplierTask={...external,row_ref:h.reference(562),operation_ref:h.reference(563),piece_id:null,data_gaps:[]};
   const searchData={tasks:[pieceTask,supplierTask],unplanned_operations:[],gantt_graph:routeData.gantt_graph,
     task_span:{start:pieceTask.start,end:pieceTask.end},time_scope:candidateScope};
   const searchPrepared=RunCandidateModel.prepare(searchData);
-  const searchCandidate=RunCandidateModel.selectPrepared(RunCandidateModel.groupPrepared(searchPrepared,'machine'),'',null,null);
+  const searchCandidate=RunCandidateModel.selectPrepared(RunCandidateModel.groupPrepared(searchPrepared,'machine',null),'',null);
   const searchComparisons=[
     matchedRow(pieceTask,pieceTask,baselineSegment(pieceTask,h.reference(564))),
     matchedRow(supplierTask,supplierTask,baselineSegment(supplierTask,h.reference(565)))
   ];
-  const searchBaseline=RunBaselineModel.groupPrepared(RunBaselineModel.prepare({comparisons:searchComparisons}),'machine',null);
+  const searchBaseline=RunBaselineModel.groupPrepared(RunBaselineModel.prepare({comparisons:searchComparisons}),'machine',null,searchPrepared.range);
   assert.deepEqual(RunCandidateModel.matching(searchPrepared,'分件 piece-a',null),[pieceTask]);
   assert.deepEqual(RunBaselineModel.selectPrepared(searchCandidate,searchBaseline,'分件 piece-a',null,true).comparisons.map(entry=>entry.operation_ref),[pieceTask.operation_ref]);
   assert.deepEqual(RunCandidateModel.matching(searchPrepared,'外协商A',null),[supplierTask]);
   assert.deepEqual(RunBaselineModel.selectPrepared(searchCandidate,searchBaseline,'外协商A',null,true).comparisons.map(entry=>entry.operation_ref),[supplierTask.operation_ref]);
 }
-const missingQuantities={...candidateTask,quantity:null,batch_quantity:null,data_gaps:[
-  {field:'execution_at_generation.target_quantity',code:'not_recorded',message:'生成时执行记录未保存目标数量。'},
-  {field:'batch',code:'source_missing',message:'生成时批次原始记录缺失。'}]};
-const quantityData={tasks:[missingQuantities],unplanned_operations:[],gantt_graph:routeData.gantt_graph,time_scope:candidateScope};
-const quantityPanel=h.render(RunCandidateControls.Detail,{data:quantityData,prepared:h.prepare(RunCandidateModel,quantityData),task:missingQuantities,onCollapse:()=>{},onRelated:()=>{}});
-assert(h.text(quantityPanel).includes('本工序目标量生成时执行记录未保存目标数量。'),'Compact details expose the target-quantity source gap');
-for (const message of missingQuantities.data_gaps.map(gap=>gap.message)) {
-  assert(h.walk(quantityPanel).some(node=>node.type==='dd'&&h.text(node)===message));
-  assert(RunCandidateModel.title(missingQuantities).includes(message));
-}
-assert.equal(RunCandidateModel.quantityLabel({...missingQuantities,quantity:0}),'0','A recorded zero overrides no-data explanations');
 data.resources.push({ref:h.reference(202),label:'Original machine'});
 data.projections.baseline={state:'available',items_complete:true,items:[{operation_ref:task.operation_ref,change:'changed',
   changed_fields:['start','end','machine_ref'],
@@ -662,14 +749,23 @@ try {
   SessionQuery.useQuery=oldSessionQuery; WorkbenchPageContext.useSnapshot=oldSnapshot;
 }
 // A saved original task retains its own permanent identity and side on return.
-const returnData=h.fixture(), originalTask={...returnData.tasks[0],plan_ref:h.reference(99),task_ref:h.reference(300),
+const returnData=h.fixture(), returnTask=returnData.tasks[0], originalTask={...returnTask,plan_ref:h.reference(99),task_ref:h.reference(300),
   start:'2026-05-11T07:00:00',end:'2026-05-11T08:00:00'};
+// Place four resource lanes ahead of Machine 1 so locating originalTask produces real vertical scrollTop > 0
+// even at 1x zoom (where horizontal maxLeft === 0 under GanttViewport clamping).
+const fillerTasks=[];
+for (let i=1;i<=4;i++) {
+  const mRef=h.reference(300+i);
+  returnData.resources.push({ref:mRef,business_code:'0-M'+i,label:'0-Machine '+i});
+  fillerTasks.push({...returnTask,task_ref:h.reference(310+i),operation_ref:h.reference(320+i),machine_ref:mRef,machine_label:'0-Machine '+i});
+}
+returnData.tasks=[...fillerTasks,...returnData.tasks];
 Object.assign(returnData.plan,{display_name:'Formal plan 5',is_current_official:true});
 returnData.projections.baseline={state:'available',items_complete:true,baseline_plan:{...returnData.plan,plan_ref:originalTask.plan_ref,version:4},
   items:[{operation_ref:originalTask.operation_ref,change:'changed',changed_fields:['start','end'],
     before_resources:{machine:[{ref:originalTask.machine_ref,label:'Machine 1'}],operator:[{ref:originalTask.operator_ref,label:'Operator 1'}]},
-    after_resources:{machine:[{ref:returnData.tasks[0].machine_ref,label:'Machine 1'}],operator:[{ref:returnData.tasks[0].operator_ref,label:'Operator 1'}]},
-    before_in_scope:true,after_in_scope:true,before:originalTask,after:returnData.tasks[0]}]};
+    after_resources:{machine:[{ref:returnTask.machine_ref,label:'Machine 1'}],operator:[{ref:returnTask.operator_ref,label:'Operator 1'}]},
+    before_in_scope:true,after_in_scope:true,before:originalTask,after:returnTask}]};
 const returnResult={data:returnData,meta:{as_of:'2026-05-11T12:00:00',snapshot_ref:'return-read'},warnings:[]},
   returnedContexts=[];
 try {
@@ -688,6 +784,11 @@ try {
   showBaseline(originalView.tree);
   bar(originalView.mounted.update(),originalTask,true).props.onClick();
   assert.equal(originalView.selections[0].task,originalTask); assert.equal(originalView.selections[0].before,true);
+  // DOM 条的纵向位置只来自 GanttPresentation.barBody（样式表不再写条身 top / height）：原安排叠层条 9/8，现行安排条 7/40。
+  const barBody=h.module('GanttPresentation.js').barBody, body=node=>[node.props.style.top,node.props.style.height];
+  assert.deepEqual([body(bar(originalView.mounted.tree,originalTask,true)),body(bar(originalView.mounted.tree,returnTask,false))],
+    [[barBody.planBaseline.y,barBody.planBaseline.height],[barBody.current.y,barBody.current.height]],'DOM bars take their inline top / height from barBody');
+  assert.deepEqual([barBody.planBaseline,barBody.current].map(value=>[value.y,value.height]),[[9,8],[7,40]]);
   // On the workspace the user shows the original lane and picks the original task; the remembered context keeps its side.
   const picking=h.mount(PlanWorkspace,props); await picking.settle();
   showBaseline(picking.tree); bar(picking.update(),originalTask,true).props.onClick();
@@ -695,25 +796,40 @@ try {
   const saved=returnedContexts[returnedContexts.length-1];
   assert.equal(saved.selected_task_ref,originalTask.task_ref); assert.equal(saved.selected_task_side,'before');
   picking.unmount();
+  // A restored entry focus is located only when it is out of view: eight more lanes ahead of Machine 1 push originalTask
+  // below the board's visible height (stub clientHeight 440).
+  for (let i=5;i<=12;i++) {
+    const mRef=h.reference(300+i);
+    returnData.resources.push({ref:mRef,business_code:'0-M'+i,label:'0-Machine '+i});
+    returnData.tasks.unshift({...returnTask,task_ref:h.reference(310+i),operation_ref:h.reference(320+i),machine_ref:mRef,machine_label:'0-Machine '+i});
+  }
   // Returning mounts a new page with the saved context; its first successful read applies the saved selection.
   const restore=context=>{
     const page=h.mount(PlanWorkspace,{...props,initialContext:context});
     return {first:page.tree,settled:page.settle().then(tree=>{page.unmount();return tree;})};
   };
   const restored=restore(saved);
-  assert(h.walk(restored.first).some(node=>node.props['data-plan-task']===originalTask.task_ref&&node.props['data-before']), 'The original lane is visible before the saved selection is applied');
+  assert.equal(h.walk(restored.first).find(node=>node.type==='input'&&node.props['aria-label']==='显示原安排').props.checked,true,
+    'The original lane is shown before the saved selection is applied');
   const selectedPage=await restored.settled;
   assert.equal(bar(selectedPage,originalTask,true).props['aria-pressed'],true);
   assert.equal(h.text(inspector(selectedPage)),'原安排');
-  assert.notEqual(board(selectedPage).scrollLeft,0,'The restored original task in the read scope is located on the board');
+  assert(board(selectedPage).scrollTop>0,'The restored original task in the read scope is out of view and is located on the board');
+  // 条目记下了画板滚动位置时，入口恢复的焦点不再由页面滚动画板：视口只归壳层恢复。
+  const SavedBoard=pageProps=>h.runtime.React.createElement(WorkbenchPageContext.Provider,{remember(){},scrollRestored:true,savedScroll:key=>key==='plan-board',
+    locateBoard:false,consumeLocateBoard(){},consumeEntry(){}},h.runtime.React.createElement(PlanWorkspace,pageProps));
+  const savedBoard=h.mount(SavedBoard,{...props,initialContext:saved}), savedTree=await savedBoard.settle();
+  assert.equal(h.text(inspector(savedTree)),'原安排');
+  assert.equal(board(savedTree).scrollTop,0,'A saved plan-board position keeps the restored viewport even when the restored focus is out of view');
+  savedBoard.unmount();
   const cleared=returnedContexts[returnedContexts.length-1];
   assert.equal(cleared.selected_task_ref,originalTask.task_ref); assert.equal(cleared.selected_task_side,'before');
   returnData.projections.baseline.items[0].before_in_scope=false;
   const outside=await restore(saved).settled;
   assert.equal(h.text(inspector(outside)),'原安排');
-  assert.equal(board(outside).scrollLeft,0,'An original task outside the read scope restores detail without automatic location');
-  const current=await restore({...saved,selected_task_ref:returnData.tasks[0].task_ref,selected_task_side:undefined}).settled;
-  assert.equal(bar(current,returnData.tasks[0],false).props['aria-pressed'],true);
+  assert.equal(board(outside).scrollTop,0,'An original task outside the read scope restores detail without automatic location');
+  const current=await restore({...saved,selected_task_ref:returnTask.task_ref,selected_task_side:undefined}).settled;
+  assert.equal(bar(current,returnTask,false).props['aria-pressed'],true);
   assert.equal(h.text(inspector(current)),'当前所选计划安排','Older contexts restore the current side');
   returnData.projections.baseline.items=[];
   const missing=await restore(saved).settled;
@@ -791,7 +907,7 @@ assert.equal(h.walk(lane).filter(node=>node.type==='button'&&node.props['data-pl
 assert(h.text(h.walk(lane).find(node=>node.props.className==='plan-resource-meta')).includes('1 道工序'),'The lane counts the operation once');
 const model=PlanGanttModel.layoutPrepared(PlanGanttModel.selectPrepared(PlanGanttModel.groupPrepared(prepared,'machine')),1000), row=model.rows[0];
 const dense=h.render(DenseRow,{row,items:row.items,model,width:1000,viewport:1000,left:0,printing:false,printNumbers:new Map(),selectedRef:null,selectedBefore:false,
-  selectedSegment:null,active:{related:new Set(),critical:new Set(),target:null},deliveryRisks:prepared.deliveryRisks,onSelect:()=>{},onHover:()=>{}});
+  selectedSegment:null,active:{related:new Set(),critical:new Set(),target:null},deliveryRisks:prepared.deliveryRisks,onSelect:()=>{},onStep:()=>{},onPointer:()=>{}});
 assert.equal(row.items.length,3); assert.equal(dense.props['aria-label'],'Machine 1，1 道安排','The dense canvas names one arrangement');
 gantt.unmount();
 return true;
@@ -839,7 +955,7 @@ const layout=M.layoutPrepared(M.selectPrepared(M.groupPrepared(facts,'machine'),
 const row=layout.rows.find(row=>row.before&&row.id===retired.ref);
 assert(row,'Searching the real name finds the original arrangement on the retired machine');
 assert.equal(row.label,'Retired Lathe'); assert.deepEqual(row.items.map(item=>[item.task.task_ref,item.segIndex]),[[original.task_ref,1]]);
-assert(M.taskTitle(original,1,layout.labels).includes('Retired Lathe / Operator 1'),'The segment tooltip names the retired machine');
+assert(M.taskTitle(original,1).includes('Retired Lathe / Operator 1'),'The segment tooltip names the retired machine');
 return true;
 """)
     assert result["result"] is True
@@ -865,10 +981,12 @@ for (const [label,value] of Object.entries({
   '最早实际开工时间':'保存时未记录最早实际开工时间。','确认完工时间':'保存时未记录确认完工时间。','完成依据':'保存时未记录完成依据。'
 })) assert.equal(facts.get(label),value,label);
 assert(nodes.some(node=>node.type==='summary'&&h.text(node)==='排产时的开工和完工记录'));
+assert.equal(facts.get('本工序目标量'),'7'); assert.equal(facts.get('归档整批量'),'7','The formal reference names its whole-batch quantity as the candidate does');
 assert(nodes.every(node=>node.type!=='dt'||h.text(node)), 'Every saved execution field has a business label');
 assert.strictEqual(JSON.stringify(data),before,'Detail formatting preserves all saved business facts');
+const emptyBaseline={enabled:false,result:null,retainedResult:null,error:null,busy:false,toggle(){},retry(){}};
 for (const [workspace,label,subject] of [[data,'正式归档','正式计划'],[{...data,reference:undefined,generation:{...data.generation,algorithm:{mode_label:'快速计算',strategy_label:'优先级优先'}}},'新安排','候选']]) {
-  const gantt=h.render(RunCandidateGantt,{data:workspace,prepared:h.prepare(RunCandidateModel,workspace),query:'',selected:task,comparison:null,onQuery:()=>{},onSelect:()=>{},subject});
+  const gantt=h.render(RunCandidateGantt,{data:workspace,prepared:h.prepare(RunCandidateModel,workspace),query:'',selected:task,selectedSegment:null,baselineSelected:null,locateRequest:null,onConsumeLocate:()=>{},canCompare:false,changedOps:new Set(),baseline:emptyBaseline,changedOnly:false,onChangedOnlyChange:()=>{},onQuery:()=>{},onSelect:()=>{},onBaselineSelect:()=>{},expanded:false,onToggleExpanded:()=>{},subject});
   const rendered=h.walk(gantt), kind=rendered.find(node=>node.props.className==='rc-lane-kind');
   const lane=rendered.find(node=>node.type==='canvas'&&node.props['data-candidate-lane']);
   const heading=rendered.find(node=>node.props.className==='rc-lane-label');

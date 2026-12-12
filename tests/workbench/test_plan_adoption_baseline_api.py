@@ -1,10 +1,16 @@
 """Current strict DTO, cross-page identities and pinned CSV/XLSX exports."""
 
+import csv
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta
+from io import StringIO
 
 import pytest
 
+from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
+from core.services.workbench.run.worker import WorkbenchRunWorker
+from core.services.workbench.trial.adoption import WorkbenchTrialSaveAndAdoptService
 from tests.workbench.plan_adoption_baseline_support import trial_case as trial_case  # noqa: F401
 from tests.workbench.plan_adoption_baseline_support import two_versions
 from tests.workbench.plan_read_support import make_api
@@ -18,9 +24,11 @@ from tests.workbench.plan_transport_support import (
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adopter
 from tests.workbench.run_candidate_support import compute
+from tests.workbench.trial_adoption_support import op_ref
 from tests.workbench.trial_adoption_support import service as trial_adopter
-from tests.workbench.trial_support import change, create
+from tests.workbench.trial_support import NOW, changed, create, move, report_internal
 from tests.workbench.trial_support import service as trial_service
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 
 @pytest.mark.parametrize("source", ["trial"])
@@ -101,7 +109,7 @@ def test_formal_supplier_identity_and_baseline_resource_names_follow_their_adopt
     case.conn.execute("UPDATE BatchOperations SET supplier_id='XS2' WHERE id=?", (external,))
     case.conn.commit()
     draft = create(case, {"base": {"plan_ref": first["plan_ref"]}}, key="formal-source-trial-create")
-    draft = change(case, draft, start="2026-09-09T08:00:00", machine="M2", operator="O2", key="formal-source-trial-change")["data"]
+    draft = changed(case, draft, start="2026-09-09T08:00:00", machine="M2", operator="O2", key="formal-source-trial-change")
     saved = trial_service(case.conn).save(draft["draft_ref"], {"name": "Changed resources"},
         draft["write_context"]["write_token"], "formal-source-trial-save")["data"]
     adopter = trial_adopter(case.conn)
@@ -123,14 +131,14 @@ def test_formal_supplier_identity_and_baseline_resource_names_follow_their_adopt
     assert original["provenance"]["source_kind"] == "candidate_adoption" and original["provenance"]["algorithm"] is not None
     assert next(row for row in original["tasks"] if row["sequence"] == 2)["supplier_ref"] == case.ref("supplier", "XS1")
     old_directory = {row["ref"]: row for row in original["resources"]}
-    assert old_directory[case.ref("machine", "M1")]["label"] == "Renamed current M1"
-    assert old_directory[case.ref("operator", "O1")]["label"] == "Renamed current O1"
+    assert old_directory[case.ref("machine", "M1")]["label"] == "Lathe 1"
+    assert old_directory[case.ref("operator", "O1")]["label"] == "Operator 1"
     assert old_directory[case.ref("supplier", "XS1")]["label"] == "First supplier"
     current_external = next(row for row in data["tasks"] if row["sequence"] == 2)
     assert current_external["supplier_ref"] == case.ref("supplier", "XS2")
     baseline = data["projections"]["baseline"]
     assert baseline["state"] == "available", baseline
-    assert baseline["compared_fields"] == ["start", "end", "machine_ref", "operator_ref"]
+    assert baseline["compared_fields"] == ["start", "end", "machine_ref", "operator_ref", "supplier_ref"]
     assert baseline["items"] == [] and baseline["item_count"] == 2 and baseline["items_complete"] is False
     detail = follow_up_fixture(api, "trial adopted baseline", current, "baseline")
     baseline_detail = detail["payload"]["data"]
@@ -139,12 +147,15 @@ def test_formal_supplier_identity_and_baseline_resource_names_follow_their_adopt
     external_item = next(row for row in baseline_detail["items"] if row["before"]["sequence"] == 2)
     before_external = external_item["before"]
     assert before_external["supplier_ref"] == case.ref("supplier", "XS1")
+    assert before_external["supplier_label"] == "First supplier"
+    assert "supplier_ref" in external_item["changed_fields"]
+    assert current_external["supplier_label"] == "Second supplier"
     assert external_item["after"] == {"task_ref": current_external["task_ref"]}
     directory = {row["ref"]: row for row in data["resources"]}
     assert directory[case.ref("machine", "M1")]["label"] == "Lathe 1"
     assert directory[case.ref("operator", "O1")]["label"] == "Operator 1"
-    assert directory[case.ref("machine", "M2")]["label"] == "Renamed current M2"
-    assert directory[case.ref("operator", "O2")]["label"] == "Renamed current O2"
+    assert directory[case.ref("machine", "M2")]["label"] == "Lathe 2"
+    assert directory[case.ref("operator", "O2")]["label"] == "Operator 2"
     assert directory[case.ref("supplier", "XS1")]["label"] == "First supplier"
     assert directory[case.ref("supplier", "XS2")]["label"] == "Second supplier"
     assert case.ref("supplier", "XS3") not in directory
@@ -156,3 +167,111 @@ def test_formal_supplier_identity_and_baseline_resource_names_follow_their_adopt
     del paged["expected"]["data"]["page"]
     paged["expected"]["data"].update(items=baseline_detail["items"], items_complete=True)
     run_probe(tmp_path, [old, current, detail, paged])
+
+
+def _rename(case, suffix):
+    for number in (1, 2, 3):
+        case.conn.execute("UPDATE Machines SET name=? WHERE machine_id=?", (f"Lathe {number}{suffix}", f"M{number}"))
+        case.conn.execute("UPDATE Operators SET name=? WHERE operator_id=?", (f"Operator {number}{suffix}", f"O{number}"))
+    case.conn.commit()
+
+
+def _run(case, key, at):
+    settings = case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-20")
+    accepted = case.accept(key="segment-names-run-" + key, settings=settings)
+    run = WorkbenchRunWorker(case.conn, clock=lambda: at).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert run["state"] == "complete", run
+    return run["candidates"][0]["candidate_ref"]
+
+
+def _adopt(case, ref, key, at):
+    adopter = candidate_adopter(case.conn, clock=lambda: at)
+    preview = adopter.preview(ref)
+    assert preview["validation"]["can_adopt"], preview["validation"]
+    return adopter.adopt(ref, preview["write_context"]["write_token"], "segment-names-adopt-" + key, INTENT)["data"]["official_plan"]
+
+
+def _segment_names(api, plan):
+    workspace = api.read("/" + plan["plan_ref"] + "/workspace")
+    return workspace, {
+        task["operation_ref"]: [(seg["role"], seg["machine"]["label"], seg["operator"]["label"])
+                                for seg in task["occupied_segments"]]
+        for task in workspace["data"]["tasks"]
+    }
+
+
+@pytest.mark.parametrize("entry", ["adopt", "save_and_adopt"])
+def test_official_names_follow_each_segment_owner_after_renames_between_draft_and_save(trial_case, entry):
+    """A3：完工种子、在制续占与暂停后从 M1 改到 M2 的余段，建稿与保存之间给设备和人员改名，再普通采用或一步保存并采用：
+    实绩段、保留安排和续占取建稿名，真新槽取保存名，同一人员 O1 在 M1 历史段与 M2 新槽上各显示一套名称；正式排程行、
+    冻结实绩段读出的占用明细与 CSV 导出逐段一致，采用后再改名也不漂移。候选采用的冻结段取生成快照名。"""
+    case = trial_case
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
+    case.batch("B2")
+    seed = case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1)
+    wip = case.operation("B2", seq=2, machine_id="M3", operator_id="O3", unit_hours=1)
+    case.conn.commit()
+    v1_at = datetime(2026, 9, 10, 7)
+    v1 = _adopt(case, _run(case, "v1-0001", v1_at), "v1-0001", v1_at)
+    for op_id, quantity, start, end, machine, operator in (
+        (case.op_id, 1, "08", "09", "M1", "O1"), (seed, 3, "08", "09", "M2", "O2"), (wip, 1, "09", "10", "M3", "O3"),
+    ):
+        report_internal(case, v1["version"], op_id, quantity, start=f"2026-09-10T{start}:00:00",
+                        end=f"2026-09-10T{end}:00:00", hours=1.0, machine=machine, operator=operator)
+    paused_ref, seed_ref, wip_ref = (op_ref(case.conn, op_id) for op_id in (case.op_id, seed, wip))
+    progress = WorkbenchExecutionProgressService(case.conn, clock=lambda: datetime(2026, 9, 10, 10))
+    assert progress.register_pause(paused_ref, {"reason": "让机转产", "declared_operator": "班长"},
+                                   request_key="segment-names-pause-0001")["result"] == "committed"
+    estimated = WorkbenchExecutionProgressService(case.conn, clock=lambda: NOW).set_finish_estimate(
+        wip_ref, {"estimated_finish_at": "2026-09-10T15:00:00", "declared_operator": "班长"},
+        request_key="segment-names-estimate-01")
+    assert estimated["result"] == "committed", estimated
+    # 候选生成之后、采用之前改名：候选采用的冻结段仍是生成快照里的名称。
+    candidate = _run(case, "v2-0001", NOW)
+    _rename(case, " A")
+    v2 = _adopt(case, candidate, "v2-0001", NOW)
+    api = make_api(case.path)
+    _, generated = _segment_names(api, v2)
+    assert {seg[1:] for segs in generated.values() for seg in segs if seg[0] == "actual"} == {
+        ("Lathe 1", "Operator 1"), ("Lathe 2", "Operator 2"), ("Lathe 3", "Operator 3")}
+
+    draft = create(case, {"base": {"plan_ref": v2["plan_ref"]}}, key="segment-names-create-0001")
+    _rename(case, " W")
+    moved = move(case, draft, paused_ref, machine="M2", operator="O1", start="2026-09-10T13:00:00",
+                 key="segment-names-move-000001")
+    assert moved["validation"]["constraints_status"] == "valid", moved["validation"]
+    if entry == "adopt":
+        saved = trial_service(case.conn).save(moved["draft_ref"], {"name": "Segment names"},
+                                              moved["write_context"]["write_token"], "segment-names-save-000001")["data"]
+        adopter, ref = trial_adopter(case.conn, clock=lambda: NOW), saved["scenario_ref"]
+        preview = adopter.preview(ref)
+        adopt, value = adopter.adopt, INTENT
+    else:
+        adopter, ref = WorkbenchTrialSaveAndAdoptService(
+            case.conn, integration_enabled=True, context_factory=issue_write_context,
+            context_admitter=admit_write_context, clock=lambda: NOW), moved["draft_ref"]
+        preview = adopter.preview_save_and_adopt(ref, expected_revision=moved["revision"])
+        adopt, value = adopter.save_and_adopt, {"name": "Segment names", **INTENT}
+    assert preview["validation"]["can_adopt"], preview["validation"]
+    adopted = adopt(ref, preview["write_context"]["write_token"], "segment-names-trial-adopt-1", value)
+    assert adopted["result"] == "committed", adopted
+    _rename(case, " Z")
+
+    workspace, segments = _segment_names(api, adopted["data"]["official_plan"])
+    assert {task["operation_ref"]: (task["machine_label"], task["operator_label"])
+            for task in workspace["data"]["tasks"]} == {
+        paused_ref: ("Lathe 2 W", "Operator 1 W"), seed_ref: ("Lathe 2 A", "Operator 2 A"),
+        wip_ref: ("Lathe 3 A", "Operator 3 A")}
+    assert segments == {
+        paused_ref: [("actual", "Lathe 1 A", "Operator 1 A"), ("planned", "Lathe 2 W", "Operator 1 W")],
+        seed_ref: [("actual", "Lathe 2 A", "Operator 2 A")],
+        wip_ref: [("actual", "Lathe 3 A", "Operator 3 A"), ("planned", "Lathe 3 A", "Operator 3 A")],
+    }
+    exported = api.get("/" + adopted["data"]["official_plan"]["plan_ref"] + "/export", format="csv",
+                       snapshot_ref=workspace["meta"]["snapshot_ref"])
+    assert exported.status_code == 200, exported.get_data(as_text=True)
+    operations = {task["task_ref"]: task["operation_ref"] for task in workspace["data"]["tasks"]}
+    rows = {}
+    for row in csv.DictReader(StringIO(exported.data.decode("utf-8-sig"))):
+        rows.setdefault(operations[row["任务编号"][1:]], []).append((row["设备名称"][1:], row["人员名称"][1:]))
+    assert rows == {ref: [seg[1:] for seg in segs] for ref, segs in segments.items()}

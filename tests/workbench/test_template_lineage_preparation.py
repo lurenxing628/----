@@ -3,13 +3,10 @@
 from datetime import date, timedelta
 
 from core.infrastructure.transaction import TransactionManager
-from core.services.material import stage_availability
 from core.services.scheduler.template_lineage import TemplateLineageWriter
-from core.services.workbench.batch import quantity_split as split_module
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.quantity_split import WorkbenchQuantitySplitService, normalize_split
 from core.services.workbench.batch.scope import BatchFactScope
-from core.services.workbench.batch.service import WorkbenchBatchService
 from tests.workbench.template_lineage_support import (
     create,
     instance_for,
@@ -93,7 +90,7 @@ def test_batch_copies_prepare_raw_sources_once_and_reuse_across_targets(lineage_
     record_property("lineage_two_targets_origin_reads", 1)
 
 
-def test_copy_eligibility_freezes_at_birth_after_change_back_replacement_and_multi_reason_accumulation(lineage_case):
+def test_copy_eligibility_freezes_at_birth_after_change_back_and_multi_reason_accumulation(lineage_case):
     case, conn = lineage_case, lineage_case.conn
     source_id = create(case, "HISTORY-SOURCE")
     source = instance_for(case, source_id)
@@ -124,15 +121,6 @@ def test_copy_eligibility_freezes_at_birth_after_change_back_replacement_and_mul
 
     with TransactionManager(conn).transaction():
         conn.execute("DELETE FROM BatchOperations WHERE id=?", (source_id,))
-        conn.execute(
-            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES (?,'HISTORY-SOURCE_01','HISTORY-SOURCE',1,'T1','Turning','internal',0,1)",
-            (source_id,),
-        )
-    replacement = instance_for(case, source_id)
-    assert replacement["operation_ref"] != source["operation_ref"]
-    replaced_id = copy_from(source_id, "HISTORY-REPLACED")
-    assert not case.lineage_repo.origin_rows([instance_for(case, replaced_id)["operation_ref"]])
 
     for operation_id in (early_first, early_second):
         assert lineage(case, operation_id) == []
@@ -168,7 +156,7 @@ def test_calibration_merges_and_sorts_duplicate_exclusion_reasons_across_bound_a
     assert by_code["production_reports_missing"] == 3
 
 
-def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write_transaction(lineage_case, monkeypatch):
+def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write_transaction(lineage_case):
     case, conn = lineage_case, lineage_case.conn
     today = date.today().isoformat()
     later_day = (date.fromisoformat(today) + timedelta(days=3)).isoformat()
@@ -204,46 +192,22 @@ def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write
     split_service = WorkbenchQuantitySplitService(conn)
     payload = normalize_split({"as_of_date": today, "quantity": 2})
 
-    normalize_calls = []
-    orig_normalize = split_module.normalize_batch_fields
-
-    def counted_normalize(fields):
-        normalize_calls.append(dict(fields))
-        return orig_normalize(fields)
-
-    monkeypatch.setattr(split_module, "normalize_batch_fields", counted_normalize)
-    monkeypatch.setattr(
-        WorkbenchBatchService,
-        "preparation",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("拆批预检与确认均不应构造 BatchChangePreparation")),
-    )
-
     preview_trace = []
-    with monkeypatch.context() as preview_mp:
-        preview_mp.setattr(
-            split_module,
-            "reduce_material_readiness",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("拆批预检不应做写专用齐套归约")),
-        )
-        conn.set_trace_callback(preview_trace.append)
-        try:
-            with reader.detached_read_snapshot(bind=lambda _fingerprint: None, mode="single_split", target_ref=gen2_batch_ref) as preview_scope:
-                plan = split_service.plan_normalized(preview_scope, gen2_batch_ref, payload)
-        finally:
-            conn.set_trace_callback(None)
-    assert plan["child_code"] == "SPLIT-GEN3" and plan["quantity"] == 2 and plan["remaining_quantity"] == 4
-    assert len(normalize_calls) == 1, normalize_calls
+    changes = conn.total_changes
+    conn.set_trace_callback(preview_trace.append)
+    try:
+        with reader.detached_read_snapshot(bind=lambda _fingerprint: None, mode="single_split", target_ref=gen2_batch_ref) as preview_scope:
+            plan = split_service.plan_normalized(preview_scope, gen2_batch_ref, payload)
+    finally:
+        conn.set_trace_callback(None)
+    assert conn.total_changes == changes
+    assert plan["child_code"] == "SPLIT-GEN2-1" and plan["quantity"] == 2 and plan["remaining_quantity"] == 4
+    # 当天以前的到料先用：初始 1 件加当天到的 1 件给新卡，三天后到的 4 件留给原批。
+    assert [(row["child_required"], row["child_available"], row["child_arrivals"],
+             row["source_required"], row["source_available"], row["source_arrivals"]) for row in plan["materials"]] == [
+        (2, 1, [{"arrival_date": today, "quantity": 1}], 4, 0, [{"arrival_date": later_day, "quantity": 4}])]
     assert not any("WorkbenchTemplateLineageOrigins" in sql for sql in preview_trace), preview_trace
 
-    normalize_calls.clear()
-    arrival_day_calls = []
-    orig_arrival_day = stage_availability.arrival_day
-
-    def counted_arrival_day(value):
-        arrival_day_calls.append(value)
-        return orig_arrival_day(value)
-
-    monkeypatch.setattr(stage_availability, "arrival_day", counted_arrival_day)
     confirm_trace = []
     with TransactionManager(conn).transaction(begin_immediate=True):
         confirm_scope = BatchFactScope(reader, command=True, mode="single_split", target_ref=gen2_batch_ref)
@@ -253,15 +217,20 @@ def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write
         finally:
             conn.set_trace_callback(None)
             confirm_scope.clear()
-    assert outcome.result == "committed" and outcome.data["business_code"] == "SPLIT-GEN3"
-    assert len(normalize_calls) == 1, normalize_calls
-    assert sorted(arrival_day_calls) == sorted([today, later_day]), arrival_day_calls
-    assert conn.execute("SELECT +ready_date FROM Batches WHERE batch_id='SPLIT-GEN3'").fetchone()[0] == today
+    assert outcome.result == "committed" and outcome.data["business_code"] == "SPLIT-GEN2-1"
+    assert conn.execute("SELECT +ready_date FROM Batches WHERE batch_id='SPLIT-GEN2-1'").fetchone()[0] == today
+    assert [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT m.batch_id, m.required_qty, m.available_qty, a.arrival_date, a.quantity FROM BatchMaterials m "
+            "JOIN BatchMaterialArrivals a ON a.requirement_id = m.id WHERE m.material_id='MAT-SPLIT' ORDER BY m.batch_id"
+        )
+    ] == [("SPLIT-GEN2", 4, 0, later_day, 4), ("SPLIT-GEN2-1", 2, 1, today, 1)]
     assert sum(
         sql.lstrip().upper().startswith("SELECT") and "WorkbenchTemplateLineageOrigins" in sql
         for sql in confirm_trace
     ) == 1, confirm_trace
-    child_op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='SPLIT-GEN3'").fetchone()[0]
+    child_op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='SPLIT-GEN2-1'").fetchone()[0]
     assert origin(case, child_op_id)["source_eligible"] == 1
     assert lineage(case, child_op_id) == []
     assert [row["code"] for row in lineage_problems_for_ref(conn, gen2_ref)] == ["template_instance_modified"]

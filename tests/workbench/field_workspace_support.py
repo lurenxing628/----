@@ -1,6 +1,5 @@
 """AK-only Flask fixture, backed exclusively by pytest's temporary SQLite path."""
 
-import json
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -17,6 +16,11 @@ from web.runtime_host import install_wall_clock
 BASE = '/api/workbench/v1/execution'
 # Field reads are POSTs; like GETs and previews they run on a query-only connection.
 READS = {'workbench.field_tasks', 'workbench.field_task', 'workbench.field_file_template', 'workbench.field_file_export'}
+
+
+def report_export_row(row, **overrides):
+    """补齐生产完整 16 键（含末尾 2 个只读计划参考列），供测试调用 encode_reports。"""
+    return {'planned_machine_label': None, 'planned_operator_label': None, **row, **overrides}
 
 
 def success(response):
@@ -77,10 +81,9 @@ class FieldAPI:
         body = self.body(task['execution']['write_context'], values or self.case.values(2))
         return success(self.client.post(BASE + '/tasks/' + task['task_ref'] + '/reports', json=body))
 
-    def upload(self, content, reading=None):
-        reading = reading or self.read()
-        return self.client.post(BASE + '/files/preview', data={'file': (BytesIO(content), 'field.xlsx'),
-            'scope': json.dumps(reading['data']['scope']), 'snapshot_ref': reading['meta']['snapshot_ref']})
+    def upload(self, content):
+        """导入预检只收文件：不带页面范围与读票。"""
+        return self.client.post(BASE + '/files/preview', data={'file': (BytesIO(content), 'field.xlsx')})
 
     def confirm_body(self, preview):
         return self.body(preview['data']['write_context'], {'preview_ref': preview['data']['preview_ref']})

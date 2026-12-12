@@ -1,6 +1,7 @@
 """D06 database fixtures and command harness, with independent row oracles."""
 
 from copy import deepcopy
+from datetime import datetime
 from uuid import uuid4
 
 import pytest
@@ -10,6 +11,9 @@ from core.services.workbench.resource.queries import WorkbenchResourceQueryServi
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from tests._support.sqlite_snapshot import table_rows
 from tests.workbench.identity_metadata_support import insert_row, seed_resources
+
+# 资源写口的应用墙钟时刻：工种类别、供应商状态与承接能力变化时结算工艺确认章用它。
+WRITE_NOW = datetime(2026, 10, 18, 10, 0)
 
 ENTITY_TABLES = {
     "op_type": ("OpTypes", "op_type_id", "OT1"),
@@ -45,7 +49,8 @@ def resource_database(schema_conn):
 
 
 def identity_for(conn, kind, code=None):
-    return WorkbenchIdentityRepository(conn).find_active(kind, code or ENTITY_TABLES[kind][2])
+    code = code or ENTITY_TABLES[kind][2]
+    return WorkbenchIdentityRepository(conn).active_map(kind, [code])[code]
 
 
 def resource_row(conn, kind, code=None):
@@ -60,7 +65,6 @@ def run_resource(conn, kind, action, payload, *, code=None):
     identity = None
     if action != "create":
         identity = identity_for(conn, kind, code)
-        assert identity is not None
 
     def guard(_ticket):
         assert conn.in_transaction
@@ -71,11 +75,10 @@ def run_resource(conn, kind, action, payload, *, code=None):
 
     def mutate(change):
         assert conn.in_transaction
-        outcome = reader.domain.apply_prepared(change)
+        outcome = reader.domain.apply_prepared(change, now=WRITE_NOW)
         assert conn.in_transaction
         if action != "delete":
             current = identity_for(conn, kind, outcome.data["business_code"])
-            assert current is not None
             _, snapshot = WorkbenchResourceQueryService(conn, kind).record_state(current.ref)
             assert snapshot["record"] == resource_row(conn, kind, outcome.data["business_code"])
         return outcome
@@ -92,6 +95,4 @@ def create_catalog(conn, kind, code=None, fields=None):
     payload = {"business_code": code, "label": code,
                "fields": deepcopy(FIXED_FIELDS if kind == "shift_profile" and fields is None else fields or {})}
     run_resource(conn, kind, "create", payload)
-    identity = identity_for(conn, kind, code)
-    assert identity is not None
-    return identity
+    return identity_for(conn, kind, code)

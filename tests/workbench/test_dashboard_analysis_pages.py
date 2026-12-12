@@ -1,5 +1,7 @@
 """Dashboard summaries cover complete facts while every detail stays reachable."""
 
+from datetime import datetime
+
 import pytest
 
 from tests.workbench.dashboard_support import api, source_rows
@@ -103,15 +105,15 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
     assert complete == 3
     built, projected, active_report_reads, sql = [], [], [], []
     operation = execution._operation
-    project_op = execution.project_loaded_operation_with_task_refs
+    project_op = execution.project_loaded_operation
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 
     orig_active = WorkbenchExecutionRepository.active_reports
     monkeypatch.setattr(execution, "_operation", lambda *args: built.append(args[1]["task_ref"]) or operation(*args))
     monkeypatch.setattr(
         execution,
-        "project_loaded_operation_with_task_refs",
-        lambda ledger, ref, *rest: projected.append(ref) or project_op(ledger, ref, *rest),
+        "project_loaded_operation",
+        lambda ledger, ref: projected.append(ref) or project_op(ledger, ref),
     )
     monkeypatch.setattr(
         WorkbenchExecutionRepository,
@@ -124,11 +126,12 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
             "operation_rows",
             lambda *args, **kwargs: pytest.fail("非报工分区直接由同快照 Schedule 行建立任务绑定，不查台账工序"),
         )
-        narrow_patch.setattr(
-            WorkbenchExecutionRepository,
-            "task_rows",
-            lambda *args, **kwargs: pytest.fail("非报工分区直接由同快照 Schedule 行建立任务绑定，不查台账任务"),
-        )
+        for name in ("in_use_task_rows", "archived_task_rows"):
+            narrow_patch.setattr(
+                WorkbenchExecutionRepository,
+                name,
+                lambda *args, **kwargs: pytest.fail("非报工分区直接由同快照 Schedule 行建立任务绑定，不查台账任务"),
+            )
         non_material_states = []
         material_state = None
         non_material_sql = []
@@ -152,9 +155,9 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
                 non_material_sql.extend(section_sql)
             assert data["pagination"]["totals"]["execution"] == complete, section
             assert data["execution"] == [] and built == [] and projected == [] and active_report_reads == [], section
-    assert not any("FROM WorkbenchPlanSourceRefs" in stmt for stmt in sql), [
-        stmt for stmt in sql if "WorkbenchPlanSourceRefs" in stmt
-    ]
+    # 非报工分区只为在用任务范围点查一次工序身份（找出已退出在用的任务），不查台账工序与任务。
+    identity_reads = [stmt for stmt in sql if "FROM WorkbenchPlanSourceRefs" in stmt]
+    assert len(identity_reads) == 6 and all("ScheduleBatchWithdrawals" in stmt for stmt in identity_reads), identity_reads
     for mat_table in ("BatchMaterialArrivals", "BatchMaterials", "Materials"):
         assert not any(f'"{mat_table}"' in stmt or f"FROM {mat_table}" in stmt for stmt in non_material_sql), (
             mat_table,
@@ -217,7 +220,7 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
         admit_context=lambda *_: noop,
     )
     with reader.read_snapshot():
-        cached_sources = reader.load(NOW)
+        cached_sources = reader.load(datetime(2026, 9, 9, 11, 30))
     reader.project(cached_sources)
     assert cached_sources.facts.observations("actual")[1]["unknown_count"] >= 1
     monkeypatch.setattr(
@@ -499,18 +502,11 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
 ):
     """R4-MIN-5 + R4-MIN-6 + R4-OD-10a + R4-OD-10d：待排齐套分页只按当页批次读物料（不被其他待排批 >50,000 行卡死）；
     首读 404/413 零签票、旧票续读先返 409；看板不二次查 Batches，单条处置历史不跑 SELECT COUNT(*)。"""
-    from data.repositories.workbench_plan_delivery_repo import WorkbenchPlanDeliveryRepository
     from tests.workbench.dashboard_support import api, connect, follow
     from web.public_token_registry import _EXTENSION_KEY
     from web.routes.workbench import dashboard_analysis as analysis_route
 
     case = dashboard_case
-    monkeypatch.setattr(
-        WorkbenchPlanDeliveryRepository,
-        "list_batches_by_ids",
-        lambda *_a, **_kw: pytest.fail("DashboardFacts 已持活跃 Batches，不应二次查 list_batches_by_ids"),
-    )
-
     sql_log = []
 
     def traced_connect(path):
@@ -555,8 +551,11 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     case.conn.commit()
 
     # 未删任何物料数据下：首屏整页、交期分类与独立分析物料分页全部返回 200，物料分类标记 unavailable、risk_count 为 None，已登记处置保留。
+    sql_log.clear()
     full_dash = client.get(BASE)
     assert full_dash.status_code == 200, full_dash.get_json()
+    # 活表批次只为待排池与齐套整表读一次；交付读本版批次头，不二次查 Batches。
+    assert sum('FROM "Batches"' in stmt for stmt in sql_log) == 1, sql_log
     full_data = full_dash.get_json()["data"]
     assert full_data["categories"]["material"]["state"] == "unavailable"
     assert full_data["categories"]["material"]["risk_count"] is None

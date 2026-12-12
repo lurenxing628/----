@@ -31,6 +31,7 @@ def browser(data, program):
     bootstrap = r"""
 const assert=require('node:assert/strict'), fs=require('node:fs'), path=require('node:path'), vm=require('node:vm');
 const {compile}=require('./scripts/workbench/compile.cjs');
+const {createHookHost}=require('./tests/_support/hook_host.cjs');
 const data=JSON.parse(fs.readFileSync(0,'utf8')), window={__wbStubs:{'ResourceControls.jsx':{},'MasterOverviewTable.jsx':{}}}, React={};
 const context=vm.createContext({window,React});
 const plain=value=>JSON.parse(JSON.stringify(value)), app='frontend/workbench/app/';
@@ -72,7 +73,7 @@ def test_exact_issue_and_cell_keys_filter_and_restore_the_same_business_values()
     browser({"master": master, "key": cell.key, "ref": ref}, r"""
 const C=context.__wbRuntime.getModule('MasterOverviewContract.js'), M=context.__wbRuntime.getModule('ResourceTableFilterModel.js'),
   ResourceWorkspace=context.__wbRuntime.getModule('ResourceWorkspace.jsx'), CalibrationAPI=context.__wbRuntime.getModule('CalibrationAPI.js'),
-  {readContext:readMasterOverviewContext}=context.__wbRuntime.getModule('MasterOverviewWorkspace.jsx'), ref=data.ref, fresh=data.key;
+  ref=data.ref, fresh=data.key;
 const filters={spec:{mode:'exclude',values:[fresh]}}, label={mode:'include',values:[fresh]};
 assert.deepEqual(plain(M.rules({spec:{mode:'exclude',values:[fresh,fresh]},label})),{label,spec:filters.spec});
 assert.throws(()=>M.rule({mode:'include',values:['']}));
@@ -92,13 +93,54 @@ assert.equal(calibration.page,4); assert.equal(calibration.part_ref,ref);
 assert.deepEqual(plain(calibration.column_filters),{part_no:label});
 const saved={scope:plain(C.scope({view:'issues',domain:'part',query:'保留资料'})),page:6,detail_page:3,section:'relations',
   selected:{domain:'part',entity_ref:ref,issue_ref:'e'.repeat(48)}};
-const restored=readMasterOverviewContext({read_view:saved});
-assert.deepEqual(plain(restored.selected),saved.selected); assert.equal(restored.page,6);
-assert.equal(restored.detailPage,3); assert.deepEqual(plain(restored.scope),saved.scope);
-const current=readMasterOverviewContext({read_view:{...saved,selected:{...saved.selected,issue_ref:data.master.rows[0].issue_ref}}});
-assert.equal(current.selected.entity_ref,ref); assert.equal(current.selected.issue_ref,data.master.rows[0].issue_ref);
-const empty=readMasterOverviewContext({read_view:{...saved,selected:null}});
-assert.equal(empty.selected,null);
+const masterMod=context.__wbRuntime.getModule('MasterOverviewWorkspace.jsx');
+assert.equal(masterMod.readContext,undefined,'MasterOverviewWorkspace 不再导出仅供测试的 readContext');
+assert.equal(masterMod.Statistics,undefined,'MasterOverviewWorkspace 不再导出仅供测试的 Statistics');
+assert.equal(masterMod.ListTabs,undefined,'MasterOverviewWorkspace 不再导出仅供测试的 ListTabs');
+async function mountMaster(readView, rows){
+  const host=createHookHost(), mounted=host.scope(), listCalls=[], detailProps=[];
+  let currentResult=null;
+  const react={createElement:(type,props,...children)=>({type,props:{...props,children}}),Fragment:'fragment',...host.hooks};
+  const win={addEventListener(){},removeEventListener(){},__wbStubs:{
+    'ResourceControls.jsx':{Button:'button',ErrorBox:'error',MetricValue:'metric'},
+    'MasterOverviewTable.jsx':{Table:'table',Tabs:'tabs',Pager:'pager'},
+    'MasterOverviewAPI.js':{
+      list:async (scope,page)=>{listCalls.push({scope:plain(scope),page});return {data:{scope,rows,overview:{stats:{entities:1,issues:1,affected:1,relations:0},domains:C.domains.map(([id])=>({id,count:0,attention:0,unknown:0}))},default_op_type_category:'internal',selected_detail:null,page:{number:page,size:scope.size,total:rows.length,pages:1}},meta:{snapshot_ref:'s'.repeat(32),as_of:'2026-10-01T08:00:00'}};},
+      detail:async ()=>({data:{entity:{domain:'part',ref},counts:{issues:1,relations:0,fields:0},rows:[],page:{number:1,pages:1,total:0,size:10}}}),
+    },
+    'shared/network/transport.js':{saveBlob(){}},
+    'WorkbenchPageContext.jsx':{useSnapshot(){}},
+    'WorkbenchTerms.js':{data_as_of:String,download_started:String},
+    'WorkbenchFormat.js':{dateTime:String},
+    'MasterOverviewDetail.jsx':props=>{detailProps.push(props);return null;},
+    'shared/session/query.js':{useQuery:(loader,_deps,opts)=>{
+      if(opts&&opts.enabled===false)return {loading:false,error:null,result:null,shown:null,reload(){}};
+      if(!currentResult){loader({aborted:false}).then(res=>{currentResult=res;});}
+      return {loading:!currentResult,error:null,result:currentResult,shown:currentResult,reload(){}};
+    }},
+  }};
+  const ctx=vm.createContext({window:win,React:react});
+  for(const file of compile({sources:['shared/contract/kit.js','MasterOverviewContract.js','MasterOverviewWorkspace.jsx'].map(name=>({path:name,code:fs.readFileSync(app+name,'utf8')})),check_combined:false}).outputs)
+    vm.runInContext(file.code,ctx,{filename:file.path});
+  const {MasterOverviewWorkspace}=ctx.__wbRuntime.getModule('MasterOverviewWorkspace.jsx');
+  const walk=node=>{if(!node||typeof node!=='object')return;if(typeof node.type==='function')return walk(node.type(node.props));for(const child of [].concat((node.props&&node.props.children)||[]).flat(Infinity))walk(child);};
+  walk(mounted.render('root',()=>MasterOverviewWorkspace({onNavigate(){},initialContext:{read_view:readView}})));
+  await Promise.resolve(); await Promise.resolve();
+  walk(mounted.render('root',()=>MasterOverviewWorkspace({onNavigate(){},initialContext:{read_view:readView}})));
+  mounted.unmount();
+  return {listCall:listCalls[0],detail:detailProps.at(-1)};
+}
+(async ()=>{
+  const r1=await mountMaster(saved,[{domain:'part',ref,issue_ref:'e'.repeat(48)}]);
+  assert.deepEqual(r1.listCall,{scope:saved.scope,page:6});
+  assert.equal(r1.detail.selected.entity_ref,ref); assert.equal(r1.detail.selected.issue_ref,'e'.repeat(48));
+  assert.equal(r1.detail.section,'relations'); assert.equal(r1.detail.page,3);
+  const realIssueRef=data.master.rows[0].issue_ref;
+  const r2=await mountMaster({...saved,selected:{...saved.selected,issue_ref:realIssueRef}},[{domain:'part',ref,issue_ref:realIssueRef}]);
+  assert.equal(r2.detail.selected.entity_ref,ref); assert.equal(r2.detail.selected.issue_ref,realIssueRef);
+  const r3=await mountMaster({...saved,selected:null},[{domain:'part',ref,issue_ref:realIssueRef}]);
+  assert.equal(r3.detail.selected,null);
+})().catch(error=>{console.error(error);process.exitCode=1;});
 """)
 
 

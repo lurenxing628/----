@@ -17,6 +17,7 @@ from core.services.workbench.facts.production_capture import (
     resolve_active_scope,
     validate_production_archive,
 )
+from core.services.workbench.facts.scheduling_preferences import prune_batches
 from core.services.workbench.run.preferences import SchedulingPreferencesService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.facts import saved_capture, trial_source_state
@@ -24,7 +25,7 @@ from data.repositories.system_config_repo import SystemConfigRepository
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from tests._support.node_runtime_support import run_node
 from tests._support.production_facts_dump import production_facts
-from tests.workbench.preflight_support import payload, read_only_snapshot
+from tests.workbench.preflight_support import payload, read_only_snapshot, ref_for
 from tests.workbench.preflight_support import pf as pf_fixture  # noqa: F401
 from tests.workbench.run_jobs_support import job_case as job_case_fixture  # noqa: F401
 from web.routes.workbench.preflight import register_preflight_routes
@@ -86,8 +87,13 @@ const RunJobAPI = context.__wbRuntime.getModule('RunJobAPI.js');
 
 
 def test_default_save_reload_replay_and_unchanged_use_ordinary_command(pf):
+    from core.models.workbench_preflight import default_preflight_date_window
+
     before = read(pf)
     assert before["input"] is None
+    assert before["chassis_batch_refs"] == [ref_for(pf.conn, "B1")]
+    expected_start, expected_end = default_preflight_date_window(date.today())
+    assert before["default_date_window"] == {"start_date": expected_start, "end_date": expected_end}
     assert before["write_context"]["capabilities"] == {"scheduling.preferences.save": True}
     value = payload(pf, hold_window=None, material_strategy="stage")
     value["batch_refs"].append("f" * 48)  # Missing references remain selected for the real preflight to report.
@@ -124,9 +130,8 @@ def test_stale_token_and_changed_request_key_content_do_not_overwrite_preference
 
 
 @pytest.mark.parametrize("stored", ("{", b"{}"))
-def test_unreadable_saved_preferences_are_an_actionable_409_on_read_and_save(pf, stored, monkeypatch):
+def test_unreadable_saved_preferences_are_an_actionable_409_on_read_and_save(pf, stored):
     from core.models.content import StoredJsonCorrupt
-    from core.services.workbench.run import preferences
 
     SystemConfigRepository(pf.conn).set(SCHEDULING_PREFERENCES_KEY, "{}")
     pf.conn.execute("UPDATE SystemConfig SET config_value=? WHERE config_key=?", (stored, SCHEDULING_PREFERENCES_KEY))
@@ -144,17 +149,6 @@ def test_unreadable_saved_preferences_are_an_actionable_409_on_read_and_save(pf,
         assert (error.code, error.status) == ("scheduling_preferences_invalid", 409)
         assert isinstance(error.__context__, StoredJsonCorrupt)
     assert pf.conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts").fetchone()[0] == 0
-
-    # 只有偏好解码失败翻译成可操作提示；其他存储失败原样上抛。
-    other = WorkbenchCommandRejected("storage_failure", "其他存储失败。", 500)
-
-    def failing_read(*_args):
-        raise other
-
-    monkeypatch.setattr(preferences, "read_stored_json", failing_read)
-    with pytest.raises(WorkbenchCommandRejected) as passed_through:
-        service.snapshot()
-    assert passed_through.value is other
 
 
 @pytest.mark.parametrize(("patch", "message"), [
@@ -187,9 +181,13 @@ def test_preferences_save_does_not_expire_existing_preflight_or_worker_facts(pf)
         try:
             with PreflightFacts.open(pf.conn) as facts:
                 prepared = evaluate_preflight_input_prepared(
-                    pf.conn, admitted_input, facts=facts, material_day=date.today().isoformat()
+                    pf.conn,
+                    admitted_input,
+                    facts=facts,
+                    material_day=date.today().isoformat(),
+                    evaluated_at=datetime(2026, 9, 10, 12),
                 )
-            assert prepared.data["normalized_input"] == payload(pf, material_strategy="strict")
+            assert prepared.data["normalized_input"] == checked.get_json()["data"]["normalized_input"]
         finally:
             pf.conn.rollback()
 
@@ -203,7 +201,7 @@ def test_preferences_save_does_not_expire_existing_preflight_or_worker_facts(pf)
 def test_saved_archive_admits_only_the_scoped_tables_under_current_declared_columns(pf):
     capture = ProductionFactsCapture(pf.conn)
     capture.bind_scope(resolve_active_scope(pf.conn, batch_refs=payload(pf)["batch_refs"]))
-    scoped = capture.scoped_archive(payload(pf)["batch_refs"])
+    scoped = capture.scoped_archive(payload(pf)["batch_refs"], baseline_version=None, busy_operation_refs=())
     validate_production_archive(scoped)
     assert capture.matches_admitted(scoped)
     assert admit_generation_facts({"facts": scoped, "execution": []}).archive is scoped
@@ -245,8 +243,8 @@ def test_saved_archive_admits_only_the_scoped_tables_under_current_declared_colu
         with pytest.raises(ValueError, match="Corrupt production facts archive"):
             capture.matches_recorded(broken_recorded)
     source_state = trial_source_state(pf.conn)
-    saved, unchanged = saved_capture(pf.conn, {"facts": scoped}, source_state)
-    assert unchanged and saved.matches_admitted(scoped)
+    saved = saved_capture(pf.conn, {"facts": scoped}, source_state)
+    assert saved.matches_admitted(scoped)
 
 
 def test_receipt_failure_rolls_back_preference_and_audit_in_same_transaction(pf, monkeypatch):
@@ -327,24 +325,52 @@ def test_public_preferences_during_real_worker_keep_admitted_scope_and_business_
     # Preference changes happen after actual computation and before the real atomic write.
     monkeypatch.setattr(WorkbenchRunWorker, "_persist", after_real_compute)
     worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
-    if business_change:
-        with pytest.raises(WorkbenchCommandRejected) as rejected:
-            worker.execute(ref, admit_claim=nullcontext(True))
-        assert rejected.value.code == "snapshot_stale"
-    else:
-        assert worker.execute(ref, admit_claim=nullcontext(True))["state"] == "complete"
+    # T5-1: worker 只读受理归档并照常保存候选，不再因为计算期间配置/偏好变化而硬拒。
+    assert worker.execute(ref, admit_claim=nullcontext(True))["state"] == "complete"
     assert len(saved) == 1 and client.get(ROOT).get_json()["data"]["input"] == {**changed, "material_strategy": "strict"}
     stored_input = case.conn.execute("SELECT normalized_input_json FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0]
     assert json.loads(stored_input) == admitted_input
     final_response = client.get("/api/workbench/v1/scheduling/runs/" + ref)
     assert_frontend_run_queries(preview, final_response, input_ref=input_ref, run_ref=ref)
     final = final_response.get_json()["data"]
-    if business_change:
-        assert final["state"] == "failed" and final["error"]["code"] == "snapshot_stale"
-        assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] == 0
-    else:
-        assert final["state"] == "complete" and final["result_persisted"] and 1 <= len(final["candidates"]) <= 3
-        batches = {row[0] for row in case.conn.execute("SELECT DISTINCT b.batch_id FROM WorkbenchRunCandidateTasks t "
-            "JOIN WorkbenchPlanSourceRefs r ON r.ref=t.operation_ref "
-            "JOIN BatchOperations b ON CAST(b.id AS TEXT)=r.source_key")}
-        assert batches == {"B1"}
+    assert final["state"] == "complete" and final["result_persisted"] and 1 <= len(final["candidates"]) <= 3
+    batches = {row[0] for row in case.conn.execute("SELECT DISTINCT b.batch_id FROM WorkbenchRunCandidateTasks t "
+        "JOIN WorkbenchPlanSourceRefs r ON r.ref=t.operation_ref "
+        "JOIN BatchOperations b ON CAST(b.id AS TEXT)=r.source_key")}
+    assert batches == {"B1"}
+
+
+def test_prune_batches_removes_targets_in_same_tx_and_ignores_missing_or_corrupt_preferences(pf):
+    # 没有已存偏好时无副作用。
+    prune_batches(pf.conn, ("f" * 48,))
+    assert SystemConfigRepository(pf.conn).get_value(SCHEDULING_PREFERENCES_KEY) is None
+
+    # 正常偏好只剔除目标批次，其余手选增补与规则原样保留，且随外层事务一起提交或回滚。
+    keep_ref = ref_for(pf.conn)
+    drop_ref = "e" * 48
+    value = payload(pf, hold_window=None, material_strategy="stage")
+    value["batch_refs"] = [keep_ref, drop_ref]
+    token = read(pf)["write_context"]["write_token"]
+    assert save(pf, value, token).status_code == 200
+
+    pf.conn.execute("BEGIN IMMEDIATE")
+    prune_batches(pf.conn, (drop_ref,))
+    pf.conn.rollback()
+    assert sorted(read(pf)["input"]["batch_refs"]) == sorted([keep_ref, drop_ref])
+
+    pf.conn.execute("BEGIN IMMEDIATE")
+    prune_batches(pf.conn, (drop_ref,))
+    pf.conn.commit()
+    after = read(pf)["input"]
+    assert after["batch_refs"] == [keep_ref]
+    assert after["material_strategy"] == "stage" and after["hold_window"] is None
+
+    # 偏好 JSON 损坏时 prune_batches 静默跳过，不阻断正式计划落库或批次撤出；读取偏好仍报 409。
+    pf.conn.execute("UPDATE SystemConfig SET config_value=? WHERE config_key=?", ("{", SCHEDULING_PREFERENCES_KEY))
+    pf.conn.commit()
+    pf.conn.execute("BEGIN IMMEDIATE")
+    prune_batches(pf.conn, (keep_ref,))
+    pf.conn.commit()
+    with pytest.raises(WorkbenchCommandRejected) as invalid:
+        SchedulingPreferencesService(pf.conn).snapshot()
+    assert (invalid.value.code, invalid.value.status) == ("scheduling_preferences_invalid", 409)

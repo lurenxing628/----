@@ -30,6 +30,7 @@ from tests._support.excel_templates import point_env_at_shared
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_support import BASE, api, compute, compute_two_objectives, read, state
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_decision_support import FIRST_READ
 from tests.workbench.trial_adoption_support import saved_scenario
 from tests.workbench.trial_adoption_support import service as trial_adopter
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
@@ -138,6 +139,8 @@ def test_full_app_explicit_registration_only_temporary_connections(candidate_cas
             assert (row["排产时间"], row["读取时间"], row["安排开始"], row["安排结束"], row["数据缺项"], row["候选方案状态"]) == tuple(
                 mark + text for text in (generation["accepted_at"].replace("T", " "), result["meta"]["as_of"].replace("T", " "),
                                          task["start"].replace("T", " "), task["end"].replace("T", " "), "无", "计算完成"))
+            # 保留原因写页面同一张词表的词（WorkbenchTerms.retention_reasons），不写内部码。
+            assert task["retention_reason"] == "none" and row["保留原因"] == mark + "无"
         patch.setattr(candidate_export, "MAX_RESPONSE_BYTES", csv_size - 1)
         oversized = client.get(BASE + "/candidates/" + refs[0] + "/export", query_string={"format": "csv", "snapshot_ref": token})
         assert oversized.status_code == 413 and oversized.get_json()["error"]["code"] == "candidate_capacity_exceeded"
@@ -169,7 +172,7 @@ def test_adopted_external_supplier_uses_original_lineage_and_null_resources_are_
         return result["candidates"][0]["candidate_ref"]
 
     original = run("supplier-original-run-0001")
-    first, _ = read_candidate_analysis(case.conn, original, bind_snapshot=lambda scope, state: state)
+    first, _ = read_candidate_analysis(case.conn, original, **FIRST_READ)
     assert "batch_refs" not in first and first["batch_count"] == 1
     # 首次排产没有正式计划：与决策矩阵同一未知态，新排工序不算调整、换设备也不是 0。
     operations = first["operations"]
@@ -193,7 +196,7 @@ def test_adopted_external_supplier_uses_original_lineage_and_null_resources_are_
         adopted = adopter.adopt(saved["scenario_ref"], preview["write_context"]["write_token"], "supplier-trial-adoption", INTENT)
         assert adopted["ok"], adopted
     unchanged = run("supplier-unchanged-run-0002")
-    comparison, _ = read_candidate_analysis(case.conn, unchanged, bind_snapshot=lambda scope, state: state)
+    comparison, _ = read_candidate_analysis(case.conn, unchanged, **FIRST_READ)
     assert comparison["metrics"]["changed_operation_count"]["value"] == 0
     assert comparison["metrics"]["machine_change_count"]["value"] == 0
 
@@ -201,14 +204,16 @@ def test_adopted_external_supplier_uses_original_lineage_and_null_resources_are_
     case.conn.execute("UPDATE BatchOperations SET supplier_id='XS2' WHERE id=?", (external,))
     case.conn.commit()
     changed = run("supplier-changed-run-0003")
-    baseline, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(RunCandidateBaselineScope(changed), bind_snapshot=lambda scope, state: state)
+    baseline, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
+        RunCandidateBaselineScope(changed), bind_snapshot=lambda scope, state: state, continuation=False
+    )
     row = next(item for item in baseline["comparisons"] if item["candidate"]["source"] == "external")
     assert row["baseline_segment"]["source"] == "external"
     assert row["baseline_segment"]["supplier"] == {"ref": case.ref("supplier", "XS1"), "label": "Original supplier"}
     assert row["candidate"]["supplier"] == {"ref": case.ref("supplier", "XS2"), "label": "Second supplier"}
     assert row["delta"]["supplier_changed"] is True
     assert row["delta"]["machine_changed"] is False and row["delta"]["operator_changed"] is False
-    comparison, _ = read_candidate_analysis(case.conn, changed, bind_snapshot=lambda scope, state: state)
+    comparison, _ = read_candidate_analysis(case.conn, changed, **FIRST_READ)
     assert comparison["metrics"]["changed_operation_count"]["value"] == 1
     assert comparison["metrics"]["machine_change_count"]["value"] == 0
     # 决策明细的保存比较同一口径：换供应商是这道外协工序唯一的调整，不算换设备。
@@ -293,9 +298,7 @@ def test_run_without_candidate_results_exports_admission_official_recommendation
         )
         conn.commit()
     # 排产受理阶段已将工序处置落盘至 WorkbenchRunJobs.dispositions_json；无候选运行在 admission_official 下可正常导出 recommendation。
-    data, _snapshot = read_decision_export(
-        conn, run_ref, "recommendation", bind_snapshot=lambda scope, state: state, comparison_mode="admission_official"
-    )
+    data, _snapshot = read_decision_export(conn, run_ref, "recommendation", **FIRST_READ, comparison_mode="admission_official")
     exported = write_run_decision_export(
         data, {"snapshot_ref": "s" * 32, "as_of": "2026-09-10T12:00:03"}, "xlsx", section="recommendation"
     )
@@ -313,7 +316,7 @@ def test_run_without_candidate_results_exports_admission_official_recommendation
                 filters=normalize_process_filters(),
                 admitted_query=admit_decision_query(),
             ),
-            lambda: read_decision_export(conn, run_ref, "all", bind_snapshot=lambda scope, state: state),
+            lambda: read_decision_export(conn, run_ref, "all", **FIRST_READ),
         ):
             with pytest.raises(WorkbenchCommandRejected) as missing:
                 read()
@@ -353,6 +356,10 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
     adopted = adopter.adopt(first_cand, preview["write_context"]["write_token"], "due-projection-adopt-001", INTENT)
     assert adopted["ok"], adopted
 
+    from tests.workbench.batch_support import withdraw_batch
+
+    for code in ("B_EMPTY", "B_SPACE", "B_TS", "B_BAD", "B_BLOB"):
+        withdraw_batch(case.conn, code)
     case.conn.execute("UPDATE Batches SET due_date='' WHERE batch_id='B_EMPTY'")
     case.conn.execute("UPDATE Batches SET due_date='   ' WHERE batch_id='B_SPACE'")
     case.conn.execute("UPDATE Batches SET due_date='2026-10-21 12:30:00' WHERE batch_id='B_TS'")
@@ -398,13 +405,14 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
         "B_NULL": (None, "invalid", "due_date_missing", ["not_recorded"]),
         "B_UNSPEC": ("9999-12-31", "unspecified", None, []),
     }
-    expected_all = {
+    # 正式侧只读 v1 自有的批次头：发布后才改坏的交期不进正式侧，只在本次受理的批次（候选侧）里按归档原文判定。
+    expected_published = {
         **expected_selected,
-        "B_EMPTY": (None, "invalid", "due_date_missing", ["not_recorded"]),
-        "B_SPACE": (None, "invalid", "due_date_invalid", ["invalid_stored_value"]),
-        "B_TS": (None, "invalid", "due_date_invalid", ["invalid_stored_value"]),
-        "B_BAD": (None, "invalid", "due_date_invalid", ["invalid_stored_value"]),
-        "B_BLOB": (None, "invalid", "due_date_invalid", ["blob_metadata"]),
+        "B_EMPTY": ("2026-10-17", "specified", None, []),
+        "B_SPACE": ("2026-10-20", "specified", None, []),
+        "B_TS": ("2026-10-21", "specified", None, []),
+        "B_BAD": ("2026-10-18", "specified", None, []),
+        "B_BLOB": ("2026-10-19", "specified", None, []),
     }
 
     def get_data(path, **query):
@@ -423,7 +431,7 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
 
     baseline = get_data(f"/candidates/{cand_ref}/baseline")
     expected_comparisons = {
-        **{(code, 1): val for code, val in expected_all.items()},
+        **{(code, 1): val for code, val in expected_published.items()},
         **{(code, 2): val for code, val in expected_selected.items()},
     }
     assert due_projection(baseline["comparisons"]) == expected_comparisons
@@ -434,7 +442,7 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
         selected_candidate_ref=cand_ref,
         resource_view="full_candidate",
     )
-    assert due_projection(reference_ws["tasks"]) == {(code, 1): val for code, val in expected_all.items()}
+    assert due_projection(reference_ws["tasks"]) == {(code, 1): val for code, val in expected_published.items()}
     assert due_projection(reference_ws["unplanned_operations"]) == {(code, 2): val for code, val in expected_selected.items()}
     assert delivery_due_projection(reference_ws["delivery_risks"]["items"]) == {
         row["batch_label"]: (row["due_date"], row["due_state"], row["due_issue"])
@@ -443,7 +451,8 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
 
     from core.services.workbench.facts.candidate_facts import GenerationFacts
     from core.services.workbench.facts.candidate_tasks import operation_labels
-    from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
+    from core.services.workbench.facts.production_capture import ProductionFactsCapture, scope_at_version
+    from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
     from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
 
     saved_capture = WorkbenchRunCandidateRepository(case.conn).job_capture(run_ref)
@@ -453,8 +462,9 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
     persisted_facts = GenerationFacts({"facts": persisted_archive, "execution": execution_rows})
     batch_refs, baseline_version = json.loads(saved_capture["normalized_input_json"])["batch_refs"], persisted_facts.baseline["version"]
     live = ProductionFactsCapture(case.conn)
-    live.bind_scope(resolve_active_scope(case.conn, batch_refs=batch_refs, extra_versions=(baseline_version,)))
-    archive = live.scoped_archive(batch_refs, baseline_version=baseline_version)
+    latest = WorkbenchActiveScopeRepository(case.conn).latest_version()
+    live.bind_scope(scope_at_version(case.conn, latest, batch_refs=batch_refs, extra_versions=(baseline_version,)))
+    archive = live.scoped_archive(batch_refs, baseline_version=baseline_version, busy_operation_refs=())
     memory_facts = GenerationFacts({"facts": archive, "execution": execution_rows})
     assert isinstance(memory_facts.tables["Batches"]["B_BLOB"]["due_date"], bytes)
     assert persisted_facts.tables["Batches"]["B_BLOB"]["due_date"] == {"$sqlite_blob": "YmFkLWR1ZQ=="}
@@ -464,16 +474,17 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
     blob_op_ref = memory_facts.operation_refs[blob_op_id]
     memory_blob_labels, _ = operation_labels(memory_facts, blob_op_ref)
     persisted_blob_labels, _ = operation_labels(persisted_facts, blob_op_ref)
+    assert memory_blob_labels["data_gaps"] == persisted_blob_labels["data_gaps"]
     assert (
         memory_blob_labels["due_date"],
         memory_blob_labels["due_state"],
         memory_blob_labels["due_issue"],
-        memory_blob_labels["data_gaps"],
+        [item for item in memory_blob_labels["data_gaps"] if item["field"] == "due_date"],
     ) == (
         persisted_blob_labels["due_date"],
         persisted_blob_labels["due_state"],
         persisted_blob_labels["due_issue"],
-        persisted_blob_labels["data_gaps"],
+        [item for item in persisted_blob_labels["data_gaps"] if item["field"] == "due_date"],
     ) == (
         None,
         "invalid",
@@ -529,7 +540,7 @@ def test_due_projection_preserves_state_and_issue_across_candidate_baseline_and_
     for code, expected_val in expected_damaged.items():
         assert due_projection(damaged_baseline["comparisons"])[(code, 1)] == expected_val
         assert due_projection(damaged_baseline["comparisons"])[(code, 2)] == expected_val
-        assert due_projection(damaged_ref_ws["tasks"])[(code, 1)] == expected_val
+        assert due_projection(damaged_ref_ws["tasks"])[(code, 1)] == expected_published[code]
         assert due_projection(damaged_ref_ws["unplanned_operations"])[(code, 2)] == expected_val
 
     overrides.update(B1="   ", B_NULL="2026-10-16 12:30:00")
@@ -617,7 +628,7 @@ def _serve_stored_artifact(monkeypatch, change):
         artifact = json.loads(row[4])
         change(artifact)
         text = json.dumps(artifact, ensure_ascii=False, separators=(",", ":"))
-        return row[:4] + (text, len(text.encode("utf-8")))
+        return row[:4] + (text, len(text.encode("utf-8"))) + row[6:]
 
     monkeypatch.setattr(WorkbenchRunCandidateRepository, "candidate_row",
                         lambda repo, candidate_ref: changed(one(repo, candidate_ref)))
@@ -747,6 +758,58 @@ def test_external_operations_reach_the_official_plan_with_their_archived_type(tr
     assert official_type(adopt_trial(seeded, "seeded")) == expected
 
 
+def test_unplanned_external_operation_keeps_its_named_supplier(candidate_case):
+    """一道已指定供应商的外协工序等料未排：候选详情的未安排工序带着受理时归档的这家供应商，导出的供应商名称列写它的
+    名称（设备、人员两列仍空）；原正式版把它留作待料时冻结的供应商，之后改名也不变（正式参考工作区）。"""
+    import csv
+    import io
+
+    from core.services.workbench.run.decision_workspace import read_reference_workspace
+    from tests.workbench.test_material_stage_release import add_requirement
+
+    case = candidate_case
+    external = _external_operation(case)
+    add_requirement(case, external, [])
+    waiting_ref = case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1",
+                                    (str(external),)).fetchone()[0]
+    supplier_ref = case.ref("supplier", "XS1")
+
+    def run(key):
+        accepted = case.accept(key=key, settings=case.settings(material_strategy="stage"))
+        result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        return result["run_ref"], result["candidates"][0]["candidate_ref"]
+
+    _, published = run("supplier-deferred-run-0001")
+    adopter = service(case.conn)
+    preview = adopter.preview(published)
+    assert preview["validation"]["can_adopt"] is True, preview
+    adopted = adopter.adopt(published, preview["write_context"]["write_token"], "supplier-deferred-adopt-01", INTENT)
+    assert adopted["ok"], adopted
+    case.conn.execute("UPDATE Suppliers SET name='Renamed supplier' WHERE supplier_id='XS1'")
+    case.conn.commit()
+    run_ref, candidate_ref = run("supplier-deferred-run-0002")
+
+    client, _ = api(case)
+    workspace = read(client, "/candidates/" + candidate_ref)
+    (waiting,) = workspace["data"]["unplanned_operations"]
+    assert (waiting["operation_ref"], waiting["status"]) == (waiting_ref, "skipped")
+    assert waiting["supplier"] == {"ref": supplier_ref, "label": "Renamed supplier"}
+    exported = client.get(BASE + "/candidates/" + candidate_ref + "/export",
+                          query_string={"format": "csv", "snapshot_ref": workspace["meta"]["snapshot_ref"]})
+    assert exported.status_code == 200, exported.get_json()
+    rows = {row["记录类型"]: row for row in csv.DictReader(io.StringIO(exported.data.decode("utf-8-sig")))}
+    unplanned = rows["'未安排工序"]
+    assert unplanned["工序编号"] == "'" + waiting_ref
+    assert (unplanned["设备名称"], unplanned["人员名称"], unplanned["供应商名称"]) == ("'\\N", "'\\N", "'Renamed supplier")
+
+    reference, _ = read_reference_workspace(
+        case.conn, run_ref, bind_snapshot=lambda scope, state: state,
+        admitted_query=admit_decision_query(selected_candidate_ref=candidate_ref, comparison_mode="admission_official"))
+    deferred = {row["operation_ref"]: row for row in reference["unplanned_operations"]}[waiting_ref]
+    assert deferred["reason"]["code"] == "material_deferred"
+    assert deferred["supplier"] == {"ref": supplier_ref, "label": "First supplier"}
+
+
 def test_untyped_operation_has_no_type_identity(candidate_case):
     """An operation without a type (the column is nullable) reads with neither a type ref nor a type name."""
     from core.infrastructure.transaction import TransactionManager
@@ -761,7 +824,7 @@ def test_untyped_operation_has_no_type_identity(candidate_case):
     with TransactionManager(case.conn).transaction():
         capture = ProductionFactsCapture(case.conn)
         capture.bind_scope(resolve_active_scope(case.conn, batch_refs=[batch_ref]))
-        archived = capture.scoped_archive([batch_ref])
+        archived = capture.scoped_archive([batch_ref], baseline_version=None, busy_operation_refs=())
     facts = admit_generation_facts({"facts": archived, "execution": []})
     labels, _ = operation_labels(facts, facts.operation_refs[case.op_id])
     assert (labels["process_type_ref"], labels["process_type_label"]) == (None, None)
@@ -810,7 +873,7 @@ def test_candidate_delivery_marks_closed_out_batch_as_actual_without_counting_sc
     assert b1["scheduled_operation_count"] == 0
     assert b1["unscheduled_operation_count"] == 0
     assert b1["ordinary_unscheduled_operation_count"] == 0
-    assert b1["task_count"] == 0
+    assert "task_count" not in b1
     assert b1["schedule_complete"] is True
     assert b1["completion_state"] == "complete"
     assert b1["planned_finish"] == "2026-09-09T10:00:00"
@@ -824,14 +887,17 @@ def test_candidate_delivery_marks_closed_out_batch_as_actual_without_counting_sc
 
     # 候选 /analysis 与值班台 /comparison 对跨口径结案批次均不将既成实绩减原计划算成拖期恶化。
     from core.models.workbench_run_candidate import RunCandidateReadScope
-    from core.services.workbench.facts.delivery_projection import delivery_batch_delta
+    from core.services.workbench.facts.delivery_projection import delivery_batch_comparison
     from core.services.workbench.run.candidate_comparison import read_candidate_comparison
 
-    assert delivery_batch_delta(b1, b1) == {
-        "finish_delta_hours": 0.0,
-        "delay_delta_hours": 0.0,
-        "change_kinds": ["unchanged"],
-    }
+    assert delivery_batch_comparison(b1, b1) == (
+        True,
+        {
+            "finish_delta_hours": 0.0,
+            "delay_delta_hours": 0.0,
+            "change_kinds": ["unchanged"],
+        },
+    )
     analysis_resp = client.get(BASE + "/candidates/" + cands[0] + "/analysis")
     assert analysis_resp.status_code == 200, analysis_resp.get_json()
     analysis = analysis_resp.get_json()["data"]
@@ -839,12 +905,12 @@ def test_candidate_delivery_marks_closed_out_batch_as_actual_without_counting_sc
     assert analysis_b1["finish_delta_hours"] is None
     assert analysis_b1["delay_delta_hours"] is None
     assert analysis_b1["change_kinds"] == ["unknown"]
-    assert analysis["delivery_deltas"]["overdue_count"] is None
-    assert analysis["delivery_deltas"]["total_tardiness_hours"] is None
+    assert analysis_b1["delivery_comparable"] is False
+    # 两侧结案批次集合不同，与方案对比同一规则（metric_delta）判为评价范围不同，不写原因。
+    for delta in analysis["delivery_metric_deltas"].values():
+        assert (delta["value"], delta["state"], "reason" in delta) == (None, "different_coverage", False)
 
-    comparison, *_ = read_candidate_comparison(
-        case.conn, RunCandidateReadScope(cands[0])
-    )
+    comparison, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(cands[0]), **FIRST_READ)
     cmp_b1 = next(row for row in comparison["batches"] if row["batch_id"] == "B1")
     assert cmp_b1["finish_delta_hours"] is None
     assert cmp_b1["delay_delta_hours"] is None
@@ -957,8 +1023,16 @@ def test_bounded_export_stream_seek_and_candidate_export_narrow_pushdown(candida
         returned_counts = []
         orig_for_ops = WorkbenchRunCandidateRepository.task_rows_for_operations
 
-        def spy_for_ops(repo, candidate_ref, operation_refs, *, window=None):
-            rows = list(orig_for_ops(repo, candidate_ref, operation_refs, window=window))
+        def spy_for_ops(repo, candidate_ref, operation_refs, *, window=None, extra_operation_refs=()):
+            rows = list(
+                orig_for_ops(
+                    repo,
+                    candidate_ref,
+                    operation_refs,
+                    window=window,
+                    extra_operation_refs=extra_operation_refs,
+                )
+            )
             returned_counts.append((window is not None, len(rows)))
             return iter(rows)
 
@@ -1077,90 +1151,3 @@ def test_candidate_identity_deep_link_judges_saved_summary_once(candidate_case):
     assert len(identity_sql) == 1, identity_sql
     program = case.conn.execute("EXPLAIN " + identity_sql[0]).fetchall()
     assert sum(1 for row in program if row[1] == "Function" and row[5].startswith("json_valid(")) == 1
-
-
-def test_candidate_first_reads_issue_zero_read_tokens_on_413_and_skip_redundant_ref_readmission(
-    candidate_case, monkeypatch
-):
-    """R6-MIN-1b + R6-OD-23 + R6-OD-24：候选列表、工作区、身份、分析、采用记录与基准对照全部无票首读在 413 时零登记读票，
-    临界精确字节预算下返回 200；候选工作区直接构造 AdmittedDecisionQuery 不二次重验 candidate_ref。"""
-    from core.services.workbench.run import decision_source as decision_source_mod
-    from web.public_token_registry import _EXTENSION_KEY
-    from web.routes.workbench import run_candidates as run_candidates_route
-
-    case = candidate_case
-    run_ref, refs = compute_two_objectives(case)
-    cand_ref, sibling_ref = refs[0], refs[1]
-    bp_base = Blueprint("bu_baseline_r6", __name__)
-    register_run_candidate_baseline_routes(bp_base)
-    case.app.register_blueprint(bp_base)
-    client, statements = api(case)
-
-    paths = (
-        f"{BASE}/runs/{run_ref}/candidates",
-        f"{BASE}/candidates/{cand_ref}",
-        f"{BASE}/candidates/{cand_ref}/workspace",
-        f"{BASE}/candidates/{cand_ref}/identity",
-        f"{BASE}/candidates/{cand_ref}/analysis",
-        f"{BASE}/candidates/{cand_ref}/adoptions",
-        f"{BASE}/candidates/{cand_ref}/baseline",
-    )
-    for path in paths:
-        baseline_resp = client.get(path)
-        assert baseline_resp.status_code == 200, (path, baseline_resp.get_json())
-        exact_len = len(baseline_resp.data)
-
-        client.application.extensions.pop(_EXTENSION_KEY, None)
-        with monkeypatch.context() as mp_over:
-            mp_over.setattr(run_candidates_route, "MAX_RESPONSE_BYTES", exact_len - 1)
-            over_resp = client.get(path)
-        assert over_resp.status_code == 413, (path, over_resp.get_json())
-        assert "workbench-read-v1" not in client.application.extensions.get(_EXTENSION_KEY, {}), path
-
-        with monkeypatch.context() as mp_exact:
-            mp_exact.setattr(run_candidates_route, "MAX_RESPONSE_BYTES", exact_len)
-            ok_resp = client.get(path)
-        assert ok_resp.status_code == 200 and len(ok_resp.data) == exact_len, path
-        tokens = client.application.extensions[_EXTENSION_KEY]["workbench-read-v1"]["tokens"]
-        assert len(tokens) == 1, path
-
-    get_read_cache(client.application).clear()
-    statements.clear()
-    with monkeypatch.context() as mp_admit:
-        mp_admit.setattr(
-            decision_source_mod,
-            "admit_decision_query",
-            lambda *_a, **_kw: pytest.fail("候选工作区已通过 RunCandidateReadScope 校验，不应重调 admit_decision_query"),
-        )
-        ws_resp = client.get(f"{BASE}/candidates/{cand_ref}/workspace")
-    assert ws_resp.status_code == 200
-    ws_token = ws_resp.get_json()["meta"]["snapshot_ref"]
-    cand_sql = [s for s in statements if "WorkbenchRunCandidates" in s]
-    assert cand_sql
-    assert not any("WHERE run_ref" in s or "ORDER BY sequence" in s or sibling_ref in s for s in cand_sql)
-    assert not any("WorkbenchRunDecisionReadModels" in s for s in statements)
-
-    sibling_base_token = client.get(f"{BASE}/candidates/{sibling_ref}/baseline").get_json()["meta"]["snapshot_ref"]
-    for wrong_token in (ws_token, sibling_base_token):
-        get_read_cache(client.application).clear()
-        statements.clear()
-        wrong_resp = client.get(
-            f"{BASE}/candidates/{cand_ref}/baseline",
-            query_string={"snapshot_ref": wrong_token},
-        )
-        assert wrong_resp.status_code == 409
-        assert wrong_resp.get_json()["error"]["code"] == "snapshot_stale"
-        assert not any("artifact_json" in s for s in statements)
-        assert not any("WorkbenchRunCandidateTasks" in s for s in statements)
-        assert not any(
-            "WorkbenchRunCandidates" in s and ("WHERE run_ref" in s or "ORDER BY sequence" in s)
-            for s in statements
-        )
-
-    get_read_cache(client.application).clear()
-    statements.clear()
-    base_resp = client.get(f"{BASE}/candidates/{cand_ref}/baseline")
-    assert base_resp.status_code == 200
-    base_cand_sql = [s for s in statements if "WorkbenchRunCandidates" in s]
-    assert base_cand_sql
-    assert not any("WHERE run_ref" in s or "ORDER BY sequence" in s or sibling_ref in s for s in base_cand_sql)

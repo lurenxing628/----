@@ -44,6 +44,8 @@ def _assert_saved_business(report, database, batches, operations):
         assert connection.execute("SELECT count(*) FROM ExternalGroups WHERE merge_mode='merged'").fetchone()[0] > 0
         assert connection.execute("SELECT count(*) FROM OperatorMachine").fetchone()[0] > 24
         assert connection.execute("SELECT count(*) FROM WorkbenchCommandReceipts").fetchone()[0] > batches
+        # 建批即按模板生成工序，不再逐批补一次“从工艺更新工序”。
+        assert connection.execute("SELECT count(*) FROM WorkbenchCommandReceipts WHERE action LIKE 'batch.sync%'").fetchone()[0] == 0
         assert not connection.execute("PRAGMA foreign_key_check").fetchall()
 
 
@@ -62,7 +64,8 @@ def test_small_sample_saves_real_receipts_and_scoped_constraints(sample_server, 
     for ref in report["refs"]["batch"].values():
         detail = client.get(BASE + "/entities/batch/" + ref)
         assert len(detail["operations"]) == 12
-        assert detail["template"]["complete"]
+        assert detail["template"]["ready"] is True and detail["template"]["diagnostics"] == []
+        assert "complete" not in detail["template"]
     night = client.get(BASE + "/entities/shift_profile/" + report["refs"]["shift_profile"]["CS-SHIFT-NIGHT"])
     work = next(day for day in night["fields"]["pattern"] if not day["is_rest"])
     assert work["periods"] == [{"start": "20:00", "end": "00:00", "day_offset": 0},
@@ -111,3 +114,21 @@ def test_default_dates_include_synthetic_history_and_future():
     assert blueprint["metadata"]["synthetic_business_data"] is True
     assert blueprint["schedule_window"]["start_date"] < reference.isoformat() < blueprint["schedule_window"]["end_date"]
     assert len(blueprint["calendar_days"]) == 81
+
+
+def test_wufenchang_demo_blueprint_inputs_pass_production_admission():
+    from core.models.workbench_calendar import normalize_calendar_input
+    from core.models.workbench_downtime import normalize_downtime
+    from core.models.workbench_operator_calendar import normalize_operator_calendar_input
+    from tools.wufenchang_demo.blueprint import demo_blueprint
+
+    blueprint = demo_blueprint(start_date="2026-09-14")
+    assert blueprint["machine_downtimes"]
+    for item in blueprint["machine_downtimes"]:
+        normalized = normalize_downtime("create", item["fields"])
+        assert normalized["end_us"] > normalized["start_us"]
+        assert normalized["reason_code"] == "maintenance"
+    for day in blueprint["calendar_days"]:
+        normalize_calendar_input("upsert", day)
+    for leave in blueprint["operator_calendar_days"]:
+        normalize_operator_calendar_input("upsert", {"date": leave["date"], "fields": leave["fields"]})

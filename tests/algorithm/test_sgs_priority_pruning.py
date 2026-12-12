@@ -121,8 +121,8 @@ class _FullScoringCache(SgsScoreCache):
         return None
 
 
-_TIMING_METHODS = ("adjust_to_working_time", "add_effective_hours", "working_hours_between",
-                   "certified_slot_window", "get_efficiency")
+_TIMING_METHODS = ("adjust_to_working_time", "add_effective_hours", "advance_effective_hours",
+                   "working_hours_between", "certified_slot_window", "get_efficiency")
 
 
 @contextmanager
@@ -168,7 +168,7 @@ def _pruning(case, calendar):
     preparation = scheduler_module.prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=case["operations"], batches=case["batches"],
         required_hours_by_op_id=required_hours_by_op_id(case["operations"], case["batches"]), seed_results=[],
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=case["graph_ready_context"],
     )
     cache = SgsScoreCache.for_preparation(preparation, state=ScheduleRunState(base_time=BASE))

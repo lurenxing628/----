@@ -87,7 +87,7 @@ def test_overview_material_readiness_follows_arrival_day_and_quantity_review(ove
     assert calls == [2] and direct["data"]["page"]["number"] == 2
     assert direct["data"]["rows"]
     assert len(captures) == 1
-    assert direct["data"]["selected_detail"]["entity"]["ref"] == direct["data"]["rows"][0]["ref"]
+    assert direct["data"]["selected_detail"] is None
     record_property("direct_page", 2)
     record_property("page_query_calls", len(calls))
     record_property("data_fields", sorted(direct["data"]))
@@ -111,9 +111,7 @@ def test_overview_material_readiness_follows_arrival_day_and_quantity_review(ove
     receipt = _save(client, 2, [arrival])
     assert receipt["data"]["ready_status"] == "partial"
     result, entity = _overview(client)
-    captured_detail = result["data"]["selected_detail"]
-    assert captured_detail["entity"]["ref"] == entity["ref"]
-    assert "已到料 2" in captured_detail["rows"][0]["evidence"]
+    assert result["data"]["selected_detail"] is None
     issue = _section(client, result, entity, "issues")[0]
     assert issue["rule"] == "batch_material.pending" and "已到料 2" in issue["evidence"]
     fields = {row["label"]: row["value"] for row in _section(client, result, entity, "fields")}
@@ -347,3 +345,48 @@ def test_batch_pending_review_only_flags_unreviewed_rows_while_reviewed_shortfal
     assert [row["rule"] for row in mat1_issues] == ["batch_material.material_review_required"]
     assert [row["rule"] for row in mat2_issues] == ["batch_material.pending"]
     assert "已到料 2" in mat2_issues[0]["evidence"]
+
+
+def test_overview_op_type_default_maintain_category_uses_full_matched_set(overview_client):
+    """工种总览默认维护类别按分页前完整匹配集判定：仅非空且全为纯外协时为 external，空集/含自制或双用/第2页含非纯外协均为 internal。"""
+    conn = overview_client.batch_conn
+    conn.executemany(
+        "INSERT INTO OpTypes(op_type_id,name,category) VALUES (?,?,?)",
+        [
+            *[("EXT-" + str(i).zfill(2), "纯外协工种" + str(i).zfill(2), "external") for i in range(20)],
+            ("Z-BOTH", "双用工种", "both"),
+            ("Z-INT", "自制工种", "internal"),
+        ],
+    )
+    conn.commit()
+
+    def query_page(scope_patch, page=1):
+        scope = {"view": "entities", "domain": "opType", "sort": "business_code", "direction": "asc", "size": 20, **scope_patch}
+        resp = overview_client.get(BASE, query_string={"scope": json.dumps(scope), "page": page})
+        assert resp.status_code == 200, resp.get_json()
+        return resp.get_json()["data"]
+
+    # 1) 搜索纯外协工种：匹配集非空且全部为 external -> external
+    pure_ext = query_page({"query": "EXT-"})
+    assert len(pure_ext["rows"]) == 20 and all(row["target"]["context"]["category"] == "external" for row in pure_ext["rows"])
+    assert pure_ext["default_op_type_category"] == "external"
+
+    # 2) 按编号升序第 1 页全为 EXT-00..EXT-19（纯外协），但第 2 页含双用/自制工种 -> 分页前全集非纯外协 -> internal
+    page1 = query_page({})
+    assert page1["page"]["pages"] >= 2
+    assert len(page1["rows"]) == 20 and all(row["target"]["context"]["category"] == "external" for row in page1["rows"])
+    assert page1["default_op_type_category"] == "internal"
+
+    # 3) 搜索双用工种：target.context.category 为 internal -> internal
+    both_only = query_page({"query": "Z-BOTH"})
+    assert len(both_only["rows"]) == 1 and both_only["rows"][0]["target"]["context"]["category"] == "internal"
+    assert both_only["default_op_type_category"] == "internal"
+
+    # 4) 空匹配集 -> internal
+    empty = query_page({"query": "NO-SUCH-OP-TYPE"})
+    assert empty["rows"] == [] and empty["default_op_type_category"] == "internal"
+
+    # 5) 待维护项视图下搜索纯外协（均未设周期算法，命中 policy.missing）-> external
+    ext_issues = query_page({"view": "issues", "query": "EXT-"})
+    assert ext_issues["rows"] and all(row["target"]["context"]["category"] == "external" for row in ext_issues["rows"])
+    assert ext_issues["default_op_type_category"] == "external"

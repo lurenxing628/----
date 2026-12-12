@@ -1,25 +1,33 @@
 """Real report protection keeps complete public conflict identities through HTTP and files."""
 
+import codecs
+import csv
 import re
 import struct
 import time
 import tracemalloc
 from datetime import date, datetime, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH
+from werkzeug.http import parse_options_header
 
 from core.models.workbench_field_report_file import FIELDS
 from core.services.scheduler.execution.execution_ledger_guard import ensure_ledger_execution_schedulable
-from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
+from core.services.workbench.execution.field_report_files_codec import decode_reports
+from core.services.workbench.execution.field_report_files_codec import encode_reports as _encode_reports
 from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
-from tests.workbench.field_workspace_support import BASE, _ledger_fixture, success  # noqa: F401
+from tests.workbench.field_workspace_support import BASE, _ledger_fixture, report_export_row, success  # noqa: F401
 from tests.workbench.field_workspace_support import field_api as _field_api  # noqa: F401
 from tests.workbench.scheduler_execution_ledger_support import read_facts
+
+
+def encode_reports(rows, *, summaries=(), metadata=()):
+    return _encode_reports([report_export_row(row) for row in rows], summaries=summaries, metadata=metadata)
 
 
 def _publish_timed(case, version, slots):
@@ -37,19 +45,48 @@ def _publish_timed(case, version, slots):
     case.conn.commit()
 
 
-def test_correction_preserves_both_downstream_official_arrangements_and_quantity_protection(field_api):
+def test_correction_and_void_allow_current_plan_reports_and_protect_downstream_actuals_and_prior_plan(field_api):
     api, case = field_api, field_api.case
     downstream = [case.op('OP2', seq=2), case.op('OP3', seq=3)]
     planned = {downstream[0]: ('2026-09-09T11:00:00', '2026-09-09T12:00:00'),
                downstream[1]: ('2026-09-09T12:00:00', '2026-09-09T13:00:00')}
     _publish_timed(case, 2, [(case.op_id, '2026-09-09T08:00:00', '2026-09-09T10:00:00')]
                    + [(op, *planned[op]) for op in downstream])
+    # 1. 先发正式版 v2，再在本版登记报工，且后道零实际报工：更正减量、更正晚于后道计划起点的完工时间与整单撤销均放行。
     api.create(case.values(10))
+    report = api.task()['execution']['reports'][0]
+    reduced = success(api.client.post(BASE + '/reports/' + report['report_ref'] + '/correct', json=api.body(
+        report['write_context'], {'original_revision_ref': report['revision_ref'], 'reason': '本版核对减量',
+                                  'completed_quantity': 8, 'effective_processing_hours': 1.2})))
+    assert reduced['result'] == 'committed'
+    report = api.task()['execution']['reports'][0]
+    late_done = success(api.client.post(BASE + '/reports/' + report['report_ref'] + '/correct', json=api.body(
+        report['write_context'], {'original_revision_ref': report['revision_ref'], 'reason': '本版更正晚点完工',
+                                  'completed_quantity': 10, 'actual_end': '2026-09-09T11:30:00',
+                                  'effective_processing_hours': 2.0})))
+    assert late_done['result'] == 'committed'
+    report = api.task()['execution']['reports'][0]
+    void_payload = {'original_revision_ref': report['revision_ref'], 'reason': '本版误报整单撤销', 'declared_operator': ''}
+    void_prev = success(api.client.post(BASE + '/reports/' + report['report_ref'] + '/void-preview',
+                                        json={'input': void_payload}))['data']
+    assert void_prev['can_confirm'] is True and void_prev['downstream_impacts'] == []
+    voided = success(api.client.post(BASE + '/reports/' + report['report_ref'] + '/void',
+                                     json=api.body(void_prev['write_context'], void_payload)))
+    assert voided['result'] == 'committed'
+    assert api.task()['execution']['execution_state'] == 'unreported'
+
+    # 2. 后道 OP2/OP3 录有真实实际报工后，前道 OP1 减量打开完工或撤销继续 409 拦截并附带正式安排定位。
+    tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
+    api.create(case.values(10), tasks_by_ref[case.task(2, case.op_id)])
+    api.create(case.values(5, actual_start='2026-09-09T11:00:00', actual_end='2026-09-09T11:30:00',
+                           effective_processing_hours=0.5), tasks_by_ref[case.task(2, downstream[0])])
+    api.create(case.values(5, actual_start='2026-09-09T12:00:00', actual_end='2026-09-09T12:30:00',
+                           effective_processing_hours=0.5), tasks_by_ref[case.task(2, downstream[1])])
     report = api.task()['execution']['reports'][0]
     before = all_rows(case.conn)
     response = api.client.post(BASE + '/reports/' + report['report_ref'] + '/correct', json=api.body(
         report['write_context'], {'original_revision_ref': report['revision_ref'], 'reason': '核对数量',
-                                 'completed_quantity': 8, 'effective_processing_hours': 1.2}))
+                                  'completed_quantity': 8, 'effective_processing_hours': 1.2}))
     assert response.status_code == 409
     body = response.get_json()
     assert body['ok'] is False and body['committed'] is False
@@ -64,10 +101,10 @@ def test_correction_preserves_both_downstream_official_arrangements_and_quantity
     for item in conflicts:
         op = next(op for op in downstream if case.task(2, op) == item['plan']['task_ref'])
         assert item['batch_id'] == 'B1' and item['operation_code'] in ('OP2', 'OP3')
-        assert item['message'] == '后道工序的执行或正式安排依赖本工序完工'
+        assert item['message'] == '后道工序的实际执行依赖本工序完工'
         assert item['piece_id'] is None
         assert item['plan'] == {'plan_ref': case.plan_ref(2), 'task_ref': case.task(2, op), 'version': 2,
-                               'start': planned[op][0], 'end': planned[op][1]}
+                                'start': planned[op][0], 'end': planned[op][1]}
     assert all_rows(case.conn) == before
     assert api.task()['execution']['known_completed_quantity'] == 10
     preview = success(api.client.post(BASE + '/reports/' + report['report_ref'] + '/void-preview', json={
@@ -86,7 +123,7 @@ def test_file_preview_locates_over_quantity_conflict_on_changed_row_instead_of_t
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_row = decode_reports(exported.data)[0]['values']
+    saved_row = decode_reports(exported.data, parsed_times={})[0]['values']
     assert saved_row['report_no'] and saved_row['completed_quantity'] == 4
 
     before = all_rows(case.conn)
@@ -94,7 +131,7 @@ def test_file_preview_locates_over_quantity_conflict_on_changed_row_instead_of_t
     unchanged_replay_row = dict(saved_row)
     content = encode_reports([new_over_row, unchanged_replay_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -121,7 +158,7 @@ def test_file_preview_blames_over_quantity_row_instead_of_trailing_remark_supple
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_row = decode_reports(exported.data)[0]['values']
+    saved_row = decode_reports(exported.data, parsed_times={})[0]['values']
     assert saved_row['report_no'] and saved_row['completed_quantity'] == 4
 
     before = all_rows(case.conn)
@@ -129,7 +166,7 @@ def test_file_preview_blames_over_quantity_row_instead_of_trailing_remark_supple
     remark_supplement_row = dict(saved_row, remark='补旧报工备注')
     content = encode_reports([new_over_row, remark_supplement_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -156,15 +193,22 @@ def test_file_preview_blames_downstream_time_conflict_row_instead_of_trailing_re
     api, case = field_api, field_api.case
     downstream = case.op('OP2', seq=2)
     _plan_two_ops(case, downstream)
-    api.create(case.values(6, actual_end=None))
-    api.create(case.values(4))
+    tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
+    # 补完工后这条是 10:00–11:30，与 08:00–10:00 那条首尾相接、不重叠，只撞下游 11:00 的实际开工。
+    api.create(case.values(6, actual_start='2026-09-09T10:00:00', actual_end=None), tasks_by_ref[case.task(2, case.op_id)])
+    api.create(case.values(4), tasks_by_ref[case.task(2, case.op_id)])
+    api.create(
+        case.values(5, actual_start='2026-09-09T11:00:00', actual_end='2026-09-09T12:00:00', effective_processing_hours=1.0),
+        tasks_by_ref[case.task(2, downstream)],
+    )
     reading = api.read()
     exported = api.client.post(
         BASE + '/files/export',
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_rows = [row['values'] for row in decode_reports(exported.data)]
+    op1_task_ref = case.task(2, case.op_id)
+    saved_rows = [row['values'] for row in decode_reports(exported.data, parsed_times={}) if row['values']['task_ref'] == op1_task_ref]
     incomplete_row = next(row for row in saved_rows if row['actual_end'] is None)
     other_row = next(row for row in saved_rows if row['actual_end'] is not None)
 
@@ -173,7 +217,7 @@ def test_file_preview_blames_downstream_time_conflict_row_instead_of_trailing_re
     remark_supplement_row = dict(other_row, remark='补另一条备注')
     content = encode_reports([late_finish_row, remark_supplement_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -202,7 +246,7 @@ def test_file_preview_blames_upstream_time_conflict_row_instead_of_trailing_vali
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    template_row = decode_reports(template.data)[0]['values']
+    template_row = decode_reports(template.data, parsed_times={})[0]['values']
     assert template_row['task_ref'] == case.task(2, downstream)
 
     before = all_rows(case.conn)
@@ -224,7 +268,7 @@ def test_file_preview_blames_upstream_time_conflict_row_instead_of_trailing_vali
     )
     content = encode_reports([early_start_row, valid_start_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -246,13 +290,19 @@ def test_file_preview_blames_downstream_time_conflict_hours_supplement_instead_o
     api, case = field_api, field_api.case
     downstream = case.op('OP2', seq=2)
     _plan_two_ops(case, downstream)
+    tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
     api.create(
         case.values(
             10,
             actual_start='2026-09-09T08:00:00',
             actual_end='2026-09-09T11:30:00',
             effective_processing_hours=None,
-        )
+        ),
+        tasks_by_ref[case.task(2, case.op_id)],
+    )
+    api.create(
+        case.values(5, actual_start='2026-09-09T11:00:00', actual_end='2026-09-09T12:00:00', effective_processing_hours=1.0),
+        tasks_by_ref[case.task(2, downstream)],
     )
     reading = api.read()
     exported = api.client.post(
@@ -260,7 +310,8 @@ def test_file_preview_blames_downstream_time_conflict_hours_supplement_instead_o
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_row = decode_reports(exported.data)[0]['values']
+    op1_task_ref = case.task(2, case.op_id)
+    saved_row = next(row['values'] for row in decode_reports(exported.data, parsed_times={}) if row['values']['task_ref'] == op1_task_ref)
     assert saved_row['effective_processing_hours'] is None and saved_row['actual_end'] == '2026-09-09T11:30:00'
 
     before = all_rows(case.conn)
@@ -275,7 +326,7 @@ def test_file_preview_blames_downstream_time_conflict_hours_supplement_instead_o
     )
     content = encode_reports([hours_supplement_row, zero_qty_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -355,7 +406,7 @@ def test_file_remark_supplement_on_existing_report_does_not_block_new_late_compl
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_row = decode_reports(exported.data)[0]['values']
+    saved_row = decode_reports(exported.data, parsed_times={})[0]['values']
 
     remark_row = dict(saved_row, remark='补旧单备注')
     late_new_row = dict(
@@ -369,7 +420,7 @@ def test_file_remark_supplement_on_existing_report_does_not_block_new_late_compl
     )
     content = encode_reports([remark_row, late_new_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is True
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 0, 'changed': 2, 'unchanged': 0}
@@ -392,12 +443,12 @@ def test_file_remark_supplement_on_prior_plan_report_does_not_block_new_current_
     scope_body = {**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']}
     exported = api.client.post(BASE + '/files/export', json=scope_body)
     assert exported.status_code == 200
-    saved_op1_row = decode_reports(exported.data)[0]['values']
+    saved_op1_row = decode_reports(exported.data, parsed_times={})[0]['values']
     assert saved_op1_row['task_ref'] == case.task(2, case.op_id)
 
     template = api.client.post(BASE + '/files/template', json=scope_body)
     assert template.status_code == 200
-    template_op2_row = decode_reports(template.data)[0]['values']
+    template_op2_row = decode_reports(template.data, parsed_times={})[0]['values']
     assert template_op2_row['task_ref'] == case.task(2, downstream)
 
     remark_row = dict(saved_op1_row, remark='补v1旧单备注')
@@ -412,7 +463,7 @@ def test_file_remark_supplement_on_prior_plan_report_does_not_block_new_current_
     )
     content = encode_reports([remark_row, current_plan_new_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is True
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 0, 'changed': 2, 'unchanged': 0}
@@ -444,7 +495,7 @@ def test_file_same_batch_new_report_number_split_across_rows_does_not_block_late
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_row = decode_reports(exported.data)[0]['values']
+    saved_row = decode_reports(exported.data, parsed_times={})[0]['values']
 
     new_no = 'BG-SAME-BATCH-NEW-01'
     create_new_row = dict(
@@ -469,7 +520,7 @@ def test_file_same_batch_new_report_number_split_across_rows_does_not_block_late
     )
     content = encode_reports([create_new_row, supplement_same_new_row], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is True
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 0, 'changed': 2, 'unchanged': 0}
@@ -514,7 +565,7 @@ def test_file_hours_supplement_on_partial_existing_report_does_not_let_unmodifie
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_rows = [row['values'] for row in decode_reports(exported.data)]
+    saved_rows = [row['values'] for row in decode_reports(exported.data, parsed_times={})]
     report_a = next(row for row in saved_rows if row['effective_processing_hours'] is None)
 
     supplement_a_hours = dict(report_a, effective_processing_hours=1.5)
@@ -529,7 +580,7 @@ def test_file_hours_supplement_on_partial_existing_report_does_not_let_unmodifie
     )
     content = encode_reports([supplement_a_hours, create_remaining], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is True
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 0, 'changed': 2, 'unchanged': 0}
@@ -576,7 +627,7 @@ def test_file_preview_blames_upstream_hours_supplement_across_operations_regardl
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_rows = [row['values'] for row in decode_reports(exported.data)]
+    saved_rows = [row['values'] for row in decode_reports(exported.data, parsed_times={})]
     saved_a = next(row for row in saved_rows if row['task_ref'] == task_a_ref)
     saved_b = next(row for row in saved_rows if row['task_ref'] == task_b_ref)
 
@@ -598,7 +649,7 @@ def test_file_preview_blames_upstream_hours_supplement_across_operations_regardl
         expected_a_line, expected_b_line = 2, 3
     content = encode_reports(excel_rows, summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -642,7 +693,7 @@ def test_file_preview_ignores_resolved_prefix_conflict_and_blames_surviving_over
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     tpl_a = tpl_by_task[task_a_ref]
     tpl_b = tpl_by_task[task_b_ref]
 
@@ -673,7 +724,7 @@ def test_file_preview_ignores_resolved_prefix_conflict_and_blames_surviving_over
     )
 
     prefix_two_content = encode_reports([row2_a_late_complete, row3_a_clear_finish], summaries=(), metadata=())
-    prefix_two_preview = success(api.upload(prefix_two_content, reading))['data']
+    prefix_two_preview = success(api.upload(prefix_two_content))['data']
     assert prefix_two_preview['can_confirm'] is True
     assert prefix_two_preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 0, 'changed': 2, 'unchanged': 0}
 
@@ -682,7 +733,7 @@ def test_file_preview_ignores_resolved_prefix_conflict_and_blames_surviving_over
         summaries=(),
         metadata=(),
     )
-    preview_envelope = success(api.upload(full_content, reading))
+    preview_envelope = success(api.upload(full_content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 3, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -721,12 +772,12 @@ def test_file_preview_blames_reconfirmed_conflict_row_on_same_operation_t_f_t_se
     scope_body = {**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']}
     exported = api.client.post(BASE + '/files/export', json=scope_body)
     assert exported.status_code == 200
-    saved_b = decode_reports(exported.data)[0]['values']
+    saved_b = decode_reports(exported.data, parsed_times={})[0]['values']
     assert saved_b['task_ref'] == task_b_ref
 
     template = api.client.post(BASE + '/files/template', json=scope_body)
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     tpl_a = tpl_by_task[task_a_ref]
 
     before = all_rows(case.conn)
@@ -737,6 +788,8 @@ def test_file_preview_blames_reconfirmed_conflict_row_on_same_operation_t_f_t_se
         actual_start='2026-09-09T08:00:00',
         actual_end='2026-09-09T11:30:00',
         effective_processing_hours=3.5,
+        machine_label='M1',
+        operator_label='O1',
     )
     row3_a_n2_missing_hours = dict(
         tpl_a,
@@ -745,6 +798,8 @@ def test_file_preview_blames_reconfirmed_conflict_row_on_same_operation_t_f_t_se
         actual_start='2026-09-09T11:30:00',
         actual_end='2026-09-09T12:00:00',
         effective_processing_hours=None,
+        machine_label='M1',
+        operator_label='O1',
     )
     row4_a_n2_supplement_hours = dict(
         tpl_a,
@@ -763,7 +818,7 @@ def test_file_preview_blames_reconfirmed_conflict_row_on_same_operation_t_f_t_se
         summaries=(),
         metadata=(),
     )
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 4, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -793,7 +848,7 @@ def test_file_preview_5000_rows_blames_exact_over_quantity_row_within_budget(fie
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    template_row = decode_reports(template.data)[0]['values']
+    template_row = decode_reports(template.data, parsed_times={})[0]['values']
 
     base = datetime(2026, 9, 1, 8, 0, 0)
     excel_rows = []
@@ -813,7 +868,7 @@ def test_file_preview_5000_rows_blames_exact_over_quantity_row_within_budget(fie
     content = encode_reports(excel_rows, summaries=(), metadata=())
 
     started = time.perf_counter()
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     elapsed = time.perf_counter() - started
 
     expected_excel_row = culprit_index + 2
@@ -842,12 +897,12 @@ def test_file_preview_blames_over_quantity_after_same_report_remark_supplement(f
     scope_body = {**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']}
     exported = api.client.post(BASE + '/files/export', json=scope_body)
     assert exported.status_code == 200
-    saved_r1 = decode_reports(exported.data)[0]['values']
+    saved_r1 = decode_reports(exported.data, parsed_times={})[0]['values']
     assert saved_r1['report_no']
 
     template = api.client.post(BASE + '/files/template', json=scope_body)
     assert template.status_code == 200
-    tpl = decode_reports(template.data)[0]['values']
+    tpl = decode_reports(template.data, parsed_times={})[0]['values']
 
     before = all_rows(case.conn)
     row2_r1_remark = dict(
@@ -880,7 +935,7 @@ def test_file_preview_blames_over_quantity_after_same_report_remark_supplement(f
     )
 
     content = encode_reports([row2_r1_remark, row3_r1_over_qty, row4_new_zero], summaries=(), metadata=())
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 3, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -898,36 +953,38 @@ def test_file_preview_blames_over_quantity_after_same_report_remark_supplement(f
 
 
 def _setup_merged_external_ops(case, count, *, batch_id='B_EXT', quantity=10, version=2, extra_op_ids=()):
+    from datetime import datetime
+
+    from core.infrastructure.transaction import TransactionManager
+    from core.services.process.workflow_settlement import settle_part_workflows
+    from core.services.workbench.batch.facts import BatchFacts
+    from core.services.workbench.batch.operations import WorkbenchBatchOperationService
+    from core.services.workbench.batch.scope import BatchFactScope
+
     conn = case.conn
-    stamp = '2026-09-09T00:00:00.000000Z'
     conn.executescript(
         f"""
         INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','External','external');
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
-        INSERT INTO Parts(part_no,part_name,route_parsed,route_confirmed_at,source_confirmed_at,hours_confirmed_at)
-        VALUES ('P_EXT','External Part','yes','{stamp}','{stamp}','{stamp}');
+        INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
         INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
         VALUES ('G1','P_EXT',1,{count},'merged',2,'S1');
         """
     )
     for seq in range(1, count + 1):
         conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id,"
-            "source_confirmed_at,hours_confirmed_at) "
-            "VALUES ('P_EXT',?,'EXT','External','external','S1',1,'G1',?,?)",
-            (seq, stamp, stamp),
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
+            "VALUES ('P_EXT',?,'EXT','External','external','S1',1,'G1')",
+            (seq,),
         )
-    from core.infrastructure.transaction import TransactionManager
-    from core.services.workbench.batch.facts import BatchFacts
-    from core.services.workbench.batch.operations import WorkbenchBatchOperationService
-    from core.services.workbench.batch.scope import BatchFactScope
-
     conn.execute(
         "INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P_EXT',?)",
         (batch_id, quantity),
     )
     conn.commit()
+    with TransactionManager(conn).transaction(begin_immediate=True):
+        settle_part_workflows(conn, ["P_EXT"], now=datetime(2026, 9, 9))
     batch_ref = conn.execute(
         "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key=? AND active=1",
         (batch_id,),
@@ -936,10 +993,10 @@ def _setup_merged_external_ops(case, count, *, batch_id='B_EXT', quantity=10, ve
         scope = BatchFactScope(
             BatchFacts(conn, material_day="2026-09-09"),
             command=True,
-            mode="single_template",
+            mode="single_sync",
             target_ref=batch_ref,
         )
-        WorkbenchBatchOperationService(conn).sync_normalized(scope, batch_ref)
+        WorkbenchBatchOperationService(conn).sync_normalized(scope, batch_ref, WorkbenchBatchOperationService.normalize_sync({}))
     op_ids = [
         row[0]
         for row in conn.execute(
@@ -984,7 +1041,7 @@ def test_file_preview_three_merged_external_ops_blames_only_surviving_divergent_
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     tpl_a = tpl_by_task[case.task(2, op_a)]
     tpl_b = tpl_by_task[case.task(2, op_b)]
     tpl_c = tpl_by_task[case.task(2, op_c)]
@@ -996,15 +1053,16 @@ def test_file_preview_three_merged_external_ops_blames_only_surviving_divergent_
         completed_quantity=10,
         actual_start='2026-09-09T09:00:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=3.0,
+        effective_processing_hours=None,
     )
+    # 同一道工序的报工时段不能重叠：B 先报后半段 10:30–12:00（开工晚于同组），再补前半段 09:00–10:30 才与同组对齐。
     row3_b_late = dict(
         tpl_b,
         report_no='',
         completed_quantity=4,
-        actual_start='2026-09-09T09:30:00',
+        actual_start='2026-09-09T10:30:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=2.5,
+        effective_processing_hours=None,
     )
     row4_c_divergent = dict(
         tpl_c,
@@ -1012,24 +1070,24 @@ def test_file_preview_three_merged_external_ops_blames_only_surviving_divergent_
         completed_quantity=10,
         actual_start='2026-09-09T10:00:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=2.0,
+        effective_processing_hours=None,
     )
     row5_b_align = dict(
         tpl_b,
         report_no='',
         completed_quantity=6,
         actual_start='2026-09-09T09:00:00',
-        actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=3.0,
+        actual_end='2026-09-09T10:30:00',
+        effective_processing_hours=None,
     )
 
     aligned_content = encode_reports([row2_a, row3_b_late, row5_b_align], summaries=(), metadata=())
-    aligned_preview = success(api.upload(aligned_content, reading))['data']
+    aligned_preview = success(api.upload(aligned_content))['data']
     assert aligned_preview['can_confirm'] is True
     assert aligned_preview['summary'] == {'total': 3, 'blank': 0, 'rejected': 0, 'changed': 3, 'unchanged': 0}
 
     full_content = encode_reports([row2_a, row3_b_late, row4_c_divergent, row5_b_align], summaries=(), metadata=())
-    preview_envelope = success(api.upload(full_content, reading))
+    preview_envelope = success(api.upload(full_content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 4, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -1056,14 +1114,7 @@ def test_file_preview_65_rows_merged_external_relapse_blames_excel_row_66(field_
     op_a, op_b = _setup_merged_external_ops(case, 2, quantity=100)
     tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
     api.create(
-        case.values(
-            10,
-            actual_start='2026-09-09T09:00:00',
-            actual_end='2026-09-09T12:00:00',
-            effective_processing_hours=3.0,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(10, actual_start='2026-09-09T09:00:00', actual_end='2026-09-09T12:00:00'),
         tasks_by_ref[case.task(2, op_a)],
     )
 
@@ -1073,7 +1124,7 @@ def test_file_preview_65_rows_merged_external_relapse_blames_excel_row_66(field_
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     tpl_b = tpl_by_task[case.task(2, op_b)]
 
     before = all_rows(case.conn)
@@ -1098,7 +1149,7 @@ def test_file_preview_65_rows_merged_external_relapse_blames_excel_row_66(field_
         )
     content = encode_reports(excel_rows, summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 65, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -1127,7 +1178,7 @@ def test_file_preview_5000_rows_2500_paired_reports_blames_row_2_within_budget(f
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    template_row = decode_reports(template.data)[0]['values']
+    template_row = decode_reports(template.data, parsed_times={})[0]['values']
 
     base = datetime(2026, 9, 1, 8, 0, 0)
     excel_rows = []
@@ -1160,7 +1211,7 @@ def test_file_preview_5000_rows_2500_paired_reports_blames_row_2_within_budget(f
     content = encode_reports(excel_rows, summaries=(), metadata=())
 
     started = time.perf_counter()
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     elapsed = time.perf_counter() - started
 
     preview = preview_envelope['data']
@@ -1181,14 +1232,7 @@ def test_file_preview_5000_rows_two_merged_external_ops_blames_row_2_within_budg
     op_a, op_b = _setup_merged_external_ops(case, 2, quantity=10000)
     tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
     api.create(
-        case.values(
-            1,
-            actual_start='2026-09-09T09:00:00',
-            actual_end='2026-09-09T12:00:00',
-            effective_processing_hours=3.0,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(1, actual_start='2026-09-09T09:00:00', actual_end='2026-09-09T12:00:00'),
         tasks_by_ref[case.task(2, op_a)],
     )
 
@@ -1198,7 +1242,7 @@ def test_file_preview_5000_rows_two_merged_external_ops_blames_row_2_within_budg
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     tpl_a = tpl_by_task[case.task(2, op_a)]
     tpl_b = tpl_by_task[case.task(2, op_b)]
 
@@ -1220,7 +1264,7 @@ def test_file_preview_5000_rows_two_merged_external_ops_blames_row_2_within_budg
     content = encode_reports(excel_rows, summaries=(), metadata=())
 
     started = time.perf_counter()
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     elapsed = time.perf_counter() - started
 
     preview = preview_envelope['data']
@@ -1241,14 +1285,7 @@ def test_file_preview_merged_external_message_points_to_saved_peer_instead_of_la
     op_1, op_2, op_3 = _setup_merged_external_ops(case, 3, quantity=10)
     tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
     api.create(
-        case.values(
-            10,
-            actual_start='2026-09-09T09:00:00',
-            actual_end='2026-09-09T12:00:00',
-            effective_processing_hours=3.0,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(10, actual_start='2026-09-09T09:00:00', actual_end='2026-09-09T12:00:00'),
         tasks_by_ref[case.task(2, op_2)],
     )
 
@@ -1258,7 +1295,7 @@ def test_file_preview_merged_external_message_points_to_saved_peer_instead_of_la
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     tpl_1 = tpl_by_task[case.task(2, op_1)]
     tpl_3 = tpl_by_task[case.task(2, op_3)]
 
@@ -1269,7 +1306,7 @@ def test_file_preview_merged_external_message_points_to_saved_peer_instead_of_la
         completed_quantity=10,
         actual_start='2026-09-09T10:00:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=2.0,
+        effective_processing_hours=None,
     )
     row3_op1 = dict(
         tpl_1,
@@ -1277,11 +1314,11 @@ def test_file_preview_merged_external_message_points_to_saved_peer_instead_of_la
         completed_quantity=10,
         actual_start='2026-09-09T08:00:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=4.0,
+        effective_processing_hours=None,
     )
     content = encode_reports([row2_op3, row3_op1], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -1308,14 +1345,7 @@ def test_file_preview_merged_external_tie_prefers_saved_peer_even_with_trailing_
     op_1, op_2, op_3 = _setup_merged_external_ops(case, 3, quantity=10)
     tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
     api.create(
-        case.values(
-            10,
-            actual_start='2026-09-09T09:00:00',
-            actual_end='2026-09-09T12:00:00',
-            effective_processing_hours=3.0,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(10, actual_start='2026-09-09T09:00:00', actual_end='2026-09-09T12:00:00'),
         tasks_by_ref[case.task(2, op_2)],
     )
 
@@ -1325,7 +1355,7 @@ def test_file_preview_merged_external_tie_prefers_saved_peer_even_with_trailing_
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     tpl_1 = tpl_by_task[case.task(2, op_1)]
     tpl_3 = tpl_by_task[case.task(2, op_3)]
 
@@ -1334,7 +1364,7 @@ def test_file_preview_merged_external_tie_prefers_saved_peer_even_with_trailing_
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert exported.status_code == 200
-    saved_op2_row = decode_reports(exported.data)[0]['values']
+    saved_op2_row = decode_reports(exported.data, parsed_times={})[0]['values']
     assert saved_op2_row['report_no'] and saved_op2_row['task_ref'] == case.task(2, op_2)
 
     before = all_rows(case.conn)
@@ -1344,7 +1374,7 @@ def test_file_preview_merged_external_tie_prefers_saved_peer_even_with_trailing_
         completed_quantity=10,
         actual_start='2026-09-09T09:00:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=3.0,
+        effective_processing_hours=None,
     )
     row3_op3 = dict(
         tpl_3,
@@ -1352,12 +1382,12 @@ def test_file_preview_merged_external_tie_prefers_saved_peer_even_with_trailing_
         completed_quantity=10,
         actual_start='2026-09-09T10:00:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=2.0,
+        effective_processing_hours=None,
     )
     row4_op2_remark = dict(saved_op2_row, remark='补第2道纯备注')
     content = encode_reports([row2_op1, row3_op3, row4_op2_remark], summaries=(), metadata=())
 
-    preview_envelope = success(api.upload(content, reading))
+    preview_envelope = success(api.upload(content))
     preview = preview_envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 3, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -1394,7 +1424,7 @@ def test_file_preview_2000_merged_external_ops_linear_memory_and_conflict_attrib
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data)}
+    tpl_by_task = {row['values']['task_ref']: row['values'] for row in decode_reports(template.data, parsed_times={})}
     ordered_templates = [tpl_by_task[task_ref_by_op_id[op_id]] for op_id in op_ids]
 
     aligned_rows = [
@@ -1404,7 +1434,7 @@ def test_file_preview_2000_merged_external_ops_linear_memory_and_conflict_attrib
             completed_quantity=10,
             actual_start='2026-09-09T08:00:00',
             actual_end='2026-09-11T08:00:00',
-            effective_processing_hours=48.0,
+            effective_processing_hours=None,
         )
         for tpl in ordered_templates
     ]
@@ -1413,7 +1443,7 @@ def test_file_preview_2000_merged_external_ops_linear_memory_and_conflict_attrib
     tracemalloc.start()
     try:
         started = time.perf_counter()
-        aligned_envelope = success(api.upload(aligned_content, reading))
+        aligned_envelope = success(api.upload(aligned_content))
         aligned_elapsed = time.perf_counter() - started
         _, aligned_peak = tracemalloc.get_traced_memory()
     finally:
@@ -1432,7 +1462,7 @@ def test_file_preview_2000_merged_external_ops_linear_memory_and_conflict_attrib
             completed_quantity=10,
             actual_start='2026-09-09T08:00:00' if idx < 1000 else '2026-09-09T09:00:00',
             actual_end='2026-09-11T08:00:00' if idx < 1000 else '2026-09-11T09:00:00',
-            effective_processing_hours=48.0,
+            effective_processing_hours=None,
         )
         for idx, tpl in enumerate(ordered_templates)
     ]
@@ -1442,7 +1472,7 @@ def test_file_preview_2000_merged_external_ops_linear_memory_and_conflict_attrib
     tracemalloc.start()
     try:
         started = time.perf_counter()
-        divergent_envelope = success(api.upload(divergent_content, reading))
+        divergent_envelope = success(api.upload(divergent_content))
         divergent_elapsed = time.perf_counter() - started
         _, divergent_peak = tracemalloc.get_traced_memory()
     finally:
@@ -1480,7 +1510,7 @@ def _file_rows(api, reading, kind):
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert response.status_code == 200
-    return [row['values'] for row in decode_reports(response.data)]
+    return [row['values'] for row in decode_reports(response.data, parsed_times={})]
 
 
 SERIAL_BASE = datetime(2026, 9, 1, 8, 0, 0)
@@ -1514,6 +1544,8 @@ def _serial_completion_rows(api, case, op_ids, *, second_start=None):
                 actual_start=start.isoformat(),
                 actual_end=(SERIAL_BASE + timedelta(minutes=index + 1)).isoformat(),
                 effective_processing_hours=0.01,
+                machine_label='M1',
+                operator_label='O1',
             )
         )
     return reading, rows
@@ -1528,7 +1560,7 @@ def test_file_preview_2000_serial_operations_legal_completion_within_memory_and_
     tracemalloc.start()
     try:
         started = time.perf_counter()
-        envelope = success(api.upload(content, reading))
+        envelope = success(api.upload(content))
         elapsed = time.perf_counter() - started
         _, peak = tracemalloc.get_traced_memory()
     finally:
@@ -1552,7 +1584,7 @@ def test_file_preview_1000_serial_operations_blames_only_second_operation_overla
     tracemalloc.start()
     try:
         started = time.perf_counter()
-        envelope = success(api.upload(content, reading))
+        envelope = success(api.upload(content))
         elapsed = time.perf_counter() - started
         _, peak = tracemalloc.get_traced_memory()
     finally:
@@ -1583,11 +1615,12 @@ def test_file_preview_1000_serial_operations_blames_only_second_operation_overla
     assert all_rows(case.conn) == before
 
 
-def test_file_errors_download_lists_1200_downstream_time_conflicts_in_linear_time(field_api):
+def test_file_errors_csv_lists_1200_downstream_time_conflicts_one_line_each_in_linear_time(field_api):
+    """问题清单是带 BOM 的 CSV“报工导入问题.csv”：一条报工冲突关联几道后道工序，就按工序、分件、版本各展开一行。"""
     api, case = field_api, field_api.case
     op_ids = _setup_serial_route(case, 1201)
     reading, rows = _serial_completion_rows(api, case, op_ids)
-    seed = success(api.upload(encode_reports(rows[1:], summaries=(), metadata=()), reading))
+    seed = success(api.upload(encode_reports(rows[1:], summaries=(), metadata=())))
     assert seed['data']['can_confirm'] is True
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(seed)))['result'] == 'committed'
 
@@ -1605,20 +1638,20 @@ def test_file_errors_download_lists_1200_downstream_time_conflicts_in_linear_tim
     elapsed = time.perf_counter() - started
     assert response.status_code == 200
     assert elapsed < 1.0, f'1200-conflict issue download took {elapsed:.2f}s'
-    book = load_workbook(BytesIO(response.data), read_only=True)
-    sheet = [[(cell.value, cell.data_type) for cell in cells] for cells in book.worksheets[0].iter_rows()]
-    book.close()
-    assert len(sheet) == 2 + len(conflicts)
-    assert sheet[1][:2] == [(2, 'n'), (error['message'], 's')]
-    for cells, item in zip(sheet[2:], conflicts):
+    assert response.mimetype == 'text/csv' and response.headers['X-Workbench-Row-Count'] == '1200'
+    _, options = parse_options_header(response.headers['Content-Disposition'])
+    assert options['filename'] == '报工导入问题.csv'
+    assert response.data.startswith(codecs.BOM_UTF8)
+    lines = list(csv.reader(StringIO(response.data.decode('utf-8-sig'))))
+    assert lines[0] == ['Excel 行号', '编号', '处理结果', '问题说明',
+                        '关联批次', '关联工序', '分件', '正式计划版本', '计划开始', '计划结束', '冲突说明']
+    assert len(lines) == 1 + len(conflicts)
+    for line, item in zip(lines[1:], conflicts):
         plan = item['plan']
-        # 预检接口照原值交出计划起止；问题表给人看，工厂本地时刻写成空格写法，约束编号保持原值。
+        # 预检接口照原值交出计划起止；问题清单给人看，工厂本地时刻写成空格写法。空单号行的编号格留空。
         assert 'T' in plan['start'] and 'T' in plan['end']
-        assert [value for value, _ in cells] == [
-            2, item['message'], 'B_SER', item['operation_label'], None, 2,
-            plan['start'].replace('T', ' '), plan['end'].replace('T', ' '),
-            item['operation_ref'], plan['task_ref'], plan['plan_ref'], 'downstream_time_conflict']
-        assert [kind for value, kind in cells if value is not None] == ['n', 's', 's', 's', 'n'] + ['s'] * 6
+        assert line == ['2', '', '拒绝', error['message'], 'B_SER', item['operation_label'], '', '2',
+                        plan['start'].replace('T', ' '), plan['end'].replace('T', ' '), item['message']]
 
 
 def test_file_preview_2000_merged_external_ops_with_3001_new_rows_blames_row_2_within_budget(field_api):
@@ -1640,7 +1673,7 @@ def test_file_preview_2000_merged_external_ops_with_3001_new_rows_blames_row_2_w
         )
         for op_id in op_ids
     ]
-    seed_envelope = success(api.upload(encode_reports(seed_rows, summaries=(), metadata=()), reading))
+    seed_envelope = success(api.upload(encode_reports(seed_rows, summaries=(), metadata=())))
     assert seed_envelope['data']['can_confirm'] is True
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(seed_envelope)))['result'] == 'committed'
 
@@ -1666,7 +1699,7 @@ def test_file_preview_2000_merged_external_ops_with_3001_new_rows_blames_row_2_w
 
     before = all_rows(case.conn)
     started = time.perf_counter()
-    envelope = success(api.upload(content, reading))
+    envelope = success(api.upload(content))
     elapsed = time.perf_counter() - started
 
     preview = envelope['data']
@@ -1687,9 +1720,6 @@ def test_file_preview_2000_merged_external_ops_with_3001_new_rows_blames_row_2_w
     assert all_rows(case.conn) == before
 
 
-EXTERNAL_RESOURCES = {'actual_machine_ref': None, 'actual_operator_ref': None}
-
-
 def test_file_preview_merged_external_late_member_value_does_not_jump_ahead_of_other_operation_over_quantity(
     field_api,
 ):
@@ -1697,13 +1727,7 @@ def test_file_preview_merged_external_late_member_value_does_not_jump_ahead_of_o
     op_a, op_b = _setup_merged_external_ops(case, 2, quantity=10, extra_op_ids=(case.op_id,))
     tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
     api.create(
-        case.values(
-            10,
-            actual_start='2026-09-09T09:00:00',
-            actual_end='2026-09-09T12:00:00',
-            effective_processing_hours=3.0,
-            **EXTERNAL_RESOURCES,
-        ),
+        case.external_values(10, actual_start='2026-09-09T09:00:00', actual_end='2026-09-09T12:00:00'),
         tasks_by_ref[case.task(2, op_a)],
     )
 
@@ -1719,7 +1743,7 @@ def test_file_preview_merged_external_late_member_value_does_not_jump_ahead_of_o
             completed_quantity=4,
             actual_start='2026-09-09T10:00:00',
             actual_end='2026-09-09T12:00:00',
-            effective_processing_hours=2.0,
+            effective_processing_hours=None,
         )
         row3_z = dict(
             tpl_z,
@@ -1730,18 +1754,19 @@ def test_file_preview_merged_external_late_member_value_does_not_jump_ahead_of_o
             effective_processing_hours=1.5,
         )
         row4_a_remark = dict(saved_a, remark='补A备注')
+        # 同一道工序的报工时段不能重叠：B 的其余 6 件补在 10:00 之前，开工早于还是等于同组决定对不对齐。
         row5_b_rest = dict(
             tpl_b,
             report_no='',
             completed_quantity=6,
             actual_start=rest_start,
-            actual_end='2026-09-09T12:00:00',
-            effective_processing_hours=2.5,
+            actual_end='2026-09-09T10:00:00',
+            effective_processing_hours=None,
         )
         return encode_reports([row2_b_partial, row3_z, row4_a_remark, row5_b_rest], summaries=(), metadata=())
 
     before = all_rows(case.conn)
-    envelope = success(api.upload(content(11, '2026-09-09T09:30:00'), reading))
+    envelope = success(api.upload(content(11, '2026-09-09T09:30:00')))
     preview = envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 4, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -1758,7 +1783,7 @@ def test_file_preview_merged_external_late_member_value_does_not_jump_ahead_of_o
     assert confirm_resp.status_code == 409
     assert all_rows(case.conn) == before
 
-    aligned = success(api.upload(content(5, '2026-09-09T09:00:00'), reading))
+    aligned = success(api.upload(content(5, '2026-09-09T09:00:00')))
     assert aligned['data']['can_confirm'] is True
     assert aligned['data']['summary'] == {'total': 4, 'blank': 0, 'rejected': 0, 'changed': 4, 'unchanged': 0}
 
@@ -1767,15 +1792,10 @@ def test_file_preview_split_merged_group_blames_changed_member_before_other_oper
     api, case = field_api, field_api.case
     op_a, op_b, op_c = _setup_merged_external_ops(case, 3, quantity=10, extra_op_ids=(case.op_id,))
     tasks_by_ref = {task['task_ref']: task for task in api.read()['data']['tasks']}
-    for op_id, hours in ((op_a, 3.0), (op_c, 1.0), (op_b, None)):
+    # 外协报工完整只看起止与数量：B 只缺完工时间，仍未完工。
+    for op_id, end in ((op_a, '2026-09-09T11:00:00'), (op_c, '2026-09-09T11:00:00'), (op_b, None)):
         api.create(
-            case.values(
-                10,
-                actual_start='2026-09-09T08:00:00',
-                actual_end='2026-09-09T11:00:00',
-                effective_processing_hours=hours,
-                **EXTERNAL_RESOURCES,
-            ),
+            case.external_values(10, actual_start='2026-09-09T08:00:00', actual_end=end),
             tasks_by_ref[case.task(2, op_id)],
         )
     # 整组先挪一道：C 单独更正开工到 10:00，原本一致的 A、B 暂不跟着改，组从此分裂。
@@ -1795,8 +1815,8 @@ def test_file_preview_split_merged_group_blames_changed_member_before_other_oper
     reading = api.read()
     tpl_by_task = {row['task_ref']: row for row in _file_rows(api, reading, 'template')}
     saved_b = next(row for row in _file_rows(api, reading, 'export') if row['task_ref'] == case.task(2, op_b))
-    assert saved_b['effective_processing_hours'] is None
-    row2_b_hours = dict(saved_b, effective_processing_hours=3.0)
+    assert saved_b['actual_end'] is None
+    row2_b_finish = dict(saved_b, actual_end='2026-09-09T11:00:00')
     row3_z_over = dict(
         tpl_by_task[case.task(2, case.op_id)],
         report_no='',
@@ -1811,12 +1831,12 @@ def test_file_preview_split_merged_group_blames_changed_member_before_other_oper
         completed_quantity=0,
         actual_start='2026-09-09T11:00:00',
         actual_end='2026-09-09T12:00:00',
-        effective_processing_hours=1.0,
+        effective_processing_hours=None,
     )
-    content = encode_reports([row2_b_hours, row3_z_over, row4_b_zero], summaries=(), metadata=())
+    content = encode_reports([row2_b_finish, row3_z_over, row4_b_zero], summaries=(), metadata=())
 
     before = all_rows(case.conn)
-    envelope = success(api.upload(content, reading))
+    envelope = success(api.upload(content))
     preview = envelope['data']
     assert preview['can_confirm'] is False
     assert preview['summary'] == {'total': 3, 'blank': 0, 'rejected': 1, 'changed': 0, 'unchanged': 0}
@@ -1894,7 +1914,7 @@ def _assert_cell_rejected(api, envelope, field, message, before):
 
 
 def _confirmed_report(api, reading, content):
-    envelope = success(api.upload(content, reading))
+    envelope = success(api.upload(content))
     assert envelope['data']['can_confirm'] is True
     confirmed = success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(envelope)))
     assert confirmed['result'] == 'committed'
@@ -1923,7 +1943,7 @@ def test_file_preview_rejects_actual_time_cell_without_hours_and_minutes(field_a
     api = field_api
     reading = api.read()
     before = all_rows(api.case.conn)
-    envelope = success(api.upload(_filled_template(api, reading, field, value, number_format), reading))
+    envelope = success(api.upload(_filled_template(api, reading, field, value, number_format)))
     _assert_cell_rejected(api, envelope, field, message, before)
 
 
@@ -1943,7 +1963,7 @@ def test_file_import_reads_conditional_multi_section_datetime_format(field_api):
     api = field_api
     reading = api.read()
     before = all_rows(api.case.conn)
-    zero = success(api.upload(_filled_template(api, reading, 'actual_end', 0, _CONDITIONAL_FORMAT), reading))
+    zero = success(api.upload(_filled_template(api, reading, 'actual_end', 0, _CONDITIONAL_FORMAT)))
     _assert_cell_rejected(api, zero, 'actual_end', _NO_TIME, before)
     content = _filled_template(api, reading, 'actual_end', datetime(2026, 9, 13, 12, 34), _CONDITIONAL_FORMAT)
     assert _confirmed_report(api, reading, content)['actual_end'] == '2026-09-13T12:34:00'
@@ -1976,7 +1996,7 @@ def test_file_preview_rejects_native_iso_cell_without_local_time(field_api, fiel
     reading = api.read()
     before = all_rows(api.case.conn)
     content = _with_native_iso_cell(_filled_template(api, reading, field, '2026-09-13 00:00'), field, text)
-    _assert_cell_rejected(api, success(api.upload(content, reading)), field, message, before)
+    _assert_cell_rejected(api, success(api.upload(content)), field, message, before)
 
 
 @pytest.mark.parametrize('field', _TIME_FIELDS)
@@ -1999,11 +2019,11 @@ def test_template_replay_keeps_saved_report_without_resources_unchanged(field_ap
     template = api.client.post(BASE + '/files/template',
                                json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']})
     assert template.status_code == 200
-    [row] = [item['values'] for item in decode_reports(template.data)]
+    [row] = [item['values'] for item in decode_reports(template.data, parsed_times={})]
     assert row['report_no'] == saved['report_no']
     assert (row['machine_label'], row['operator_label']) == ('', '')
     before = all_rows(case.conn)
-    untouched = success(api.upload(template.data, reading))
+    untouched = success(api.upload(template.data))
     assert [item['result'] for item in untouched['data']['rows']] == ['unchanged']
     assert untouched['data']['can_confirm'] is True
     assert untouched['data']['summary'] == {'total': 1, 'blank': 0, 'rejected': 0, 'changed': 0, 'unchanged': 1}
@@ -2018,8 +2038,10 @@ def test_template_replay_keeps_saved_report_without_resources_unchanged(field_ap
     [kept] = execution['reports']
     assert kept['revision_count'] == 1 and (kept['actual_machine_ref'], kept['actual_operator_ref']) == (None, None)
     reading = api.read()
-    zero_qty_row = dict(row, report_no='', completed_quantity=0, machine_label='M1', operator_label='O1')
-    envelope = success(api.upload(encode_reports([row, zero_qty_row], summaries=(), metadata=()), reading))
+    # 同一道工序的报工时段不能重叠，新的零数量报工接在已存那条 08:00–10:00 之后。
+    zero_qty_row = dict(row, report_no='', completed_quantity=0, actual_start='2026-09-09T10:00:00',
+                        actual_end='2026-09-09T12:00:00', machine_label='M1', operator_label='O1')
+    envelope = success(api.upload(encode_reports([row, zero_qty_row], summaries=(), metadata=())))
     assert [item['result'] for item in envelope['data']['rows']] == ['unchanged', 'create']
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(envelope)))['result'] == 'committed'
     execution = api.task()['execution']
@@ -2030,16 +2052,17 @@ def test_template_replay_keeps_saved_report_without_resources_unchanged(field_ap
 
 
 def test_two_blank_number_rows_cannot_silently_merge_into_one_saved_import(field_api):
-    """两行空单号同内容、库里只有一条同内容的旧导入报工：预检两行都拒，填上原单号后另一行才是新报工。"""
+    """两行空单号同内容、库里只有一条同内容的旧导入报工：预检两行都拒，填上原单号后另一行才是新报工。
+    报工不填完工时间，同内容的两条才不会因同一道工序的报工时段重叠被拒。"""
     api, case = field_api, field_api.case
     reading = api.read()
     [template] = _file_rows(api, reading, 'template')
     row = dict(template, report_no='', completed_quantity=1, actual_start='2026-09-09T08:00:00',
-               actual_end='2026-09-09T09:00:00', effective_processing_hours=1.0)
+               actual_end=None, effective_processing_hours=1.0)
     first = _confirmed_report(api, reading, encode_reports([row], summaries=(), metadata=()))
     reading = api.read()
     before = all_rows(case.conn)
-    envelope = success(api.upload(encode_reports([row, row], summaries=(), metadata=()), reading))
+    envelope = success(api.upload(encode_reports([row, row], summaries=(), metadata=())))
     preview = envelope['data']
     assert preview['can_confirm'] is False and [item['result'] for item in preview['rows']] == ['rejected', 'rejected']
     assert [[error['message'] for error in item['errors']] for item in preview['rows']] == [
@@ -2048,7 +2071,7 @@ def test_two_blank_number_rows_cannot_silently_merge_into_one_saved_import(field
     assert all_rows(case.conn) == before
     assert api.task()['execution']['known_completed_quantity'] == 1
     named = dict(row, report_no=first['report_no'])
-    envelope = success(api.upload(encode_reports([named, row], summaries=(), metadata=()), reading))
+    envelope = success(api.upload(encode_reports([named, row], summaries=(), metadata=())))
     assert [item['result'] for item in envelope['data']['rows']] == ['unchanged', 'create']
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(envelope)))['result'] == 'committed'
     execution = api.task()['execution']
@@ -2079,7 +2102,7 @@ def test_file_preview_rejects_number_cell_displayed_as_date_or_time(field_api, f
     api = field_api
     reading = api.read()
     before = all_rows(api.case.conn)
-    envelope = success(api.upload(_filled_template(api, reading, field, value, number_format), reading))
+    envelope = success(api.upload(_filled_template(api, reading, field, value, number_format)))
     _assert_cell_rejected(api, envelope, field, _NOT_A_NUMBER, before)
 
 
@@ -2102,7 +2125,7 @@ def test_native_iso_cell_follows_its_explicit_display_style(field_api, field):
     date_only = _filled_template(api, reading, field, value, 'yyyy-mm-dd', iso_dates=True)
     with ZipFile(BytesIO(date_only)) as archive:
         assert b't="d"' in archive.read('xl/worksheets/sheet1.xml')
-    _assert_cell_rejected(api, success(api.upload(date_only, reading)), field, _DATE_WITHOUT_TIME, before)
+    _assert_cell_rejected(api, success(api.upload(date_only)), field, _DATE_WITHOUT_TIME, before)
     with_time = _filled_template(api, reading, field, value, 'yyyy-mm-dd hh:mm', iso_dates=True)
     assert _confirmed_report(api, reading, with_time)[field] == '2026-09-13T00:37:00'
 
@@ -2138,7 +2161,7 @@ def test_file_preview_reads_chinese_builtin_number_format_by_its_id(field_api, f
     before = all_rows(api.case.conn)
     content = _filled_template(api, reading, field, value, format_code, iso_dates=True)
     content = _with_builtin_number_format(content, format_code, format_id)
-    _assert_cell_rejected(api, success(api.upload(content, reading)), field, message, before)
+    _assert_cell_rejected(api, success(api.upload(content)), field, message, before)
 
 
 @pytest.mark.parametrize('format_code, format_id', [
@@ -2157,7 +2180,7 @@ def test_native_iso_cell_with_builtin_number_format_is_rejected_like_explicit_on
         content = _with_builtin_number_format(content, format_code, format_id)
     with ZipFile(BytesIO(content)) as archive:
         assert b't="d"' in archive.read('xl/worksheets/sheet1.xml')
-    _assert_cell_rejected(api, success(api.upload(content, reading)), 'actual_end', _NO_TIME, before)
+    _assert_cell_rejected(api, success(api.upload(content)), 'actual_end', _NO_TIME, before)
 
 
 def test_file_preview_rejects_fractional_second_instead_of_rounding_into_next_day(field_api):
@@ -2167,7 +2190,7 @@ def test_file_preview_rejects_fractional_second_instead_of_rounding_into_next_da
     before = all_rows(api.case.conn)
     content = _filled_template(api, reading, 'actual_end', datetime(2026, 9, 13, 23, 59, 59, 999600),
                                'yyyy-mm-dd hh:mm:ss.000')
-    _assert_cell_rejected(api, success(api.upload(content, reading)), 'actual_end', '实际时间最多填到秒', before)
+    _assert_cell_rejected(api, success(api.upload(content)), 'actual_end', '实际时间最多填到秒', before)
 
 
 @pytest.mark.parametrize('epoch', [WINDOWS_EPOCH, MAC_EPOCH], ids=['1900', '1904'])
@@ -2203,7 +2226,7 @@ def test_file_preview_rejects_corrupt_deflate_stream_as_invalid_input(field_api)
     before = all_rows(api.case.conn)
     content = _with_corrupt_deflate(_filled_template(api, reading, 'actual_end', '2026-09-13 08:30'),
                                     'xl/worksheets/sheet1.xml')
-    response = api.upload(content, reading)
+    response = api.upload(content)
     assert response.status_code == 422
     assert response.get_json()['error']['code'] == 'invalid_input'
     assert all_rows(api.case.conn) == before
@@ -2228,7 +2251,7 @@ def test_blank_number_reimport_recovers_import_whose_hours_form_supplemented_as_
                                   'effective_processing_hours': 1})))
     reading = api.read()
     replay = encode_reports([dict(row, effective_processing_hours=1)], summaries=(), metadata=())
-    envelope = success(api.upload(replay, reading))
+    envelope = success(api.upload(replay))
     assert [item['result'] for item in envelope['data']['rows']] == ['unchanged']
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(envelope)))['result'] == 'unchanged'
     execution = api.task()['execution']
@@ -2237,15 +2260,16 @@ def test_blank_number_reimport_recovers_import_whose_hours_form_supplemented_as_
 
 
 def test_user_typed_number_like_generated_one_does_not_swallow_later_blank_number_row(field_api):
-    """自填单号 BG-X-001 不是系统为空单号生成的编号：后来同内容的空单号行是新报工，两条都入账。"""
+    """自填单号 BG-X-001 不是系统为空单号生成的编号：后来同内容的空单号行是新报工，两条都入账。
+    报工不填完工时间，同内容的两条才不会因同一道工序的报工时段重叠被拒。"""
     api = field_api
     reading = api.read()
-    row = _blank_number_row(api, reading)
+    row = _blank_number_row(api, reading, actual_end=None)
     typed = _confirmed_report(api, reading, encode_reports([dict(row, report_no='BG-X-001')], summaries=(),
                                                            metadata=()))
     assert typed['report_no'] == 'BG-X-001'
     reading = api.read()
-    envelope = success(api.upload(encode_reports([row], summaries=(), metadata=()), reading))
+    envelope = success(api.upload(encode_reports([row], summaries=(), metadata=())))
     assert [item['result'] for item in envelope['data']['rows']] == ['create']
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(envelope)))['result'] == 'committed'
     execution = api.task()['execution']
@@ -2261,15 +2285,15 @@ def test_saved_report_with_only_machine_replays_unchanged_and_takes_operator_sup
     template = api.client.post(BASE + '/files/template',
                                json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']})
     assert template.status_code == 200
-    [row] = [item['values'] for item in decode_reports(template.data)]
+    [row] = [item['values'] for item in decode_reports(template.data, parsed_times={})]
     assert row['report_no'] == saved['report_no'] and (row['machine_label'], row['operator_label']) == ('M1', '')
-    untouched = success(api.upload(template.data, reading))
+    untouched = success(api.upload(template.data))
     assert [item['result'] for item in untouched['data']['rows']] == ['unchanged']
     assert untouched['data']['can_confirm'] is True
     new_row = dict(row, report_no='', completed_quantity=2, actual_start='2026-09-09T08:00:00',
                    actual_end='2026-09-09T09:00:00', effective_processing_hours=1.0, operator_label='O1')
     content = encode_reports([dict(row, operator_label='O1'), new_row], summaries=(), metadata=())
-    envelope = success(api.upload(content, reading))
+    envelope = success(api.upload(content))
     assert [item['result'] for item in envelope['data']['rows']] == ['supplement', 'create']
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(envelope)))['result'] == 'committed'
     execution = api.task()['execution']
@@ -2288,7 +2312,7 @@ def test_file_new_report_split_across_rows_takes_operator_from_later_resource_on
                    actual_end='2026-09-09T09:00:00', effective_processing_hours=1.0, machine_label='M1',
                    operator_label='')
     operator_only = dict(template, machine_label='', operator_label='O1')
-    envelope = success(api.upload(encode_reports([created, operator_only], summaries=(), metadata=()), reading))
+    envelope = success(api.upload(encode_reports([created, operator_only], summaries=(), metadata=())))
     assert [item['result'] for item in envelope['data']['rows']] == ['create', 'supplement']
     assert success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(envelope)))['result'] == 'committed'
     execution = api.task()['execution']
@@ -2310,12 +2334,11 @@ def test_voided_report_template_row_with_only_operator_is_rejected_instead_of_sk
     path = BASE + '/reports/' + saved['report_ref']
     void = success(api.client.post(path + '/void-preview', json={'input': payload}))['data']
     success(api.client.post(path + '/void', json=api.body(void['write_context'], payload)))
-    reading = api.read()
     before = all_rows(case.conn)
     new_row = dict(row, report_no='', completed_quantity=2, actual_start='2026-09-09T08:00:00',
                    actual_end='2026-09-09T09:00:00', effective_processing_hours=1.0, operator_label='O1')
     content = encode_reports([dict(row, operator_label='O1'), new_row], summaries=(), metadata=())
-    envelope = success(api.upload(content, reading))
+    envelope = success(api.upload(content))
     preview = envelope['data']
     assert preview['can_confirm'] is False and preview['rows'][0]['result'] == 'rejected'
     assert [error['code'] for error in preview['rows'][0]['errors']] == ['report_voided']
@@ -2354,15 +2377,16 @@ def test_file_preview_queries_report_headers_by_number_once_for_mixed_numbered_a
 
     monkeypatch.setattr(WorkbenchExecutionRepository, 'report_headers', counted)
     content = encode_reports([blank_numbered, reclaim_row, new_blank], summaries=(), metadata=())
-    envelope = success(api.upload(content, reading))
+    envelope = success(api.upload(content))
     assert len(calls) == 1, f'expected 1 by_number query, got {len(calls)}: {calls}'
     assert [row['result'] for row in envelope['data']['rows']] == ['blank', 'unchanged', 'create']
     assert envelope['data']['can_confirm'] is True
 
 
-def test_file_preview_checks_snapshot_before_decode_narrows_cohort_and_skips_task_headers(field_api, monkeypatch):
-    """OD-21/OD-22/OD-23/OD-24：失效读票先于解码被拒；预检与确认按文件目标任务集收窄读取且跳过 task_headers 二次点查。"""
-    from core.services.workbench.execution import field_workspace as ws_mod
+def test_file_preview_takes_only_the_file_narrows_cohort_and_skips_task_headers(field_api, monkeypatch):
+    """导入预检只收文件：带页面范围或读票的旧表单先于解码按表单不对拒绝；OD-22/OD-23/OD-24：预检与确认按文件目标
+    工序收窄读取且跳过 task_headers 二次点查。"""
+    from core.services.workbench.execution import field_file_cohort as cohort_mod
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
     from web.routes.workbench import execution_files as route_mod
 
@@ -2382,38 +2406,21 @@ def test_file_preview_checks_snapshot_before_decode_narrows_cohort_and_skips_tas
     rows_all = _file_rows(api, reading, 'template')
     target_row = next(row for row in rows_all if row['task_ref'] == case.task(2, case.op_id))
 
-    # OD-21: 过期/伪造 snapshot_ref 必须在 decode_reports 之前拒绝
+    # 旧表单还带页面范围或读票：先于 decode_reports 按表单不对拒绝，不解析工作簿。
     orig_decode = route_mod.decode_reports
     monkeypatch.setattr(
         route_mod,
         'decode_reports',
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('失效 snapshot_ref 不应调用 decode_reports')),
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('表单不对时不应调用 decode_reports')),
     )
-    stale_resp = api.client.post(
-        BASE + '/files/preview',
-        data={
-            'scope': '{}',
-            'snapshot_ref': 'expired-or-forged-token',
-            'file': (BytesIO(b'not-even-xlsx'), 'reports.xlsx'),
-        },
-        content_type='multipart/form-data',
-    )
-    assert stale_resp.status_code == 409
-    assert stale_resp.get_json()['error']['code'] == 'snapshot_stale'
-    # B2：合法现场票换了筛选也先于解码拒绝：票上多出计划以外的筛选（state=partial），或缺上传范围里的筛选。
-    partial_reading = api.read(state='partial')
-    for ticket, upload_scope in ((partial_reading, '{}'), (reading, '{"state": "partial"}')):
-        crossed = api.client.post(
+    for extra in ({'scope': '{}'}, {'snapshot_ref': reading['meta']['snapshot_ref']}):
+        shaped = api.client.post(
             BASE + '/files/preview',
-            data={
-                'scope': upload_scope,
-                'snapshot_ref': ticket['meta']['snapshot_ref'],
-                'file': (BytesIO(b'not-even-xlsx'), 'reports.xlsx'),
-            },
+            data={**extra, 'file': (BytesIO(b'not-even-xlsx'), 'reports.xlsx')},
             content_type='multipart/form-data',
         )
-        assert crossed.status_code == 409, crossed.get_json()
-        assert crossed.get_json()['error']['code'] == 'snapshot_stale'
+        assert shaped.status_code == 400, shaped.get_json()
+        assert shaped.get_json()['error']['code'] == 'invalid_input'
     monkeypatch.setattr(route_mod, 'decode_reports', orig_decode)
 
     # 先按空单号写入一条记录，准备测 OD-24 单次提取与 OD-22/23 收窄读取
@@ -2468,14 +2475,14 @@ def test_file_preview_checks_snapshot_before_decode_narrows_cohort_and_skips_tas
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('文件导入链路不应再次调用 repo.task_headers')),
     )
     index_calls = []
-    orig_index = ws_mod.generated_report_content_index
+    orig_index = cohort_mod.generated_report_content_index
 
     def tracked_index(facts, op_ref):
         result = orig_index(facts, op_ref)
         index_calls.append((op_ref, len(result[1])))
         return result
 
-    monkeypatch.setattr(ws_mod, 'generated_report_content_index', tracked_index)
+    monkeypatch.setattr(cohort_mod, 'generated_report_content_index', tracked_index)
 
     target_op_ref = next(
         task['operation_ref']
@@ -2487,7 +2494,7 @@ def test_file_preview_checks_snapshot_before_decode_narrows_cohort_and_skips_tas
         for task in reading['data']['tasks']
         if task['operation_ref'] != target_op_ref
     }
-    envelope = success(api.upload(content, reading))
+    envelope = success(api.upload(content))
     assert [row['result'] for row in envelope['data']['rows']] == ['blank', 'unchanged', 'create']
     assert envelope['data']['can_confirm'] is True
     # OD-22: 3 道工序的计划中首趟只读文件涉及的 1 道目标工序，且有效报工直接从单次 reports 历史读取中派生（0 次 active_reports）；
@@ -2512,13 +2519,12 @@ def test_file_preview_checks_snapshot_before_decode_narrows_cohort_and_skips_tas
 
 
 def test_non_blank_file_import_skips_cohort_projection_and_direct_form_reuses_admitted_target(field_api, monkeypatch):
-    """OD40 + OD41：非空单号文件导入在 file_cohort 中不读取/不投影报工历史，直接交付 operation_ref；
+    """OD40 + OD41：非空单号文件导入在导入目标集中不读取/不投影报工历史，直接交付 operation_ref；
     直接表单报工在核票前完成唯一 admit_report_target 后直接传入 _BatchRows.add，不再二次核验。"""
-    from core.services.workbench.execution import field_workspace as ws_mod
+    from core.services.workbench.execution import field_file_cohort as cohort_mod
     from core.services.workbench.execution import production_report as rep_mod
     from core.services.workbench.execution import production_report_prepare as prep_mod
     from core.services.workbench.execution import production_report_validation as val_mod
-    from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
 
     api, case = field_api, field_api.case
     reading = api.read()
@@ -2527,7 +2533,7 @@ def test_non_blank_file_import_skips_cohort_projection_and_direct_form_reuses_ad
         json={**reading['data']['scope'], 'snapshot_ref': reading['meta']['snapshot_ref']},
     )
     assert template.status_code == 200
-    [row] = [item['values'] for item in decode_reports(template.data)]
+    [row] = [item['values'] for item in decode_reports(template.data, parsed_times={})]
     filled = dict(
         row,
         completed_quantity=1,
@@ -2538,14 +2544,14 @@ def test_non_blank_file_import_skips_cohort_projection_and_direct_form_reuses_ad
     content = encode_reports([filled], summaries=(), metadata=())
 
     cohort_projections = []
-    orig_ws_project = ws_mod.project_loaded_operation
+    orig_ws_project = cohort_mod.project_loaded_operation
 
     def tracked_ws_project(facts, ref):
         cohort_projections.append(ref)
         return orig_ws_project(facts, ref)
 
-    monkeypatch.setattr(ws_mod, 'project_loaded_operation', tracked_ws_project)
-    preview = success(api.upload(content, reading))
+    monkeypatch.setattr(cohort_mod, 'project_loaded_operation', tracked_ws_project)
+    preview = success(api.upload(content))
     assert preview['data']['can_confirm'] is True
     assert cohort_projections == []
 
@@ -2578,7 +2584,7 @@ def test_non_blank_file_import_skips_cohort_projection_and_direct_form_reuses_ad
         json={**reading_after['data']['scope'], 'snapshot_ref': reading_after['meta']['snapshot_ref']},
     )
     assert exported_after.status_code == 200
-    [saved_explicit] = [item['values'] for item in decode_reports(exported_after.data)]
+    [saved_explicit] = [item['values'] for item in decode_reports(exported_after.data, parsed_times={})]
     supplement_calls = []
     orig_supplement_target = val_mod.excel_supplement_target
 
@@ -2596,7 +2602,6 @@ def test_non_blank_file_import_skips_cohort_projection_and_direct_form_reuses_ad
         supp_preview = success(
             api.upload(
                 encode_reports([dict(saved_explicit, remark='R2-m11补备注')], summaries=(), metadata=()),
-                reading_after,
             )
         )
     assert supp_preview['data']['can_confirm'] is True

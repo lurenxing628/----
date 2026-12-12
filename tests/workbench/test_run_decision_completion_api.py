@@ -188,7 +188,7 @@ def test_completion_batches_api_paginates_all_members_under_one_snapshot(candida
 
 def test_unknown_arranged_batch_has_no_invented_remaining_work():
     ref = format(101, "048x")
-    unknown = [batch_item(ref, uncertain=("no_admission_baseline",))]
+    unknown = [batch_item(ref, batch_issues=("no_admission_baseline",))]
     deliveries, pending = {FIRST: unknown, SECOND: unknown}, {FIRST: [], SECOND: []}
     known = completion_batches(completion_source(deliveries, pending, FIRST),
                                normalize_completion_filters(completion_filter="unknown"))

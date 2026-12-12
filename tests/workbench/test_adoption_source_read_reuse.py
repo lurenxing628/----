@@ -43,9 +43,14 @@ def _baseline(case, plan):
         return reader.baseline_comparison(context, PlanReadScope(plan["plan_ref"]))
 
 
+def _downtime_selects(statements):
+    return [sql for sql in statements if sql.startswith("SELECT") and 'FROM "MachineDowntimes"' in sql]
+
+
 def test_candidate_and_trial_adoption_reuse_frozen_inputs_without_optimizer_preparation(trial_case, monkeypatch):
     from core.services.scheduler.resource_pool_builder import CapturedResourceFacts
     from core.services.scheduler.run import schedule_input_runtime_support as runtime_support
+    from core.services.workbench.facts.production_capture import ProductionFactsCapture
     from core.services.workbench.run import input_effort, input_runtime
     from core.services.workbench.run.candidate_adoption_validation import validate_adoption
     from tests.workbench.run_candidate_adoption_support import candidate
@@ -73,12 +78,11 @@ def test_candidate_and_trial_adoption_reuse_frozen_inputs_without_optimizer_prep
     optimizer = (
         (input_runtime, "build_resource_pool", input_runtime.build_resource_pool),
         (input_runtime, "extend_downtime_map_for_resource_pool", input_runtime.extend_downtime_map_for_resource_pool),
-        (input_effort, "build_operation_efforts", input_effort.build_operation_efforts),
-        (input_effort, "saved_seed_efforts", input_effort.saved_seed_efforts),
     )
     checks = (
+        (input_effort, "build_operation_efforts", input_effort.build_operation_efforts),
+        (input_effort, "saved_seed_efforts", input_effort.saved_seed_efforts),
         (input_runtime, "build_freeze_window_seed", input_runtime.build_freeze_window_seed),
-        (input_runtime, "RuntimeResourceInputs", input_runtime.RuntimeResourceInputs),
         (runtime_support, "_resolve_algo_ops_to_schedule", runtime_support._resolve_algo_ops_to_schedule),
     )
     calls = {}
@@ -97,26 +101,51 @@ def test_candidate_and_trial_adoption_reuse_frozen_inputs_without_optimizer_prep
         original_resource_init(self, tables)
 
     monkeypatch.setattr(CapturedResourceFacts, "__init__", count_resource_init)
+    downtime_reads = []
+    original_read_table = ProductionFactsCapture._read_table
 
-    evidence = validate_adoption(case.conn, ref)
+    def count_downtime_read(self, name):
+        if name == "MachineDowntimes":
+            downtime_reads.append(True)
+        return original_read_table(self, name)
+
+    monkeypatch.setattr(ProductionFactsCapture, "_read_table", count_downtime_read)
+
+    candidate_sql = []
+    case.conn.set_trace_callback(candidate_sql.append)
+    try:
+        evidence = validate_adoption(case.conn, ref, evaluated_at=datetime.now())
+    finally:
+        case.conn.set_trace_callback(None)
     assert evidence.prepared.seeds.frozen_op_ids == {case.op_id}
+    # 候选任务记下的保留原因与采用时重建的准入同一规则：时段保留的是不重排时段保留，其余照常重排。
+    assert {task["op_id"]: task["retention_reason"] for task in evidence.tasks} == {case.op_id: "hold_window", successor: "none"}
     rows = {row.op_id: row for row in evidence.outcome.validated_payload.schedule_rows}
     assert rows[case.op_id].start_time == datetime(2026, 9, 9, 8)
     assert rows[case.op_id].end_time == datetime(2026, 9, 9, 11)
     assert rows[successor].start_time >= rows[case.op_id].end_time
     for _, name, _ in checks:
         assert calls[name].call_count == 1, name
-    assert len(resource_inits) == 1
+    # 一次采用只有一份生产捕获物化停机表，各项停机核对共用它的惰性停机视图（``runtime_resource_inputs``）；
+    # 候选采用没有准入归档可用，这一份从库读。
+    assert len(resource_inits) == len(downtime_reads) == len(_downtime_selects(candidate_sql)) == 1
     candidate_qualifications = qualifications.call_count
     assert candidate_qualifications > 0
 
     resource_inits.clear()
-    preview = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
+    downtime_reads.clear()
+    preview_sql = []
+    case.conn.set_trace_callback(preview_sql.append)
+    try:
+        preview = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
+    finally:
+        case.conn.set_trace_callback(None)
     assert preview["validation"]["can_adopt"], preview
     for _, name, _ in checks:
-        expected = 1 if name == "RuntimeResourceInputs" else 2
+        expected = 1 if name in ("build_operation_efforts", "saved_seed_efforts") else 2
         assert calls[name].call_count == expected, name
-    assert len(resource_inits) == 1
+    # 试调预检同样只物化一次停机表，现场仍与准入归档吻合，这一份从归档取，不再查库（``use_admitted_tables``）。
+    assert (len(resource_inits), len(downtime_reads), _downtime_selects(preview_sql)) == (1, 1, [])
     assert qualifications.call_count > candidate_qualifications
     for _, name, _ in optimizer:
         calls[name].assert_not_called()
@@ -221,7 +250,7 @@ def test_candidate_store_reuses_instance_local_facts_without_global_cache_retent
 
     with TransactionManager(case.conn).transaction():
         store = candidate_store.CandidateStore(case.conn)
-        _, _, _, scope, tasks, first_capture, _, first_facts = candidate_archive.load_adoption_candidate(
+        _, _, _, scope, tasks, first_capture, _, first_facts, _ = candidate_archive.load_adoption_candidate(
             candidate_ref, store=store
         )
         assert store.capture(run_ref) is first_capture

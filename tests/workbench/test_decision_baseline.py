@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 from core.infrastructure.connection_guards import query_only
@@ -10,33 +10,41 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.content import same
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_run_baseline import RunCandidateBaselineScope
+from core.models.workbench_run_candidate import local_time
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
+from core.services.workbench.facts.history_documents import HistoryDocuments
 from core.services.workbench.facts.production_capture import (
     ProductionFactsCapture,
     official_baseline,
     resolve_active_scope,
 )
+from core.services.workbench.facts.version_archive import VersionArchive
 from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_decision_support import operation_ref
 
 
-def _run(case, key, *batches, _expected_state="complete", **settings):
+def _run(case, key, *batches, _expected_state="complete", _role=None, **settings):
     accepted = case.accept(key="decision-baseline-run-" + key, settings=case.settings(*batches, **settings))
     run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == _expected_state, run
-    return read_candidate_source(CandidateStore(case.conn), run["candidates"][0]["candidate_ref"])
+    if _role is not None:
+        cand_ref = next(row["candidate_ref"] for row in run["candidates"] if row["strategy_role"] == _role)
+    else:
+        cand_ref = run["candidates"][0]["candidate_ref"]
+    return read_candidate_source(CandidateStore(case.conn), cand_ref)
 
 
-def _adopt(case, key, *batches, **settings):
-    source = _run(case, key, *batches, **settings)
+def _adopt(case, key, *batches, _role=None, **settings):
+    source = _run(case, key, *batches, _role=_role, **settings)
     ref = source.candidate["candidate_ref"]
     adopter = service(case.conn)
     checked = adopter.preview(ref)
@@ -61,8 +69,8 @@ def test_absent_official_baseline_keeps_original_capture(candidate_case):
     assert data["identity"]["state"] == "absent"
     assert data["identity"]["plan_ref"] is None
     assert data["tasks"] == [] and data["source_states"] == []
-    assert data["deferred_operation_ids"] == []
-    assert source.facts.baseline == {"plan_ref": None, "version": None, "rows": [], "frozen_segments": {}}
+    assert data["deferred_operation_refs"] == []
+    assert source.facts.baseline == {"plan_ref": None, "version": None, "rows": (), "frozen_segments": {}}
     assert source.capture == original
 
 
@@ -72,7 +80,7 @@ def test_latest_adopted_version_keeps_saved_identities(candidate_case):
     case.operation("B2")
     case.conn.commit()
     first, _original_first = _adopt(case, "first", "B1", "B2")
-    second, original_second = _adopt(case, "second", "B1", "B2")
+    second, original_second = _adopt(case, "second", "B1", "B2", _role="global_reoptimize")
     assert second["version"] == first["version"] + 1
     current = _run(case, "compare", "B1", "B2")
     # 排产时的正式计划由受理归档的 ScheduleHistory 与 Schedule 推导，与受理时现场读到的同一份计划一致。
@@ -94,25 +102,40 @@ def test_latest_adopted_version_keeps_saved_identities(candidate_case):
     assert data["identity"]["source_run_ref"] == original_second.run["run_ref"]
     assert [row["version"] for row in data["source_states"]] == [second["version"]]
     assert {row["source"] for row in tasks.values()} == {"internal"}
-    assert all(row["locked"] is False for row in tasks.values())
+    assert {batch_id: row["retention_reason"] for batch_id, row in tasks.items()} == {
+        "B1": "baseline_fill",
+        "B2": "baseline_fill",
+    }
     assert current.capture == before
 
 
 def test_official_scope_is_the_latest_version_itself_and_excludes_earlier_rows():
+    # v1 排了 B1 的工序 1 与 B2 的工序 2；v2 后发布，排了 B1 的工序 1 与工序 3。排程行 id 按发布先后递增，
+    # 读源按 id 升序给出；每行都属于本版的一个批次头。
     tables = {
         "ScheduleHistory": [
             {"version": 1, "plan_ref": "plan-v1", "gantt_graph_json": '{"nodes":[]}'},
             {"version": 2, "plan_ref": "plan-v2", "gantt_graph_json": '{"nodes":[]}'},
         ],
         "Schedule": [
-            {"id": key, "op_id": op, "version": version, "source": "internal", "basis_kind": "planned", "is_point_event": 0}
-            for key, op, version in ((5, 3, 2), (1, 1, 1), (3, 2, 1), (2, 1, 2))
+            {"id": key, "op_id": op, "version": version, "batch_id": batch_id, "source": "internal",
+             "basis_kind": "planned", "is_point_event": 0}
+            for key, op, version, batch_id in ((1, 1, 1, "B1"), (2, 2, 1, "B2"), (3, 1, 2, "B1"), (4, 3, 2, "B1"))
         ],
+        "ScheduleVersionBatches": [
+            {"version": version, "batch_ref": "batch-ref-" + batch_id, "batch_id": batch_id}
+            for version, batch_id in ((1, "B1"), (1, "B2"), (2, "B1"))
+        ],
+        "ScheduleDeferredOperations": [],
     }
-    baseline = official_baseline(SimpleNamespace(table=tables.__getitem__))
-    # 工序 2 只在 v1 有行：它不在最新一版 v2 自身的正式范围里（例如整批结案退出了 v2）；v2 的行按 id 排。
+    # 读源按版本建归档与历史文档（ProductionFactsCapture / GenerationFacts 各自缓存）；这里每次现建。
+    source = SimpleNamespace(table=tables.__getitem__, history_documents=HistoryDocuments)
+    source.version_archive_scope = lambda version: VersionArchive(version, source=source)
+    baseline = official_baseline(source)
+    # 工序 2 只在 v1 有行：B2 整批结案退出了 v2，它不在最新一版 v2 自身的正式范围里。
     assert (baseline["plan_ref"], baseline["version"]) == ("plan-v2", 2)
-    assert [row["id"] for row in baseline["rows"]] == [2, 5]
+    assert [row["id"] for row in baseline["rows"]] == [3, 4]
+    assert set(source.version_archive_scope(2).batches) == {"B1"}
     assert baseline["frozen_segments"] == {}
 
 
@@ -144,7 +167,7 @@ def test_immutable_zero_point_work_survives_current_operation_edits(candidate_ca
     assert task["start"] == original.tasks[0]["start"]
 
 
-def test_formal_deferred_ids_use_original_stage_source_independently_of_current_run(candidate_case):
+def test_formal_deferred_refs_use_original_stage_source_independently_of_current_run(candidate_case):
     case = candidate_case
     second = case.operation(seq=2)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
@@ -161,7 +184,7 @@ def test_formal_deferred_ids_use_original_stage_source_independently_of_current_
     current = _run(case, "strict-current", ready_check=False, material_strategy="strict")
     assert current.disposition[operation_ref]["status"] == "eligible"
     data = _read(current)
-    assert data["deferred_operation_ids"] == [second]
+    assert data["deferred_operation_refs"] == [operation_ref]
 
 
 def test_baseline_only_resources_keep_frozen_labels_while_active_candidate_resources_use_admission_labels(
@@ -184,6 +207,7 @@ def test_baseline_only_resources_keep_frozen_labels_while_active_candidate_resou
 
     case.conn.execute("UPDATE Machines SET name='Renamed M1' WHERE machine_id='M1'")
     case.conn.execute("UPDATE Operators SET name='Renamed O1' WHERE operator_id='O1'")
+    case.conn.execute("DELETE FROM MachineOpTypes WHERE machine_id='M1'")
     case.conn.execute("UPDATE Machines SET name='Active M2' WHERE machine_id='M2'")
     case.conn.execute("UPDATE Operators SET name='Active O2' WHERE operator_id='O2'")
     case.conn.execute("UPDATE BatchOperations SET machine_id='M2', operator_id='O2' WHERE id=?", (case.op_id,))
@@ -248,6 +272,7 @@ def test_candidate_metadata_scopes_to_arranged_members_across_partial_and_full_v
     baseline_view, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
         RunCandidateBaselineScope(seeded_out_of_window.candidate["candidate_ref"]),
         bind_snapshot=lambda scope, state: state,
+        continuation=False,
     )
     assert baseline_view["candidate"]["completeness"] == "complete"
     row_a = next(row for row in baseline_view["comparisons"] if row["operation_ref"] == ref_a)
@@ -279,7 +304,8 @@ def test_candidate_metadata_scopes_to_arranged_members_across_partial_and_full_v
         subset_by_ref = {row["operation_ref"]: row for row in subset_baseline["tasks"]}
         assert set(subset_by_ref) == {ref_b}
         assert {row["official_version"] for row in subset_baseline["tasks"]} == {2}
-        assert subset_by_ref[ref_b]["process_type_ref"] is None
+        # 正式计划行自带发布时的工种快照，正式侧直接读它。
+        assert subset_by_ref[ref_b]["process_type_ref"] == case.ref("op_type", "T1")
 
         full_baseline = read_decision_baseline(
             full_compare.capture, full_compare.facts, full_compare.disposition
@@ -361,12 +387,14 @@ def test_large_archived_sequences_sort_numerically_across_workspace_baseline_ref
     expected_unplanned_asc = [12, 20, 100, JS_SAFE_INT_MAX]
     assert [row["sequence"] for row in ws_asc["unplanned_operations"]] == expected_unplanned_asc
     assert [row["sequence"] for row in ws_desc["unplanned_operations"]] == list(reversed(expected_unplanned_asc))
+    # 未安排的工序也带它自己保存的来源，详情面板据此写“来源”。
+    assert {row["source"] for row in ws_asc["unplanned_operations"]} == {"internal"}
 
     base_asc, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
-        RunCandidateReadScope(cand_ref, sort="sequence", order="asc"), bind_snapshot=noop_bind
+        RunCandidateReadScope(cand_ref, sort="sequence", order="asc"), bind_snapshot=noop_bind, continuation=False
     )
     base_desc, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
-        RunCandidateReadScope(cand_ref, sort="sequence", order="desc"), bind_snapshot=noop_bind
+        RunCandidateReadScope(cand_ref, sort="sequence", order="desc"), bind_snapshot=noop_bind, continuation=False
     )
     expected_all_asc = [2, 10, 12, 20, 100, JS_SAFE_INT_MAX]
     assert [row["sequence"] for row in base_asc["comparisons"]] == expected_all_asc
@@ -379,6 +407,7 @@ def test_large_archived_sequences_sort_numerically_across_workspace_baseline_ref
         admitted_query=admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official"),
     )
     assert [row["sequence"] for row in ref_ws["unplanned_operations"]] == [10, 12, 20, 100, JS_SAFE_INT_MAX]
+    assert {row["source"] for row in ref_ws["unplanned_operations"]} == {"internal"}
 
     with decision_read(
         case.conn,
@@ -387,7 +416,7 @@ def test_large_archived_sequences_sort_numerically_across_workspace_baseline_ref
     ) as source:
         detailed_scope = source.completion.scope(cand_ref, details=True)
         recomputed_scope = project_completion_summary(
-            source.completion.delivery(cand_ref), source.completion.work_items(cand_ref)
+            source.completion.delivery(cand_ref), source.completion.work_items(cand_ref, batch_refs=set(source.batch_refs))
         )
     assert [row["sequence"] for row in detailed_scope["remaining_batches"][0]["operations"]] == expected_unplanned_asc
     assert recomputed_scope["deferred_operation_refs"] == detailed_scope["deferred_operation_refs"]
@@ -464,9 +493,112 @@ def test_candidate_baseline_preserves_frozen_execution_seed_segment_labels_acros
     compared, _ = WorkbenchRunCandidateBaselineQueryService(conn).baseline(
         RunCandidateBaselineScope(v3.candidate["candidate_ref"]),
         bind_snapshot=lambda _scope, state: state,
+        continuation=False,
     )
     comp = next(row for row in compared["comparisons"] if row["operation_ref"] == op_ref)
     assert [seg["machine"]["label"] for seg in comp["baseline_segment"]["occupied_segments"]] == ["Original lathe", "Mill 2 Renamed"]
     assert [seg["operator"]["label"] for seg in comp["baseline_segment"]["occupied_segments"]] == ["Original operator", "Op 2 Renamed"]
     assert [seg["machine"]["label"] for seg in comp["candidate"]["occupied_segments"]] == ["Original lathe", "Mill 2 Later"]
     assert [seg["operator"]["label"] for seg in comp["candidate"]["occupied_segments"]] == ["Original operator", "Op 2 Later"]
+
+
+def test_official_changeovers_and_reference_workspace_show_the_published_seed_labels_across_renames(candidate_case):
+    """正式侧换型明细与参考工作区读同一份发布时冻结的实占段：v2 发布时 M2 叫 Mill 2 Renamed，排产前又改名 Mill 2 Later。
+    默认窗与自定义窗的正式侧 M2 车削→铣削切换都写发布时的名称，与参考工作区里铣削的实占段同名；候选侧按受理归档名称。"""
+    from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+    from core.services.workbench.run.decision_session import decision_read
+    from core.services.workbench.run.decision_source import admit_decision_query
+    from core.services.workbench.run.decision_workspace import read_reference_workspace
+
+    case, conn = candidate_case, candidate_case.conn
+    conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling')")
+    conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Mill 2')")
+    conn.executemany("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,?)",
+                     (("M1", "T2"), ("M2", "T1"), ("M2", "T2")))
+    conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Op 2')")
+    conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
+    conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
+    conn.execute("UPDATE BatchOperations SET setup_hours=1, unit_hours=0 WHERE id=?", (case.op_id,))
+    milling = case.operation("B1", seq=2, op_type_id="T2", op_type_name="Milling", setup_hours=1, unit_hours=0)
+    case.operation("B1", seq=3, setup_hours=1, unit_hours=0)
+    conn.commit()
+    window = {"start_date": "2026-09-09", "end_date": "2026-09-12"}
+    v1, _ = _adopt(case, "frozen-changeover-v1", "B1", **window)
+    writer = WorkbenchProductionReportService(conn, clock=lambda: datetime(2026, 9, 9, 12, 0), actor_provider=lambda: "tester")
+    noop = SimpleNamespace(confirm=lambda _snap: None, confirm_live=lambda: None)
+    # 车削与铣削都在 M2/O2 上报完（B1 第 3 道未报，整批不结案），v2 把两段冻结成执行种子。
+    for op_id, start, end in ((case.op_id, "08:00:00", "09:00:00"), (milling, "09:00:00", "10:00:00")):
+        task_ref = conn.execute("SELECT task_ref FROM Schedule WHERE version=? AND op_id=?", (v1["version"], op_id)).fetchone()[0]
+        res = writer.execute(
+            "create", task_ref,
+            {"actual_start": "2026-09-09T" + start, "actual_end": "2026-09-09T" + end, "completed_quantity": 1,
+             "effective_processing_hours": 1.0, "actual_machine_ref": case.ref("machine", "M2"),
+             "actual_operator_ref": case.ref("operator", "O2"), "remark": ""},
+            request_key="decision-frozen-changeover-rep-" + str(op_id).zfill(4), admit_context=lambda *_args: noop)
+        assert res["result"] == "committed", res
+    conn.execute("UPDATE Machines SET name='Mill 2 Renamed' WHERE machine_id='M2'")
+    conn.commit()
+    _adopt(case, "frozen-changeover-v2", "B1", **window)
+    conn.execute("UPDATE Machines SET name='Mill 2 Later' WHERE machine_id='M2'")
+    conn.commit()
+    current = _run(case, "frozen-changeover-v3", "B1", **window)
+    run_ref, cand_ref = current.run["run_ref"], current.candidate["candidate_ref"]
+    milling_ref, m2 = operation_ref(case, milling), case.ref("machine", "M2")
+
+    filters = {"event_side": "all", "machine_ref": m2, "sort": "next_start", "order": "asc"}
+    for bounds in ({}, {"range_start": "2026-09-09T08:00:00", "range_end": "2026-09-09T16:00:00"}):
+        query = admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official", **bounds)
+        with decision_read(conn, run_ref, admitted_query=query) as source:
+            events, total = source.changeovers.paged_impacts(filters, offset=0, size=10)
+        by_side = {event["event_side"]: event for event in events}
+        assert total == 2 and set(by_side) == {"reference", "selected"}, events
+        for side, label in (("reference", "Mill 2 Renamed"), ("selected", "Mill 2 Later")):
+            event = by_side[side]
+            assert (event["next_operation_ref"], event["previous"]["process_label"]) == (milling_ref, "Turning")
+            assert event["machine_label"] == label
+        workspace, _ = read_reference_workspace(conn, run_ref, bind_snapshot=lambda _scope, state: state,
+                                                admitted_query=query)
+        task = next(row for row in workspace["tasks"] if row["operation_ref"] == milling_ref)
+        assert [seg["machine"]["label"] for seg in task["occupied_segments"]] == [by_side["reference"]["machine_label"]]
+
+
+def test_baseline_window_judges_a_side_without_an_arrangement_by_the_other_side(candidate_case):
+    """候选对照的时间范围与看板对比同一条规则（``pair_in_time``）：一侧没有安排就看另一侧。只在正式计划里的工序（这次没选
+    B2）只在它的正式安排落进范围时列出；两侧都没有安排的工序（B1 第 2 道待料）没有时间区间，任何范围都列出。"""
+    case = candidate_case
+    case.batch("B2")
+    official_only_op = case.operation("B2")
+    case.conn.commit()
+    _adopt(case, "window-official", "B1", "B2")
+    waiting_op = case.operation("B1", seq=2, unit_hours=1)
+    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT_W','MAT_W','件')")
+    official_only, waiting = operation_ref(case, official_only_op), operation_ref(case, waiting_op)
+    case.conn.commit()
+    with TransactionManager(case.conn).transaction():
+        batch_ref = case.ref("batch", "B1")
+        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
+                               mode="single_instance", target_ref=batch_ref)
+        WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, batch_ref, normalize_material_changes({
+            "removed_keys": [], "rows": [{"row_key": None, "material_ref": case.ref("material", "MAT_W"),
+                                          "required_quantity": 2, "available_quantity": 0, "operation_ref": waiting,
+                                          "arrivals": []}]}))
+    from tests.workbench.batch_support import withdraw_batch
+
+    withdraw_batch(case.conn, "B2")
+    current = _run(case, "window-b1", "B1", _expected_state="partial", material_strategy="stage")
+    cand_ref = current.candidate["candidate_ref"]
+
+    def compared(**window):
+        data, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
+            RunCandidateBaselineScope(cand_ref, **window), bind_snapshot=lambda scope, state: state, continuation=False)
+        return {row["operation_ref"]: row for row in data["comparisons"]}, data["time_scope"]
+
+    full, _ = compared()
+    assert full[official_only]["candidate"] is None and full[official_only]["baseline_segment"] is not None
+    assert full[waiting]["candidate"] is None and full[waiting]["baseline_segment"] is None
+    start, end = (local_time(full[official_only]["baseline_segment"][key]) for key in ("start", "end"))
+    after, time_scope = compared(range_start=end.isoformat(), range_end=(end + timedelta(hours=1)).isoformat())
+    assert official_only not in after and waiting in after
+    assert time_scope["unknown_or_zero_interval_policy"] == "arranged_side_decides_point_at_instant"
+    within, _ = compared(range_start=start.isoformat(), range_end=end.isoformat())
+    assert official_only in within and waiting in within

@@ -56,6 +56,99 @@ def test_routes_list_detail_transition_history_and_stale_snapshot(dashboard_case
     assert saved["item_ref"] == item["item_ref"] and saved["category"] == "delivery"
 
 
+
+def test_transition_reason_is_optional_forward_and_required_backward(dashboard_case):
+    """向前推进/同态实质更新/关闭说明选填且缺省由系统生成并供回执与历史共用；退回与重开必须填本次原因；无变动保持 unchanged。"""
+    client = api(dashboard_case)
+
+    def post(action, payload, key):
+        item, _ = list_item(client)
+        return client.post(ROOT + "/items/" + item["item_ref"] + "/" + action, json={
+            "request_key": key, "write_token": item["write_context"]["write_token"], "input": payload})
+
+    def read_history():
+        item, snap = list_item(client)
+        res = client.get(ROOT + "/items/" + item["item_ref"] + "/history", query_string={"snapshot_ref": snap})
+        assert res.status_code == 200, res.get_json()
+        return res.get_json()["data"]["history"]["items"]
+
+    def rejected(response, field):
+        assert response.status_code == 422, response.get_json()
+        assert [entry["path"] for entry in response.get_json()["error"]["fields"]] == [field]
+
+    # 1. 首次向前推进不填说明：由唯一生成处给缺省说明，回执与历史共用。
+    forward = post("transition", follow(remark=None), "dashboard-reason-forward-01")
+    assert forward.status_code == 200, forward.get_json()
+    f1_remark = forward.get_json()["data"]["handling"]["remark"]
+    assert f1_remark == "推进处置为跟进中"
+    assert read_history()[0]["reason"] == f1_remark
+
+    # 2. 推进到待验证填写本次原因；随后退回只交 target_status（省略 remark）必须被拒，不能借用上次原因。
+    with_note = post("transition", follow(target_status="awaiting_verification", remark="采购确认交货，可送检"),
+                     "dashboard-reason-forward-02")
+    assert with_note.status_code == 200, with_note.get_json()
+    assert with_note.get_json()["data"]["handling"]["remark"] == "采购确认交货，可送检"
+    assert read_history()[0]["reason"] == "采购确认交货，可送检"
+    rejected(post("transition", {"target_status": "following"}, "dashboard-reason-back-omit"), "remark")
+    rejected(post("transition", follow(remark=None), "dashboard-reason-back-01"), "remark")
+    rejected(post("transition", follow(target_status="new", remark="   "), "dashboard-reason-back-02"), "remark")
+
+    # 3. 退回填写本次原因通过，回执与历史记录本次原因。
+    back = post("transition", follow(remark="Supplier asked to recheck"), "dashboard-reason-back-03")
+    assert back.status_code == 200 and back.get_json()["data"]["handling"]["status"] == "following"
+    assert back.get_json()["data"]["handling"]["remark"] == "Supplier asked to recheck"
+    assert read_history()[0]["reason"] == "Supplier asked to recheck"
+
+    # 4. 同状态无实际变动且未填新说明：保持 unchanged，保留原备注，不凭空造历史。
+    count_before = len(read_history())
+    same_noop = post("transition", follow(remark=None), "dashboard-reason-same-noop")
+    assert same_noop.status_code == 200, same_noop.get_json()
+    assert same_noop.get_json()["result"] == "unchanged"
+    assert same_noop.get_json()["data"]["history_ref"] is None
+    assert same_noop.get_json()["data"]["handling"]["remark"] == "Supplier asked to recheck"
+    assert len(read_history()) == count_before
+
+    # 5. 同状态实质更新（只改责任人、省略说明）：生成缺省说明，不串用上次原因。
+    same_update = post("transition", {"target_status": "following", "owner": "李四"}, "dashboard-reason-same-update")
+    assert same_update.status_code == 200, same_update.get_json()
+    assert same_update.get_json()["result"] == "committed"
+    assert same_update.get_json()["data"]["handling"]["remark"] == "更新处置内容"
+    assert read_history()[0]["reason"] == "更新处置内容"
+
+    # 6. 同状态只补充新说明：记录本次新说明。
+    note_only = post("transition", {"target_status": "following", "remark": "补充催料跟进"}, "dashboard-reason-note-only")
+    assert note_only.status_code == 200, note_only.get_json()
+    assert note_only.get_json()["result"] == "committed"
+    assert note_only.get_json()["data"]["handling"]["remark"] == "补充催料跟进"
+    assert read_history()[0]["reason"] == "补充催料跟进"
+
+    # 7. 关闭仍须三项凭据；不填说明时给缺省关闭说明，不串用上次备注。
+    rejected(post("transition", follow(target_status="closed", completed_at="2026-09-10T08:00:00",
+                                       completion_evidence="Replaced bearing and rechecked"),
+                  "dashboard-reason-close-01"), "evidence_reference_text")
+    closed = post("transition", follow(target_status="closed", remark=None, completed_at="2026-09-10T08:00:00",
+                                       completion_evidence="Replaced bearing and rechecked",
+                                       evidence_reference_text="WO-20260910-01"), "dashboard-reason-close-02")
+    assert closed.status_code == 200, closed.get_json()
+    assert closed.get_json()["data"]["handling"]["remark"] == "关闭处置"
+    assert read_history()[0]["reason"] == "关闭处置"
+
+    # 8. 重开原因必填；重开后再向前推进不填说明，不串用重开原因。
+    rejected(post("reopen", {"reason": "  "}, "dashboard-reason-reopen-01"), "reason")
+    reopened = post("reopen", {"reason": "复查发现异常"}, "dashboard-reason-reopen-02")
+    assert reopened.status_code == 200, reopened.get_json()
+    assert reopened.get_json()["data"]["handling"]["remark"] == "复查发现异常"
+    assert read_history()[0]["reason"] == "复查发现异常"
+
+    after_reopen = post("transition", {"target_status": "awaiting_verification"}, "dashboard-reason-after-reopen")
+    assert after_reopen.status_code == 200, after_reopen.get_json()
+    assert after_reopen.get_json()["data"]["handling"]["remark"] == "推进处置为待验证"
+    assert read_history()[0]["reason"] == "推进处置为待验证"
+
+    # 9. 前端 DashboardHandling（新动作从空原因起草）与 DashboardHistory（统一读 h.reason）契约验证。
+    run_node([Path(__file__).with_name("dashboard_reason_contract.cjs")])
+
+
 def test_first_screen_list_and_analysis_share_one_fact_read(dashboard_case, monkeypatch, record_property):
     from core.services.workbench.dashboard.facts import DashboardFacts
 
@@ -483,7 +576,6 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
     assert len(calls) == len(metrics.summaries) == 2 and set(calls.values()) == {1}
     assert len(indexes) == 1 and indexes[0] is metrics.index
     index = indexes[0]
-    assert index.retain_statistics_values is False
     assert index._measurements == {}
     assert "resource_pressure" not in facts.raw
     assert "resources" not in facts.pressure
@@ -513,7 +605,6 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
     assert detailed["resources"][0]["window_metrics"] == resource["window_metrics"]
     assert detailed["resources"][0]["days"] and calls[missed] == 3
     assert len(indexes) == 1 and indexes[0] is metrics.index
-    assert index.retain_statistics_values is False
     assert index._measurements == {}
     no_geometry(metrics.summaries)
 
@@ -601,8 +692,8 @@ def test_reviewed_batch_quantity_change_and_partial_review_keep_reviewed_row_sta
                 {
                     "removed_keys": [],
                     "rows": [
-                        {"row_key": None, "material_ref": mat1_ref, "required_quantity": 2, "available_quantity": 1},
-                        {"row_key": None, "material_ref": mat2_ref, "required_quantity": 2, "available_quantity": 1},
+                        {"row_key": None, "material_ref": mat1_ref, "required_quantity": 2, "available_quantity": 1, "operation_ref": None},
+                        {"row_key": None, "material_ref": mat2_ref, "required_quantity": 2, "available_quantity": 1, "operation_ref": None},
                     ],
                 }
             ),
@@ -644,6 +735,7 @@ def test_reviewed_batch_quantity_change_and_partial_review_keep_reviewed_row_sta
                             "material_ref": mat1_ref,
                             "required_quantity": 5,
                             "available_quantity": 5,
+                            "operation_ref": None,
                         },
                     ],
                 }
@@ -810,9 +902,11 @@ def test_transition_reads_only_single_item_closure_across_all_five_categories(ex
         assert not any("WORKBENCHPRODUCTIONREPORTS" in stmt for stmt in selects), (category_name, selects)
         assert not any("WORKCALENDAR" in stmt for stmt in selects), (category_name, selects)
 
-    assert sum("BATCHOPERATIONS " in stmt for stmt in queries_by_category["delivery"]) == 1, (
-        queries_by_category["delivery"]
-    )
+    # 单条交付只读这一版自有的批次头、待料工序与这批排程行，不反查活表工序。
+    delivery_selects = queries_by_category["delivery"]
+    assert not any("BATCHOPERATIONS" in stmt for stmt in delivery_selects), delivery_selects
+    assert [sum("FROM " + table + " " in stmt for stmt in delivery_selects)
+            for table in ("SCHEDULEVERSIONBATCHES", "SCHEDULEDEFERREDOPERATIONS")] == [1, 1], delivery_selects
     assert loaded_op_counts == [1]
 
     # Retained items after real production transitions (DB1 exits v2 and its material becomes ready)
@@ -948,10 +1042,7 @@ def test_retained_delivery_after_new_official_plan_avoids_other_batches(
             }
         ],
         adopted_at="2026-09-08T18:00:00",
-    )
-    case.conn.execute(
-        "UPDATE ScheduleHistory SET deferred_operation_ids_json=? WHERE version=2",
-        (json.dumps([db2_deferred_op]),),
+        deferred_op_ids=[db2_deferred_op],
     )
     case.conn.commit()
 
@@ -1577,8 +1668,8 @@ def test_unplanned_machines_50001_downtimes_keep_dashboard_200_and_no_plan_skips
     assert tran_resp.get_json()["result"] == "committed"
 
     # 无正式计划时零查 Machines / MachineDowntimes / WorkbenchDashboardDowntimeRefs。
-    conn.execute("DELETE FROM Schedule")
-    conn.execute("DELETE FROM ScheduleHistory")
+    for table in ("Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
+        conn.execute(f'DELETE FROM "{table}"')
     conn.commit()
     sql_log.clear()
     no_plan_resp = client.get(ROOT)
@@ -1586,3 +1677,18 @@ def test_unplanned_machines_50001_downtimes_keep_dashboard_200_and_no_plan_skips
     upper_selects = [s.upper() for s in sql_log if s.lstrip().upper().startswith("SELECT")]
     for skipped_table in ('"MACHINES"', '"MACHINEDOWNTIMES"', '"WORKBENCHDASHBOARDDOWNTIMEREFS"'):
         assert not any(skipped_table in stmt for stmt in upper_selects), (skipped_table, sql_log)
+
+
+def test_partially_returned_receipt_still_counts_as_awaiting_return(external_case):
+    case = external_case
+    ref = case.register(index=1)
+
+    def arrive(quantity, at):
+        case.shipments.confirm(case.shipments.preview({
+            "outsourcing_ref": ref, "declared_operator": "Receiving clerk", "arrival_quantity": quantity,
+            "arrival_at": at, "sync_production_report": False}))
+        external = api(case).get(ROOT).get_json()["data"]["categories"]["external"]
+        return external["awaiting_return_count"], external["returned_count"]
+
+    assert arrive(4, "2026-09-08T10:00:00") == (1, 0)
+    assert arrive(6, "2026-09-09T10:00:00") == (0, 1)

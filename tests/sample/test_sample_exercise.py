@@ -57,16 +57,24 @@ def test_small_sample_exercises_real_worker_and_preserves_partial_actuals(sample
     assert results["exercise:existing-formal-real-rerun"]["task_count"] == 16
     assert results["exercise:existing-formal-real-rerun"]["original_formal_plan_unchanged"] is True
     assert report["actual_report_count"] == 1
-    for step, count, blocker in (("exercise:partial-actual-replan-blocked", 16, "execution_review_required"),
-                                 ("exercise:outside-partial-replan-blocked", 8, "execution_ledger_requires_reconciliation")):
-        blocked = results[step]
-        assert blocked["expected_rejection"] is True
-        assert blocked["selected_operation_count"] == count
-        assert any(row["code"] == blocker for row in blocked["blockers"])
-        assert blocked["new_job_or_receipt"] is False
-        assert blocked["partial_actuals_unchanged"] is True
-        assert blocked["existing_directories_unchanged"] is True
-    assert report["limitations"] and "不支持报工后再次排产" in report["limitations"][0]
+    continuation = results["exercise:wip-continuation-replan"]
+    assert continuation["task_count"] == 16
+    assert continuation["retention_reason"] == "wip_continuation"
+    assert continuation["adoption_validation"]["can_adopt"] is True
+    assert continuation["partial_actuals_unchanged"] is True
+    assert continuation["actual_segment"]["role"] == "actual"
+    assert continuation["planned_segment"]["role"] == "planned"
+    assert continuation["planned_segment"]["end"] == continuation["estimated_finish_at"]
+    paused = results["exercise:wip-paused-replan"]
+    assert paused["task_count"] == 16
+    assert paused["retention_reason"] == "none"
+    assert paused["allocation_state"] == "new_schedule"
+    assert paused["remaining_quantity"] > 0
+    assert paused["adoption_validation"]["can_adopt"] is True
+    assert paused["partial_actuals_unchanged"] is True
+    assert paused["original_formal_plan_unchanged"] is True
+    assert paused["actual_segment"]["role"] == "actual"
+    assert paused["planned_segment"]["role"] == "planned"
     assert results["exercise:exact-csv-xlsx-exports"]["official"]["xlsx"]["rows"] == 16
     persisted = json.loads(output.read_text(encoding="utf-8"))
     assert persisted["state"] == "complete" and persisted["official_plan_ref"] == report["official_plan_ref"]

@@ -5,7 +5,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from core.models.enums import PYTHON38_ISSPACE_CODEPOINTS
+from core.models.enums import PYTHON38_ISSPACE_CODEPOINTS, RETENTION_REASON_VALUES
 from core.models.process_route_text import parse_explicit_route, serialize_route_rows
 from core.services.capacity.plan_calendar_windows import public_archived_calendar
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar
@@ -395,8 +395,7 @@ def test_system_maintenance_config_dirty_guard_and_cleanup_status_contract():
           },
           __wbStubs: {
             'shared/ui/icons.jsx': { SMIcon: () => null },
-            'shell/SystemManagementScreen.jsx': { SMExport: () => null, SMUnavailable: () => null, SMStatus: () => null },
-            'shared/ui/Button.jsx': { ControlButton: 'button' },
+            'shell/SystemManagementScreen.jsx': { SMUnavailable: () => null, SMStatus: () => null },
             'shared/ui/Metric.jsx': { MetricStrip: 'div', Metric: 'div' },
             'shared/runtime/environment.js': { inspectEnvironment: () => ({ schemaVersion: 1, checkedAt: '2026-10-30T08:00:00Z', protocol: 'http:', checks: [] }) },
             'WorkbenchDensity.js': { get: () => ({ density: 'comfortable' }), subscribe: () => () => {}, set() {} },
@@ -662,7 +661,8 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
               'PointContract.js': { isPoint: () => false },
               'PointGanttModel.js': { bounds: (s, e) => ({ start: s, end: e }), instant: v => { instantCalls++; return Date.parse(v + 'Z'); } },
               'PointGantt.jsx': { Marker: 'marker' },
-              'shared/session/query.js': { useQuery: () => ({ loading: false, result: { data: { task } }, error: null }) },
+              // 详情画面读过渡展示值 shown，写入依据只认 result：已读回的稳定态两者是同一份。
+              'shared/session/query.js': { useQuery: () => { const read = { data: { task } }; return { loading: false, result: read, shown: read, error: null }; } },
               'ResourceControls.jsx': { EmptyState: () => null },
               'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
               'FieldVoidEditor.jsx': () => null,
@@ -677,8 +677,9 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
           const renderDetail = () => host.render(() => host.React.createElement(FieldDetail, {
             taskRef: ref(1), scope: {}, snapshot: 's', revision: 0,
             command: detailCmd, editor: null, retained: null,
-            taskOutOfScope: false, reportRetired: false, onTaskStatus() {},
-            onDraft() {}, onEdit() {}, onCloseEditor() {}, onDone() {}, onNavigate() {}, nextDraft: null, onContinueReady() {}, onRefresh() {},
+            taskOutOfScope: false, reportRetired: false,
+            isCurrentOfficial: false, refreshing: false, progress: { locked: false }, onTaskStatus() {},
+            onDraft() {}, onEdit() {}, onCloseEditor() {}, onNavigate() {}, nextDraft: null, onContinueReady() {}, onRefresh() {},
           }));
           let tree = renderDetail();
           const toggleBtn = findAll(tree, n => n.type === 'button' && n.props.children === '作业时间线')[0];
@@ -747,8 +748,9 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
           const renderRealDetail = () => realHost.render(() => realHost.React.createElement(RealFieldDetail, {
             taskRef: ref(1), scope: fixedScope, snapshot: snap, revision: rev,
             command: realDetailCmd, editor: null, retained: null,
-            taskOutOfScope: false, reportRetired: false, onTaskStatus() {},
-            onDraft() {}, onEdit() {}, onCloseEditor() {}, onDone() {}, onNavigate() {},
+            taskOutOfScope: false, reportRetired: false,
+            isCurrentOfficial: false, refreshing: false, progress: { locked: false }, onTaskStatus() {},
+            onDraft() {}, onEdit() {}, onCloseEditor() {}, onNavigate() {},
             nextDraft: pendingNextDraft, onContinueReady: handleContinueReady, onRefresh() {},
           }));
           let waitTree = renderRealDetail();
@@ -765,6 +767,24 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
           assert.deepEqual(detailCalls, [{ targetRef: ref(1), snapshot_ref: 'snap-2' }], 'Ready snapshot issues exactly 1 detail request');
           assert.equal(continueResults.length, 1, 'Ready detail resolves nextDraft continuation once');
           assert.equal(continueResults[0].task_ref, ref(1));
+
+          // 1c. 同一道工序换票重读（keep: taskRef）：屏上接着显示上一次读回的详情、不回落成读取提示，但标读取中并锁住依赖读取身份的跳转；读回后解锁。
+          pendingNextDraft = null;
+          const ganttButton = tree => findAll(tree, n => n.type === 'button' && n.props.children === '现场实际甘特')[0];
+          let settledTree = renderRealDetail();
+          assert.equal(settledTree.props['aria-busy'], false, '1c: 已读回的详情不标读取中');
+          assert.equal(ganttButton(settledTree).props.disabled, false, '1c: 已读回时可跳现场实际甘特');
+          snap = 'snap-3';
+          renderRealDetail();
+          const rereadTree = renderRealDetail();
+          assert.equal(rereadTree.type, 'section', '1c: 同主体重读期间保留上一次读回的详情');
+          assert.equal(rereadTree.props['aria-busy'], true, '1c: 同主体重读期间标读取中');
+          assert.equal(ganttButton(rereadTree).props.disabled, true, '1c: 同主体重读期间锁住依赖读取身份的跳转');
+          for (let tick = 0; tick < 3; tick++) await new Promise(resolve => setImmediate(resolve));
+          settledTree = renderRealDetail();
+          assert.deepEqual(detailCalls.at(-1), { targetRef: ref(1), snapshot_ref: 'snap-3' }, '1c: 按新票重读一次');
+          assert.equal(settledTree.props['aria-busy'], false, '1c: 读回后不再标读取中');
+          assert.equal(ganttButton(settledTree).props.disabled, false, '1c: 读回后解锁跳转');
         }
 
         // 2. OperatorMachinePermissions: 0 row scans on search/query/selected changes.
@@ -783,13 +803,17 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
             __wbStubs: {
               'resource-contract.js': { blocked: () => '', stale: () => false },
               'shared/session/query.js': {
-                useQuery: (_fn, deps) => ({
+                useQuery: () => ({
                   loading: false,
                   error: null,
-                  result: { data: { page: { total: 2 }, entities: [
-                    { ref: ref(10), business_code: 'M1', label: '车床1', query: deps[1] },
-                    { ref: ref(11), business_code: 'M2', label: '车床2', query: deps[1] },
-                  ] } },
+                  result: {
+                    operator_ref: ref(20),
+                    op_types: [{ ref: ref(1), business_code: 'OT1', label: '车削' }],
+                    machines: [
+                      { machine_ref: ref(10), business_code: 'M1', label: '车床1', status: 'active', op_type_refs: [ref(1)], qualified: true },
+                      { machine_ref: ref(11), business_code: 'M2', label: '车床2', status: 'active', op_type_refs: [ref(1)], qualified: true },
+                    ],
+                  },
                 }),
               },
               'ResourceControls.jsx': {
@@ -797,9 +821,10 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
                 Icon: () => null,
                 ErrorBox: () => null,
                 Modal: p => host.React.createElement('div', p, p.children, p.footer),
+                Status: () => null,
               },
               'WorkbenchGuards.js': { useDirtyGuard: () => 'owner', confirmLeave: async () => true },
-              'WorkbenchTerms.js': { refresh_latest: '刷新' },
+              'WorkbenchTerms.js': { refresh_latest: '刷新', skill_levels: { normal: '普通' }, primary_machine: { no: '否', yes: '是' } },
             },
           });
           w.window = w;
@@ -817,21 +842,19 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
           const permBasis = { current: { meta: { snapshot_ref: 's' }, data: entity }, loadFailed: false, usable: () => true };
           const renderPerm = () => host.render(() => host.React.createElement(OperatorMachinePermissions, {
             basis: permBasis, command: permCmd,
-            onClose() {}, refreshState: {}, onRefresh() {}, Feedback: () => null,
+            onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, Feedback: () => null,
           }));
           let tree = renderPerm();
           originalReads = 0;
-          const searchInput = findAll(tree, n => n.type === 'input' && n.props['aria-label'] === '搜索可关联设备')[0];
+          const searchInput = findAll(tree, n => n.type === 'input' && n.props['aria-label'] === '筛选设备')[0];
           searchInput.props.onChange({ target: { value: '车床' } });
           tree = renderPerm();
-          const form = findAll(tree, n => n.type === 'form')[0];
-          form.props.onSubmit({ preventDefault() {} });
+          findAll(tree, n => n.type === 'input' && n.props['aria-label'] === '筛选设备')[0].props.onChange({ target: { value: 'M2' } });
           tree = renderPerm();
-          const select = findAll(tree, n => n.type === 'select' && n.props['aria-label'] === '选择关联设备')[0];
-          select.props.onChange({ target: { value: ref(11) } });
+          findAll(tree, n => n.type === 'input' && n.props['aria-label'] === '筛选设备')[0].props.onChange({ target: { value: '' } });
           tree = renderPerm();
-          // Across 3 renders (search, query, selected), rows shares original directly without shallow-copying and reads rows[0].machine_ref only once per render for <tr key={row.machine_ref}> (total 3),
-          // never re-running fields(rows), samePermissionRows(rows, original), or choices.filter(rows.some).
+          // Across 3 filter renders, rows shares original directly without shallow-copying and reads rows[0].machine_ref only once per render for <tr key={row.machine_ref}> (total 3),
+          // never re-running fields(rows), samePermissionRows(rows, original), or MachineGroup scanning rows.
           assert.equal(originalReads, 3, 'rows shares original without shallow copy and reads machine_ref only once per render for <tr key>, with 0 memo/filter scans');
           let stringifyCalls = 0;
           const origStringify = w.JSON.stringify;
@@ -899,7 +922,7 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
           const matBasis = { current: { meta: { snapshot_ref: 's' }, data: entity }, loadFailed: false, usable: () => true };
           const renderMat = () => host.render(() => host.React.createElement(BatchMaterialEditor, {
             basis: matBasis, command: matCmd,
-            onCommitted() {}, onClose() {},
+            settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {},
           }));
           let tree = renderMat();
           assert.equal(opScans, 1);
@@ -917,10 +940,10 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
         {
           const host = createHookHost();
           let activeCalls = 0, sourceScans = 0, sequenceReads = 0;
-          const op1 = new Proxy({ ref: ref(41), sequence: 10, label: '热处理', source: 'external', status: 'active', external_group_ref: null, supplier_label: '供方A' }, {
+          const op1 = new Proxy({ ref: ref(41), sequence: 10, label: '热处理', source: 'external', status: 'active', op_type_ref: ref(44), op_type_label: '热处理', external_group_ref: null, supplier_label: '供方A' }, {
             get(t, p) { if (p === 'source') sourceScans++; return t[p]; },
           });
-          const op2 = new Proxy({ ref: ref(42), sequence: 20, label: '表处', source: 'external', status: 'active', external_group_ref: null, supplier_label: '供方A' }, {
+          const op2 = new Proxy({ ref: ref(42), sequence: 20, label: '表处', source: 'external', status: 'active', op_type_ref: ref(45), op_type_label: '表处', external_group_ref: null, supplier_label: '供方A' }, {
             get(t, p) { if (p === 'source') sourceScans++; return t[p]; },
           });
           const trackedOp = new Proxy({ ref: ref(43), sequence: 30, label: '停用工序', source: 'external', status: 'inactive', external_group_ref: null, supplier_label: '供方A' }, {
@@ -930,6 +953,7 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
             ref: ref(40),
             operations: [op1, op2, trackedOp],
             external_groups: [],
+            supplier_candidates: {},
             workflow: { stage: 'hours', ready: false, route: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, source: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, hours: { state: 'unconfirmed', confirmed_at: null } },
             write_context: { write_token: 'w'.repeat(32) },
           };
@@ -992,7 +1016,7 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
           pickBtn.props.onClick();
           tree = renderGroups();
           const picker = findAll(tree, n => n.props && n.props['data-picker'] === true)[0];
-          assert.equal(JSON.stringify(picker.props.target.group), JSON.stringify({ start_sequence: 10, end_sequence: 20 }));
+          assert.equal(JSON.stringify(picker.props.target.choice.group), JSON.stringify({ start_sequence: 10, end_sequence: 20 }));
 
           // Now change total_days (lead_time_days): E.active must be called 0 times and externalOperations filter must run 0 times.
           activeCalls = 0;
@@ -1003,8 +1027,8 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
           tree = renderGroups();
           assert.equal(activeCalls, 0, 'Changing total_days must do 0 E.active(entity) calls');
           assert.equal(sequenceReads, 0, 'Inactive operation in entity.operations must have 0 sequence reads before and after total_days change');
-          // Only the 2 visible table rows in paging.rows read row.source 4 times each for JSX cell rendering (2 * 4 = 8), 0 in E.active / members / elsewhere.
-          assert.equal(sourceScans, 8, 'Changing total_days does 0 operation scans in E.active, members, or elsewhere');
+          // Only the 2 visible table rows in paging.rows read row.source 5 times each for JSX cell rendering (自制 / 外协 / 归属未定三种说明，2 * 5 = 10), 0 in E.active / members / elsewhere.
+          assert.equal(sourceScans, 10, 'Changing total_days does 0 operation scans in E.active, members, or elsewhere');
         }
 
         console.log(JSON.stringify({ ok: true }));
@@ -1033,7 +1057,7 @@ def test_field_editor_choices_and_single_receipt_validation():
           'WorkbenchTerms.js', 'shared/network/transport.js', 'resource-contract.js', 'resource-api.js', 'shared/session/command-session.js',
           'ResourceControls.jsx', 'FieldEditorFields.jsx',
           'BatchContract.js', 'BatchAPI.js', 'BatchForms.jsx', 'BatchMaterialEditor.jsx',
-          'BatchOperationEditor.jsx', 'BatchSplitPanel.jsx', 'shared/ui/file-input.js', 'BatchFiles.jsx',
+          'BatchOperationEditor.jsx', 'BatchSplitPanel.jsx', 'shared/ui/file-input.js', 'shared/session/write-basis.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchFiles.jsx',
           'SystemRestoreStatus.js', 'SystemMaintenanceAPI.js', 'SystemMaintenanceControls.jsx', 'SystemMaintenanceConfig.jsx', 'shared/session/query.js'
         ];
         const compiled = compile({
@@ -1055,12 +1079,12 @@ def test_field_editor_choices_and_single_receipt_validation():
           document: { body: {}, activeElement: null, addEventListener() {}, removeEventListener() {} },
           addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
           __wbStubs: {
-            'shared/ui/icons.jsx': { SMIcon: () => null, Ico: () => null, TransferIcon: () => null },
+            'shared/ui/icons.jsx': { WorkbenchIcon: () => null, SMIcon: () => null, Ico: () => null, TransferIcon: () => null },
             'WorkbenchReferences.jsx': { WorkbenchError: () => null, WorkbenchReference: () => null },
-            'WorkbenchFormat.js': { hours: String, number: String, dateTime: String },
+            'WorkbenchFormat.js': { hours: String, number: String, dateTime: String, resourceLabel: (code, label) => code && label ? code + ' · ' + label : (label || code || '未知') },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'owner', confirmLeave: async () => true },
-            'WorkbenchHandlerMemory.js': { read: () => ({ value: '李四' }), write() {} },
-            'FieldContract.js': { quantity: String },
+            'WorkbenchHandlerMemory.js': { read: () => ({ value: '李四' }), write() {}, useHint: () => '' },
+            'FieldContract.js': { quantity: String, fieldReadonly: () => false },
             'FieldControls.jsx': { Button: 'button' },
             'BatchControls.jsx': { BaseFields: () => null, display: String, rawDateEntry: () => null, rawDateEntries: () => null },
             'ResourceForms.jsx': { Feedback: () => null },
@@ -1123,22 +1147,15 @@ def test_field_editor_choices_and_single_receipt_validation():
         const BatchOperationEditor = w.__wbRuntime.getModule('BatchOperationEditor.jsx').BatchOperationEditor;
         const SystemMaintenanceConfig = w.__wbRuntime.getModule('SystemMaintenanceConfig.jsx').SystemMaintenanceConfig;
 
-        // #44: relationLabels and FieldEditorFields preserve actual_machine and actual_operator labels and memoize original.
-        const record = {
-          completed_quantity: 5,
-          actual_machine_ref: ref(1),
-          actual_machine_label: 'M-01 数控车床',
-          actual_operator_ref: ref(2),
-          actual_operator_label: 'OP-01 王工',
-        };
-        let capturedOriginals = [];
-        const origChoice = ResourceControls.Choice;
-        w.__wbRuntime.setStub('ResourceControls.jsx', {
-          Choice: props => {
-            capturedOriginals.push(props.original);
-            return hostRender(origChoice(props));
+        // #44: relationLabels stays internal to ResourceControls; Relation/Choice preserve original.relationships.group,
+        // and FieldEditorFields forwards selectedResources[key] as selectedMeta + onChange(ref, meta).
+        assert.equal('relationLabels' in ResourceControls, false, 'relationLabels must not be exported from ResourceControls');
+        const groupEntity = {
+          relationships: {
+            group_ref: ref(10),
+            group: { ref: ref(10), business_code: 'G-01', label: '加工中心组', status: 'inactive', fields: { category: 'machine' } },
           },
-        });
+        };
         function hostRender(node) {
           if (!node || typeof node !== 'object') return node;
           if (Array.isArray(node)) return node.map(hostRender);
@@ -1146,34 +1163,78 @@ def test_field_editor_choices_and_single_receipt_validation():
           const children = node.props && node.props.children !== undefined ? hostRender(node.props.children) : undefined;
           return { ...node, props: { ...(node.props || {}), children } };
         }
-        const task = { source: 'internal', execution: { known_completed_quantity: 5, remaining_quantity: 5, target_quantity: 10, unknown_record_count: 0 } };
+        function collectText(node) {
+          if (node === null || node === undefined || typeof node === 'boolean') return '';
+          if (typeof node !== 'object') return String(node);
+          if (Array.isArray(node)) return node.map(collectText).join('');
+          return collectText(node.props && node.props.children);
+        }
+        const relationTree = hostRender(w.React.createElement(ResourceControls.Relation, { entity: groupEntity, field: 'group_ref' }));
+        assert.equal(collectText(relationTree), '加工中心组', 'ResourceControls.Relation renders original.relationships.group label');
+
+        slots.length = 0;
+        effects.length = 0;
         cursor = 0;
-        hostRender(w.React.createElement(FieldEditorFields, {
+        const groupChoiceTree = hostRender(w.React.createElement(ResourceControls.Choice, {
+          field: { key: 'group_ref', label: '设备组', kind: 'machine_group' },
+          value: ref(10),
+          original: groupEntity,
+          onChange() {},
+          disabled: false,
+          error: null,
+        }));
+        const groupChoiceText = collectText(groupChoiceTree);
+        assert(groupChoiceText.includes('G-01 · 加工中心组（停用 / 未确认）'),
+          'ResourceControls.Choice preserves business_code/label/status from original.relationships.group: ' + groupChoiceText);
+
+        const record = {
+          completed_quantity: 5,
+          actual_machine_ref: ref(1),
+          actual_machine_label: 'M-01 数控车床',
+          actual_operator_ref: ref(2),
+          actual_operator_label: 'OP-01 王工',
+        };
+        const selectedResources = {
+          actual_machine_ref: { ref: ref(1), business_code: 'M-01', label: '数控车床', status: null, fields: {} },
+          actual_operator_ref: { ref: ref(2), business_code: 'OP-01', label: '王工', status: null, fields: {} },
+        };
+        const capturedChoices = [];
+        const origChoice = ResourceControls.Choice;
+        w.__wbRuntime.setStub('ResourceControls.jsx', {
+          Choice: props => {
+            capturedChoices.push(props);
+            return hostRender(origChoice(props));
+          },
+        });
+        const task = { source: 'internal', execution: { known_completed_quantity: 5, remaining_quantity: 5, target_quantity: 10, unknown_record_count: 0 } };
+        const forwardedChanges = [];
+        slots.length = 0;
+        effects.length = 0;
+        cursor = 0;
+        const fieldTree = hostRender(w.React.createElement(FieldEditorFields, {
           task, record, action: 'correct',
           draft: { completed_quantity: '5', effective_processing_hours: '1', actual_start: '', actual_end: '', actual_machine_ref: ref(1), actual_operator_ref: ref(2), remark: '', reason: '纠偏', declared_operator: '王工' },
-          suggestions: {}, disabled: false, first: { current: null }, change() {}, error: null,
+          selectedResources,
+          suggestions: {}, disabled: false, first: { current: null },
+          change: (key, value, meta) => forwardedChanges.push({ key, value, meta }),
+          error: null,
         }));
-        const firstOriginal = capturedOriginals[0];
-        assert.equal(
-          JSON.stringify(ResourceControls.relationLabels(firstOriginal, 'actual_machine_ref')),
-          JSON.stringify([{ ref: ref(1), label: 'M-01 数控车床' }])
-        );
-        assert.equal(
-          JSON.stringify(ResourceControls.relationLabels(firstOriginal, 'actual_operator_ref')),
-          JSON.stringify([{ ref: ref(2), label: 'OP-01 王工' }])
-        );
-
-        // Re-render with changed draft text: original reference is memoized by [record].
-        capturedOriginals = [];
+        assert.equal(capturedChoices.length, 2);
+        assert.equal(capturedChoices[0].original, undefined);
+        assert.deepEqual(capturedChoices[0].selectedMeta, selectedResources.actual_machine_ref);
+        assert.deepEqual(capturedChoices[1].selectedMeta, selectedResources.actual_operator_ref);
+        const fieldText = collectText(fieldTree);
+        assert(fieldText.includes('M-01 · 数控车床') && !fieldText.includes('M-01 · 数控车床（停用 / 未确认）'),
+          'Choice consumes selectedMeta with status:null without false unavailable badge');
+        const nextMeta = { ref: ref(3), business_code: 'M-03', label: '立式铣床', status: 'active', fields: {} };
+        capturedChoices[0].onChange(ref(3), nextMeta);
+        assert.deepEqual(forwardedChanges, [{ key: 'actual_machine_ref', value: ref(3), meta: nextMeta }]);
+        w.__wbRuntime.setStub('ResourceControls.jsx', undefined);
+        slots.length = 0;
+        effects.length = 0;
         cursor = 0;
-        hostRender(w.React.createElement(FieldEditorFields, {
-          task, record, action: 'correct',
-          draft: { completed_quantity: '6', effective_processing_hours: '1.5', actual_start: '', actual_end: '', actual_machine_ref: ref(1), actual_operator_ref: ref(2), remark: '修改', reason: '纠偏', declared_operator: '王工' },
-          suggestions: {}, disabled: false, first: { current: null }, change() {}, error: null,
-        }));
-        assert.strictEqual(capturedOriginals[0], firstOriginal, 'original prop must be memoized by [record]');
 
-        // #49: BatchAPI + useCommand + BatchOperationEditor commit notifies onCommitted once.
+        // #49: BatchAPI + useCommand 确收后，BatchOperationEditor 不再自己通知宿主：宿主按回执做写后读结算，窗内只显示宿主交来的结算。
         let mockResponse = null;
         w.fetch = async () => ({
           ok: true,
@@ -1199,22 +1260,26 @@ def test_field_editor_choices_and_single_receipt_validation():
         session = runBatchSession();
         assert.equal(session.phase, 'done');
 
-        let committedCalls = 0;
         const opEditorSlot = slots.length;
         cursor = opEditorSlot;
         const opSource = { meta: {}, data: {
           ref: ref(50), write_context: { write_token: 'w'.repeat(32), capabilities: { 'batch.operation_update': true }, blocked_reasons: [] },
           operations: [{ ref: ref(51), sequence: 10, label: '车削', source: 'internal', external_group: null }],
         } };
-        BatchOperationEditor({
+        const hostSettlement = { loading: true, done: false, error: null, retry() {}, dismiss: () => false };
+        const opTree = BatchOperationEditor({
           operationRef: ref(51),
           basis: w.__wbRuntime.getModule('shared/session/write-basis.js').useWriteBasis(session.ledger, opSource),
           command: session,
-          onCommitted: () => { committedCalls++; },
+          settlement: hostSettlement,
           onClose() {},
         });
         while (effects.length) effects.shift()();
-        assert.equal(committedCalls, 1);
+        const SavedResult = w.__wbRuntime.getModule('shared/ui/SavedResult.jsx').SavedResult;
+        const savedIn = node => !node || typeof node !== 'object' ? null
+          : Array.isArray(node) ? node.map(savedIn).find(Boolean) || null
+          : node.type === SavedResult ? node : savedIn(node.props && node.props.children);
+        assert.equal(savedIn(opTree).props.settlement, hostSettlement, '#49: 确收后的工序窗显示宿主交来的写后读结算');
         session.reset();
 
         // #5: SystemMaintenanceConfig keeps dirty=true even when active=false while on config tab.
@@ -1295,6 +1360,7 @@ def test_field_editor_choices_and_single_receipt_validation():
               useRef: v => ({ current: v }),
               useState: v => [typeof v === 'function' ? v() : v, () => {}],
               useEffect() {},
+              useLayoutEffect() {},
               useCallback: fn => fn,
               useMemo: fn => fn(),
             },
@@ -2123,6 +2189,211 @@ def test_build_strict_module_style_asset_and_retired_cleanup_contracts(tmp_path,
         build_mod.compile_production(rel_node, project_root)
 
 
+_STYLES = ROOT / "frontend/workbench/app/styles"
+_SELECTED_ROW_STATES = '[aria-selected="true"],[aria-current="true"],[data-selected="true"],.selected,.is-selected'
+
+
+def _css_split(text):
+    """按顶层逗号切分选择器列表（括号里的逗号属于 :is / :not 的参数）。"""
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        depth += char == "("
+        depth -= char == ")"
+        if char == "," and depth == 0:
+            parts.append(text[start:index].strip())
+            start = index + 1
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _css_key(selector):
+    import re
+
+    return re.sub(r"\s*([>,+~])\s*", r"\1", re.sub(r"\s+", " ", selector.strip()))
+
+
+def _css_specificity(selector):
+    """CSS 选择器优先级 (id, 类/属性/伪类, 类型/伪元素)；:is / :not / :has 取参数里最高的一项，:where 记零。"""
+    import re
+
+    a = b = c = 0
+    index = 0
+    while index < len(selector):
+        char = selector[index]
+        ident = re.compile(r"-?[A-Za-z_][\w-]*").match(selector, index + (2 if selector.startswith("::", index) else 1))
+        if char == "[":
+            b += 1
+            index = selector.index("]", index) + 1
+        elif char in "#.":
+            a, b = (a + 1, b) if char == "#" else (a, b + 1)
+            index = ident.end()
+        elif selector.startswith("::", index):
+            c += 1
+            index = ident.end()
+        elif char == ":":
+            index = ident.end()
+            argument = ""
+            if index < len(selector) and selector[index] == "(":
+                depth, close = 0, index
+                for close in range(index, len(selector)):
+                    depth += selector[close] == "("
+                    depth -= selector[close] == ")"
+                    if depth == 0:
+                        break
+                argument, index = selector[index + 1:close], close + 1
+            if ident.group() in ("is", "not", "has"):
+                inner = max(_css_specificity(part) for part in _css_split(argument))
+                a, b, c = a + inner[0], b + inner[1], c + inner[2]
+            elif ident.group() != "where":
+                b += 1
+        elif re.match(r"[A-Za-z]", char):
+            c += 1
+            index = re.compile(r"[\w-]+").match(selector, index).end()
+        else:
+            index += 1
+    return a, b, c
+
+
+def _style_rules(name):
+    """按源码顺序读出样式文件的规则：(序号, 所在 @media 条件或 None, 选择器列表, {属性: (值, 是否 !important)})。"""
+    import re
+    from collections import namedtuple
+
+    rule_type = namedtuple("StyleRule", "index media selectors decls")
+    text = re.sub(r"/\*.*?\*/", "", (_STYLES / name).read_text(encoding="utf-8"), flags=re.S)
+    rules, contexts, position = [], [], 0
+    for brace in re.finditer(r"[{}]", text):
+        if brace.start() < position:
+            continue
+        if brace.group() == "}":
+            contexts.pop()
+            position = brace.end()
+            continue
+        prelude = text[position:brace.start()].rsplit(";", 1)[-1].strip()
+        if prelude.startswith("@") and not prelude.startswith(("@page", "@font-face")):
+            contexts.append(prelude)
+            position = brace.end()
+            continue
+        end = text.index("}", brace.end())
+        decls = {}
+        for part in text[brace.end():end].split(";"):
+            prop, sep, value = part.partition(":")
+            if sep:
+                value = value.strip()
+                important = value.endswith("!important")
+                decls[prop.strip()] = (value[:-len("!important")].strip() if important else value, important)
+        if not prelude.startswith("@"):
+            rules.append(rule_type(len(rules), contexts[-1] if contexts else None, _css_split(prelude), decls))
+        position = end + 1
+    return rules
+
+
+def _style_rule(rules, selector, media=None, prop=None):
+    found = [rule for rule in rules if _css_key(selector) in map(_css_key, rule.selectors)
+             and (rule.media is None if media is None else media in (rule.media or "")) and (prop is None or prop in rule.decls)]
+    assert len(found) == 1, (selector, media, found)
+    return found[0]
+
+
+def test_standard_table_rows_keep_selected_surface_through_hover_and_focus():
+    import re
+
+    controls, frame = _style_rules("20-controls.css"), _style_rules("21-table-frame.css")
+    # 行底色：同为 !important，已选中行规则优先级不低于悬停 / 行内聚焦规则且排在后面，选中行悬停或聚焦时仍是选中底色。
+    hover_row = _style_rule(controls, "body.aps-workbench table.wb-table tbody tr:is(:hover,:focus-within)")
+    selected_row = _style_rule(controls, "body.aps-workbench table.wb-table tbody tr:is(" + _SELECTED_ROW_STATES + ")")
+    assert hover_row.decls["background"] == ("var(--ui-table-row-hover-bg)", True)
+    assert selected_row.decls["background"] == ("var(--ui-info-bg)", True)
+    assert _css_specificity(selected_row.selectors[0]) >= _css_specificity(hover_row.selectors[0]) and selected_row.index > hover_row.index
+    # 贴边固定列自带卡片底色；跟随行状态的两条规则必须压过它，且选中规则压过悬停规则。
+    pinned = [rule for rule in frame if rule.decls.get("position") == ("sticky", False) and rule.decls.get("background") == ("var(--ui-card-bg)", False)]
+    assert len(pinned) == 2
+    cells = "body.aps-workbench .wb-table-frame[data-sticky-actions] > table.wb-table > tbody > tr:is({}) > :is(.wb-col-key,.wb-col-actions)"
+    hover_cells, selected_cells = _style_rule(frame, cells.format(":hover,:focus-within")), _style_rule(frame, cells.format(_SELECTED_ROW_STATES))
+    assert hover_cells.decls["background"] == ("var(--ui-table-row-hover-bg)", False)
+    assert selected_cells.decls["background"] == ("var(--ui-info-bg)", False)
+    assert all(_css_specificity(hover_cells.selectors[0]) > _css_specificity(selector) for rule in pinned for selector in rule.selectors)
+    assert _css_specificity(selected_cells.selectors[0]) >= _css_specificity(hover_cells.selectors[0]) and selected_cells.index > hover_cells.index
+    # 表框画内侧滚动阴影时只有静止行透明：悬停、行内聚焦和已选中的行保留各自底色。
+    resting = [selector for rule in frame if rule.decls.get("background") == ("transparent", True) for selector in rule.selectors if "> tr:" in selector]
+    assert len(resting) == 2
+    for selector in resting:
+        assert all(":not(" + state + ")" in selector for state in [":hover", ":focus-within"] + _css_split(_SELECTED_ROW_STATES)), selector
+    # 行状态底色只走上面这套：原型层与各工作区样式不再给悬停或选中的行、格另涂底色。
+    # 34-run.css 唯一留下的一条只落在候选明细打印表（table.rc-print-table，不是 wb-table，打印时才渲染）的选中行上。
+    state = (":hover", ":focus-within", "[aria-selected", "[aria-current", "[data-selected", ".selected", ".is-selected")
+    expected = {"workbench-ui.css": [], "plana.css": [], "32-calendar-outsourcing.css": [], "33-gantt-foundation.css": [],
+                "34-run.css": [".run-candidate-workspace tr[aria-selected=true]"], "34-run-result.css": [], "36-analysis.css": [],
+                "36-decision-history.css": [], "37-reports.css": [], "37-system.css": []}
+    for name, allowed in expected.items():
+        painted = [selector for rule in _style_rules(name) if "background" in rule.decls for selector in rule.selectors
+                   if any(token in part for part in re.split(r"[\s>+~]+", selector) if part.startswith("tr") for token in state)]
+        assert painted == allowed, (name, painted)
+
+
+def test_trial_and_candidate_comparison_print_rows_grow_with_wrapped_text():
+    import re
+
+    trial, run, controls = _style_rules("42-trial-gantt-alignment.css"), _style_rules("34-run.css"), _style_rules("20-controls.css")
+    # 试调甘特打印：行不再定高（至少容纳条形，对照原安排时再容纳原安排条），两类执行主体说明折行写全。
+    row = _style_rule(trial, "body.aps-workbench .trial-workspace .tt-gantt-row", "print")
+    baseline_row = _style_rule(trial, "body.aps-workbench .trial-workspace .tt-gantt-row[data-show-baseline]", "print")
+    notes = _style_rule(trial, "body.aps-workbench .trial-workspace .tt-task-label small:is([data-trial-print-current],[data-trial-print-original])", "print")
+    assert (row.decls["height"], row.decls["min-height"], baseline_row.decls["min-height"]) == (("auto", False), ("62px", False), ("80px", False))
+    assert "height" not in baseline_row.decls
+    wrapped = {"white-space": ("normal", False), "overflow": ("visible", False), "text-overflow": ("clip", False), "overflow-wrap": ("anywhere", False)}
+    assert {key: notes.decls[key] for key in wrapped} == wrapped
+    screen_rows = [selector for rule in trial if rule.media is None for selector in rule.selectors if selector.startswith(".trial-workspace .tt-gantt-row")]
+    assert screen_rows and all(_css_specificity(selector) < _css_specificity(row.selectors[0]) for selector in screen_rows)
+    label_small = _style_rule(_style_rules("32-process-trial.css"), ".tt-task-label small", prop="white-space")
+    assert label_small.decls["white-space"] == ("nowrap", False) and _css_specificity(notes.selectors[0]) > _css_specificity(".tt-task-label small")
+    for name in sorted(path.name for path in _STYLES.glob("*.css")):
+        if name != "42-trial-gantt-alignment.css":
+            duplicated = [selector for rule in _style_rules(name) if "print" in (rule.media or "") for selector in rule.selectors
+                          if "tt-gantt-row" in selector or "data-trial-print-" in selector]
+            assert duplicated == [], (name, duplicated)
+    # 候选甘特原安排对照打印：列表放开限高与内滚，行回到文档流且不定高，各格折行写全。
+    scroll_release = [rule for rule in controls if "print" in (rule.media or "") and "max-height" in rule.decls
+                      and any(".rb-list" in _css_split(match.group(1)) for selector in rule.selectors for match in re.finditer(r":is\(([^()]*)\)", selector))]
+    assert len(scroll_release) == 1
+    assert {key: scroll_release[0].decls[key] for key in ("max-height", "height", "overflow")} == {"max-height": ("none", True), "height": ("auto", True), "overflow": ("visible", True)}
+    assert _style_rule(controls, "body.aps-workbench :is(.rc-list-row, .rb-row, .rb-segment)", "print").decls["position"] == ("static", True)
+    screen_row, print_row = _style_rule(run, ".rc-gantt .rb-row"), _style_rule(run, ".rc-gantt .rb-row", "print")
+    screen_cell, print_cell = _style_rule(run, ".rb-row span"), _style_rule(run, ".rc-gantt .rb-row span", "print")
+    assert screen_row.decls["height"] == ("40px", False) and print_row.decls["height"] == ("auto", False) and print_row.index > screen_row.index
+    assert screen_cell.decls["white-space"] == ("nowrap", False) and {key: print_cell.decls[key] for key in wrapped} == wrapped
+    assert _css_specificity(print_cell.selectors[0]) > _css_specificity(screen_cell.selectors[0])
+
+
+def test_history_table_columns_keep_readable_widths_and_row_heads_do_not_stick():
+    import re
+
+    run, history = _style_rules("34-run.css"), _style_rules("36-decision-history.css")
+    order = re.findall(r'@import "\./([^"]+)"', (_STYLES / "index.css").read_text(encoding="utf-8"))
+    # 历史数值表按内容排宽：压过排产记录区表格的固定均分布局，各列以常用列最小可读宽为下限。
+    fixed, layout = _style_rule(run, ".run-history-workspace table"), _style_rule(history, ".dh-history-table table")
+    assert fixed.decls["table-layout"] == ("fixed", False) and layout.decls["table-layout"] == ("auto", False)
+    assert _css_specificity(layout.selectors[0]) >= _css_specificity(fixed.selectors[0]) and order.index("36-decision-history.css") > order.index("34-run.css")
+    columns = {"th.wb-col-key": "--wb-col-time-min", "th:nth-child(2)": "--wb-col-status-min", "th:nth-child(3)": "--wb-col-name-min",
+               "th.dh-number": "--wb-col-qty-min", "th.wb-col-actions": "--wb-col-actions-min"}
+    for column, token in columns.items():
+        assert _style_rule(history, ".dh-history-table thead " + column).decls["min-width"] == ("var(" + token + ")", False)
+    assert not any("--wb-table-min" in rule.decls for rule in history if any(selector.startswith(".dh-history-table") for selector in rule.selectors))
+    # 数值格不换行；表头不被 nowrap 命中，沿用排产记录区表头的 normal + anywhere 在列宽内折行。
+    nowrap = [selector for rule in history if rule.decls.get("white-space") == ("nowrap", False) for selector in rule.selectors if selector.startswith(".dh-history-table")]
+    assert nowrap == [".dh-history-table tbody td.dh-number"]
+    cells = _style_rule(run, ".run-history-workspace th", prop="white-space")
+    assert (cells.decls["white-space"], cells.decls["overflow-wrap"]) == (("normal", False), ("anywhere", False))
+    # 表头吸顶只走标准表框 data-sticky-head（或裸 .rm-table 的 thead）；私有规则不再让行头 tbody th[scope=row] 吸顶。
+    for name in ("34-run.css", "33-gantt-foundation.css", "31-batches-resources.css", "37-reports.css"):
+        for rule in _style_rules(name):
+            if rule.decls.get("position") == ("sticky", False):
+                for selector in rule.selectors:
+                    assert not re.match(r"th\b", re.split(r"[\s>+~]+", selector.strip())[-1]) or " thead th" in selector, (name, selector)
+    bare = _style_rule(_style_rules("31-batches-resources.css"), ".rm-actions .rm-table:not(.wb-table) thead th")
+    assert bare.decls["position"] == ("sticky", False)
+
+
 def test_vendor_react_metadata_size_contracts_and_esbuild_already_installed_short_circuit(tmp_path, monkeypatch):
     import io
     import tarfile
@@ -2293,6 +2564,11 @@ _FRONTEND_TERM_TABLES = {
         "DECISION_ARRANGEMENT_STATE_LABELS": "WorkbenchTerms.arrangement_states",
         "RECOMMENDATION_STATE_LABELS": "WorkbenchTerms.delta_states",
         "DECISION_DIRECTION_LABELS": "WorkbenchTerms.delta_directions",
+        "RETENTION_REASON_LABELS": "WorkbenchTerms.retention_reasons",
+        "PLAN_IMPACT_COLOR_TIER_LABELS": "WorkbenchTerms.plan_impact_color_tiers",
+        "PLAN_IMPACT_ATTRIBUTION_LABELS": "WorkbenchTerms.plan_impact_attributions",
+        "PLAN_IMPACT_REASON_LABELS": "WorkbenchTerms.plan_impact_reasons",
+        "STRATEGY_ROLE_LABELS": "WorkbenchTerms.strategy_roles",
     },
     "RunDecisionComparison.jsx": {"METRIC_SOURCE_LABELS": "metricSources", "METRIC_GROUP_LABELS": "groups"},
     "PreflightWorkspace.jsx": {"ADMISSION_STATUS_LABELS": "labels"},
@@ -2304,7 +2580,7 @@ _FRONTEND_TERM_TABLES = {
                                                        ".map(code => [code, fieldValue('operator', 'inactive_reason', code)]))"},
     "ResourceFileContract.js": {"RESOURCE_DETAIL_FIELD_LABELS": "detailFields"},
     "ReportControls.jsx": {"REPORT_FOCUS_LABELS": "Object.fromEntries(focuses)", "REPORT_SCOPE_LABELS": "scopeNames"},
-    "ActualGanttModel.js": {"ACTUAL_GANTT_LATE_FILTER_LABELS": "lateLabels"},
+    "ActualGanttModel.js": {"ACTUAL_GANTT_LATE_FILTER_LABELS": "lateLabels", "ACTUAL_GANTT_FEEDBACK_FILTER_LABELS": "feedbackLabels"},
     "CalibrationAPI.js": {"CALIBRATION_SORT_LABELS": "sorts"},
     "RunDecisionDetails.jsx": {
         "DECISION_BATCH_CHANGE_LABELS": "Object.fromEntries(batchChanges)",
@@ -2324,12 +2600,18 @@ _FRONTEND_TERM_TABLES = {
     },
 }
 
+#: 外协确认状态：前端 OutsourcingContract.js 与后端 core.models.workbench_outsourcing 各写一份，由同一个测试钉住。
+_FRONTEND_OUTSOURCING_TABLES = {
+    "OutsourcingContract.js": {"OUTSOURCING_STATE_LABELS": "states", "OUTSOURCING_RECORDABLE_STATES": "recordableStates"},
+}
+
 
 def test_backend_export_terms_copy_the_frontend_tables_word_for_word():
-    from core.models import workbench_terms
+    from core.models import workbench_outsourcing, workbench_terms
 
+    tables = {**_FRONTEND_TERM_TABLES, **_FRONTEND_OUTSOURCING_TABLES}
     report = _run_node(
-        "const tables = " + json.dumps(_FRONTEND_TERM_TABLES, ensure_ascii=False) + ";\n" + r"""
+        "const tables = " + json.dumps(tables, ensure_ascii=False) + ";\n" + r"""
         const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
         const { compile } = require('./scripts/workbench/compile.cjs');
         const appDir = path.join(process.cwd(), 'frontend/workbench/app'), result = {};
@@ -2346,6 +2628,10 @@ def test_backend_export_terms_copy_the_frontend_tables_word_for_word():
     expected = {name: getattr(workbench_terms, name) for expressions in _FRONTEND_TERM_TABLES.values() for name in expressions}
     for name, table in expected.items():
         assert report[name] == table, name
+    # 保留原因列由 CHECK 约束取值，导出按码直接查表：词表覆盖全部取值。
+    assert tuple(workbench_terms.RETENTION_REASON_LABELS) == RETENTION_REASON_VALUES
+    assert report["OUTSOURCING_STATE_LABELS"] == workbench_outsourcing.STATE_LABELS
+    assert tuple(report["OUTSOURCING_RECORDABLE_STATES"]) == workbench_outsourcing.RECORDABLE_STATES
 
 
 def test_r2_frontend_behavioral_fixes_and_guards():
@@ -2452,6 +2738,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           const wsCompiled = compile({ sources: ['SystemMaintenanceWorkspace.jsx'].map(readSrc), check_combined: false });
           const wsCtx = vm.createContext({
             console, Object, Array, String, Number, Boolean, JSON, Promise, Error, setImmediate, React: wsHooks.React,
+            crypto: require('node:crypto').webcrypto,
             addEventListener() {}, removeEventListener() {},
             __wbStubs: {
               'shared/session/command-session.js': {
@@ -2587,21 +2874,23 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           assert.equal(receipts.length, 2, 'Create receipt still updates target');
         }
 
-        // 3. B2 + B3 + R3 MINOR 7: TrialAdoptionState clears preview/consent on confirmed 409 (keeps draft), freezes committedPreview, and freezes initialOperator.
+        // 3. B2 + B3 + R3 MINOR 7: TrialAdoptionState clears preview on confirmed 409 (keeps draft), freezes committedPreview, and freezes the handler's opening value.
         {
           const hooks = createHooks();
-          const compiled = compile({ sources: ['shared/session/command-session.js', 'TrialAdoptionState.js', 'TrialAdoptionControls.jsx'].map(readSrc), check_combined: false });
-          // 真实 TrialAdoptionAPI / RunAdoptionAPI，只替换传输应答；预检回包与打开的试调方案是同一份已保存方案（同一草稿、同一基准版本）。
-          const data = { scenario_ref: ref(20), draft_ref: ref(21), task_count: 10, scenario_task_count: 10, baseline: { plan_ref: ref(22), version: 2 } };
+          const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchHandlerMemory.js', 'WorkbenchPlanImpact.jsx', 'TrialContract.js', 'TrialAdoptionState.js', 'TrialAdoptionControls.jsx'].map(readSrc), check_combined: false });
+          // 真实 TrialAdoptionAPI / RunAdoptionAPI / WorkbenchHandlerMemory，只替换传输应答与本机存储；预检回包与打开的试调方案是同一份已保存方案（同一草稿、同一基准版本）。
+          const data = { scenario_ref: ref(20), draft_ref: ref(21), task_count: 10, scenario_task_count: 10, baseline: { plan_ref: ref(22), version: 2 }, base_identity: { kind: 'official', plan_ref: ref(22), version: 2, display_name: '正式采用方案' } };
           const previewVal = {
             scenario_ref: ref(20), draft_ref: ref(21), task_count: 8, scenario_task_count: 10,
             baseline: { plan_ref: ref(22), version: 2 },
+            impact_summary: { red: 0, orange: 0, yellow: 1, green: 2, neutral: 0 },
             validation: { can_adopt: true, issues: [] },
             write_context: { write_token: 'wt' },
           };
           let adoptBehavior = 'conflict', storedOperator = '张三', lastDirty = false;
           const w = vm.createContext({
-            console, Promise, Object, Array, String, Number, Boolean, JSON, Map, AbortController, React: hooks.React,
+            console, Promise, Object, Array, String, Number, Boolean, JSON, Map, Set, AbortController, React: hooks.React,
+            localStorage: { getItem: () => storedOperator, setItem() {} },
             __wbStubs: {
               'resource-contract.js': { fieldErrors: e => (e && Array.isArray(e.fields) ? e.fields : []), stale: () => false, createIntent: () => ({}) },
               'shared/network/transport.js': {
@@ -2612,10 +2901,15 @@ def test_r2_frontend_behavioral_fixes_and_guards():
                   return { ok: true, result: 'committed', receipt_ref: 'c'.repeat(32), data: { official_plan: { plan_ref: ref(23), version: 3 }, row_count: 8 } };
                 },
               },
-              'WorkbenchHandlerMemory.js': { read: () => ({ value: storedOperator }), write() {}, useHint: () => '' },
               'WorkbenchGuards.js': { useDirtyGuard: opts => { lastDirty = opts.dirty; return 'trial-adopt-guard'; }, confirmLeave: async () => true },
               'ResourceControls.jsx': { Button: 'button', Modal: 'modal', ErrorBox: 'error-box', Field: 'field' },
-              'WorkbenchTerms.js': { handler: '经办人' },
+              'TrialControls.jsx': { Issues: () => null },
+              'WorkbenchFormat.js': { number: String },
+              'WorkbenchTerms.js': {
+                handler: '经办人',
+                plan_impact_color_tiers: { red: '新增超期', orange: '超期加剧', yellow: '顺延或换设备', green: '无变化或提前', neutral: '不可比或待排齐' },
+                trial_source_label: id => id.kind === 'official' ? id.display_name + ' · v' + id.version : id.display_name,
+              },
             },
           });
           w.window = w;
@@ -2629,33 +2923,33 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           // R3 MINOR 7: another tab mutating WorkbenchHandlerMemory must NOT flip clean dialog to dirty
           storedOperator = '李四';
           render();
-          assert.equal(lastDirty, false, 'R3 MINOR 7: static initialOperator prevents cross-tab localStorage flip');
+          assert.equal(lastDirty, false, 'R3 MINOR 7: the opening value read once prevents cross-tab localStorage flip');
           await session.inspect(); render();
           session.change({ reason: '保留原因', declared_operator: '张三' }); render();
-          session.setConsent(true); render();
           await session.submit(); render();
           assert.equal(session.preview, null, 'B2: 409 conflict clears stale preview');
-          assert.equal(session.consent, false, 'B2: 409 conflict clears consent');
           assert.equal(session.draft.reason, '保留原因', 'B2: draft reason is preserved');
           assert.equal(session.error.conflicts.length, 1);
 
           adoptBehavior = 'ok';
           await session.inspect(); render();
-          session.setConsent(true); render();
           await session.submit(); render(); render();
           // Parent refresh toggled disabled=true -> live preview cleared by effect, committedPreview preserved!
           assert.equal(session.preview, null, 'Live preview cleared on parent refresh');
           assert.strictEqual(session.committedPreview, previewVal, 'B3: committedPreview frozen across refresh');
           const expand = n => !n || typeof n !== 'object' ? n : Array.isArray(n) ? n.map(expand) : typeof n.type === 'function' ? expand(n.type(n.props)) : { ...n, props: { ...n.props, children: expand(n.props.children) } };
-          const dialogStr = JSON.stringify(expand(Controls.Dialog({ session, name: '试调1', tasks: [], onNavigate() {} })));
+          const dialogStr = JSON.stringify(expand(hooks.render(() => Controls.Dialog({ session, baseIdentity: data.base_identity, name: '试调1', tasks: [], unplannedOperations: [], closedOutOperations: [], onNavigate() {} }))));
           assert(dialogStr.includes('完整试调方案共 10 道工序，写入新正式计划 8 道工序'), 'B3: result dialog renders excluded-closed-out count from committedPreview');
+          assert(dialogStr.includes('批次影响对比来源') && dialogStr.includes('正式采用方案 · v2') && dialogStr.includes('这次预检核对的正式计划'), 'R2-A2: result dialog renders comparison source from baseIdentity');
+          const candDialogStr = JSON.stringify(expand(hooks.render(() => Controls.Dialog({ session, baseIdentity: { kind: 'candidate', candidate_ref: ref(24), display_name: '候选方案 1', completeness: 'complete' }, name: '试调1', tasks: [], unplannedOperations: [], closedOutOperations: [], onNavigate() {} }))));
+          assert(candDialogStr.includes('批次影响对比来源') && candDialogStr.includes('排产候选《候选方案 1》') && candDialogStr.includes('这次预检核对的正式计划'), 'R2-A2: candidate-root result dialog renders candidate comparison source');
         }
 
         // 4. B6: ResourceMaterialActions keeps dirty guard true during command.busy.
         {
           const hooks = createHooks();
           const guards = [];
-          const compiled = compile({ sources: ['shared/ui/file-input.js', 'ResourceMaterialActions.jsx'].map(readSrc), check_combined: false });
+          const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'ResourceMaterialActions.jsx'].map(readSrc), check_combined: false });
           const busyCommand = commandStub({ phase: 'idle', busy: false, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, abandon() {}, stale: false, intent: null, result: null, error: null, reset: () => true, runRefresh: fn => fn() });
           const w = vm.createContext({
             console, Object, Array, String, Number, Boolean, Date, JSON, Promise, Set, AbortController, DOMException, React: hooks.React,
@@ -2663,7 +2957,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
               'shared/session/command-session.js': { useCommand: () => busyCommand },
               'resource-api.js': { forNamespace: () => ({}) },
               'shared/session/query.js': { useQuery: () => ({ result: null, error: null, loading: false, reloadAndWait: async () => null }), useSnapshotTicket: snap => ({ markStale() {}, withFresh: fn => fn(snap) }) },
-              'ResourceMaterialContract.js': { kind: 'material', label: '物料', paths: { bulk: 'x' }, source: () => 'production', selection: o => o.refs, requestBody: () => ({}), blocked: () => '' },
+              'ResourceMaterialContract.js': { kind: 'material', label: '物料', paths: { bulk: 'x' }, requestBody: () => ({}) },
               'ResourceControls.jsx': { Button: 'button', Modal: 'modal', Icon: 'icon', ErrorBox: 'error', Issues: 'issues' },
               'ResourceForms.jsx': { Feedback: 'feedback' },
               'ResourceMaterialPreview.jsx': 'preview',
@@ -2676,7 +2970,8 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           w.window = w;
           for (const out of compiled.outputs) vm.runInContext(out.code, w, { filename: out.path });
           const { ResourceMaterialActions } = w.__wbRuntime.getModule('ResourceMaterialActions.jsx');
-          const props = { mode: 'bulk', request: { scope: {}, refs: [ref(1)] }, onClose() {}, onCommitted() {} };
+          // 批量删除不经宿主的写后读结算，窗口照常收宿主的结算对象：交空闲态。
+          const props = { mode: 'bulk', request: { scope: {}, refs: [ref(1)] }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {}, onCommitted() {} };
           const flow = hooks.render(() => { const el = ResourceMaterialActions(props); return el.type(el.props); });
           const findBtn = n => !n || typeof n !== 'object' ? null : Array.isArray(n) ? n.map(findBtn).find(Boolean) : n.type === 'button' && n.props.children === '开始预检' ? n : findBtn(n.props && (n.props.footer || n.props.children));
           findBtn(flow).props.onClick();
@@ -2715,7 +3010,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
               'FieldControls.jsx': { Button: 'button', ErrorBox: 'error', Feedback: 'feedback' },
               'FieldAPI.js': {
                 initial: ctx => ({ plan_ref: ctx.plan_ref, query: 'Q', page: 3, size: 20, task_ref: ctx.task_ref, operation_ref: ctx.operation_ref }),
-                readView: async input => {
+                list: async input => {
                   readCalls.push(input);
                   return { meta: { snapshot_ref: ('S' + (++snapSeq)).padEnd(32, '0') }, data: { tasks: currentTasks } };
                 },
@@ -2723,7 +3018,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
               'WorkbenchGuards.js': { useDirtyGuard: () => 'g', confirmLeave: async () => true },
               'WorkbenchTerms.js': { current_official: '当前正式', historical_official: '历史正式', plan_version: v => 'v' + v },
               'WorkbenchCaption.jsx': { useCaption() {} },
-              'WorkbenchPageContext.jsx': { useSnapshot() {} },
+              'WorkbenchPageContext.jsx': { useSnapshot() {}, usePageLocate: () => ({ unlockSidebar() {} }) },
               'FieldDraftModel.js': { continuation: () => '' },
               'FieldFilters.jsx': 'filters',
               'FieldTable.jsx': props => { capturedTableProps = props; return null; },
@@ -2758,19 +3053,23 @@ def test_r2_frontend_behavioral_fixes_and_guards():
         //    and retries exportPreview+downloadExport when downloadExport throws snapshot_stale.
         {
           const hooks = createHooks();
-          const importSnaps = [], exportSnaps = [], savedFiles = [];
-          let refreshCount = 0, importStaleOnce = false, exportStaleOnce = false, downloadStaleOnce = false, failRefreshOnce = false;
+          const importSnaps = [], exportSnaps = [], savedFiles = [], sheetDownloads = [], closedNotices = [];
+          let refreshCount = 0, importStaleOnce = false, exportStaleOnce = false, downloadStaleOnce = false, failRefreshOnce = false, undeletable = false, previewExpiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
           const cmd = commandStub({ phase: 'idle', busy: false, stale: false, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, abandon() {}, runRefresh: fn => fn(), clearRejection: () => { cmd.phase = 'idle'; cmd.stale = false; cmd.revoked = false; return true; } });
-          const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/query.js', 'shared/ui/file-input.js', 'shared/session/preview-session.js', 'BatchFiles.jsx'].map(readSrc), check_combined: false });
+          const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/session/query.js', 'shared/ui/file-input.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchFiles.jsx'].map(readSrc), check_combined: false });
           const w = vm.createContext({
-            console, Object, Array, String, Number, Boolean, Date, JSON, Promise, Error, AbortController, DOMException, React: hooks.React,
+            console, Object, Array, String, Number, Boolean, Date, JSON, Promise, Error, AbortController, DOMException, setTimeout: () => 0, clearTimeout() {}, React: hooks.React,
             __wbStubs: {
               'BatchContract.js': { fields: [] },
               'BatchAPI.js': {
                 importPreview: async (_f, _m, _s, snap) => {
                   importSnaps.push(snap);
                   if (importStaleOnce) { importStaleOnce = false; throw Object.assign(new Error('旧快照'), { code: 'snapshot_stale', status: 409 }); }
-                  return { data: { preview_ref: 'p'.repeat(32), can_confirm: true, count: 1, rows: [], deleted: [], warnings: [], write_context: {} } };
+                  // 整批替换时库里删不掉的批次是文档级问题项：上传的行全过也要给问题清单。整批不能提交时不签确认票，write_context 为 null，顶层 expires_at 仍有值。
+                  const deleted = undeletable ? [{ entity_ref: 'b'.repeat(48), before: { ref: 'b'.repeat(48), business_code: 'B1', operation_count: 1, material_requirement_count: 0 },
+                    errors: ['这个批次在当前正式计划里，请先在批次详情点「从当前计划撤出」，再删除、改数量、拆批或更新工序。'] }] : [];
+                  return { data: { preview_ref: 'p'.repeat(32), can_confirm: !undeletable, count: 1, rows: [], deleted, warnings: [], expires_at: previewExpiresAt,
+                    write_context: undeletable ? null : { write_token: 'w'.repeat(32), expires_at: previewExpiresAt, capabilities: { 'batch.import_confirm': true }, blocked_reasons: [] } } };
                 },
                 exportPreview: async (_sel, scope) => {
                   exportSnaps.push(scope.snapshot_ref);
@@ -2784,7 +3083,10 @@ def test_r2_frontend_behavioral_fixes_and_guards():
               },
               'WorkbenchTerms.js': { download_started: n => '已下载 ' + n },
               'ResourceControls.jsx': { Button: 'button', Modal: 'modal', ErrorBox: 'error', Issues: 'issues', Icon: 'icon', Field: 'field' },
-              'shared/network/transport.js': { saveBlob: name => savedFiles.push(name) },
+              'shared/network/transport.js': {
+                saveBlob: name => savedFiles.push(name), types: { csv: 'text/csv' },
+                download: async (path, query, options) => { sheetDownloads.push([path, query.preview_ref, options.types]); return { filename: '批次导入问题.csv', blob: {} }; },
+              },
               'BatchControls.jsx': { display: String, rawDateEntry: () => null, rawDateEntries: () => null },
               'WorkbenchGuards.js': { useDirtyGuard: () => 'g', confirmLeave: async () => true },
               'WorkbenchFormat.js': { number: String },
@@ -2798,6 +3100,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           const findAll = (n, pred, out = []) => {
             if (!n || typeof n !== 'object') return out;
             if (Array.isArray(n)) { n.forEach(c => findAll(c, pred, out)); return out; }
+            if (typeof n.type === 'function') { findAll(n.type(n.props), pred, out); return out; }
             if (pred(n)) out.push(n);
             if (n.props) { findAll(n.props.footer, pred, out); findAll(n.props.children, pred, out); }
             return out;
@@ -2827,6 +3130,24 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           tree = renderBF('import');
           await findAll(tree, n => n.type === 'button' && n.props.children === '重新预检')[0].props.onClick();
           assert.equal(importSnaps.at(-1), 'snap-3', 'R3 MINOR 3 + B4: failed refresh preserves published preview (button stays 重新预检) and next click recovers');
+          assert.equal(findAll(tree, n => n.type === 'button' && n.props.children === '下载问题清单').length, 0, 'T6.2: a preview without problem items offers no problem sheet');
+          undeletable = true;
+          await findAll(tree, n => n.type === 'button' && n.props.children === '重新预检')[0].props.onClick();
+          tree = renderBF('import');
+          await findAll(tree, n => n.type === 'button' && n.props.children === '下载问题清单')[0].props.onClick();
+          assert.equal(JSON.stringify(sheetDownloads), JSON.stringify([['/api/workbench/v1/entities/batch/import-errors', 'p'.repeat(32), ['text/csv']]]),
+            'T6.2: undeletable batches alone make a problem item; the sheet downloads by this preview');
+          assert.deepEqual(savedFiles, ['批次导入问题.csv']);
+          savedFiles.length = 0;
+          // S9: 不可确认预检（write_context 为 null）顶层 expires_at 已过期时，下载问题清单按钮必须禁用且不发下载请求。
+          previewExpiresAt = '2000-01-01T00:00:00';
+          await findAll(tree, n => n.type === 'button' && n.props.children === '重新预检')[0].props.onClick();
+          tree = renderBF('import');
+          const expiredBtn = findAll(tree, n => n.type === 'button' && n.props.children === '下载问题清单')[0];
+          assert.equal(expiredBtn.props.disabled, true, 'S9: expired top-level expires_at disables problem sheet button even when write_context is null');
+          assert.equal(expiredBtn.props.reason, '当前预检已过期，请重新预检。');
+          await expiredBtn.props.onClick();
+          assert.equal(sheetDownloads.length, 1, 'S9: clicking expired problem sheet button sends no request');
           // R3 MINOR 4: second-step downloadExport throwing snapshot_stale retries exportPreview + downloadExport
           const expHooks = createHooks();
           w.React = expHooks.React;
@@ -2834,34 +3155,40 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           const renderExp = () => expHooks.render(() => BatchFiles({
             mode: 'export', scope: { query: '' }, selected: [],
             ticket: useSnapshotTicket('snap-10', async () => 'snap-11'),
-            command: expCmd, onClose() {}, onCommitted() {},
+            command: expCmd, onClose(notice) { closedNotices.push(notice); }, onCommitted() {},
           }));
           downloadStaleOnce = true;
           let expTree = renderExp();
           await findAll(expTree, n => n.type === 'button' && n.props.children === '下载批次清单')[0].props.onClick();
           assert.deepEqual(exportSnaps, ['snap-10', 'snap-11'], 'R3 MINOR 4: downloadExport 409 snapshot_stale retries full exportPreview + downloadExport');
           assert.deepEqual(savedFiles, ['batches.xlsx']);
+          assert.equal(JSON.stringify(closedNotices), JSON.stringify([{ message: '已下载 batches.xlsx（共 2 条）', issues: [] }]),
+            'T7.4: a saved batch export closes with the host notice counted by count');
         }
 
-        // 7. MINOR 10 + RC-6: CalibrationAdoptionState clears preview/consent on confirmed 409 and fires deduplicated onCommitted on receipt.
-        //    原因与经办人在预检时已校验，确认发的是预检交回的 input，确认没有可就地改正的字段错误。
+        // 7. MINOR 10 + RC-6: CalibrationAdoptionState clears preview on a confirmed non-field 409 and, on receipt, rereads the host once
+        //    (onStageRefresh) and closes the dialog with a success notice.
+        //    原因与经办人随确认送出：非字段的明确拒绝撤下预检，只有这两项的字段错误能就地改正。
         {
           const hooks = createHooks();
           const suggestion = { template_operation_ref: ref(40), template_revision: 1 };
+          const detail = { suggestion };
           const previewVal = { suggestion, validation: { can_adopt: true, issues: [] }, write_context: { write_token: 'wt' } };
-          let adoptErr = null, committedCount = 0;
+          let adoptErr = null, rereadCount = 0;
+          const sent = [];
           const compiled = compile({ sources: ['shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/session/subject-lifecycle.js', 'CalibrationAdoptionState.js'].map(readSrc), check_combined: false });
           const w = vm.createContext({
-            console, Object, Array, String, Number, Boolean, JSON, Promise, Error, AbortController, setImmediate, React: hooks.React,
+            console, Object, Array, String, Number, Boolean, JSON, Promise, Error, Set, AbortController, setImmediate, React: hooks.React,
+            localStorage: { getItem: () => '张工', setItem() {} },
             __wbStubs: {
               'resource-contract.js': { fieldErrors: e => (e && Array.isArray(e.fields) ? e.fields : []), stale: () => false, createIntent: () => ({}) },
               'shared/network/transport.js': { requestKey: p => p + '-' + 'a'.repeat(48) },
               'WorkbenchGuards.js': { useDirtyGuard: () => 'cal-guard', confirmLeave: async () => true },
               'CalibrationAdoptionAPI.js': {
                 binding: s => ({ ref: s.template_operation_ref }),
-                input: d => d,
                 preview: async () => previewVal,
-                adopt: async () => {
+                adopt: async (_preview, _token, values) => {
+                  sent.push(values);
                   if (adoptErr) throw adoptErr;
                   return { ok: true, result: 'committed', receipt_ref: 'e'.repeat(32), data: { suggestion } };
                 },
@@ -2872,24 +3199,29 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           for (const out of compiled.outputs) vm.runInContext(out.code, w, { filename: out.path });
           const { useSession } = w.__wbRuntime.getModule('CalibrationAdoptionState.js');
           let s;
-          const render = () => { s = hooks.render(() => useSession({ selected: ref(40), detail: { suggestion }, loading: false, stale: false, onStageRefresh: async () => ({ commit: () => true }), onCommitted: () => { committedCount++; } })); };
+          const render = () => { s = hooks.render(() => useSession({ selected: ref(40), detail, loading: false, stale: false, onStageRefresh: async () => { rereadCount++; return { inScope: true, commit: () => true }; } })); };
           render();
+          s.openDialog(); render();
+          await new Promise(r => setImmediate(r)); render();
           s.change({ reason: '核定原因', declared_operator: '张工' }); render();
-          await s.inspect(); render();
-          s.setConsent(true); render();
+          assert(s.preview, 'MINOR 10: 改填写不撤开窗时自动做的预检');
           adoptErr = Object.assign(new Error('已过期'), { status: 409, code: 'stale_write', confirmedUncommitted: true, fields: [] });
           await s.submit(); render();
           assert.equal(s.preview, null, 'MINOR 10: 409 rejection clears stale preview');
-          assert.equal(s.consent, false, 'MINOR 10: 409 rejection clears consent');
           assert.equal(s.draft.reason, '核定原因', 'MINOR 10: draft is preserved');
           assert.equal(s.error.status, 409, '撤下预检后照样显示这次拒绝');
 
           adoptErr = null;
           await s.inspect(); render();
           assert.equal(s.error, null, '重新预检发布新预检，结束上一笔采用拒绝的反馈');
-          s.setConsent(true); render();
           await s.submit(); render();
-          assert.equal(committedCount, 1, 'RC-6: confirmed receipt triggers parent onCommitted immediately');
+          // 确收后由写后读结算按回执重读：读取在下一轮微任务里发起，读回后再画一次。
+          await new Promise(r => setImmediate(r)); render();
+          assert.deepEqual(sent.map(v => ({ ...v })), [{ reason: '核定原因', declared_operator: '张工' }, { reason: '核定原因', declared_operator: '张工' }]);
+          assert.equal(rereadCount, 1, 'RC-6: confirmed receipt rereads the host once');
+          assert.equal(s.open, false, '重读落到页面就关窗');
+          assert.equal(s.notice.receipt.receipt_ref, 'e'.repeat(32), '关窗后留下这次回执的成功提示');
+          assert.equal(s.notice.leftScope, false, '模板仍在当前筛选里：提示不说离开筛选');
         }
 
         // 8. MINOR 11 + v52: RunJobPanel preserves preview + replays same requestKey on timeout, clears preview on confirmed 409.
@@ -2898,11 +3230,12 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           const inputRef = '1'.repeat(32);
           const preflight = {
             input_ref: inputRef, normalized_input: { batch_refs: [ref(50)] },
+            selected_batch_refs: [ref(50)], chassis_batch_refs: [], effective_batch_refs: [ref(50)],
             effective_config: {}, included_batches: [], excluded_batches: [], counts: { selected_tasks: 2 },
-            run_options: { time_budget_seconds: 10 }, warnings: [],
+            run_options: { time_budget_seconds: 10 }, blockers: [], warnings: [],
           };
           const previewVal = { input_ref: inputRef, write_context: { write_token: 'wt', capabilities: { 'scheduling.run': true }, blocked_reasons: [] }, warnings: [] };
-          let capturedConf = null, acceptMode = 'timeout', previewMode = 'ok', keySeq = 0;
+          let capturedConf = null, startClick = null, acceptMode = 'timeout', previewMode = 'ok', keySeq = 0;
           const acceptKeys = [];
           const compiled = compile({ sources: ['shared/session/command-session.js', 'shared/session/preview-session.js', 'RunJobPanel.jsx'].map(readSrc), check_combined: false });
           const w = vm.createContext({
@@ -2922,8 +3255,9 @@ def test_r2_frontend_behavioral_fixes_and_guards():
                   throw Object.assign(new Error('凭据已占用'), { code: 'input_already_used', status: 409, confirmedUncommitted: true });
                 },
               },
+              'PreflightControls.jsx': { Reasons: 'reasons' },
               'RunJobControls.jsx': {
-                Button: 'button', Scope: 'scope', Reasons: 'reasons',
+                Button: props => { if (props.children === '核对并开始排产') startClick = props.onClick; return null; }, Scope: 'scope',
                 Confirmation: props => { capturedConf = props; return null; },
               },
               'RunGenerationContract.js': { budget: v => Number.isInteger(v) && v >= 1 },
@@ -2936,6 +3270,10 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           const expandAll = n => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(expandAll); return; } if (typeof n.type === 'function') { expandAll(n.type(n.props)); return; } if (n.props && n.props.children) expandAll(n.props.children); };
           const renderRJP = () => { const t = hooks.render(() => RunJobPanel({ preflight, preflightOwner: null, onRecheck: async () => ({ data: preflight, commit: () => true }), onNavigate() {} })); expandAll(t); return t; };
           renderRJP();
+          await new Promise(resolve => setImmediate(resolve));
+          renderRJP();
+          assert.strictEqual(capturedConf, null, 'Mount does not auto-open Confirmation');
+          await startClick();
           await new Promise(resolve => setImmediate(resolve));
           renderRJP();
           assert.strictEqual(capturedConf.preview, previewVal);
@@ -2984,17 +3322,22 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           for (const out of compiled.outputs) vm.runInContext(out.code, w, { filename: out.path });
           const { DashboardHandling } = w.__wbRuntime.getModule('DashboardHandling.jsx');
           const WB = w.__wbRuntime.getModule('shared/session/write-basis.js');
-          const item = { item_ref: ref(60), subject: '风险1', handling: { status: 'new' }, allowed_transitions: ['new', 'following'], risk: {}, write_context: { capabilities: { transition: true } } };
+          const item = { item_ref: ref(60), subject: '风险1', handling: { status: 'new' }, allowed_transitions: ['new', 'following'],
+            transition_rules: { reopen: null, transitions: { new: { backward: false, required_fields: [] }, following: { backward: false, required_fields: ['owner', 'deadline', 'action'] } } },
+            risk: {}, write_context: { capabilities: { transition: true } } };
           const cmd = { saved: null, busy: false, error: null, ledger: WB.createBasisLedger(), submit: async () => {}, clearRejection: () => { cleared++; } };
           const itemRead = { data: { item } };
           const findAll = (n, pred, out = []) => {
             if (!n || typeof n !== 'object') return out;
             if (Array.isArray(n)) { n.forEach(c => findAll(c, pred, out)); return out; }
+            if (typeof n.type === 'function') { findAll(n.type(n.props), pred, out); return out; }
             if (pred(n)) out.push(n);
             if (n.props) { findAll(n.props.footer, pred, out); findAll(n.props.children, pred, out); }
             return out;
           };
-          const renderDH = () => hooks.render(() => DashboardHandling({ basis: WB.useWriteBasis(cmd.ledger, itemRead), command: cmd, onClose: () => { closed++; }, onFinish() {} }));
+          // 写后读结算只在有确收回执后才会进行：未保存时宿主交空闲态，确收后才可能处在读回中。
+          const idleSettlement = { loading: false, done: false, error: null, retry() {}, dismiss: () => true };
+          const renderDH = (settlement = idleSettlement) => hooks.render(() => DashboardHandling({ basis: WB.useWriteBasis(cmd.ledger, itemRead), command: cmd, onClose: () => { closed++; }, settlement }));
           let tree = renderDH();
           assert.equal(guardStates.at(-1), false, 'Pristine handling draft is not dirty');
           assert.equal(tree.props.guardOwner, 'dash-guard');
@@ -3010,33 +3353,42 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           assert.ok(cleared >= 1, 'MINOR 12: closing clears rejection');
           // Receipt renders only 结果编号, never 操作编号
           cmd.saved = { subject: '风险1', receipt: { result: 'committed', receipt_ref: 'a'.repeat(32), data: { handling: { status: 'following' } } } };
+          // 确收后值班台读回进行中：关闭入口全部锁住，点了也不关窗。
+          tree = renderDH({ loading: true, done: false, error: null, retry() {}, dismiss: () => false });
+          const readingClose = findAll(tree, n => n.type === 'button' && n.props.children === '关闭')[0];
+          assert.equal(readingClose.props.disabled, true, '读回值班台期间关闭按钮锁住');
+          assert.equal(tree.props.locked, true, '读回值班台期间弹窗本身锁住关闭');
+          await readingClose.props.onClick();
+          assert.equal(closed, 1, '读回值班台期间点关闭不关窗');
           tree = renderDH();
           assert.equal(guardStates.at(-1), false, 'Saved state clears dirty guard');
           const expand = n => !n || typeof n !== 'object' ? n : Array.isArray(n) ? n.map(expand) : typeof n.type === 'function' ? expand(n.type(n.props)) : { ...n, props: { ...n.props, children: expand(n.props.children) } };
           const receiptStr = JSON.stringify(expand(tree));
           assert(!receiptStr.includes('操作编号') && receiptStr.includes('结果编号'));
           // R3 MINOR 8: reopen textarea locks during command.busy
-          const closedItem = { ...item, handling: { status: 'closed' }, allowed_transitions: ['closed', 'following'], write_context: { capabilities: { reopen: true } } };
+          const closedItem = { ...item, handling: { status: 'closed' }, allowed_transitions: ['closed', 'following'],
+            transition_rules: { reopen: { required_fields: ['reason'] }, transitions: {} },
+            write_context: { capabilities: { reopen: true } } };
           const reopenHooks = createHooks();
           w.React = reopenHooks.React;
           const reopenCmd = { saved: null, busy: true, error: null, ledger: WB.createBasisLedger(), submit: async () => {}, clearRejection() {} };
           const closedRead = { data: { item: closedItem } };
-          const reopenTree = reopenHooks.render(() => DashboardHandling({ basis: WB.useWriteBasis(reopenCmd.ledger, closedRead), command: reopenCmd, onClose() {}, onFinish() {} }));
+          const reopenTree = reopenHooks.render(() => DashboardHandling({ basis: WB.useWriteBasis(reopenCmd.ledger, closedRead), command: reopenCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } }));
           const reopenArea = findAll(reopenTree, n => n.type === 'textarea' && n.props['aria-label'] === '重开原因')[0];
           assert.equal(reopenArea.props.disabled, true, 'R3 MINOR 8: reopen textarea must lock during command.busy');
         }
 
-        // 10. MINOR 13 + RC-6: OutsourcingWorkspace clears rejection on transitions and fires onUpdated immediately on confirmed receipt.
+        // 10. MINOR 13: OutsourcingWorkspace clears rejection on transitions.
         {
           const hooks = createHooks();
-          let clears = 0, updated = 0, editorProps = null;
-          const cmd = { saved: null, busy: false, error: new Error('stale'), clearRejection: () => { clears++; }, finish: () => true };
+          let clears = 0, editorProps = null;
+          const cmd = { phase: 'idle', result: null, busy: false, error: new Error('stale'), clearRejection: () => { clears++; }, reset: () => true };
           const compiled = compile({ sources: ['OutsourcingWorkspace.jsx'].map(readSrc), check_combined: false });
           const w = vm.createContext({
             console, Object, Array, String, Number, Boolean, JSON, Promise, Error, React: hooks.React,
             __wbStubs: {
-              'OutsourcingContract.js': { states: { in_transit: '在途' }, read: async () => ({}) },
-              'OutsourcingSession.js': { useCommand: () => cmd },
+              'OutsourcingContract.js': { states: { in_transit: '在途' }, read: async () => ({}), command: async () => ({}) },
+              'shared/session/command-session.js': { useCommand: () => cmd },
               'OutsourcingControls.jsx': {
                 value: String, when: String, Pager: 'pager', Target: 'target', Facts: 'facts',
                 Editor: props => { editorProps = props; return null; },
@@ -3044,6 +3396,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
               'ResourceControls.jsx': { Button: 'button', ErrorBox: 'error', Issues: 'issues', EmptyState: 'empty' },
               'WorkbenchTerms.js': { data_as_of: String },
               'WorkbenchReferences.jsx': { WorkbenchReference: 'ref' },
+              'WorkbenchPageContext.jsx': { useSnapshot() {}, usePageLocate: () => ({ consumeEntry() {} }) },
               'shared/session/query.js': { useQuery: () => ({ result: { meta: { as_of: '2026-10-10T08:00:00' }, data: { items: [], page: { number: 1, size: 10, total: 0, pages: 1 } } }, shown: { meta: { as_of: '2026-10-10T08:00:00' }, data: { items: [], page: { number: 1, size: 10, total: 0, pages: 1 } } }, loading: false, error: null, reload() {} }) },
             },
           });
@@ -3052,7 +3405,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           const { Content } = w.__wbRuntime.getModule('OutsourcingWorkspace.jsx');
           const findBtn = (n, label) => !n || typeof n !== 'object' ? null : Array.isArray(n) ? n.map(c => findBtn(c, label)).find(Boolean) : n.type === 'button' && n.props.children === label ? n : findBtn(n.props && n.props.children, label);
           const expandAll = n => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) { n.forEach(expandAll); return; } if (typeof n.type === 'function') { expandAll(n.type(n.props)); return; } if (n.props && n.props.children) expandAll(n.props.children); };
-          const renderOW = () => { const t = hooks.render(() => Content({ onUpdated: () => { updated++; } })); expandAll(t); return t; };
+          const renderOW = () => { const t = hooks.render(() => Content({})); expandAll(t); return t; };
           let t = renderOW();
           findBtn(t, '新增外协登记').props.onClick();
           renderOW();
@@ -3065,11 +3418,6 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           editorProps.onOpen(ref(70));
           renderOW();
           assert.equal(clears, 4, 'MINOR 13: switching to existing record clears stale rejection');
-          cmd.saved = { receipt: { receipt_ref: 'f'.repeat(32), result: 'committed', data: {} } };
-          renderOW();
-          assert.equal(updated, 1, 'RC-6: confirmed outsourcing receipt triggers onUpdated immediately before closing');
-          renderOW();
-          assert.equal(updated, 1, 'RC-6: deduplicated per receipt_ref');
         }
 
         // 11. v52: shared commandReceipt, SystemRestorePanel single lookupJob + tri-state attribution, and useCommand same-key replay vs confirmed revocation.
@@ -3130,7 +3478,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           const rpCompiled = compile({ sources: ['SystemRestoreStatus.js', 'SystemRestorePanel.jsx'].map(readSrc), check_combined: false });
           let inspectCalls = 0, syncCalls = 0;
           const jobRef = '9'.repeat(32);
-          const op = { job_ref: jobRef, action: 'restore', state: 'succeeded', terminal: true, code: 'restored', message: '完成', filename: 'bk.db', protection_filename: 'prot.db', database_origin: 'selected_backup', audit_persisted: true, updated_at: '2026-10-10T08:05:00', history: [], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'passed' } };
+          const op = { job_ref: jobRef, action: 'restore', state: 'succeeded', state_label: '已完成', terminal: true, code: 'restored', message: '完成', filename: 'bk.db', protection_filename: 'prot.db', database_origin: 'selected_backup', action_origin: '来自所选备份', audit_persisted: true, updated_at: '2026-10-10T08:05:00', history: [], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'passed' }, source_facts: [{ label: '所选备份文件', value: '文件信息未变' }] };
           const rpCtx = vm.createContext({
             console, Object, Array, String, Number, Boolean, RegExp, JSON, Promise, Error, AbortController, URLSearchParams, React: rpHooks.React,
             ReactDOM: { createPortal: x => x }, document: { body: {}, activeElement: null, getElementById: () => null },
@@ -3350,8 +3698,8 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
           // 1. B1 + M1 + M5 + m10 (REAL React 18, REAL useQuery, REAL useSnapshotTicket, REAL useCommand):
           // ProcessFileActions, ProcessCollectionActions, ResourceMaterialActions zero duplicate requests & zero self-abort.
           {
-            const filePreviewCalls = [], bulkPreviewCalls = [], listCalls = [], downloadCalls = [], savedFiles = [];
-            let downloadStaleOnce = true, previewFailSecond = false, previewSeq = 0;
+            const filePreviewCalls = [], bulkPreviewCalls = [], listCalls = [], downloadCalls = [], savedFiles = [], closed = [];
+            let downloadStaleOnce = true, previewFailAfter = Infinity, previewSeq = 0;
             const guardAllow = { allow: false, calls: 0 };
             const sb = createReact18Sandbox({});
             const R = sb.ctx.React;
@@ -3399,7 +3747,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                 filePreview: async (_kind, _mode, body, signal) => {
                   previewSeq++;
                   filePreviewCalls.push({ body, signal });
-                  if (previewFailSecond && previewSeq > 1) throw Object.assign(new Error('重检失败'), { code: 'internal_error' });
+                  if (previewSeq > previewFailAfter) throw Object.assign(new Error('重检失败'), { code: 'internal_error' });
                   return { data: { export_ref: tok('e'), format: 'xlsx', part_count: 2, row_count: 5, expires_at: new Date(Date.now() + 600000).toISOString() }, warnings: [] };
                 },
                 fileDownload: async (_kind, _tpl, _scope, signal) => {
@@ -3462,6 +3810,9 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                 'shared/session/query.js',
                 'shared/session/command-session.js',
                 'shared/ui/file-input.js',
+                'shared/session/write-basis.js',
+                'shared/session/useImportFlow.js',
+                'shared/ui/ImportDialogShell.jsx',
                 'ResourceMaterialContract.js',
                 'ProcessFileActions.jsx',
                 'ProcessCollectionActions.jsx',
@@ -3473,40 +3824,42 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             const { ProcessFileActions } = sb.ctx.__wbRuntime.getModule('ProcessFileActions.jsx');
             const { ProcessCollectionActions } = sb.ctx.__wbRuntime.getModule('ProcessCollectionActions.jsx');
             const { ResourceMaterialActions } = sb.ctx.__wbRuntime.getModule('ResourceMaterialActions.jsx');
+            // 导出与批量删除不经宿主的写后读结算，但窗口照常收宿主的结算对象：直挂组件时交空闲态。
+            const idleSettlement = { loading: false, done: false, error: null, retry() {}, dismiss: () => true };
             const rootEl = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(rootEl);
 
-            // (a) ProcessFileActions export: single preflight request, zero self-abort, 409 download notice mutex
+            // (a) ProcessFileActions export: one click runs export preflight + download; a 409 download retakes the whole export once
+            //     with a refreshed list ticket; only a saved file closes the window with the host notice, a failure keeps it open.
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(ProcessFileActions, {
               kind: 'route', mode: 'export',
               request: { source: 'production', scope: {}, snapshot_ref: tok('1'), page_size: 25, refs: [ref(1)] },
-              onClose() {}, onCommitted() {},
+              settlement: idleSettlement, onClose(notice) { closed.push(notice); }, onCommitted() {},
             })));
+            assert(!sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检'), 'T7.4: export has no separate preflight step');
             const radio = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'radio');
             sb.change(radio, {});
-            const preBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检');
-            sb.click(preBtn);
-            await sb.turns();
-            assert.equal(filePreviewCalls.length, 1, 'B1: ProcessFileActions must issue exactly 1 preflight request');
-            assert.equal(filePreviewCalls[0].signal.aborted, false, 'B1: ProcessFileActions must NOT self-abort its preflight');
-
-            // Trigger 409 snapshot_stale download -> recheck succeeds -> notice shows "已按最新数据重新核对"
-            const dlBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载文件');
-            sb.click(dlBtn);
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出'));
             await sb.turns();
             assert.equal(listCalls.length, 1, '409 download refreshes snapshot once');
             assert.equal(listCalls[0].scope.size, 25, 'OD 04: uses original.page_size without || 20');
             assert.equal(listCalls[0].hasSignal, true, 'refreshSnapshot forwards AbortSignal');
-            assert.equal(filePreviewCalls.length, 2, '409 download triggers single re-preflight');
-            assert(rootEl.textContent.includes('已按最新数据重新核对导出条数'), 'm10: shows rechecked notice after fresh data arrives');
+            assert.equal(filePreviewCalls.length, 2, 'T7.4: 409 download retakes export preflight exactly once');
+            assert.equal(filePreviewCalls[0].body.selection, 'filtered', 'T7.4: the clicked scope is frozen into the export');
+            assert.equal(filePreviewCalls[1].body.snapshot_ref, tok('s'), 'T7.4: retake uses the refreshed list ticket');
+            assert.equal(filePreviewCalls[0].signal.aborted, false, 'B1: ProcessFileActions must NOT self-abort its preflight');
+            const asJson = value => JSON.stringify(value);
+            assert.equal(asJson(savedFiles), asJson(['route.xlsx']), 'T7.4: one click saves the file');
+            assert.equal(asJson(closed), asJson([{ message: '已下载 route.xlsx（共 5 条）', issues: [] }]), 'T7.4: saved export closes with the host notice');
 
-            // Trigger 409 again when recheck FAILS -> error clears stale notice!
-            downloadStaleOnce = true; previewFailSecond = true;
-            const dlBtn2 = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载文件');
-            sb.click(dlBtn2);
+            // A retake that fails keeps the window open with the error and saves nothing.
+            downloadStaleOnce = true; previewFailAfter = previewSeq + 1;
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出'));
             await sb.turns();
-            assert(!rootEl.textContent.includes('已按最新数据重新核对导出条数'), 'm10: failed recheck must clear success notice');
-            assert(rootEl.textContent.includes('重检失败'), 'm10: failed recheck renders query error');
+            assert.equal(filePreviewCalls.length, 4, 'T7.4: the retake after a 409 download runs once more and then stops');
+            assert(rootEl.textContent.includes('重检失败'), 'T7.4: failed retake renders its error in the window');
+            assert.equal(closed.length, 1, 'T7.4: failed export does not close the window');
+            assert.equal(asJson(savedFiles), asJson(['route.xlsx']), 'T7.4: failed export saves nothing');
 
             // (b) ProcessCollectionActions bulk delete: single preflight, zero self-abort
             // 集合命令会话由宿主持有（同 ProcessWorkspace），这里用真实 useCommand 构造后传入。
@@ -3533,7 +3886,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(ResourceMaterialActions, {
               mode: 'bulk',
               request: { source: 'production', snapshot_ref: tok('3'), scope: { size: 20 }, refs: [ref(1)] },
-              onClose() {}, onCommitted() {},
+              settlement: idleSettlement, onClose() {}, onCommitted() {},
             })));
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检'));
             await sb.turns();
@@ -3573,7 +3926,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(ResourceMaterialActions, {
               mode: 'bulk',
               request: { source: 'production', snapshot_ref: tok('4'), scope: { size: 20 }, refs: [ref(1)] },
-              onClose() {}, onCommitted() {},
+              settlement: idleSettlement, onClose() {}, onCommitted() {},
             })));
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检'));
             await sb.turns();
@@ -3591,7 +3944,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             sb.ctx.ReactDOM.flushSync(() => root18.unmount());
           }
 
-          // 2. m10 + m11: ReportAPI.download never calls saveBlob when signal aborted; ReportCatalog old->undefined->new reloads once!
+          // 2. m10 + m11: ReportAPI.download never calls saveBlob when signal aborted; ReportCatalog keeps the parent's settled ticket while parentBusy, reloads once on a new ticket.
           {
             let saveBlobCalls = 0, resolveDownload = null;
             const sb = createReact18Sandbox({
@@ -3612,13 +3965,18 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             await assert.rejects(p, err => err.name === 'AbortError');
             assert.equal(saveBlobCalls, 0, 'm10: aborted ReportAPI.download must NEVER call saveBlob');
 
-            // m11: ReportCatalog snapshot old -> undefined -> new triggers only 1 reload (2 total catalog reads: initial + new)
+            // m11: ReportCatalog 父票交接。父报表读取期间沿用上一次落定的票并传 parentBusy：本表不重发读取，
+            // 照画已读回的那页，排序、翻页、导出锁住；父报表读回新票的首帧回到第 1 页，普通报表不带子表旧票重读。
             const catalogReads = [];
+            let tableProps = null, pageProps = null;
             const sb2 = createReact18Sandbox({});
             const R2 = sb2.ctx.React;
             sb2.ctx.__wbStubs = {
-              'ReportControls.jsx': { Button: simpleControlsStub(R2).Button, ErrorBox: () => null, Page: () => null },
-              'ReportTable.jsx': { Table: () => null },
+              'ReportControls.jsx': {
+                Button: simpleControlsStub(R2).Button, ErrorBox: () => null,
+                Page: props => { pageProps = props; return null; },
+              },
+              'ReportTable.jsx': { Table: props => { tableProps = props; return null; } },
               'WorkbenchTerms.js': { download_started: String },
               'ReportAPI.js': {
                 scope: s => s,
@@ -3626,7 +3984,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                   catalogReads.push({ kind, input });
                   return {
                     meta: { snapshot_ref: tok('c') },
-                    data: { columns: [], data_gaps: [], scope: {}, page: { number: 1, size: 10, total: 1, sort: [{ field: 'batch_label', direction: 'asc' }] } },
+                    data: { columns: [{ key: 'batch_label', label: '批次' }], data_gaps: [], scope: {}, page: { number: input.page, size: 10, pages: 3, total: 25, sort: [{ field: 'batch_label', direction: 'asc' }] } },
                   };
                 },
                 download: async () => ({ filename: 'x.xlsx' }),
@@ -3638,17 +3996,41 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             const rootEl2 = sb2.document.body.appendChild(sb2.document.createElement('div'));
             const root18_2 = sb2.ctx.ReactDOM.createRoot(rootEl2);
             const scope = { source: 'production', plan_ref: ref(1) };
-            sb2.ctx.ReactDOM.flushSync(() => root18_2.render(R2.createElement(Catalog, { scope, snapshot: 'snap-1' })));
+            const renderCatalog = props => sb2.ctx.ReactDOM.flushSync(() => root18_2.render(R2.createElement(Catalog, { scope, ...props })));
+            const sortColumn = () => sb2.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '报表排序列');
+            const sortDirection = () => sb2.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '报表排序方向');
+            const exportButton = () => sb2.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出 XLSX');
+            renderCatalog({ snapshot: 'snap-1', parentBusy: false });
             await sb2.turns();
             assert.equal(catalogReads.length, 1, 'initial catalog read');
-            // Parent refresh clears snapshot to undefined -> MUST NOT trigger reload!
-            sb2.ctx.ReactDOM.flushSync(() => root18_2.render(R2.createElement(Catalog, { scope, snapshot: undefined })));
+            assert.equal(catalogReads[0].input.snapshot_ref, undefined, 'm11: first read of an ordinary report carries no sub-table ticket');
+            // 同票翻到第 2 页：普通报表钉住当前结果的子表票。
+            sb2.ctx.ReactDOM.flushSync(() => pageProps.onChange({ page: 2 }));
             await sb2.turns();
-            assert.equal(catalogReads.length, 1, 'm11: transient undefined snapshot must NOT trigger extra GET');
-            // Parent refresh resolves to snap-2 -> triggers exactly 1 reload!
-            sb2.ctx.ReactDOM.flushSync(() => root18_2.render(R2.createElement(Catalog, { scope, snapshot: 'snap-2' })));
+            assert.equal(catalogReads.length, 2, 'm11: same-ticket page turn reads once');
+            assert.equal(catalogReads[1].input.page, 2);
+            assert.equal(catalogReads[1].input.snapshot_ref, tok('c'), 'm11: same-ticket page turn pins the sub-table ticket of the current result');
+            assert.equal(tableProps.busy, false);
+            assert.equal(exportButton().disabled, false);
+            // 父报表读取中：沿用上一次落定的票 snap-1 并传 parentBusy。
+            renderCatalog({ snapshot: 'snap-1', parentBusy: true });
             await sb2.turns();
-            assert.equal(catalogReads.length, 2, 'm11: new non-empty snapshot triggers exactly 1 reload');
+            assert.equal(catalogReads.length, 2, 'm11: parent read in flight on the same ticket must NOT trigger extra GET');
+            assert.equal(tableProps.data.page.number, 2, 'm11: catalog keeps painting the page already read back while the parent reads');
+            assert.equal(tableProps.busy, true, 'm11: table is marked busy while the parent reads');
+            assert.equal(pageProps.busy, true, 'm11: paging is locked while the parent reads');
+            assert.equal(sortColumn().disabled, true, 'm11: sort column is locked while the parent reads');
+            assert.equal(sortDirection().disabled, true, 'm11: sort direction is locked while the parent reads');
+            assert.equal(exportButton().disabled, true, 'm11: export is locked while the parent reads');
+            // 父报表读回新票 snap-2：首帧回到第 1 页，普通报表不带子表旧票，只重读 1 次。
+            renderCatalog({ snapshot: 'snap-2', parentBusy: false });
+            await sb2.turns();
+            assert.equal(catalogReads.length, 3, 'm11: new parent ticket triggers exactly 1 reload');
+            assert.equal(catalogReads[2].input.page, 1, 'm11: new parent ticket returns the catalog to page 1');
+            assert.equal(catalogReads[2].input.snapshot_ref, undefined, 'm11: ordinary report drops the old sub-table ticket on a new parent ticket');
+            assert.equal(tableProps.data.page.number, 1);
+            assert.equal(tableProps.busy, false);
+            assert.equal(exportButton().disabled, false, 'm11: export unlocks once the new parent ticket is read');
             sb2.ctx.ReactDOM.flushSync(() => root18_2.unmount());
           }
 
@@ -3672,8 +4054,9 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                 }),
                 accept: () => new Promise(r => { resolveAccept = r; }),
               },
+              'PreflightControls.jsx': { Reasons: () => null },
               'RunJobControls.jsx': {
-                Button: simpleControlsStub(R).Button, Scope: () => null, Reasons: () => null,
+                Button: simpleControlsStub(R).Button, Scope: () => null,
                 Confirmation: ({ onConfirm }) => R.createElement('button', { 'data-confirm-run': 'true', onClick: onConfirm }, '确认排产'),
               },
             };
@@ -3685,13 +4068,17 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             const root18 = sb.ctx.ReactDOM.createRoot(rootEl);
             const preflight = {
               input_ref: tok('1'), normalized_input: { batch_refs: [ref(1)] },
+              selected_batch_refs: [ref(1)], chassis_batch_refs: [], effective_batch_refs: [ref(1)],
               effective_config: {}, included_batches: [], excluded_batches: [],
-              counts: { selected_tasks: 1 }, run_options: { time_budget_seconds: 10 },
+              counts: { selected_tasks: 1 }, run_options: { time_budget_seconds: 10 }, blockers: [],
             };
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(RunJobPanel, {
               preflight, preflightOwner: null, onRecheck: async () => ({ data: preflight, commit: () => true }),
               onNavigate: () => { navSawDirty.push(Guards.hasDirty()); },
             })));
+            await sb.turns();
+            assert.equal(sb.document.find(n => n.attributes && n.attributes['data-confirm-run'] === 'true'), undefined, 'Mount does not auto-open Confirmation');
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
             await sb.turns();
             sb.click(sb.document.find(n => n.attributes && n.attributes['data-confirm-run'] === 'true'));
             await sb.turns(2);
@@ -3791,13 +4178,14 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             }
 
             // (c) CalibrationAdoptionState m09:
-            // - confirmed receipt survives parent detail -> null -> new revision refresh and Dialog renders only receipt (no parent row leak)
-            // - same template_operation_ref detail -> null -> new binding preserves draft while clearing preview/consent
-            // - different template_operation_ref resets draft; stale preserves draft; close clears draft; openDialog resets and opens
+            // - 采用确收后按回执重读失败时窗口保留回执；宿主详情 null -> 新版本也不冲掉回执，窗里只显示回执（不漏出新行）
+            // - 回执窗的「刷新保存结果」只重读：落到页面就关窗并在操作区留下成功提示
+            // - same template_operation_ref detail -> null -> new binding preserves draft while clearing preview
+            // - different template_operation_ref resets draft; stale preserves draft; close clears draft; openDialog resets, opens and previews
             const sbCal = createReact18Sandbox({});
             const Rc = sbCal.ctx.React;
             let calAdoptErr = null, calKeySeq = 0;
-            const seenAdoptKeys = [];
+            const seenAdoptKeys = [], seenAdoptValues = [];
             sbCal.ctx.__wbStubs = {
               'shared/network/transport.js': { requestKey: p => p + '-' + String(++calKeySeq).padStart(48, '0') },
               'resource-contract.js': { fieldErrors: () => [], stale: () => false },
@@ -3808,10 +4196,10 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
               'WorkbenchTerms.js': { outcomes: { done: (a, m) => a + m, stale: '数据已过期' } },
               'CalibrationAdoptionAPI.js': {
                 binding: s => ({ ref: s.template_operation_ref, old: s.old_unit_hours, rev: s.template_revision }),
-                input: d => d,
-                preview: async s => ({ suggestion: s, input: { reason: 'R', declared_operator: 'Op' }, samples: [], generated_at: '2026-10-10T08:00:00', validation: { can_adopt: true, issues: [] }, write_context: { write_token: tok('w') } }),
-                adopt: async (_prev, _tok, reqKey) => {
+                preview: async s => ({ suggestion: s, samples: [], generated_at: '2026-10-10T08:00:00', validation: { can_adopt: true, issues: [] }, write_context: { write_token: tok('w') } }),
+                adopt: async (_prev, _tok, values, reqKey) => {
                   seenAdoptKeys.push(reqKey);
+                  seenAdoptValues.push(values);
                   if (calAdoptErr) throw calAdoptErr;
                   return {
                     ok: true, result: 'committed', receipt_ref: tok('a'),
@@ -3829,7 +4217,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             for (const out of cCal.outputs) vm.runInContext(out.code, sbCal.ctx, { filename: out.path });
             const { useSession } = sbCal.ctx.__wbRuntime.getModule('CalibrationAdoptionState.js');
             const { Dialog: CalDialog } = sbCal.ctx.__wbRuntime.getModule('CalibrationAdoptionControls.jsx');
-            let calSession = null, stageRefreshImpl = async () => ({ commit: () => true });
+            let calSession = null, stageRefreshImpl = async () => ({ inScope: true, commit: () => true });
             function CalProbe(props) {
               calSession = useSession(props);
               return calSession.open ? Rc.createElement(CalDialog, { session: calSession, detail: props.detail, loading: props.loading, stale: props.stale }) : null;
@@ -3839,23 +4227,23 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             const detail1v1 = { suggestion: { template_operation_ref: ref(1), part_no: 'P1', sequence: 10, operation_label: '车削', old_unit_hours: 3, suggested_unit_hours: 6, template_revision: 1, template_snapshot: 'snap-v1', sample_count: 5, excluded_count: 0 }, samples: [] };
             const detail1v2 = { suggestion: { template_operation_ref: ref(1), part_no: 'P1', sequence: 10, operation_label: '车削', old_unit_hours: 6, suggested_unit_hours: 6, template_revision: 2, template_snapshot: 'snap-v2', sample_count: 5, excluded_count: 0 }, samples: [] };
             const detail2 = { suggestion: { template_operation_ref: ref(2), part_no: 'P2', sequence: 20, operation_label: '铣削', old_unit_hours: 4, suggested_unit_hours: 5, template_revision: 1, template_snapshot: 'snap-2', sample_count: 3, excluded_count: 0 }, samples: [] };
-            let committedTriggered = 0;
             const onStageRefresh = signal => stageRefreshImpl(signal);
-            const onCommitted = () => {
-              committedTriggered++;
-              // Simulate parent reload: detail -> null (loading/stale, selected preserved) -> detail1v2 (new revision & old_unit_hours)
-              sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: null, loading: true, stale: true, onStageRefresh, onCommitted })));
-              sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: detail1v2, loading: false, stale: false, onStageRefresh, onCommitted })));
-            };
-            sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: detail1v1, loading: false, stale: false, onStageRefresh, onCommitted })));
+            const mount = (props) => sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { onStageRefresh, ...props })));
+            mount({ selected: ref(1), detail: detail1v1, loading: false, stale: false });
             sbCal.ctx.ReactDOM.flushSync(() => calSession.openDialog());
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.change({ reason: 'R', declared_operator: 'Op' }));
-            await calSession.inspect();
             await sbCal.turns();
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.setConsent(true));
+            assert(calSession.preview, 'm09: 开窗即自动预检，不等原因与经办人');
+            sbCal.ctx.ReactDOM.flushSync(() => calSession.change({ reason: 'R', declared_operator: 'Op' }));
+            assert(calSession.preview, 'm09: 改填写不撤这份预检');
+            stageRefreshImpl = async () => { throw Object.assign(new Error('采用后重读500失败'), { status: 500 }); };
             await calSession.submit();
             await sbCal.turns();
-            assert.equal(committedTriggered, 1, 'm09: submit fires onCommitted once');
+            assert.deepEqual(seenAdoptValues.map(v => ({ ...v })), [{ reason: 'R', declared_operator: 'Op' }], 'm09: 原因与经办人随确认送出');
+            assert(calSession.result !== null && calSession.open, 'm09: 按回执重读失败时窗口保留已确认的回执');
+            // 宿主别的读取把详情换成 null -> 新版本，回执不被冲掉
+            mount({ selected: ref(1), detail: null, loading: true, stale: true });
+            mount({ selected: ref(1), detail: detail1v2, loading: false, stale: false });
+            await sbCal.turns();
             assert(calSession.result !== null, 'm09: parent detail -> null -> new revision refresh MUST NOT wipe confirmed result');
             assert.equal(calSession.result.data.old_unit_hours, 3, 'm09: confirmed result retains receipt old_unit_hours');
             const dialogText = calEl.textContent;
@@ -3864,24 +4252,31 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             assert(!dialogText.includes('snap-v2'), 'm09: receipt dialog must not leak refreshed parent row.template_snapshot');
             assert(!dialogText.includes('采用后更新模板当前定额'), 'm09: receipt dialog must render only Receipt without pre-adoption scope text');
             assert(dialogText.includes(ref(1)), 'm09: receipt dialog shows template_operation_ref from receipt');
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.finish());
+            assert(dialogText.includes('采用后重读500失败'), 'm09: 重读失败如实显示');
+            assert(sbCal.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新保存结果'), 'm09: 回执窗给出「刷新保存结果」');
+            stageRefreshImpl = async () => ({ inScope: true, commit: () => true });
+            sbCal.ctx.ReactDOM.flushSync(() => calSession.settlement.retry());
             await sbCal.turns();
-            assert.equal(calSession.result, null, 'm09: finish() clears receipt');
+            assert.equal(seenAdoptKeys.length, 1, 'm09: 回执窗的刷新只重读，不再次采用');
+            assert.equal(calSession.open, false, 'm09: 重读落到页面就关窗');
+            assert.equal(calSession.result, null, 'm09: 关窗清掉窗内回执');
+            assert.equal(calSession.notice.receipt.receipt_ref, tok('a'), 'm09: 操作区留下这次回执的成功提示');
+            sbCal.ctx.ReactDOM.flushSync(() => calSession.dismissNotice());
+            assert.equal(calSession.notice, null, 'm09: 成功提示可关闭');
 
             // Reset to detail1v1 and verify same-template refresh preserves draft while different template clears draft
-            sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: detail1v1, loading: false, stale: false, onStageRefresh, onCommitted() {} })));
+            mount({ selected: ref(1), detail: detail1v1, loading: false, stale: false });
             sbCal.ctx.ReactDOM.flushSync(() => calSession.openDialog());
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.change({ reason: '草稿1', declared_operator: '王工' }));
-            await calSession.inspect();
             await sbCal.turns();
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.setConsent(true));
+            sbCal.ctx.ReactDOM.flushSync(() => calSession.change({ reason: '草稿1', declared_operator: '王工' }));
             // M3: step-2 500 during refresh() leaves parent detail & valid preview untouched so 确认采用 stays enabled, and displays 500 error!
             stageRefreshImpl = async () => { throw Object.assign(new Error('详情刷新500失败'), { status: 500 }); };
             await calSession.refresh();
             await sbCal.turns();
             assert(calEl.textContent.includes('详情刷新500失败'), 'M3: step-2 500 error is visible');
-            assert.equal(sbCal.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认采用').disabled, false, 'M3: valid preview + consent stays confirmable after step-2 500');
-            // M3 + M1: unconfirmed submit timeout -> subsequent refresh 500 is NOT masked by old timeout; step-1 404 keeps active; step-2 templateNotFound 404 marks inactive while preserving unconfirmed requestKey for replay!
+            assert.equal(sbCal.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认采用').disabled, false, 'M3: valid preview stays confirmable after step-2 500');
+            // M3 + M1: unconfirmed submit timeout -> subsequent refresh 500 is NOT masked by old timeout; a list 404 keeps active;
+            // the template having left the filter (inScope=false) marks inactive without landing the host page and keeps the unconfirmed requestKey for replay.
             calAdoptErr = Object.assign(new Error('旧采用提交超时'), { confirmedUncommitted: false });
             seenAdoptKeys.length = 0;
             await calSession.submit();
@@ -3896,40 +4291,44 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             stageRefreshImpl = async () => { throw Object.assign(new Error('筛选零件不存在'), { status: 404, code: 'entity_not_found' }); };
             await calSession.refresh();
             await sbCal.turns();
-            assert.equal(calSession.inactive, false, 'M3: step-1 list 404 does NOT mark template out_of_scope');
-            stageRefreshImpl = async () => { throw Object.assign(new Error('所选模板已退出范围'), { status: 404, code: 'entity_not_found', templateNotFound: true }); };
+            assert.equal(calSession.inactive, false, 'M3: a list 404 does NOT mark template out_of_scope');
+            let outOfScopeLandings = 0;
+            stageRefreshImpl = async () => ({ inScope: false, commit: () => { outOfScopeLandings++; return true; } });
             await calSession.refresh();
             await sbCal.turns();
-            assert.equal(calSession.inactive, true, 'M3: step-2 detail 404 marks template out_of_scope');
-            assert.equal(calSession.unconfirmed, true, 'M1: step-2 detail 404 preserves unconfirmed intent');
+            assert.equal(calSession.inactive, true, 'M3: the template having left the filter marks it out_of_scope');
+            assert.equal(calSession.unconfirmed, true, 'M1: leaving the filter before a receipt preserves the unconfirmed intent');
+            assert.equal(outOfScopeLandings, 0, '还没有确收的回执：离开筛选不落页面、不退选');
+            assert(calEl.textContent.includes('当前所选工序模板不在筛选范围或已停用') && !calEl.textContent.includes('最新重检500错误'), '离开筛选只停用编辑并说明，不当错误报');
             calAdoptErr = null;
             await calSession.replay();
             await sbCal.turns();
-            assert.equal(seenAdoptKeys.at(-1), frozenAdoptKey, 'M1: replay after 404 sends the exact frozen requestKey');
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.finish());
-            await sbCal.turns();
+            assert.equal(seenAdoptKeys.at(-1), frozenAdoptKey, 'M1: replay after leaving the filter sends the exact frozen requestKey');
+            assert.equal(outOfScopeLandings, 1, '确收后按回执重读：离开筛选的新列表落到页面（宿主退选）');
+            assert.equal(calSession.open, false, '确收后按回执重读：模板离开筛选也算刷新完成，关窗');
+            assert.equal(calSession.notice.receipt.receipt_ref, tok('a'), '离开筛选时同样留下成功提示');
+            assert.equal(calSession.notice.leftScope, true, '成功提示说明模板已离开当前筛选');
             // Re-open on refreshed detail1v1 to verify stale/same-template/different-template transitions
             const refreshedDetail1v1 = { ...detail1v1 };
-            sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: refreshedDetail1v1, loading: false, stale: false, onStageRefresh, onCommitted() {} })));
+            mount({ selected: ref(1), detail: refreshedDetail1v1, loading: false, stale: false });
             sbCal.ctx.ReactDOM.flushSync(() => calSession.openDialog());
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.change({ reason: '草稿1', declared_operator: '王工' }));
-            await calSession.inspect();
             await sbCal.turns();
-            sbCal.ctx.ReactDOM.flushSync(() => calSession.setConsent(true));
+            assert.equal(calSession.notice, null, 'm09: 再次开窗收起上次的成功提示');
+            assert(calSession.preview, 'm09: 重新读到详情后开窗照常自动预检');
+            sbCal.ctx.ReactDOM.flushSync(() => calSession.change({ reason: '草稿1', declared_operator: '王工' }));
             // Only stale changes -> draft MUST be preserved!
-            sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: refreshedDetail1v1, loading: false, stale: true, onStageRefresh, onCommitted() {} })));
+            mount({ selected: ref(1), detail: refreshedDetail1v1, loading: false, stale: true });
             await sbCal.turns();
             assert.equal(calSession.draft.reason, '草稿1', 'm09: stale=true preserves draft');
-            // Same template_operation_ref goes detail -> null -> new binding -> preserves draft, clears preview/consent!
-            sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: null, loading: true, stale: true, onStageRefresh, onCommitted() {} })));
+            // Same template_operation_ref goes detail -> null -> new binding -> preserves draft, clears preview!
+            mount({ selected: ref(1), detail: null, loading: true, stale: true });
             await sbCal.turns();
-            sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(1), detail: detail1v2, loading: false, stale: false, onStageRefresh, onCommitted() {} })));
+            mount({ selected: ref(1), detail: detail1v2, loading: false, stale: false });
             await sbCal.turns();
             assert.equal(calSession.draft.reason, '草稿1', 'm09: same template detail -> null -> new binding preserves draft');
             assert.equal(calSession.preview, null, 'm09: same template new binding clears stale preview');
-            assert.equal(calSession.consent, false, 'm09: same template new binding clears consent');
             // Different template_operation_ref -> draft MUST be reset!
-            sbCal.ctx.ReactDOM.flushSync(() => calRoot.render(Rc.createElement(CalProbe, { selected: ref(2), detail: detail2, loading: false, stale: false, onStageRefresh, onCommitted() {} })));
+            mount({ selected: ref(2), detail: detail2, loading: false, stale: false });
             await sbCal.turns();
             assert.equal(calSession.draft.reason, '', 'm09: switching template_operation_ref resets draft');
             sbCal.ctx.ReactDOM.flushSync(() => calSession.change({ reason: '草稿2', declared_operator: '李工' }));
@@ -3938,12 +4337,13 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             assert.equal(calSession.draft.reason, '', 'm09: close() clears draft');
             sbCal.ctx.ReactDOM.flushSync(() => calRoot.unmount());
 
-            // CalibrationWorkspace + CalibrationAdoptionAction: single-template 404 detailError does NOT pollute global stale, while list/download snapshot_stale does
+            // CalibrationWorkspace + CalibrationAdoptionAction: a failed single-template detail read (500) does NOT pollute global stale, while list/download snapshot_stale does
             {
               const sbCW = createReact18Sandbox({});
               const Rcw = sbCW.ctx.React;
               const tplRef = ref(44);
-              let detailShould404 = true, listFailOnce = false;
+              let listFailOnce = false;
+              const checkRefs = [];
               let capturedActionProps = null;
               // 列表行按后端 build_suggestion 的真实字段返回：suggestion_ref 是行身份，选中与详情读取都用它。
               const calItem = {
@@ -3963,7 +4363,8 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                   sorts: { part_no: '图号' },
                   initial: () => ({ part_ref: null, status: 'all', sort: 'part_no', direction: 'asc', page: 1, size: 20, column_filters: {} }),
                   input: v => v,
-                  readView: async () => {
+                  readView: async (_value, _signal, checkRef) => {
+                    checkRefs.push(checkRef);
                     if (listFailOnce) { listFailOnce = false; throw Object.assign(new Error('校准列表读取失败'), { status: 500, code: 'internal_error' }); }
                     return {
                       meta: { snapshot_ref: tok('c'), as_of: '2026-10-10T08:00:00' },
@@ -3972,22 +4373,23 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                         summary: { total: 1, over_20_percent: 0, suggested: 1, insufficient_data: 0 },
                         source_constraints: [],
                         page: { number: 1, size: 20, pages: 1, total: 1 },
+                        ...(checkRef === null ? {} : { checked_suggestion: { suggestion_ref: checkRef, in_scope: checkRef === tplRef } }),
                       },
                     };
                   },
-                  detail: async () => {
-                    if (detailShould404) throw Object.assign(new Error('所选模板不在当前筛选'), { status: 404, code: 'entity_not_found' });
-                    return { data: { suggestion: calItem, samples: [] } };
-                  },
+                  detail: async () => { throw Object.assign(new Error('完工记录来源读取失败'), { status: 500, code: 'storage_failure' }); },
                   exportReason: () => '',
                   download: async () => { throw Object.assign(new Error('快照已更新'), { status: 409, code: 'snapshot_stale' }); },
                 },
                 'ResourceTableHeader.jsx': () => null,
                 'CalibrationDetail.jsx': () => null,
                 'CalibrationAdoptionControls.jsx': { Button: simpleControlsStub(Rcw).Button, Dialog: () => null },
-                'CalibrationAdoptionState.js': {
-                  useSession: props => { capturedActionProps = props; return { open: false, openDialog() {} }; },
-                },
+                // 采用会话用真实 CalibrationAdoptionState（工具栏按钮的开窗资格由它给出），只替换它的网络与离开守卫。
+                'CalibrationAdoptionAPI.js': { binding: s => ({ ref: s.template_operation_ref }) },
+                'RunAdoptionAPI.js': { input: v => v, invalidatesAdoptionPreview: () => false },
+                'resource-contract.js': { fieldErrors: () => [], stale: () => false },
+                'shared/network/transport.js': { requestKey: p => p + '-' + 'b'.repeat(48) },
+                'WorkbenchGuards.js': { useDirtyGuard: () => 'cal-b4-guard', confirmLeave: async () => true },
                 'ProcessDetail.jsx': { ProcessDetailView: () => null },
                 'ResourceControls.jsx': calControls,
                 'WorkbenchCaption.jsx': { useCaption() {} },
@@ -3995,8 +4397,12 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                 'WorkbenchFormat.js': { dateTime: String, number: String, hours: String, percent: String },
                 'WorkbenchTerms.js': { data_as_of: String, outcomes: { stale: '校准数据已更新' }, operation_sources: { internal: '自制', external: '外协' } },
               };
-              const cCW = compile({ sources: ['shared/session/subject-lifecycle.js', 'CalibrationControls.jsx', 'CalibrationAdoptionAction.jsx', 'CalibrationWorkspace.jsx'].map(readSrc), check_combined: false });
+              sbCW.ctx.localStorage = { getItem: () => null, setItem() {} };
+              const cCW = compile({ sources: ['shared/session/subject-lifecycle.js', 'CalibrationAdoptionState.js', 'CalibrationControls.jsx', 'CalibrationAdoptionAction.jsx', 'CalibrationWorkspace.jsx'].map(readSrc), check_combined: false });
               for (const out of cCW.outputs) vm.runInContext(out.code, sbCW.ctx, { filename: out.path });
+              // 记下宿主交给采用操作的参数，会话本身照常运行。
+              const realUseSession = sbCW.ctx.__wbRuntime.getModule('CalibrationAdoptionState.js').useSession;
+              sbCW.ctx.__wbRuntime.setStub('CalibrationAdoptionState.js', { useSession: props => { capturedActionProps = props; return realUseSession(props); } });
               const { CalibrationWorkspace } = sbCW.ctx.__wbRuntime.getModule('CalibrationWorkspace.jsx');
               const cwEl = sbCW.document.body.appendChild(sbCW.document.createElement('div'));
               const cwRoot = sbCW.ctx.ReactDOM.createRoot(cwEl);
@@ -4005,12 +4411,15 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
               sbCW.click(sbCW.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '查看 P-44 10 车削'));
               await sbCW.turns(4);
               const cwSec = sbCW.document.find(n => n.tagName === 'SECTION');
-              assert.equal(cwSec.attributes['data-stale'], 'false', 'B4: single-template detail 404 MUST NOT set global CalibrationWorkspace stale');
-              assert.equal(sbCW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出全部筛选').disabled, false, 'B4: global export stays enabled on single-detail 404');
+              assert.equal(cwSec.attributes['data-stale'], 'false', 'B4: a failed single-template detail read MUST NOT set global CalibrationWorkspace stale');
+              assert.equal(sbCW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出全部筛选').disabled, false, 'B4: global export stays enabled on a failed single detail read');
               assert.equal(capturedActionProps.selected, tplRef);
               assert.equal(capturedActionProps.stale, false);
-              assert.equal(capturedActionProps.detailError && capturedActionProps.detailError.code, 'entity_not_found');
-              assert.equal(sbCW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检采用').disabled, true, 'B4: missing detail disables 预检采用');
+              assert.equal(capturedActionProps.detail, null, 'B4: the failed detail read hands the adoption action no detail');
+              assert.equal('detailError' in capturedActionProps, false, 'B4: the host no longer hands its detail error to the adoption action');
+              const adoptButton = sbCW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检采用');
+              assert.equal(adoptButton.disabled, true, 'B4: missing detail disables 预检采用');
+              assert.equal(adoptButton.attributes['data-reason'], '请先读取有效的所选模板和完工记录。', 'B4: 会话给出没有详情时的开窗原因');
               sbCW.click(sbCW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出全部筛选'));
               await sbCW.turns(3);
               assert.equal(cwSec.attributes['data-stale'], 'true', 'B4: 409 snapshot_stale sets global stale');
@@ -4023,6 +4432,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
               assert.equal(sbCW.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '查看 P-44 10 车削'), undefined, 'm06: failed list read shows no stale rows');
               assert(!cwEl.textContent.includes('当前筛选没有记录'), 'm06: failed list read must NOT render the successful empty-filter state');
               assert(sbCW.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新'), 'm06: failed list read keeps the reload entry');
+              assert.deepEqual(checkRefs, [null, tplRef], '首屏没有所选不核对；刷新带上所选模板请后端核对去留');
               sbCW.ctx.ReactDOM.flushSync(() => cwRoot.unmount());
             }
           }
@@ -4124,12 +4534,14 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
               const dEl = sbD.document.body.appendChild(sbD.document.createElement('div'));
               const dRoot = sbD.ctx.ReactDOM.createRoot(dEl);
               const { useWriteBasis } = sbD.ctx.__wbRuntime.getModule('shared/session/write-basis.js');
-              const dashItem = { item_ref: ref(1), subject: '风险', handling: { status: 'new' }, allowed_transitions: ['new', 'following'], risk: {}, write_context: { write_token: tok('w'), capabilities: { transition: true } } };
+              const dashItem = { item_ref: ref(1), subject: '风险', handling: { status: 'new' }, allowed_transitions: ['new', 'following'],
+                transition_rules: { reopen: null, transitions: { new: { backward: false, required_fields: [] }, following: { backward: false, required_fields: ['owner', 'deadline', 'action'] } } },
+                risk: {}, write_context: { write_token: tok('w'), capabilities: { transition: true } } };
               const dashRead = { data: { item: dashItem } };
               let dashCmd = null;
               function DashWrap() {
                 dashCmd = useDashCmd();
-                return Rd.createElement(DashboardHandling, { basis: useWriteBasis(dashCmd.ledger, dashRead), command: dashCmd, onClose() {}, onFinish() {} });
+                return Rd.createElement(DashboardHandling, { basis: useWriteBasis(dashCmd.ledger, dashRead), command: dashCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
               }
               sbD.ctx.ReactDOM.flushSync(() => dRoot.render(Rd.createElement(DashWrap)));
               await dashCmd.submit(dashItem, 'transition', { target_status: 'new', remark: 'x' });
@@ -4221,10 +4633,10 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
               const Rday = sbDay.ctx.React;
               sbDay.ctx.__wbStubs = {
                 'resource-contract.js': { blocked: () => '' },
-                'CalendarContract.js': { path: '/api/workbench/v1/calendar', draft: d => ({ ...d.fields }), input: v => v },
+                'CalendarContract.js': { path: '/api/workbench/v1/calendar', draft: d => ({ ...d.fields }), storedRest: () => false, input: v => v },
                 'resource-api.js': { forNamespace: () => ({ query: async () => ({}) }) },
                 'ResourceControls.jsx': { ...simpleControlsStub(Rday), focusFirstInvalid() {} },
-                'CalendarFields.jsx': { Fields: () => null, Policy: () => null, RefreshResult: () => null, fieldPaths: [] },
+                'CalendarFields.jsx': { Fields: () => null, Policy: () => null, fieldPaths: () => [] },
                 'ResourceForms.jsx': { Feedback: () => null },
                 'WorkbenchTerms.js': { outcomes: { stale: '数据已过期' }, personal_calendar: '个人日历', refresh_latest: '刷新最新资料', accept_latest: '接受最新资料' },
               };
@@ -4241,15 +4653,16 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
               const dayMonth = { data: { days: [dayObj] } };
               const DayHost = props => Rday.createElement(CalendarDayDialog, { ...props, basis: useWriteBasis(props.command.ledger, dayMonth) });
               sbDay.ctx.ReactDOM.flushSync(() => dayRoot.render(Rday.createElement(DayHost, {
-                day: dayObj, command: idleDayCmd, onClose() {}, refreshState: {}, onRefresh() {},
+                day: dayObj, command: idleDayCmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
               })));
               assert.equal(DayGuards.hasDirty(), false, 'm05: clean CalendarDayDialog is not dirty');
               sbDay.click(sbDay.document.find(n => n.tagName === 'BUTTON' && n.textContent === '清除单独设置'));
               await sbDay.turns();
-              assert.equal(DayGuards.hasDirty(), true, 'm05: clearing mode activates CalendarDayDialog dirty guard');
+              // 清除确认只是确认步骤，不是用户草稿（R13）：进出清除确认都不触发离开提醒。
+              assert.equal(DayGuards.hasDirty(), false, 'm05: clearing confirmation alone is not a draft');
               sbDay.click(sbDay.document.find(n => n.tagName === 'BUTTON' && n.textContent === '返回编辑'));
               await sbDay.turns();
-              assert.equal(DayGuards.hasDirty(), false, 'm05: returning from clearing mode releases dirty guard');
+              assert.equal(DayGuards.hasDirty(), false, 'm05: returning from clearing mode stays clean');
               sbDay.ctx.ReactDOM.flushSync(() => dayRoot.unmount());
             }
           }
@@ -4328,6 +4741,8 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             removeEventListener(t, fn) { if (this._l && this._l.has(t)) this._l.get(t).delete(fn); }
             focus() { doc.activeElement = this; }
             scrollIntoView() {}
+            // 本沙盒不测两栏堆叠：详情并排预算 Hook 找不到布局容器就不观察。
+            closest() { return null; }
             getBoundingClientRect() { return { top: 0, left: 0, width: 1000, height: 480, right: 1000, bottom: 480 }; }
             dispatchEvent(ev) {
               ev.target = ev.target || this;
@@ -4369,7 +4784,9 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
           const ctx = vm.createContext({
             console, Object, Array, String, Number, Boolean, Date, JSON, Promise, Set, Map, Math, RegExp, Error, TypeError,
             DOMException, AbortController, URLSearchParams, setTimeout, clearTimeout, setImmediate, queueMicrotask,
+            crypto: require('node:crypto').webcrypto,
             MessageChannel, performance, HTMLIFrameElement: class {},
+            ResizeObserver: class { observe() {} disconnect() {} },
             addEventListener() {}, removeEventListener() {},
             requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
             document: doc, navigator: { userAgent: 'node-test' }, location: { origin: 'http://localhost', href: 'http://localhost/' },
@@ -4505,7 +4922,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               'resource-api.js': { forNamespace: () => ({ preview: async () => ({}), download: async () => ({}) }) },
               'shared/network/transport.js': { saveBlob() {} },
             };
-            const compiled = compile({ sources: ['shared/ui/file-input.js', 'shared/session/preview-session.js', 'FieldControls.jsx', 'FieldFiles.jsx'].map(readSrc), check_combined: false });
+            const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'FieldControls.jsx', 'FieldFiles.jsx'].map(readSrc), check_combined: false });
             for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
             const { Feedback } = sb.ctx.__wbRuntime.getModule('FieldControls.jsx');
             const { FieldFiles } = sb.ctx.__wbRuntime.getModule('FieldFiles.jsx');
@@ -4525,7 +4942,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             assert.equal(replayed, 1, 'RC-A3: clicking Feedback replay invokes command.replay()');
 
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(FieldFiles, {
-              mode: 'import', command: unconfirmedCmd, onClose() {}, onCommitted() {},
+              command: unconfirmedCmd, reload: async () => {}, onImported() {}, onClose() {},
             })));
             assert(!el.textContent.includes('尚未写入报工'), 'RC-A1: FieldFiles does not say 尚未写入报工 when unconfirmed');
             sb.ctx.ReactDOM.flushSync(() => root18.unmount());
@@ -4646,8 +5063,8 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               ],
               materials: {
                 requirements: [
-                  { row_key: 'rk-1', material_ref: mat1, business_code: 'M-1', label: '钢材A', unit: 'kg', required_quantity: 10, available_quantity: 5, operation_ref: op1, stage_operation_label: null, arrivals: [{ arrival_date: '2026-10-10', quantity: '2' }], issues: [] },
-                  { row_key: 'rk-2', material_ref: mat2, business_code: 'M-2', label: '钢材B', unit: 'kg', required_quantity: 8, available_quantity: 4, operation_ref: null, stage_operation_label: null, arrivals: [], issues: [] },
+                  { row_key: 'rk-1', material_ref: mat1, business_code: 'M-1', label: '钢材A', unit: 'kg', required_quantity: 10, available_quantity: 5, operation_ref: op1, arrivals: [{ arrival_date: '2026-10-10', quantity: '2' }], issues: [] },
+                  { row_key: 'rk-2', material_ref: mat2, business_code: 'M-2', label: '钢材B', unit: 'kg', required_quantity: 8, available_quantity: 4, operation_ref: null, arrivals: [], issues: [] },
                 ],
               },
               write_context: { write_token: tok('1'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] },
@@ -4656,7 +5073,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, {
-              source: { meta: {}, data: baseEntity }, command: staleCmd, onCommitted() {}, onClose() {},
+              source: { meta: {}, data: baseEntity }, command: staleCmd, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {},
             })));
 
             // Case A: Non-overlapping 3-way merge (local changes M-1 required_quantity to 12; remote changes M-1 available_quantity to 9) -> ZERO conflict!
@@ -4724,8 +5141,9 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
           }
 
           // 5. MINOR 6: PlanExportUI stale persists across failed refresh + close/reopen, live matchedCount from current.data.tasks
+          //    同一结果对象的匹配条数直接复用宿主已准备的任务事实（taskFacts），重新核对拿到新结果对象时才按新对象准备。
           {
-            let wsShouldFail = true;
+            let wsShouldFail = true, prepareCalls = 0;
             const wsOptions = [];
             const sb = createReact18Sandbox({});
             const R = sb.ctx.React;
@@ -4733,7 +5151,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               'ResourceControls.jsx': simpleControlsStub(R),
               'PlanGanttModel.js': {
                 scopeCaption: () => '完整计划',
-                prepareTasks: d => d.tasks || [],
+                prepareTasks: d => { prepareCalls++; return d.tasks; },
                 matching: (tasks, q) => tasks.filter(t => t.name.includes(q)),
               },
               'PlanGantt.jsx': { PlanSegmentUI: ({ disabled }) => R.createElement('div', { 'data-plan-format-disabled': String(Boolean(disabled)) }) },
@@ -4770,9 +5188,10 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 tasks: [{ name: '轴C' }],
               },
             };
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: oldResult, query: '齿轮', disabled: false })));
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: oldResult, taskFacts: oldResult.data.tasks, query: '齿轮', disabled: false })));
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出'));
             assert(el.textContent.includes('找到 0 道安排'), 'MINOR 6: initial matchedCount from old tasks is 0');
+            assert.equal(prepareCalls, 0, '导出弹窗对宿主同一结果直接复用已准备的任务事实，不重新准备');
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载 CSV'));
             await sb.turns();
             // Refresh failed -> stale MUST remain true even after close & reopen!
@@ -4787,6 +5206,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             sb.click(recheckBtn);
             await sb.turns();
             assert(el.textContent.includes('找到 2 道安排'), 'MINOR 6: live matchedCount recomputed from refreshed current.data.tasks');
+            assert.equal(prepareCalls, 1, '重新核对拿到新结果对象时按新对象准备一次任务事实');
             assert.deepEqual(wsOptions.map(o => o && o.includeAllTasks), [true, true], 'OD04: non-empty query refresh fetches all task pages');
             assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载 CSV').disabled, false, 'MINOR 6: fresh snapshot unlocks download');
             assert.equal(sb.document.find(n => n.attributes['data-plan-format-disabled']).attributes['data-plan-format-disabled'], 'false', 'B4: fresh snapshot unlocks PlanExportUI format selector');
@@ -4836,7 +5256,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const Rdh = sbDH.ctx.React;
             // 历史走势经公开页挂载：读取边界答一份历史响应，页面读成功后打开导出，下载遇到快照过期。
             const historyRead = { ok: true, schema_version: 1, warnings: [], meta: { request_ref: tok('a'), source: 'production', time_basis: 'factory_local', snapshot_ref: tok('1'), as_of: '2026-10-14T12:00:00' },
-              data: { metric_definitions: [], entries: [], page: { number: 1, size: 20, total: 0, pages: 1, has_more: false }, totals: { run: 0, official: 0, filtered: 0 } } };
+              data: { metric_definitions: [], entries: [], page: { number: 1, size: 20, total: 0, pages: 1, has_more: false }, totals: { run: 0, official: 0, filtered: 0 }, filters: { timeline: 'run' }, selection: { entry: null, reference: null } } };
             sbDH.ctx.__wbStubs = {
               'DecisionHistoryAPI.js': { read: async () => historyRead, historyExport: async () => { throw exportErr; } },
               'ResourceControls.jsx': simpleControlsStub(Rdh),
@@ -4945,6 +5365,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
           {
             const sb = createReact18Sandbox({});
             const R = sb.ctx.React;
+            const guardMessages = []; let confirmLeaveCalls = 0;
             sb.ctx.__wbStubs = {
               'ProcessAPI.js': { list: async () => ({ meta: { snapshot_ref: tok('s') }, data: {} }), bulkPreview: async () => ({}) },
               'ProcessContract.js': {},
@@ -4954,7 +5375,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               'ResourceForms.jsx': { Feedback: () => null },
               'ProcessActionPreview.jsx': () => null,
               'WorkbenchTerms.js': { outcomes: { stale: '过期' }, refresh_latest: '刷新最新资料', accept_latest: '接受最新资料' },
-              'WorkbenchGuards.js': { useDirtyGuard: () => 'g', confirmLeave: async () => true },
+              'WorkbenchGuards.js': { useDirtyGuard: opts => { if (opts && opts.dirty) guardMessages.push(opts.message); return 'g'; }, confirmLeave: async () => { confirmLeaveCalls += 1; return false; } },
             };
             const compiled = compile({ sources: ['shared/session/preview-session.js', 'shared/session/write-basis.js', 'ProcessCollectionActions.jsx'].map(readSrc), check_combined: false });
             for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
@@ -4974,10 +5395,9 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             await sb.turns();
             sb.click(sb.document.find(n => n.attributes['data-modal-close'] === 'true'));
             await sb.turns();
-            const discardModal = sb.document.find(n => n.attributes['data-modal'] === '放弃新增零件的填写内容？');
-            assert(discardModal, 'MINOR 11: create mode shows create-specific discard modal title');
-            assert(discardModal.textContent.includes('未保存的新增零件内容将被丢弃。'), 'MINOR 11: create mode shows create-specific discard body');
-            assert(!discardModal.textContent.includes('批量删除'), 'MINOR 11: create mode never mentions 批量删除');
+            assert(confirmLeaveCalls >= 1, 'MINOR 11: create mode delegates dirty close to WorkbenchGuards.confirmLeave');
+            assert(!sb.document.find(n => n.attributes['data-modal'] === '放弃新增零件的填写内容？'), 'MINOR 11: no private discard modal');
+            assert(guardMessages.some(msg => msg.includes('新增零件') && !msg.includes('批量删除')), 'MINOR 11: create mode registers create-specific guard message');
             sb.ctx.ReactDOM.flushSync(() => root18.unmount());
           }
 
@@ -5008,8 +5428,8 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               operations: [{ ref: op1, sequence: 10, label: '粗车', piece_id: null }],
               materials: {
                 requirements: [
-                  { row_key: 'rk-a', material_ref: mat1, business_code: 'M-A', label: '铝料', unit: 'kg', required_quantity: 10, available_quantity: 5, operation_ref: op1, stage_operation_label: null, arrivals: [{ arrival_date: '2026-10-10', quantity: 2 }], issues: [] },
-                  { row_key: 'rk-b', material_ref: mat2, business_code: 'M-B', label: '铜料', unit: 'kg', required_quantity: 8, available_quantity: 0, operation_ref: null, stage_operation_label: null, arrivals: [], issues: [] },
+                  { row_key: 'rk-a', material_ref: mat1, business_code: 'M-A', label: '铝料', unit: 'kg', required_quantity: 10, available_quantity: 5, operation_ref: op1, arrivals: [{ arrival_date: '2026-10-10', quantity: 2 }], issues: [] },
+                  { row_key: 'rk-b', material_ref: mat2, business_code: 'M-B', label: '铜料', unit: 'kg', required_quantity: 8, available_quantity: 0, operation_ref: null, arrivals: [], issues: [] },
                 ],
               },
               write_context: { write_token: tok('1'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] },
@@ -5018,8 +5438,8 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const cmd = commandStub({ phase: 'idle', busy: false, stale: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, clearRejection() {}, runRefresh: fn => fn(), submit: async (_k, _a, _r, _c, payload) => submitted.push(payload), reset: () => true, abandon: () => true });
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, onCommitted() {}, onClose() {} })));
-            // (a) Format-only change: local types "10.0" and arrival quantity "2.0"; remote keeps 10 and "2" -> ZERO conflict!
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {} })));
+            // (a) Format-only change: local types "10.0" and arrival quantity "2.0"; remote keeps 10 and 2 -> ZERO conflict!
             sb.change(sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === 'M-A需求量'), { target: { value: '10.0' } });
             sb.change(sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === 'M-A第1次到料数量'), { target: { value: '2.0' } });
             reviewResponse = {
@@ -5027,7 +5447,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 ...baseEntity,
                 materials: {
                   requirements: [
-                    { ...baseEntity.materials.requirements[0], required_quantity: '10', arrivals: [{ arrival_date: '2026-10-10', quantity: '2' }] },
+                    { ...baseEntity.materials.requirements[0], required_quantity: 10, arrivals: [{ arrival_date: '2026-10-10', quantity: 2 }] },
                     baseEntity.materials.requirements[1],
                   ],
                 },
@@ -5038,7 +5458,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             await sb.turns();
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '采用最新资料并保留编辑'));
             await sb.turns();
-            assert(!sb.document.find(n => n.attributes.role === 'alert'), 'R6 MINOR 2: 10.0 vs 10 and 2.0 vs "2" produce zero false conflict');
+            assert(!sb.document.find(n => n.attributes.role === 'alert'), 'R6 MINOR 2: 10.0 vs 10 and 2.0 vs 2 produce zero false conflict');
             // (b) Local removes M-B, remote concurrently adds an arrival on M-B -> removal cancelled, remote row kept, conflict alert shown!
             const removeBtns = sb.document.findAll(n => n.tagName === 'BUTTON' && n.textContent === '移除需求');
             sb.click(removeBtns[1]); // remove M-B
@@ -5085,7 +5505,6 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               'OperatorCalendarContract.js': {
                 draftOf: day => ({ type: day.day_type === 'holiday' ? 'rest' : 'work', periods: day.periods || [], eff: 100, allowNormal: 'no', allowUrgent: 'no', note: day.remark || '' }),
                 tag: () => ({ tone: 'rest', text: '休息' }),
-                switchType: (_d, dr, type) => ({ ...dr, type }),
                 input: d => d,
               },
               'resource-api.js': { forNamespace: () => ({ query: async (_path, month) => makeMonth(month, monthVer === 1 ? 'v1' : 'v2', ref(monthVer)), preview: async () => ({}) }) },
@@ -5102,7 +5521,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(OperatorCalendarPanel, {
-              entity: { ref: ref(1), business_code: 'OP-1' }, command: cmd, onClose() {}, refreshState: {}, onRefresh() {}, Feedback: () => null, externalRevision: 0,
+              entity: { ref: ref(1), business_code: 'OP-1' }, command: cmd, onClose() {}, reloadList: async () => {}, Feedback: () => null, externalRevision: 0,
             })));
             await sb.turns();
             sb.click(sb.document.find(n => n.attributes && n.attributes['data-operator-calendar-date']));
@@ -5187,7 +5606,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             let unconfirmedNow = false, abandonCalls = 0, busyNow = true;
             let ganttProps = null, twLedger = null;
             sb.ctx.__wbStubs = {
-              'TrialAPI.js': { read: async () => ({ meta: { as_of: '2026-10-10T08:00:00' }, data: { draft_ref: ref(1), status: 'editing', base: { plan_ref: ref(2) }, base_identity: { plan_ref: ref(2), version: 1, kind: 'official', is_current_official: true, display_name: '正式采用方案' }, baseline: { version: 1 }, time_scope: { start: '2026-10-10T08:00:00', end: '2026-10-11T08:00:00' }, comparison: { delivery_summary: {} }, validation: { constraints_status: 'valid' }, write_context: { write_token: tok('w'), capabilities: { 'trial.save': true, 'trial.discard': true } }, tasks: [], unplanned_operations: [] } }) },
+              'TrialAPI.js': { read: async () => ({ meta: { as_of: '2026-10-10T08:00:00' }, data: { draft_ref: ref(1), status: 'editing', base: { plan_ref: ref(2) }, base_identity: { plan_ref: ref(2), version: 1, kind: 'official', is_current_official: true, display_name: '正式采用方案' }, baseline: { version: 1 }, baseline_freshness: { current: true, baseline: { plan_ref: ref(2), version: 1 }, current_official: { plan_ref: ref(2), version: 1 }, message: null }, time_scope: { start: '2026-10-10T08:00:00', end: '2026-10-11T08:00:00' }, comparison: { delivery_summary: {} }, validation: { constraints_status: 'valid' }, write_context: { write_token: tok('w'), capabilities: { 'trial.save': true, 'trial.discard': true } }, tasks: [], unplanned_operations: [] } }) },
               'TrialContract.js': { target: v => v, check() {}, originTask: () => null },
               'TrialControls.jsx': { Button: simpleControlsStub(R).Button, Modal: simpleControlsStub(R).Modal, ErrorBox: () => null, Download: () => null },
               'TrialSession.js': {
@@ -5214,7 +5633,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               'TrialResults.jsx': { Summary: () => null, Results: () => null },
               'TrialGantt.jsx': props => { ganttProps = props; return null; },
               'TrialDetails.jsx': () => null,
-              'shared/session/query.js': { useQuery: () => ({ result: { meta: { as_of: '2026-10-10T08:00:00' }, data: { draft_ref: ref(1), status: 'editing', base: { plan_ref: ref(2) }, base_identity: { plan_ref: ref(2), version: 1, kind: 'official', is_current_official: true, display_name: '正式采用方案' }, baseline: { version: 1 }, time_scope: { start: '2026-10-10T08:00:00', end: '2026-10-11T08:00:00' }, comparison: { delivery_summary: {} }, validation: { constraints_status: 'valid' }, write_context: { write_token: tok('w'), capabilities: { 'trial.save': true, 'trial.discard': true } }, tasks: [], unplanned_operations: [] } }, loading: false, error: null }) },
+              'shared/session/query.js': { useQuery: () => ({ result: { meta: { as_of: '2026-10-10T08:00:00' }, data: { draft_ref: ref(1), status: 'editing', base: { plan_ref: ref(2) }, base_identity: { plan_ref: ref(2), version: 1, kind: 'official', is_current_official: true, display_name: '正式采用方案' }, baseline: { version: 1 }, baseline_freshness: { current: true, baseline: { plan_ref: ref(2), version: 1 }, current_official: { plan_ref: ref(2), version: 1 }, message: null }, time_scope: { start: '2026-10-10T08:00:00', end: '2026-10-11T08:00:00' }, comparison: { delivery_summary: {} }, validation: { constraints_status: 'valid' }, write_context: { write_token: tok('w'), capabilities: { 'trial.save': true, 'trial.discard': true } }, tasks: [], unplanned_operations: [] } }, loading: false, error: null }) },
             };
             const compiled = compile({ sources: ['shared/contract/kit.js', 'TrialWorkspace.jsx'].map(readSrc), check_combined: false });
             for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
@@ -5224,12 +5643,12 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const root18 = sb.ctx.ReactDOM.createRoot(el);
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(TrialWorkspaceSession, { initialTarget: { draft_ref: ref(1) }, onNavigate() {}, renderAdoption: () => null, onTargetChange() {} })));
             // While busy, select & toggleDetails must immediately return false without prompting
-            assert.equal(await ganttProps.onSelect(ref(9)), false, 'R6 MAJOR 5: select blocked while commands.busy');
+            assert.equal(await ganttProps.onInspect(ref(9)), false, 'R6 MAJOR 5: select blocked while commands.busy');
             assert.equal(await ganttProps.onToggleDetails(), false, 'R6 MAJOR 5: toggleDetails blocked while commands.busy');
             assert.equal(resolveLeave, null, 'R6 MAJOR 5: no confirmLeave while commands.busy');
             // When not busy, start select -> while awaiting confirmLeave, command settles as unconfirmed -> guard reads live isUnconfirmed() and calls abandon()!
             busyNow = false;
-            const pendingSelect = ganttProps.onSelect(ref(9));
+            const pendingSelect = ganttProps.onInspect(ref(9));
             unconfirmedNow = true;
             resolveLeave(true);
             assert.equal(await pendingSelect, true);
@@ -5288,8 +5707,9 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 },
                 accept: async () => ({ ok: true, result: 'accepted', run_ref: ref(77), receipt_ref: tok('a'), replayed: false }),
               },
+              'PreflightControls.jsx': { Reasons: () => null },
               'RunJobControls.jsx': {
-                Button: simpleControlsStub(R).Button, Scope: () => null, Reasons: () => null,
+                Button: simpleControlsStub(R).Button, Scope: () => null,
                 Confirmation: ({ onConfirm }) => R.createElement('button', { 'data-confirm-run': 'true', onClick: onConfirm }, '确认排产'),
               },
             };
@@ -5298,11 +5718,14 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const { RunJobPanel } = sb.ctx.__wbRuntime.getModule('RunJobPanel.jsx');
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
-            const makePref = id => ({ input_ref: tok(id), normalized_input: { batch_refs: [ref(1)] }, effective_config: {}, included_batches: [], excluded_batches: [], counts: { selected_tasks: 1 }, run_options: { time_budget_seconds: 10 } });
+            const makePref = id => ({ input_ref: tok(id), normalized_input: { batch_refs: [ref(1)] }, selected_batch_refs: [ref(1)], chassis_batch_refs: [], effective_batch_refs: [ref(1)], effective_config: {}, included_batches: [], excluded_batches: [], counts: { selected_tasks: 1 }, run_options: { time_budget_seconds: 10 }, blockers: [] });
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(RunJobPanel, {
               preflight: makePref('1'), preflightOwner: null, onRecheck: async () => ({ data: makePref('1'), commit: () => true }),
               onNavigate: (...args) => navCalls.push(args), // simulates user staying on page
             })));
+            await sb.turns();
+            assert.equal(previewCalls, 0, 'Mount does not auto-request /runs/preview');
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
             await sb.turns();
             sb.click(sb.document.find(n => n.attributes && n.attributes['data-confirm-run'] === 'true'));
             await sb.turns();
@@ -5314,7 +5737,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             sb.click(progressBtn);
             assert.equal(navCalls.length, 2, 'R6 MAJOR 6: progress button navigates to accepted run_ref');
             assert.equal(navCalls[1][1].run_ref, ref(77));
-            // Changing to a new input_ref clears acceptedRunRef and re-enables inspect!
+            // Changing to a new input_ref clears acceptedRunRef and re-enables explicit inspect!
             const beforeNewPref = previewCalls;
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(RunJobPanel, {
               preflight: makePref('2'), preflightOwner: null, onRecheck: async () => ({ data: makePref('2'), commit: () => true }),
@@ -5322,7 +5745,12 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             })));
             await sb.turns();
             assert(!el.textContent.includes(ref(77)), 'R6 MAJOR 6: acceptedRunRef cleared on new input_ref');
-            assert.equal(previewCalls, beforeNewPref + 1, 'R6 MAJOR 6: new input_ref immediately runs inspect without stale frame block');
+            assert.equal(previewCalls, beforeNewPref, 'R6 MAJOR 6: new input_ref does not auto-request /runs/preview');
+            const startBtn2 = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产');
+            assert.equal(startBtn2.disabled, false, 'R6 MAJOR 6: new input_ref re-enables inspect button');
+            sb.click(startBtn2);
+            await sb.turns();
+            assert.equal(previewCalls, beforeNewPref + 1, 'R6 MAJOR 6: explicit click on new input_ref runs inspect without stale frame block');
             sb.ctx.ReactDOM.flushSync(() => root18.unmount());
           }
 
@@ -5331,7 +5759,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const sb = createReact18Sandbox({});
             const R = sb.ctx.React;
             const activeJob = '1'.repeat(32), historyJob = '2'.repeat(32);
-            const makeOp = jobRef => ({ job_ref: jobRef, action: 'restore', state: 'succeeded', terminal: true, code: 'restored', message: '完成 ' + jobRef.slice(0, 4), filename: 'bk.db', protection_filename: 'prot.db', database_origin: 'selected_backup', audit_persisted: true, updated_at: '2026-10-10T08:05:00', history: [], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'passed' } });
+            const makeOp = jobRef => ({ job_ref: jobRef, action: 'restore', state: 'succeeded', state_label: '已完成', terminal: true, code: 'restored', message: '完成 ' + jobRef.slice(0, 4), filename: 'bk.db', protection_filename: 'prot.db', database_origin: 'selected_backup', action_origin: '来自所选备份', audit_persisted: true, updated_at: '2026-10-10T08:05:00', history: [], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'passed' }, source_facts: [{ label: '所选备份文件', value: '文件信息未变' }] });
             const stoppedHost = { state: 'restart_required', restart_required: true, operations_available: false, job_ref: activeJob };
             let lookupCalls = 0;
             sb.ctx.ReactDOM.createPortal = x => x;
@@ -5412,7 +5840,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
             const oldResult = { meta: { snapshot_ref: tok('1') }, data: { plan: { plan_ref: ref(1), display_name: '计划V1' }, scope: { range_start: null, range_end: null }, task_count: 1, tasks_complete: true, tasks: [{ name: '轴C' }] } };
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: oldResult, query: '', disabled: false })));
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: oldResult, taskFacts: oldResult.data.tasks, query: '', disabled: false })));
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出'));
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载 CSV'));
             await sb.turns();
@@ -5420,7 +5848,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             assert.equal(completeCalls, 0, 'R6 MINOR 4: empty query keeps single-request refresh');
             // Closing modal and typing a non-empty query must NOT trigger background completeTasks or lock toolbar button.
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '取消'));
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: oldResult, query: '齿轮', disabled: false })));
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: oldResult, taskFacts: oldResult.data.tasks, query: '齿轮', disabled: false })));
             await sb.turns();
             assert.equal(completeCalls, 0, 'R6 MINOR 4: closed modal does not fetch completeTasks while typing query');
             assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出').disabled, false, 'R6 MINOR 4: closed modal keeps toolbar export button unlocked');
@@ -5443,64 +5871,66 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const sb = createReact18Sandbox({});
             const R = sb.ctx.React;
             sb.ctx.__wbStubs = {
-              'FieldAPI.js': { previewFile: async () => ({ data: { preview_ref: tok('p'), can_confirm: true, summary: { total: 1, changed: 1, unchanged: 0, blank: 0, rejected: 0 }, rows: [], write_context: { write_token: tok('w') } } }) },
+              'FieldAPI.js': { previewFile: async () => ({ data: { preview_ref: tok('p'), expires_at: new Date(Date.now() + 600000).toISOString(), can_confirm: true, summary: { total: 1, changed: 1, unchanged: 0, blank: 0, rejected: 0 }, rows: [], write_context: { write_token: tok('w') } } }) },
               'FieldControls.jsx': { Button: simpleControlsStub(R).Button, Modal: simpleControlsStub(R).Modal, ErrorBox: () => null, Feedback: () => null, Conflicts: () => null },
               'shared/network/transport.js': { saveBlob() {} },
               'WorkbenchGuards.js': { useDirtyGuard: () => 'ff-g', confirmLeave: async () => true },
               'shared/session/query.js': { useSnapshotTicket: () => ({ markStale() {}, withFresh: fn => fn(tok('s')) }) },
             };
-            const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/ui/file-input.js', 'shared/session/preview-session.js', 'FieldFiles.jsx'].map(readSrc), check_combined: false });
+            const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'FieldFiles.jsx'].map(readSrc), check_combined: false });
             for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
             const { FieldFiles } = sb.ctx.__wbRuntime.getModule('FieldFiles.jsx');
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
             const busyCmd = commandStub({ phase: 'sending', busy: true, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, stale: false, error: null, reset: () => true, abandon: () => true, runRefresh: fn => fn(), clearRejection: () => false });
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(FieldFiles, { scope: {}, snapshot: tok('s'), onRefreshSnapshot: async () => tok('s'), command: { ...busyCmd, phase: 'idle', busy: false }, onClose() {}, onDone() {} })));
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(FieldFiles, { scope: {}, snapshot: tok('s'), onRefreshSnapshot: async () => tok('s'), command: { ...busyCmd, phase: 'idle', busy: false }, reload: async () => {}, onImported() {}, onClose() {} })));
             const fileInput = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
             sb.change(fileInput, { target: { files: [{ name: 'r.xlsx', size: 100 }] } });
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检'));
             await sb.turns();
             assert(el.textContent.includes('尚未写入报工'), 'Preview shown before submit');
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(FieldFiles, { scope: {}, snapshot: tok('s'), onRefreshSnapshot: async () => tok('s'), command: busyCmd, onClose() {}, onDone() {} })));
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(FieldFiles, { scope: {}, snapshot: tok('s'), onRefreshSnapshot: async () => tok('s'), command: busyCmd, reload: async () => {}, onImported() {}, onClose() {} })));
             assert(!el.textContent.includes('尚未写入报工'), 'R6 MINOR 6: FieldFiles hides 尚未写入报工 while command.busy');
             sb.ctx.ReactDOM.flushSync(() => root18.unmount());
 
-            // 外协编辑器：真实 OutsourcingSession.useCommand + 真实预检会话 + 真实 Editor，只换外协契约的网络口。
+            // 外协编辑器：真实共享 command-session.useCommand + 真实预检会话 + 真实 Editor，只换外协契约的网络口。
             // 两窗登记同一成员，生产先核票，真实拒绝码是 stale_write：确认 P1 被拒即按票撤下预检、回到可编辑表单；
             // 重新预检拿到同串票的 P2（不被上一笔拒绝连坐）照常确认，实际 POST 依次是 P1、P2。
             const sbO = createReact18Sandbox({});
             const Ro = sbO.ctx.React;
             const osTarget = { kind: 'single', batch: { business_code: 'B1', label: '轴' }, supplier: { label: '电镀厂' }, part: { business_code: 'P-1', label: '轴' },
               operations: [{ operation_ref: ref(51), sequence: 10, label: '电镀', business_code: 'OP-10', piece: null }] };
-            const osFacts = { sent: '2026-10-09T08:00:00', planned: '2026-10-11T08:00:00', returned: null, confirmedState: 'in_transit' };
-            const osItem = { outsourcing_ref: ref(50), latest_fact_ref: ref(52), target: osTarget, ...osFacts };
+            const osFacts = { sent: '2026-10-09T08:00:00', planned: '2026-10-11T08:00:00', returned: null, confirmedState: 'in_transit', returned_quantity: 0, last_arrival_at: null };
+            const osItem = { outsourcing_ref: ref(50), latest_fact_ref: ref(52), target: osTarget, ...osFacts, target_quantity: 10 };
             const osPreviews = [], osSignals = [], osPosts = [];
             const osOutcomes = [
               () => { throw Object.assign(new Error('这些工序刚被另一窗口登记，请重新预检。'), { code: 'stale_write', status: 409, confirmedUncommitted: true, fields: [] }); },
-              () => ({ receipt_ref: tok('r'), data: { target: osTarget, ...osFacts, declared_operator: '张三', reason: '核实回厂', local_operator: 'u', confirmed_at: '2026-10-10T08:00:00' } }),
+              () => ({ receipt_ref: tok('r'), data: { target: osTarget, ...osFacts, target_quantity: 10, remaining_quantity: 10, production_reports: [],
+                declared_operator: '张三', reason: '核实回厂', local_operator: 'u', confirmed_at: '2026-10-10T08:00:00' } }),
             ];
             sbO.ctx.__wbStubs = {
               'shared/network/transport.js': { requestKey: p => p + '-' + 'a'.repeat(48) },
               'OutsourcingContract.js': {
-                fields: ['sent', 'planned', 'returned', 'confirmedState'], labels: { sent: '实际发出', planned: '计划回厂', returned: '实际回厂', confirmedState: '确认状态' },
-                states: { in_transit: '在途' }, stamp: v => v, check: (ok, message) => { if (!ok) throw new Error(message); },
                 preview: async (input, signal) => {
                   osPreviews.push(input); osSignals.push(signal);
-                  return { meta: { as_of: '2026-10-10T08:00:00' }, data: { target: osTarget, before: osFacts, after: osFacts,
-                    input: { ...input, marker: 'p' + osPreviews.length }, write_context: { write_token: tok('w') } } };
+                  return { meta: { as_of: '2026-10-10T08:00:00' }, data: { target: osTarget, before: osFacts, after: osFacts, target_quantity: 10, remaining_quantity: 10,
+                    reason: input.reason, production_reports: [], input: { ...input, marker: 'p' + osPreviews.length }, write_context: { write_token: tok('w') } } };
                 },
-                command: async (intent, token) => { osPosts.push([token, intent.input.marker]); return osOutcomes.shift()(); },
+                command: async (_k, _a, _r, body) => { osPosts.push([body.write_token, body.input.marker]); return osOutcomes.shift()(); },
               },
               'ResourceControls.jsx': simpleControlsStub(Ro),
-              'WorkbenchFormat.js': { dateTime: String },
+              'WorkbenchFormat.js': { dateTime: String, number: String },
               'WorkbenchTerms.js': { outcomes: { done: x => x + '已完成' } },
               'WorkbenchGuards.js': { useDirtyGuard: ({ owner }) => owner, confirmLeave: async () => true },
             };
-            const cO = compile({ sources: ['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'OutsourcingSession.js', 'OutsourcingControls.jsx'].map(readSrc), check_combined: false });
+            const cO = compile({ sources: ['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'OutsourcingContract.js', 'OutsourcingControls.jsx'].map(readSrc), check_combined: false });
             for (const out of cO.outputs) vm.runInContext(out.code, sbO.ctx, { filename: out.path });
-            const { useCommand: useOutCmd } = sbO.ctx.__wbRuntime.getModule('OutsourcingSession.js');
+            const { useCommand: useSharedCmd } = sbO.ctx.__wbRuntime.getModule('shared/session/command-session.js');
+            const osContractMod = sbO.ctx.__wbRuntime.getModule('OutsourcingContract.js');
             const { Editor: OutEditor } = sbO.ctx.__wbRuntime.getModule('OutsourcingControls.jsx');
-            function OutHost() { return Ro.createElement(OutEditor, { item: osItem, command: useOutCmd(), onClose() {}, onFinish() {}, onOpen() {} }); }
+            // 宿主的写后读结算只在确收回执后才进行：预检、确认期间是空闲态，确收后再切到读回中 / 读回失败核对关窗锁。
+            let osSettlement = { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, osClosed = 0;
+            function OutHost() { return Ro.createElement(OutEditor, { item: osItem, command: useSharedCmd(osContractMod), memory: { open: () => '' }, settlement: osSettlement, onClose() { osClosed++; }, onOpen() {} }); }
             const oEl = sbO.document.body.appendChild(sbO.document.createElement('div'));
             const oRoot = sbO.ctx.ReactDOM.createRoot(oEl);
             sbO.ctx.ReactDOM.flushSync(() => oRoot.render(Ro.createElement(OutHost)));
@@ -5524,6 +5954,25 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             await sbO.turns();
             assert.equal(JSON.stringify(osPosts), JSON.stringify([[tok('w'), 'p1'], [tok('w'), 'p2']]), '外协：同串票的 P2 不被上一笔拒绝连坐，实际 POST 依次是 P1、P2');
             assert(oEl.textContent.includes('外协登记已完成'), '外协：P2 确认成功显示回执');
+            // 确收后宿主重读外协登记列表：读回进行中锁住全部关闭入口，点了也不关窗。
+            osSettlement = { loading: true, done: false, error: null, retry() {}, dismiss: () => false };
+            sbO.ctx.ReactDOM.flushSync(() => oRoot.render(Ro.createElement(OutHost)));
+            // 弹窗桩自带的关闭键不看 locked、直接调编辑窗的 close：用它核对 close 本身也拒绝关窗；页脚「关闭」核对按钮锁住。
+            const osFooterClose = () => sbO.document.find(n => n.tagName === 'BUTTON' && n.textContent === '关闭' && !('data-modal-close' in n.attributes)) || null;
+            const osModalClose = () => sbO.document.find(n => n.tagName === 'BUTTON' && 'data-modal-close' in n.attributes);
+            assert(oEl.textContent.includes('正在刷新外协登记列表…'), '外协：确收后显示正在读回列表');
+            assert.equal(osFooterClose().disabled, true, '外协：读回列表期间页脚关闭按钮锁住');
+            sbO.click(osModalClose());
+            await sbO.turns();
+            assert.equal(osClosed, 0, '外协：读回列表期间关窗入口不关窗');
+            // 读回失败：窗口留着回执与「刷新保存结果」，关闭入口解锁，用户关窗交给宿主（经 dismiss 补交）。
+            osSettlement = { loading: false, done: false, error: Object.assign(new Error('读取失败'), { code: 'read_failed' }), retry() {}, dismiss: () => true };
+            sbO.ctx.ReactDOM.flushSync(() => oRoot.render(Ro.createElement(OutHost)));
+            assert(osButton('刷新保存结果'), '外协：读回失败给「刷新保存结果」');
+            assert.equal(osFooterClose().disabled, false, '外协：读回失败后可关窗');
+            sbO.click(osFooterClose());
+            await sbO.turns();
+            assert.equal(osClosed, 1, '外协：读回失败后关窗交给宿主');
             sbO.ctx.ReactDOM.flushSync(() => oRoot.unmount());
           }
 
@@ -5561,7 +6010,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
             const cmd = commandStub({ phase: 'idle', busy: false, stale: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, reset: () => true, abandon: () => true, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {} });
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(OpHost, { source: { meta: {}, data: entity }, operationRef: op.ref, command: cmd, onCommitted() {}, onClose() {} })));
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(OpHost, { source: { meta: {}, data: entity }, operationRef: op.ref, command: cmd, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {} })));
             await sb.turns();
             assert.equal(choiceCalls, 1);
             assert(el.textContent.includes('设备：未具备该工序工种能力'), 'R6 OD-10: trusts backend eligible & unavailable_reason');
@@ -5630,8 +6079,8 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 operations: [{ ref: op1, sequence: 10, label: '粗车', piece_id: null }],
                 materials: {
                   requirements: [
-                    { row_key: 'rk-1', material_ref: mat1, business_code: 'M-1', label: '钢料', unit: 'kg', required_quantity: 10, available_quantity: 0, operation_ref: op1, stage_operation_label: null, review_required: false, arrivals: [{ arrival_date: '2026-10-10', quantity: 2 }, { arrival_date: '2026-10-12', quantity: 3 }], issues: [] },
-                    { row_key: 'rk-2', material_ref: mat2, business_code: 'M-2', label: '铜料', unit: 'kg', required_quantity: 8, available_quantity: 0, operation_ref: null, stage_operation_label: null, review_required: true, arrivals: [], issues: [] },
+                    { row_key: 'rk-1', material_ref: mat1, business_code: 'M-1', label: '钢料', unit: 'kg', required_quantity: 10, available_quantity: 0, operation_ref: op1, review_required: false, arrivals: [{ arrival_date: '2026-10-10', quantity: 2 }, { arrival_date: '2026-10-12', quantity: 3 }], issues: [] },
+                    { row_key: 'rk-2', material_ref: mat2, business_code: 'M-2', label: '铜料', unit: 'kg', required_quantity: 8, available_quantity: 0, operation_ref: null, review_required: true, arrivals: [], issues: [] },
                   ],
                 },
                 write_context: { write_token: tok('1'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] },
@@ -5639,7 +6088,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const cmd = commandStub({ phase: 'idle', busy: false, stale: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, clearRejection() {}, runRefresh: fn => fn(), submit: async () => {}, reset: () => true, abandon: () => true });
               const el = sb.document.body.appendChild(sb.document.createElement('div'));
               const root18 = sb.ctx.ReactDOM.createRoot(el);
-              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, onCommitted() {}, onClose() {} })));
+              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {} })));
               // Reorder M-1 arrivals locally (delete 1st, re-add at end) while remote has same set in sorted order -> ZERO conflict!
               sb.click(sb.document.findAll(n => n.tagName === 'BUTTON' && n.textContent === '移除到料')[0]);
               sb.click(sb.document.findAll(n => n.tagName === 'BUTTON' && n.textContent === '新增一次到料')[0]);
@@ -5696,7 +6145,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const el = sb.document.body.appendChild(sb.document.createElement('div'));
               const root18 = sb.ctx.ReactDOM.createRoot(el);
               const cmd = commandStub({ phase: 'idle', busy: false, stale: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, reset: () => true, abandon: () => true, runRefresh: fn => fn(), clearRejection() {}, submit: async () => {} });
-              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(OpHost, { source: { meta: {}, data: entity }, operationRef: op1.ref, command: cmd, onCommitted() {}, onClose() {} })));
+              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(OpHost, { source: { meta: {}, data: entity }, operationRef: op1.ref, command: cmd, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {} })));
               await sb.turns();
               const setupInput = sb.document.findAll(n => n.tagName === 'INPUT')[0];
               sb.change(setupInput, { target: { value: '1.0' } });
@@ -5753,10 +6202,10 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               sbP.ctx.ReactDOM.flushSync(() => pRoot.render(Rp.createElement(PHost, { command: pCmd, guardOwner: 'p', disabled: false, subjectRetired: false, onDirty() {}, onOverlay() {}, onFileAction() {}, onReloadPart: async () => ({ fresh: freshProc, commit: () => { pBasis.publish(freshProc); return true; } }), reloadingPart: false })));
               sbP.change(sbP.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '工序 10 换型工时'), { target: { value: '1.0' } });
               sbP.change(sbP.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '外协组 20 至 20 总周期'), { target: { value: '3.0' } });
+              // 1.0、3.0 与原值数值相同，草稿不算改过：本页刷新读到的资料零冲突，直接接纳为新基线，不出差异核对。
               sbP.click(sbP.document.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新最新资料'));
               await sbP.turns();
-              sbP.click(sbP.document.find(n => n.tagName === 'BUTTON' && n.textContent === '采用最新资料'));
-              await sbP.turns();
+              assert(!sbP.document.find(n => n.tagName === 'BUTTON' && n.textContent === '采用最新资料'), 'R7 MAJOR 2: numerically unchanged draft adopts the refresh without a review');
               assert.equal(sbP.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '工序 10 换型工时').value, '2', 'R7 MAJOR 2: ProcessHoursEditor accepts remote 2 over local 1.0');
               assert.equal(sbP.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '外协组 20 至 20 总周期').value, '5', 'R7 MAJOR 2: ProcessHoursEditor accepts remote group total_days 5 over local 3.0');
               sbP.ctx.ReactDOM.flushSync(() => pRoot.unmount());
@@ -5767,8 +6216,8 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const sb = createReact18Sandbox({});
               const R = sb.ctx.React;
               const activeJob = 'a'.repeat(32), historyJob = 'b'.repeat(32);
-              const restoringOp = { job_ref: activeJob, action: 'restore', state: 'restoring', terminal: false, code: 'in_progress', message: '恢复中', filename: 'bk.db', protection_filename: 'prot.db', database_origin: 'unconfirmed', audit_persisted: false, updated_at: '2026-10-10T08:01:00', history: [{ time: '2026-10-10T08:01:00', state: 'restoring' }], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'not_checked' } };
-              const succeededOp = { ...restoringOp, state: 'succeeded', terminal: true, code: 'restored', message: '恢复完成', database_origin: 'selected_backup', audit_persisted: true, updated_at: '2026-10-10T08:05:00', history: [{ time: '2026-10-10T08:01:00', state: 'restoring' }, { time: '2026-10-10T08:05:00', state: 'succeeded' }], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'passed' } };
+              const restoringOp = { job_ref: activeJob, action: 'restore', state: 'restoring', state_label: '恢复中', terminal: false, code: 'in_progress', message: '恢复中', filename: 'bk.db', protection_filename: 'prot.db', database_origin: 'unconfirmed', action_origin: '维护记录尚未确认数据库来源', audit_persisted: false, updated_at: '2026-10-10T08:01:00', history: [{ time: '2026-10-10T08:01:00', state: 'restoring', label: '恢复中' }], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'not_checked' }, source_facts: [{ label: '所选备份文件', value: '文件信息未变' }] };
+              const succeededOp = { ...restoringOp, state: 'succeeded', state_label: '已完成', terminal: true, code: 'restored', message: '恢复完成', database_origin: 'selected_backup', action_origin: '来自所选备份', audit_persisted: true, updated_at: '2026-10-10T08:05:00', history: [{ time: '2026-10-10T08:01:00', state: 'restoring', label: '恢复中' }, { time: '2026-10-10T08:05:00', state: 'succeeded', label: '已完成' }], source_verification: { target: 'verified', protection: 'verified', sqlite_integrity: 'passed' }, source_facts: [{ label: '所选备份文件', value: '文件信息未变' }, { label: '数据库完整性检查', value: '完整性检查通过' }] };
               const historyOp = { ...succeededOp, job_ref: historyJob, message: '历史记录' };
               const stoppedHost = { state: 'restart_required', restart_required: true, operations_available: false, job_ref: activeJob };
               const lookedUp = [], synced = [];
@@ -5826,19 +6275,20 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 },
               });
               sb.ctx.ResizeObserver = class { observe() {} disconnect() {} };
+              sb.ctx.window.matchMedia = sb.ctx.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
               sb.ctx.requestAnimationFrame = () => 1;
               sb.ctx.cancelAnimationFrame = () => {};
               sb.ctx.__wbStubs = {
                 'ActualGanttModel.js': {
-                  views: { machine: '设备' }, lateLabels: { all: '全部' },
+                  views: { machine: '设备' }, lateLabels: { all: '全部' }, feedbackLabels: { all: '全部工序' }, isExternal: () => false,
                   prepare: () => ({ taskIndex: new Map() }),
                   groupPrepared: () => ({}), selectPrepared: () => ({}),
                   layoutPrepared: () => ({ start: 0, end: 10, asOf: 5, height: 100, items: [], groups: [], shownRefs: new Set(), locations: new Map(), reportLocations: new Map(), taskIndex: new Map(), labels: {} }),
                   metrics: () => ({ complete: 0, reported: 0, pending: 0, average: null }),
-                  graphLocations: () => null, time: String, wire: String, describe: () => [],
+                  graphLocations: () => null, time: String, wire: String, describe: () => [], taskLaneId: () => 'm1', relaxFilters: () => ({}),
                 },
                 'ActualGanttContract.js': { scope: s => s },
-                'ActualGanttWindow.js': { dimensions: () => ({ labelWidth: 160, viewport: 800 }), capture: () => null, initial: () => ({ zoom: 1, center: 0.5 }), anchor: () => 0.5 },
+                'ActualGanttWindow.js': { dimensions: () => ({ labelWidth: 160, viewport: 800 }), capture: () => null, initial: () => ({ zoom: 1, centerTime: 5, taskRef: null, reportRef: null, groupId: null }), recentFocus: () => null },
                 'ResourceControls.jsx': { ...simpleControlsStub(R), timelineZoomKey: () => null },
                 'ActualGanttControls.jsx': {
                   Toolbar: ({ onExport, exportReady }) => R.createElement('button', { 'data-open-export': 'true', disabled: !exportReady, onClick: onExport }, '导出甘特'),
@@ -5852,10 +6302,10 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 'WorkbenchTerms.js': { current_official: '当前正式', historical_official: '历史正式', data_as_of: String, overdue: '超期', download_started: String },
                 'WorkbenchCaption.jsx': { useCaption() {} },
                 'GanttGraph.js': { create: () => null, selection: () => null, locationIndex: () => null, paths: () => null },
-                'WorkbenchPageContext.jsx': { useSnapshot() {} },
+                'WorkbenchPageContext.jsx': { useSnapshot() {}, usePageLocate: () => ({ scrollRestored: true, locateBoard: false, consumeLocateBoard() {} }) },
                 'GanttPresentation.js': { axis: () => ({ ticks: [] }) },
                 'shared/network/transport.js': { saveBlob() {} },
-                'WorkbenchControls.jsx': { EmptyState: () => null },
+                'WorkbenchControls.jsx': { EmptyState: () => null, usePrintLayout: () => false },
                 'WorkbenchFormat.js': { number: String },
                 'GanttGraphLayer.jsx': { Controls: () => null, Lines: () => null },
                 'GanttPresentationUI.jsx': { Axis: () => null },
@@ -5894,6 +6344,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const bRef = ref(85);
               const prefData = {
                 input_ref: tok('i'), input_expires_at: '2026-10-10T10:00:00',
+                selected_batch_refs: [bRef], chassis_batch_refs: [], effective_batch_refs: [bRef],
                 effective_config: { hold_window_source: 'default', hold_window: null },
                 included_batches: [{ batch_ref: bRef, batch_id: 'B-85' }], excluded_batches: [],
                 unready_batches: [{ batch_ref: bRef, batch_id: 'B-85' }], no_route_batches: [],
@@ -5914,7 +6365,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 'WorkbenchFormat.js': { dateTime: String, date: String },
                 'ResourceControls.jsx': { ...simpleControlsStub(R), EmptyState: ({ title }) => R.createElement('div', null, title) },
                 'PreflightAPI.js': {
-                  preferences: async () => ({ data: { input: { start_date: '2026-10-10', end_date: '2026-10-17', batch_refs: [bRef], ready_check: true, missing_resource_policy: 'auto_assign' } } }),
+                  preferences: async () => ({ data: { input: { start_date: '2026-10-10', end_date: '2026-10-17', batch_refs: [bRef], ready_check: true, missing_resource_policy: 'auto_assign' }, chassis_batch_refs: [] } }),
                   preflight: async () => ({ meta: { as_of: '2026-10-10T08:00:00' }, data: prefData }),
                 },
                 'WorkbenchGuards.js': { useDirtyGuard: () => 'pf-g', confirmLeave: async () => true },
@@ -5953,13 +6404,13 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 'WorkbenchGuards.js': { useDirtyGuard: () => 'ff-r7', confirmLeave: async () => true },
                 'shared/session/query.js': { useSnapshotTicket: () => ({ markStale() {}, withFresh: fn => fn(tok('s')) }) },
               };
-              const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/ui/file-input.js', 'shared/session/preview-session.js', 'FieldFiles.jsx'].map(readSrc), check_combined: false });
+              const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'FieldFiles.jsx'].map(readSrc), check_combined: false });
               for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
               const { FieldFiles } = sb.ctx.__wbRuntime.getModule('FieldFiles.jsx');
               const el = sb.document.body.appendChild(sb.document.createElement('div'));
               const root18 = sb.ctx.ReactDOM.createRoot(el);
               const cmd = commandStub({ phase: 'idle', busy: false, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, stale: false, error: null, reset: () => true, abandon: () => true, runRefresh: fn => fn(), clearRejection: () => false });
-              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(FieldFiles, { scope: {}, snapshot: tok('s'), onRefreshSnapshot: async () => tok('s'), command: cmd, onClose() {}, onDone() {} })));
+              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(FieldFiles, { scope: {}, snapshot: tok('s'), onRefreshSnapshot: async () => tok('s'), command: cmd, reload: async () => {}, onImported() {}, onClose() {} })));
               const fileInput = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
               const fakeTarget = { files: [{ name: 'same.xlsx', size: 120 }], value: 'C:\\fakepath\\same.xlsx' };
               sb.change(fileInput, { target: fakeTarget });
@@ -5980,7 +6431,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 'FieldControls.jsx': { Button: simpleControlsStub(Rw).Button, ErrorBox: () => null, Feedback: () => null },
                 'FieldAPI.js': {
                   initial: () => ({ plan_ref: pRef, page: 1, size: 20 }),
-                  readView: async () => ({ meta: { snapshot_ref: tok(String(++viewReads)) }, data: { plan: { plan_ref: pRef, display_name: 'P1', is_current_official: true, version: 1 }, scope: { plan_ref: pRef }, page: { number: 1, size: 20, total: 1 }, summary: {}, closed_out_batches: [], tasks: [{ task_ref: tRef, operation_ref: ref(92) }] } }),
+                  list: async () => ({ meta: { snapshot_ref: tok(String(++viewReads)) }, data: { plan: { plan_ref: pRef, display_name: 'P1', is_current_official: true, version: 1 }, scope: { plan_ref: pRef }, page: { number: 1, size: 20, total: 1 }, summary: {}, closed_out_batches: [], tasks: [{ task_ref: tRef, operation_ref: ref(92) }] } }),
                 },
                 'WorkbenchGuards.js': { useDirtyGuard: () => 'fw-g', confirmLeave: async () => true },
                 'WorkbenchTerms.js': { current_official: '当前正式', historical_official: '历史正式' },
@@ -6034,7 +6485,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const renderEditor = read => sbE.ctx.ReactDOM.flushSync(() => eRoot.render(Re.createElement(EditorHost, {
                 read, task: read.data.task, record: null, action: 'create',
                 command: editorCmd,
-                retained: null, onDraft() {}, onRefresh: () => { editorRefreshed++; }, onClose() {}, onDone() {},
+                retained: null, onDraft() {}, onRefresh: () => { editorRefreshed++; }, onClose() {},
               })));
               const firstRead = readOf(tok('w'));
               renderEditor(firstRead);
@@ -6084,7 +6535,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const vCmd = commandStub({ phase: 'idle', busy: false, stale: false, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, clearRejection() {}, abandon() {}, runRefresh: fn => fn(), submit: async (...args) => voidSubmits.push(args) });
               const renderVoid = rev => sbV.ctx.ReactDOM.flushSync(() => vRoot.render(Rv.createElement(FieldVoidEditor, {
                 record: { report_ref: rRef, revision_ref: rev, report_no: 'R-95', completed_quantity: 5, effective_processing_hours: 2 },
-                command: vCmd, retained: null, guardOwner: 'v-g', onDraft() {}, onRefresh() {}, onClose() {}, onDone() {},
+                command: vCmd, retained: null, guardOwner: 'v-g', onDraft() {}, onRefresh() {}, onClose() {},
               })));
               renderVoid(rev1);
               sbV.change(sbV.document.find(n => n.tagName === 'TEXTAREA'), { target: { value: '录错数量' } });
@@ -6154,7 +6605,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const readOf = task => ({ data: { task } });
               const renderEditor = (read, record) => sbE.ctx.ReactDOM.flushSync(() => eRoot.render(Re.createElement(EditorHost, {
                 read, task: read.data.task, record, action: 'correct', command: cmd,
-                retained: null, onDraft: d => drafts.push(d), onRefresh: () => { refreshed++; }, onClose() {}, onDone() {},
+                retained: null, onDraft: d => drafts.push(d), onRefresh: () => { refreshed++; }, onClose() {},
               })));
               const firstRead = readOf(makeTask());
               renderEditor(firstRead, rec1);
@@ -6242,7 +6693,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const vCmd2 = commandStub({ phase: 'idle', busy: false, stale: false, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, clearRejection() {}, abandon() {}, runRefresh: fn => fn(), submit: async () => {} });
               const renderVoid2 = rev => sbV2.ctx.ReactDOM.flushSync(() => vRoot2.render(Rv2.createElement(FieldVoidEditor, {
                 record: { report_ref: rRef, revision_ref: rev, report_no: 'R-96', completed_quantity: 5, effective_processing_hours: 2 },
-                command: vCmd2, retained: null, guardOwner: 'v2-g', onDraft() {}, onRefresh: () => { voidRefreshed++; }, onClose() {}, onDone() {},
+                command: vCmd2, retained: null, guardOwner: 'v2-g', onDraft() {}, onRefresh: () => { voidRefreshed++; }, onClose() {},
               })));
               renderVoid2(rev1);
               sbV2.change(sbV2.document.find(n => n.tagName === 'TEXTAREA'), { target: { value: '录错数量' } });
@@ -6284,7 +6735,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 'WorkbenchFormat.js': { number: String },
                 'ResourceForms.jsx': { Feedback: () => null },
               };
-              const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/ui/file-input.js', 'shared/session/query.js', 'shared/session/preview-session.js', 'BatchFiles.jsx'].map(readSrc), check_combined: false });
+              const compiled = compile({ sources: ['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/query.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchFiles.jsx'].map(readSrc), check_combined: false });
               for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
               const { BatchFiles } = sb.ctx.__wbRuntime.getModule('BatchFiles.jsx');
               const { useSnapshotTicket } = sb.ctx.__wbRuntime.getModule('shared/session/query.js');
@@ -6365,16 +6816,16 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             }
 
             {
-              // 3. PlanExportUI skips prepareTasks/matching while modal is closed and drops fresh when result identity changes
-              let prepareCalls = 0;
+              // 3. PlanExportUI skips matching while modal is closed; opening counts matches once on the host's prepared task facts
+              let prepareCalls = 0, matchingCalls = 0;
               const sb = createReact18Sandbox({});
               const R = sb.ctx.React;
               sb.ctx.__wbStubs = {
                 'ResourceControls.jsx': { ...simpleControlsStub(R), EmptyState: ({ title }) => R.createElement('div', null, title) },
                 'PlanGanttModel.js': {
                   scopeCaption: () => '完整计划',
-                  prepareTasks: d => { prepareCalls++; return d.tasks || []; },
-                  matching: (tasks, q) => tasks.filter(t => t.name.includes(q)),
+                  prepareTasks: d => { prepareCalls++; return d.tasks; },
+                  matching: (tasks, q) => { matchingCalls++; return tasks.filter(t => t.name.includes(q)); },
                 },
                 'PlanGantt.jsx': { PlanSegmentUI: () => null },
                 'WorkbenchTerms.js': { download_started: String },
@@ -6387,10 +6838,10 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               const el = sb.document.body.appendChild(sb.document.createElement('div'));
               const root18 = sb.ctx.ReactDOM.createRoot(el);
               const res = { meta: { snapshot_ref: tok('1') }, data: { plan: { plan_ref: ref(1), display_name: '计划V1' }, scope: { range_start: null, range_end: null }, task_count: 1, tasks_complete: true, tasks: [{ name: '齿轮A' }] } };
-              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: res, query: '齿轮', disabled: false })));
-              assert.equal(prepareCalls, 0, 'v52: closed PlanExportUI does not run prepareTasks/matching on query updates');
+              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PlanExportUI, { result: res, taskFacts: res.data.tasks, query: '齿轮', disabled: false })));
+              assert.equal(matchingCalls, 0, 'v52: closed PlanExportUI does not run matching on query updates');
               sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '导出'));
-              assert.equal(prepareCalls, 1, 'v52: opening PlanExportUI computes matchedCount once');
+              assert.deepEqual([matchingCalls, prepareCalls], [1, 0], 'v52: opening PlanExportUI computes matchedCount once on the host-prepared task facts');
               assert(el.textContent.includes('找到 1 道安排'));
               sb.ctx.ReactDOM.flushSync(() => root18.unmount());
             }
@@ -6507,6 +6958,8 @@ def test_v52_final_r2_frontend_contracts():
             removeEventListener(t, fn) { if (this._l && this._l.has(t)) this._l.get(t).delete(fn); }
             focus() { doc.activeElement = this; }
             scrollIntoView() {}
+            // 本沙盒不测两栏堆叠：详情并排预算 Hook 找不到布局容器就不观察。
+            closest() { return null; }
             getBoundingClientRect() { return { top: 0, left: 0, width: 1000, height: 480, right: 1000, bottom: 480 }; }
             dispatchEvent(ev) {
               ev.target = ev.target || this;
@@ -6568,7 +7021,9 @@ def test_v52_final_r2_frontend_contracts():
           const ctx = vm.createContext({
             console, Object, Array, String, Number, Boolean, Date, JSON, Promise, Set, Map, Math, RegExp, Error, TypeError,
             DOMException, AbortController, URLSearchParams, setTimeout, clearTimeout, setImmediate, queueMicrotask,
+            crypto: require('node:crypto').webcrypto,
             MessageChannel, performance, HTMLIFrameElement: class {},
+            ResizeObserver: class { observe() {} disconnect() {} },
             addEventListener() {}, removeEventListener() {},
             requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
             document: doc, navigator: { userAgent: 'node-test' }, location: { origin: 'http://localhost', href: 'http://localhost/' },
@@ -6636,6 +7091,7 @@ def test_v52_final_r2_frontend_contracts():
             const makePrefData = (id, refs) => ({
               input_ref: tok(id), input_expires_at: '2026-10-10T10:00:00',
               normalized_input: makeInput(refs),
+              selected_batch_refs: refs, chassis_batch_refs: [], effective_batch_refs: refs,
               effective_config: { hold_window_source: 'default', hold_window: null },
               included_batches: refs.map(r => ({ batch_ref: r, batch_id: rowOf(r).code })), excluded_batches: [],
               unready_batches: [], no_route_batches: [], blockers: [], tasks: [],
@@ -6673,7 +7129,8 @@ def test_v52_final_r2_frontend_contracts():
                 preview: async (_kind, r) => {
                   const row = rowOf(r);
                   return { data: { entity_ref: r, preview_ref: tok('v'), source_code: row.code, original_quantity: row.quantity, child_code: nextCode(row.code),
-                    quantity: 1, remaining_quantity: row.quantity - 1, materials: [],
+                    quantity: 1, remaining_quantity: row.quantity - 1, child_tier: 'sub', has_materials: false, startable_quantity: null, maximum_quantity: row.quantity - 1,
+                    as_of_date: '2026-10-10', materials: [], warnings: [], can_confirm: true,
                     write_context: { write_token: tok('s'), capabilities: { 'batch.split_confirm': true }, blocked_reasons: [] } } };
                 },
                 command: async (kind, action, r) => {
@@ -6685,7 +7142,7 @@ def test_v52_final_r2_frontend_contracts():
                 },
               },
               'PreflightAPI.js': {
-                preferences: async () => ({ data: { input: makeInput([parentRef]) } }),
+                preferences: async () => ({ data: { input: makeInput([parentRef]), chassis_batch_refs: [] } }),
                 savePreferences: async (input, _signal, prefKey) => { prefKey.acquire(tok('w'), { input }); throw Object.assign(new Error('偏好保存超时'), { code: 'timeout' }); },
                 replayPreferences: prefKey => new Promise(resolve => { resolveReplay = () => resolve(prefKey.frozen().payload.input); }),
                 preflight: async inp => ({ meta: { as_of: '2026-10-10T08:00:00' }, data: makePrefData(inp.batch_refs[0] === parentRef ? 'p' : 'c', inp.batch_refs) }),
@@ -6707,7 +7164,7 @@ def test_v52_final_r2_frontend_contracts():
             const checked = code => sb.handlers(labelled('INPUT', '选择 ' + code)).checked;
             const tick = async code => { sb.change(labelled('INPUT', '选择 ' + code), { target: {} }); await sb.turns(); };
             const split = async () => {
-              sb.click(button('查看可做数量'));
+              sb.click(button('预检可开工数量'));
               await sb.turns();
               sb.click(button('确认拆批并选择子批'));
               await sb.turns();
@@ -6720,16 +7177,16 @@ def test_v52_final_r2_frontend_contracts():
             assert.equal(runData.input_ref, tok('p'));
             sb.click(button('拆批面板'));
             await sb.turns();
-            assert.equal(button('查看可做数量').disabled, false);
+            assert.equal(button('预检可开工数量').disabled, false);
             sb.click(button('开始排产检查'));
             await sb.turns();
-            assert.equal(button('查看可做数量').disabled, true, 'M1: BatchSplitPanel disabled while prefKey.unconfirmed');
+            assert.equal(button('预检可开工数量').disabled, true, 'M1: BatchSplitPanel disabled while prefKey.unconfirmed');
             sb.click(button('重试核对上次结果'));
             await sb.turns();
             resolveReplay();
             await sb.turns();
             assert.equal(runData.input_ref, tok('p'));
-            assert.equal(button('查看可做数量').disabled, false, 'M1: BatchSplitPanel usable again once the replay confirms the saved input');
+            assert.equal(button('预检可开工数量').disabled, false, 'M1: BatchSplitPanel usable again once the replay confirms the saved input');
             // 展开选择器只读一次第一页；翻到第二页带着这一页的数据版本。
             sb.click(button('选择批次'));
             await sb.turns();
@@ -6805,6 +7262,7 @@ def test_v52_final_r2_frontend_contracts():
               item_ref: itemRef, subject: '交期风险-新',
               handling: { status: 'following', owner: '李工', deadline: '2026-10-20', action: '跟进', remark: '已更新', completed_at: '', completion_evidence: '', evidence_reference_text: '' },
               allowed_transitions: ['following', 'closed'], risk: {},
+              transition_rules: { reopen: null, transitions: { following: { backward: false, required_fields: ['owner', 'deadline', 'action'] }, closed: { backward: false, required_fields: ['owner', 'deadline', 'action', 'completed_at', 'completion_evidence', 'evidence_reference_text'] } } },
               write_context: { write_token: tok('n'), capabilities: { transition: true } },
             };
             const sb = createReact18Sandbox({});
@@ -6842,12 +7300,14 @@ def test_v52_final_r2_frontend_contracts():
             const WB = sb.ctx.__wbRuntime.getModule('shared/session/write-basis.js');
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
-            const initItem = { ...freshItem, handling: { ...freshItem.handling, status: 'new' }, allowed_transitions: ['new', 'following'], write_context: { write_token: tok('o'), capabilities: { transition: true } } };
+            const initItem = { ...freshItem, handling: { ...freshItem.handling, status: 'new' }, allowed_transitions: ['new', 'following'],
+              transition_rules: { reopen: null, transitions: { new: { backward: false, required_fields: [] }, following: { backward: false, required_fields: ['owner', 'deadline', 'action'] } } },
+              write_context: { write_token: tok('o'), capabilities: { transition: true } } };
             const initRead = { data: { item: initItem } };
             const cmd = { saved: null, busy: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, ledger: WB.createBasisLedger(), clearRejection() {}, abandon() {}, runRefresh: fn => fn(), submit: async () => {} };
             // 宿主按条目持有读取：弹窗重读向它发布，待核对由宿主现值与草稿依据派生。
             function Host() {
-              return R.createElement(DashboardHandling, { basis: WB.useWriteBasis(cmd.ledger, initRead), scope: { category: 'delivery', snapshot_ref: tok('x') }, command: cmd, onClose() {}, onFinish() {} });
+              return R.createElement(DashboardHandling, { basis: WB.useWriteBasis(cmd.ledger, initRead), scope: { category: 'delivery', snapshot_ref: tok('x') }, command: cmd, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true } });
             }
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(Host)));
             // (a) Out of scope -> stops after list and alerts
@@ -6928,7 +7388,7 @@ def test_v52_final_r2_frontend_contracts():
               meta: { source: 'production', snapshot_ref: snap }, warnings: [],
               data: {
                 ref: partRef, business_code: 'P-20', label, fields: { route_raw: '10: 车削', route_parsed: 'yes', remark: '' },
-                operations: [{ ref: ref(21), sequence: 10, label: '车削', status: 'active', source: 'internal', op_type_ref: ref(22), op_type_label: '车削', supplier_ref: null, supplier_label: null, setup_hours: 1, unit_hours: 2, external_days: null, external_group_ref: null, external_days_source: null, confirmation: { source: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [] }],
+                operations: [{ ref: ref(21), sequence: 10, label: '车削', status: 'active', source: 'internal', op_type_ref: ref(22), op_type_label: '车削', supplier_ref: null, supplier_label: null, setup_hours: 1, unit_hours: 2, external_days: null, external_group_ref: null, external_days_source: null, confirmation: { source: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [], pending: null }],
                 external_groups: [], issues: [], relationships: { batch_count: 0, operation_count: 1 },
                 workflow: { stage: 'source', ready: false, route: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null } },
                 write_context: { write_token: snap, capabilities: { 'process.source_confirm': true, 'process.hours_confirm': true }, blocked_reasons: [] },
@@ -7001,7 +7461,7 @@ def test_v52_final_r2_frontend_contracts():
               'ProcessAPI.js': {
                 routePreview: async (_ref, body) => {
                   if (routePreviewFail) throw Object.assign(new Error('快照过期'), { code: 'snapshot_stale', status: 409, confirmedUncommitted: true });
-                  return { data: { operations: [{ sequence: 10, op_type_name: body.route_raw.replace(/^10:\s*/, '') }], diagnostics: [], affected_groups: [], can_confirm_route: true, counts: { operations: 1, recognized: 1, unknown: 0 }, normalized_input: body.route_raw, baseline: { operation_count: 1, external_group_count: 0, has_published_template: false }, changes: { added: [], removed: [], retained: [10], same_sequence_changed: [] }, write_context: { write_token: tok('w'), capabilities: { 'process.route_confirm': true }, blocked_reasons: [] } }, meta: { source: 'production' }, warnings: [] };
+                  return { data: { operations: [{ sequence: 10, op_type_name: body.route_raw.replace(/^10:\s*/, '') }], diagnostics: [], affected_groups: [], can_confirm_route: true, counts: { operations: 1, recognized: 1, unknown: 0 }, normalized_input: body.route_raw, baseline: { operation_count: 1, external_group_count: 0, has_published_template: false }, changes: { added: [], removed: [], retained: [10], text_corrected: [], same_sequence_changed: [] }, write_context: { write_token: tok('w'), capabilities: { 'process.route_confirm': true }, blocked_reasons: [] } }, meta: { source: 'production' }, warnings: [] };
                 },
               },
               'resource-api.js': { forNamespace: () => ({ list: async () => ({ data: { entities: [], page: { total: 0 } } }) }) },
@@ -7027,7 +7487,7 @@ def test_v52_final_r2_frontend_contracts():
             const RHost = props => { rBasis = useWriteBasis(props.command.ledger, rInit); return Rr.createElement(ProcessRouteEntry, { ...props, basis: rBasis }); };
             const renderR = () => sbR.ctx.ReactDOM.flushSync(() => rRoot.render(Rr.createElement(RHost, {
               command: rCmd, guardOwner: 'rg', active: true, disabled: false,
-              reloadingPart: false, refreshState: {}, onRefresh() {}, subjectRetired: false,
+              reloadingPart: false, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, subjectRetired: false,
               onClose() {}, onDirty: (k, v) => dirtyHistory.push([k, v]),
               onReloadPart: async () => {
                 if (reloadFail) { rBasis.fail(); throw new Error('网络中断'); }
@@ -7068,8 +7528,8 @@ def test_v52_final_r2_frontend_contracts():
               meta: { source: 'production', snapshot_ref: snap },
               data: {
                 ref: ref(30),
-                operations: [{ ref: op1, sequence: 10, label: '外协热处理', status: 'active', source: 'external', op_type_ref: opTypeRef, op_type_label: opTypeLabel, supplier_ref: supRef, supplier_label: supLabel, external_group_ref: null, confirmation: { source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [] }],
-                external_groups: [],
+                operations: [{ ref: op1, sequence: 10, label: '外协热处理', status: 'active', source: 'external', op_type_ref: opTypeRef, op_type_label: opTypeLabel, op_type_category: 'external', supplier_ref: supRef, supplier_label: supLabel, external_group_ref: null, confirmation: { source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [], pending: null }],
+                external_groups: [], supplier_candidates: { [t1]: [s1, s2] },
                 workflow: { route: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null }, stage: 'source', ready: false },
                 write_context: { write_token: snap, capabilities: { 'process.source_confirm': true }, blocked_reasons: [] },
               },
@@ -7081,7 +7541,7 @@ def test_v52_final_r2_frontend_contracts():
               'ProcessContract.js': { groupIndex: () => new Map(), groupCycle: () => '', sourceLabel: s => s, workflowStateLabel: String, stageLabel: String, valueText: String },
               'ProcessAPI.js': {},
               'resource-api.js': { forNamespace: () => ({ list: async () => ({ data: { entities: [{ ref: t3, business_code: 'T3', label: '工种T3', status: 'active', fields: { category: 'external' } }], page: { number: 1, size: 50, total: 1 } }, warnings: [] }) }) },
-              'shared/session/query.js': { useQuery: () => ({ result: { data: { entities: [{ ref: t3, business_code: 'T3', label: '工种T3', status: 'active', fields: { category: 'external' } }], page: { number: 1, size: 50, total: 1 } }, warnings: [] }, loading: false, error: null }) },
+              'shared/session/query.js': { useQuery: (_fn, _deps, opts) => opts && opts.enabled !== undefined ? { result: null, loading: false, error: null } : ({ result: { data: { entities: [{ ref: t3, business_code: 'T3', label: '工种T3', status: 'active', fields: { category: 'external' } }], page: { number: 1, size: 50, total: 1 } }, warnings: [] }, loading: false, error: null }) },
               'ResourceControls.jsx': simpleControlsStub(Rs),
               'ResourceTables.jsx': { Pager: () => null },
               'WorkbenchGuards.js': { confirmLeave: async () => true },
@@ -7211,10 +7671,10 @@ def test_v52_final_r2_frontend_contracts():
             sbG.change(sbG.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '整段外协周期'), { target: { value: '9' } });
             sbG.click(sbG.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检外协段'));
             await sbG.turns();
-            assert.equal(sbG.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认保存外协段').disabled, false);
+            assert.equal(sbG.document.find(n => n.tagName === 'BUTTON' && n.textContent === '保存外协段').disabled, false);
             // While reloadingPart=true (model.busy), submit and preflight MUST disable with '正在读取最新资料。'!
             renderG(true);
-            const confirmGrpBtn = sbG.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认保存外协段');
+            const confirmGrpBtn = sbG.document.find(n => n.tagName === 'BUTTON' && n.textContent === '保存外协段');
             assert.equal(confirmGrpBtn.disabled, true, 'BM2: ProcessGroupEditor disables confirm during reloadingPart');
             assert.equal(confirmGrpBtn.attributes['data-reason'], '正在读取最新资料。');
             renderG(false);
@@ -7296,8 +7756,8 @@ def test_v52_final_r2_frontend_contracts():
               operations: [],
               materials: {
                 requirements: [
-                  { row_key: 'rk-1', material_ref: mat1, business_code: 'M-1', label: '铜棒', unit: '件', required_quantity: 10, available_quantity: 2, operation_ref: null, stage_operation_label: null, review_required: false, arrivals: [], issues: [] },
-                  { row_key: 'rk-2', material_ref: mat2, business_code: 'M-2', label: '铝棒', unit: 'kg', required_quantity: 8, available_quantity: 0, operation_ref: null, stage_operation_label: null, review_required: false, arrivals: [], issues: [] },
+                  { row_key: 'rk-1', material_ref: mat1, business_code: 'M-1', label: '铜棒', unit: '件', required_quantity: 10, available_quantity: 2, operation_ref: null, review_required: false, arrivals: [], issues: [] },
+                  { row_key: 'rk-2', material_ref: mat2, business_code: 'M-2', label: '铝棒', unit: 'kg', required_quantity: 8, available_quantity: 0, operation_ref: null, review_required: false, arrivals: [], issues: [] },
                 ],
               },
               write_context: { write_token: tok('1'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] },
@@ -7305,7 +7765,7 @@ def test_v52_final_r2_frontend_contracts():
             const cmd = commandStub({ phase: 'idle', busy: false, stale: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, clearRejection() {}, runRefresh: fn => fn(), submit: async () => {}, reset: () => true, abandon: () => true });
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
-            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, onCommitted() {}, onClose() {} })));
+            sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {} })));
             await sb.turns();
             assert(el.textContent.includes('当前批次数量：10 件'), 'M9: displays current batch quantity in modal header');
             // Local edits M-1 required_quantity to 120, removes M-2, adds M-NEW (unit '件')
@@ -7387,7 +7847,7 @@ def test_v52_final_r2_frontend_contracts():
             const root18 = sb.ctx.ReactDOM.createRoot(el);
             const cmd = commandStub({ phase: 'idle', busy: false, stale: false, revoked: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, reset: () => true, abandon: () => true, runRefresh: fn => fn(), clearRejection() {} });
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(OperatorCalendarPanel, {
-              entity: { ref: opRef, business_code: 'OP-1' }, command: cmd, onClose() {}, refreshState: {}, onRefresh() {}, Feedback: () => null,
+              entity: { ref: opRef, business_code: 'OP-1' }, command: cmd, onClose() {}, reloadList: async () => {}, Feedback: () => null,
             })));
             await sb.turns();
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['data-operator-calendar-date'] === day1));
@@ -7432,11 +7892,11 @@ def test_v52_final_r2_frontend_contracts():
             const completedTask = { task_ref: tRef, plan_ref: pRef, execution: { execution_state: 'complete', reports: [{}], known_completed_quantity: 10, write_context: { write_token: null, capabilities: {} } } };
             sbFE.ctx.ReactDOM.flushSync(() => feRoot.render(Rfe.createElement(FieldEditorHost, {
               read: { data: { task: startedTask } }, task: startedTask,
-              record: null, action: 'create', command: feCmd, retained: null, onDraft() {}, onRefresh() {}, onClose() {}, onDone() {},
+              record: null, action: 'create', command: feCmd, retained: null, onDraft() {}, onRefresh() {}, onClose() {},
             })));
             sbFE.ctx.ReactDOM.flushSync(() => feRoot.render(Rfe.createElement(FieldEditorHost, {
               read: { data: { task: completedTask } }, task: completedTask,
-              record: null, action: 'create', command: feCmd, retained: null, onDraft() {}, onRefresh() {}, onClose() {}, onDone() {},
+              record: null, action: 'create', command: feCmd, retained: null, onDraft() {}, onRefresh() {}, onClose() {},
             })));
             assert(!sbFE.document.find(n => n.tagName === 'BUTTON' && n.textContent === '采用最新任务资料继续编辑'), 'BM3: hides accept button when create is blocked');
             assert(sbFE.document.find(n => n.tagName === 'BUTTON' && n.textContent === '保存报工').attributes['data-reason'].includes('该工序已确认完工'), 'BM3: displays blocked reason');
@@ -7463,7 +7923,7 @@ def test_v52_final_r2_frontend_contracts():
             sbFV.ctx.ReactDOM.flushSync(() => fvRoot.render(Rfv.createElement(FieldVoidEditor, {
               record: { report_ref: rRef, revision_ref: rev1, report_no: 'R-72', completed_quantity: 0, effective_processing_hours: null },
               command: commandStub({ phase: 'rejected', busy: false, stale: true, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, clearRejection: opts => clearVoidCalls.push(opts), abandon() {}, runRefresh: fn => fn() }),
-              retained: null, guardOwner: 'fv-g', onDraft() {}, onRefresh() {}, onClose() {}, onDone() {},
+              retained: null, guardOwner: 'fv-g', onDraft() {}, onRefresh() {}, onClose() {},
             })));
             const fvForm = sbFV.document.find(n => n.tagName === 'FORM');
             // 这条报工只报了数量 0：0 照写带单位，没填的有效工时写“未填写”、不拼“小时”。
@@ -7647,14 +8107,18 @@ def test_v52_final_r2_frontend_contracts():
                   bfLog.push(['upload', snapshot]);
                   if (snapshot !== bfServer) throw Object.assign(new Error('批次列表已更新，请刷新后重新预检。'), { code: 'snapshot_stale', status: 409, confirmedUncommitted: true });
                   const n = String(++bfPreviews);
-                  return { data: { preview_ref: tok(n), can_confirm: true, count: 1, rows: [], deleted: [], warnings: [],
-                    write_context: { write_token: tok(n), expires_at: '2099-01-01T00:00:00', capabilities: { 'batch.import_confirm': true }, blocked_reasons: [] } } };
+                  const validExpiry = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+                  return { data: { preview_ref: tok(n), can_confirm: true, count: 1, rows: [], deleted: [], warnings: [], expires_at: validExpiry,
+                    write_context: { write_token: tok(n), expires_at: validExpiry, capabilities: { 'batch.import_confirm': true }, blocked_reasons: [] } } };
                 },
                 command: async (_k, _a, _r, body) => {
                   bfSent.push(body.write_token);
                   const outcome = bfOutcome; bfOutcome = null;
                   if (outcome) throw outcome;
-                  return { result: 'committed', receipt_ref: tok('r' + (++bfReceipts)), data: {} };
+                  return {
+                    ok: true, result: 'committed', receipt_ref: tok('r' + (++bfReceipts)), replayed: false, warnings: [],
+                    data: { items: [{ entity_ref: ref(1), business_code: 'B-1', result: 'committed' }], count: 1, deleted_count: 0, deleted_refs: [], mode: 'overwrite' },
+                  };
                 },
               },
               'WorkbenchTerms.js': { download_started: String },
@@ -7668,8 +8132,8 @@ def test_v52_final_r2_frontend_contracts():
               'BatchTable.jsx': () => null, 'BatchDetail.jsx': () => null, 'BatchForms.jsx': { BaseEditor: () => null, Preview: () => null },
               'BatchOperationEditor.jsx': () => null, 'BatchMaterialEditor.jsx': () => null,
             };
-            const cBF = compile({ sources: ['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js', 'shared/ui/file-input.js',
-              'shared/session/preview-session.js', 'BatchFiles.jsx', 'BatchWorkspace.jsx'].map(readSrc), check_combined: false });
+            const cBF = compile({ sources: ['shared/contract/kit.js', 'resource-contract.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/query.js', 'shared/ui/file-input.js',
+              'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchFiles.jsx', 'BatchWorkspace.jsx'].map(readSrc), check_combined: false });
             for (const out of cBF.outputs) vm.runInContext(out.code, sbBF.ctx, { filename: out.path });
             const { BatchWorkspace } = sbBF.ctx.__wbRuntime.getModule('BatchWorkspace.jsx');
             const bfEl = sbBF.document.body.appendChild(sbBF.document.createElement('div'));
@@ -7688,6 +8152,7 @@ def test_v52_final_r2_frontend_contracts():
             // ① 关窗重开：S1 → P1 → 另一页改了批次（S2）→ 确认 409 → 关窗 → 重开、重选文件 → 先读 S2，再只上传一次且首发就是 S2 → 用户确认才送 P2。
             await openImport();
             await chooseFile();
+            assert(bfButton('开始预检') && !bfButton('重新预检'), 'BM5: 首次选文件只呈现唯一主预检按钮「开始预检」');
             sbBF.click(bfButton('开始预检'));
             await sbBF.turns();
             bfServer = tok('b');
@@ -7703,6 +8168,7 @@ def test_v52_final_r2_frontend_contracts():
             assert(!bfModal(), 'BM5: 关掉导入窗');
             await openImport();
             await chooseFile();
+            assert(bfButton('开始预检') && !bfButton('重新预检'), 'BM5: 首次选文件只呈现唯一主预检按钮「开始预检」');
             sbBF.click(bfButton('开始预检'));
             await sbBF.turns();
             assert.deepEqual(bfLog, [['page', 1, undefined], ['upload', tok('a')], ['list', 1, undefined], ['upload', tok('b')]],
@@ -7711,8 +8177,10 @@ def test_v52_final_r2_frontend_contracts():
             sbBF.click(bfButton('确认导入'));
             await sbBF.turns();
             assert.deepEqual(bfSent, [tok('1'), tok('2')], 'BM5: 用户确认才送 P2');
+            assert(bfModal() && bfEl.textContent.includes('批次导入已完成：写入 1 个批次。'), 'BM5: 批次导入回执窗保持打开并展示导入汇总');
             sbBF.click(bfButton('关闭'));
             await sbBF.turns();
+            assert(!bfModal(), 'BM5: 点关闭后退出导入回执窗');
             // ② 窗内重新预检：导入成功后宿主重读列表取到 S2；新开一窗 S2 → P3 → 另一页改了批次（S3）→ 确认 409 → 点「重新预检」→ 先读 S3，再只上传一次且首发就是 S3。
             await openImport();
             await chooseFile();
@@ -7782,7 +8250,7 @@ def test_v52_final_r2_frontend_contracts():
                 ref: ref(80), business_code: 'B-80', fields: { quantity: 10 }, operations: [],
                 materials: {
                   requirements: [
-                    { row_key: 'rk-82', material_ref: existingMat, business_code: 'M-EX', label: '存量料', unit: 'kg', required_quantity: 10, available_quantity: 0, operation_ref: null, stage_operation_label: null, review_required: false, arrivals: [], issues: [] },
+                    { row_key: 'rk-82', material_ref: existingMat, business_code: 'M-EX', label: '存量料', unit: 'kg', required_quantity: 10, available_quantity: 0, operation_ref: null, review_required: false, arrivals: [], issues: [] },
                   ],
                 },
                 write_context: { write_token: tok('1'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] },
@@ -7794,7 +8262,7 @@ def test_v52_final_r2_frontend_contracts():
               });
               const el = sb.document.body.appendChild(sb.document.createElement('div'));
               const root18 = sb.ctx.ReactDOM.createRoot(el);
-              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, onCommitted() {}, onClose() {} })));
+              sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MatHost, { source: { meta: {}, data: baseEntity }, command: cmd, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {} })));
               await sb.turns();
               // Add M-OFF (unit '件'), then switch choices to add M-DEL (unit 'kg')
               sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '选择物料'), { target: { value: offPageMat } });
@@ -7885,6 +8353,10 @@ def test_v52_final_r2_frontend_contracts():
                       },
                     };
                   },
+                  lookupJob: async jobRef => {
+                    if (readFail) throw Object.assign(new Error('查询维护结果失败'), { code: 'read_failed' });
+                    return { kind: 'file_operation', operation: { job_ref: jobRef, action: 'create', state: 'succeeded', terminal: true, code: 'ok', message: '完成', updated_at: '2026-10-10T09:00:00', audit_persisted: true, history: [] } };
+                  },
                   command: async () => {
                     cmdCalls++;
                     if (failKind === 'timeout') throw Object.assign(new Error('响应超时'), { code: 'timeout', status: null, confirmedUncommitted: false });
@@ -7956,8 +8428,8 @@ def test_v52_final_r2_frontend_contracts():
               await latestCmd.execute('create', tok('w'), {});
               assert.equal(cmdCalls, cmdsBeforeBlocked, 'MAJOR 2: second execute is blocked while unconfirmedFile is active');
               const disabledAckBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '已核对维护记录');
-              assert.ok(disabledAckBtn && disabledAckBtn.disabled === true, 'MAJOR 2: 已核对维护记录 stays disabled when backup record read failed');
-              assert.equal(disabledAckBtn.attributes['data-reason'], '请先成功读取最新备份与维护记录后再确认。');
+              assert.ok(disabledAckBtn && disabledAckBtn.disabled === true, 'MAJOR 2: 已核对维护记录 stays disabled when lookupJob failed');
+              assert.equal(disabledAckBtn.attributes['data-reason'], '请先按维护编号查询到明确结果后再确认。');
               // (d) Sidebar switch (unmount & remount with reset revision=0) MUST preserve unconfirmedFile latch!
               sb.ctx.ReactDOM.flushSync(() => root18.unmount());
               rev = 0;
@@ -7965,13 +8437,13 @@ def test_v52_final_r2_frontend_contracts():
               renderSM();
               await sb.turns();
               assert.ok(latestCmd.unconfirmedFile && latestCmd.locked === true, 'MAJOR 2: unconfirmedFile latch persists across component unmount/remount');
-              assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '已核对维护记录').disabled, true, 'MAJOR 2: remains disabled on remount while read fails');
-              // (e) Once record read succeeds, 已核对维护记录 unlocks and clears unconfirmedFile!
+              assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '已核对维护记录').disabled, true, 'MAJOR 2: remains disabled on remount while lookup fails');
+              // (e) Once lookupJob succeeds, 已核对维护记录 unlocks and clears unconfirmedFile!
               readFail = false;
-              sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '刷新清单'));
+              sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '再次核对结果'));
               await sb.turns();
               const enabledAckBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '已核对维护记录');
-              assert.ok(enabledAckBtn && enabledAckBtn.disabled === false, 'MAJOR 2: successful record read enables 已核对维护记录');
+              assert.ok(enabledAckBtn && enabledAckBtn.disabled === false, 'MAJOR 2: successful lookupJob enables 已核对维护记录');
               sb.click(enabledAckBtn);
               await sb.turns();
               renderSM();
@@ -7991,6 +8463,7 @@ def test_v52_final_r2_frontend_contracts():
                 item_ref: itemRef, subject: '超期风险',
                 handling: { status: 'new', owner: '张三', deadline: '2026-10-20', action: '跟进', remark: '说明', completed_at: '', completion_evidence: '', evidence_reference_text: '' },
                 allowed_transitions: ['new', 'following'], risk: {},
+                transition_rules: { reopen: null, transitions: { new: { backward: false, required_fields: [] }, following: { backward: false, required_fields: ['owner', 'deadline', 'action'] } } },
                 write_context: { write_token: tok('o'), capabilities: { transition: true } },
               };
               sb.ctx.__wbStubs = {
@@ -8029,7 +8502,7 @@ def test_v52_final_r2_frontend_contracts():
                 const command = DashboardSession.useCommand();
                 return R.createElement(DashboardHandling, {
                   basis: useWriteBasis(command.ledger, initRead), scope: { category: 'delivery', status: 'all', query: '', sort: 'subject', direction: 'asc', page: 2, size: 20, source: 'production' },
-                  command, onClose() {}, onFinish() {},
+                  command, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true },
                 });
               }
               const el = sb.document.body.appendChild(sb.document.createElement('div'));
@@ -8079,6 +8552,7 @@ def test_v52_final_r2_frontend_contracts():
                 'ResourceControls.jsx': { default: { Search: 'input' }, EmptyState: () => null, Pager: () => null },
                 'BatchContract.js': { ready: [], label: String, readyLabel: String, selection: () => [] },
                 'BatchAPI.js': { list: async () => { throw new Error('网络中断'); }, selection: async () => ({}) },
+                'PreflightAPI.js': { preferences: async () => ({ data: { input: null, chassis_batch_refs: [] } }) },
               };
               const compiled = compile({ sources: ['shared/session/query.js', 'PreflightBatchPicker.jsx'].map(readSrc), check_combined: false });
               for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
@@ -8087,7 +8561,7 @@ def test_v52_final_r2_frontend_contracts():
               const root18 = sb.ctx.ReactDOM.createRoot(el);
               sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(PreflightBatchPicker, {
                 selected: [ref(85), ref(86)], onChange: next => changes.push(next), disabled: false,
-                startDate: '2026-10-12', knownCodes: new Map(), onRememberCodes() {},
+                startDate: '2026-10-12', knownCodes: new Map(), onRememberCodes() {}, chassisRefs: [],
               })));
               await sb.turns();
               assert(!el.textContent.includes('含非当前页'), 'BM-6: read.error must NOT mislabel selected batches as non-current-page');
@@ -8099,7 +8573,7 @@ def test_v52_final_r2_frontend_contracts():
               assert.ok(cancelOne && !cancelOne.disabled);
               sb.click(cancelOne);
               assert.equal(changes.length, 1);
-              assert.equal(changes[0].length, 1, 'BM-6: per-item cancel removes only the chosen batch');
+              assert.equal(changes[0].batch_refs.length, 1, 'BM-6: per-item cancel removes only the chosen batch');
               sb.ctx.ReactDOM.flushSync(() => root18.unmount());
             }
 
@@ -8254,7 +8728,7 @@ def test_v52_final_r2_frontend_contracts():
               const confEl = sbStage.document.body.appendChild(sbStage.document.createElement('div'));
               const confRoot = sbStage.ctx.ReactDOM.createRoot(confEl);
               sbStage.ctx.ReactDOM.flushSync(() => confRoot.render(sbStage.ctx.React.createElement(PSE.Confirmation, { record: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' } })));
-              assert.equal(confEl.textContent, '已确认2026-09-09 16:00:00');
+              assert.equal(confEl.textContent, '已齐 · 齐全时间 2026-09-09 16:00:00');
               sbStage.ctx.ReactDOM.flushSync(() => confRoot.unmount());
               assert.equal(PSE.advancedDetail({ meta: { snapshot_ref: tok('1') }, data: {} }, { meta: { snapshot_ref: tok('1') }, data: {} }), false, 'AOD-21: identical snapshot_ref with null write_context is NOT advanced');
               assert.equal(PSE.advancedDetail({ meta: { snapshot_ref: tok('1') }, data: { write_context: { write_token: tok('a') } } }, { meta: { snapshot_ref: tok('1') }, data: { write_context: { write_token: tok('b') } } }), true, 'AOD-21: changed write_token IS advanced');
@@ -8266,10 +8740,11 @@ def test_v52_final_r2_frontend_contracts():
                 data: {
                   ref: ref(90),
                   operations: [
-                    { ref: op10, sequence: 10, label: '热处理1', status: 'active', source: 'external', op_type_ref: t90, op_type_label: '热处理', supplier_ref: s1, supplier_label: 'S1', external_group_ref: op20Grouped ? g90 : null, confirmation: { source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [] },
-                    { ref: op20, sequence: 20, label: '热处理2', status: 'active', source: 'external', op_type_ref: t90, op_type_label: '热处理', supplier_ref: s1, supplier_label: 'S1', external_group_ref: op20Grouped ? g90 : null, confirmation: { source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [] },
+                    { ref: op10, sequence: 10, label: '热处理1', status: 'active', source: 'external', op_type_ref: t90, op_type_label: '热处理', op_type_category: 'external', supplier_ref: s1, supplier_label: 'S1', external_group_ref: op20Grouped ? g90 : null, confirmation: { source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [], pending: null },
+                    { ref: op20, sequence: 20, label: '热处理2', status: 'active', source: 'external', op_type_ref: t90, op_type_label: '热处理', op_type_category: 'external', supplier_ref: s1, supplier_label: 'S1', external_group_ref: op20Grouped ? g90 : null, confirmation: { source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'unconfirmed', confirmed_at: null } }, issues: [], pending: null },
                   ],
                   external_groups: op20Grouped ? [{ ref: g90, start_sequence: 10, end_sequence: 20, merge_mode: 'merged', total_days: 5, supplier_ref: s1, supplier_label: 'S1', remark: '', issues: [] }] : [],
+                  supplier_candidates: { [t90]: [s1], [t91]: [s2] },
                   workflow: { route: { state: 'confirmed', confirmed_at: '2026-09-09T08:00:00.000000Z' }, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null }, stage: 'source', ready: false },
                   write_context: { write_token: snap, capabilities: { 'process.source_confirm': true }, blocked_reasons: [] },
                 },
@@ -8282,7 +8757,8 @@ def test_v52_final_r2_frontend_contracts():
                 'ProcessAPI.js': {},
                 'resource-api.js': { forNamespace: () => ({ list: async () => ({ data: { entities: [] } }) }) },
                 'shared/session/query.js': {
-                  useQuery: (_fn, deps) => {
+                  useQuery: (_fn, deps, opts) => {
+                    if (opts && opts.enabled !== undefined) return { result: null, loading: false, error: null };
                     const kind = deps && deps[0];
                     if (kind === 'op_type') {
                       return { result: { data: { entities: [{ ref: t91, business_code: 'T2', label: '电镀T2', status: 'active', fields: { category: 'external' }, relationships: {} }], page: { number: 1, size: 50, total: 1 } }, warnings: [] }, loading: false, error: null };
@@ -8395,7 +8871,7 @@ def test_v52_final_r2_frontend_contracts():
                 'WorkbenchFormat.js': { number: String },
                 'ResourceForms.jsx': { Feedback: () => null },
               };
-              const cBF = compile({ sources: ['shared/contract/kit.js', 'shared/ui/file-input.js', 'shared/session/query.js', 'shared/session/preview-session.js', 'BatchFiles.jsx'].map(readSrc), check_combined: false });
+              const cBF = compile({ sources: ['shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/ui/file-input.js', 'shared/session/query.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchFiles.jsx'].map(readSrc), check_combined: false });
               for (const out of cBF.outputs) vm.runInContext(out.code, sbBF.ctx, { filename: out.path });
               const { BatchFiles } = sbBF.ctx.__wbRuntime.getModule('BatchFiles.jsx');
               const { useSnapshotTicket } = sbBF.ctx.__wbRuntime.getModule('shared/session/query.js');
@@ -8412,15 +8888,24 @@ def test_v52_final_r2_frontend_contracts():
               sbBF.ctx.ReactDOM.flushSync(() => rProps(dropZone).onDrop({ preventDefault() {}, dataTransfer: { files: [{ name: 'a.xlsx', size: 10 }, { name: 'b.xlsx', size: 20 }] } }));
               await sbBF.turns();
               const bfAlert = sbBF.document.find(n => n.attributes.role === 'alert');
-              assert(bfAlert && bfAlert.textContent.includes('一次只能选择一个 XLSX 文件。'), 'BM-14: multi-file drop rejected with explicit error');
+              assert(bfAlert && bfAlert.textContent.includes('一次只能上传一个文件。'), 'BM-14: multi-file drop rejected with explicit error');
               assert.equal(sbBF.document.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检').disabled, true, 'BM-14: multi-file drop clears selected file');
-              // Selecting 1 file then clicking 更换文件 (chooseFile([])) clears file WITHOUT error
+              // Selecting 1 file then clicking 更换文件 triggers the hidden file input directly; native cancel keeps ok.xlsx without error, and picking a valid file replaces it in one step.
               sbBF.change(sbBF.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file'), { target: { files: [{ name: 'ok.xlsx', size: 10 }], value: '' } });
               await sbBF.turns();
               assert(!sbBF.document.find(n => n.attributes.role === 'alert'), 'BM-14: selecting one file shows no error');
+              const hiddenInput = sbBF.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+              let pickerClicks = 0;
+              hiddenInput.click = () => { pickerClicks++; };
               sbBF.click(sbBF.document.find(n => n.tagName === 'BUTTON' && n.textContent === '更换文件'));
               await sbBF.turns();
-              assert(!sbBF.document.find(n => n.attributes.role === 'alert'), 'BM-14: chooseFile([]) clears file without error');
+              assert.equal(pickerClicks, 1, 'BM-14: 更换文件 directly opens hidden file input');
+              sbBF.change(hiddenInput, { target: { files: [], value: '' } });
+              await sbBF.turns();
+              assert(!sbBF.document.find(n => n.attributes.role === 'alert') && bfEl.textContent.includes('ok.xlsx'), 'BM-14: native cancel keeps current file without error');
+              sbBF.change(hiddenInput, { target: { files: [{ name: 'next.xlsx', size: 12 }], value: '' } });
+              await sbBF.turns();
+              assert(!sbBF.document.find(n => n.attributes.role === 'alert') && bfEl.textContent.includes('next.xlsx'), 'BM-14: picking a new valid file replaces current file directly');
               sbBF.ctx.ReactDOM.flushSync(() => bfRoot.unmount());
             }
 
@@ -8517,8 +9002,15 @@ def test_v52_final_r2_frontend_contracts():
               })));
               await sb.turns();
               inScope = false;
-              cmdState.phase = 'done';
-              sb.ctx.ReactDOM.flushSync(() => detailProps.onDone({}));
+              // 确收的报工命令：冻结提交与回执同真实命令会话（回执带本次顺带加入的设备授权，这里为空）。
+              Object.assign(cmdState, { phase: 'done', intent: { kind: 'execution', action: 'create', ref: taskRef, input: { declared_operator: '' } },
+                result: { result: 'committed', data: { machine_permissions_added: [] } } });
+              // 单条报工确收后由 FieldWorkspace 的 effect 自动收口（详情不再交 onDone）：再渲染一次让它看到 done。
+              assert.equal('onDone' in detailProps, false, 'MAJOR 7: 详情不再收 onDone，确收收口归 FieldWorkspace');
+              sb.ctx.ReactDOM.flushSync(() => root2.render(R.createElement(FieldWorkspace, {
+                initialContext: { plan_ref: planRef, task_ref: taskRef, operation_ref: opRef, scope: { state: 'started' } },
+                onNavigate() {},
+              })));
               await sb.turns();
               assert.equal(listCalls.at(-1).body.check_task_ref, taskRef, 'MAJOR 7: done() sends check_task_ref');
               assert(sb.document.body.textContent.includes('已保存并刷新最新报工。'), 'MAJOR 7: done() shows save completion notice without 404 when leaving filter');
@@ -8546,8 +9038,9 @@ def test_v52_final_r2_frontend_contracts():
               sbFD.ctx.ReactDOM.flushSync(() => fdRoot.render(Rfd.createElement(FieldDetail, {
                 taskRef, scope: { plan_ref: planRef }, returnContext: null, snapshot: null, parentError: new Error('列表读取失败'),
                 revision: 0, command: commandStub({ busy: false }), editor: { taskRef, action: 'create' }, retained: null, guardOwner: 'fd-g',
-                taskOutOfScope: false, reportRetired: false, onTaskStatus() {},
-                onDraft() {}, onEdit() {}, onCloseEditor: () => { closedEd++; }, onDone() {}, onNavigate() {}, nextDraft: null, onContinueReady() {}, onRefresh() {},
+                taskOutOfScope: false, reportRetired: false,
+                isCurrentOfficial: false, refreshing: false, progress: { locked: false }, onTaskStatus() {},
+                onDraft() {}, onEdit() {}, onCloseEditor: () => { closedEd++; }, onNavigate() {}, nextDraft: null, onContinueReady() {}, onRefresh() {},
               })));
               assert(!fdEl.textContent.includes('正在读取逐次报工'), 'MAJOR 7: FieldDetail does not hang on loading when !snapshot && parentError');
               assert(fdEl.textContent.includes('列表读取失败'), 'MAJOR 7: FieldDetail renders parentError');
@@ -8575,7 +9068,7 @@ def test_v52_final_r2_frontend_contracts():
               }
               assert.throws(() => SMA.pageContext({ tab: 'backups', records: { backups: { selection: { key: 'k-bad', record_kind: 'backup_event' } } } }), /失效/);
 
-              const readQueries = [];
+              const readQueries = [], lookedUpJobs = [];
               let cmdCalls = 0, rejectInFlight = null, verifyShouldFail = false, latestCmd = null;
               const sb = createReact18Sandbox({});
               const R = sb.ctx.React;
@@ -8592,14 +9085,20 @@ def test_v52_final_r2_frontend_contracts():
                       return { data: { values: { auto_backup_enabled: 'yes' }, defaulted_fields: [], write_context: { write_token: tok('c') } } };
                     }
                     readQueries.push({ kind, ...input });
-                    const isUnfiltered = !input.query && !input.type && !input.status && !input.level && !input.file && !input.start && !input.end && input.page === 1 && input.page_size === 50 && input.snapshot_ref === '';
-                    if (isUnfiltered && verifyShouldFail) throw Object.assign(new Error('核对读取失败'), { code: 'read_failed' });
                     const rows = input.query === 'no-match' ? [] : [
                       { key: 'ev-c', record_kind: 'backup_create_event', event_source: 'external_maintenance_journal', type: 'backup_create', status: 'succeeded', time: '2026-10-10T09:10:00', summary: '新增备份 · manual_01.db', body: '' },
                     ];
                     return {
                       meta: { snapshot_ref: tok('s'), as_of: '2026-10-10T09:10:00' },
                       data: { rows, sources: [], page: { number: 1, size: input.page_size || 10, total: rows.length, pages: 1 }, capabilities: { blocked_reason: '' }, create_context: { write_token: tok('w') } },
+                    };
+                  },
+                  lookupJob: async jobRef => {
+                    lookedUpJobs.push(jobRef);
+                    if (verifyShouldFail) throw Object.assign(new Error('核对查询失败'), { code: 'read_failed' });
+                    return {
+                      kind: 'file_operation',
+                      operation: { job_ref: jobRef, action: 'create', state: 'succeeded', terminal: true, code: 'ok', filename: 'manual_01.db', message: '新增备份 · manual_01.db', updated_at: '2026-10-10T09:10:00', audit_persisted: true, history: [] },
                     };
                   },
                   command: async () => {
@@ -8660,14 +9159,14 @@ def test_v52_final_r2_frontend_contracts():
               assert.ok(ackDisabled && ackDisabled.disabled === true, 'B1: 已核对维护记录 stays disabled on verify error');
 
               verifyShouldFail = false;
-              sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新读取维护记录'));
+              sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '再次核对结果'));
               await sb.turns();
-              const unfilteredCalls = readQueries.filter(q => q.kind === 'backups' && q.query === '' && q.page === 1 && q.page_size === 50 && q.snapshot_ref === '');
-              assert(unfilteredCalls.length >= 2, 'B1: independent unfiltered backups verification calls were issued');
-              assert(el.textContent.includes('新增备份 · manual_01.db'), 'B1: Outcome renders candidate external_maintenance_journal event summary');
+              assert(lookedUpJobs.length >= 2, 'B1: exact job_ref lookup verification calls were issued');
+              assert.equal(readQueries.filter(q => q.page_size === 50).length, 0, 'B1: no 50-row blind scan');
+              assert(el.textContent.includes('新增备份 · manual_01.db'), 'B1: Outcome renders exact job_ref verification summary');
               assert(el.textContent.includes('当前筛选下暂无记录'), 'B1: records table remained filtered empty');
               const ackEnabled = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '已核对维护记录');
-              assert.ok(ackEnabled && ackEnabled.disabled === false, 'B1: unfiltered verification unlocks 已核对维护记录 despite filtered empty table');
+              assert.ok(ackEnabled && ackEnabled.disabled === false, 'B1: exact job_ref verification unlocks 已核对维护记录 despite filtered empty table');
 
               const cfgEl = sb.document.body.appendChild(sb.document.createElement('div'));
               const cfgRoot = sb.ctx.ReactDOM.createRoot(cfgEl);
@@ -8729,7 +9228,7 @@ def test_v52_final_r2_frontend_contracts():
                 ref: ref(200), business_code: 'B-200', fields: { quantity: 30 }, operations: [],
                 materials: {
                   requirements: [
-                    { row_key: 'rk-201', material_ref: existingMat, business_code: 'M-1', label: '铜棒', unit: 'kg', required_quantity: 30, available_quantity: 0, operation_ref: null, stage_operation_label: null, review_required: false, arrivals: [{ arrival_date: '2026-10-20', quantity: '20' }], issues: [] },
+                    { row_key: 'rk-201', material_ref: existingMat, business_code: 'M-1', label: '铜棒', unit: 'kg', required_quantity: 30, available_quantity: 0, operation_ref: null, review_required: false, arrivals: [{ arrival_date: '2026-10-20', quantity: '20' }], issues: [] },
                   ],
                 },
                 write_context: { write_token: tok('1'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] },
@@ -8748,7 +9247,7 @@ def test_v52_final_r2_frontend_contracts():
               // 宿主按 BatchWorkspace 的口径持有批次详情写入依据（现值与最近一次刷新失败），编辑器从它取资料并向它发布。
               const detailSource = { meta: {}, data: baseEntity };
               function MaterialsHost() {
-                return R.createElement(MatHost, { source: detailSource, command: { ...cmd }, onCommitted() {}, onClose() {} });
+                return R.createElement(MatHost, { source: detailSource, command: { ...cmd }, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onClose() {} });
               }
               const renderBM = () => sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MaterialsHost)));
               renderBM();
@@ -8810,7 +9309,7 @@ def test_v52_final_r2_frontend_contracts():
                   materials: {
                     requirements: [
                       { ...baseEntity.materials.requirements[0], available_quantity: 10, arrivals: [{ arrival_date: '2026-10-20', quantity: '10' }] },
-                      { row_key: 'rk-202', material_ref: newMat, business_code: 'M-NEW', label: '新料', unit: '件', required_quantity: 5, available_quantity: 0, operation_ref: null, stage_operation_label: null, review_required: false, arrivals: [], issues: [] },
+                      { row_key: 'rk-202', material_ref: newMat, business_code: 'M-NEW', label: '新料', unit: '件', required_quantity: 5, available_quantity: 0, operation_ref: null, review_required: false, arrivals: [], issues: [] },
                     ],
                   },
                   write_context: { write_token: tok('4'), capabilities: { 'batch.materials_update': true }, blocked_reasons: [] },
@@ -8840,9 +9339,32 @@ def test_v52_final_r2_frontend_contracts():
               taCtx.window = taCtx;
               for (const out of taCompiled.outputs) vm.runInContext(out.code, taCtx, { filename: out.path });
               const TA = taCtx.__wbRuntime.getModule('TrialAdoptionAPI.js');
-              const sRef = ref(301);
-              const src = TA.source({ scenario_ref: sRef, draft_ref: ref(302), status: 'saved', baseline: { plan_ref: ref(303), version: 1 }, task_count: 4, scenario_task_count: 4 });
+              const RA = taCtx.__wbRuntime.getModule('RunAdoptionAPI.js');
+              const sRef = ref(301), dRef = ref(302), pRef = ref(303);
+              const src = TA.source({ scenario_ref: sRef, draft_ref: dRef, status: 'saved', baseline: { plan_ref: pRef, version: 1 }, task_count: 4, scenario_task_count: 4 });
               assert.equal(src.scenario_ref, sRef, 'F1: TrialAdoptionAPI.source accepts saved scenario without tasks_complete');
+              // R1: RunAdoptionAPI 与 TrialAdoptionAPI 共享准入契约（admitInput / INPUT_FIELDS / invalidatesAdoptionPreview）及草稿 revision 绑定。
+              assert.deepEqual(Array.from(TA.SAVE_AND_ADOPT_FIELDS), ['name', ...RA.INPUT_FIELDS], 'R1: SAVE_AND_ADOPT_FIELDS extends RunAdoptionAPI.INPUT_FIELDS');
+              assert.deepEqual(JSON.parse(JSON.stringify(RA.admitInput({ reason: '  ', declared_operator: ' 王工 ' }))), { values: { declared_operator: '王工' }, fields: [] });
+              assert.deepEqual(JSON.parse(JSON.stringify(RA.admitInput({ reason: '原因', declared_operator: '  ' }))), { values: null, fields: [{ path: 'declared_operator', message: '请填写经办人。' }] });
+              assert.deepEqual(JSON.parse(JSON.stringify(TA.saveAndAdoptInput({ name: ' 方案一 ', reason: ' 调整确认 ', declared_operator: ' 王工 ' }))), { name: '方案一', reason: '调整确认', declared_operator: '王工' });
+              assert.throws(
+                () => TA.saveAndAdoptInput({ name: '   ', reason: '', declared_operator: '  ' }),
+                err => err.message === '请填写试调方案名称。' && JSON.stringify(err.fields.map(f => f.path)) === JSON.stringify(['name', 'declared_operator']),
+                'R1: saveAndAdoptInput aggregates name error ahead of shared RunAdoptionAPI.admitInput operator error'
+              );
+              assert.throws(
+                () => TA.saveAndAdoptInput({ name: '有效名', reason: '', declared_operator: '  ' }),
+                err => err.message === '请填写经办人。' && JSON.stringify(err.fields.map(f => f.path)) === JSON.stringify(['declared_operator']),
+                'R1: saveAndAdoptInput delegates blank declared_operator to shared RunAdoptionAPI.admitInput'
+              );
+              assert.equal(RA.invalidatesAdoptionPreview({ confirmedUncommitted: true, fields: [{ path: 'name' }] }, TA.SAVE_AND_ADOPT_FIELDS), false, 'R1: editable name 422 keeps save-and-adopt preview');
+              assert.equal(RA.invalidatesAdoptionPreview({ confirmedUncommitted: true, fields: [{ path: 'name' }] }), true, 'R1: non-editable name 422 invalidates standard adoption preview');
+              assert.equal(RA.invalidatesAdoptionPreview({ confirmedUncommitted: true, fields: [] }, TA.SAVE_AND_ADOPT_FIELDS), true, 'R1: non-field confirmed failure invalidates preview');
+              const dSrc = TA.draftSource({ draft_ref: dRef, revision: 3, baseline: { plan_ref: pRef, version: 1 }, task_count: 5 });
+              assert.equal(dSrc.revision, 3, 'R1: draftSource binds draft revision');
+              assert.equal(TA.sameDraft(dSrc, { draft_ref: dRef, expected_revision: 3, baseline: { plan_ref: pRef, version: 1 } }), true, 'R1: sameDraft matches equal revision');
+              assert.equal(TA.sameDraft(dSrc, { draft_ref: dRef, expected_revision: 2, baseline: { plan_ref: pRef, version: 1 } }), false, 'R1: sameDraft rejects mismatched revision');
 
               const fcCompiled = compile({ sources: ['shared/contract/kit.js', 'FieldContract.js', 'FieldAPI.js'].map(readSrc), check_combined: false });
               let mockPageResponse = null;
@@ -8860,13 +9382,12 @@ def test_v52_final_r2_frontend_contracts():
               const FA = fcCtx.__wbRuntime.getModule('FieldAPI.js');
               const rawList = { meta: { snapshot_ref: tok('f') }, data: { scope: { plan_ref: ref(310) }, page: { number: 2, size: 20, total: 25, pages: 2 }, tasks: [] } };
               mockPageResponse = rawList;
-              const clamped = await FA.readView({ plan_ref: ref(310), page: 3, size: 20 });
+              const clamped = await FA.list({ plan_ref: ref(310), page: 3, size: 20 });
               assert.equal(clamped.data.page.number, 2, 'E1: FieldAPI accepts clamped page on new-snapshot browse');
-              // 恢复的浏览位置带原任务和原页号：给排在它前面的任务报工后，原任务仍在筛选里但挪到了第 1 页；后端按任务定位到新页，现场不悄悄换页。
+              // 恢复的浏览位置带原任务和原页号：给排在它前面的任务报工后，原任务仍在筛选里但挪到了第 1 页；后端按任务定位到它现在所在的页，现场照这一页显示。
               mockPageResponse = { meta: { snapshot_ref: tok('f') }, data: { scope: { plan_ref: ref(310) }, page: { number: 1, size: 20, total: 25, pages: 2 }, tasks: [{ task_ref: ref(311), operation_ref: ref(312) }] } };
               const restoredTask = { plan_ref: ref(310), task_ref: ref(311), operation_ref: ref(312), size: 20 };
-              await assert.rejects(FA.readView({ ...restoredTask, page: 2 }), { message: '原任务所在页已变化，没有切换到其他页。' }, 'E1: restored task that moved pages is reported, not swapped');
-              assert.equal((await FA.readView({ ...restoredTask, page: 1 })).data.page.number, 1, 'E1: restored task still on its page reads through');
+              assert.equal((await FA.list({ ...restoredTask, page: 2 })).data.page.number, 1, 'E1: restored task that moved pages reads the page the backend located it on');
 
               const planRef = ref(320), taskRef = ref(321), opRef = ref(322);
               const listBodies = [], guardMessages = [];
@@ -8948,16 +9469,16 @@ def test_v52_final_r2_frontend_contracts():
 
               cmdState.unconfirmed = true;
               renderFW();
-              assert(guardMessages.at(-2).message.includes('尚未确认'), 'E1: dirty guard uses unconfirmed message when command.unconfirmed');
+              assert(guardMessages.slice(-3).some(g => g.dirty && g.message.includes('尚未确认')), 'E1: dirty guard uses unconfirmed message when command.unconfirmed');
               cmdState.unconfirmed = false;
 
-              cmdState.phase = 'done';
+              Object.assign(cmdState, { phase: 'done', intent: { kind: 'execution', action: 'create', ref: taskRef, input: { declared_operator: '' } },
+                result: { result: 'committed', data: { machine_permissions_added: [] } } });
               cmdState.meta = { continueAfter: true, previousContext: { write_token: tok('1') }, taskRef, operationRef: opRef };
               nextPageNum = 1;
               renderFW();
-              sb.ctx.ReactDOM.flushSync(() => detailProps.onDone({ type: 'click', target: {} }));
               await sb.turns();
-              assert.ok(detailProps.nextDraft && detailProps.nextDraft.continueAfter === true, 'E1: done() preserves command.meta.continueAfter even when invoked with click event');
+              assert.ok(detailProps.nextDraft && detailProps.nextDraft.continueAfter === true, 'E1: 确收后由 FieldWorkspace 自动收口，保留 command.meta.continueAfter 交给下一条');
               sb.ctx.ReactDOM.flushSync(() => root18.unmount());
 
               const feSb = createReact18Sandbox({});
@@ -9007,7 +9528,7 @@ def test_v52_final_r2_frontend_contracts():
               const firstRead = { data: { task: firstTask } }, refreshedRead = { data: { task: refreshedTask } };
               const renderFE = (read) => feSb.ctx.ReactDOM.flushSync(() => feRoot.render(Rfe.createElement(FieldEditorHost, {
                 read, task: read.data.task, record: null, action: 'create', command: feCmd, retained: null,
-                onDraft() {}, onRefresh() {}, onClose() {}, onDone() {},
+                onDraft() {}, onRefresh() {}, onClose() {},
               })));
               renderFE(firstRead);
               // 用首读写票提交被明确判过期：会话登记所发写票并进入过期拒绝态。
@@ -9097,7 +9618,6 @@ def test_resource_and_outsourcing_typed_dto_rendering_contracts():
             },
             'WorkPeriodFields.jsx': () => null,
             'OutsourcingContract.js': { fields: [], labels: {}, states: {} },
-            'OutsourcingSession.js': {},
             'WorkbenchTerms.js': { outcomes: { done: String } },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'g', confirmLeave: async () => true },
           },
@@ -9122,21 +9642,31 @@ def test_resource_and_outsourcing_typed_dto_rendering_contracts():
           return node && typeof node === 'object' ? [node, ...all(node.props && node.props.children)] : [];
         };
 
-        // OD-3: ResourceMetrics unloaded vs material (low_stock unconfigured) vs machine counts
+        // OD-3: ResourceMetrics 未读取态、物料计数（物料没有低库存口径，只有三张卡）与设备组数；列数随这一类的卡数。
         const { ResourceMetrics } = w.__wbRuntime.getModule('ResourceMetrics.jsx');
         const unloaded = expand(ResourceMetrics({ node: 'material', data: null }));
         const unloadedCards = all(unloaded).filter(n => n.props && n.props.className === 'stat wb-metric');
-        assert.deepEqual(unloadedCards.map(c => text(c.props.children[1])), ['未读取', '未读取', '未读取', '未读取']);
-        assert.deepEqual(unloadedCards.map(c => c.props['data-tone']), ['neutral', 'neutral', 'neutral', 'neutral']);
+        assert.deepEqual(unloadedCards.map(c => text(c.props.children[1])), ['未读取', '未读取', '未读取']);
+        assert.deepEqual(unloadedCards.map(c => c.props['data-tone']), ['neutral', 'neutral', 'neutral']);
+        assert.equal(unloaded.props.style['--wb-columns'], 3);
 
         const materialLoaded = expand(ResourceMetrics({
           node: 'material',
-          data: { metrics: { scope: 'filtered', counts: { total: 4, active: 3, inactive: 1, stock_unknown: 0 }, basis: { low_stock: '尚未设置低库存阈值。' } } },
+          data: { metrics: { scope: 'filtered', counts: { total: 4, active: 3, inactive: 1 }, basis: {} } },
         }));
         const materialCards = all(materialLoaded).filter(n => n.props && n.props.className === 'stat wb-metric');
-        assert.deepEqual(materialCards.map(c => text(c.props.children[1])), ['4', '3', '未设阈值', '1']);
-        assert.deepEqual(materialCards.map(c => c.props['data-tone']), ['primary', 'ok', 'neutral', 'neutral']);
-        assert.equal(materialCards[2].props.title, '尚未设置低库存阈值。');
+        assert.deepEqual(materialCards.map(c => text(c.props.children[1])), ['4', '3', '1']);
+        assert.deepEqual(materialCards.map(c => c.props['data-tone']), ['primary', 'ok', 'neutral']);
+
+        const machineLoaded = expand(ResourceMetrics({
+          node: 'machine',
+          data: { metrics: { scope: 'filtered', counts: { total: 5, active: 3, maintain: 1, groups: 2 }, basis: { groups: '筛选范围内设备实际绑定的不同设备组数。' } } },
+        }));
+        const machineCards = all(machineLoaded).filter(n => n.props && n.props.className === 'stat wb-metric');
+        assert.deepEqual(machineCards.map(c => text(c.props.children[0])), ['设备总数', '可用', '停机', '已关联设备组']);
+        assert.deepEqual(machineCards.map(c => text(c.props.children[1])), ['5', '3', '1', '2']);
+        assert.equal(machineCards[3].props.title, '筛选范围内设备实际绑定的不同设备组数。');
+        assert.equal(machineLoaded.props.style['--wb-columns'], 4);
 
         // OD-4: ResourceDetailRelations renders non-negative auth count and boolean qualification_matches directly
         const { ResourceDetailRelations } = w.__wbRuntime.getModule('ResourceDetailRelations.jsx');
@@ -9252,7 +9782,7 @@ def test_resource_and_outsourcing_typed_dto_rendering_contracts():
         // R8 OD-3: ResourceTables renders op_type columns directly from explicit 'internal' / 'external' category
         const { ResourceTables } = w.__wbRuntime.getModule('ResourceTables.jsx');
         const intTable = expand(ResourceTables({
-          kind: 'op_type', category: 'internal', scope: { query: '' }, matchingCount: 1,
+          kind: 'op_type', category: 'internal', scope: { query: '', column_filters: {} }, matchingCount: 1,
           entities: [{
             ref: '5'.repeat(48), business_code: 'T-INT', label: '车削',
             fields: { category: 'internal', default_merge_mode: null, remark: '三班制' },
@@ -9262,7 +9792,7 @@ def test_resource_and_outsourcing_typed_dto_rendering_contracts():
           onSelect() {}, onOpen() {}, onDelete() {}, onSort() {}, onColumnFilter() {},
         }));
         const extTable = expand(ResourceTables({
-          kind: 'op_type', category: 'external', scope: { query: '' }, matchingCount: 1,
+          kind: 'op_type', category: 'external', scope: { query: '', column_filters: {} }, matchingCount: 1,
           entities: [{
             ref: '6'.repeat(48), business_code: 'T-EXT', label: '电镀',
             fields: { category: 'external', default_merge_mode: 'merged', remark: null },
@@ -9437,6 +9967,14 @@ def test_r10_route_rows_mode_switch_and_report_whitespace_contracts():
             scrollIntoView() {}
             getClientRects() { return [{ width: 100, height: 24 }]; }
             getBoundingClientRect() { return { top: 0, left: 0, width: 1000, height: 480, right: 1000, bottom: 480 }; }
+            closest(sel) {
+              const cls = sel && sel.startsWith('.') ? sel.slice(1) : null;
+              for (let at = this; at && at.nodeType === 1; at = at.parentNode) {
+                if (cls && String(at.className || '').split(/\s+/).includes(cls)) return at;
+                if (!cls && sel && at.tagName === sel.toUpperCase()) return at;
+              }
+              return null;
+            }
             find(pred) {
               if (pred(this)) return this;
               for (const c of this.childNodes) if (c.find) { const hit = c.find(pred); if (hit) return hit; }
@@ -9468,6 +10006,7 @@ def test_r10_route_rows_mode_switch_and_report_whitespace_contracts():
             console, Object, Array, String, Number, Boolean, Date, Intl, JSON, Promise, Set, Map, Math, RegExp, Error, TypeError,
             DOMException, AbortController, URLSearchParams, setTimeout, clearTimeout, setImmediate, queueMicrotask,
             MessageChannel, performance, HTMLIFrameElement: class {},
+            ResizeObserver: class { observe() {} disconnect() {} },
             innerHeight: 900, matchMedia: () => ({ matches: false }),
             addEventListener() {}, removeEventListener() {},
             requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
@@ -9531,7 +10070,7 @@ def test_r10_route_rows_mode_switch_and_report_whitespace_contracts():
                     counts: { operations: ops.length, recognized: 0, unknown: ops.length },
                     normalized_input: '10: 5轴铣',
                     baseline: { operation_count: 0, external_group_count: 0, has_published_template: false },
-                    changes: { added: [10], removed: [], retained: [], same_sequence_changed: [] },
+                    changes: { added: [10], removed: [], retained: [], text_corrected: [], same_sequence_changed: [] },
                     write_context: { write_token: tok('w'), capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
                   },
                   meta: { source: 'production' },
@@ -9586,7 +10125,7 @@ def test_r10_route_rows_mode_switch_and_report_whitespace_contracts():
           const EntryHost = props => { entryBasis = useWriteBasis(props.command.ledger, entryInit); return R.createElement(ProcessRouteEntry, { ...props, basis: entryBasis }); };
           sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(EntryHost, {
             command: cmd, guardOwner: 'r10-g', active: true, disabled: false,
-            reloadingPart: false, refreshState: {}, onRefresh() {}, subjectRetired: false,
+            reloadingPart: false, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, subjectRetired: false,
             onClose() {}, onDirty() {},
             onReloadPart: async () => ({ fresh: entryFresh, commit: () => { entryBasis.publish(entryFresh); return true; } }),
           })));
@@ -9675,7 +10214,7 @@ def test_r10_route_rows_mode_switch_and_report_whitespace_contracts():
             },
           };
           const compiled = compile({
-            sources: ['shared/contract/kit.js', 'WorkbenchFormat.js', 'WorkbenchTerms.js', 'shared/session/query.js', 'shared/ui/Table.jsx', 'shared/ui/Metric.jsx', 'ReportEvidence.jsx', 'WorkbenchDetailPanel.jsx', 'ReportTable.jsx', 'ReportDetail.jsx'].map(readSrc),
+            sources: ['shared/contract/kit.js', 'WorkbenchFormat.js', 'WorkbenchTerms.js', 'shared/session/query.js', 'shared/ui/Metric.jsx', 'ReportEvidence.jsx', 'WorkbenchDetailPanel.jsx', 'ArrangementExecutor.js', 'ReportTable.jsx', 'ReportDetail.jsx'].map(readSrc),
             check_combined: false,
           });
           for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
@@ -9764,7 +10303,7 @@ def test_r10_route_rows_mode_switch_and_report_whitespace_contracts():
           assert.deepEqual(bodyRows(recordsTable)[0].slice(2), ['未填写未填写', '0', '未填写', '未填写未填写', '未填写'],
             '报工记录：没填的时刻、工时、备注写“未填写”，数量 0 照写');
           // 报工更正前后的值与报工导出同字：时刻空格写法保留秒、工时原精度无单位、没有值写“未知”、空备注原样；新建记录写“新增，无原值”。
-          const revisionTables = detailAside.findAll(n => n.tagName === 'TABLE' && n.className.includes('rw-record-detail')).map(bodyRows);
+          const revisionTables = detailAside.findAll(n => n.tagName === 'TABLE' && n.attributes['aria-label'] === '报工更正前后的值').map(bodyRows);
           assert.deepEqual(revisionTables, [
             [['实际开工', '新增，无原值', '2026-10-12 08:00:00'], ['本次实际结束', '新增，无原值', '未知'],
               ['本次完成数量', '新增，无原值', '10'], ['有效加工工时（小时）', '新增，无原值', '1.2345'], ['备注', '新增，无原值', '']],
@@ -9894,6 +10433,7 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
             console, Object, Array, String, Number, Boolean, Date, Intl, JSON, Promise, Set, Map, Math, RegExp, Error, TypeError,
             DOMException, AbortController, URLSearchParams, setTimeout, clearTimeout, setImmediate, queueMicrotask,
             MessageChannel, performance, HTMLIFrameElement: class {},
+            ResizeObserver: class { observe() {} disconnect() {} },
             innerHeight: 900, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {},
             requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
             document: doc, navigator: { userAgent: 'node-test' }, location: { origin: 'http://localhost', href: 'http://localhost/' },
@@ -9949,6 +10489,13 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
               assert(bcErr && bcErr.message.includes(expectedSubstring), 'Expected business_code error containing ' + expectedSubstring + ', got: ' + JSON.stringify(admitted.errors));
             };
 
+            // 批次新增表单只把真正为空的批次号、计划号按没填（null）提交；只填了空格、带首尾空格都原样提交，由后端同一套编号准入拒绝。
+            const batchDraft = code => ({ plan_code: '', business_code: code, part_ref: ref(1), quantity: '10', due_date: '', priority: 'normal', ready_status: 'yes', ready_date: '', remark: '' });
+            const admittedBatch = code => {
+              const admitted = BatchC.admitDraft(batchDraft(code), null);
+              assert.equal(JSON.stringify(admitted.errors), '[]', 'Batch code admission defers spacing to the backend: ' + JSON.stringify(code));
+              return admitted.body;
+            };
             for (const cp of __ALL_CODEPOINTS__) {
               const ch = String.fromCodePoint(cp);
               for (const padded of [ch + 'CODE1', 'CODE1' + ch, ch + 'CODE1' + ch]) {
@@ -9957,19 +10504,29 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
                 assertCodeError(() => ResC.input('material', { business_code: padded, label: '棒材', fields: { status: 'active', unit: '件', stock_qty: '5' }, relationships: {} }, null), '首尾空格');
                 assertCodeError(() => CatM.input('machine_group', { business_code: padded, label: '车床组', status: 'active', remark: '', anchor_date: '', cycle_days: '', pattern: [] }, null), '首尾空格');
                 assertCodeError(() => ProcA.createInput({ business_code: padded, label: '零件', route_raw: '', remark: '' }), '首尾空格');
-                assertAdmittedCodeError(BatchC.admitDraft({ business_code: padded, part_ref: ref(1), quantity: '10', due_date: '', priority: 'normal', ready_status: 'yes', ready_date: '', remark: '' }, null), '首尾空格');
+                assert.equal(admittedBatch(padded).business_code, padded);
               }
               assertCodeError(() => ResC.input('machine', { business_code: ch, label: '车床', fields: { status: 'active' }, relationships: {} }, null), '请填写编号');
               assertCodeError(() => CatM.input('machine_group', { business_code: ch, label: '车床组', status: 'active', remark: '', anchor_date: '', cycle_days: '', pattern: [] }, null), '请填写编号');
               assertCodeError(() => ProcA.createInput({ business_code: ch, label: '零件', route_raw: '', remark: '' }), '请填写图号');
-              assertAdmittedCodeError(BatchC.admitDraft({ business_code: ch, part_ref: ref(1), quantity: '10', due_date: '', priority: 'normal', ready_status: 'yes', ready_date: '', remark: '' }, null), '请填写批次号');
+              assert.equal(admittedBatch(ch).business_code, ch, 'A whitespace-only batch code is submitted verbatim, not as blank');
             }
+            assertAdmittedCodeError(BatchC.admitDraft(batchDraft(''), null), '请填写批次号');
 
             // Internal spaces and non-whitespace U+200B pass verbatim without stripping.
             assert.equal(ResC.input('machine', { business_code: 'M 01', label: '车床', fields: { status: 'active' }, relationships: {} }, null).business_code, 'M 01');
             assert.equal(CatM.input('machine_group', { business_code: 'GRP 01', label: '车床组', status: 'active', remark: '', anchor_date: '', cycle_days: '', pattern: [] }, null).business_code, 'GRP 01');
             assert.equal(ProcA.createInput({ business_code: 'PROC 001', label: '零件', route_raw: '', remark: '' }).business_code, 'PROC 001');
-            assert.equal(BatchC.admitDraft({ business_code: 'B 001', part_ref: ref(1), quantity: '10', due_date: '', priority: 'normal', ready_status: 'yes', ready_date: '', remark: '' }, null).body.business_code, 'B 001');
+            assert.equal(BatchC.admitDraft({ plan_code: '', business_code: 'B 001', part_ref: ref(1), quantity: '10', due_date: '', priority: 'normal', ready_status: 'yes', ready_date: '', remark: '' }, null).body.business_code, 'B 001');
+            // 计划号同样原样提交，由后端拒绝首尾空格；批次号留空、填了计划号时按没填（null）提交，由后端按“计划号-图号”生成批次号。
+            const planDraft = code => ({ business_code: '', plan_code: code, part_ref: ref(1), quantity: '10', due_date: '', priority: 'normal', ready_status: 'yes', ready_date: '', remark: '' });
+            const paddedPlan = BatchC.admitDraft(planDraft(' JH-1'), null);
+            assert.equal(JSON.stringify(paddedPlan.errors), '[]');
+            assert.equal(paddedPlan.body.plan_code, ' JH-1');
+            assert.equal(BatchC.admitDraft(planDraft(' '), null).body.plan_code, ' ', 'A whitespace-only plan code is submitted verbatim');
+            const planOnly = BatchC.admitDraft(planDraft('JH-1'), null).body;
+            assert.equal(planOnly.business_code, null);
+            assert.equal(planOnly.plan_code, 'JH-1');
 
             // Dirty check treats padded business_code as dirty on create drafts.
             const emptyResDraft = ResC.draft('machine', null);
@@ -10074,15 +10631,15 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
               'TrialAdoptionHistoryState.js': { restore: () => ({ tab: null }), remember() {} },
               'TrialViewState.js': {
                 useView: () => ({ value: { result_tab: 'capacity' }, change: () => true, reset() {} }),
-                defaults: () => ({ result_tab: 'capacity' }),
                 Notice: () => null,
               },
-              'TrialGantt.jsx': { resourceNames: () => r => r },
+              'TrialGantt.jsx': { resourceNames: () => r => r, drawableResourceLanes: () => ({ batch: new Set(), machine: new Set(), operator: new Set() }) },
               'TrialAdoptionHistory.jsx': () => null,
               'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+              'ResourceControls.jsx': { Issues: () => null },
             };
             const compiledT = compile({
-              sources: ['shared/contract/kit.js', 'WorkbenchFormat.js', 'WorkbenchTerms.js', 'RunGenerationContract.js', 'TrialResults.jsx'].map(readSrc),
+              sources: ['shared/contract/kit.js', 'WorkbenchFormat.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'RunGenerationContract.js', 'TrialResults.jsx'].map(readSrc),
               check_combined: false,
             });
             for (const out of compiledT.outputs) vm.runInContext(out.code, sbT.ctx, { filename: out.path });
@@ -10098,12 +10655,18 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
                 scenario_ref: null,
                 comparison: {},
                 tasks: [],
+                impacts: [],
                 resources: [],
                 change_history: [],
                 unplanned_operations: [],
                 validation: { constraints_status: 'valid', issues: [] },
                 capacity: {
                   start: '2026-10-14T00:00:00', end: '2026-10-15T00:00:00',
+                  state: 'partial',
+                  resource_common: {
+                    machine: { state: 'partial', unknown_workload_count: 0, issues: trialCalendars.unavailable.issues },
+                    operator: { state: 'not_applicable', unknown_workload_count: 0, issues: [] },
+                  },
                   resources: [
                     {
                       resource_ref: ref(1), resource_type: 'machine',
@@ -10133,7 +10696,6 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
             const RD = sbD.ctx.React;
             sbD.ctx.__wbStubs = {
               'shared/network/transport.js': {},
-              'OutsourcingWorkspace.jsx': () => null,
               'OutsourcingControls.jsx': { Facts: () => null },
               'OutsourcingContract.js': { labels: {} },
               'WorkbenchDetailPanel.jsx': ({ children }) => RD.createElement('div', { 'data-detail-panel': 'true' }, children),
@@ -10249,3 +10811,1695 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
     assert report["ok"] is True
 
 
+# 工艺界面契约共用的 React 18 沙箱：真实 React 与组件源码，只替换网络层、外观控件与文档对象。
+_PROCESS_UI_SANDBOX = r"""
+        'use strict';
+        const assert = require('node:assert/strict');
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const vm = require('node:vm');
+        const { compile } = require('./scripts/workbench/compile.cjs');
+        const { routeFetch, envelope, browser, loadTransport } = require('./tests/workbench/route_fetch.cjs');
+
+        const root = process.cwd();
+        const appDir = path.join(root, 'frontend/workbench/app');
+        const readSrc = name => ({ path: name, code: fs.readFileSync(path.join(appDir, name), 'utf8') });
+        const ref = n => String(n).padStart(48, '0');
+        const tok = c => String(c).repeat(32).slice(0, 32);
+
+        function createReact18Sandbox(stubs = {}, routes = null) {
+          const doc = { nodeType: 9, nodeName: '#document', addEventListener() {}, removeEventListener() {}, querySelector: () => null };
+          class Node {
+            constructor(nodeType, nodeName) { Object.assign(this, { nodeType, nodeName, ownerDocument: doc, parentNode: null, childNodes: [] }); }
+            get firstChild() { return this.childNodes[0] || null; }
+            get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+            get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+            get isConnected() { return doc.contains(this); }
+            appendChild(child) { return this.insertBefore(child, null); }
+            insertBefore(child, before) {
+              if (child.parentNode) child.parentNode.removeChild(child);
+              this.childNodes.splice(before ? this.childNodes.indexOf(before) : this.childNodes.length, 0, child);
+              child.parentNode = this; return child;
+            }
+            removeChild(child) { this.childNodes.splice(this.childNodes.indexOf(child), 1); child.parentNode = null; return child; }
+            contains(node) { for (let at = node; at; at = at.parentNode) if (at === this) return true; return false; }
+            get textContent() { return this.nodeType === 3 ? this.nodeValue : this.childNodes.map(c => c.textContent).join(''); }
+            set textContent(v) { for (const c of this.childNodes.slice()) this.removeChild(c); if (v !== '') this.appendChild(doc.createTextNode(v)); }
+          }
+          class Element extends Node {
+            constructor(tag, ns = 'http://www.w3.org/1999/xhtml') {
+              super(1, tag.toUpperCase());
+              Object.assign(this, { tagName: tag.toUpperCase(), attributes: {}, style: { setProperty(k, v) { this[k] = v; } }, namespaceURI: ns, _disabled: false, _value: '', _checked: false });
+            }
+            get id() { return this.attributes.id || ''; }
+            set id(v) { this.setAttribute('id', v); }
+            get className() { return this.attributes.class || ''; }
+            set className(v) { this.setAttribute('class', v); }
+            get disabled() { return this._disabled; }
+            set disabled(v) { this._disabled = Boolean(v); if (this._disabled) this.attributes.disabled = ''; else delete this.attributes.disabled; }
+            get value() { return this._value; }
+            set value(v) { this._value = v == null ? '' : String(v); }
+            get checked() { return this._checked; }
+            set checked(v) { this._checked = Boolean(v); if (this._checked) this.attributes.checked = ''; else delete this.attributes.checked; }
+            get options() { return this.findAll(n => n.tagName === 'OPTION'); }
+            setAttribute(n, v) { if (n === 'disabled') { this.disabled = true; return; } if (n === 'value') this._value = String(v); this.attributes[n] = String(v); }
+            removeAttribute(n) { if (n === 'disabled') { this.disabled = false; return; } delete this.attributes[n]; }
+            getAttribute(n) { return n in this.attributes ? this.attributes[n] : null; }
+            hasAttribute(n) { return n in this.attributes; }
+            addEventListener() {}
+            removeEventListener() {}
+            focus() { doc.activeElement = this; }
+            scrollIntoView() {}
+            find(pred) { if (pred(this)) return this; for (const c of this.childNodes) if (c.find) { const hit = c.find(pred); if (hit) return hit; } return null; }
+            findAll(pred, out = []) { if (pred(this)) out.push(this); for (const c of this.childNodes) if (c.findAll) c.findAll(pred, out); return out; }
+          }
+          doc.documentElement = new Element('html'); doc.body = new Element('body'); doc.documentElement.appendChild(doc.body); doc.activeElement = doc.body;
+          doc.createElement = tag => new Element(tag); doc.createElementNS = (ns, tag) => new Element(tag, ns);
+          doc.createTextNode = text => Object.assign(new Node(3, '#text'), { nodeValue: String(text) });
+          doc.createComment = text => Object.assign(new Node(8, '#comment'), { nodeValue: String(text) });
+          doc.contains = node => doc.documentElement.contains(node); doc.find = pred => doc.body.find(pred); doc.findAll = pred => doc.body.findAll(pred);
+          const ctx = vm.createContext({
+            console, Object, Array, String, Number, Boolean, Date, Intl, JSON, Promise, Set, Map, Math, RegExp, Error, TypeError,
+            DOMException, AbortController, URLSearchParams, FormData, setTimeout, clearTimeout, setImmediate, queueMicrotask,
+            MessageChannel, performance, HTMLIFrameElement: class {},
+            ResizeObserver: class { observe() {} disconnect() {} },
+            innerHeight: 900, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {},
+            requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+            document: null, navigator: { userAgent: 'node-test' }, location: { origin: 'http://localhost', href: 'http://localhost/' },
+            __wbStubs: stubs,
+          });
+          ctx.window = ctx; ctx.self = ctx; ctx.globalThis = ctx;
+          if (routes) {
+            browser(ctx, routeFetch(routes));
+            loadTransport(ctx);
+          }
+          ctx.document = doc;
+          for (const vendor of ['react-18.3.1.production.min.js', 'react-dom-18.3.1.production.min.js']) {
+            vm.runInContext(fs.readFileSync(path.join(root, 'static/workbench/vendor', vendor), 'utf8'), ctx, { filename: vendor });
+          }
+          const handlers = node => node[Object.keys(node).find(k => k.startsWith('__reactProps$'))];
+          const click = node => { assert(node, 'click target missing'); ctx.ReactDOM.flushSync(() => handlers(node).onClick({ preventDefault() {}, stopPropagation() {}, currentTarget: node, target: node })); };
+          const change = (node, value) => { assert(node, 'change target missing'); node.value = value; ctx.ReactDOM.flushSync(() => handlers(node).onChange({ target: node, currentTarget: node })); };
+          const toggle = (node, checked) => { assert(node, 'toggle target missing'); node.checked = checked; ctx.ReactDOM.flushSync(() => handlers(node).onChange({ target: node, currentTarget: node })); };
+          const turns = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
+          const load = names => {
+            const built = compile({ sources: names.map(readSrc), check_combined: false });
+            for (const out of built.outputs) vm.runInContext(out.code, ctx, { filename: out.path });
+            return name => ctx.__wbRuntime.getModule(name);
+          };
+          const mount = element => {
+            const host = doc.body.appendChild(doc.createElement('div'));
+            const rootNode = ctx.ReactDOM.createRoot(host);
+            ctx.ReactDOM.flushSync(() => rootNode.render(element));
+            return {
+              host,
+              render(el) { ctx.ReactDOM.flushSync(() => rootNode.render(el)); },
+              unmount() { ctx.ReactDOM.flushSync(() => rootNode.unmount()); }
+            };
+          };
+          return { ctx, document: doc, click, change, toggle, turns, load, mount };
+        }
+
+        function simpleControlsStub(R) {
+          return {
+            Button: ({ children, reason, busy, icon, transfer, reasonDisplay, ...rest }) => R.createElement('button', { ...rest, 'data-reason': reason || '' }, children),
+            Modal: ({ title, footer, children }) => R.createElement('div', { 'data-modal': title }, R.createElement('h2', null, title), children, R.createElement('div', { 'data-footer': '1' }, footer)),
+            ErrorBox: ({ error }) => error ? R.createElement('div', { 'data-error': '1' }, error.message || String(error)) : null,
+            Issues: ({ issues = [] }) => issues.length ? R.createElement('div', { 'data-issues': '1' }, issues.map((item, i) => R.createElement('span', { key: i }, item.message || String(item)))) : null,
+            FieldCell: ({ children }) => children,
+            Search: () => null,
+            Icon: () => null,
+            EmptyState: ({ title }) => R.createElement('div', null, title),
+            MetricValue: ({ children }) => children,
+          };
+        }
+"""
+
+
+def test_b2w1_process_ui_readiness_highlight_and_supplier_reassign_contract():
+    script = _PROCESS_UI_SANDBOX + r"""
+        (async () => {
+          // 1. A5 资料齐全口径：ProcessContract + ProcessStageEditor + ProcessFileContract + ProcessActionContract
+          {
+            const sb = createReact18Sandbox({
+              'WorkbenchFormat.js': { number: v => String(v), instant: v => v, dateTime: v => v },
+              'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+              'ResourceControls.jsx': null,
+              'ResourceTables.jsx': { Pager: () => null },
+              'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            });
+            const R = sb.ctx.React;
+            sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+            const getMod = sb.load([
+              'shared/contract/kit.js', 'resource-contract.js', 'ResourceTableFilterModel.js',
+              'ProcessContract.js', 'ProcessActionContract.js', 'ProcessFileContract.js', 'ProcessStageEditor.jsx',
+            ]);
+            const P = getMod('ProcessContract.js');
+            const A = getMod('ProcessActionContract.js');
+            const F = getMod('ProcessFileContract.js');
+            const E = getMod('ProcessStageEditor.jsx');
+
+            assert.equal(P.workflowStateLabel('route', 'confirmed'), '已齐');
+            assert.equal(P.workflowStateLabel('source', 'unconfirmed'), '待补');
+            assert.equal(P.workflowStateLabel('source', 'locked'), '待路线齐全');
+            assert.equal(P.workflowStateLabel('hours', 'locked'), '待归属齐全');
+
+            // ProcessStageEditor.Confirmation
+            const mDone = sb.mount(R.createElement(E.Confirmation, { record: { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' } }));
+            assert(mDone.host.textContent.includes('已齐') && mDone.host.textContent.includes('齐全时间'), mDone.host.textContent);
+            assert(!mDone.host.textContent.includes('已确认'), mDone.host.textContent);
+            mDone.unmount();
+
+            const mPending = sb.mount(R.createElement(E.Confirmation, { record: { state: 'unconfirmed', confirmed_at: null } }));
+            assert(mPending.host.textContent.includes('待补') && !mPending.host.textContent.includes('未人工确认'), mPending.host.textContent);
+            mPending.unmount();
+
+            // ProcessFileContract.confirmInput 删掉 confirm_zero_unit_hours
+            const filePayload = F.confirmInput({ preview_ref: tok('a'), affected_groups: [] }, []);
+            assert.deepEqual(Object.keys(filePayload).sort(), ['discard_group_refs', 'preview_ref']);
+
+            // ProcessActionContract.reassignSupplierBody 契约校验
+            const rBody = A.reassignSupplierBody(
+              { refs: [ref(1)], scope: { query: '', sort: [], column_filters: {} }, snapshot_ref: tok('b'), page_size: 20 },
+              ref(10),
+              ref(11),
+            );
+            assert.deepEqual(Object.keys(rBody).sort(), ['from_supplier_ref', 'page_size', 'refs', 'scope', 'snapshot_ref', 'to_supplier_ref']);
+            assert.throws(() => A.reassignSupplierBody({ refs: [ref(1)], scope: {}, snapshot_ref: tok('b'), page_size: 20 }, ref(10), ref(10)), /不能与原供应商相同/);
+            // 四种待选原因的界面文案只在 ProcessContract：逐道标识、按原因计数与拟建外协段说明；草稿判定由归属页渲染用例锁定。
+            const plain = value => JSON.parse(JSON.stringify(value));
+            assert.equal(P.sourceLabel(null), '归属未定');
+            assert.equal(P.pendingText({ code: 'op_type_required', message: '后端说明', candidate_count: null }), '待选工种');
+            // 归属页上工种和归属都空时，工种选择窗要先有归属才能用：只在这一种情形补一句先选归属。
+            assert.equal(P.pendingText({ code: 'op_type_required', message: '后端说明', candidate_count: null }, true), '待选工种 · 请先选自制或外协');
+            assert.equal(P.pendingText({ code: 'source_choice_required', message: '后端说明', candidate_count: null }, true), '待选自制或外协');
+            assert.equal(P.pendingText({ code: 'source_choice_required', message: '后端说明', candidate_count: null }), '待选自制或外协');
+            assert.equal(P.pendingText({ code: 'supplier_choice_required', message: '后端说明', candidate_count: 2 }), '待选供应商 · 有 2 家可选');
+            assert.equal(P.pendingText({ code: 'no_supplier_available', message: '后端说明', candidate_count: 0 }), '无人承接 · 暂无可用供应商');
+            assert.deepEqual(plain(P.pendingCountItems({ op_type_required: 0, source_choice_required: 2, supplier_choice_required: 0, no_supplier_available: 1 })),
+              [{ code: 'source_choice_required', tone: 'warn', text: '待选自制或外协 2 道' }, { code: 'no_supplier_available', tone: 'danger', text: '无人承接 1 道' }]);
+            assert.deepEqual(plain(P.pendingCounts([null, { code: 'op_type_required' }, { code: 'op_type_required' }, { code: 'no_supplier_available' }])),
+              { op_type_required: 2, source_choice_required: 0, supplier_choice_required: 0, no_supplier_available: 1 });
+            assert.equal(P.createdGroupText({ start_sequence: 10, end_sequence: 20, supplier_label: '热处理甲厂', total_days: 3.5 }),
+              '保存后将新增外协段 10 至 20，供应商 热处理甲厂，按统一周期 3.5 天计算一次。');
+          }
+
+          // 2. ProcessSourceEditor：待选原因按草稿的最终工种、归属、供应商与零件的可承接供应商即时算（补选供应商后旧提示消失，
+          //    合并外协段取各成员候选的交集）；换归属只清掉不相容的工种；会新增外协段时先在预检交代再保存；提交载荷不含 confirmed。
+          //    ProcessHoursEditor：单件工时 0 直接保存；归属未定的工序单列、不能填写。
+          {
+            const plain = value => JSON.parse(JSON.stringify(value));
+            const pRef = ref(201), opBoth = ref(202), opMulti = ref(203), opNone = ref(204), opNoType = ref(205), opInt = ref(206);
+            const otBoth = ref(210), otMulti = ref(211), otNone = ref(212), otInt = ref(213);
+            const sup1 = ref(220), sup2 = ref(221), supOff = ref(222);
+            const stageSubmissions = [];
+            const hourSubmissions = [];
+            let createdGroups = [], supplierRows = [];
+            const sb = createReact18Sandbox({
+              'shared/network/transport.js': { requestKey: () => tok('1') },
+              'ProcessAPI.js': {
+                stagePreview: async (_ref, action) => ({
+                  meta: { snapshot_ref: tok('2') }, warnings: [],
+                  data: { affected_groups: [], created_groups: createdGroups, write_context: { write_token: tok('3'), actions: ['process.' + action], capabilities: { ['process.' + action]: true }, blocked_reasons: [] } },
+                }),
+                command: async (_kind, action, _ref, body) => {
+                  if (action === 'source_confirm') stageSubmissions.push(body);
+                  if (action === 'hours_confirm') hourSubmissions.push(body);
+                  return { ok: true, receipt_ref: tok('4'), data: {} };
+                },
+              },
+              'resource-api.js': {
+                forNamespace: () => ({
+                  list: async (kind) => {
+                    assert.equal(kind, 'supplier', '归属页只在打开选商窗时读供应商');
+                    return { meta: { snapshot_ref: tok('5') }, warnings: [], data: { page: { number: 1, pages: 1, size: 50, total: supplierRows.length }, entities: supplierRows } };
+                  },
+                }),
+              },
+              'ResourceControls.jsx': null,
+              'ResourceForms.jsx': { Feedback: () => null },
+              'ResourceTables.jsx': { Pager: () => null },
+              'ProcessControls.jsx': () => null,
+              'ProcessGroupEditor.jsx': () => null,
+              'ProcessOpTypeCreate.jsx': () => null,
+              'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+              'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+              'WorkbenchGuards.js': { confirmLeave: async () => true, useDirtyGuard: () => 'g' },
+            });
+            const R = sb.ctx.React;
+            sb.ctx.ReactDOM.createPortal = node => node;
+            sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+            const getMod = sb.load([
+              'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ProcessContract.js',
+              'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+              'ProcessStageEditor.jsx', 'ProcessSourceEditor.jsx', 'ProcessHoursEditor.jsx',
+            ]);
+            const { useCommand } = getMod('shared/session/command-session.js');
+            const { useWriteBasis } = getMod('shared/session/write-basis.js');
+            const { ProcessSourceEditor } = getMod('ProcessSourceEditor.jsx');
+            const { ProcessHoursEditor } = getMod('ProcessHoursEditor.jsx');
+            const confirmed = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' };
+            const unconfirmed = { state: 'unconfirmed', confirmed_at: null };
+            const locked = { state: 'locked', confirmed_at: null };
+            const noPending = { op_type_required: 0, source_choice_required: 0, supplier_choice_required: 0, no_supplier_available: 0 };
+            const writeContext = { write_token: tok('t'), capabilities: { 'process.source_confirm': true, 'process.hours_confirm': true }, blocked_reasons: [] };
+            // 零件详情的工序（后端 project_operation 的形状，带工种类别与逐道待选原因）。
+            const op = fields => ({ status: 'active', supplier_ref: null, supplier_label: null, external_group_ref: null, external_days_source: null,
+              setup_hours: null, unit_hours: null, external_days: null, confirmation: { source: unconfirmed, hours: unconfirmed }, issues: [], pending: null, ...fields });
+            const pending = (code, candidate_count = null) => ({ code, message: '后端的中文说明', candidate_count });
+            const supplierMissing = [{ code: 'supplier_missing', message: '这道工序的供应商未填写。' }];
+            const supplierEntity = (r, code, label, status, opTypeRef, opTypeLabel) => ({ ref: r, business_code: code, label, status, fields: { default_days: 3 },
+              relationships: { op_type_refs: [opTypeRef], op_types: [{ ref: opTypeRef, label: opTypeLabel }] } });
+            const part = (snapshot, fields) => ({ meta: { snapshot_ref: snapshot }, warnings: [], data: {
+              ref: pRef, business_code: 'P-201', label: '轴件', fields: { route_raw: '10调质20热处理', route_parsed: 'yes', remark: '' },
+              issues: [], external_groups: [], write_context: writeContext, ...fields } });
+            const SourceHost = ({ read }) => {
+              const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+              const basis = useWriteBasis(command.ledger, read);
+              return R.createElement(ProcessSourceEditor, { basis, command, guardOwner: 'g1', disabled: false, subjectRetired: false, onDirty() {}, onOverlay() {}, onResourceCommitted() {}, onReloadPart: async () => null, reloadingPart: false });
+            };
+            const adopt = label => sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '采用 ' + label);
+
+            // (a) 四种待选原因逐行标出并按原因汇总；无人承接用危险色。
+            const partPending = part(tok('a'), {
+              relationships: { batch_count: 0, operation_count: 5, pending_counts: { op_type_required: 1, source_choice_required: 1, supplier_choice_required: 1, no_supplier_available: 1 } },
+              supplier_candidates: { [otBoth]: [sup1], [otMulti]: [sup1, sup2] },
+              operations: [
+                op({ ref: opBoth, sequence: 10, label: '调质', source: null, op_type_ref: otBoth, op_type_label: '调质', op_type_category: 'both', pending: pending('source_choice_required') }),
+                op({ ref: opMulti, sequence: 20, label: '热处理', source: 'external', op_type_ref: otMulti, op_type_label: '热处理', op_type_category: 'external', issues: supplierMissing, pending: pending('supplier_choice_required', 2) }),
+                op({ ref: opNone, sequence: 30, label: '发黑', source: 'external', op_type_ref: otNone, op_type_label: '发黑', op_type_category: 'external', issues: supplierMissing, pending: pending('no_supplier_available', 0) }),
+                op({ ref: opNoType, sequence: 40, label: '现场工序', source: null, op_type_ref: null, op_type_label: null, op_type_category: null, pending: pending('op_type_required') }),
+                op({ ref: opInt, sequence: 50, label: '车削', source: 'internal', op_type_ref: otInt, op_type_label: '车削', op_type_category: 'internal', confirmation: { source: confirmed, hours: unconfirmed } }),
+              ],
+              workflow: { stage: 'source', ready: false, route: confirmed, source: unconfirmed, hours: locked },
+            });
+            const mSrc = sb.mount(R.createElement(SourceHost, { read: partPending }));
+            await sb.turns();
+            const rowOf = r => mSrc.host.find(n => n.tagName === 'TR' && n.attributes['data-process-location'] === r);
+            const banner = () => mSrc.host.find(n => n.attributes && 'data-process-pending-choices' in n.attributes);
+            const sourceButton = (r, text) => rowOf(r).find(n => n.tagName === 'BUTTON' && n.textContent === text);
+            assert.equal(banner().textContent, '还有工序留空待选：待选工种 1 道、待选自制或外协 1 道、待选供应商 1 道、无人承接 1 道。请逐行补选后保存。');
+            assert.deepEqual([opBoth, opMulti, opNone, opNoType, opInt].map(r => rowOf(r).attributes['data-process-pending-choice'] || null),
+              ['source_choice_required', 'supplier_choice_required', 'no_supplier_available', 'op_type_required', null]);
+            assert(rowOf(opBoth).textContent.includes('待选自制或外协'), rowOf(opBoth).textContent);
+            assert(rowOf(opMulti).textContent.includes('待选供应商 · 有 2 家可选'), rowOf(opMulti).textContent);
+            assert(rowOf(opNone).textContent.includes('无人承接 · 暂无可用供应商'), rowOf(opNone).textContent);
+            assert(rowOf(opNoType).textContent.includes('待选工种 · 请先选自制或外协'), rowOf(opNoType).textContent);
+            assert.equal(rowOf(opNone).style.background, 'var(--ui-danger-bg)');
+            assert.equal(rowOf(opMulti).style.background, 'var(--ui-warning-bg)');
+            assert(mSrc.host.find(n => n.tagName === 'BUTTON' && n.textContent === '保存归属'), '保存按钮应改为保存归属语义');
+
+            // R12：已绑两用工种点外协或自制都保留工种，外协时按候选提示有几家可选；纯自制工种改外协不相容，才清掉工种。
+            sb.click(sourceButton(opBoth, '外协'));
+            assert(rowOf(opBoth).textContent.includes('调质') && rowOf(opBoth).textContent.includes('待选供应商 · 有 1 家可选'), rowOf(opBoth).textContent);
+            sb.click(sourceButton(opBoth, '自制'));
+            assert(rowOf(opBoth).textContent.includes('调质') && !rowOf(opBoth).attributes['data-process-pending-choice'], rowOf(opBoth).textContent);
+            sb.click(sourceButton(opInt, '外协'));
+            assert(rowOf(opInt).textContent.includes('未选工种') && rowOf(opInt).attributes['data-process-pending-choice'] === 'op_type_required', rowOf(opInt).textContent);
+            assert(!rowOf(opInt).textContent.includes('请先选自制或外协'), '已选归属的工序只提示待选工种');
+
+            // R2：补选供应商后，本行待选标识与已保存记录的“供应商未填写”一起消失；选择器与提示同一份候选。
+            supplierRows = [supplierEntity(sup1, 'S1', '热处理甲厂', 'active', otMulti, '热处理'), supplierEntity(sup2, 'S2', '热处理乙厂', 'active', otMulti, '热处理'),
+              supplierEntity(supOff, 'S3', '停用表面厂', 'inactive', otNone, '发黑')];
+            assert(rowOf(opMulti).textContent.includes('供应商未填写'), '未改的行照旧显示已保存记录的问题');
+            sb.click(rowOf(opMulti).find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '选择工序 20 供应商'));
+            await sb.turns();
+            assert.deepEqual(['热处理甲厂', '热处理乙厂', '停用表面厂'].map(label => adopt(label).attributes['data-reason']), ['', '', '供应商未启用，不能选择。']);
+            sb.click(adopt('热处理甲厂'));
+            await sb.turns();
+            assert(rowOf(opMulti).textContent.includes('热处理甲厂') && !rowOf(opMulti).attributes['data-process-pending-choice'], rowOf(opMulti).textContent);
+            assert(!rowOf(opMulti).textContent.includes('供应商未填写'), '补选供应商后旧记录的“供应商未填写”随草稿消失');
+            assert.equal(banner().textContent, '还有工序留空待选：待选工种 2 道、无人承接 1 道。请逐行补选后保存。');
+            mSrc.unmount();
+
+            // (b) 合并外协段整段选商：提示与选择器都取各成员工种候选的交集——两家各承接一种，整段无人承接、两家都不能采用。
+            const gRef = ref(230), opX = ref(231), opY = ref(232), otX = ref(233), otY = ref(234), supA = ref(235), supB = ref(236), supC = ref(237);
+            const invalid = [{ code: 'supplier_invalid', message: '这道工序的供应商不存在、已停用或有停用原因，或未登记本序能力。' }];
+            const partGroup = part(tok('g'), {
+              relationships: { batch_count: 0, operation_count: 2, pending_counts: noPending },
+              external_groups: [{ ref: gRef, start_sequence: 60, end_sequence: 70, merge_mode: 'merged', total_days: 4, supplier_ref: supA, supplier_label: '停用甲厂', remark: null, issues: [] }],
+              supplier_candidates: { [otX]: [supB], [otY]: [supC] },
+              operations: [
+                op({ ref: opX, sequence: 60, label: '渗碳', source: 'external', op_type_ref: otX, op_type_label: 'X工种', op_type_category: 'external', supplier_ref: supA, supplier_label: '停用甲厂', external_group_ref: gRef, external_days_source: 'group', issues: invalid }),
+                op({ ref: opY, sequence: 70, label: '淬火', source: 'external', op_type_ref: otY, op_type_label: 'Y工种', op_type_category: 'external', supplier_ref: supA, supplier_label: '停用甲厂', external_group_ref: gRef, external_days_source: 'group', issues: invalid }),
+              ],
+              workflow: { stage: 'source', ready: false, route: confirmed, source: unconfirmed, hours: locked },
+            });
+            supplierRows = [supplierEntity(supA, 'SA', '停用甲厂', 'inactive', otX, 'X工种'), supplierEntity(supB, 'SB', '乙厂', 'active', otX, 'X工种'), supplierEntity(supC, 'SC', '丙厂', 'active', otY, 'Y工种')];
+            const mGroup = sb.mount(R.createElement(SourceHost, { read: partGroup }));
+            await sb.turns();
+            const groupRow = r => mGroup.host.find(n => n.tagName === 'TR' && n.attributes['data-process-location'] === r);
+            sb.click(groupRow(opX).find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '清除工序 60 供应商'));
+            await sb.turns();
+            [opX, opY].forEach(r => assert(groupRow(r).textContent.includes('无人承接 · 暂无可用供应商'), groupRow(r).textContent));
+            sb.click(groupRow(opX).find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '选择工序 60 供应商'));
+            await sb.turns();
+            assert.deepEqual(['乙厂', '丙厂'].map(label => adopt(label).attributes['data-reason']), ['不能承接：工序 70 Y工种。', '不能承接：工序 60 X工种。']);
+            mGroup.unmount();
+
+            // (c) R3：给相邻两道选同一家，预检返回拟建外协段时先停下交代保存结果，再点保存才提交。
+            const c10 = ref(241), c20 = ref(242);
+            createdGroups = [{ start_sequence: 10, end_sequence: 20, supplier_label: '热处理甲厂', total_days: 3 }];
+            supplierRows = [supplierEntity(sup1, 'S1', '热处理甲厂', 'active', otMulti, '热处理')];
+            const partCreate = part(tok('c'), {
+              relationships: { batch_count: 0, operation_count: 2, pending_counts: { ...noPending, supplier_choice_required: 2 } },
+              supplier_candidates: { [otMulti]: [sup1] },
+              operations: [
+                op({ ref: c10, sequence: 10, label: '热处理', source: 'external', op_type_ref: otMulti, op_type_label: '热处理', op_type_category: 'external', issues: supplierMissing, pending: pending('supplier_choice_required', 1) }),
+                op({ ref: c20, sequence: 20, label: '热处理', source: 'external', op_type_ref: otMulti, op_type_label: '热处理', op_type_category: 'external', issues: supplierMissing, pending: pending('supplier_choice_required', 1) }),
+              ],
+              workflow: { stage: 'source', ready: false, route: confirmed, source: unconfirmed, hours: locked },
+            });
+            const mCreate = sb.mount(R.createElement(SourceHost, { read: partCreate }));
+            await sb.turns();
+            for (const seq of [10, 20]) {
+              sb.click(mCreate.host.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '选择工序 ' + seq + ' 供应商'));
+              await sb.turns();
+              sb.click(adopt('热处理甲厂'));
+              await sb.turns();
+            }
+            sb.click(mCreate.host.find(n => n.tagName === 'BUTTON' && n.textContent === '保存归属'));
+            await sb.turns();
+            assert.equal(stageSubmissions.length, 0, '会新增外协段时先停在预检，不直接提交');
+            const createdNote = mCreate.host.find(n => n.attributes && 'data-process-created-group' in n.attributes);
+            assert(createdNote && createdNote.textContent === '保存后将新增外协段 10 至 20，供应商 热处理甲厂，按统一周期 3 天计算一次。', createdNote && createdNote.textContent);
+            sb.click(mCreate.host.find(n => n.tagName === 'BUTTON' && n.textContent === '保存归属'));
+            await sb.turns();
+            assert.equal(stageSubmissions.length, 1);
+            assert.deepEqual(plain(stageSubmissions[0].input.operations.map(row => row.supplier_ref)), [sup1, sup1]);
+            createdGroups = [];
+            mCreate.unmount();
+
+            // (d) ProcessSourceEditor 提交载荷不含 confirmed 字段；没有要解除和要新建的段时预检后直接提交。
+            const partReadySource = part(tok('b'), {
+              fields: { route_raw: '10车削', route_parsed: 'yes', remark: '' },
+              relationships: { batch_count: 0, operation_count: 1, pending_counts: noPending },
+              supplier_candidates: {},
+              operations: [
+                op({ ref: opInt, sequence: 10, label: '车削', source: 'internal', op_type_ref: otInt, op_type_label: '车削', op_type_category: 'internal', setup_hours: 0.5, unit_hours: 0, confirmation: { source: confirmed, hours: unconfirmed } }),
+              ],
+              workflow: { stage: 'hours', ready: false, route: confirmed, source: confirmed, hours: unconfirmed },
+            });
+            const mSrcSubmit = sb.mount(R.createElement(SourceHost, { read: partReadySource }));
+            await sb.turns();
+            sb.click(mSrcSubmit.host.find(n => n.tagName === 'BUTTON' && n.textContent === '保存归属'));
+            await sb.turns();
+            assert.equal(stageSubmissions.length, 2);
+            assert.deepEqual(Object.keys(stageSubmissions[1].input.operations[0]).sort(), ['op_type_ref', 'ref', 'source', 'supplier_ref']);
+            mSrcSubmit.unmount();
+
+            // (e) ProcessHoursEditor: 单件工时=0 直接保存，无按零单件工时保存弹窗、载荷无 confirm_zero_unit_hours
+            const HoursHost = ({ read }) => {
+              const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+              const basis = useWriteBasis(command.ledger, read);
+              return R.createElement(ProcessHoursEditor, { basis, command, guardOwner: 'g2', disabled: false, subjectRetired: false, onDirty() {}, onOverlay() {}, onFileAction() {}, onReloadPart: async () => null, reloadingPart: false });
+            };
+            const mHours = sb.mount(R.createElement(HoursHost, { read: partReadySource }));
+            await sb.turns();
+            sb.click(mHours.host.find(n => n.tagName === 'BUTTON' && n.textContent === '保存工时'));
+            await sb.turns();
+            assert(!sb.document.find(n => n.attributes && n.attributes['data-modal'] === '按零单件工时保存'), '单件工时为 0 不再弹出按零确认窗');
+            assert.equal(hourSubmissions.length, 1);
+            assert.deepEqual(Object.keys(hourSubmissions[0].input).sort(), ['groups', 'operations']);
+            assert.equal(hourSubmissions[0].input.operations[0].unit_hours, 0);
+            mHours.unmount();
+
+            // (f) R12 工时页：自制、外协、归属未定分三处；归属未定的写明在等选什么，没有工时或周期输入框。
+            const partUndecided = part(tok('u'), {
+              relationships: { batch_count: 0, operation_count: 3, pending_counts: { ...noPending, source_choice_required: 1 } },
+              supplier_candidates: { [otMulti]: [sup1] },
+              operations: [
+                op({ ref: opInt, sequence: 10, label: '车削', source: 'internal', op_type_ref: otInt, op_type_label: '车削', op_type_category: 'internal', setup_hours: 0.5, unit_hours: 1, confirmation: { source: confirmed, hours: unconfirmed } }),
+                op({ ref: opBoth, sequence: 20, label: '调质', source: null, op_type_ref: otBoth, op_type_label: '调质', op_type_category: 'both', issues: [{ code: 'source_unknown', message: '这道工序尚未明确自制或外协归属。' }], pending: pending('source_choice_required') }),
+                op({ ref: opMulti, sequence: 30, label: '热处理', source: 'external', op_type_ref: otMulti, op_type_label: '热处理', op_type_category: 'external', supplier_ref: sup1, supplier_label: '热处理甲厂', external_days: 3, external_days_source: 'operation', confirmation: { source: confirmed, hours: unconfirmed } }),
+              ],
+              workflow: { stage: 'source', ready: false, route: confirmed, source: unconfirmed, hours: locked },
+              write_context: null,
+            });
+            const mUndecided = sb.mount(R.createElement(HoursHost, { read: partUndecided }));
+            await sb.turns();
+            const table = label => mUndecided.host.find(n => n.tagName === 'TABLE' && n.attributes['aria-label'] === label);
+            assert(table('自制工时明细').textContent.includes('车削') && !table('自制工时明细').textContent.includes('调质'), '归属未定的工序不进自制工时');
+            assert(table('外协周期明细').textContent.includes('热处理') && !table('外协周期明细').textContent.includes('调质'));
+            assert(table('归属未定工序').textContent.includes('调质') && table('归属未定工序').textContent.includes('待选自制或外协'), table('归属未定工序').textContent);
+            assert(!mUndecided.host.find(n => n.tagName === 'INPUT' && (n.attributes['aria-label'] || '').startsWith('工序 20 ')), '归属未定的工序不能填写工时或周期');
+            mUndecided.unmount();
+          }
+
+          // 2b. ProcessGroupEditor：选序器把工序分成自制、外协、归属未定三种，归属未定的不能选；整段选商按勾选的成员与零件的可承接供应商算出这次选商交给选择器。
+          {
+            const plain = value => JSON.parse(JSON.stringify(value));
+            const gp = ref(251), g10 = ref(252), g20 = ref(253), g30 = ref(254), gtInt = ref(255), gtBoth = ref(256), gtExt = ref(257), gs = ref(258);
+            let pickerProps = null;
+            const sb = createReact18Sandbox({
+              'shared/network/transport.js': { requestKey: () => tok('1') },
+              'ProcessAPI.js': { stagePreview: async () => { throw new Error('本用例不预检'); }, command: async () => { throw new Error('本用例不提交'); } },
+              'ProcessSourceEditor.jsx': { ProcessSourcePicker: props => { pickerProps = props; return null; } },
+              'ResourceControls.jsx': null,
+              'ResourceForms.jsx': { Feedback: () => null },
+              'ResourceTables.jsx': { Pager: () => null },
+              'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+              'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+            });
+            const R = sb.ctx.React;
+            sb.ctx.ReactDOM.createPortal = node => node;
+            sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+            const getMod = sb.load([
+              'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ProcessContract.js',
+              'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+              'ProcessStageEditor.jsx', 'ProcessSourceEditor.jsx', 'ProcessGroupEditor.jsx',
+            ]);
+            const { useCommand } = getMod('shared/session/command-session.js');
+            const { useWriteBasis } = getMod('shared/session/write-basis.js');
+            const { ProcessGroupEditor } = getMod('ProcessGroupEditor.jsx');
+            const confirmed = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' }, unconfirmed = { state: 'unconfirmed', confirmed_at: null };
+            const op = fields => ({ status: 'active', supplier_ref: null, supplier_label: null, external_group_ref: null, external_days_source: null,
+              setup_hours: null, unit_hours: null, external_days: null, confirmation: { source: unconfirmed, hours: unconfirmed }, issues: [], pending: null, ...fields });
+            const read = { meta: { snapshot_ref: tok('6') }, warnings: [], data: {
+              ref: gp, business_code: 'P-251', label: '支架', fields: { route_raw: '10车削20调质30热处理', route_parsed: 'yes', remark: null },
+              relationships: { batch_count: 0, operation_count: 3, pending_counts: { op_type_required: 0, source_choice_required: 1, supplier_choice_required: 0, no_supplier_available: 0 } },
+              issues: [], external_groups: [], supplier_candidates: { [gtExt]: [gs] },
+              operations: [
+                op({ ref: g10, sequence: 10, label: '车削', source: 'internal', op_type_ref: gtInt, op_type_label: '车削', op_type_category: 'internal' }),
+                op({ ref: g20, sequence: 20, label: '调质', source: null, op_type_ref: gtBoth, op_type_label: '调质', op_type_category: 'both', pending: { code: 'source_choice_required', message: '后端的中文说明', candidate_count: null } }),
+                op({ ref: g30, sequence: 30, label: '热处理', source: 'external', op_type_ref: gtExt, op_type_label: '热处理', op_type_category: 'external', supplier_ref: gs, supplier_label: '热处理甲厂', external_days: 3, external_days_source: 'operation' }),
+              ],
+              workflow: { stage: 'source', ready: false, route: confirmed, source: unconfirmed, hours: { state: 'locked', confirmed_at: null } },
+              write_context: null,
+            } };
+            const GroupHost = () => {
+              const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+              const basis = useWriteBasis(command.ledger, read);
+              return R.createElement(ProcessGroupEditor, { basis, command, guardOwner: 'g5', disabled: false, subjectRetired: false, onDirty() {}, onReloadPart: async () => null, reloadingPart: false, onClose() {} });
+            };
+            const mGroups = sb.mount(R.createElement(GroupHost));
+            await sb.turns();
+            sb.click(mGroups.host.find(n => n.tagName === 'BUTTON' && n.textContent === '新增外协段'));
+            const member = seq => mGroups.host.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '外协段包含工序 ' + seq);
+            assert.deepEqual([10, 20, 30].map(seq => member(seq).parentNode.textContent), ['自制工序', '归属未定，请先补归属', '选择']);
+            assert.deepEqual([10, 20, 30].map(seq => member(seq).disabled), [true, true, false]);
+            const memberRow = seq => mGroups.host.find(n => n.tagName === 'TR' && n.contains(member(seq)));
+            assert(memberRow(20).textContent.includes('归属未定 · 未选供应商'), memberRow(20).textContent);
+            sb.toggle(member(30), true);
+            sb.click(mGroups.host.find(n => n.tagName === 'BUTTON' && n.textContent === '选择整段供应商'));
+            assert(pickerProps, '应打开整段选商');
+            assert.deepEqual(plain(pickerProps.target.choice.members.map(row => row.ref)), [g30]);
+            assert.deepEqual(plain(pickerProps.target.choice.shared), [gs], '整段选商按勾选的成员算出可采用的供应商');
+            mGroups.unmount();
+          }
+
+          // 3. ProcessRouteEntry：路线预检逐道显示后端给出的待选原因（四种）并高亮，按原因汇总；按钮为“保存路线”
+          {
+            const pRef = ref(301);
+            const pending = (code, candidate_count = null) => ({ code, message: '后端的中文说明', candidate_count });
+            const sb = createReact18Sandbox({
+              'shared/network/transport.js': { requestKey: () => tok('k') },
+              'ProcessAPI.js': {
+                routePreview: async () => ({
+                  meta: { snapshot_ref: tok('s') }, warnings: [],
+                  data: {
+                    can_confirm_route: true, normalized_input: '10: 现场写法；20: 调质；30: 热处理；40: 发黑；50: 车削',
+                    counts: { operations: 5, recognized: 4, unknown: 1 },
+                    diagnostics: [{ code: 'unknown_op_type', severity: 'warning', sequence: 10, message: '这个工种还没登记，工艺路线可以先保存；归属要先建档，暂时不能据此排产。' }],
+                    baseline: { operation_count: 0, external_group_count: 0, has_published_template: false },
+                    changes: { added: [10, 20, 30, 40, 50], removed: [], retained: [], text_corrected: [], same_sequence_changed: [] },
+                    affected_groups: [],
+                    write_context: { write_token: tok('w'), actions: ['process.route_confirm'], capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
+                    operations: [
+                      { sequence: 10, op_type_name: '现场写法', op_type_ref: null, source_suggestion: null, supplier_ref: null, supplier_label: null, external_days: null, basis: '没有匹配到已登记的工种，归属这一步还要先建档再补齐。',
+                        issues: [{ code: 'unknown_op_type', message: '这个工种还没登记，工艺路线可以先保存；归属要先建档，暂时不能据此排产。' }], pending: pending('op_type_required') },
+                      { sequence: 20, op_type_name: '调质', op_type_ref: ref(310), source_suggestion: null, supplier_ref: null, supplier_label: null, external_days: null, basis: '该工种自制和外协都可，请在归属页选择自制或外协。', issues: [], pending: pending('source_choice_required') },
+                      { sequence: 30, op_type_name: '热处理', op_type_ref: ref(311), source_suggestion: 'external', supplier_ref: null, supplier_label: null, external_days: null, basis: '按工种类别匹配；可在归属步骤修改。', issues: [], pending: pending('supplier_choice_required', 2) },
+                      { sequence: 40, op_type_name: '发黑', op_type_ref: ref(312), source_suggestion: 'external', supplier_ref: null, supplier_label: null, external_days: null, basis: '按工种类别匹配；可在归属步骤修改。', issues: [], pending: pending('no_supplier_available', 0) },
+                      { sequence: 50, op_type_name: '车削', op_type_ref: ref(313), source_suggestion: 'internal', supplier_ref: null, supplier_label: null, external_days: null, basis: '按工种类别匹配；可在归属步骤修改。', issues: [], pending: null },
+                    ],
+                  },
+                }),
+                command: async () => ({ ok: true, receipt_ref: tok('r'), data: {} }),
+              },
+              'resource-api.js': { forNamespace: () => ({ list: async () => ({ data: { entities: [], page: { total: 0 } }, warnings: [] }) }) },
+              'ResourceControls.jsx': null,
+              'ResourceForms.jsx': { Feedback: () => null },
+              'ResourceTables.jsx': { Pager: () => null },
+              'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+              'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+              'WorkbenchGuards.js': { confirmLeave: async () => true },
+            });
+            const R = sb.ctx.React;
+            sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+            const getMod = sb.load([
+              'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ProcessContract.js', 'ProcessRouteDraft.js',
+              'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+              'ProcessStageEditor.jsx', 'ProcessRouteEntry.jsx',
+            ]);
+            const { useCommand } = getMod('shared/session/command-session.js');
+            const { useWriteBasis } = getMod('shared/session/write-basis.js');
+            const { ProcessRouteEntry } = getMod('ProcessRouteEntry.jsx');
+            const partRead = {
+              meta: { snapshot_ref: tok('s') }, warnings: [],
+              data: {
+                ref: pRef, business_code: 'P-301', label: '壳体',
+                fields: { route_raw: '10现场写法20调质30热处理40发黑50车削', route_parsed: 'no', remark: '' },
+                relationships: { batch_count: 0, operation_count: 0 }, issues: [], external_groups: [], operations: [],
+                workflow: { stage: 'route', ready: false, route: { state: 'missing', confirmed_at: null }, source: { state: 'locked', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null } },
+                write_context: null,
+              },
+            };
+            const RouteHost = () => {
+              const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+              const basis = useWriteBasis(command.ledger, partRead);
+              return R.createElement(ProcessRouteEntry, { basis, command, guardOwner: 'g3', active: true, disabled: false, subjectRetired: false, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onDirty() {}, onReloadPart: async () => null, reloadingPart: false, onClose() {} });
+            };
+            const mRoute = sb.mount(R.createElement(RouteHost));
+            await sb.turns();
+            assert(mRoute.host.find(n => n.tagName === 'BUTTON' && n.textContent === '保存路线'), '路线保存按钮应改为保存路线');
+            sb.click(mRoute.host.find(n => n.tagName === 'BUTTON' && n.textContent === '预检路线'));
+            await sb.turns();
+            const previewEl = mRoute.host.find(n => n.attributes && 'data-process-preview' in n.attributes);
+            const pendingBanner = previewEl.find(n => n.attributes && 'data-process-pending-choices' in n.attributes);
+            assert(pendingBanner, '路线预检应展示留空待选汇总横幅');
+            assert.equal(pendingBanner.textContent, '以下工序留空待选：待选工种 1 道、待选自制或外协 1 道、待选供应商 1 道、无人承接 1 道。保存路线后请到「归属」页逐行选择。');
+            const previewRows = previewEl.findAll(n => n.tagName === 'TR').slice(1);
+            assert.deepEqual(previewRows.map(tr => tr.attributes['data-process-pending-choice'] || null),
+              ['op_type_required', 'source_choice_required', 'supplier_choice_required', 'no_supplier_available', null]);
+            const cellsOf = tr => tr.childNodes.map(td => td.textContent);
+            // 标识放在等待的那一列：工种、建议归属或供应商。
+            assert.equal(cellsOf(previewRows[0])[1], '现场写法未识别待选工种');
+            assert.equal(cellsOf(previewRows[1])[2], '待选自制或外协');
+            assert.equal(cellsOf(previewRows[2])[3], '待选供应商 · 有 2 家可选');
+            assert.equal(cellsOf(previewRows[3])[3], '无人承接 · 暂无可用供应商');
+            assert.deepEqual(cellsOf(previewRows[4]).slice(2, 4), ['自制', '未选']);
+            assert.deepEqual(previewRows.map(tr => tr.style.background || null),
+              ['var(--ui-warning-bg)', 'var(--ui-warning-bg)', 'var(--ui-warning-bg)', 'var(--ui-danger-bg)', null]);
+            mRoute.unmount();
+          }
+
+          // 4. ProcessWorkspace（列表按四种原因分类醒目标识 + 批量改派供应商端到端 HTTP 契约，空筛选与整份无匹配分开说明）
+          {
+            const p1 = ref(401), p2 = ref(402), sOld = ref(410), sNew = ref(411), prevRef = tok('a'), wTok = tok('b');
+            const previewReqs = [], confirmReqs = [], committed = [];
+            const routes = {
+              'GET /api/workbench/v1/entities/part': () => envelope({
+                entities: [
+                  {
+                    ref: p1, business_code: 'P-401', label: '高亮件', status: null,
+                    fields: { route_raw: '10两用20热处理30发黑', route_parsed: 'yes', remark: null },
+                    relationships: { batch_count: 0, operation_count: 3, internal_count: 0, external_count: 2,
+                      pending_counts: { op_type_required: 0, source_choice_required: 1, supplier_choice_required: 1, no_supplier_available: 1 } },
+                    workflow: { stage: 'source', ready: false, route: { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' }, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null } },
+                    issues: [], write_context: null,
+                  },
+                  {
+                    ref: p2, business_code: 'P-402', label: '齐全件', status: null,
+                    fields: { route_raw: '10车削', route_parsed: 'yes', remark: null },
+                    relationships: { batch_count: 0, operation_count: 1, internal_count: 1, external_count: 0,
+                      pending_counts: { op_type_required: 0, source_choice_required: 0, supplier_choice_required: 0, no_supplier_available: 0 } },
+                    workflow: { stage: 'ready', ready: true, route: { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' }, source: { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' }, hours: { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' } },
+                    issues: [], write_context: null,
+                  },
+                ],
+                page: { number: 1, pages: 1, size: 20, total: 2, sort: [] },
+                metrics: { counts: { total: 2, route: 0, source: 1, hours: 0, ready: 1 } },
+                create_context: { write_token: tok('c'), actions: ['process.create'], capabilities: { 'process.create': true }, blocked_reasons: [] },
+              }, { snapshot_ref: tok('d') }),
+              'GET /api/workbench/v1/entities/supplier': () => envelope({
+                entities: [
+                  { ref: sOld, business_code: 'SUP-OLD', label: '已停用旧厂', status: 'inactive', fields: { default_days: 4 }, relationships: { op_types: [], op_type_refs: [] } },
+                  { ref: sNew, business_code: 'SUP-NEW', label: '启用新厂', status: 'active', fields: { default_days: 6 }, relationships: { op_types: [], op_type_refs: [] } },
+                ],
+                page: { number: 1, pages: 1, size: 200, total: 2 },
+              }, { snapshot_ref: tok('e') }),
+              'POST /api/workbench/v1/process/parts/reassign-supplier-preview': call => {
+                previewReqs.push(call.body);
+                const answer = (summary, rows, preview_ref = tok(String(previewReqs.length))) => envelope({
+                  preview_ref,
+                  expires_at: new Date(Date.now() + 600000).toISOString(),
+                  can_confirm: summary.rejected === 0,
+                  summary: { new: 0, delete: 0, ...summary },
+                  write_context: { write_token: wTok, actions: ['process_bulk.reassign_supplier'], capabilities: { 'process_bulk.reassign_supplier': true }, blocked_reasons: [] },
+                  rows,
+                }, { snapshot_ref: tok('d') });
+                // 第一次预检时所选零件已被删除：被拒行只有行号、所选引用和原因，展示列都为空。
+                if (previewReqs.length === 1) return answer({ update: 0, unchanged: 0, rejected: 1 }, [
+                  { row: 1, entity_ref: p1, business_code: null, label: null, scope_kind: null, sequence: null, start_sequence: null, end_sequence: null, op_type_label: null, kept_days: null, new_supplier_default_days: null, result: 'rejected', reason: '零件已不存在，请返回列表重新选择。' },
+                ]);
+                // 第二次预检整份都没有挂原供应商的外协工序。
+                if (previewReqs.length === 2) return answer({ update: 0, unchanged: 0, rejected: 0 }, []);
+                return answer({ update: 2, unchanged: 1, rejected: 0 }, [
+                  { row: 1, entity_ref: p1, business_code: 'P-401', label: '高亮件', scope_kind: 'operation', sequence: 10, start_sequence: null, end_sequence: null, op_type_label: '热处理', kept_days: 3, new_supplier_default_days: 6, result: 'update', reason: '' },
+                  { row: 2, entity_ref: p1, business_code: 'P-401', label: '高亮件', scope_kind: 'merged_group', sequence: null, start_sequence: 20, end_sequence: 30, op_type_label: '热处理、发黑', kept_days: 5, new_supplier_default_days: 6, result: 'update', reason: '' },
+                  { row: 3, entity_ref: p2, business_code: 'P-402', label: '齐全件', scope_kind: 'operation', sequence: 40, start_sequence: null, end_sequence: null, op_type_label: '电镀', kept_days: 2, new_supplier_default_days: 6, result: 'unchanged', reason: '新供应商不承接工种「电镀」。' },
+                ], prevRef);
+              },
+              'POST /api/workbench/v1/process/parts/reassign-supplier-confirm': call => {
+                confirmReqs.push(call.body);
+                return {
+                  ok: true, result: 'committed', receipt_ref: tok('f'), replayed: false, warnings: [],
+                  data: { summary: { new: 0, update: 2, unchanged: 1, delete: 0, rejected: 0 }, updated_part_count: 1, updated_operation_count: 3 },
+                };
+              },
+            };
+            const sb = createReact18Sandbox({
+              'ResourceControls.jsx': null,
+              'ResourceForms.jsx': { Feedback: () => null },
+              'ResourceTables.jsx': { Pager: () => null },
+              'ResourceTableHeader.jsx': ({ column }) => column.title,
+              'ProcessControls.jsx': () => null,
+              'ProcessFileActions.jsx': () => null,
+              'ProcessCollectionActions.jsx': () => null,
+              'ProcessDetail.jsx': () => null,
+              'WorkbenchPageContext.jsx': { useSnapshot() {} },
+              'WorkbenchGuards.js': { useDirtyGuard: () => 'g4' },
+            }, routes);
+            const R = sb.ctx.React;
+            sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+            const getMod = sb.load([
+              'shared/contract/kit.js', 'WorkbenchFormat.js', 'WorkbenchTerms.js', 'resource-contract.js', 'resource-api.js',
+              'ResourceTableFilterModel.js', 'ProcessContract.js', 'ProcessActionContract.js', 'ProcessReadView.js', 'ProcessAPI.js',
+              'shared/session/paged-read.js', 'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+              'ProcessSupplierReassignDialog.jsx', 'ProcessOpTypeMatchDialog.jsx', 'ProcessWorkspace.jsx',
+            ]);
+            const { ProcessWorkspace } = getMod('ProcessWorkspace.jsx');
+            const mWs = sb.mount(R.createElement(ProcessWorkspace, { onCommitted: r => committed.push(r) }));
+            await sb.turns();
+
+            // 列表行按原因分类醒目标识；有无人承接的零件用危险色。
+            const row1 = mWs.host.find(n => n.tagName === 'TR' && n.attributes['data-process-ref'] === p1);
+            const row2 = mWs.host.find(n => n.tagName === 'TR' && n.attributes['data-process-ref'] === p2);
+            assert.equal(row1.attributes['data-process-pending-choice'], 'source_choice_required supplier_choice_required no_supplier_available');
+            assert.deepEqual(row1.findAll(n => n.attributes && 'data-process-pending' in n.attributes).map(n => [n.attributes['data-process-pending'], n.className, n.textContent]),
+              [['source_choice_required', 'pill warn', '待选自制或外协 1 道'], ['supplier_choice_required', 'pill warn', '待选供应商 1 道'], ['no_supplier_available', 'pill danger', '无人承接 1 道']]);
+            assert.equal(row1.style.background, 'var(--ui-danger-bg)');
+            assert(!row2.attributes['data-process-pending-choice'] && !row2.style.background, '资料已齐的行不标待选高亮');
+            assert(row1.textContent.includes('补齐归属') && !row1.textContent.includes('确认归属'), row1.textContent);
+
+            // 选中零件后打开批量改派供应商弹窗
+            sb.toggle(row1.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), true);
+            await sb.turns();
+            sb.click(mWs.host.find(n => n.tagName === 'BUTTON' && n.textContent === '批量改派供应商'));
+            await sb.turns();
+
+            const fromSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '原供应商');
+            const toSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '新供应商');
+            assert(fromSel && toSel, '弹窗应包含原供应商与新供应商选择框');
+            assert(fromSel.options.some(o => o.value === sOld), '原供应商允许选择停用供应商');
+            assert(!toSel.options.some(o => o.value === sOld) && toSel.options.some(o => o.value === sNew), '新供应商仅列可用供应商');
+
+            sb.change(fromSel, sOld);
+            sb.change(toSel, sNew);
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '预检改派范围'));
+            await sb.turns();
+            const reassignText = () => sb.document.find(n => n.attributes && n.attributes['data-modal'] === '批量改派供应商').textContent;
+            const rejectedText = reassignText();
+            assert(rejectedText.includes('零件已不存在') && rejectedText.includes('不能提交 1'), rejectedText);
+            assert(!rejectedText.includes('null') && !rejectedText.includes('未选工种') && !rejectedText.includes('未填写'), rejectedText);
+            // R13：当前筛选没有记录与整份预检没有匹配分开说明。
+            sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '改派明细筛选'), 'update');
+            assert(reassignText().includes('当前筛选没有记录。') && !reassignText().includes('所选零件中没有匹配该原供应商的外协工序。'), reassignText());
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检'));
+            await sb.turns();
+            assert(reassignText().includes('所选零件中没有匹配该原供应商的外协工序。') && !reassignText().includes('当前筛选没有记录。'), reassignText());
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检'));
+            await sb.turns();
+
+            assert.equal(previewReqs.length, 3);
+            assert.deepEqual(previewReqs[0].refs, [p1]);
+            assert.equal(previewReqs[0].from_supplier_ref, sOld);
+            assert.equal(previewReqs[0].to_supplier_ref, sNew);
+            const modalText = reassignText();
+            assert(modalText.includes('合并外协段') && modalText.includes('20 至 30'), modalText);
+            assert(modalText.includes('3 天') && modalText.includes('6 天'), modalText);
+            assert(modalText.includes('新供应商不承接工种「电镀」。'), modalText);
+
+            // 预检→确认两步就够：预检结果里没有额外的核对勾选框，可改派时确认按钮直接可用。
+            const reassignModal = sb.document.find(n => n.attributes && n.attributes['data-modal'] === '批量改派供应商');
+            assert(!reassignModal.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), '改派预检不应再要求勾选核对');
+            assert(modalText.includes('不改派 1'), modalText);
+            sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认改派'));
+            await sb.turns();
+
+            assert.equal(confirmReqs.length, 1);
+            assert.equal(confirmReqs[0].write_token, wTok);
+            assert.deepEqual(confirmReqs[0].input, { preview_ref: prevRef });
+            assert.equal(committed.length, 1);
+            const doneText = reassignText();
+            assert(doneText.includes('已改派 1 个零件') && doneText.includes('3 道工序') && doneText.includes('1 项不改派'), doneText);
+            mWs.unmount();
+          }
+
+          // 5. 只读归属详情（ProcessDetailView）：行内资料章跟随所在页（归属页用归属章、不带工时列），待选的工序逐行写明原因并高亮。
+          {
+            const dRef = ref(501), d10 = ref(502), d20 = ref(503), d30 = ref(504), dSup = ref(505);
+            let detailRead = null;
+            const sb = createReact18Sandbox({
+              'ProcessAPI.js': { detail: async () => detailRead },
+              'ProcessSourceEditor.jsx': () => null,
+              'ProcessHoursEditor.jsx': () => null,
+              'ProcessRouteEntry.jsx': () => null,
+              'ProcessFileActions.jsx': () => null,
+              'ProcessControls.jsx': () => null,
+              'ResourceControls.jsx': null,
+              'ResourceForms.jsx': { Feedback: () => null },
+              'ResourceTables.jsx': { Pager: () => null },
+              'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+              'WorkbenchGuards.js': { useDirtyGuard: () => 'g6', confirmLeave: async () => true },
+              'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+            });
+            const R = sb.ctx.React;
+            // 浏览时把焦点放到步骤页签上，这里不验证焦点。
+            sb.ctx.requestAnimationFrame = () => 0;
+            sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+            const getMod = sb.load([
+              'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ProcessContract.js',
+              'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/subject-lifecycle.js',
+              'ProcessStageEditor.jsx', 'ProcessDetail.jsx',
+            ]);
+            const { ProcessDetailView } = getMod('ProcessDetail.jsx');
+            const stamped = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' }, unconfirmed = { state: 'unconfirmed', confirmed_at: null };
+            const op = fields => ({ status: 'active', supplier_ref: null, supplier_label: null, external_group_ref: null, external_days_source: null,
+              setup_hours: null, unit_hours: null, external_days: null, issues: [], pending: null, ...fields });
+            const detail = fields => ({ meta: { snapshot_ref: tok('7') }, warnings: [], data: {
+              ref: dRef, business_code: 'P-501', label: '端盖', fields: { route_raw: '10车削20热处理30调质', route_parsed: 'yes', remark: null },
+              issues: [], external_groups: [], supplier_candidates: {}, write_context: null, ...fields } });
+            const sourcePanel = () => sb.document.find(n => n.attributes && n.attributes['data-process-navigation-stage'] === 'source');
+
+            // (a) 归属已齐、工时未填：只读归属页页头和行内都用归属章（已齐），不出现工时章的“待补”，也不带工时列。
+            detailRead = detail({
+              relationships: { batch_count: 0, operation_count: 2, pending_counts: { op_type_required: 0, source_choice_required: 0, supplier_choice_required: 0, no_supplier_available: 0 } },
+              operations: [
+                op({ ref: d10, sequence: 10, label: '车削', source: 'internal', op_type_ref: ref(510), op_type_label: '车削', op_type_category: 'internal', confirmation: { source: stamped, hours: unconfirmed }, issues: [{ code: 'value_missing', message: '换型工时未填写。' }] }),
+                op({ ref: d20, sequence: 20, label: '热处理', source: 'external', op_type_ref: ref(511), op_type_label: '热处理', op_type_category: 'external', supplier_ref: dSup, supplier_label: '热处理甲厂', confirmation: { source: stamped, hours: unconfirmed }, issues: [{ code: 'value_missing', message: '外协周期未填写。' }] }),
+              ],
+              workflow: { stage: 'hours', ready: false, route: stamped, source: stamped, hours: unconfirmed },
+            });
+            const mStamp = sb.mount(R.createElement(ProcessDetailView, { partRef: dRef, onClose() {}, initialStage: 'source' }));
+            await sb.turns();
+            const stampRows = sourcePanel().findAll(n => n.tagName === 'TR').slice(1);
+            assert.equal(stampRows.length, 2);
+            assert(stampRows.every(tr => tr.textContent.includes('已齐 · 齐全时间') && !tr.textContent.includes('待补')), stampRows.map(tr => tr.textContent).join(' | '));
+            assert(!sourcePanel().find(n => n.tagName === 'TH' && n.textContent === '换型工时（小时）'), '只读归属页不带工时列');
+            mStamp.unmount();
+
+            // (b) 归属未齐：逐行在等待的那一列写明原因并高亮。
+            detailRead = detail({
+              relationships: { batch_count: 0, operation_count: 3, pending_counts: { op_type_required: 0, source_choice_required: 1, supplier_choice_required: 1, no_supplier_available: 0 } },
+              operations: [
+                op({ ref: d10, sequence: 10, label: '车削', source: 'internal', op_type_ref: ref(510), op_type_label: '车削', op_type_category: 'internal', confirmation: { source: stamped, hours: unconfirmed } }),
+                op({ ref: d20, sequence: 20, label: '热处理', source: 'external', op_type_ref: ref(511), op_type_label: '热处理', op_type_category: 'external', confirmation: { source: unconfirmed, hours: unconfirmed },
+                  issues: [{ code: 'supplier_missing', message: '这道工序的供应商未填写。' }], pending: { code: 'supplier_choice_required', message: '后端的中文说明', candidate_count: 2 } }),
+                op({ ref: d30, sequence: 30, label: '调质', source: null, op_type_ref: ref(512), op_type_label: '调质', op_type_category: 'both', confirmation: { source: unconfirmed, hours: unconfirmed },
+                  issues: [{ code: 'source_unknown', message: '这道工序尚未明确自制或外协归属。' }], pending: { code: 'source_choice_required', message: '后端的中文说明', candidate_count: null } }),
+              ],
+              workflow: { stage: 'source', ready: false, route: stamped, source: unconfirmed, hours: { state: 'locked', confirmed_at: null } },
+            });
+            const mPending = sb.mount(R.createElement(ProcessDetailView, { partRef: dRef, onClose() {}, initialStage: 'source' }));
+            await sb.turns();
+            const pendingRows = sourcePanel().findAll(n => n.tagName === 'TR').slice(1);
+            assert.deepEqual(pendingRows.map(tr => tr.attributes['data-process-pending-choice'] || null), [null, 'supplier_choice_required', 'source_choice_required']);
+            assert.equal(pendingRows[1].childNodes[3].textContent, '待选供应商 · 有 2 家可选');
+            assert.equal(pendingRows[2].childNodes[2].textContent, '待选自制或外协');
+            assert.deepEqual(pendingRows.map(tr => tr.style.background || null), [null, 'var(--ui-warning-bg)', 'var(--ui-warning-bg)']);
+            mPending.unmount();
+          }
+
+          console.log(JSON.stringify({ ok: true }));
+        })().catch(err => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+    """
+    report = _run_node(script)
+    assert report["ok"] is True
+
+
+def test_b2r2_source_editor_judges_supplier_targets_once():
+    """归属页这次给哪些工序选供应商、能不能选、为什么不能只判一次：保留的合并段整段选商，行内、选择窗与保存都指向
+    缺工种的那一序；将解除的段各序按自己的工种选商，页面上能完成后端预检与确认接受的最终分配。"""
+    script = _PROCESS_UI_SANDBOX + r"""
+        (async () => {
+          const plain = value => JSON.parse(JSON.stringify(value));
+          const pRef = ref(601), g = ref(602), o10 = ref(603), o20 = ref(604), o30 = ref(605);
+          const otHeat = ref(610), otBlack = ref(611), otTurn = ref(612), supHeat = ref(620), supBlack = ref(621);
+          const submissions = [];
+          let affectedGroups = [];
+          const opTypeRows = [
+            { ref: otHeat, business_code: 'T1', label: '热处理', status: 'active', fields: { category: 'external' } },
+            { ref: otBlack, business_code: 'T2', label: '发黑', status: 'active', fields: { category: 'external' } },
+            { ref: otTurn, business_code: 'T3', label: '车削', status: 'active', fields: { category: 'internal' } },
+          ];
+          const supplierRows = [
+            { ref: supHeat, business_code: 'S1', label: '热处理厂', status: 'active', fields: { default_days: 3 }, relationships: { op_type_refs: [otHeat], op_types: [{ ref: otHeat, label: '热处理' }] } },
+            { ref: supBlack, business_code: 'S2', label: '发黑厂', status: 'active', fields: { default_days: 2 }, relationships: { op_type_refs: [otBlack], op_types: [{ ref: otBlack, label: '发黑' }] } },
+          ];
+          const sb = createReact18Sandbox({
+            'shared/network/transport.js': { requestKey: () => tok('1') },
+            'ProcessAPI.js': {
+              stagePreview: async (_ref, action) => ({ meta: { snapshot_ref: tok('2') }, warnings: [],
+                data: { affected_groups: affectedGroups, created_groups: [], write_context: { write_token: tok('3'), actions: ['process.' + action], capabilities: { ['process.' + action]: true }, blocked_reasons: [] } } }),
+              command: async (_kind, _action, _ref, body) => { submissions.push(body); return { ok: true, receipt_ref: tok('4'), data: {} }; },
+            },
+            'resource-api.js': { forNamespace: () => ({ list: async kind => {
+              const entities = kind === 'op_type' ? opTypeRows : supplierRows;
+              return { meta: { snapshot_ref: tok('5') }, warnings: [], data: { page: { number: 1, pages: 1, size: 50, total: entities.length }, entities } };
+            } }) },
+            'ResourceControls.jsx': null,
+            'ResourceTables.jsx': { Pager: () => null },
+            'ProcessOpTypeCreate.jsx': () => null,
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+          });
+          const R = sb.ctx.React;
+          sb.ctx.ReactDOM.createPortal = node => node;
+          sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ProcessContract.js',
+            'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+            'ProcessStageEditor.jsx', 'ProcessSourceEditor.jsx',
+          ]);
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const { ProcessSourceEditor } = getMod('ProcessSourceEditor.jsx');
+          const confirmed = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' }, unconfirmed = { state: 'unconfirmed', confirmed_at: null };
+          const noPending = { op_type_required: 0, source_choice_required: 0, supplier_choice_required: 0, no_supplier_available: 0 };
+          // 已存的合并外协段：各道热处理都由热处理厂承接，周期按整段算。
+          const op = (r, sequence) => ({ ref: r, sequence, label: '热处理', status: 'active', source: 'external', op_type_ref: otHeat, op_type_label: '热处理', op_type_category: 'external',
+            supplier_ref: supHeat, supplier_label: '热处理厂', external_group_ref: g, external_days_source: 'group', setup_hours: null, unit_hours: null, external_days: null,
+            confirmation: { source: confirmed, hours: unconfirmed }, issues: [], pending: null });
+          const part = (members, candidates) => ({ meta: { snapshot_ref: tok('a') }, warnings: [], data: {
+            ref: pRef, business_code: 'P-601', label: '齿轮', fields: { route_raw: null, route_parsed: 'yes', remark: null }, issues: [],
+            relationships: { batch_count: 0, operation_count: members.length, pending_counts: noPending },
+            external_groups: [{ ref: g, start_sequence: members[0][1], end_sequence: members[members.length - 1][1], merge_mode: 'merged', total_days: 4,
+              supplier_ref: supHeat, supplier_label: '热处理厂', remark: null, issues: [] }],
+            supplier_candidates: candidates, operations: members.map(([r, sequence]) => op(r, sequence)),
+            workflow: { stage: 'hours', ready: false, route: confirmed, source: confirmed, hours: unconfirmed },
+            write_context: { write_token: tok('t'), capabilities: { 'process.source_confirm': true }, blocked_reasons: [] } } });
+          const SourceHost = ({ read }) => {
+            const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+            const basis = useWriteBasis(command.ledger, read);
+            return R.createElement(ProcessSourceEditor, { basis, command, guardOwner: 'g1', disabled: false, subjectRetired: false, onDirty() {}, onOverlay() {}, onResourceCommitted() {}, onReloadPart: async () => null, reloadingPart: false });
+          };
+          const labelled = (root, label) => root.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === label);
+          const titled = (root, text) => root.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+          const adopt = label => labelled(sb.document, '采用 ' + label);
+
+          // (a) 保留的合并段里 20 序要重选工种：10 序不报“有 1 家可选”，行内、选择窗、保存都指向 20 序，待选只给 20 序计一次。
+          {
+            const m = sb.mount(R.createElement(SourceHost, { read: part([[o10, 10], [o20, 20]], { [otHeat]: [supHeat] }) }));
+            await sb.turns();
+            const row = r => m.host.find(n => n.tagName === 'TR' && n.attributes['data-process-location'] === r);
+            sb.click(labelled(row(o10), '清除工序 10 供应商'));
+            sb.click(titled(row(o20), '自制'));
+            sb.click(titled(row(o20), '外协'));
+            await sb.turns();
+            assert.equal(row(o20).attributes['data-process-pending-choice'], 'op_type_required');
+            assert(row(o10).textContent.includes('请先为工序 20 选择外协工种。') && !row(o10).textContent.includes('家可选'), row(o10).textContent);
+            assert.equal(row(o10).attributes['data-process-pending-choice'], undefined, '等 20 序补工种的 10 序不另计待选');
+            assert.equal(m.host.find(n => n.attributes && 'data-process-pending-choices' in n.attributes).textContent, '还有工序留空待选：待选工种 1 道。请逐行补选后保存。');
+            sb.click(labelled(row(o10), '选择工序 10 供应商'));
+            await sb.turns();
+            assert(sb.document.find(n => n.attributes && n.attributes['data-modal'] === '选择供应商 · 外协段 10 至 20'), '保留的段整段选商');
+            assert.equal(adopt('热处理厂').attributes['data-reason'], '请先为工序 20 选择外协工种。');
+            sb.click(titled(sb.document, '取消'));
+            sb.click(titled(m.host, '保存归属'));
+            await sb.turns();
+            const error = m.host.find(n => n.attributes && n.attributes['data-error'] === '1');
+            assert(error && error.textContent.startsWith('工序 20 '), error && error.textContent);
+            assert.equal(submissions.length, 0);
+            m.unmount();
+          }
+
+          // (b) 三道合并段：30 序改自制、10 序改另一家承接的发黑。这一段将解除：不再引导先拆段，改 10 序工种不清 20 序供应商，
+          //     10 序按自己的工种选商；保存先交代要解除的段，明确同意后提交的就是这次最终分配。
+          {
+            affectedGroups = [{ ref: g, start_sequence: 10, end_sequence: 30, merge_mode: 'merged', total_days: 4, supplier_ref: supHeat, supplier_label: '热处理厂', remark: null, issues: [] }];
+            const m = sb.mount(R.createElement(SourceHost, { read: part([[o10, 10], [o20, 20], [o30, 30]], { [otHeat]: [supHeat], [otBlack]: [supBlack] }) }));
+            await sb.turns();
+            const row = r => m.host.find(n => n.tagName === 'TR' && n.attributes['data-process-location'] === r);
+            const splitHint = '需要让段内工序改用不同供应商时，请先到工时定额页管理、拆分外协段。';
+            assert(m.host.textContent.includes(splitHint), m.host.textContent);
+            assert(row(o10).textContent.includes('选择或清除供应商会应用到本外协段。'), row(o10).textContent);
+            sb.click(titled(row(o30), '自制'));
+            assert(!m.host.textContent.includes('拆分外协段'), '这一段将解除，不再引导先去拆段');
+            assert(!row(o10).textContent.includes('应用到本外协段'), row(o10).textContent);
+            sb.click(labelled(row(o30), '选择工序 30 工种'));
+            await sb.turns();
+            sb.click(adopt('车削'));
+            sb.click(labelled(row(o10), '选择工序 10 工种'));
+            await sb.turns();
+            sb.click(adopt('发黑'));
+            await sb.turns();
+            assert(row(o20).textContent.includes('热处理厂') && row(o20).attributes['data-process-pending-choice'] === undefined, row(o20).textContent);
+            assert(row(o10).textContent.includes('待选供应商 · 有 1 家可选'), row(o10).textContent);
+            sb.click(labelled(row(o10), '选择工序 10 供应商'));
+            await sb.turns();
+            assert(sb.document.find(n => n.attributes && n.attributes['data-modal'] === '选择供应商 · 工序 10'), '将解除的段各序单独选商');
+            assert.deepEqual(['热处理厂', '发黑厂'].map(label => adopt(label).attributes['data-reason']), ['不能承接：工序 10 发黑。', '']);
+            sb.click(adopt('发黑厂'));
+            await sb.turns();
+            sb.click(titled(m.host, '保存归属'));
+            await sb.turns();
+            assert.equal(submissions.length, 0, '要解除旧段时先停在预检');
+            assert(m.host.textContent.includes('本次修改将解除 1 个外协组'), m.host.textContent);
+            sb.toggle(m.host.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '解除外协组 10 至 30'), true);
+            sb.click(titled(m.host, '保存归属'));
+            await sb.turns();
+            assert.equal(submissions.length, 1);
+            assert.deepEqual(plain(submissions[0].input), { operations: [
+              { ref: o10, source: 'external', op_type_ref: otBlack, supplier_ref: supBlack },
+              { ref: o20, source: 'external', op_type_ref: otHeat, supplier_ref: supHeat },
+              { ref: o30, source: 'internal', op_type_ref: otTurn, supplier_ref: null }], discard_group_refs: [g] });
+            m.unmount();
+          }
+
+          console.log(JSON.stringify({ ok: true }));
+        })().catch(err => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+    """
+    report = _run_node(script)
+    assert report["ok"] is True
+
+
+def test_b2r2_history_operations_show_only_original_values():
+    """已停用的历史工序不进当前办理清单：路线、归属、工时、已就绪汇总四个只读视图和归属、工时两个编辑页都只显示序号、
+    名称、原值和“已停用工序”，不出现缺项、待选、补选提示、确认章状态，也没有编辑控件。"""
+    script = _PROCESS_UI_SANDBOX + r"""
+        (async () => {
+          const pRef = ref(701), o10 = ref(702), o20 = ref(703), otHeat = ref(710), supHeat = ref(711);
+          const sb = createReact18Sandbox({
+            'shared/network/transport.js': { requestKey: () => tok('1') },
+            'ProcessAPI.js': { detail: async () => read, stagePreview: async () => { throw new Error('本用例不预检'); }, command: async () => { throw new Error('本用例不提交'); } },
+            'resource-api.js': { forNamespace: () => ({ list: async () => { throw new Error('本用例不读选项'); } }) },
+            'ProcessRouteEntry.jsx': () => null,
+            'ProcessFileActions.jsx': () => null,
+            'ProcessControls.jsx': () => null,
+            'ProcessGroupEditor.jsx': () => null,
+            'ProcessOpTypeCreate.jsx': () => null,
+            'ResourceControls.jsx': null,
+            'ResourceForms.jsx': { Feedback: () => null },
+            'ResourceTables.jsx': { Pager: () => null },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'g7', confirmLeave: async () => true },
+            'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+          });
+          const R = sb.ctx.React;
+          // 浏览时把焦点放到步骤页签上，这里不验证焦点。
+          sb.ctx.requestAnimationFrame = () => 0;
+          sb.ctx.ReactDOM.createPortal = node => node;
+          sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ProcessContract.js',
+            'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/session/subject-lifecycle.js',
+            'ProcessStageEditor.jsx', 'ProcessSourceEditor.jsx', 'ProcessHoursEditor.jsx', 'ProcessDetail.jsx',
+          ]);
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const { ProcessDetailView } = getMod('ProcessDetail.jsx');
+          const { ProcessSourceEditor } = getMod('ProcessSourceEditor.jsx');
+          const { ProcessHoursEditor } = getMod('ProcessHoursEditor.jsx');
+          const confirmed = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' }, unconfirmed = { state: 'unconfirmed', confirmed_at: null };
+          // 保存“10热处理20现场工序”后删掉 20 序：零件已就绪，四项待选计数全 0；20 序是历史行，删除时按规则清掉了章。
+          const read = { meta: { snapshot_ref: tok('7') }, warnings: [], data: {
+            ref: pRef, business_code: 'P-701', label: '法兰', fields: { route_raw: '10热处理', route_parsed: 'yes', remark: null }, issues: [],
+            relationships: { batch_count: 0, operation_count: 1, pending_counts: { op_type_required: 0, source_choice_required: 0, supplier_choice_required: 0, no_supplier_available: 0 } },
+            external_groups: [], supplier_candidates: { [otHeat]: [supHeat] },
+            operations: [
+              { ref: o10, sequence: 10, label: '热处理', status: 'active', source: 'external', op_type_ref: otHeat, op_type_label: '热处理', op_type_category: 'external',
+                supplier_ref: supHeat, supplier_label: '热处理厂', external_group_ref: null, setup_hours: null, unit_hours: null, external_days: 3, external_days_source: 'operation',
+                confirmation: { source: confirmed, hours: confirmed }, issues: [], pending: null },
+              { ref: o20, sequence: 20, label: '现场工序', status: 'deleted', source: null, op_type_ref: null, op_type_label: null, op_type_category: null,
+                supplier_ref: null, supplier_label: null, external_group_ref: null, setup_hours: null, unit_hours: null, external_days: null, external_days_source: null,
+                confirmation: { source: unconfirmed, hours: unconfirmed }, issues: [], pending: null },
+            ],
+            workflow: { stage: 'ready', ready: true, route: confirmed, source: confirmed, hours: confirmed },
+            write_context: { write_token: tok('t'), capabilities: { 'process.source_confirm': true, 'process.hours_confirm': true }, blocked_reasons: [] } } };
+          const historyRow = root => root.find(n => n.tagName === 'TR' && n.attributes['data-process-location'] === o20);
+          const assertHistory = (tr, where) => {
+            assert(tr, where + '：历史行仍可查看');
+            const text = tr.textContent;
+            assert(text.includes('20') && text.includes('现场工序') && text.includes('已停用工序'), where + '：' + text);
+            for (const word of ['待补', '已齐', '未选工种', '归属未定', '未选供应商', '待选', '补选', '未填写'])
+              assert(!text.includes(word), where + '：历史行不出现“' + word + '”：' + text);
+            assert.equal(tr.attributes['data-process-pending-choice'], undefined, where);
+            assert(!tr.find(n => n.tagName === 'BUTTON' || n.tagName === 'INPUT'), where + '：历史行没有编辑控件');
+          };
+
+          // 路线、归属、工时三个只读视图按原零件记录定位打开；不带定位时打开的是已就绪汇总。
+          for (const stage of ['route', 'source', 'hours', 'ready']) {
+            const m = sb.mount(R.createElement(ProcessDetailView, { partRef: pRef, onClose() {}, ...(stage === 'ready' ? {} : { initialStage: stage }) }));
+            await sb.turns();
+            const panel = sb.document.find(n => n.attributes && n.attributes['data-process-navigation-stage'] === stage);
+            assertHistory(historyRow(panel), '只读' + stage);
+            m.unmount();
+          }
+
+          const Host = ({ Editor }) => {
+            const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+            const basis = useWriteBasis(command.ledger, read);
+            return R.createElement(Editor, { basis, command, guardOwner: 'g7', disabled: false, subjectRetired: false, onDirty() {}, onOverlay() {}, onResourceCommitted() {}, onFileAction() {}, onReloadPart: async () => null, reloadingPart: false });
+          };
+          const mSource = sb.mount(R.createElement(Host, { Editor: ProcessSourceEditor }));
+          await sb.turns();
+          assertHistory(historyRow(mSource.host), '归属页');
+          assert(mSource.host.find(n => n.tagName === 'TR' && n.attributes['data-process-location'] === o10).textContent.includes('已齐'), '有效工序照旧显示归属章');
+          mSource.unmount();
+
+          const mHours = sb.mount(R.createElement(Host, { Editor: ProcessHoursEditor }));
+          await sb.turns();
+          assert(!mHours.host.find(n => n.attributes && 'data-process-undecided-source' in n.attributes), '历史行不进“归属未定”');
+          assert(!mHours.host.textContent.includes('补选'), mHours.host.textContent);
+          const retired = mHours.host.find(n => n.tagName === 'TABLE' && n.attributes['aria-label'] === '已停用工序明细');
+          assertHistory(retired && historyRow(retired), '工时页');
+          assert(mHours.host.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '工序 10 外协周期'), '有效工序照旧可填周期');
+          mHours.unmount();
+
+          console.log(JSON.stringify({ ok: true }));
+        })().catch(err => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+    """
+    report = _run_node(script)
+    assert report["ok"] is True
+
+
+def test_b2r2_process_previews_show_stored_and_saved_facts():
+    """工艺预检显示的就是已存或保存后会存下的事实：路线文件原样回导也有逐道明细与问题，只说有没有批次引用，仅更正文字
+    说成仅更正文字，只漏图号的行说图号未识别；被拒的行不说“删除后不再存在”。路线表单同样交代仅更正文字的序号；
+    工时文件错行只报真错的那一格。"""
+    script = _PROCESS_UI_SANDBOX + r"""
+        (async () => {
+          const pRef = ref(801), otHeat = ref(810), supHeat = ref(811);
+          let routeAnswer = null;
+          const sb = createReact18Sandbox({
+            'shared/network/transport.js': { requestKey: () => tok('1') },
+            'ProcessAPI.js': { routePreview: async () => routeAnswer, command: async () => ({ ok: true, receipt_ref: tok('r'), data: {} }) },
+            'resource-api.js': { forNamespace: () => ({ list: async () => ({ meta: { snapshot_ref: tok('5') }, warnings: [], data: { entities: [], page: { number: 1, pages: 1, size: 200, total: 0 } } }) }) },
+            'ResourceControls.jsx': null,
+            'ResourceForms.jsx': { Feedback: () => null },
+            'ResourceTables.jsx': { Pager: () => null },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+            'WorkbenchGuards.js': { confirmLeave: async () => true, useDirtyGuard: () => 'g8' },
+            'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+          });
+          const R = sb.ctx.React;
+          sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ResourceTableFilterModel.js', 'ProcessContract.js',
+            'ProcessActionContract.js', 'ProcessFileContract.js', 'ProcessRouteDraft.js',
+            'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
+            'ProcessStageEditor.jsx', 'ProcessActionPreview.jsx', 'ProcessFilePreview.jsx', 'ProcessRouteEntry.jsx',
+          ]);
+          const { ProcessActionPreview } = getMod('ProcessActionPreview.jsx');
+          const { ProcessFilePreview } = getMod('ProcessFilePreview.jsx');
+          const { ProcessRouteEntry } = getMod('ProcessRouteEntry.jsx');
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const cells = tr => tr.childNodes.map(td => td.textContent);
+          // 预检表的主行（行号在第一格）；问题行与逐道明细是紧跟其后的说明行。
+          const mainRows = (root, label) => root.find(n => n.tagName === 'TABLE' && n.attributes['aria-label'] === label)
+            .find(n => n.tagName === 'TBODY').childNodes.filter(tr => tr.attributes.class !== 'rm-row-note');
+          const kept = '保留原工序已选的实际工种“热处理”、归属、供应商和工时；本次没有重新套用默认值。';
+          const invalid = { code: 'supplier_invalid', message: '这道工序的供应商不存在、已停用或有停用原因，或未登记本序能力。' };
+          const keptOperation = issues => ({ source_suggestion: 'external', supplier_label: '停用厂', external_days: 3, basis: kept, pending: null, issues });
+          const header = (code, label, route) => ({ business_code: code, label, route_raw: route, remark: null });
+
+          // (a) 路线文件：原样回导零写入也有逐道明细（已选供应商停用看得见）；有无批次引用；仅更正文字；只漏图号的行。
+          {
+            const data = { kind: 'route', preview_ref: 'p'.repeat(32), can_confirm: false, affected_groups: [], expires_at: '2026-10-09T09:15:00',
+              columns: [['business_code', '图号'], ['label', '名称'], ['route_raw', '工艺路线'], ['remark', '备注']].map(([key, label]) => ({ key, label })),
+              summary: { new: 0, update: 1, unchanged: 1, delete: 0, rejected: 1 },
+              rows: [
+                { row: 2, action: 'update', result: 'unchanged', entity_ref: ref(802), business_code: 'P-802', has_batch_reference: true, errors: [], changes: {},
+                  before: header('P-802', '轴', '10热处理'), after: header('P-802', '轴', '10热处理'),
+                  route_summary: { counts: { operations: 1, recognized: 1, unknown: 0 }, diagnostics: [], can_confirm_route: true,
+                    differences: [{ sequence: 10, change: 'retained', before: '热处理', after: '热处理', operation: keptOperation([invalid]) }] } },
+                { row: 3, action: 'update', result: 'update', entity_ref: ref(803), business_code: 'P-803', has_batch_reference: false, errors: [],
+                  changes: { route_raw: { before: '10热处理', after: '10外发热处理' } },
+                  before: header('P-803', '套', '10热处理'), after: header('P-803', '套', '10外发热处理'),
+                  route_summary: { counts: { operations: 1, recognized: 0, unknown: 1 }, diagnostics: [], can_confirm_route: true,
+                    differences: [{ sequence: 10, change: 'text_corrected', before: '热处理', after: '外发热处理', operation: keptOperation([]) }] } },
+                { row: 4, action: null, result: 'rejected', entity_ref: null, business_code: null, has_batch_reference: null, before: null, after: null, changes: {},
+                  errors: [{ row: 4, field: 'business_code', code: 'invalid_input', message: '请填写图号。' }], route_summary: null },
+              ] };
+            const m = sb.mount(R.createElement(ProcessFilePreview, { data, groups: [], onGroups() {}, disabled: false }));
+            const [unchanged, corrected, unknown] = mainRows(m.host, '零件操作预检').map(cells);
+            assert.equal(unchanged[4], '已有批次使用');
+            assert.equal(corrected[4], '未被使用');
+            assert.equal(unknown[4], '—', '认不出图号的行不下引用结论');
+            assert(unknown[1].startsWith('图号未识别'), unknown[1]);
+            assert.equal(unknown[3], '不能提交，原因见下方。');
+            const summaries = m.host.findAll(n => n.tagName === 'TABLE' && n.attributes['aria-label'] === '导入路线工序变化');
+            assert.equal(summaries.length, 2, '原样回导与有改动的行都带逐道明细');
+            const summaryRows = table => table.find(n => n.tagName === 'TBODY').childNodes.map(cells);
+            assert.equal(summaries[0].findAll(n => n.tagName === 'TH').map(n => n.textContent).pop(), '依据 / 问题');
+            assert.deepEqual(summaryRows(summaries[0]), [['10', '保留', '热处理', '热处理', '外协', '停用厂', '3', kept + invalid.message]]);
+            assert.equal(summaryRows(summaries[1])[0][1], '仅更正文字，工种绑定保留');
+            m.unmount();
+          }
+
+          // (b) 零件批量删除：被批次引用而被拒的行只交代请求的动作，原因在下一行；真实引用数照旧。
+          {
+            const before = code => ({ business_code: code, label: '盖', route_raw: null, route_parsed: 'no', remark: null, operation_count: 0, external_group_count: 0 });
+            const data = { preview_ref: 'q'.repeat(32), summary: { new: 0, update: 0, unchanged: 0, delete: 1, rejected: 1 }, rows: [
+              { row: 1, action: 'delete', result: 'rejected', entity_ref: ref(811), business_code: 'P-811', reference_count: 2, before: before('P-811'), after: null, changes: {},
+                errors: [{ row: 1, field: 'entity_ref', code: 'constraint_conflict', message: '该零件已被批次使用，不能删除。' }] },
+              { row: 2, action: 'delete', result: 'delete', entity_ref: ref(812), business_code: 'P-812', reference_count: 0, before: before('P-812'), after: null, changes: {}, errors: [] },
+            ] };
+            const m = sb.mount(R.createElement(ProcessActionPreview, { data }));
+            const [refused, deleted] = mainRows(m.host, '零件操作预检').map(cells);
+            assert.deepEqual(refused.slice(3), ['本行要删除，不能提交，原因见下方。', '2 处']);
+            assert.deepEqual(deleted.slice(3), ['删除后不再存在', '0 处']);
+            m.unmount();
+          }
+
+          // (c) 路线表单：仅更正文字的序号单列，不再算进保留或同序号内容变化。
+          {
+            routeAnswer = { meta: { snapshot_ref: tok('s') }, warnings: [], data: {
+              can_confirm_route: true, normalized_input: '10: 外发热处理', counts: { operations: 1, recognized: 0, unknown: 1 }, diagnostics: [],
+              baseline: { operation_count: 1, external_group_count: 0, has_published_template: true },
+              changes: { added: [], removed: [], retained: [], text_corrected: [10], same_sequence_changed: [] }, affected_groups: [],
+              write_context: { write_token: tok('w'), actions: ['process.route_confirm'], capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
+              operations: [{ sequence: 10, op_type_name: '外发热处理', op_type_ref: otHeat, source_suggestion: 'external', supplier_ref: supHeat, supplier_label: '热处理厂',
+                external_days: 3, basis: kept, issues: [], pending: null }] } };
+            const confirmed = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' };
+            const partRead = { meta: { snapshot_ref: tok('s') }, warnings: [], data: {
+              ref: pRef, business_code: 'P-801', label: '轴', fields: { route_raw: '10热处理', route_parsed: 'yes', remark: '' },
+              relationships: { batch_count: 0, operation_count: 1 }, issues: [], external_groups: [],
+              operations: [{ ref: ref(804), sequence: 10, label: '热处理', status: 'active' }],
+              workflow: { stage: 'source', ready: false, route: confirmed, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null } },
+              write_context: null } };
+            const RouteHost = () => {
+              const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+              const basis = useWriteBasis(command.ledger, partRead);
+              return R.createElement(ProcessRouteEntry, { basis, command, guardOwner: 'g8', active: true, disabled: false, subjectRetired: false, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onDirty() {}, onReloadPart: async () => null, reloadingPart: false, onClose() {} });
+            };
+            const m = sb.mount(R.createElement(RouteHost));
+            await sb.turns();
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '预检路线'));
+            await sb.turns();
+            const facts = m.host.find(n => n.attributes && 'data-process-preview' in n.attributes).findAll(n => n.tagName === 'DT')
+              .map(dt => [dt.textContent, dt.parentNode.childNodes[dt.parentNode.childNodes.indexOf(dt) + 1].textContent]);
+            assert.deepEqual(facts.filter(([label]) => ['保留序号', '仅更正文字，工种绑定保留', '同序号内容变化'].includes(label)),
+              [['保留序号', '无'], ['仅更正文字，工种绑定保留', '10'], ['同序号内容变化', '无']]);
+            m.unmount();
+          }
+
+          // (d) 工时文件：一行只漏序号、一行只漏图号，认出的那一格照常显示（认不出的为 null），按图号也搜得到。
+          {
+            const data = { kind: 'hours', preview_ref: 'h'.repeat(32), can_confirm: false, affected_groups: [], expires_at: '2026-10-09T09:15:00',
+              columns: [['business_code', '图号'], ['sequence', '工序号'], ['unit_hours', '单件工时（小时）']].map(([key, label]) => ({ key, label })),
+              summary: { new: 0, update: 0, unchanged: 0, delete: 0, rejected: 2 },
+              rows: [
+                { row: 2, action: 'update', result: 'rejected', entity_ref: null, business_code: 'P-821', sequence: null, before: null, after: null, changes: {},
+                  errors: [{ row: 2, field: 'sequence', code: 'invalid_input', message: '请填写工序号。' }] },
+                { row: 3, action: 'update', result: 'rejected', entity_ref: null, business_code: null, sequence: 20, before: null, after: null, changes: {},
+                  errors: [{ row: 3, field: 'business_code', code: 'invalid_input', message: '请填写图号。' }] },
+              ] };
+            const m = sb.mount(R.createElement(ProcessFilePreview, { data, groups: [], onGroups() {}, disabled: false }));
+            const located = () => m.host.findAll(n => n.tagName === 'TR' && n.attributes['data-quota-row'] !== undefined).map(tr => tr.childNodes[1].textContent);
+            assert.deepEqual(located(), ['P-821工序 未识别', '图号未识别工序 20']);
+            sb.change(m.host.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '查找图号或工序'), 'P-821');
+            assert.deepEqual(located(), ['P-821工序 未识别']);
+            m.unmount();
+          }
+
+          console.log(JSON.stringify({ ok: true }));
+        })().catch(err => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+    """
+    report = _run_node(script)
+    assert report["ok"] is True
+
+
+def test_b2r2_process_file_import_done_window_follows_receipt():
+    """工艺文件原样导回确认后回执是 unchanged：窗内不出完成行，工时导入窗按真实逐行回执说明没有变化，不再固定说已导入、已自动更新。"""
+    script = _PROCESS_UI_SANDBOX + r"""
+        (async () => {
+          let previewAnswer = null, receipt = null;
+          const sb = createReact18Sandbox({
+            'shared/network/transport.js': { requestKey: () => tok('1') },
+            'ProcessAPI.js': { filePreview: async () => previewAnswer, command: async () => receipt },
+            'ResourceMaterialContract.js': { validateFile: async () => {}, saveDownload: () => 'process.xlsx' },
+            'ResourceControls.jsx': null,
+            'ResourceDetailRelations.jsx': () => null,
+            'ResourceTables.jsx': { Pager: () => null },
+            'WorkbenchReferences.jsx': { errorText: error => error.message, WorkbenchReference: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'g9', confirmLeave: async () => true },
+            'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, op_type_categories: {},
+              outcomes: { done: action => action + '已完成。' }, download_started: name => '已开始下载 ' + name, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+          });
+          const R = sb.ctx.React;
+          sb.ctx.FormData = class { constructor() { this.fields = new Map(); } append(key, value) { this.fields.set(key, value); } get(key) { return this.fields.get(key); } };
+          sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ResourceTableFilterModel.js', 'ProcessContract.js',
+            'ProcessActionContract.js', 'ProcessFileContract.js', 'shared/ui/file-input.js',
+            'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/session/subject-lifecycle.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'shared/ui/SavedResult.jsx',
+            'ProcessStageEditor.jsx', 'ProcessActionPreview.jsx', 'ProcessFilePreview.jsx', 'ResourceForms.jsx', 'ProcessFileActions.jsx',
+          ]);
+          const { ProcessFileActions } = getMod('ProcessFileActions.jsx');
+          // 宿主（工艺列表 / 零件详情）的写后读结算与预检、回执文案正交：直挂组件时交空闲态。
+          const idleSettlement = { loading: false, done: false, error: null, retry() {}, dismiss: () => true };
+          const writeContext = { write_token: tok('w'), capabilities: {}, blocked_reasons: [] };
+          const expires = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+          const header = { business_code: 'P-901', label: '轴', route_raw: '10车削', remark: null };
+          const kept = '保留原工序已选的实际工种“车削”、归属、供应商和工时；本次没有重新套用默认值。';
+          const answers = {
+            route: { data: { kind: 'route', preview_ref: 'p'.repeat(32), can_confirm: true, expires_at: expires, instructions: '核对后确认。', affected_groups: [], write_context: writeContext,
+              columns: [['business_code', '图号'], ['label', '名称'], ['route_raw', '工艺路线'], ['remark', '备注']].map(([key, label]) => ({ key, label })),
+              summary: { new: 0, update: 0, unchanged: 1, delete: 0, rejected: 0 },
+              rows: [{ row: 2, action: 'update', result: 'unchanged', entity_ref: ref(901), business_code: 'P-901', has_batch_reference: false, errors: [], changes: {}, before: header, after: header,
+                route_summary: { counts: { operations: 1, recognized: 1, unknown: 0 }, diagnostics: [], can_confirm_route: true,
+                  differences: [{ sequence: 10, change: 'retained', before: '车削', after: '车削', operation: { source_suggestion: 'internal', supplier_label: null, external_days: null, basis: kept, pending: null, issues: [] } }] } }] },
+              receipt: { kind: 'route', rows: [], summary: { new: 0, update: 0, unchanged: 1, delete: 0, rejected: 0 }, affected_refs: [] } },
+            hours: { data: { kind: 'hours', preview_ref: 'h'.repeat(32), can_confirm: true, expires_at: expires, instructions: '核对后确认。', affected_groups: [], write_context: writeContext,
+              columns: [['business_code', '图号'], ['sequence', '工序号'], ['unit_hours', '单件工时（小时）']].map(([key, label]) => ({ key, label })),
+              summary: { new: 0, update: 0, unchanged: 1, delete: 0, rejected: 0 },
+              rows: [{ row: 2, action: 'update', result: 'unchanged', entity_ref: ref(901), business_code: 'P-901', sequence: 10, errors: [], changes: {}, before: { unit_hours: 0.5 }, after: { unit_hours: 0.5 } }] },
+              receipt: { kind: 'hours', rows: [{ row: 2, entity_ref: ref(901), business_code: 'P-901', sequence: 10, result: 'unchanged' }], summary: { new: 0, update: 0, unchanged: 1, delete: 0, rejected: 0 }, affected_refs: [] } },
+          };
+          const request = { scope: {}, snapshot_ref: tok('s'), page_size: 20, refs: [] };
+          for (const kind of ['route', 'hours']) {
+            previewAnswer = { meta: { source: 'production' }, warnings: [], data: answers[kind].data };
+            receipt = { ok: true, result: 'unchanged', receipt_ref: tok('r'), replayed: false, warnings: [], data: answers[kind].receipt };
+            let closed = 0;
+            const windowFor = settlement => R.createElement(ProcessFileActions, { kind, mode: 'import', request, settlement, onClose() { closed++; }, onCommitted() {} });
+            const m = sb.mount(windowFor(idleSettlement));
+            const input = m.host.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+            sb.ctx.ReactDOM.flushSync(() => input[Object.keys(input).find(k => k.startsWith('__reactProps$'))].onChange({ target: { files: [{ name: kind + '.xlsx', size: 100 }], value: kind + '.xlsx' } }));
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检'));
+            await sb.turns();
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '确认导入'));
+            await sb.turns();
+            // 窗内不出完成行：工时导入以逐行回执本身为完成展示，确收即出；工艺路线导入读回后由宿主关窗、在父页给导入提示（见宿主生命周期用例）。
+            const doneLine = '内容没有变化，已确认。', hoursReceipt = '本次没有导入任何工时，业务数据未变化。';
+            const text = m.host.textContent;
+            assert(!text.includes(doneLine) && (kind === 'route' || text.includes(hoursReceipt)), kind + '：' + text);
+            assert(!text.includes('已导入，系统已自动更新'), kind + '：原样导回不说已导入、已自动更新：' + text);
+            // 确收后宿主重读工艺列表：读回进行中锁住「完成」，点了也不关窗，窗内只有 SavedResult 一行结算状态。
+            const doneButton = () => m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '完成');
+            m.render(windowFor({ loading: true, done: false, error: null, retry() {}, dismiss: () => false }));
+            assert(m.host.textContent.includes('正在刷新工艺列表…'), kind + '：确收后显示正在读回工艺列表');
+            assert(!m.host.textContent.includes(doneLine), kind + '：读回工艺列表期间不出完成行');
+            assert.equal(doneButton().disabled, true, kind + '：读回工艺列表期间「完成」锁住');
+            sb.click(doneButton());
+            await sb.turns();
+            assert.equal(closed, 0, kind + '：读回工艺列表期间点「完成」不关窗');
+            // 读回成功：工时导入留窗，仍只有逐行回执，不另出完成行（工艺路线导入这时已由宿主关窗，窗内不经历这一态）。
+            if (kind === 'hours') {
+              m.render(windowFor({ loading: false, done: true, error: null, retry() {}, dismiss: () => true }));
+              const settledText = m.host.textContent;
+              assert(settledText.includes(hoursReceipt) && !settledText.includes(doneLine), kind + '：' + settledText);
+              assert(!settledText.includes('正在刷新工艺列表') && !settledText.includes('已导入，系统已自动更新'), kind + '：' + settledText);
+            }
+            // 读回失败：窗口留着回执与「刷新保存结果」，「完成」解锁，关窗交给宿主（经 dismiss 补交）。
+            m.render(windowFor({ loading: false, done: false, error: Object.assign(new Error('读取失败'), { code: 'read_failed' }), retry() {}, dismiss: () => true }));
+            assert(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '刷新保存结果'), kind + '：读回失败给「刷新保存结果」');
+            assert.equal(doneButton().disabled, false, kind + '：读回失败后「完成」可用');
+            sb.click(doneButton());
+            await sb.turns();
+            assert.equal(closed, 1, kind + '：读回失败后点「完成」关窗交给宿主');
+            m.unmount();
+          }
+
+          console.log(JSON.stringify({ ok: true }));
+        })().catch(err => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+    """
+    report = _run_node(script)
+    assert report["ok"] is True
+
+
+def test_b2r3_process_previews_follow_the_final_verdict():
+    """工艺预检的勾选、承诺与逐行说明只服从最终裁决：整批不能提交时不出解除外协组、确认删除的勾选；保存不了的路线不说
+    “将删除”，表单保存按钮指向待修的错误；被拒行保留文件拟改的值并写明不写入；行错误点名出错的列。"""
+    script = _PROCESS_UI_SANDBOX + r"""
+        (async () => {
+          let previewAnswer = null, routeAnswer = null, bulkAnswer = null;
+          const sb = createReact18Sandbox({
+            'shared/network/transport.js': { requestKey: () => tok('1') },
+            'ProcessAPI.js': {
+              filePreview: async () => previewAnswer, routePreview: async () => routeAnswer, bulkPreview: async () => bulkAnswer,
+              list: async () => ({ meta: { snapshot_ref: tok('s') }, warnings: [], data: { entities: [] } }),
+              command: async () => ({ ok: true, receipt_ref: tok('r'), data: {} }),
+            },
+            'ResourceMaterialContract.js': { validateFile: async () => {}, saveDownload: () => 'process.xlsx' },
+            'resource-api.js': { forNamespace: () => ({ list: async () => ({ meta: { snapshot_ref: tok('5') }, warnings: [], data: { entities: [], page: { number: 1, pages: 1, size: 200, total: 0 } } }) }) },
+            'ResourceControls.jsx': null,
+            'ResourceForms.jsx': { Feedback: () => null },
+            'ResourceTables.jsx': { Pager: () => null },
+            'WorkbenchReferences.jsx': { errorText: error => error.message, WorkbenchReference: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'g10', confirmLeave: async () => true },
+            'WorkbenchTerms.js': { operation_sources: { internal: '自制', external: '外协' }, merge_modes: { merged: '合并设置', separate: '分别设置' }, op_type_categories: {},
+              outcomes: { done: action => action + '已完成。' }, download_started: name => '已开始下载 ' + name, refresh_latest: '刷新最新资料', accept_latest: '已核对，继续编辑' },
+          });
+          const R = sb.ctx.React;
+          sb.ctx.FormData = class { constructor() { this.fields = new Map(); } append(key, value) { this.fields.set(key, value); } get(key) { return this.fields.get(key); } };
+          sb.ctx.__wbStubs['ResourceControls.jsx'] = simpleControlsStub(R);
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ResourceTableFilterModel.js', 'ProcessContract.js',
+            'ProcessActionContract.js', 'ProcessFileContract.js', 'ProcessRouteDraft.js', 'shared/ui/file-input.js',
+            'shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'shared/ui/SavedResult.jsx',
+            'ProcessStageEditor.jsx', 'ProcessActionPreview.jsx', 'ProcessFilePreview.jsx', 'ProcessFileActions.jsx', 'ProcessRouteEntry.jsx',
+            'ProcessCollectionActions.jsx',
+          ]);
+          const { ProcessFileActions } = getMod('ProcessFileActions.jsx');
+          // 宿主（工艺列表 / 零件详情）的写后读结算与预检、回执文案正交：直挂组件时交空闲态。
+          const idleSettlement = { loading: false, done: false, error: null, retry() {}, dismiss: () => true };
+          const { ProcessFilePreview } = getMod('ProcessFilePreview.jsx');
+          const { ProcessRouteEntry } = getMod('ProcessRouteEntry.jsx');
+          const { ProcessCollectionActions } = getMod('ProcessCollectionActions.jsx');
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const cells = tr => tr.childNodes.map(td => td.textContent);
+          const mainRows = (root, label) => root.find(n => n.tagName === 'TABLE' && n.attributes['aria-label'] === label)
+            .find(n => n.tagName === 'TBODY').childNodes.filter(tr => tr.attributes.class !== 'rm-row-note');
+          const reasonOf = (root, text) => root.find(n => n.tagName === 'BUTTON' && n.textContent === text).attributes['data-reason'];
+          const writeContext = { write_token: tok('w'), capabilities: {}, blocked_reasons: [] };
+          const expires = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+          const notWritten = '文件拟改，本行不写入';
+
+          // (a) 路线文件：一行合法改动会解除 40～50 段，另三行被拒（路线重号、名称只填空格、整行多余列）。
+          const header = (code, route) => ({ business_code: code, label: '轴', route_raw: route, remark: null });
+          const kept = '保留原工序已选的实际工种“热处理”、归属、供应商和工时；本次没有重新套用默认值。';
+          const op = (basis, days) => ({ source_suggestion: 'external', supplier_label: '热处理厂', external_days: days, basis, pending: null, issues: [] });
+          const discarding = op(kept + '本次会解除原外协段，保存后按本序周期计算，请核对显示值。', 3.25);
+          const keeping = op(kept + '按外协段 40 至 50 的统一周期计算一次；原逐序周期不参与排产。', 7);
+          const group = { ref: ref(951), part_ref: ref(950), business_code: 'P-950', start_sequence: 40, end_sequence: 50, merge_mode: 'merged',
+            total_days: 7, supplier_label: '热处理厂', remark: null, issues: [] };
+          const valid = { row: 2, action: 'update', result: 'update', entity_ref: ref(950), business_code: 'P-950', has_batch_reference: false, errors: [],
+            changes: { route_raw: { before: '40热处理50热处理', after: '40热处理' } }, before: header('P-950', '40热处理50热处理'), after: header('P-950', '40热处理'),
+            route_summary: { counts: { operations: 1, recognized: 1, unknown: 0 }, diagnostics: [], can_confirm_route: true,
+              differences: [{ sequence: 40, change: 'retained', before: '热处理', after: '热处理', operation: discarding },
+                { sequence: 50, change: 'removed', before: '热处理', after: null, operation: null }] } };
+          const repeated = { row: 3, action: 'update', result: 'rejected', entity_ref: ref(960), business_code: 'P-960', has_batch_reference: true, changes: {},
+            errors: [{ row: 3, field: 'route_raw', code: 'route_invalid', message: '工艺路线无效，这批不能导入。请按下面的逐条提示改好后重新预检。' }],
+            before: header('P-960', '40热处理50热处理'), after: header('P-960', '40: 热处理；40: 热处理'),
+            route_summary: { counts: { operations: 2, recognized: 2, unknown: 0 }, can_confirm_route: false,
+              diagnostics: [{ code: 'duplicate_sequence', severity: 'error', sequence: 40, message: '工序号40重复出现，未自动合并或丢弃。' }],
+              differences: [{ sequence: 40, change: 'retained', before: '热处理', after: '热处理', operation: keeping },
+                { sequence: 40, change: 'retained', before: '热处理', after: '热处理', operation: keeping },
+                { sequence: 50, change: 'removed', before: '热处理', after: null, operation: null }] } };
+          const blankName = { row: 4, action: 'update', result: 'rejected', entity_ref: ref(970), business_code: 'P-970', has_batch_reference: false, changes: {},
+            errors: [{ row: 4, field: 'label', code: 'invalid_input', message: '只填了空格。已有名称留空表示保留，要修改请填写有效名称。' }],
+            before: header('P-970', '10车削'), after: null, route_summary: null };
+          const extra = { row: 5, action: 'update', result: 'rejected', entity_ref: ref(971), business_code: 'P-971', has_batch_reference: false, changes: {},
+            errors: [{ row: 5, field: 'columns', code: 'invalid_input', message: '这一行有表头里没有的多余列。请删掉多余的列后重新导入。' }],
+            before: header('P-971', '10车削'), after: null, route_summary: null };
+          const routeData = (rows, canConfirm) => ({ meta: { source: 'production' }, warnings: [], data: { kind: 'route', preview_ref: 'p'.repeat(32),
+            can_confirm: canConfirm, expires_at: expires, instructions: '核对后确认。', affected_groups: [group], write_context: writeContext,
+            columns: [['business_code', '图号'], ['label', '名称'], ['route_raw', '工艺路线'], ['remark', '备注']].map(([key, label]) => ({ key, label })),
+            summary: { new: 0, update: 1, unchanged: 0, delete: 0, rejected: rows.length - 1 }, rows } });
+          {
+            previewAnswer = routeData([valid, repeated, blankName, extra], false);
+            const request = { scope: {}, snapshot_ref: tok('s'), page_size: 20, refs: [] };
+            const m = sb.mount(R.createElement(ProcessFileActions, { kind: 'route', mode: 'import', request, settlement: idleSettlement, onClose() {}, onCommitted() {} }));
+            const input = m.host.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+            sb.ctx.ReactDOM.flushSync(() => input[Object.keys(input).find(k => k.startsWith('__reactProps$'))].onChange({ target: { files: [{ name: 'route.xlsx', size: 100 }], value: 'route.xlsx' } }));
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '开始预检'));
+            await sb.turns();
+            // 整批不能提交：外协组的事实照常显示，解除勾选（全部与逐组）都不出现。
+            const groups = () => m.host.find(n => n.tagName === 'SECTION' && n.attributes['aria-label'] === '受影响的外协组');
+            assert.equal(groups().findAll(n => n.tagName === 'INPUT').length, 0, groups().textContent);
+            for (const fact of ['P-950', '40 至 50', '7 天', '热处理厂']) assert(groups().textContent.includes(fact), fact + '：' + groups().textContent);
+            assert(!groups().textContent.includes('同意解除'), groups().textContent);
+            assert.equal(reasonOf(m.host, '确认导入'), '预检含有不能提交的行，本次全部不提交。');
+            // 被拒且有拟值的行保留拟值作对照并写明不写入；合法行照旧显示预案；没拟值的被拒行沿用原说法。
+            const [legal, refused, blank, whole] = mainRows(m.host, '零件操作预检').map(cells);
+            assert(refused[3].startsWith(notWritten) && refused[3].includes('40: 热处理；40: 热处理'), refused[3]);
+            assert(!legal[3].includes(notWritten) && legal[3].includes('40热处理'), legal[3]);
+            assert.equal(blank[3], '本行要修改，不能提交，原因见下方。');
+            assert.equal(whole[3], '本行要修改，不能提交，原因见下方。');
+            // 行错误点名出错的列；整行错误只写行号。
+            const errors = m.host.findAll(n => n.tagName === 'DIV' && n.attributes.class === 'rm-danger' && n.textContent.startsWith('第 ')).map(n => n.textContent);
+            assert.deepEqual(errors, ['第 3 行 · 工艺路线：工艺路线无效，这批不能导入。请按下面的逐条提示改好后重新预检。',
+              '第 4 行 · 名称：只填了空格。已有名称留空表示保留，要修改请填写有效名称。', '第 5 行：这一行有表头里没有的多余列。请删掉多余的列后重新导入。']);
+            // 能保存的路线照旧写“将删除”；保存不了的路线只说本稿未列此序，保留序照原段周期。
+            const [legalSummary, refusedSummary] = m.host.findAll(n => n.tagName === 'TABLE' && n.attributes['aria-label'] === '导入路线工序变化')
+              .map(table => table.find(n => n.tagName === 'TBODY').childNodes.map(cells));
+            assert.deepEqual(legalSummary[1], ['50', '删除', '热处理', '将删除', '—', '—', '—', '—']);
+            assert.deepEqual(refusedSummary[2], ['50', '未列出', '热处理', '本稿未列此序', '—', '—', '—', '—']);
+            assert.deepEqual(refusedSummary.slice(0, 2).map(row => row[6]), ['7', '7']);
+
+            // 去掉被拒行后整批可提交：组照旧显示，并要求逐组勾选解除。
+            previewAnswer = routeData([valid], true);
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检'));
+            await sb.turns();
+            assert.equal(groups().findAll(n => n.tagName === 'INPUT').length, 2, '全部核对与逐组解除两处勾选');
+            assert(groups().textContent.includes('同意解除'), groups().textContent);
+            assert.equal(reasonOf(m.host, '确认导入'), '请逐项核对并勾选全部受影响的外协组，未自动解除任何组。');
+            m.unmount();
+          }
+
+          // (b) 工时文件：错格点名到列；同一工序重复填两个工时的两行保留拟值并写明不写入；合法行照旧。
+          {
+            const columns = [['business_code', '图号'], ['sequence', '工序'], ['op_type_name', '工种'], ['unit_hours', '单件工时(h)']].map(([key, label]) => ({ key, label }));
+            const facts = unit => ({ business_code: 'P-980', sequence: 10, op_type_name: '车削', unit_hours: unit });
+            const duplicate = first => ({ row: 0, field: 'sequence', code: 'duplicate_entry', message: '同一图号和工序在文件中重复，第一次出现在第 ' + first + ' 行。请合并重复行后重新导入。' });
+            const data = { kind: 'hours', preview_ref: 'h'.repeat(32), can_confirm: false, affected_groups: [], expires_at: expires, columns,
+              summary: { new: 0, update: 1, unchanged: 0, delete: 0, rejected: 4 },
+              rows: [
+                { row: 2, action: 'update', result: 'rejected', entity_ref: ref(980), business_code: 'P-980', sequence: 10, before: facts(0.125), after: facts(2),
+                  changes: { unit_hours: { before: 0.125, after: 2 } }, errors: [duplicate(2)] },
+                { row: 3, action: 'update', result: 'rejected', entity_ref: ref(980), business_code: 'P-980', sequence: 10, before: facts(0.125), after: facts(3),
+                  changes: { unit_hours: { before: 0.125, after: 3 } }, errors: [duplicate(2)] },
+                { row: 4, action: 'update', result: 'rejected', entity_ref: ref(980), business_code: 'P-980', sequence: 20, before: facts(0.5), after: null, changes: {},
+                  errors: [{ row: 4, field: 'op_type_name', code: 'invalid_input', message: '这一列只用来核对原记录，改不了归属、工种或外协组范围。' }] },
+                { row: 5, action: 'update', result: 'rejected', entity_ref: ref(980), business_code: 'P-980', sequence: 30, before: facts(0.5), after: null, changes: {},
+                  errors: [{ row: 5, field: 'input', code: 'stage_not_ready', message: '目标工序的归属尚未齐全，请先补齐归属。' }] },
+                { row: 6, action: 'update', result: 'update', entity_ref: ref(980), business_code: 'P-980', sequence: 40, before: facts(0.5), after: facts(1),
+                  changes: { unit_hours: { before: 0.5, after: 1 } }, errors: [] },
+              ] };
+            const m = sb.mount(R.createElement(ProcessFilePreview, { data, groups: [], onGroups() {}, disabled: false }));
+            const rows = m.host.findAll(n => n.tagName === 'TR' && n.attributes['data-quota-row'] !== undefined).map(cells);
+            assert.deepEqual(rows.map(row => row[2]), [
+              '不能提交工序：' + duplicate(2).message, '不能提交工序：' + duplicate(2).message,
+              '不能提交工种：这一列只用来核对原记录，改不了归属、工种或外协组范围。', '不能提交目标工序的归属尚未齐全，请先补齐归属。', '待导入']);
+            assert(rows[0][4].startsWith(notWritten) && rows[0][4].endsWith('2'), rows[0][4]);
+            assert(rows[1][4].startsWith(notWritten) && rows[1][4].endsWith('3'), rows[1][4]);
+            assert(!rows[4][4].includes(notWritten) && rows[4][4].endsWith('1'), rows[4][4]);
+            m.unmount();
+          }
+
+          // (c) 路线表单：保存不了的路线，保存按钮指向待修的错误；本稿没列的原序号不说成移除。
+          {
+            routeAnswer = { meta: { snapshot_ref: tok('s') }, warnings: [], data: {
+              can_confirm_route: false, normalized_input: '40: 热处理；40: 热处理', counts: { operations: 2, recognized: 2, unknown: 0 },
+              diagnostics: [{ code: 'duplicate_sequence', severity: 'error', sequence: 40, message: '工序号40重复出现，未自动合并或丢弃。' }],
+              baseline: { operation_count: 2, external_group_count: 1, has_published_template: true },
+              changes: { added: [], removed: [50], retained: [40, 40], text_corrected: [], same_sequence_changed: [] }, affected_groups: [],
+              write_context: { write_token: tok('w'), actions: ['process.route_confirm'], capabilities: { 'process.route_confirm': true }, blocked_reasons: [] },
+              operations: [40, 40].map(sequence => ({ sequence, op_type_name: '热处理', op_type_ref: ref(990), supplier_ref: ref(991), ...keeping })) } };
+            const confirmed = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' };
+            const partRead = { meta: { snapshot_ref: tok('s') }, warnings: [], data: {
+              ref: ref(960), business_code: 'P-960', label: '轴', fields: { route_raw: '40热处理50热处理', route_parsed: 'yes', remark: '' },
+              relationships: { batch_count: 0, operation_count: 2 }, issues: [], external_groups: [],
+              operations: [{ ref: ref(961), sequence: 40, label: '热处理', status: 'active' }, { ref: ref(962), sequence: 50, label: '热处理', status: 'active' }],
+              workflow: { stage: 'source', ready: false, route: confirmed, source: { state: 'unconfirmed', confirmed_at: null }, hours: { state: 'locked', confirmed_at: null } },
+              write_context: null } };
+            const RouteHost = () => {
+              const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+              const basis = useWriteBasis(command.ledger, partRead);
+              return R.createElement(ProcessRouteEntry, { basis, command, guardOwner: 'g10', active: true, disabled: false, subjectRetired: false, settlement: { loading: false, done: false, error: null, retry() {}, dismiss: () => true }, onDirty() {}, onReloadPart: async () => null, reloadingPart: false, onClose() {} });
+            };
+            const m = sb.mount(R.createElement(RouteHost));
+            await sb.turns();
+            assert.equal(reasonOf(m.host, '保存路线'), '请先完成当前路线预检。');
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '预检路线'));
+            await sb.turns();
+            assert.equal(reasonOf(m.host, '保存路线'), '路线预检还有错误，请按预检里的错误提示改好后重新预检。');
+            const facts = m.host.find(n => n.attributes && 'data-process-preview' in n.attributes).findAll(n => n.tagName === 'DT').map(dt => dt.textContent);
+            assert(facts.includes('本稿未列的原序号') && !facts.includes('移除序号'), facts.join('|'));
+            m.unmount();
+          }
+
+          // (d) 零件删除窗（单选与批量共用）：整批不能提交时不出“确认删除这些零件”勾选，逐行事实与原因照常显示。
+          {
+            const before = code => ({ business_code: code, label: '盖', route_raw: null, route_parsed: 'no', remark: null, operation_count: 0, external_group_count: 0 });
+            const refused = { row: 1, action: 'delete', result: 'rejected', entity_ref: ref(931), business_code: 'P-931', reference_count: 2, before: before('P-931'), after: null, changes: {},
+              errors: [{ row: 1, field: 'entity_ref', code: 'constraint_conflict', message: '该零件已被批次使用，不能删除。' }] };
+            const deleted = { row: 2, action: 'delete', result: 'delete', entity_ref: ref(932), business_code: 'P-932', reference_count: 0, before: before('P-932'), after: null, changes: {}, errors: [] };
+            // 已失效的零件认不出是哪一条，关联数未知（共用行构造给 reference_count: null）。
+            const gone = { row: 3, action: 'delete', result: 'rejected', entity_ref: ref(933), business_code: null, reference_count: null, before: null, after: null, changes: {},
+              errors: [{ row: 3, field: 'entity_ref', code: 'entity_not_found', message: '零件已不存在，请返回列表重新选择。' }] };
+            const bulk = (rows, canConfirm) => ({ meta: { snapshot_ref: tok('s') }, warnings: [], data: { preview_ref: tok('p'), expires_at: expires, can_confirm: canConfirm,
+              summary: { new: 0, update: 0, unchanged: 0, delete: 1, rejected: rows.length - 1 }, rows, write_context: writeContext } });
+            const processList = { meta: { source: 'production', snapshot_ref: tok('2') }, data: { create_context: { write_token: tok('c'), capabilities: { 'process.create': true }, blocked_reasons: [] } } };
+            const CollectionHost = props => {
+              const command = useCommand(sb.ctx.__wbStubs['ProcessAPI.js']);
+              return R.createElement(ProcessCollectionActions, { ...props, command, basis: useWriteBasis(command.ledger, processList) });
+            };
+            bulkAnswer = bulk([refused, deleted, gone], false);
+            const m = sb.mount(R.createElement(CollectionHost, { request: { mode: 'bulk', source: 'production', scope: {}, snapshot_ref: tok('2'), page_size: 30, refs: [ref(931), ref(932), ref(933)] },
+              onClose() {}, onCommitted() {}, onOpen() {} }));
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '检查删除范围'));
+            await sb.turns();
+            const ack = () => m.host.find(n => n.tagName === 'LABEL' && n.textContent.includes('确认删除这些零件'));
+            assert(!ack(), '整批不能提交时不出确认删除勾选');
+            assert.equal(reasonOf(m.host, '确认删除'), '预检含有不能提交的行，本次全部不提交。');
+            // 被使用一格：可删零件给真实数量，已失效的零件显示“—”而不是拼出数量。
+            assert.deepEqual(mainRows(m.host, '零件操作预检').map(tr => cells(tr).slice(3)),
+              [['本行要删除，不能提交，原因见下方。', '2 处'], ['删除后不再存在', '0 处'], ['本行要删除，不能提交，原因见下方。', '—']]);
+            assert(mainRows(m.host, '零件操作预检')[2].childNodes[1].textContent.startsWith('原零件已不存在'));
+            assert(m.host.textContent.includes('第 1 行：该零件已被批次使用，不能删除。'), m.host.textContent);
+            assert(m.host.textContent.includes('第 3 行：零件已不存在，请返回列表重新选择。'), m.host.textContent);
+            bulkAnswer = bulk([deleted], true);
+            sb.click(m.host.find(n => n.tagName === 'BUTTON' && n.textContent === '重新预检'));
+            await sb.turns();
+            assert(ack(), '整批可删时要求勾选确认');
+            assert.equal(reasonOf(m.host, '确认删除'), '请先核对并勾选完整删除范围。');
+            m.unmount();
+          }
+
+          console.log(JSON.stringify({ ok: true, done: 'b2r3-process-verdicts' }));
+        })().catch(err => { console.error(err && err.stack ? err.stack : err); process.exit(1); });
+    """
+    report = _run_node(script)
+    assert report == {"ok": True, "done": "b2r3-process-verdicts"}
+
+
+def test_strict_icon_registry_and_non_table_scroll_shadows():
+    report = _run_node(
+        r"""
+        'use strict';
+        const assert = require('node:assert/strict');
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const vm = require('node:vm');
+        const { compile } = require('./scripts/workbench/compile.cjs');
+
+        const root = process.cwd();
+        const appDir = path.join(root, 'frontend/workbench/app');
+        const compiled = compile({
+          sources: ['shared/ui/icons.jsx', 'WorkbenchScrollShadows.js'].map(name => ({
+            path: name,
+            code: fs.readFileSync(path.join(appDir, name), 'utf8'),
+          })),
+          check_combined: false,
+        });
+
+        const React = {
+          createElement(type, props, ...children) {
+            const flat = children.flat(Infinity);
+            return { type, props: { ...(props || {}), children: flat.length <= 1 ? flat[0] : flat } };
+          },
+        };
+        const observed = new Set();
+        let resizeCb = null, mutationCb = null;
+        const w = vm.createContext({
+          React,
+          ResizeObserver: class {
+            constructor(cb) { resizeCb = cb; }
+            observe(node) { observed.add(node); }
+            unobserve(node) { observed.delete(node); }
+            disconnect() { observed.clear(); }
+          },
+          MutationObserver: class {
+            constructor(cb) { mutationCb = cb; }
+            observe() {}
+            disconnect() {}
+          },
+        });
+        w.window = w;
+        for (const out of compiled.outputs) vm.runInContext(out.code, w, { filename: out.path });
+
+        const icons = w.__wbRuntime.getModule('shared/ui/icons.jsx');
+        assert.equal(icons.default, undefined, 'shared/ui/icons.jsx retires default export');
+        for (const name of ['panel-right-open', 'panel-right-close', 'refresh-cw', 'rotate-ccw', 'file-input', 'plus', 'arrow-left', 'chevron-up']) {
+          const el = icons.WorkbenchIcon({ name });
+          assert.equal(el.type, 'svg');
+          const kids = Array.isArray(el.props.children) ? el.props.children : [el.props.children].filter(Boolean);
+          assert(kids.length > 0, name + ' must render SVG primitives');
+        }
+        const truck = icons.WorkbenchIcon({ name: 'truck' });
+        assert.equal(truck.props.children.filter(c => c.type === 'circle').length, 2, 'truck keeps both wheel circles');
+        const isUnknownIcon = err => err && err.name === 'TypeError' && /Unknown workbench icon/.test(err.message);
+        for (const bad of ['nonexistent-icon', '', undefined, 'toString', 'save', 'upload', 'check-check', 'file-plus']) {
+          assert.throws(() => icons.getIconNodes(bad), isUnknownIcon);
+          assert.throws(() => icons.WorkbenchIcon({ name: bad }), isUnknownIcon);
+          assert.throws(() => icons.Ico({ name: bad }), isUnknownIcon);
+          assert.throws(() => icons.SMIcon({ name: bad }), isUnknownIcon);
+        }
+        assert.throws(() => icons.TransferIcon({ kind: 'unknown' }), isUnknownIcon);
+
+        // Non-table .wb-table-frame (e.g. .pf-picker-list.wb-table-frame) observes firstElementChild and refreshes on child mutations.
+        const attrs = new Map(), listeners = new Map();
+        const row1 = { nodeType: 1, matches: () => false, querySelectorAll: () => [], closest: s => s === '.wb-table-frame' ? frame : null };
+        const row2 = { nodeType: 1, matches: () => false, querySelectorAll: () => [], closest: s => s === '.wb-table-frame' ? frame : null };
+        const frame = {
+          nodeType: 1, isConnected: true, scrollWidth: 800, clientWidth: 400, scrollLeft: 0,
+          firstElementChild: null,
+          matches: s => s === '.wb-table-frame',
+          closest: s => s === '.wb-table-frame' ? frame : null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          hasAttribute: k => attrs.has(k),
+          setAttribute: (k, v) => attrs.set(k, v),
+          removeAttribute: k => attrs.delete(k),
+          addEventListener: (k, fn) => listeners.set(k, fn),
+          removeEventListener: k => listeners.delete(k),
+        };
+        const container = { nodeType: 1, matches: () => false, querySelectorAll: () => [frame] };
+        const shadows = w.__wbRuntime.getModule('WorkbenchScrollShadows.js').default;
+        const dispose = shadows.attach(container);
+        assert.equal(attrs.has('data-overflow-right'), true);
+        assert.equal(attrs.has('data-overflow-left'), false);
+        assert(observed.has(frame) && !observed.has(row1));
+        frame.firstElementChild = row1;
+        mutationCb([{ target: frame, addedNodes: [row1], removedNodes: [] }]);
+        assert(observed.has(row1), 'firstElementChild is observed when no table exists');
+        frame.scrollLeft = 100;
+        listeners.get('scroll')();
+        assert.equal(attrs.has('data-overflow-left'), true);
+        assert.equal(attrs.has('data-overflow-right'), true);
+        frame.firstElementChild = row2;
+        frame.scrollWidth = 400; frame.scrollLeft = 0;
+        mutationCb([{ target: frame, addedNodes: [row2], removedNodes: [row1] }]);
+        assert(!observed.has(row1) && observed.has(row2));
+        assert.equal(attrs.has('data-overflow-left'), false);
+        assert.equal(attrs.has('data-overflow-right'), false);
+        dispose();
+        assert.equal(observed.size, 0);
+
+        // data-sticky-release：带 data-sticky-actions 的表框在横向溢出、且中间业务列的可视宽被贴边的键列与操作列挤到不足 160px 时，
+        //   先释放操作列（"right"），仍不够连键列一起释放（"both"）；表框变宽或不再溢出时恢复贴边。右侧详情抽屉里的表框恒为 "both"。
+        {
+          const stickyAttrs = new Map();
+          const head = width => ({ nodeType: 1, getBoundingClientRect: () => ({ width }), closest: () => stickyFrame });
+          const keyHead = head(120), actionHead = head(140), table = { nodeType: 1, closest: () => stickyFrame };
+          const stickyFrame = {
+            nodeType: 1, scrollWidth: 1200, clientWidth: 600, scrollLeft: 0, firstElementChild: table,
+            matches: s => s === '.wb-table-frame', closest: s => s === '.wb-table-frame' ? stickyFrame : null,
+            querySelector: s => s === 'table' ? table : null,
+            querySelectorAll: s => s.endsWith('th.wb-col-key') ? [keyHead] : s.endsWith('th.wb-col-actions') ? [actionHead] : [],
+            hasAttribute: k => k === 'data-sticky-actions' || stickyAttrs.has(k), getAttribute: k => stickyAttrs.has(k) ? stickyAttrs.get(k) : null,
+            setAttribute: (k, v) => stickyAttrs.set(k, v), removeAttribute: k => stickyAttrs.delete(k),
+            addEventListener() {}, removeEventListener() {},
+          };
+          const disposeSticky = shadows.attach({ nodeType: 1, matches: () => false, querySelectorAll: () => [stickyFrame] });
+          const resizeFrame = () => resizeCb([{ target: stickyFrame }]);
+          const release = () => stickyAttrs.has('data-sticky-release') ? stickyAttrs.get('data-sticky-release') : null;
+          assert(observed.has(keyHead) && observed.has(actionHead), '首行固定列表头纳入尺寸观察');
+          assert.equal(release(), null, '中间可视宽 600 − 120 − 140 = 340 ≥ 160：左右都贴边');
+          stickyFrame.clientWidth = 400; resizeFrame();
+          assert.equal(release(), 'right', '400 − 120 − 140 = 140 < 160、只扣键列还剩 280：先释放操作列');
+          stickyFrame.clientWidth = 250; resizeFrame();
+          assert.equal(release(), 'both', '250 − 120 = 130 < 160：连键列一起释放');
+          stickyFrame.clientWidth = 400; resizeFrame();
+          assert.equal(release(), 'right', '表框变宽回 400：键列恢复贴边');
+          stickyFrame.clientWidth = 600; resizeFrame();
+          assert.equal(release(), null, '表框变宽回 600：操作列也恢复贴边');
+          stickyFrame.clientWidth = 250; stickyFrame.scrollWidth = 250; resizeFrame();
+          assert.equal(release(), null, '不横向溢出时不释放');
+          disposeSticky();
+          assert.equal(release(), null, '卸载时移除释放标记');
+          const drawerAttrs = new Map();
+          const drawerFrame = {
+            nodeType: 1, scrollWidth: 300, clientWidth: 300, scrollLeft: 0, firstElementChild: null,
+            matches: s => s === '.wb-table-frame', closest: s => s === '.wb-table-frame' ? drawerFrame : s === '.wb-detail' ? {} : null,
+            querySelector: () => null, querySelectorAll: () => [],
+            hasAttribute: k => k === 'data-sticky-actions' || drawerAttrs.has(k), getAttribute: k => drawerAttrs.has(k) ? drawerAttrs.get(k) : null,
+            setAttribute: (k, v) => drawerAttrs.set(k, v), removeAttribute: k => drawerAttrs.delete(k),
+            addEventListener() {}, removeEventListener() {},
+          };
+          const disposeDrawer = shadows.attach({ nodeType: 1, matches: () => false, querySelectorAll: () => [drawerFrame] });
+          assert.equal(drawerAttrs.get('data-sticky-release'), 'both', '右侧详情抽屉里的表框恒为 both（不溢出也一样）');
+          disposeDrawer();
+          assert.equal(drawerAttrs.has('data-sticky-release'), false);
+        }
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report == {"ok": True}

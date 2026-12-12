@@ -69,7 +69,11 @@ from core.services.scheduler.run.optimizer.neighborhood_moves import BUSINESS_NE
 from core.services.scheduler.run.optimizer.search_budget import SearchBudget
 from core.services.scheduler.run.optimizer.search_stage import SearchStage
 from core.services.scheduler.run.optimizer.search_state import OptimizerSearchState
-from core.services.scheduler.run.optimizer.shared_archive import CandidateArchiveRef, SharedScheduleArchive
+from core.services.scheduler.run.optimizer.shared_archive import (
+    CandidateArchiveRef,
+    SharedArchiveIdentities,
+    SharedScheduleArchive,
+)
 from core.services.scheduler.run.optimizer.shared_budget import SharedSearchSkip
 from core.services.scheduler.run.optimizer.shared_decode import decode_and_metrics
 from core.services.scheduler.run.schedule_candidate_plan import search_origin
@@ -87,6 +91,7 @@ from core.services.scheduler.run.schedule_input_contracts import (
 from core.services.scheduler.run.schedule_shared_optimizer import optimize_shared_schedule
 from core.services.scheduler.run.schedule_shared_search import open_shared_search
 from core.services.workbench.facts.piece_scope import build_piece_adoption_scope
+from core.services.workbench.facts.retention import RetentionSource
 from tests._support.algo_operations import make_algo_op, make_batch
 from tests._support.optimizer_graph_ready_benchmark import (
     START_DT,
@@ -100,6 +105,7 @@ from tests._support.schedule_decode import (
     prepared_metrics,
     production_decode,
     required_hours_by_op_id,
+    shared_process_ledger,
     unbounded_search_budget,
 )
 from tests._support.shared_schedule_archive import detached_report
@@ -202,7 +208,11 @@ def _comparison_input(*, cfg, operations, batches, seeds, pool, downtime):
         seed_results=seeds,
         freeze=FreezeWindowOutcome(),
         to_schedule=operations,
-        outside_occupancies=(), unscheduled_external_seed_by_op={},
+        historical_occupancies=(), unscheduled_external_seed_by_op={},
+        retention_source_by_op_id={
+            op.id: RetentionSource.HOLD_WINDOW if op.id in frozen_ids else RetentionSource.NONE
+            for op in operations
+        },
     )
     solver_input = SolverInput(
         batches=dict(batches),
@@ -252,7 +262,11 @@ def _piece_fixture(cfg):
         seed_results=[asdict(seed)],
         freeze=FreezeWindowOutcome(),
         to_schedule=operations,
-        outside_occupancies=(), unscheduled_external_seed_by_op={},
+        historical_occupancies=(), unscheduled_external_seed_by_op={},
+        retention_source_by_op_id={
+            op.id: RetentionSource.HOLD_WINDOW if op.id == 99 else RetentionSource.NONE
+            for op in all_ops
+        },
     )
     prepared = SolverInput(
         batches=batches,
@@ -263,7 +277,7 @@ def _piece_fixture(cfg):
         end_date=NO_END_DATE,
         readiness_gate_enabled=False,
         seeds=seeds,
-        required_hours_by_op_id=required_hours_by_op_id(operations, batches),
+        required_hours_by_op_id=required_hours_by_op_id(all_ops, batches),
         predecessors=predecessors,
     )
     return prepared, seed
@@ -316,7 +330,7 @@ def _assert_controlled_worse_reference_keeps_source(*, clock, started_at, deadli
     pool = ResourcePool(enabled=True, machines_by_op_type={"T": ("M",)}, machines_by_operator={},
                         operators_by_machine={"M": ("O",)}, pair_rank={}, operator_skills=None)
     scheduler = RecordingScheduler(calendar_service=ContinuousCalendar(), config_service=_config(mode="greedy"))
-    nodes = build_operation_nodes_from_rows(operations, batches=batches, resource_pool=pool, frozen_op_ids=frozenset())
+    nodes = build_operation_nodes_from_rows(operations, required_hours_by_op_id=required_hours_by_op_id(operations, batches), resource_pool=pool, frozen_op_ids=frozenset())
     node_metrics = ScheduleGraphAnalysisService().analyze_precedence(
         nodes, [], metrics_mode="full"
     ).node_metrics
@@ -331,10 +345,9 @@ def _assert_controlled_worse_reference_keeps_source(*, clock, started_at, deadli
     session = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], downtime_map={},
-        outside_occupancies=(),
-        resource_pool=pool, graph_ready_context=context, start_dt=START_DT, end_date=NO_END_DATE,
-        readiness_gate_enabled=False, clock=clock, started_at=started_at, deadline=deadline,
-        configured_seconds=configured_seconds)
+        historical_occupancies=(), resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
+        end_date=NO_END_DATE, readiness_gate_enabled=False,
+        ledger=shared_process_ledger("min_overdue", clock=clock, started_at=started_at, deadline=deadline, configured_seconds=configured_seconds))
     archive = session.archive
     view = session.open_view("min_overdue")
     report = view.report
@@ -399,7 +412,7 @@ def _assert_controlled_worse_reference_keeps_source(*, clock, started_at, deadli
     assert archive.has_complete_best()
     assert {objective: archive.selected_entry(objective) for objective in archive.target_objectives} == {
         objective: source_id for objective in archive.target_objectives}
-    assert archive.improvement_counts == {objective: 0 for objective in archive.target_objectives}
+    assert session.ledger.improvement_counts == {objective: 0 for objective in archive.target_objectives}
     assert archive.entry(source_id).content_key == source_snapshot.content_key
     assert archive.entry(source_id).first_found_elapsed_ms == source_snapshot.first_found_elapsed_ms
     assert archive.materialize(source_id)["results"] == source_results
@@ -459,24 +472,24 @@ def test_unaffordable_required_ig_capture_stops_stage_and_preserves_other_work()
         search_report_state=view.report, state=view.state, decode_session=decoder,
     )
     view.stages = [ig, ordinary]
-    before_calls, before_skips = decoder.actual_decoder_calls, decoder.skipped_requests
+    before_calls, before_skips = decoder.actual_decoder_calls, decoder.accounting.skipped_requests
     assert _next_stage(view) is ig
     ig.run_task()
     assert not ig.available() and ig.unavailable_reason() == "estimated_decode_cost"
     assert run.stopped and run.report["stop_reason"] == "estimated_decode_cost"
     assert search.parent is old_parent and search.profile == old_profile and search.reference is reference
     assert search.best is state.best is view.candidate
-    assert decoder.actual_decoder_calls == before_calls and decoder.skipped_requests == before_skips + 1
+    assert decoder.actual_decoder_calls == before_calls and decoder.accounting.skipped_requests == before_skips + 1
     # A previously decoded reference still reuses its checkpoints without admission.
     assert search._decode_entry(reference.order) is reference
     # MultiStart skips the unaffordable sgs mode once, then still runs the affordable batch_order mode.
     assert _next_stage(view) is ordinary
     ordinary.run_task()
     assert ordinary.available()
-    assert decoder.actual_decoder_calls == before_calls and decoder.skipped_requests == before_skips + 2
+    assert decoder.actual_decoder_calls == before_calls and decoder.accounting.skipped_requests == before_skips + 2
     assert _next_stage(view) is ordinary
     ordinary.run_task()
-    assert decoder.actual_decoder_calls == before_calls + 1 and decoder.skipped_requests == before_skips + 2
+    assert decoder.actual_decoder_calls == before_calls + 1 and decoder.accounting.skipped_requests == before_skips + 2
     assert _next_stage(view) is None
     ig.finish()
     assert run.report["status"] == "skipped_by_budget"
@@ -497,7 +510,7 @@ def test_unaffordable_required_ig_capture_stops_stage_and_preserves_other_work()
         decode_session=decoder,
     )
     capped_search.best, capped_search.reference = reference.candidate, reference
-    before_calls, before_skips = decoder.actual_decoder_calls, decoder.skipped_requests
+    before_calls, before_skips = decoder.actual_decoder_calls, decoder.accounting.skipped_requests
     trial_order = (reference.order[0], reference.order[2], reference.order[1])
     assert capped_search.checkpoints.best_for(reference.checkpoints, base_order=reference.order, trial_order=trial_order) is not None
     assert not budget.can_afford_decode("sgs_resume", reserve_full=True)
@@ -505,7 +518,7 @@ def test_unaffordable_required_ig_capture_stops_stage_and_preserves_other_work()
     scored = capped_search._score_trial(trial_order, reference)
     assert scored is not None and capped_search.pending_output is None
     assert capped_report["decodes"] == 1
-    assert decoder.actual_decoder_calls == before_calls + 1 and decoder.skipped_requests == before_skips
+    assert decoder.actual_decoder_calls == before_calls + 1 and decoder.accounting.skipped_requests == before_skips
     for _ in range(3):
         budget.record_decode("sgs_resume", 0.1)
     assert budget.can_afford_decode("sgs_resume", reserve_full=True)
@@ -613,19 +626,17 @@ def test_piece_graph_repeats_sequences_per_piece_without_duplicate_seq_warnings(
     assert diagnostics["warnings_sample"] == []
 
 
-def test_piece_graph_reported_join_is_fixed_successor_not_released():
-    """现场乱序报工：共同后道 JOIN 已报工成为固定后继，两件第 30 道仍待排；拓扑编译与 SGS 释放都不把它当待排工序。"""
+@pytest.mark.parametrize(("join_hour", "scheduled"), [(24, {1, 2, 3, 4}), (12, {2, 4})])
+def test_piece_graph_reported_join_is_fixed_successor_not_released(join_hour, scheduled):
+    """现场乱序报工：JOIN 已报工成为固定后继，SGS 不释放它，沿分件图让前道在它首开前完工（A 件赶不及 12h 首开则整件未排）。"""
     cfg = _config(mode="greedy", graph="off")
     prepared, seed99 = _piece_fixture(cfg)
     join = next(op for op in prepared.algo_ops if op.id == 100)
     seed100 = replace(seed99, op_id=100, op_code=join.op_code, seq=join.seq,
-                      start_time=START_DT + timedelta(hours=1), end_time=START_DT + timedelta(hours=2))
+                      start_time=START_DT + timedelta(hours=join_hour), end_time=START_DT + timedelta(hours=join_hour + 1))
     to_schedule = [op for op in prepared.to_schedule if op.id != 100]
-    prepared = replace(
-        prepared,
-        to_schedule=to_schedule,
-        seeds=replace(prepared.seeds, seed_results=[asdict(seed99), asdict(seed100)], to_schedule=to_schedule),
-    )
+    prepared = replace(prepared, to_schedule=to_schedule, seeds=replace(
+        prepared.seeds, seed_results=[asdict(seed99), asdict(seed100)], to_schedule=to_schedule))
     context = prepare_schedule_graph_for_dispatch(prepared, resource_pool=DISABLED_RESOURCE_POOL).graph_ready_context
     assert context is not None and 100 in context["fixed_op_ids"]
     assert all(100 in context["successor_op_ids_by_op_id"][op_id] for op_id in (3, 4))
@@ -635,10 +646,10 @@ def test_piece_graph_reported_join_is_fixed_successor_not_released():
         strategy_params=None, start_dt=START_DT, dispatch_mode="sgs", dispatch_rule="slack",
         machine_downtimes={}, seed_results=[seed99, seed100], graph_ready_context=context,
     )
-    assert decoded.summary.success and decoded.summary.failed_ops == 0
+    assert decoded.summary.failed_ops == 4 - len(scheduled)
     rows = {row.op_id: row for row in decoded.results}
-    assert len(rows) == len(decoded.results) and set(rows) == {1, 2, 3, 4, 99, 100}
-    assert rows[100] == seed100
+    assert len(rows) == len(decoded.results) and set(rows) == scheduled | {99, 100}
+    assert rows[100] == seed100 and all(rows[op_id].end_time <= seed100.start_time for op_id in scheduled)
 
 
 def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece_dag(monkeypatch, record_property):
@@ -671,7 +682,7 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
             required_hours_by_op_id=required_hours_by_op_id(operations, batches),
             batches=batches, start_dt=START_DT, end_date=NO_END_DATE, downtime_map=downtime,
             seed_results=[asdict(seed)], resource_pool=pool, version=0, readiness_gate_enabled=False,
-            outside_occupancies=(),
+            historical_occupancies=(),
             graph_prepare=prepare_graph, search_budget=_run_budget(cfg),
         )
     admitted = set()
@@ -797,7 +808,7 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
         scheduler=ordinary_scheduler,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches),
         algo_ops_to_schedule=operations, batches=batches, start_dt=START_DT, end_date=NO_END_DATE,
-        downtime_map=downtime, outside_occupancies=(), seed_results=[asdict(seed)], resource_pool=pool, version=0,
+        downtime_map=downtime, historical_occupancies=(), seed_results=[asdict(seed)], resource_pool=pool, version=0,
         readiness_gate_enabled=False, graph_prepare=lambda: ScheduleGraphDispatchPreparation(None, None, None),
         search_budget=_run_budget(ordinary_cfg),
     )
@@ -837,7 +848,7 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
         algo_ops_to_schedule=prepared.to_schedule, batches=prepared.batches,
         required_hours_by_op_id=required_hours_by_op_id(prepared.to_schedule, prepared.batches),
         start_dt=START_DT, end_date=NO_END_DATE, downtime_map={}, seed_results=prepared.seeds.seed_results,
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, version=0, readiness_gate_enabled=False,
         graph_prepare=prepare_piece_once, search_budget=_run_budget(piece_cfg),
     )
@@ -901,7 +912,9 @@ def test_real_shared_optimizer_preserves_start_archive_resource_bridge_and_piece
             assert plan.used_params["dispatch_rule"] == plan.origin["dispatch_rule"]
         selection = public.selection.to_dict()
         assert set(selection) == {"primary_objective", "target_objectives", "selected_candidate_key", "objective_winners",
-            "objective_winner_reasons", "objective_field_order", "selected_score", "reason_code", "scoring_scope", "evidence_state"}
+            "objective_winner_reasons", "objective_field_order", "selected_score", "reason_code", "scoring_scope",
+            "evidence_state", "strategy_cards"}
+        assert selection["strategy_cards"] is None
         assert selection["reason_code"] == "primary_objective_best_found"
         assert all(value is None for value in selection["objective_winner_reasons"].values())
         assert public.selection.selected_plan is public.candidates[0]
@@ -927,7 +940,7 @@ def test_local_search_move_from_a_graph_candidate_publishes_no_graph_profile():
         native_preparation=prepare_native_schedule_inputs(
             {}, scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[],
-            outside_occupancies=(),
+            historical_occupancies=(),
             resource_pool=DISABLED_RESOURCE_POOL,
             graph_ready_context=None))
     assert features is not None
@@ -937,10 +950,9 @@ def test_local_search_move_from_a_graph_candidate_publishes_no_graph_profile():
     session = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[seed],
-        outside_occupancies=(),
-        downtime_map=downtime, resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
-        end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: 0.0, started_at=0.0,
-        deadline=float("inf"), configured_seconds=float("inf")).decode_session
+        historical_occupancies=(), downtime_map=downtime, resource_pool=pool, graph_ready_context=context,
+        start_dt=START_DT, end_date=NO_END_DATE, readiness_gate_enabled=False,
+        ledger=shared_process_ledger("min_overdue")).decode_session
     graph = evaluate_graph_ready_candidate(
         profile=profile, prepared_decision_features=decision_features, objective_name="min_overdue", version=0,
         decode_session=session, strategy=SortStrategy.FIFO, params=None, order=order, dispatch_rule="slack",
@@ -953,7 +965,7 @@ def test_local_search_move_from_a_graph_candidate_publishes_no_graph_profile():
     targets = target_objectives_for("min_overdue")
 
     def published(candidate, phase):
-        archive = SharedScheduleArchive(targets[0], targets, session.archive.expected_operation_ids, session.archive.batch_ids)
+        archive = SharedScheduleArchive(targets[0], targets, session.archive.expected_operation_ids, session.archive.batch_ids, identities=SharedArchiveIdentities())
         observed = archive.register_decode(candidate, verified=True, elapsed_ms=0)
         archive.finish_observation(observed, candidate, origin=search_origin(
             candidate, candidate["decode_receipt"], search_objective=targets[0], phase=phase, origin=phase))
@@ -990,7 +1002,7 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
         native_preparation=prepare_native_schedule_inputs(
             {}, scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[],
-            outside_occupancies=(),
+            historical_occupancies=(),
             resource_pool=DISABLED_RESOURCE_POOL,
             graph_ready_context=None))
     assert features is not None
@@ -1004,10 +1016,9 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
         shared = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=seed_results,
-            outside_occupancies=(),
-            downtime_map=downtime, resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
-            end_date=end_date, readiness_gate_enabled=False, clock=monotonic, started_at=started_at,
-            deadline=started_at + 10, configured_seconds=10)
+            historical_occupancies=(), downtime_map=downtime, resource_pool=pool, graph_ready_context=context,
+            start_dt=START_DT, end_date=end_date, readiness_gate_enabled=False,
+            ledger=shared_process_ledger("min_overdue", clock=monotonic, started_at=started_at, deadline=started_at + 10))
         return shared, shared.archive, shared.budget, shared.decode_session
 
     shared, archive, budget, decoder = make_session()
@@ -1066,7 +1077,7 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
         observed_sources = [event["origin"] for event in shared.events
                             if event["event_type"] == "archive_observation" and event["entry_id"] == source_id]
         assert observed_sources == ["ordinary_multi_start", profile.candidate_origin]
-        assert archive.improvement_counts == dict.fromkeys(targets, 0)
+        assert shared.ledger.improvement_counts == dict.fromkeys(targets, 0)
         assert metrics.call_count == len(scheduler.calls) == 1
 
         equivalent = dict(context, graph_priority_key_by_op_id={op.id: (0.0 if op.id == 3 else 9.0,)
@@ -1179,7 +1190,7 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
         # A partial-only publication archive consumes the same validated native output.
         partial_entry = archive.entry(partial_candidate["archive_ref"].entry_id)
         assert partial_entry.score_scope.components_known and not partial_entry.score_scope.is_complete
-        publication_archive = SharedScheduleArchive(targets[0], targets, archive.expected_operation_ids, archive.batch_ids)
+        publication_archive = SharedScheduleArchive(targets[0], targets, archive.expected_operation_ids, archive.batch_ids, identities=SharedArchiveIdentities())
         published = publication_archive.register_decode(partial_candidate, verified=True,
             elapsed_ms=partial_entry.first_found_elapsed_ms)
         publication_archive.finish_observation(published, partial_candidate, origin=partial_entry.evidence_origin)
@@ -1211,10 +1222,9 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
     rejected = open_shared_search(
         objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=seed_results,
-        outside_occupancies=(),
-        downtime_map=downtime, resource_pool=pool, graph_ready_context=context, start_dt=START_DT,
-        end_date=NO_END_DATE, readiness_gate_enabled=False, clock=controlled_clock, started_at=0.0, deadline=1.0,
-        configured_seconds=1.0)
+        historical_occupancies=(), downtime_map=downtime, resource_pool=pool, graph_ready_context=context,
+        start_dt=START_DT, end_date=NO_END_DATE, readiness_gate_enabled=False,
+        ledger=shared_process_ledger("min_overdue", clock=controlled_clock, deadline=1.0))
     rejected_budget, rejected_session, rejected_events = rejected.budget, rejected.decode_session, rejected.events
     before_calls = len(scheduler.calls)
     with patch.object(rejected_budget, "require_decode", wraps=rejected_budget.require_decode) as admission, \
@@ -1232,12 +1242,12 @@ def test_shared_decode_ledger_reuses_effective_requests_and_restores_only_explic
     assert late.value.receipt["execution_kind"] == "decode_skipped" and late.value.receipt["reason"] == "time_budget"
     assert rejected_budget.summary()["admission_skips"] == {"time_budget": 1}
     assert rejected_budget.summary()["actual_decoder_count"] == rejected_session.actual_decoder_calls == 0
-    assert rejected_session.skipped_requests == 1 and len(scheduler.calls) == before_calls
+    assert rejected_session.accounting.skipped_requests == 1 and len(scheduler.calls) == before_calls
     assert len(rejected_events) == 1 and rejected_events[0]["event_type"] == "decode_skipped"
     assert rejected_events[0]["request_id"] == late.value.request_id
     print("U3.8 late admission counts:", {"require_decode_calls": admission.call_count,
           "reject_calls": rejection.call_count, "budget_skips": rejected_budget.summary()["admission_skips"],
-          "session_skips": rejected_session.skipped_requests, "request_id": late.value.request_id,
+          "session_skips": rejected_session.accounting.skipped_requests, "request_id": late.value.request_id,
           "decoder_calls": rejected_session.actual_decoder_calls, "request_events": len(rejected_events)})
 
 
@@ -1274,10 +1284,9 @@ def test_shared_ig_sync_keeps_same_evidence_pointer_and_defers_new_parent():
         session = open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[seed],
-            outside_occupancies=(),
-            downtime_map=downtime, resource_pool=pool, graph_ready_context=_context, start_dt=START_DT,
-            end_date=NO_END_DATE, readiness_gate_enabled=False, clock=monotonic, started_at=started_at,
-            deadline=started_at + 1, configured_seconds=1)
+            historical_occupancies=(), downtime_map=downtime, resource_pool=pool, graph_ready_context=_context,
+            start_dt=START_DT, end_date=NO_END_DATE, readiness_gate_enabled=False,
+            ledger=shared_process_ledger("min_overdue", clock=monotonic, started_at=started_at, deadline=started_at + 1))
         archive, decoder = session.archive, session.decode_session
         # Lowering the payload cap of the fresh archive lets two entries exercise eviction.
         archive.retention_limit = retention_limit
@@ -1540,7 +1549,7 @@ def test_graph_features_skipped_when_sgs_decode_unaffordable_and_aborted_on_dead
             start_dt=START_DT,
             end_date=NO_END_DATE,
             downtime_map=downtime,
-            outside_occupancies=(), seed_results=[asdict(seed)],
+            historical_occupancies=(), seed_results=[asdict(seed)],
             resource_pool=pool,
             version=0,
             readiness_gate_enabled=False,
@@ -1567,10 +1576,9 @@ def test_graph_features_skipped_when_sgs_decode_unaffordable_and_aborted_on_dead
         return open_shared_search(
             objective_name="min_overdue", scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[seed],
-            outside_occupancies=(),
-            downtime_map=downtime, resource_pool=pool, graph_ready_context=graph_context, start_dt=START_DT,
-            end_date=NO_END_DATE, readiness_gate_enabled=False, clock=lambda: timer.value,
-            started_at=timer.value, deadline=deadline, configured_seconds=deadline - timer.value).decode_session
+            historical_occupancies=(), downtime_map=downtime, resource_pool=pool, graph_ready_context=graph_context,
+            start_dt=START_DT, end_date=NO_END_DATE, readiness_gate_enabled=False,
+            ledger=shared_process_ledger("min_overdue", clock=lambda: timer.value, started_at=timer.value, deadline=deadline)).decode_session
 
     scheduler = GreedyScheduler(calendar_service=ContinuousCalendar(), config_service=cfg)
     with patch.object(
@@ -1639,7 +1647,7 @@ def test_piece_scope_improve_enables_graph_neighborhoods_under_off_and_report_mo
         pair_rank={},
         operator_skills=None,
     )
-    nodes = build_operation_nodes_from_rows(operations, batches=batches, resource_pool=pool, frozen_op_ids=frozenset())
+    nodes = build_operation_nodes_from_rows(operations, required_hours_by_op_id=required_hours_by_op_id(operations, batches), resource_pool=pool, frozen_op_ids=frozenset())
     edges = [OperationGraphEdge(nodes[0].node_id, nodes[1].node_id), OperationGraphEdge(nodes[2].node_id, nodes[3].node_id)]
     node_metrics = ScheduleGraphAnalysisService().analyze_precedence(nodes, edges, metrics_mode="full").node_metrics
     context = {
@@ -1668,7 +1676,7 @@ def test_piece_scope_improve_enables_graph_neighborhoods_under_off_and_report_mo
         end_date=NO_END_DATE,
         downtime_map={},
         seed_results=[],
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=pool,
         version=0,
         readiness_gate_enabled=False,

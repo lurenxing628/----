@@ -12,6 +12,7 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.operator_machine import OperatorMachine
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import resource_scope_request
+from core.services.personnel.operator_machine_changes import prepare_operator_machine_changes
 from core.services.personnel.operator_machine_service import OperatorMachineService
 from core.services.workbench.facts.table_cells import text_cell
 from core.services.workbench.resource.operator_machine_permissions import WorkbenchOperatorMachinePermissions
@@ -68,9 +69,10 @@ def test_public_single_and_batch_apply_write_only_the_requested_links(resource_c
     _machines(conn)
     service = OperatorMachineService(conn)
     written = _writes(monkeypatch)
+    expert_primary = {"skill_level": "expert", "is_primary": "yes"}
     with TransactionManager(conn).transaction():
         current = service.repo.list_simple_rows_for_operators(["O1"])
-        changes = service.prepare_changes(current, [OperatorMachine("O1", "M2", "expert", "yes")])
+        changes = prepare_operator_machine_changes(current, {("O1", "M2"): expert_primary})
         service.apply_changes(changes)
     # 新设一台主操不牵动原来那台：M1 仍是主操，只新增 M2 一行。
     assert _rows(conn) == [("M1", "expert", "yes"), ("M2", "expert", "yes")]
@@ -78,17 +80,38 @@ def test_public_single_and_batch_apply_write_only_the_requested_links(resource_c
     written.clear()
     with TransactionManager(conn).transaction():
         current = service.repo.list_simple_rows_for_operators(["O1"])
-        changes = service.prepare_changes(current, [OperatorMachine("O1", "M2", "expert", "yes")])
+        changes = prepare_operator_machine_changes(current, {("O1", "M2"): expert_primary})
         service.apply_changes(changes)
-    assert written == []
+    assert written == [] and changes.diffs[("O1", "M2")].result == "unchanged"
 
     with TransactionManager(conn).transaction():
         current = service.repo.list_simple_rows_for_operators(["O1"])
-        changes = service.prepare_changes(current, [OperatorMachine("O1", "M1", "normal", "yes"),
-                                                     OperatorMachine("O1", "M3", "expert", "yes")])
+        changes = prepare_operator_machine_changes(current, {("O1", "M1"): {"skill_level": "normal"},
+                                                             ("O1", "M3"): expert_primary})
         service.apply_changes(changes)
     assert _rows(conn) == [("M1", "normal", "yes"), ("M2", "expert", "yes"), ("M3", "expert", "yes")]
     assert Counter(written) == Counter([("O1", "M1", "update"), ("O1", "M3", "add")])
+
+
+def test_shared_diff_keeps_unpatched_fields_defaults_new_links_and_never_writes_absent_deletions():
+    """三个写入方共用的差异：补丁只改给了的属性，新关系按普通、非主操，删除不存在的关系不写任何东西。"""
+    current = [{"operator_id": "O1", "machine_id": "M1", "skill_level": "expert", "is_primary": "yes"},
+               {"operator_id": "O1", "machine_id": "M2", "skill_level": "beginner", "is_primary": "no"}]
+    changes = prepare_operator_machine_changes(current, {
+        ("O1", "M1"): {}, ("O1", "M2"): None, ("O1", "M3"): {}, ("O1", "M4"): None, ("O2", "M1"): {"is_primary": "yes"}})
+    assert {key: (diff.result, diff.before, diff.after, diff.changes) for key, diff in changes.diffs.items()} == {
+        ("O1", "M1"): ("unchanged", {"skill_level": "expert", "is_primary": "yes"},
+                       {"skill_level": "expert", "is_primary": "yes"}, {}),
+        ("O1", "M2"): ("delete", {"skill_level": "beginner", "is_primary": "no"}, None, {}),
+        ("O1", "M3"): ("new", None, {"skill_level": "normal", "is_primary": "no"}, {}),
+        ("O1", "M4"): ("unchanged", None, None, {}),
+        ("O2", "M1"): ("new", None, {"skill_level": "normal", "is_primary": "yes"}, {}),
+    }
+    assert changes.removed == (("O1", "M2"),) and changes.updated == ()
+    assert changes.added == (OperatorMachine("O1", "M3", "normal", "no"), OperatorMachine("O2", "M1", "normal", "yes"))
+    updated = prepare_operator_machine_changes(current, {("O1", "M2"): {"skill_level": "normal"}})
+    assert updated.diffs[("O1", "M2")].changes == {"skill_level": {"before": "beginner", "after": "normal"}}
+    assert updated.updated == (OperatorMachine("O1", "M2", "normal", "no"),)
 
 
 def test_permission_replacement_reuses_capture_and_rejects_stale_before_writing(resource_conn, monkeypatch):
@@ -99,12 +122,10 @@ def test_permission_replacement_reuses_capture_and_rejects_stale_before_writing(
     insert_row(conn, "WorkbenchMachineGroupMembers", {"machine_id": "M3", "group_id": "G1"})
     conn.commit()
     identity = identity_for(conn, "operator")
-    assert identity is not None
     ref = identity.ref
     desired = []
     for code, skill, primary in (("M2", "expert", "no"), ("M3", "normal", "yes")):
         machine = identity_for(conn, "machine", code)
-        assert machine is not None
         desired.append({"machine_ref": machine.ref, "skill_level": skill, "is_primary": primary})
     service = WorkbenchOperatorMachinePermissions(conn)
     with service.reader.read_snapshot():
@@ -175,11 +196,9 @@ def test_permission_form_saves_two_primary_machines_for_one_operator(resource_co
     conn = resource_conn
     _machines(conn)
     identity = identity_for(conn, "operator")
-    assert identity is not None
     desired = []
     for code, skill in (("M1", "expert"), ("M2", "normal")):
         machine = identity_for(conn, "machine", code)
-        assert machine is not None
         desired.append({"machine_ref": machine.ref, "skill_level": skill, "is_primary": "yes"})
     service = WorkbenchOperatorMachinePermissions(conn)
     with service.reader.read_snapshot():
@@ -266,6 +285,22 @@ def test_relation_import_routes_confirm_the_retained_preview_once(resource_conn)
     assert _rows(conn) == [("M1", "expert", "yes"), ("M2", "expert", "no")]
 
 
+def test_relation_import_rejected_deletion_shows_the_operator_authorization_count_already_read(resource_conn):
+    # O1 已授权 M1：同表保留 M1、请求删除并未授权的 M2。删除被拒，这一行仍交出已查得的 O1 授权数，与保留行一致。
+    conn = resource_conn
+    _machines(conn)
+    content = file_bytes([("O1", "M1", "", "", ""), ("O1", "M2", "", "", "删除")],
+                         headers=("工号", "设备编号", "技能等级", "主操设备", "操作"))
+    response = _relation_client(conn).post(
+        "/api/workbench/v1/relation-files/operator_machine/preview", content_type="multipart/form-data",
+        data={"file": (BytesIO(content), "relation.csv"), "format": "csv", "mode": "upsert"})
+    assert response.status_code == 200, response.get_json()
+    kept, refused = response.get_json()["data"]["rows"]
+    assert (kept["result"], kept["reference_count"]) == ("unchanged", 1)
+    assert (refused["action"], refused["result"], refused["reference_count"]) == ("delete", "rejected", 1)
+    assert refused["errors"][-1]["message"] == "系统里没有这条关系，不能删除。请核对工号和设备编号。"
+
+
 @pytest.mark.parametrize("extra", ({"format": "txt"}, {"mode": "replace"}))
 def test_relation_upload_admission_rejects_format_and_mode(resource_conn, extra):
     content = file_bytes([("O1", "M1", "普通", "否")], headers=("工号", "设备编号", "技能等级", "主操设备"))
@@ -323,14 +358,12 @@ def test_permission_routes_accept_existing_write_context_and_replay_receipt(reso
         g.db = conn
 
     identity = identity_for(conn, "operator")
-    assert identity is not None
     with app.app_context(), TransactionManager(conn).transaction():
         _, state = WorkbenchResourceQueryService(conn, "operator").record_state(identity.ref)
         context = issue_write_context(identity.ref, ["operator.update"], state)
     path = "/api/workbench/v1/entities/operator/" + identity.ref + "/machine-permissions/"
     client = app.test_client()
     machine = identity_for(conn, "machine", "M2")
-    assert machine is not None
     statements = []
     conn.set_trace_callback(statements.append)
     try:
@@ -354,7 +387,6 @@ def test_permission_routes_accept_existing_write_context_and_replay_receipt(reso
     body = {"request_key": "operator-permission-0001", "write_token": preview["write_context"]["write_token"],
             "input": {"preview_ref": preview["preview_ref"]}}
     other = identity_for(conn, "operator", "EMPTY")
-    assert other is not None
     before = _rows(conn)
     response = client.post("/api/workbench/v1/entities/operator/" + other.ref + "/machine-permissions/confirm",
                            json={**body, "request_key": "operator-permission-0002"})
@@ -375,8 +407,6 @@ def test_permission_replacement_preserves_internal_whitespace_operator_and_machi
     conn.commit()
     spaced_operator = identity_for(conn, "operator", "O 1")
     spaced_machine = identity_for(conn, "machine", "M 1")
-    assert spaced_operator is not None and spaced_operator.entity_key == "O 1"
-    assert spaced_machine is not None and spaced_machine.entity_key == "M 1"
     assert _rows(conn) == [("M1", "expert", "yes")]
 
     def spaced_rows():
@@ -442,7 +472,6 @@ def test_permission_confirm_ignores_other_operator_links_on_same_machine_but_rej
     o2 = identity_for(conn, "operator", "O2")
     m1 = identity_for(conn, "machine", "M1")
     m3 = identity_for(conn, "machine", "M3")
-    assert o1 is not None and o2 is not None and m1 is not None and m3 is not None
 
     def make_preview(operator_identity, permissions):
         with app.app_context(), TransactionManager(conn).transaction():
@@ -528,7 +557,6 @@ def test_permission_tickets_survive_authorized_machine_remark_but_not_rename_or_
 
     client = app.test_client()
     o1, m1, m2 = (identity_for(conn, kind, code) for kind, code in (("operator", "O1"), ("machine", "M1"), ("machine", "M2")))
-    assert o1 is not None and m1 is not None and m2 is not None
     path = "/api/workbench/v1/entities/operator/" + o1.ref
     both = [{"machine_ref": m1.ref, "skill_level": "expert", "is_primary": "yes"},
             {"machine_ref": m2.ref, "skill_level": "normal", "is_primary": "no"}]
@@ -609,7 +637,6 @@ def test_newly_selected_machine_signs_the_same_related_fact_in_form_and_file_pre
 
     client = app.test_client()
     o1, m1, m2 = (identity_for(conn, kind, code) for kind, code in (("operator", "O1"), ("machine", "M1"), ("machine", "M2")))
-    assert o1 is not None and m1 is not None and m2 is not None
     entities = "/api/workbench/v1/entities/"
     form_path = entities + "operator/" + o1.ref + "/machine-permissions/"
     file_path = "/api/workbench/v1/relation-files/operator_machine/"

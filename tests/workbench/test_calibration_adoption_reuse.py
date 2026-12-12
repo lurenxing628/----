@@ -10,10 +10,10 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.calibration import adoption_evidence
 from core.services.workbench.calibration.adoption_policy import adopt_checked_quota
 from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
-from tests.workbench.calibration_adoption_support import INTENT, KEY, PREVIEW_INTENT, service, token
+from tests.workbench.calibration_adoption_support import INTENT, KEY, service, token
 from tests.workbench.calibration_adoption_support import adoption_case as _adoption_case  # noqa: F401
 from tests.workbench.calibration_adoption_support import ready_adoption_case as _ready_case  # noqa: F401
-from tests.workbench.execution_ledger_support import publish_official_plan
+from tests.workbench.execution_ledger_support import NOW, publish_official_plan
 from tests.workbench.template_lineage_support import calibration, create, instance_for
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
@@ -52,7 +52,7 @@ def test_same_quota_keeps_template_revision_and_all_current_facts(ready_adoption
         template = repo.template(case.template_ref)
         assert template is not None
         before = case.conn.total_changes
-        after = adopt_checked_quota(repo, template, template["unit_hours"])
+        after = adopt_checked_quota(repo, template, template["unit_hours"], now=NOW)
         assert after == template
         assert case.conn.total_changes == before
         stored = repo.template(case.template_ref)
@@ -62,19 +62,18 @@ def test_same_quota_keeps_template_revision_and_all_current_facts(ready_adoption
 
 def test_evidence_limit_still_uses_the_complete_utf8_document(ready_adoption_case, monkeypatch):
     case = ready_adoption_case
-    intent = {**PREVIEW_INTENT, "reason": "核对完工记录后采用"}
     with TransactionManager(case.conn).transaction():
         facts = adoption_evidence.read_evidence_facts(case.conn, service(case.conn).repo,
                                                       case.template_ref, service(case.conn).clock)
-    document = adoption_evidence.build_evidence(facts, intent).audit_document()
+    document = adoption_evidence.build_evidence(facts).audit_document()
     byte_size = len(document.encode("utf-8"))
     assert byte_size > len(document)
     monkeypatch.setattr(adoption_evidence, "MAX_EVIDENCE_BYTES", len(document))
     with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).preview(case.template_ref, intent)
+        service(case.conn).preview(case.template_ref)
     assert rejected.value.code == "query_too_large" and rejected.value.status == 413
     monkeypatch.setattr(adoption_evidence, "MAX_EVIDENCE_BYTES", byte_size)
-    assert service(case.conn).preview(case.template_ref, intent)["validation"]["can_adopt"]
+    assert service(case.conn).preview(case.template_ref)["validation"]["can_adopt"]
 
 
 def test_calibration_reads_reports_and_complete_history_in_one_join(ready_adoption_case):
@@ -86,7 +85,7 @@ def test_calibration_reads_reports_and_complete_history_in_one_join(ready_adopti
     statements = []
     case.conn.set_trace_callback(statements.append)
     try:
-        preview = service(case.conn).preview(case.template_ref, PREVIEW_INTENT)
+        preview = service(case.conn).preview(case.template_ref)
     finally:
         case.conn.set_trace_callback(None)
     reads = [sql for sql in statements if "FROM WorkbenchProductionReports" in sql]
@@ -104,7 +103,7 @@ def test_calibration_rejects_report_history_over_read_limit(ready_adoption_case,
     case = ready_adoption_case
     monkeypatch.setattr(ledger_reader, "MAX_FACT_ROWS", len(case.reports) - 1)
     with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).preview(case.template_ref, PREVIEW_INTENT)
+        service(case.conn).preview(case.template_ref)
     assert rejected.value.code == "query_too_large" and rejected.value.status == 413
 
 
@@ -189,7 +188,7 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
         assert calls["part_identity"] == 1 and calls["template_rows"] == 1
         assert calls["report_to_dict"] == 0 and calls["correction_history"] == 0
     facts = evaluate_calibration(read, as_of=NOW)
-    list_data = calibration_workspace(facts, query, clamp_page=True)
+    list_data = calibration_workspace(facts, query, clamp_page=True, check_suggestion_ref=None)
     selected = export_suggestions(facts, query)
     with cal.read_snapshot():
         revision_refs = cal.read_selected_reports([ref for row in selected for ref in row["sample_refs"]], bind_snapshot=bind)
@@ -212,8 +211,9 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 
     # 样本只按报工事实评估：明细装载台账时不读当前正式计划的任务映射。
-    monkeypatch.setattr(WorkbenchExecutionRepository, "task_rows",
-                        lambda *_: pytest.fail("calibration samples never need the current plan's tasks"))
+    for name in ("in_use_task_rows", "archived_task_rows"):
+        monkeypatch.setattr(WorkbenchExecutionRepository, name,
+                            lambda *_: pytest.fail("calibration samples never need the current plan's tasks"))
     with cal.read_snapshot() as ledger_scope:
         detail = cal.read_detail(
             ledger_scope,
@@ -258,6 +258,56 @@ def _calibration_client(case):
     listing = client.get("/api/workbench/v1/calibration")
     assert listing.status_code == 200, listing.get_json()
     return client, listing.get_json()["meta"]["snapshot_ref"]
+
+
+def test_calibration_list_check_suggestion_ref_reports_scope_membership_without_affecting_snapshot(ready_adoption_case):
+    """列表带 check_suggestion_ref 时按分页前的完整筛选结果答 checked_suggestion：跨页仍在界、筛掉即出界、
+    未知编号只是不在界；它不进筛选范围、不改快照票，详情与导出不接受它。"""
+    case = ready_adoption_case
+    case.conn.execute(
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+        "VALUES ('P1',2,'T1','Turning','internal',0,1)"
+    )
+    case.conn.commit()
+    client, _ = _calibration_client(case)
+    root = "/api/workbench/v1/calibration"
+
+    base = client.get(root, query_string={"page": 1, "size": 1})
+    assert base.status_code == 200, base.get_json()
+    base_body = base.get_json()
+    assert "checked_suggestion" not in base_body["data"]
+    token = base_body["meta"]["snapshot_ref"]
+    (first,) = base_body["data"]["items"]
+    rows = client.get(root, query_string={"size": 100}).get_json()["data"]["items"]
+    (second_page_ref,) = [row["suggestion_ref"] for row in rows if row["suggestion_ref"] != first["suggestion_ref"]]
+
+    checked_in = client.get(root, query_string={"page": 1, "size": 1, "snapshot_ref": token,
+                                                "check_suggestion_ref": second_page_ref})
+    assert checked_in.status_code == 200, checked_in.get_json()
+    checked_in_body = checked_in.get_json()
+    assert checked_in_body["meta"]["snapshot_ref"] == token
+    assert "check_suggestion_ref" not in checked_in_body["data"]["scope"]
+    assert [row["suggestion_ref"] for row in checked_in_body["data"]["items"]] == [first["suggestion_ref"]]
+    assert checked_in_body["data"]["checked_suggestion"] == {"suggestion_ref": second_page_ref, "in_scope": True}
+
+    # 已有建议的模板在“数据不足”筛选下不在界；新读取照常签票，与不带核对编号时同一筛选范围。
+    filtered_out = client.get(root, query_string={"status": "insufficient_data", "check_suggestion_ref": case.template_ref})
+    assert filtered_out.status_code == 200, filtered_out.get_json()
+    assert filtered_out.get_json()["data"]["checked_suggestion"] == {"suggestion_ref": case.template_ref, "in_scope": False}
+    assert filtered_out.get_json()["data"]["scope"] == client.get(
+        root, query_string={"status": "insufficient_data"}).get_json()["data"]["scope"]
+
+    unknown_ref = "f" * 48
+    missing = client.get(root, query_string={"check_suggestion_ref": unknown_ref})
+    assert missing.status_code == 200, missing.get_json()
+    assert missing.get_json()["data"]["checked_suggestion"] == {"suggestion_ref": unknown_ref, "in_scope": False}
+    for bad in ("", "not-a-ref", "A" * 48):
+        invalid = client.get(root, query_string={"check_suggestion_ref": bad})
+        assert invalid.status_code == 400 and invalid.get_json()["error"]["code"] == "invalid_input"
+    for path, extra in ((root + "/" + case.template_ref, {}), (root + "/export", {"format": "csv"})):
+        refused = client.get(path, query_string={"snapshot_ref": token, "check_suggestion_ref": case.template_ref, **extra})
+        assert refused.status_code == 400, refused.get_json()
+        assert refused.get_json()["error"]["message"].startswith("工时校准的筛选条件有重复或不支持的项")
 
 
 def test_export_without_selected_samples_uses_only_the_first_read(lineage_case, monkeypatch):
@@ -391,14 +441,7 @@ def test_external_completed_report_emits_processing_basis_unconfirmed_once(linea
     reported = case.command(
         "create",
         case.task(2, ext_op_id),
-        case.values(
-            10,
-            effective_processing_hours=None,
-            actual_start="2026-09-09T08:00:00",
-            actual_end="2026-09-10T08:00:00",
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(10, actual_start="2026-09-09T08:00:00", actual_end="2026-09-10T08:00:00"),
     )
     assert reported["result"] == "committed"
     ext_sample_ref = instance_for(case, ext_op_id)["operation_ref"]
@@ -505,3 +548,201 @@ def test_calibration_first_read_failures_issue_no_orphan_tokens_and_deduplicate_
         tight_resp = client.get("/api/workbench/v1/calibration")
     assert tight_resp.status_code == 413
     assert "workbench-read-v1" not in client.application.extensions.get(_EXTENSION_KEY, {})
+
+
+def test_calibration_base_set_summary_and_status_filters_with_method_params(ready_adoption_case):
+    """底集卡片计数（保留除 status 外其他筛选）+ collecting/has_samples 状态扩展 + 动态参数与差额文案。"""
+    import csv
+    import io
+
+    from core.models.workbench_calibration import MAX_SAMPLES, METHOD_VERSION, MIN_SAMPLES
+    from core.services.process.workflow_settlement import settle_part_workflows
+
+    case = ready_adoption_case
+    # 模板 1（seq=1, Turning）已有 5 条合格完工记录（suggested，且偏差 > 20%）
+    # 新增模板 2（seq=2, Milling）：给它造 2 条合格完工记录 -> insufficient_data 且属于 collecting / has_samples
+    # 新增模板 3（seq=3, Drilling）：0 条完工记录 -> insufficient_data 但不属于 collecting / has_samples
+    with TransactionManager(case.conn).transaction(begin_immediate=True):
+        case.conn.execute("INSERT INTO OpTypes(op_type_id, name) VALUES ('T2', 'Milling')")
+        case.conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M1', 'T2')")
+        case.conn.execute(
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
+            "VALUES ('P1', 2, 'T2', 'Milling', 'internal', 0, 1.5)"
+        )
+        case.conn.execute("INSERT INTO OpTypes(op_type_id, name) VALUES ('T3', 'Drilling')")
+        case.conn.execute(
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
+            "VALUES ('P1', 3, 'T3', 'Drilling', 'internal', 0, 1.0)"
+        )
+        settle_part_workflows(case.conn, ["P1"], now=NOW)
+    tpl2_id = case.conn.execute("SELECT id FROM PartOperations WHERE part_no='P1' AND seq=2").fetchone()["id"]
+    tpl2_ref = case.ref("template_operation", str(tpl2_id))
+    # 通过真实模板复制路径造 2 个批次，并只给它们的 seq=2（Milling）完整报工
+    milling_ops = []
+    for idx in (1, 2):
+        create(case, f"COL-{idx}", quantity=10)
+        op_id = case.conn.execute(
+            "SELECT id FROM BatchOperations WHERE batch_id=? AND seq=2", (f"COL-{idx}",)
+        ).fetchone()[0]
+        milling_ops.append(op_id)
+    case.plan(10, milling_ops)
+    for op_id in milling_ops:
+        case.command(
+            "create",
+            case.task(10, op_id),
+            case.values(
+                10,
+                effective_processing_hours=2.0,
+                actual_start="2026-09-09T08:00:00",
+                actual_end="2026-09-09T10:00:00",
+            ),
+        )
+    client, _ = _calibration_client(case)
+
+    # 1. 全量列表：方法参数由 method 单源交付（顶层与行级不重复 min_samples/max_samples），保留 method_version
+    all_resp = client.get("/api/workbench/v1/calibration")
+    assert all_resp.status_code == 200
+    all_data = all_resp.get_json()["data"]
+    assert "min_samples" not in all_data and "max_samples" not in all_data
+    assert all_data["method_version"] == METHOD_VERSION
+    assert all_data["method"]["version"] == METHOD_VERSION
+    assert all_data["method"]["min_samples"] == MIN_SAMPLES
+    assert all_data["method"]["max_samples"] == MAX_SAMPLES
+    assert all("min_samples" not in row and "max_samples" not in row for row in all_data["items"])
+    assert str(MIN_SAMPLES) in all_data["method"]["rule_summary"]
+    assert str(MAX_SAMPLES) in all_data["method"]["rule_summary"]
+    assert all_data["summary"] == {
+        "total": 3,
+        "suggested": 1,
+        "collecting": 1,
+        "insufficient_data": 2,
+        "over_20_percent": 1,
+    }
+    assert all_data["page"]["total"] == 3
+    by_label = {row["operation_label"]: row for row in all_data["items"]}
+    assert by_label["Turning"]["sample_gap_message"] is None
+    assert by_label["Turning"]["missing_sample_count"] == 0
+    assert by_label["Milling"]["missing_sample_count"] == MIN_SAMPLES - 2
+    assert "已有 2 条" in by_label["Milling"]["sample_gap_message"]
+    assert f"还差 {MIN_SAMPLES - 2} 条" in by_label["Milling"]["sample_gap_message"]
+    assert by_label["Drilling"]["missing_sample_count"] == MIN_SAMPLES
+    assert f"还差 {MIN_SAMPLES} 条" in by_label["Drilling"]["sample_gap_message"]
+
+    # 2. 按 status=collecting 快筛：表格仅 1 条（page.total == 1），顶部底集卡片不归零！
+    col_resp = client.get("/api/workbench/v1/calibration", query_string={"status": "collecting"})
+    assert col_resp.status_code == 200
+    col_body = col_resp.get_json()
+    col_data = col_body["data"]
+    assert col_data["page"]["total"] == 1
+    assert [row["operation_label"] for row in col_data["items"]] == ["Milling"]
+    assert col_data["summary"] == all_data["summary"]
+    col_exp = client.get(
+        "/api/workbench/v1/calibration/export",
+        query_string={"status": "collecting", "format": "csv", "snapshot_ref": col_body["meta"]["snapshot_ref"]},
+    )
+    assert col_exp.status_code == 200
+    assert col_exp.headers["X-Workbench-Row-Count"] == "1"
+    col_rows = list(csv.DictReader(io.StringIO(col_exp.data.decode("utf-8-sig"))))
+    assert len(col_rows) == 1 and col_rows[0]["工序名称"] == "Milling"
+    assert "状态：积累中" in col_rows[0]["筛选范围"]
+
+    # 3. 按 status=has_samples 快筛：命中 Turning + Milling（page.total == 2），底集不归零
+    has_resp = client.get("/api/workbench/v1/calibration", query_string={"status": "has_samples"})
+    assert has_resp.status_code == 200
+    has_body = has_resp.get_json()
+    assert has_body["data"]["page"]["total"] == 2
+    assert {row["operation_label"] for row in has_body["data"]["items"]} == {"Turning", "Milling"}
+    assert has_body["data"]["summary"] == all_data["summary"]
+    has_exp = client.get(
+        "/api/workbench/v1/calibration/export",
+        query_string={"status": "has_samples", "format": "csv", "snapshot_ref": has_body["meta"]["snapshot_ref"]},
+    )
+    assert has_exp.status_code == 200
+    assert has_exp.headers["X-Workbench-Row-Count"] == "2"
+    has_rows = list(csv.DictReader(io.StringIO(has_exp.data.decode("utf-8-sig"))))
+    assert "状态：已有可用记录" in has_rows[0]["筛选范围"]
+
+    # 4. 详情接口携带 method 与动态差额文案
+    detail_resp = client.get(
+        "/api/workbench/v1/calibration/" + tpl2_ref,
+        query_string={"status": "collecting", "snapshot_ref": col_body["meta"]["snapshot_ref"]},
+    )
+    assert detail_resp.status_code == 200
+    detail_data = detail_resp.get_json()["data"]
+    assert "min_samples" not in detail_data and "max_samples" not in detail_data
+    assert detail_data["method"]["min_samples"] == MIN_SAMPLES
+    assert detail_data["suggestion"]["sample_gap_message"] == by_label["Milling"]["sample_gap_message"]
+    assert all("execution_operation_ref" not in sample and sample["sample_ref"] for sample in detail_data["samples"])
+
+    # 5. 叠加 query 筛选后底集随之收缩，再点 status=collecting 仍保持收缩后的底集计数
+    narrow = client.get("/api/workbench/v1/calibration", query_string={"query": "Milling", "status": "collecting"})
+    assert narrow.status_code == 200
+    assert narrow.get_json()["data"]["summary"]["total"] == 1
+    assert narrow.get_json()["data"]["summary"]["collecting"] == 1
+    assert narrow.get_json()["data"]["summary"]["suggested"] == 0
+    assert narrow.get_json()["data"]["page"]["total"] == 1
+
+
+def test_calibration_qualification_single_source_for_external_unknown_and_internal_shortfall(lineage_case):
+    """定额校准资格单源：外协与来源未确认模板直接定型来源不可校准（missing_sample_count/sample_gap_message 置空），
+    列表、详情与采用预检共用 build_suggestion 产出的同一份 blocked_reasons。"""
+    from core.models.workbench_calibration import MIN_SAMPLES
+
+    case = lineage_case
+    conn = case.conn
+    with TransactionManager(conn).transaction():
+        conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','电镀','external')")
+        conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协厂')")
+        conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
+        conn.execute(
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+            "VALUES ('EG-QUAL','P1',2,2,'separate',NULL,'S1')"
+        )
+        ext_tpl_id = conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
+            "VALUES ('P1',2,'EXT','电镀','external','S1','EG-QUAL',2)"
+        ).lastrowid
+        unk_tpl_id = conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "VALUES ('P1',3,'T1','未确认工序',NULL,0,1.0)"
+        ).lastrowid
+        short_tpl_id = conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "VALUES ('P1',4,'T1','待积累自制','internal',0,1.0)"
+        ).lastrowid
+    ext_ref = case.ref("template_operation", str(ext_tpl_id))
+    unk_ref = case.ref("template_operation", str(unk_tpl_id))
+    short_ref = case.ref("template_operation", str(short_tpl_id))
+
+    client, snapshot_ref = _calibration_client(case)
+    listing = client.get("/api/workbench/v1/calibration").get_json()["data"]
+    by_ref = {row["template_operation_ref"]: row for row in listing["items"]}
+    adopt_svc = service(conn)
+
+    # 1. 外协与来源未确认模板：先判来源资格，不生成「还差 N 条」差额，列表/详情/预检/确认同一 blocked_reasons
+    for ref, expected_fragment in ((ext_ref, "外协"), (unk_ref, "自制加工工序")):
+        list_row = by_ref[ref]
+        assert list_row["missing_sample_count"] is None
+        assert list_row["sample_gap_message"] is None
+        assert [item["code"] for item in list_row["blocked_reasons"]] == ["processing_basis_unconfirmed"]
+        assert expected_fragment in list_row["blocked_reasons"][0]["message"]
+        assert "还差" not in list_row["blocked_reasons"][0]["message"]
+
+        detail = client.get(
+            f"/api/workbench/v1/calibration/{ref}", query_string={"snapshot_ref": snapshot_ref}
+        ).get_json()["data"]["suggestion"]
+        assert detail["missing_sample_count"] is None
+        assert detail["sample_gap_message"] is None
+        assert detail["blocked_reasons"] == list_row["blocked_reasons"]
+
+        preview = adopt_svc.preview(ref)
+        assert preview["validation"] == {"can_adopt": False, "issues": list_row["blocked_reasons"]}
+        assert preview["write_context"]["blocked_reasons"] == list_row["blocked_reasons"]
+
+    # 2. 自制但记录不足模板：列表/详情/预检共用同一 insufficient_samples 与动态差额文案
+    short_row = by_ref[short_ref]
+    assert short_row["missing_sample_count"] == MIN_SAMPLES
+    assert short_row["sample_gap_message"] == short_row["blocked_reasons"][0]["message"]
+    assert [item["code"] for item in short_row["blocked_reasons"]] == ["insufficient_samples"]
+    short_preview = adopt_svc.preview(short_ref)
+    assert short_preview["validation"] == {"can_adopt": False, "issues": short_row["blocked_reasons"]}

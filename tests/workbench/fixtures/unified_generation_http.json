@@ -635,7 +635,6 @@
           "target_basis": "batch",
           "target_quantity": 3
         },
-        "locked": false,
         "machine": {
           "label": "Lathe",
           "ref": "2891ebde288ee3a1a5a3d516b9f7e35d4c1dfb528aa6b7ac"
@@ -689,6 +688,7 @@
         "process_type_label": "Turning",
         "process_type_ref": "63ad15f9cc01a0bfc137332e5d65d7607ce5c132f27e5adb",
         "quantity": 3,
+        "retention_reason": "none",
         "row_ref": "c776413f57559a17900be5fc0d8148e7162f59b7c006f9ff",
         "sequence": 1,
         "source": "internal",
@@ -812,7 +812,7 @@
           "completion_scope": "full_selected_plan",
           "due_boundary": "next_day_exclusive",
           "kind": "planned_delivery",
-          "operation_scope": "current_batch_operations",
+          "operation_scope": "published_version_operations",
           "time_basis": "factory_local"
         },
         "batch_count": 1,
@@ -900,7 +900,7 @@
             "issues": [],
             "kind": "machine",
             "label": "Lathe",
-            "metric_version": "decision-resource-v4",
+            "metric_version": "decision-resource-v5",
             "occupied_hours": 0.75,
             "operation_count": 1,
             "outside_available_hours": 0.0,
@@ -929,7 +929,7 @@
             "issues": [],
             "kind": "operator",
             "label": "Operator",
-            "metric_version": "decision-resource-v4",
+            "metric_version": "decision-resource-v5",
             "occupied_hours": 0.75,
             "operation_count": 1,
             "outside_available_hours": 0.0,

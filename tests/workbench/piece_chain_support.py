@@ -5,7 +5,7 @@ from tests.workbench.run_candidate_adoption_support import INTENT, assert_retain
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
 from tests.workbench.run_candidate_support import compute, stored_candidate_artifact
 from tests.workbench.trial_adoption_support import service as trial_adoption
-from tests.workbench.trial_support import change, create, snapshot
+from tests.workbench.trial_support import changed, create, snapshot, written_scenario
 from tests.workbench.trial_support import service as trial_service
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 
@@ -52,14 +52,11 @@ def saved_trial(case, base, *, op_id=None):
     index = len(draft["tasks"]) - 1 if op_id is None else next(
         index for index, row in enumerate(draft["tasks"])
         if row["operation_ref"] == operation_ref)
-    result = change(case, draft, task=index, start="2026-09-09T13:00:00", key="ef-piece-trial-change-0001")
-    assert result["ok"], result
-    changed = result["data"]
-    assert changed["validation"]["constraints_status"] == "valid", changed["validation"]
-    saved = trial_service(case.conn).save(changed["draft_ref"], {"name": "EF exact split work"},
-        changed["write_context"]["write_token"], "ef-piece-trial-save-0001")
-    assert saved["ok"], saved
-    return draft, changed, saved["data"]
+    moved = changed(case, draft, task=index, start="2026-09-09T13:00:00", key="ef-piece-trial-change-0001")
+    assert moved["validation"]["constraints_status"] == "valid", moved["validation"]
+    saved = trial_service(case.conn).save(moved["draft_ref"], {"name": "EF exact split work"},
+        moved["write_context"]["write_token"], "ef-piece-trial-save-0001")
+    return draft, moved, written_scenario(trial_service(case.conn), saved)
 
 
 def adopt_trial(case, saved, key="ef-piece-trial-adopt-0001"):

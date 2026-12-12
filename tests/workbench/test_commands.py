@@ -8,7 +8,7 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.workbench.commands import WorkbenchCommandService, admit_command_intent
 from data.repositories.op_type_repo import OpTypeRepository
-from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
+from tests.workbench.resource_entity_support import identity_for
 from web.routes.workbench.read_context import bind_read_snapshot, rebind_read_snapshot
 from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
@@ -22,8 +22,7 @@ def create(conn, seen=None):
             seen.append("create")
         with TransactionManager(conn).transaction():
             OpTypeRepository(conn).create(INPUT["code"], {"name": INPUT["name"], "category": "internal"})
-        identity = WorkbenchIdentityRepository(conn).find_active("op_type", INPUT["code"])
-        assert identity is not None
+        identity = identity_for(conn, "op_type", INPUT["code"])
         return WorkbenchCommandOutcome("committed", {"ref": identity.ref, "name": INPUT["name"]})
     return mutate
 
@@ -274,8 +273,7 @@ def test_execute_prefetched_waits_for_inflight_begin_immediate_commit_and_replay
         # 连接 1 持 BEGIN IMMEDIATE 写回执但尚未 commit（模拟首请求在途）。
         conn1.execute("BEGIN IMMEDIATE")
         OpTypeRepository(conn1).create(INPUT["code"], {"name": INPUT["name"], "category": "internal"})
-        identity = WorkbenchIdentityRepository(conn1).find_active("op_type", INPUT["code"])
-        assert identity is not None
+        identity = identity_for(conn1, "op_type", INPUT["code"])
         expected_result, _at = WorkbenchCommandRepository(conn1).insert(
             request_key=request_key,
             receipt_ref="a" * 32,

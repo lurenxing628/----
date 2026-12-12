@@ -26,7 +26,7 @@ from tests._support.optimizer_graph_ready_benchmark import (
     graph_ready_benchmark_context,
     graph_ready_benchmark_operations,
 )
-from tests._support.schedule_decode import NO_END_DATE, required_hours_by_op_id
+from tests._support.schedule_decode import NO_END_DATE, required_hours_by_op_id, shared_process_ledger
 
 _OP_BY_BATCH = {"B_LONG": 1, "B_MED": 2, "B_SHORT_A": 3, "B_SHORT_B": 4}
 # Every batch is due on 2026-01-10 unless a test says otherwise: due_exclusive is 2026-01-11 00:00.
@@ -46,10 +46,10 @@ def _features(*, readiness_gate_enabled, due_dates=(), ready_dates=(), material_
     search = open_shared_search(
         objective_name="min_tardiness", scheduler=_scheduler(), operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id(operations, batches), seed_results=[], downtime_map={},
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=context, start_dt=START_DT, end_date=NO_END_DATE,
-        readiness_gate_enabled=readiness_gate_enabled, clock=lambda: 0.0, started_at=0.0, deadline=60.0,
-        configured_seconds=60)
+        readiness_gate_enabled=readiness_gate_enabled,
+        ledger=shared_process_ledger("min_tardiness", deadline=60.0))
     features = prepare_shared_graph_features(decode_session=search.decode_session, graph_ready_context=context,
                                              batches=batches, downtime_map={}, seed_results=[])
     assert isinstance(features, PreparedDecisionFeatures)

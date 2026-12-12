@@ -13,6 +13,7 @@ from tests.workbench.ea_zero_duration_support import adoption_service
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_support import candidate_case as _case  # noqa: F401
 from tests.workbench.run_candidate_support import compute, connect
+from tests.workbench.run_decision_support import FIRST_READ
 
 
 def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_case):
@@ -48,7 +49,7 @@ def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_cas
         delivery, = workspace["delivery_risks"]["items"]
         assert delivery["risk"] == "on_time"
         assert delivery["planned_finish"] == max(row["end"] for row in tasks)
-        analysis, _ = read_candidate_analysis(case.conn, ref, bind_snapshot=lambda scope, state: state)
+        analysis, _ = read_candidate_analysis(case.conn, ref, **FIRST_READ)
         assert analysis["metrics"]["overdue_count"]["value"] == 0
         assert analysis["metrics"]["total_tardiness_hours"]["value"] == 0
         assert analysis["baseline"]["available"] is False
@@ -56,7 +57,7 @@ def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_cas
     expected = [
         {**dict(row), "start_time": us_to_iso(row["start_us"]), "end_time": us_to_iso(row["end_us"])}
         for row in case.conn.execute(
-            "SELECT op_id, source, machine_id, operator_id, start_us, end_us, locked "
+            "SELECT op_id, source, machine_id, operator_id, start_us, end_us, retention_reason "
             "FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal",
             (ref,),
         )

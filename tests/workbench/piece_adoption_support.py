@@ -76,9 +76,7 @@ def slot_payload(prepared, *, placements=None):
     return build_validated_schedule_payload(
         list(result.values()),
         allowed_op_ids=prepared.allowed_op_ids,
-        operations=prepared.operations,
         operation_sources=prepared.operation_sources,
-        missing_internal_resource_op_ids=prepared.missing_internal_resource_op_ids,
         point_validator=candidate_point_validator(prepared),
     ).schedule_rows
 

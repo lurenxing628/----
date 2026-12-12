@@ -37,7 +37,7 @@ def test_field_rows_match_batches_exactly_and_finish_days_inclusively(ledger_cas
     # 与现场读取同一条链路：先准入（完工日在准入时算成闭区间），再按准入后的范围读。
     admitted = normalize_scope(scope)
     rows = repo.field_task_rows(2, admitted.filters, finish_bounds_us=admitted.finish_bounds_us,
-                                range_bounds_us=admitted.range_bounds_us)
+                                range_bounds_us=admitted.range_bounds_us, archived=False)
     # 现场记录按批次编号排序。
     assert [row["batch_id"] for row in rows] == sorted(expected)
     assert len(statements) == 1
@@ -51,7 +51,7 @@ def test_field_batch_scope_reads_schedule_through_its_version_index(ledger_case,
     scope = normalize_scope({"plan_finish_date_from": "2026-09-10", "plan_finish_date_to": "2026-09-12",
                              "batch_ids": ["B2", "B3"]})
     rows = repo.field_task_rows(2, scope.filters, finish_bounds_us=scope.finish_bounds_us,
-                                range_bounds_us=scope.range_bounds_us)
+                                range_bounds_us=scope.range_bounds_us, archived=False)
     assert [row["batch_id"] for row in rows] == ["B2", "B3"]
     ((sql, params),) = statements
     assert_schedule_read_by_version_index(case.conn, sql, params)

@@ -232,6 +232,32 @@ async function commands() {
         message: domainMsg, code, status: 503, confirmedUncommitted: false, requestRef: 'f'.repeat(32),
       }));
     }
+    // 正交表：仅 modes.maintenance 收到 503 + 合法失败信封 + X-Workbench-Maintenance-Admission: rejected 时判定 confirmedUncommitted=true 并保留服务端原因；
+    // modes.write 带该头仍保持 confirmedUncommitted=false；500 或缺头仍为 confirmedUncommitted=false。
+    for (const [code, domainMsg] of [['service_unavailable', '系统正在维护中，这次操作没有执行。'], ['busy', '维护锁忙，请稍后重试。'], ['system_restore_stopped', '宿主已停止普通维护。']]) {
+      const client = runtime(async () => new Response(JSON.stringify(failurePayload(code, false, { message: domainMsg })), {
+        status: 503, headers: { 'Content-Type': 'application/json', 'X-Workbench-Maintenance-Admission': 'rejected' },
+      }));
+      await assert.rejects(client.T.command(endpoint, { backup_ref: 'b'.repeat(48) }), error => shaped(error, {
+        message: domainMsg, code, status: 503, confirmedUncommitted: true, requestRef: 'f'.repeat(32),
+      }));
+    }
+    {
+      const { outcome: write503WithHeader } = await run(() => new Response(
+        JSON.stringify(failurePayload('service_unavailable', false, { message: '系统正在维护中。' })),
+        { status: 503, headers: { 'Content-Type': 'application/json', 'X-Workbench-Maintenance-Admission': 'rejected' } }
+      ));
+      await assert.rejects(write503WithHeader, error => shaped(error, {
+        message: idempotentUnconfirmed, code: 'service_unavailable', status: 503, confirmedUncommitted: false, requestRef: 'f'.repeat(32),
+      }));
+      const client500 = runtime(async () => new Response(
+        JSON.stringify(failurePayload('storage_failure', false, { message: '500 错误。' })),
+        { status: 500, headers: { 'Content-Type': 'application/json', 'X-Workbench-Maintenance-Admission': 'rejected' } }
+      ));
+      await assert.rejects(client500.T.command(endpoint, { backup_ref: 'b'.repeat(48) }), error => shaped(error, {
+        message: maintenanceUnconfirmed, code: 'storage_failure', status: 500, confirmedUncommitted: false, requestRef: 'f'.repeat(32),
+      }));
+    }
   });
 }
 

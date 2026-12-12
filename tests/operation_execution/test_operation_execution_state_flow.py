@@ -1,4 +1,4 @@
-"""现场执行作用域与时间解析边界：身份与时间按存储契约严格校验。"""
+"""现场执行读取边界与时间解析：计划行身份原样保真、跨源失配拒绝及四态归约 SQL 等价。"""
 
 import itertools
 import sqlite3
@@ -6,47 +6,52 @@ from datetime import datetime
 
 import pytest
 
-from core.models.operation_execution_scope import (
-    OperationExecutionScope,
-    parse_operation_event_time,
-)
+from core.errors import AppError
+from core.models.operation_execution_scope import parse_operation_event_time
 from core.services.execution.projection import classify_execution_state
+from core.services.scheduler.execution.execution_fact_provider import ExecutionFactProvider
+from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
 from data.repositories.sqlite_rows import sql_execution_state_expr
+from tests.workbench.execution_ledger_support import ledger_case as _ledger_case  # noqa: F401
+from tests.workbench.scheduler_execution_ledger_support import operation_rows, plan_rows
 
 
-def _scope_values(**overrides):
-    values = {
-        "schedule_version": 1,
-        "schedule_id": 100,
-        "op_id": 10,
-        "batch_id": "B1",
-    }
-    values.update(overrides)
-    return values
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "message"),
-    [
-        ("schedule_version", "1", "schedule_version must be a positive integer"),
-        ("schedule_version", 0, "schedule_version must be a positive integer"),
-        ("schedule_id", True, "schedule_id must be a positive integer"),
-        ("op_id", 10.0, "op_id must be a positive integer"),
-        ("batch_id", "  ", "batch_id is required"),
-    ],
-)
-def test_scope_boundary_rejects_values_outside_stored_contract(field, value, message):
-    with pytest.raises(ValueError, match=message):
-        OperationExecutionScope.from_values(**_scope_values(**{field: value}))
-
-
-def test_scope_and_event_time_parsing_preserve_stored_contract():
-    scope = OperationExecutionScope.from_values(**_scope_values(batch_id=" B1 "))
-    assert scope.batch_id == " B1 "
+def test_event_time_parsing_preserves_stored_contract():
     assert parse_operation_event_time("2026/05/01T08:00:00") == datetime(2026, 5, 1, 8, 0, 0)
     assert parse_operation_event_time("2026-05-01 08:30") == datetime(2026, 5, 1, 8, 30, 0)
     with pytest.raises(ValueError, match="event_time is required"):
         parse_operation_event_time("   ")
+
+
+def test_execution_fact_provider_preserves_plan_row_identity_and_rejects_cross_source_mismatch(ledger_case):
+    """直接按计划行适配台账：批次与计划身份原样保真，跨源任务编号/投影失配仍明确拒绝。"""
+    case = ledger_case
+    rows = plan_rows(case.conn, 1)
+    operations = operation_rows(case.conn)
+    op_ref = rows[case.op_id]["operation_ref"]
+    with ledger_read_snapshot(case.conn) as ledger_scope:
+        projected = ledger_scope.reader.project_operation_map(ledger_scope, [op_ref])
+        preserved = ExecutionFactProvider(ledger=ledger_scope).facts_by_op_id_for_plan_rows(
+            {case.op_id: {**rows[case.op_id], "batch_id": " B1 "}},
+            operations=operations,
+            execution_projections=projected,
+            evaluated_at=datetime(2026, 9, 10, 12),
+        )
+        assert preserved[case.op_id].batch_id == " B1 "
+        assert preserved[case.op_id].schedule_version == rows[case.op_id]["version"]
+        assert preserved[case.op_id].schedule_id == rows[case.op_id]["schedule_id"]
+
+        with pytest.raises(AppError) as mismatch:
+            ExecutionFactProvider(ledger=ledger_scope).facts_by_op_id_for_plan_rows(
+                {case.op_id: {**rows[case.op_id], "task_ref": "t" * 48}},
+                operations=operations,
+                execution_projections=projected,
+                evaluated_at=datetime(2026, 9, 10, 12),
+            )
+        assert mismatch.value.details == {
+            "reason": "execution_ledger_current_task_mismatch",
+            "op_id": case.op_id,
+        }
 
 
 def test_classify_execution_state_matches_sql_expression_across_all_legal_combinations():

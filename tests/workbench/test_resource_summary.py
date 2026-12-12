@@ -20,7 +20,8 @@ def window(capacity, occupied, *, kind="machine", ref="M1", load=None):
             "resource_ref": ref, "resource_kind": kind, "label": ref,
             "state": "complete", "work_available": True, "work_state": "complete",
             "peak_utilization": ratio, "known_peak_utilization": ratio, "high_pressure": ratio is not None and ratio >= 0.9,
-            "zero_capacity_task": False, "conflict": load is not None and occupied is not None and load > occupied,
+            "off_shift_actual_work": False, "zero_capacity_reservation": False,
+            "conflict": load is not None and occupied is not None and load > occupied,
             "unknown_days": 0, "task_count": task_count, "operation_count": task_count,
             "known_task_count": task_count, "known_operation_count": task_count, "issues": []}
 
@@ -64,7 +65,7 @@ def test_unknown_calendar_preserves_workload_spans_and_actual_known_capacity():
                    known_available_hours=4, known_occupied_hours=1, known_summed_load_hours=1,
                    task_count=1, operation_count=1, known_task_count=1, known_operation_count=1,
                    outside_calendar_hours=None, known_outside_calendar_hours=None, unknown_days=1, high_pressure=None,
-                   zero_capacity_task=None)
+                   off_shift_actual_work=None, zero_capacity_reservation=None)
     result = resource_summary([missing, window(8, 4, ref="M2")], kind="machine")
     assert result["available_hours"] is result["occupied_hours"] is result["outside_calendar_hours"] is None
     assert result["known_available_hours"] == 12 and result["known_occupied_hours"] == 5
@@ -74,19 +75,22 @@ def test_unknown_calendar_preserves_workload_spans_and_actual_known_capacity():
     assert result["span_occupied_hours"] == result["span_summed_hours"] == 8
     assert result["task_count"] == result["used_resource_count"] == 2
     assert result["known_capacity_count"] == result["unknown_capacity_count"] == 1
-    assert result["unknown_day_resource_count"] == 1 and result["zero_capacity_task_count"] is None
-    assert result["known_zero_capacity_task_count"] == 0
+    assert result["unknown_day_resource_count"] == 1
+    assert result["off_shift_actual_work_count"] is result["zero_capacity_reservation_count"] is None
+    assert result["known_off_shift_actual_work_count"] == result["known_zero_capacity_reservation_count"] == 0
 
 
 def test_nullable_flags_keep_confirmed_risks_without_claiming_complete_counts():
     known = window(8, 8, load=16)
     # 旁边一台的班表缺项：它的风险标记读不出，汇总不冒充完整计数，只保留已确认的那台。
     uncertain = window(None, None, ref="M2")
-    uncertain.update(state="partial", unknown_days=1, high_pressure=None, zero_capacity_task=None, conflict=None)
+    uncertain.update(state="partial", unknown_days=1, high_pressure=None,
+                     off_shift_actual_work=None, zero_capacity_reservation=None, conflict=None)
     result = resource_summary([known, uncertain], kind="machine")
-    assert result["high_pressure_count"] is result["conflict_resource_count"] is result["zero_capacity_task_count"] is None
+    assert (result["high_pressure_count"] is result["conflict_resource_count"]
+            is result["off_shift_actual_work_count"] is result["zero_capacity_reservation_count"] is None)
     assert result["known_high_pressure_count"] == result["known_conflict_resource_count"] == 1
-    assert result["known_zero_capacity_task_count"] == 0
+    assert result["known_off_shift_actual_work_count"] == result["known_zero_capacity_reservation_count"] == 0
     assert result["unknown_day_resource_count"] == 1
 
 

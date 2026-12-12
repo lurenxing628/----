@@ -9,13 +9,14 @@ import pytest
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_decision_history import admit_history_query
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.production_capture import table_rows
-from core.services.workbench.facts.trial_policy import load_draft_admission
+from core.services.workbench.facts.trial_policy import load_draft_admission_head
 from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
 from core.services.workbench.history.metrics import project_history_metrics
 from core.services.workbench.history.reading import HistoryReader
@@ -27,18 +28,26 @@ from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
+from tests._support.gantt_current_js import run_current_js
+from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption_service
 from tests.workbench.test_material_stage_release import add_requirement
 from tests.workbench.trial_adoption_support import service as trial_adoption_service
-from tests.workbench.trial_support import batch_command, change, create, read_scenario, service
+from tests.workbench.trial_support import batch_command, changed, create, read_scenario, service, written_scenario
 from tests.workbench.trial_support import trial_case as trial_case
 
 
 def operation_ref(case, op_id):
     return case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=?",
                              (str(op_id),)).fetchone()[0]
+
+
+def _deferred_refs(case, version):
+    """这一版正式计划自己的待料工序（ScheduleDeferredOperations），按工序永久编号。"""
+    return [row[0] for row in case.conn.execute(
+        "SELECT operation_ref FROM ScheduleDeferredOperations WHERE version=? ORDER BY operation_ref", (version,))]
 
 
 def test_trial_adoption_keeps_whole_batch_material_deferral_of_its_official_source(trial_case):
@@ -71,12 +80,13 @@ def test_trial_adoption_keeps_whole_batch_material_deferral_of_its_official_sour
     assert checked["validation"]["can_adopt"] is True, checked
     adopted = trial_adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"],
                                   "whole-batch-deferred-trial-adopt", INTENT)["data"]["official_plan"]
-    deferred, batch_count = case.conn.execute(
-        "SELECT deferred_operation_ids_json,batch_count FROM ScheduleHistory WHERE version=?", (adopted["version"],)
+    batch_count, = case.conn.execute(
+        "SELECT batch_count FROM ScheduleHistory WHERE version=?", (adopted["version"],)
     ).fetchone()
     # 新正式计划照样记下 B2 的待料工序，B2 仍算这版计划的批次。
-    assert json.loads(deferred) == [waiting] and batch_count == 2
-    # 从这版试调采用的正式计划再发起试调：B2 的待料成员按采用它的试调草稿来源原样带回，照常列为待料暂缓。
+    assert _deferred_refs(case, adopted["version"]) == [operation_ref(case, waiting)] and batch_count == 2
+    # 从这版试调采用的正式计划再发起试调：B2 的待料成员按这一版自己的待料工序记录（ScheduleDeferredOperations）列出，
+    # B2 与它的工序仍是现场同一永久身份，取现场原样，照常列为待料暂缓。
     again = create(case, {"base": {"plan_ref": adopted["plan_ref"]}}, key="whole-batch-deferred-trial-again")
     assert {task["batch_id"] for task in again["tasks"]} == {"B1"}
     assert [(row["operation_ref"], row["reason"]["message"]) for row in again["unplanned_operations"]] == [
@@ -132,7 +142,7 @@ def test_trial_reads_only_execution_that_can_reach_its_source_window(trial_case)
     case.command("create", case.task(2, ops["B4"]), case.values(1, actual_start="2026-09-10T08:00:00",
         actual_end=None, effective_processing_hours=None, actual_machine_ref=m2, actual_operator_ref=o2))
     draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}})
-    head, _, _ = load_draft_admission(service(case.conn).repo, draft["draft_ref"])
+    head = load_draft_admission_head(service(case.conn).repo, draft["draft_ref"])
     scope = set(head["admission"]["execution"])
     # 9 月 11 日起点前全部已完工的 B2、B3 与只剩撤销报工伸进窗口的 B5 均不进入建草稿执行快照；在排的 B1、B4 在内。
     assert operation_ref(case, case.op_id) in scope and refs["B4"] in scope
@@ -141,86 +151,68 @@ def test_trial_reads_only_execution_that_can_reach_its_source_window(trial_case)
     # 把 B1 回拨到 9 月 10 日 08:00：落到 M2/O2（仅 B5 已撤销记录所在位置）无真实生产重叠；
     # 落到 M3/O3（B3 真实 08:00-09:00 占用位置）触发范围外补读并准确报 execution_resource_overlap。
     b1_index = next(i for i, task in enumerate(draft["tasks"]) if task["batch_id"] == "B1")
-    on_voided = change(case, draft, start="2026-09-10T08:00:00", machine="M2", operator="O2", task=b1_index,
-                       key="trial-window-voided")["data"]
+    on_voided = changed(case, draft, start="2026-09-10T08:00:00", machine="M2", operator="O2", task=b1_index,
+                        key="trial-window-voided")
     assert "execution_resource_overlap" not in {item["code"] for item in on_voided["validation"]["issues"]}
-    on_b3 = change(case, on_voided, start="2026-09-10T08:00:00", machine="M3", operator="O3", task=b1_index,
-                   key="trial-window-b3-01")["data"]
+    on_b3 = changed(case, on_voided, start="2026-09-10T08:00:00", machine="M3", operator="O3", task=b1_index,
+                    key="trial-window-b3-01")
     assert "execution_resource_overlap" in {item["code"] for item in on_b3["validation"]["issues"]}
 
 
-def test_old_candidate_whole_batch_deferred_then_closed_out_clears_unplanned_and_history_deferral(trial_case):
-    """R6 MINOR 1：旧候选整批待料批次后续到料报齐结案退出，试调草稿/保存/重读与历史指标的待料数及待料工时均归零且无 unknown。"""
-    case = trial_case
-    case.batch("B2")
-    waiting = case.operation(batch="B2")
-    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
-    case.conn.commit()
-    waiting_ref = operation_ref(case, waiting)
-    b2_ref = case.ref("batch", "B2")
-
+def _material_rows(case, batch_ref, op_ref, available, row_key=None):
     with TransactionManager(case.conn).transaction():
         scope = BatchFactScope(
             BatchFacts(case.conn, material_day=date.today().isoformat()),
             command=True,
             mode="single_instance",
-            target_ref=b2_ref,
+            target_ref=batch_ref,
         )
         WorkbenchBatchMaterialService(case.conn).apply_normalized(
             scope,
-            b2_ref,
+            batch_ref,
             normalize_material_changes({
                 "removed_keys": [],
                 "rows": [{
-                    "row_key": None,
+                    "row_key": row_key,
                     "material_ref": case.ref("material", "STEEL"),
                     "required_quantity": 3,
-                    "available_quantity": 0,
-                    "operation_ref": waiting_ref,
+                    "available_quantity": available,
+                    "operation_ref": op_ref,
                     "arrivals": [],
                 }],
             }),
         )
 
+
+def _old_candidate_closed_out_since(case, key, **waiting):
+    """旧候选里 B2（一道工序，``waiting`` 改它的字段）整批待料未排，只排了 B1；之后 B2 到料排入 v1，09-09 08:00—09:00
+    在 M1/O1 报齐完工，随后随 v2（09-10 起只排 B1）整批结案退出正式计划。返回 (旧候选编号, B2 工序编号)。"""
+    case.batch("B2")
+    waiting_id = case.operation(batch="B2", **waiting)
+    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
+    case.conn.commit()
+    waiting_ref = operation_ref(case, waiting_id)
+    b2_ref = case.ref("batch", "B2")
+    _material_rows(case, b2_ref, waiting_ref, 0)
+
     # 1. 生成旧候选：B2 整批待料未排，只排了 B1。
     accepted = case.accept(
-        key="r6-deferred-old-run",
+        key=key + "-old-run",
         settings=case.settings("B1", "B2", start_date="2026-09-09", material_strategy="stage"),
     )
     old_cand = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))["candidates"][0]["candidate_ref"]
 
     # 2. B2 到料后排入 v1，09-09 报齐完工，随后随 v2（09-10 起只排 B1）结案退出正式计划。
-    with TransactionManager(case.conn).transaction():
-        scope = BatchFactScope(
-            BatchFacts(case.conn, material_day=date.today().isoformat()),
-            command=True,
-            mode="single_instance",
-            target_ref=b2_ref,
-        )
-        WorkbenchBatchMaterialService(case.conn).apply_normalized(
-            scope,
-            b2_ref,
-            normalize_material_changes({
-                "removed_keys": [],
-                "rows": [{
-                    "row_key": material_row_key(b2_ref, 1),
-                    "material_ref": case.ref("material", "STEEL"),
-                    "required_quantity": 3,
-                    "available_quantity": 3,
-                    "operation_ref": waiting_ref,
-                    "arrivals": [],
-                }],
-            }),
-        )
+    _material_rows(case, b2_ref, waiting_ref, 3, row_key=material_row_key(b2_ref, 1))
     adopter = candidate_adoption_service(case.conn)
     run_v1 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
-        case.accept(key="r6-deferred-v1-run", settings=case.settings("B1", "B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True)
+        case.accept(key=key + "-v1-run", settings=case.settings("B1", "B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True)
     )["candidates"][0]["candidate_ref"]
     v1_preview = adopter.preview(run_v1)
-    v1 = adopter.adopt(run_v1, v1_preview["write_context"]["write_token"], "r6-deferred-v1-adopt", INTENT)["data"]["official_plan"]["version"]
+    v1 = adopter.adopt(run_v1, v1_preview["write_context"]["write_token"], key + "-v1-adopt", INTENT)["data"]["official_plan"]["version"]
     case.command(
         "create",
-        case.task(v1, waiting),
+        case.task(v1, waiting_id),
         case.values(
             3,
             actual_start="2026-09-09T08:00:00",
@@ -231,15 +223,31 @@ def test_old_candidate_whole_batch_deferred_then_closed_out_clears_unplanned_and
         ),
     )
     run_v2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
-        case.accept(key="r6-deferred-v2-run", settings=case.settings("B1", start_date="2026-09-10"))["run_ref"], admit_claim=nullcontext(True)
+        case.accept(key=key + "-v2-run", settings=case.settings("B1", start_date="2026-09-10"))["run_ref"], admit_claim=nullcontext(True)
     )["candidates"][0]["candidate_ref"]
     v2_preview = adopter.preview(run_v2)
-    adopter.adopt(run_v2, v2_preview["write_context"]["write_token"], "r6-deferred-v2-adopt", INTENT)
+    adopter.adopt(run_v2, v2_preview["write_context"]["write_token"], key + "-v2-adopt", INTENT)
+    return old_cand, waiting_id
+
+
+def test_old_candidate_whole_batch_deferred_then_closed_out_clears_unplanned_and_history_deferral(trial_case):
+    """R6 MINOR 1：旧候选整批待料批次后续到料报齐结案退出，试调草稿/保存/重读与历史指标的待料数及待料工时均归零且无 unknown。"""
+    case = trial_case
+    old_cand, waiting_id = _old_candidate_closed_out_since(case, "r6-deferred")
+    waiting_ref = operation_ref(case, waiting_id)
 
     # 3. 从旧候选创建试调、调整 B1、保存、重读并正式采用。
     draft = create(case, {"base": {"candidate_ref": old_cand}}, key="r6-deferred-trial-create")
     assert draft["scope_complete"] is True
     assert draft["unplanned_operations"] == []
+    closed_row, = draft["comparison"]["preparation_common"]["closed_out_operations"]
+    assert closed_row["operation_ref"] == waiting_ref and closed_row["batch_id"] == "B2"
+    assert closed_row["operation_effort"]["counted_in_after"] is True
+    assert closed_row["operation_effort"]["frozen_reason"] is None
+    assert closed_row["operation_effort"]["after"]["allocation_state"] == "completed"
+    # 原待料、建稿前已报齐结案的 B2 没有试调行，它的真实完工仍是这次试调的工作：当前侧交付汇总照样数它。
+    summary = draft["comparison"]["delivery_summary"]
+    assert (summary["batch_count"], summary["closed_out_batch_count"]) == (2, 1)
     prep_after = draft["comparison"]["preparation_common"]["after"]
     assert prep_after["deferred_setup_hours"]["value"] == 0
     assert prep_after["deferred_setup_hours"]["unknown_count"] == 0
@@ -247,19 +255,22 @@ def test_old_candidate_whole_batch_deferred_then_closed_out_clears_unplanned_and
     assert prep_after["deferred_processing_hours"]["unknown_count"] == 0
     assert draft["comparison"]["preparation_common"]["before"]["deferred_setup_hours"]["unknown_count"] == 1
 
-    moved = change(
+    moved = changed(
         case, draft, start="2026-09-10T10:00:00", machine="M1", operator="O1", key="r6-deferred-trial-move"
-    )["data"]
+    )
     assert moved["validation"]["issues"] == [], moved["validation"]
-    saved = service(case.conn).save(
+    saved = written_scenario(service(case.conn), service(case.conn).save(
         draft["draft_ref"],
         {"name": "Deferred closed out"},
         moved["write_context"]["write_token"],
         "r6-deferred-trial-save",
-    )["data"]
+    ))
     assert saved["scope_complete"] is True and saved["unplanned_operations"] == []
-    reread = read_scenario(case.conn, saved["scenario_ref"])
-    assert reread["scope_complete"] is True and reread["unplanned_operations"] == []
+    assert saved["comparison"]["delivery_summary"]["batch_count"] == 2
+    closed_row, = saved["comparison"]["preparation_common"]["closed_out_operations"]
+    assert closed_row["operation_ref"] == waiting_ref
+    assert closed_row["operation_effort"]["counted_in_after"] is True
+    assert closed_row["operation_effort"]["frozen_reason"] is None
 
     trial_adopter = trial_adoption_service(case.conn)
     checked = trial_adopter.preview(saved["scenario_ref"])
@@ -284,6 +295,7 @@ def test_old_candidate_whole_batch_deferred_then_closed_out_clears_unplanned_and
                     "deferred_operation_count",
                     "deferred_setup_hours",
                     "deferred_processing_hours",
+                    "overdue_count",
                 ],
                 "range_start": "2026-09-09T08:00:00",
                 "range_end": "2026-09-11T00:00:00",
@@ -301,6 +313,9 @@ def test_old_candidate_whole_batch_deferred_then_closed_out_clears_unplanned_and
     assert projected["deferred_setup_hours"]["unknown_count"] == 0
     assert projected["deferred_processing_hours"]["value"] == 0
     assert projected["deferred_processing_hours"]["unknown_count"] == 0
+    # 结案的 B2 仍是这次试调的工作批次：采用历史的逾期指标覆盖它的结案实绩。
+    assert projected["overdue_count"]["closed_out_batch_refs"] == [case.ref("batch", "B2")]
+    assert projected["overdue_count"]["total_count"] == 2
 
 
 def test_trial_before_effort_preserves_archived_remaining_after_void_and_external_closeout_clears_gaps(trial_case):
@@ -418,14 +433,7 @@ def test_trial_before_effort_preserves_archived_remaining_after_void_and_externa
     case.command(
         "create",
         case.task(v2["version"], b3_ext),
-        case.values(
-            3,
-            actual_start="2026-09-09T08:00:00",
-            actual_end="2026-09-09T11:00:00",
-            effective_processing_hours=3.0,
-            actual_machine_ref=None,
-            actual_operator_ref=None,
-        ),
+        case.external_values(3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T11:00:00"),
     )
 
     # 4. 从旧候选创建试调：验证 B1 的 before.remaining_quantity==0 / after.remaining_quantity==3，
@@ -473,7 +481,7 @@ def test_trial_adoption_preview_reports_no_eligible_operations_when_all_batches_
     assert checked["validation"]["issues"] == [
         {
             "code": "no_eligible_operations",
-            "message": "试调方案里的批次均已整批完工结案，没有需要写入新正式计划的工序，正式计划没有改变。",
+            "message": "试调方案里的批次在建草稿时都已整批完工结案、撤出或删除，没有需要写入新正式计划的工序，正式计划没有改变。",
             "severity": "blocker",
         }
     ]
@@ -576,14 +584,14 @@ def _steel(case, op_id, *, available, row_key, arrivals=()):
             "available_quantity": available, "operation_ref": operation_ref(case, op_id), "arrivals": list(arrivals)}
 
 
-def _materials(case, code, *, removed_keys=(), rows=()):
+def _materials(case, code, *, rows):
     """经公开物料需求入口改一个批次的物料需求。"""
     batch_ref = case.ref("batch", code)
     with TransactionManager(case.conn).transaction():
         scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
                                mode="single_instance", target_ref=batch_ref)
         WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, batch_ref, normalize_material_changes({
-            "removed_keys": list(removed_keys), "rows": list(rows)}))
+            "removed_keys": [], "rows": list(rows)}))
 
 
 def _candidate(case, key, *batch_ids, **settings):
@@ -599,14 +607,45 @@ def _adopt_candidate(case, candidate_ref, key):
 
 
 def _save_and_adopt(case, draft, key):
-    saved = service(case.conn).save(draft["draft_ref"], {"name": key}, draft["write_context"]["write_token"],
-                                    key + "-save")["data"]
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": key}, draft["write_context"]["write_token"],
+                                    key + "-save"))
     adopter = trial_adoption_service(case.conn)
     checked = adopter.preview(saved["scenario_ref"])
     assert checked["validation"]["can_adopt"] is True, checked["validation"]
     adopted = adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"], key + "-adopt", INTENT)
     assert adopted["result"] == "committed", adopted
     return saved, adopted
+
+
+#: 待料工序记录在身份与所在批次、工序位置之外冻结的工作列：工序快照、数量口径、供应商与待料原因。
+_DEFERRED_WORK_COLUMNS = (
+    "op_type_name", "op_type_ref", "op_type_label", "source", "setup_hours", "unit_hours", "ext_days",
+    "quantity", "batch_quantity", "quantity_basis", "quantity_reason", "supplier_id", "supplier_ref", "supplier_label",
+    "reason",
+)
+
+
+@pytest.mark.parametrize("base_kind", ["candidate", "official"])
+def test_trial_adoption_records_the_work_of_each_deferred_operation(trial_case, base_kind):
+    """试调采用写新正式计划时，除排程行外也为每道待料工序冻结它的工作（工种与建稿时记下的工种标签、工时、目标量与
+    批次量、供应商、待料原因），数量按建稿时的口径（trial_creation），落进新正式版的待料工序记录。"""
+    case = trial_case
+    waiting = _defer_b2_for_material(case)
+    candidate_ref = _candidate(case, "deferred-work-run-" + base_kind, "B1", "B2", material_strategy="stage")
+    base = ({"candidate_ref": candidate_ref} if base_kind == "candidate"
+            else {"plan_ref": _adopt_candidate(case, candidate_ref, "deferred-work-v1")["plan_ref"]})
+    draft = create(case, {"base": base}, key="deferred-work-trial-" + base_kind)
+    _saved, adopted = _save_and_adopt(case, draft, "deferred-work-" + base_kind)
+    version = adopted["data"]["official_plan"]["version"]
+    assert _deferred_refs(case, version) == [operation_ref(case, waiting)]
+    stored = case.conn.execute(
+        "SELECT " + ", ".join(_DEFERRED_WORK_COLUMNS) + " FROM ScheduleDeferredOperations WHERE version=?", (version,)
+    ).fetchall()
+    assert [dict(zip(_DEFERRED_WORK_COLUMNS, row)) for row in stored] == [{
+        "op_type_name": "Turning", "op_type_ref": case.ref("op_type", "T1"), "op_type_label": "Turning",
+        "source": "internal", "setup_hours": 0.0, "unit_hours": 0.25, "ext_days": None,
+        "quantity": 3, "batch_quantity": 3, "quantity_basis": "trial_creation", "quantity_reason": None,
+        "supplier_id": None, "supplier_ref": None, "supplier_label": None, "reason": "material_not_ready"}]
 
 
 @pytest.mark.parametrize("base_kind", ["candidate", "official"])
@@ -617,11 +656,52 @@ def test_remark_change_on_deferred_batch_keeps_new_trial_adoptable(trial_case, b
     _defer_b2_for_material(case)
     candidate_ref = _candidate(case, "remark-deferred-run", "B1", "B2", material_strategy="stage")
     official = _adopt_candidate(case, candidate_ref, "remark-deferred-v1")
-    batch_command(case, "B2", "update", remark="供应商改了到货日")
+    batch_command(case, "B2", remark="供应商改了到货日")
     base = {"candidate_ref": candidate_ref} if base_kind == "candidate" else {"plan_ref": official["plan_ref"]}
     draft = create(case, {"base": base}, key="remark-deferred-trial-" + base_kind)
     assert {task["batch_id"] for task in draft["tasks"]} == {"B1"}
     _save_and_adopt(case, draft, "remark-deferred-" + base_kind)
+
+
+@pytest.mark.parametrize("added", ["before_draft", "after_save"])
+@pytest.mark.parametrize("base_kind", ["candidate", "official"])
+def test_waiting_operation_added_to_a_participating_batch_blocks_adoption_as_work_changed(trial_case, base_kind, added):
+    """B1 只有一道工序时按阶段齐套排产并采用成第 1 版正式计划，试调从这次候选或这版正式计划建稿。之后现场给参与本次试调
+    的 B1 新增第 2 道，并挂上可用量为 0 的钢材需求：按阶段齐套它恰好待料，既不是方案里的行，也不是来源记下的待料成员。
+    不论它是在建稿前还是保存方案后加的，采用预检只报方案原工作变了（scenario_work_changed），不把它当来源的待料工序写进
+    新正式计划；保存后才加时，用保存后签发的写票确认采用也按同一原因 409 拒绝。正式计划停在第 1 版。"""
+    case = trial_case
+    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
+    case.conn.commit()
+    candidate_ref = _candidate(case, "added-waiting-run-" + base_kind, "B1", material_strategy="stage")
+    official = _adopt_candidate(case, candidate_ref, "added-waiting-v1-" + base_kind)
+
+    def add_waiting():
+        waiting = case.operation(seq=2)
+        case.conn.commit()
+        _materials(case, "B1", rows=[_steel(case, waiting, available=0, row_key=None)])
+
+    if added == "before_draft":
+        add_waiting()
+    base = {"candidate_ref": candidate_ref} if base_kind == "candidate" else {"plan_ref": official["plan_ref"]}
+    key = "added-waiting-" + base_kind + "-" + added
+    draft = create(case, {"base": base}, key=key + "-trial")
+    assert [task["batch_id"] for task in draft["tasks"]] == ["B1"]
+    saved = service(case.conn).save(draft["draft_ref"], {"name": key}, draft["write_context"]["write_token"],
+                                    key + "-save")["data"]
+    adopter = trial_adoption_service(case.conn)
+    if added == "after_save":
+        before = adopter.preview(saved["scenario_ref"])
+        assert before["validation"]["can_adopt"] is True, before["validation"]
+        add_waiting()
+    checked = adopter.preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"] is False
+    assert [item["code"] for item in checked["validation"]["issues"]] == ["scenario_work_changed"]
+    if added == "after_save":
+        with pytest.raises(WorkbenchCommandRejected) as blocked:
+            adopter.adopt(saved["scenario_ref"], before["write_context"]["write_token"], key + "-adopt", INTENT)
+        assert (blocked.value.code, blocked.value.status) == ("scenario_work_changed", 409)
+    assert case.conn.execute("SELECT MAX(version) FROM ScheduleHistory").fetchone()[0] == official["version"]
 
 
 def test_due_date_change_on_deferred_batch_reaches_official_trial_and_its_history(trial_case):
@@ -631,10 +711,10 @@ def test_due_date_change_on_deferred_batch_reaches_official_trial_and_its_histor
     waiting = _defer_b2_for_material(case, due_date="2026-09-19")
     official = _adopt_candidate(case, _candidate(case, "due-date-deferred-run", "B1", "B2", material_strategy="stage"),
                                 "due-date-deferred-v1")
-    batch_command(case, "B2", "update", due_date="2026-09-21")
+    batch_command(case, "B2", due_date="2026-09-21")
     draft = create(case, {"base": {"plan_ref": official["plan_ref"]}}, key="due-date-deferred-trial")
-    deliveries = {row["batch_id"]: row for row in draft["comparison"]["batches"]}
-    assert deliveries["B2"]["due_date"] == "2026-09-21" and deliveries["B2"]["completion_state"] == "deferred"
+    deliveries = {row["batch_id"]: row for row in draft["impacts"]}
+    assert deliveries["B2"]["due_date"] == "2026-09-21" and deliveries["B2"]["after"]["completion_state"] == "deferred"
     saved, adopted = _save_and_adopt(case, draft, "due-date-deferred")
 
     scenario = load_verified_scenario(case.conn, saved["scenario_ref"])
@@ -686,11 +766,6 @@ def test_due_date_change_on_deferred_batch_reaches_official_trial_and_its_histor
 _DEFERRED_IN_BASE = "这道工序在基础方案中因待料暂缓安排。"
 
 
-def _deferred_ids(case, version):
-    return json.loads(case.conn.execute("SELECT deferred_operation_ids_json FROM ScheduleHistory WHERE version=?",
-                                        (version,)).fetchone()[0])
-
-
 def _arrives(day):
     return [{"arrival_date": day, "quantity": 3}]
 
@@ -705,17 +780,17 @@ def _readiness_day_trial(case, key, *, b1_wait, b2):
         case.conn.commit()
     batches = ("B1",) if b2 is None else ("B1", "B2")
     official = _adopt_candidate(case, _candidate(case, key + "-run", *batches, material_strategy="stage"), key + "-v1")
-    assert _deferred_ids(case, official["version"]) == ([] if b2 is None else [waiting])
+    assert _deferred_refs(case, official["version"]) == ([] if b2 is None else [operation_ref(case, waiting)])
     if b1_wait == "material":
         _materials(case, "B1", rows=[_steel(case, case.op_id, available=0, row_key=None,
                                             arrivals=_arrives("2026-09-30"))])
     elif b1_wait == "ready_date":
-        batch_command(case, "B1", "update", ready_date="2026-09-30")
+        batch_command(case, "B1", ready_date="2026-09-30")
     if b2 is not None:
         _materials(case, "B2", rows=[_steel(case, waiting, available=0, arrivals=_arrives(b2["arrival"]),
                                             row_key=material_row_key(case.ref("batch", "B2"), 1))])
         if "ready_date" in b2:
-            batch_command(case, "B2", "update", ready_date=b2["ready_date"])
+            batch_command(case, "B2", ready_date=b2["ready_date"])
     draft = create(case, {"base": {"plan_ref": official["plan_ref"]}}, key=key + "-trial")
     assert [(task["batch_id"], task["end"]) for task in draft["tasks"]] == [("B1", "2026-09-09T11:00:00")]
     if b1_wait == "material":
@@ -723,7 +798,7 @@ def _readiness_day_trial(case, key, *, b1_wait, b2):
         assert {"code": "material_after_window", "message": "本序物料 2026-09-30 到齐，晚于本序最晚排到的日期 2026-09-09。",
                 "severity": "blocker", "task_ref": draft["tasks"][0]["task_ref"]} in draft["validation"]["issues"]
     if b1_wait is not None:
-        draft = change(case, draft, start="2026-09-30T08:00:00", machine="M1", operator="O1", key=key + "-move")["data"]
+        draft = changed(case, draft, start="2026-09-30T08:00:00", machine="M1", operator="O1", key=key + "-move")
     assert draft["validation"]["issues"] == [], draft["validation"]
     return draft, waiting
 
@@ -744,7 +819,7 @@ def test_stage_trial_row_moved_past_the_source_end_keeps_later_batches_deferred(
     draft, waiting = _readiness_day_trial(case, "readiness-day", b1_wait=b1_wait, b2=b2)
     _saved, adopted = _save_and_adopt(case, draft, "readiness-day")
     plan = adopted["data"]["official_plan"]
-    assert _deferred_ids(case, plan["version"]) == ([] if b2 is None else [waiting])
+    assert _deferred_refs(case, plan["version"]) == ([] if b2 is None else [operation_ref(case, waiting)])
     policy, plan_end = case.conn.execute("SELECT material_policy_json,plan_end_time FROM ScheduleHistory WHERE version=?",
                                          (plan["version"],)).fetchone()
     assert (json.loads(policy)["end_date"], plan_end) == ("2026-09-25", "2026-09-30T11:00:00")
@@ -770,7 +845,9 @@ def test_stage_trial_cannot_leave_work_ready_inside_the_source_window_unarranged
     if "ready_date" in b2:
         # 普通排产检查按来源同一组设置判 B2：齐套日 09-28 晚于这次排产止日 09-25，提示写出比较的这两个日期。
         tasks = PreflightService(case.conn).evaluate_input(
-            case.settings("B1", "B2", material_strategy="stage"), material_day=date.today().isoformat()
+            case.settings("B1", "B2", material_strategy="stage"),
+            material_day=date.today().isoformat(),
+            evaluated_at=datetime(2026, 9, 10, 12),
         ).data["tasks"]
         assert [row["issues"] for row in tasks if row["batch_id"] == "B2"] == [[{
             "code": "ready_after_window",
@@ -797,18 +874,18 @@ def test_stage_trial_keeps_a_late_common_operation_of_a_split_batch_deferred(tri
     _materials(case, "B2", rows=[_steel(case, common, available=0, row_key=None)])
     official = _adopt_candidate(case, _candidate(case, "piece-readiness-run", "B1", "B2", material_strategy="stage"),
                                 "piece-readiness-v1")
-    assert _deferred_ids(case, official["version"]) == [common]
+    assert _deferred_refs(case, official["version"]) == [operation_ref(case, common)]
     _materials(case, "B2", rows=[_steel(case, common, available=0, arrivals=_arrives("2026-09-28"),
                                         row_key=material_row_key(case.ref("batch", "B2"), 1))])
     _materials(case, "B1", rows=[_steel(case, case.op_id, available=0, row_key=None, arrivals=_arrives("2026-09-30"))])
     draft = create(case, {"base": {"plan_ref": official["plan_ref"]}}, key="piece-readiness-trial")
     b1 = next(index for index, task in enumerate(draft["tasks"]) if task["batch_id"] == "B1")
-    moved = change(case, draft, task=b1, start="2026-09-30T08:00:00", machine="M1", operator="O1",
-                   key="piece-readiness-move")["data"]
+    moved = changed(case, draft, task=b1, start="2026-09-30T08:00:00", machine="M1", operator="O1",
+                    key="piece-readiness-move")
     assert moved["validation"]["issues"] == [], moved["validation"]
     _saved, adopted = _save_and_adopt(case, moved, "piece-readiness")
     plan = adopted["data"]["official_plan"]
-    assert _deferred_ids(case, plan["version"]) == [common]
+    assert _deferred_refs(case, plan["version"]) == [operation_ref(case, common)]
     again = create(case, {"base": {"plan_ref": plan["plan_ref"]}}, key="piece-readiness-again")
     assert [(row["operation_ref"], row["reason"]["message"]) for row in again["unplanned_operations"]] == [
         (operation_ref(case, common), _DEFERRED_IN_BASE)]
@@ -834,14 +911,15 @@ def test_official_trial_reads_no_source_archive_for_deferral_inside_an_arranged_
 
 
 def test_deleted_deferred_batch_is_archived_from_the_bound_closure(trial_case, monkeypatch):
-    """整批待料的 B2 先移除物料需求、再经公开批次服务删除，之后从这版正式计划建稿：B2 仍按来源存档的原样列为未安排并报
-    已删除或被替换，建稿的归档直接取已绑定的闭包，不在写锁里另读批次切片。"""
+    """整批待料的 B2 在这版正式计划里：先从计划撤出，再经公开批量删除删掉（物料需求随批次一起清掉），之后从这版正式计划
+    建稿：B2 仍按来源存档的原样列为未安排并报已删除或被替换，只作只读背景、不参与本次试调，不阻断草稿核对，B1 照常保存
+    并正式采用，新正式版不复活 B2 的待料；建稿的归档直接取已绑定的闭包，不在写锁里另读批次切片。"""
     case = trial_case
     waiting = _defer_b2_for_material(case)
     official = _adopt_candidate(case, _candidate(case, "deleted-deferred-run", "B1", "B2", material_strategy="stage"),
                                 "deleted-deferred-v1")
-    _materials(case, "B2", removed_keys=[material_row_key(case.ref("batch", "B2"), 1)])
-    batch_command(case, "B2", "delete")
+    withdraw_batch(case.conn, "B2")
+    delete_batch(case.conn, "B2")
 
     def forbid(*_args, **_kwargs):
         raise AssertionError("已绑定闭包内的批次不再另读批次切片")
@@ -852,7 +930,12 @@ def test_deleted_deferred_batch_is_archived_from_the_bound_closure(trial_case, m
     assert pending["operation_ref"] == operation_ref(case, waiting)
     assert pending["reason"] == {"code": "operation_identity_changed",
                                  "message": "这道工序在基础方案中没有安排，之后已删除或被替换。"}
-    assert draft["validation"]["constraints_status"] == "blocked"
+    assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
+    _saved, adopted = _save_and_adopt(case, draft, "deleted-deferred")
+    plan = adopted["data"]["official_plan"]
+    assert _deferred_refs(case, plan["version"]) == []
+    assert {row[0] for row in case.conn.execute("SELECT batch_id FROM ScheduleVersionBatches WHERE version=?",
+                                                (plan["version"],))} == {"B1"}
 
 
 @pytest.mark.parametrize("base_kind", ["candidate", "official"])
@@ -878,11 +961,14 @@ def test_deferred_member_reported_in_a_later_plan_blocks_an_old_base_trial(trial
     assert {task["batch_id"] for task in draft["tasks"]} == {"B1"}
     assert draft["validation"]["constraints_status"] == "blocked"
     protected = [item for item in draft["validation"]["issues"] if item["code"] == "execution_protected"]
-    assert protected == [{"code": "execution_protected", "message": "这道工序已经开工、报工或完工，不能用试调改安排。",
-                          "severity": "blocker", "batch_id": "B2"}]
+    expected_msg = "B2 第1道（Turning）：这道工序已经开工、报工或完工，不能用试调改安排。"
+    assert protected == [{
+        "code": "execution_protected", "message": expected_msg, "severity": "blocker",
+        "batch_id": "B2", "operation_ref": operation_ref(case, waiting),
+    }]
     pending, = draft["unplanned_operations"]
     assert pending["operation_ref"] == operation_ref(case, waiting)
-    assert pending["reason"] == {"code": "execution_protected", "message": "这道工序已经开工、报工或完工，不能用试调改安排。"}
+    assert pending["reason"] == {"code": "execution_protected", "message": expected_msg}
 
 
 def _official_deferring_b2(case, key):
@@ -890,9 +976,7 @@ def _official_deferring_b2(case, key):
     waiting = _defer_b2_for_material(case)
     official = _adopt_candidate(case, _candidate(case, key + "-run", "B1", "B2", material_strategy="stage"),
                                 key + "-adopt")
-    deferred = case.conn.execute("SELECT deferred_operation_ids_json FROM ScheduleHistory WHERE version=?",
-                                 (official["version"],)).fetchone()[0]
-    assert json.loads(deferred) == [waiting]
+    assert _deferred_refs(case, official["version"]) == [operation_ref(case, waiting)]
     return waiting
 
 
@@ -909,10 +993,13 @@ def _run_against_official(case, key, *batch_ids):
 
 
 def test_official_deferral_outside_this_run_source_stays_out_of_its_comparison(trial_case):
-    """正式计划把 B2 整批待料，这次只勾 B1 重排：本次来源里没有 B2 的工序，受理只记下在场工序的正式待料。排产照常完成，
+    """正式计划把 B2 整批待料，将 B2 撤出当前在用底盘后只勾 B1 重排：本次来源里没有 B2 的工序，受理只记下在场工序的正式待料。排产照常完成，
     按正式计划对比的工序明细只有 B1，两侧都已安排。"""
+    from tests.workbench.batch_support import withdraw_batch
+
     case = trial_case
     _official_deferring_b2(case, "outside-source-deferral")
+    withdraw_batch(case.conn, "B2")
     rows = _run_against_official(case, "outside-source-deferral-b1-run", "B1")
     assert [(ref, row["before_state"]["status"], row["after_state"]["status"]) for ref, row in rows.items()] == [
         (operation_ref(case, case.op_id), "arranged", "arranged")]
@@ -932,3 +1019,325 @@ def test_official_deferral_arranged_after_material_arrives_compares_deferred_to_
         "code": "material_deferred", "message": "排产时因缺料保留为待料未排。"}}
     assert b2["after_state"] == {"status": "arranged", "reason": None}
     assert b2["change_kinds"] == ["added", "status_changed"]
+
+
+def _closed_out_changeover(common, waiting_ref, next_row_ref, *, overlap):
+    """当前侧唯一的一次工种切换：前一段是没有试调行的 B2 结案实绩（没有安排编号），后一段是 B1 的安排。"""
+    after = common["after"]
+    [event] = after["events"]
+    assert (event["previous_operation_ref"], event["previous_row_ref"], event["previous_segment_index"]) == (waiting_ref, None, 0)
+    assert (event["previous_type"], event["next_type"], event["machine_label"]) == ("Milling", "Turning", "Lathe 1")
+    assert (event["previous_start"], event["previous_end"]) == ("2026-09-09T08:00:00", "2026-09-09T09:00:00")
+    assert event["next_row_ref"] == next_row_ref and event["overlap"] is overlap
+    # 原安排侧只有候选排进的 B1，没有切换。
+    assert common["before"]["events"] == []
+    return after
+
+
+def test_closed_out_member_without_trial_row_occupies_the_current_side(trial_case):
+    """M2：旧候选里待料、建稿前已报齐结案的 B2 没有试调行，它在 M1/O1 的真实完工（09-09 08:00—09:00，铣削）仍是当前侧的
+    实际占用：草稿容量的重叠工时与同时安排数、草稿/保存/重读方案的工种切换（前一段没有安排编号），以及采用后公开历史的
+    设备忙时与工种切换都算上它。"""
+    case = trial_case
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T2')")
+    case.conn.commit()
+    old_cand, waiting = _old_candidate_closed_out_since(case, "m2-closed", op_type_id="T2", op_type_name="Milling")
+    waiting_ref = operation_ref(case, waiting)
+
+    # 1. 建稿：B1 原安排 09-09 08:00—11:00 在 M1/O1，与 B2 的真实完工重叠一小时，同时安排两道。
+    draft = create(case, {"base": {"candidate_ref": old_cand}}, key="m2-closed-trial-create")
+    [task] = draft["tasks"]
+    assert (task["batch_id"], task["start"], task["end"]) == ("B1", "2026-09-09T08:00:00", "2026-09-09T11:00:00")
+    assert [item["code"] for item in draft["validation"]["issues"]] == ["execution_resource_overlap"]
+    resources = {(row["resource_type"], row["resource_ref"]): row for row in draft["capacity"]["resources"]}
+    for kind, key in (("machine", "M1"), ("operator", "O1")):
+        resource = resources[(kind, case.ref(kind, key))]
+        assert resource["overlap_hours"] == 1.0 and resource["arranged_hours"] == 4.0
+        assert resource["segments"] == [
+            {"start": "2026-09-09T08:00:00", "end": "2026-09-09T09:00:00", "concurrent_operations": 2},
+            {"start": "2026-09-09T09:00:00", "end": "2026-09-09T11:00:00", "concurrent_operations": 1},
+        ]
+    after = _closed_out_changeover(draft["comparison"]["changeover_common"], waiting_ref, task["row_ref"], overlap=True)
+    assert after["conflict_count"] == 1 and draft["comparison"]["changeovers"] is None
+    [conflict] = [item for item in after["issues"] if item["code"] == "arrangement_conflict"]
+    assert (conflict["machine_ref"], conflict["machine_label"]) == (case.ref("machine", "M1"), "Lathe 1")
+    assert (conflict["previous_operation_ref"], conflict["previous_row_ref"]) == (waiting_ref, None)
+    assert (conflict["next_operation_ref"], conflict["next_row_ref"]) == (task["operation_ref"], task["row_ref"])
+    assert (conflict["previous_start"], conflict["previous_end"], conflict["next_start"], conflict["next_end"]) == (
+        "2026-09-09T08:00:00", "2026-09-09T09:00:00", "2026-09-09T08:00:00", "2026-09-09T11:00:00")
+    # 试调工种切换 CSV 的当前侧汇总行把这次重叠的设备、两端工序与所属安排（背景实绩没有安排）及起止写进缺项说明。
+    expected = (f"（设备 Lathe 1，设备编号 {case.ref('machine', 'M1')}：前序工序 {waiting_ref}（背景实绩，无安排） 2026-09-09 "
+                f"08:00:00 至 2026-09-09 09:00:00；后序工序 {task['operation_ref']}（安排 {task['row_ref']}） 2026-09-09 08:00:00 至 2026-09-09 11:00:00）")
+    run_current_js(r"""
+const text = h.module('TrialExport.js').default.changeovers(sourceData.data).text; assert(text.includes(sourceData.expected), text);
+""", {"data": draft, "expected": expected})
+
+    # 2. 把 B1 挪到 09-10 10:00 后不再重叠：切换照样从 B2 的实绩算起，完整容量窗口也继续覆盖前一日 B2 的 1h 实绩。
+    moved = changed(case, draft, start="2026-09-10T10:00:00", machine="M1", operator="O1", key="m2-closed-trial-move")
+    assert moved["validation"]["issues"] == [], moved["validation"]
+    _closed_out_changeover(moved["comparison"]["changeover_common"], waiting_ref, moved["tasks"][0]["row_ref"], overlap=False)
+    assert moved["comparison"]["changeovers"] == 1 and moved["comparison"]["changeover_reason"] is None
+
+    # 3. 保存后重读的方案按方案自己的行编号给出同一次切换，且改稿后草稿与方案两处完整容量窗与 time_scope 同源（均含 B2 1h + B1 3h = 4h）。
+    saved = written_scenario(service(case.conn), service(case.conn).save(
+        draft["draft_ref"], {"name": "Closed out actuals"}, moved["write_context"]["write_token"], "m2-closed-trial-save"
+    ))
+    for view in (moved, saved):
+        assert (view["capacity"]["start"], view["capacity"]["end"]) == ("2026-09-09T08:00:00", "2026-09-10T13:00:00")
+        assert (view["time_scope"]["start"], view["time_scope"]["end"]) == ("2026-09-09T08:00:00", "2026-09-10T13:00:00")
+        view_res = {(row["resource_type"], row["resource_ref"]): row for row in view["capacity"]["resources"]}
+        for kind, key in (("machine", "M1"), ("operator", "O1")):
+            assert view_res[(kind, case.ref(kind, key))]["arranged_hours"] == 4.0
+            assert view_res[(kind, case.ref(kind, key))]["occupied_hours"] == 4.0
+    _closed_out_changeover(saved["comparison"]["changeover_common"], waiting_ref, saved["tasks"][0]["row_ref"],
+                           overlap=False)
+    assert saved["comparison"]["changeovers"] == 1
+
+    # 4. 正式采用后，公开历史的设备忙时含 B2 的一小时实绩（B1 三小时），工种切换一次。
+    trial_adopter = trial_adoption_service(case.conn)
+    checked = trial_adopter.preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"] is True, checked
+    adopted = trial_adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"], "m2-closed-trial-adopt", INTENT)
+    assert adopted["result"] == "committed", adopted
+    entry_ref = "adoption:" + adopted["receipt_ref"]
+    with TransactionManager(case.conn).transaction():
+        _, _, anchors = read_history_snapshot_context(
+            case.conn, admit_history_query({"timeline": "official"}, strict_json=True)[0], [entry_ref]
+        )
+        hist_query, common_window = admit_history_query(
+            {"metric_keys": ["machine_summed_load_hours", "machine_occupied_hours", "operator_summed_load_hours",
+                             "type_changeover_count"],
+             "range_start": "2026-09-09T08:00:00", "range_end": "2026-09-11T00:00:00"},
+            strict_json=True,
+        )
+        projected = project_history_metrics(
+            HistoryReader(case.conn, common_window=common_window), anchors[entry_ref], hist_query
+        )["metrics"]
+    for key in ("machine_summed_load_hours", "machine_occupied_hours", "operator_summed_load_hours"):
+        assert (projected[key]["value"], projected[key]["state"]) == (4.0, "complete"), (key, projected[key])
+    assert (projected["type_changeover_count"]["value"], projected["type_changeover_count"]["state"]) == (1, "complete")
+    # 这次切换的前一段是 B2 的结案实绩，出处是草稿准入的执行快照。
+    assert projected["type_changeover_count"]["source"]["path"] == "head.admission.execution"
+
+
+def _split_b2(case):
+    """B2 两件分件，都在 M2/O2：共同第 10 道、两件各一道第 20 道、共同第 30 道。返回按（件号, 工序号）的工序编号。"""
+    case.batch("B2", quantity=2)
+    ops = {(None, 10): case.operation("B2", seq=10, machine_id="M2", operator_id="O2")}
+    for piece in ("item-A", "item-B"):
+        ops[piece, 20] = case.operation("B2", seq=20, piece_id=piece, op_code="B2-" + piece, machine_id="M2",
+                                        operator_id="O2")
+    ops[None, 30] = case.operation("B2", seq=30, machine_id="M2", operator_id="O2")
+    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
+    case.conn.commit()
+    return ops
+
+
+def _scheduled(case, candidate_ref):
+    return {task["op_id"] for task in CandidateStore(case.conn).tasks(candidate_ref)}
+
+
+def test_closed_out_batch_beside_a_split_batch_leaves_the_trial_piece_scope_to_participating_rows(trial_case):
+    """旧候选按阶段齐套排了 B1 第 1 道与分件批次 B2 的全部工序，B1 第 2 道缺钢材待料未排；之后 B1 到料排进 v1、两道都在
+    M1/O1 报齐完工，随 v2（09-10 起只排 B2）整批结案退出。从旧候选建稿：分件完整性只核参与本次试调的 B2，整批结案 B1 的
+    实绩行与它原待料、现已完工的第 2 道都不算分件缺漏；草稿、保存与正式采用全程通过，新正式计划只写 B2 的四道工序。"""
+    case = trial_case
+    second = case.operation(seq=2)
+    b2_ops = _split_b2(case)
+    _materials(case, "B1", rows=[_steel(case, second, available=0, row_key=None)])
+    old = _candidate(case, "split-closed-old-run", "B1", "B2", start_date="2026-09-09", material_strategy="stage")
+    assert _scheduled(case, old) == {case.op_id, *b2_ops.values()}
+
+    _materials(case, "B1", rows=[_steel(case, second, available=3,
+                                        row_key=material_row_key(case.ref("batch", "B1"), 1))])
+    v1 = _adopt_candidate(case, _candidate(case, "split-closed-v1-run", "B1", "B2", start_date="2026-09-09"),
+                          "split-closed-v1-adopt")["version"]
+    for op_id, start, end, hours in ((case.op_id, "2026-09-09T08:00:00", "2026-09-09T11:00:00", 3),
+                                     (second, "2026-09-09T11:00:00", "2026-09-09T11:45:00", 0.75)):
+        reported = case.command("create", case.task(v1, op_id), case.values(
+            3, actual_start=start, actual_end=end, effective_processing_hours=hours,
+            actual_machine_ref=case.ref("machine", "M1"), actual_operator_ref=case.ref("operator", "O1")))
+        assert reported["result"] == "committed", reported
+    _adopt_candidate(case, _candidate(case, "split-closed-v2-run", "B2", start_date="2026-09-10"), "split-closed-v2-adopt")
+
+    draft = create(case, {"base": {"candidate_ref": old}}, key="split-closed-trial")
+    assert draft["validation"]["issues"] == [], draft["validation"]
+    b1 = next(task for task in draft["tasks"] if task["operation_ref"] == operation_ref(case, case.op_id))
+    assert b1["execution_anchor"]["basis"] == "completed_actuals"
+    saved, adopted = _save_and_adopt(case, draft, "split-closed-trial")
+    assert saved["validation"]["issues"] == [], saved["validation"]
+    assert read_scenario(case.conn, saved["scenario_ref"])["validation"]["issues"] == []
+    version = adopted["data"]["official_plan"]["version"]
+    assert {row[0] for row in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (version,))} == set(
+        b2_ops.values())
+
+
+def test_split_batch_arranged_only_up_to_its_common_work_still_checks_its_split_stages(trial_case):
+    """分件批次 B2 在共同第 10、15 道之后分两件做第 20 道，再汇合到共同第 30 道；钢材在第 15 道使用、缺料。旧候选按阶段
+    齐套只排了共同第 10 道，第 15 道起整段待料。之后钢材到齐：B2 的试调行虽然只有共同工序，分件完整性仍按 B2 的全部
+    工序核对，现已齐料的分件阶段不再算待料，草稿与保存都报分件范围缺漏。"""
+    case = trial_case
+    b2_ops = _split_b2(case)
+    cut = case.operation("B2", seq=15, machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    _materials(case, "B2", rows=[_steel(case, cut, available=0, row_key=None)])
+    old = _candidate(case, "split-common-old-run", "B2", start_date="2026-09-09", material_strategy="stage")
+    assert _scheduled(case, old) == {b2_ops[None, 10]}
+
+    _materials(case, "B2", rows=[_steel(case, cut, available=3, row_key=material_row_key(case.ref("batch", "B2"), 1))])
+    draft = create(case, {"base": {"candidate_ref": old}}, key="split-common-trial")
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": "Split common only"},
+                                    draft["write_context"]["write_token"], "split-common-save"))
+    for data in (draft, saved):
+        assert "piece_scope_incomplete" in {item["code"] for item in data["validation"]["issues"]}, data["validation"]
+
+
+def test_split_batch_scope_gap_blocks_only_its_own_batch_delivery(trial_case):
+    """旧候选按阶段齐套选了健康普通批次 B1 与分件批次 B2：B1 第 1 道照常排在 09-09，B2 第 15 道缺钢材，只排了共同第
+    10 道。之后钢材到齐：B2 的分件范围缺漏只记在 B2 名下，方案不能采用；B1 在草稿、保存返回与重开方案里都照常按原完工
+    时刻按期交付，当前侧仍有一个已知交期的批次。"""
+    case = trial_case
+    b2_ops = _split_b2(case)
+    cut = case.operation("B2", seq=15, machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    _materials(case, "B2", rows=[_steel(case, cut, available=0, row_key=None)])
+    old = _candidate(case, "split-sibling-old-run", "B1", "B2", start_date="2026-09-09", material_strategy="stage")
+    assert _scheduled(case, old) == {case.op_id, b2_ops[None, 10]}
+
+    _materials(case, "B2", rows=[_steel(case, cut, available=3, row_key=material_row_key(case.ref("batch", "B2"), 1))])
+    draft = create(case, {"base": {"candidate_ref": old}}, key="split-sibling-trial")
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": "Split sibling"},
+                                    draft["write_context"]["write_token"], "split-sibling-save"))
+    for data in (draft, saved):
+        assert data["validation"]["constraints_status"] == "blocked"
+        assert [item["batch_id"] for item in data["validation"]["issues"]
+                if item["code"] == "piece_scope_incomplete"] == ["B2"], data["validation"]
+        deliveries = {row["batch_id"]: row for row in data["impacts"]}
+        b1 = deliveries["B1"]
+        assert b1["after"]["risk"] == "on_time", b1
+        assert b1["new_finish_at"] == b1["after"]["planned_finish"] == b1["old_finish_at"] == "2026-09-09T11:00:00", b1
+        assert "trial_constraints_blocked" not in b1["after"]["issues"]
+        assert "trial_constraints_blocked" in deliveries["B2"]["after"]["issues"]
+        assert data["comparison"]["delivery_summary"]["known_due_count"] == 1, data["comparison"]["delivery_summary"]
+    # 候选归档的 B2 仍是未齐套，到料后现场改成齐套：采用预检在这条构造下先按方案原工作变了拦下。
+    checked = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"] is False, checked["validation"]
+
+
+def _split_b3_waiting(case):
+    """B3 两件分件，都在 M3/O3：共同第 10 道（缺钢材）、两件各一道第 20 道、共同第 30 道。按阶段齐套第 10 道待料，其后全段
+    因前道没排一起待料，整批没有排程行。返回第 10 道的工序编号。"""
+    case.batch("B3", quantity=2)
+    first = case.operation("B3", seq=10, machine_id="M3", operator_id="O3")
+    for piece in ("item-A", "item-B"):
+        case.operation("B3", seq=20, piece_id=piece, op_code="B3-" + piece, machine_id="M3", operator_id="O3")
+    case.operation("B3", seq=30, machine_id="M3", operator_id="O3")
+    case.conn.commit()
+    _materials(case, "B3", rows=[_steel(case, first, available=0, row_key=None)])
+    return first
+
+
+def test_split_batch_quantity_changes_before_the_draft_are_reported_batch_by_batch(trial_case):
+    """旧候选按阶段齐套选了普通批次 B1、全部排上的分件批次 B2 与整批待料、没有试调行的分件批次 B3。建稿前 B2、B3 都把
+    数量从 2 改成 3，分件号个数和批次数量对不上：草稿、保存返回与重开的方案逐批各报一条分件范围缺漏（B2、B3），一个
+    批次的问题不遮住另一个；普通批次 B1 不受连坐，照常按期交付。"""
+    case = trial_case
+    b2_ops = _split_b2(case)
+    _split_b3_waiting(case)
+    old = _candidate(case, "split-qty-old-run", "B1", "B2", "B3", start_date="2026-09-09", material_strategy="stage")
+    assert _scheduled(case, old) == {case.op_id, *b2_ops.values()}
+    for code in ("B2", "B3"):
+        batch_command(case, code, quantity=3)
+    draft = create(case, {"base": {"candidate_ref": old}}, key="split-qty-trial-create")
+    saved = written_scenario(service(case.conn), service(case.conn).save(draft["draft_ref"], {"name": "Split quantity"},
+                                    draft["write_context"]["write_token"], "split-qty-save-scenario"))
+    for data in (draft, saved):
+        assert [item["batch_id"] for item in data["validation"]["issues"]
+                if item["code"] == "piece_scope_incomplete"] == ["B2", "B3"], data["validation"]
+        b1 = next(row for row in data["impacts"] if row["batch_id"] == "B1")
+        assert b1["after"]["risk"] == "on_time", b1
+        assert "trial_constraints_blocked" not in b1["after"]["issues"], b1["after"]
+
+
+def test_plain_batches_selected_with_a_healthy_split_batch_save_and_adopt(trial_case):
+    """第 1 版正式计划按阶段齐套排了普通批次 B1、健康的分件批次 B2 与普通批次 B4：B4 第 1、2 道照常排上，第 3 道缺钢材
+    待料；之后登记它 09-28 到料（晚于来源止日 09-25，仍是待料）。分件核对只看分件批次 B2，普通批次不因与它混选而报分件
+    范围缺漏；草稿与保存都没有问题，正式采用照常通过（所选范围的分件前后关系含混选普通批次的前后序，B4 第 2 道仍接在
+    第 1 道之后），新正式计划只把 B4 第 3 道记为待料。"""
+    case = trial_case
+    b2_ops = _split_b2(case)
+    case.batch("B4")
+    arranged = [case.operation("B4", seq=seq, machine_id="M3", operator_id="O3") for seq in (1, 2)]
+    waiting = case.operation("B4", seq=3, machine_id="M3", operator_id="O3")
+    case.conn.commit()
+    _materials(case, "B4", rows=[_steel(case, waiting, available=0, row_key=None)])
+    v1 = _candidate(case, "split-plain-v1-run", "B1", "B2", "B4", start_date="2026-09-09", material_strategy="stage")
+    assert _scheduled(case, v1) == {case.op_id, *arranged, *b2_ops.values()}
+    official = _adopt_candidate(case, v1, "split-plain-v1-adopt")
+    assert _deferred_refs(case, official["version"]) == [operation_ref(case, waiting)]
+    _materials(case, "B4", rows=[_steel(case, waiting, available=0, arrivals=_arrives("2026-09-28"),
+                                        row_key=material_row_key(case.ref("batch", "B4"), 1))])
+    draft = create(case, {"base": {"plan_ref": official["plan_ref"]}}, key="split-plain-trial-create")
+    assert draft["validation"]["issues"] == [], draft["validation"]
+    saved, adopted = _save_and_adopt(case, draft, "split-plain-trial")
+    assert saved["validation"]["issues"] == [], saved["validation"]
+    assert _deferred_refs(case, adopted["data"]["official_plan"]["version"]) == [operation_ref(case, waiting)]
+
+
+@pytest.mark.parametrize("mode", ["save_then_adopt", "save_and_adopt"])
+def test_r3_02_withdrawn_split_batch_excluded_from_base_issues_and_allows_adoption(trial_case, mode):
+    """R3-02：正式计划中 B1 已排，B3（2 件、分件且全部待料）撤出后现场数量改为 3；从原正式计划建试调草稿：
+    B3 在影响账单中为 reference_only 且 after=None；草稿 validation 为 valid（issues=[]，不含 B3 的
+    piece_scope_incomplete），普通保存后正式采用与一步保存并采用均成功落盘。"""
+    from core.services.workbench.trial.adoption import WorkbenchTrialSaveAndAdoptService
+    from tests.workbench.trial_support import NOW
+    from web.routes.workbench.write_context import admit_write_context, issue_write_context
+
+    case = trial_case
+    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
+    case.conn.commit()
+    _split_b3_waiting(case)
+    cand = _candidate(case, "r3-02-run-0001-" + mode, "B1", "B3", start_date="2026-09-09", material_strategy="stage")
+    official = _adopt_candidate(case, cand, "r3-02-v1-00001-" + mode)
+    withdraw_batch(case.conn, "B3")
+    batch_command(case, "B3", quantity=3)
+
+    draft = create(case, {"base": {"plan_ref": official["plan_ref"]}}, key="r3-02-trial-create-" + mode)
+    impacts = {row["batch_id"]: row for row in draft["impacts"]}
+    assert impacts["B3"]["membership_state"] == "reference_only"
+    assert impacts["B3"]["after"] is None
+    assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
+    assert draft["validation"]["issues"] == [], draft["validation"]
+
+    if mode == "save_then_adopt":
+        saved = service(case.conn).save(
+            draft["draft_ref"], {"name": "R3-02 ordinary save"}, draft["write_context"]["write_token"], "r3-02-save-00001"
+        )["data"]
+        adopter = trial_adoption_service(case.conn)
+        checked = adopter.preview(saved["scenario_ref"])
+        assert checked["validation"]["can_adopt"] is True, checked["validation"]
+        adopted = adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"], "r3-02-adopt-0001", INTENT)
+    else:
+        sa = WorkbenchTrialSaveAndAdoptService(
+            case.conn,
+            integration_enabled=True,
+            context_factory=issue_write_context,
+            context_admitter=admit_write_context,
+            clock=lambda: NOW,
+        )
+        checked = sa.preview_save_and_adopt(draft["draft_ref"], expected_revision=1)
+        assert checked["validation"]["can_adopt"] is True, checked["validation"]
+        adopted = sa.save_and_adopt(
+            draft["draft_ref"],
+            checked["write_context"]["write_token"],
+            "r3-02-sa-adopt-1",
+            {**INTENT, "name": "R3-02 save and adopt"},
+        )
+    assert adopted["result"] == "committed", adopted
+    version = adopted["data"]["official_plan"]["version"]
+    assert version == 2
+    assert _deferred_refs(case, version) == []
+    assert {
+        row[0] for row in case.conn.execute("SELECT batch_id FROM ScheduleVersionBatches WHERE version=?", (version,))
+    } == {"B1"}

@@ -76,7 +76,7 @@ def _rerun_with_execution_seed(case, start=ACTUAL_START, end=ACTUAL_END, others=
         })
     publish_official_plan(case.conn, 2, [{"op_id": case.op_id, "machine_id": "M2", "operator_id": "O1",
                                           "start_time": start, "end_time": end,
-                                          "lock_status": "locked", "basis_kind": "execution_seed"}, *extra])
+                                          "basis_kind": "execution_seed"}, *extra])
     case.conn.commit()
     return case.task(2, case.op_id), case.plan_ref(2)
 
@@ -402,7 +402,6 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
                 "operator_id": "O1",
                 "start_time": "2026-09-09T08:00:00",
                 "end_time": "2026-09-09T11:00:00",
-                "lock_status": "locked",
                 "basis_kind": "execution_seed",
             },
             {
@@ -532,7 +531,6 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
                 "operator_id": "O1",
                 "start_time": "2026-09-09T08:00:00",
                 "end_time": "2026-09-09T10:00:00",
-                "lock_status": "locked",
                 "basis_kind": "execution_seed",
             },
             {
@@ -541,7 +539,6 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
                 "operator_id": "O1",
                 "start_time": "2026-09-09T09:00:00",
                 "end_time": "2026-09-09T11:00:00",
-                "lock_status": "locked",
                 "basis_kind": "execution_seed",
             },
             {
@@ -647,7 +644,6 @@ def test_utilization_and_downtime_catalog_reports_use_planned_basis_and_planned_
                 "operator_id": "O1",
                 "start_time": "2026-09-09T08:00:00",
                 "end_time": "2026-09-09T11:00:00",
-                "lock_status": "locked",
                 "basis_kind": "execution_seed",
             },
             {
@@ -726,7 +722,6 @@ def test_utilization_and_downtime_catalog_reports_use_planned_basis_and_planned_
                 "operator_id": "O1",
                 "start_time": "2026-09-09T13:00:00",
                 "end_time": "2026-09-09T15:00:00",
-                "lock_status": "locked",
                 "basis_kind": "execution_seed",
             },
         ],
@@ -756,7 +751,6 @@ def test_unprovable_execution_seed_reports_unavailable_and_zero_duration_seed_oc
     from core.models.workbench_dashboard import DashboardAnalysisQuery
     from core.models.workbench_plan_scope import PlanReadScope
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from core.services.workbench.plan import occupancy as occupancy_module
     from core.services.workbench.plan.queries import WorkbenchPlanQueryService
     from tests.workbench.execution_ledger_support import NOW
 
@@ -818,7 +812,6 @@ def test_unprovable_execution_seed_reports_unavailable_and_zero_duration_seed_oc
                 "operator_id": "O1",
                 "start_time": "2026-09-09T08:00:00",
                 "end_time": "2026-09-09T08:00:00",
-                "lock_status": "locked",
                 "basis_kind": "execution_seed",
             },
             {
@@ -840,28 +833,13 @@ def test_unprovable_execution_seed_reports_unavailable_and_zero_duration_seed_oc
     assert m1_row["occupied_hours"] == 1.0
     assert m1_row["operation_count"] == 1
 
-    # 2. 超报工预算时正式计划日历与占用、值班台压力与分析概览均诚实返回 unavailable，不回退到物理包络。
-    monkeypatch.setattr(occupancy_module, "MAX_WINDOW_REPORTS", 0)
-    with plan_svc.read_snapshot() as context:
-        over, _, _ = plan_svc.capacity_projections(context, PlanReadScope(case.plan_ref(3)))
-    assert over["calendar"]["state"] == "unavailable"
-    assert over["calendar"]["issues"][0]["code"] == "execution_report_limit"
-    assert over["occupancy"]["state"] == "unavailable"
-    assert over["occupancy"]["resources"] == []
-    assert over["occupancy"]["issues"][0]["code"] == "execution_report_limit"
-
+    # 2. 值班台压力与分析概览消费同一份版本冻结段，不依赖活表报工条数上限。
     dash = WorkbenchDashboardService(case.conn)
     with dash.read_snapshot():
         sources = dash.load(NOW)
-    assert sources.facts.pressure["calendar_state"] == "unavailable"
-    assert sources.facts.pressure["issues"][0]["code"] == "execution_report_limit"
+    assert sources.facts.pressure["calendar_state"] == "available"
     analysis = dash.analysis(sources, DashboardAnalysisQuery("pressure"))
-    assert analysis["pressure"]["state"] == "unavailable"
-    assert analysis["pressure"]["count"] is None
-    assert analysis["pressure"]["resource_count"] is None
-    assert analysis["resource_common"]["machine"]["available_hours"] is None
-    assert analysis["resource_common"]["machine"]["known_available_hours"] is None
-    assert analysis["resource_common"]["machine"]["issues"][0]["code"] == "execution_report_limit"
+    assert analysis["pressure"]["state"] != "unavailable"
 
 
 def test_cross_day_seed_default_utilization_window_and_midnight_boundaries(ledger_case):
@@ -979,7 +957,6 @@ def test_plan_occupancy_conflict_segments_carry_exact_participating_task_refs(le
                 "operator_id": "O1",
                 "start_time": "2026-09-09T08:00:00",
                 "end_time": "2026-09-09T12:00:00",
-                "lock_status": "locked",
                 "basis_kind": "execution_seed",
             },
             {
@@ -1103,3 +1080,42 @@ def test_downtime_catalog_default_window_respects_midnight_half_open_and_point_e
     assert past_midnight["rows"][0]["resource_label"] == "Lathe"
     assert past_midnight["rows"][0]["downtime_hours"] == 2.0
     assert past_midnight["rows"][0]["downtime_count"] == 1
+
+
+def test_schedule_row_columns_exposes_basis_unit_hours_and_basis_quantity_from_planned_basis(ledger_case):
+    """契约 1：schedule_row_columns 显式投影计划基准冻结单件工时与目标数量；
+    execution_seed 与原计划定额不同时，计划读取取自身行，计划基准读取取 v1 计划基准行冻结值。"""
+    from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+    from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
+
+    case = ledger_case
+    # v1 计划基准冻结：unit_hours=0.2, quantity=10。重排 v2 前改大工序单件工时与批次数量。
+    _complete_on_m2(case, case.task(1, case.op_id))
+    case.conn.execute("UPDATE BatchOperations SET unit_hours = 0.5 WHERE id = ?", (case.op_id,))
+    case.conn.execute("UPDATE Batches SET quantity = 12 WHERE batch_id = 'B1'")
+    case.conn.commit()
+    publish_official_plan(
+        case.conn,
+        2,
+        [{
+            "op_id": case.op_id,
+            "machine_id": "M2",
+            "operator_id": "O1",
+            "start_time": ACTUAL_START,
+            "end_time": ACTUAL_END,
+            "basis_kind": "execution_seed",
+        }],
+    )
+    case.conn.commit()
+    v2_task_ref = case.task(2, case.op_id)
+
+    [self_row] = SchedulePlanQueryRepository(case.conn).list_schedule_rows(version=2)
+    assert self_row["task_ref"] == v2_task_ref
+    assert (self_row["unit_hours"], self_row["quantity"]) == (0.5, 12)
+    assert (self_row["basis_unit_hours"], self_row["basis_quantity"]) == (0.5, 12)
+
+    [basis_row] = SchedulePlannedBasisRepository(case.conn).list_rows(
+        2, window=None, finish_bounds_us=None, batch_ids=(), task_ref=v2_task_ref
+    )
+    assert (basis_row["unit_hours"], basis_row["quantity"]) == (0.5, 12)
+    assert (basis_row["basis_unit_hours"], basis_row["basis_quantity"]) == (0.2, 10)

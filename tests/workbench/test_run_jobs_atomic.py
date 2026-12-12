@@ -4,14 +4,14 @@ import json
 import pickle
 import sqlite3
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts.decision_read_models import public_job_status
-from core.services.workbench.facts.production_capture import CaptureScope, resolve_active_scope
+from core.services.workbench.facts.production_capture import resolve_active_scope
 from core.services.workbench.run import result_preparation, terminal
 from core.services.workbench.run import worker as worker_module
 from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -26,9 +26,11 @@ from data.repositories.workbench_preflight_facts_repo import SCOPED_TABLE_PREDIC
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from data.repositories.workbench_run_result_repo import WorkbenchRunResultRepository
 from tests._support.production_facts_dump import production_facts
-from tests.workbench.execution_ledger_support import all_rows
+from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
 from tests.workbench.run_jobs_support import job_case as _job_case  # noqa: F401
 from tests.workbench.run_jobs_support import service
+from web.public_token_registry import drop_public_token
+from web.routes.workbench.preflight import INPUT_SCOPE
 
 
 def test_worker_reuses_the_admission_dispositions_without_reclassifying(job_case, monkeypatch):
@@ -86,66 +88,36 @@ def test_spawned_compute_consumes_the_parent_admission_and_returns_actual_status
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunReceipts WHERE run_ref=?", (accepted["run_ref"],)).fetchone()[0] == 1
 
 
-def test_owned_file_compute_matches_thread_snapshot_types_and_payload(tmp_path, monkeypatch):
+def test_archived_compute_matches_between_thread_and_process_and_applies_table_codecs(job_case):
+    """线程模式与子进程模式消费同一受理归档，且归档读源按注册转换器还原 DATE/TIMESTAMP 列。"""
     from datetime import date
-    from types import SimpleNamespace
 
-    from core.infrastructure.database import get_connection
-    from core.infrastructure.snapshot_connection import backup_to_file, open_readonly_immutable
+    from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
+    from web.bootstrap.run_compute_process import run_compute_in_process
 
-    source = get_connection(str(tmp_path / "source.sqlite"))
-    source.execute("CREATE TABLE Facts(day DATE, at TIMESTAMP, label TEXT)")
-    source.execute("INSERT INTO Facts VALUES (?,?,?)", (date(2026, 10, 17), datetime(2026, 10, 17, 8, 0, 0, 123456), "原内容"))
-    source.commit()
-    # worker 读存下的规范输入走与排产记录同一处准入（admitted_run_input），这里给真实的存档形状。
-    stored_input = {"batch_refs": ["b" * 48], "start_date": "2026-10-17", "end_date": "2026-10-17", "ready_check": False,
-                    "missing_resource_policy": "auto_assign", "completed_policy": "preserve_actuals",
-                    "material_strategy": "strict", "time_budget_seconds": 10}
-    row = {"run_ref": "a" * 48, "execution_json": "[]", "normalized_input_json": json.dumps(stored_input),
-           "revisions_json": "{}", "conditions_archive_json": "{}", "dispositions_json": "[]"}
-    worker = WorkbenchRunWorker(source, clock=datetime.now)
-    monkeypatch.setattr(worker_module, "_check_facts", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(worker_module, "resolve_active_scope", lambda *_args, **_kwargs: CaptureScope((), frozenset()))
-    monkeypatch.setattr(worker_module, "admit_generation_facts", lambda _capture, **_kwargs: SimpleNamespace())
-    monkeypatch.setattr(WorkbenchRunRepository, "decision_read_model", lambda _self, _ref, fields: {f + "_json": "{}" for f in fields})
-    monkeypatch.setattr(worker_module, "prepare_run_result", lambda value, *_args, **_kwargs: value)
+    case = job_case
+    accepted = case.accept(key="archived-thread-vs-process-01")
+    repo = WorkbenchRunRepository(case.conn)
+    row = repo.get(accepted["run_ref"])
+    assert row is not None
+    decision_baseline = repo.decision_read_model(accepted["run_ref"], run_repo_module.DECISION_BASELINE_FIELDS)
 
-    def compute(conn, normalized_input, projections, **_kwargs):
-        assert conn.in_transaction
-        with pytest.raises(sqlite3.OperationalError):
-            conn.execute("INSERT INTO Facts VALUES (?,?,?)", (date(2026, 10, 18), datetime(2026, 10, 18, 8, 0), "写拒"))
-        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        fact = conn.execute("SELECT * FROM Facts").fetchone()
-        assert isinstance(fact, sqlite3.Row) and type(fact["day"]) is date and type(fact["at"]) is datetime
-        return {"day": fact["day"].isoformat(), "at": fact["at"].isoformat(), "label": fact["label"],
-                "input": normalized_input, "execution": projections}
+    archived = ArchivedFactsCapture(json.loads(row["conditions_archive_json"]))
+    raw_batch = archived.table("Batches")[0]
+    typed_batch = archived.business_table("Batches")[0]
+    assert raw_batch["due_date"] == "2026-09-25"
+    assert type(typed_batch["due_date"]) is date and typed_batch["due_date"] == date(2026, 9, 25)
 
-    monkeypatch.setattr(worker_module, "compute_candidate_run", compute)
-    try:
-        thread_payload = worker._compute(row)
-        path = str(tmp_path / "owned.sqlite")
-        backup_to_file(source, path)
-
-        def no_second_copy(_source):
-            raise AssertionError("An owned process snapshot must not be backed up again")
-
-        monkeypatch.setattr(worker_module, "computation_database", no_second_copy)
-        with open_readonly_immutable(path) as owned:
-            traced_sql = []
-            owned.set_trace_callback(traced_sql.append)
-            process_payload = worker_module.compute_owned_snapshot(owned, row)
-            owned.set_trace_callback(None)
-            assert process_payload == thread_payload
-            assert not any("query_only" in sql.lower() for sql in traced_sql), traced_sql
-            with pytest.raises(sqlite3.OperationalError):
-                owned.execute("INSERT INTO Facts VALUES (NULL,NULL,'write')")
-    finally:
-        source.close()
+    thread_prepared = worker_module.compute_archived_run(row, decision_baseline)
+    process_prepared = run_compute_in_process(row, decision_baseline)
+    assert len(thread_prepared.candidates) == len(process_prepared.candidates) >= 1
+    assert [c["task_count"] for c in thread_prepared.candidates] == [
+        c["task_count"] for c in process_prepared.candidates
+    ]
+    assert thread_prepared.result_body.state == process_prepared.result_body.state == "complete"
 
 
 def test_receipt_write_failure_rolls_back_admission(job_case, monkeypatch):
-    from collections import Counter
-
     from core.services.material.stage_availability import MaterialReadiness
     from core.services.scheduler.calendar.engine import CalendarEngine
     from core.services.scheduler.execution import execution_ledger_adapter
@@ -153,6 +125,10 @@ def test_receipt_write_failure_rolls_back_admission(job_case, monkeypatch):
     from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
 
     case = job_case
+    # 有一版正式计划：受理照常读它的版本归档（批次头、待料工序与撤出登记），这些版本表同样只读活跃闭包。
+    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"}])
+    case.conn.commit()
     ref, token = case.intent()
     before = all_rows(case.conn)
     original_insert = WorkbenchCommandRepository.insert
@@ -253,6 +229,9 @@ def test_receipt_write_failure_rolls_back_admission(job_case, monkeypatch):
     with pytest.raises(WorkbenchCommandRejected) as rejected:
         service(case.conn).accept(ref, token, "run-request-00000002")
     assert rejected.value.code == "input_already_used" and input_checks == [ref]
+    # 检查票之后失活：同键同意图仍按永久回执原样重放。
+    drop_public_token(INPUT_SCOPE, ref)
+    assert service(case.conn).accept(ref, token, "run-request-00000001") == replayed
     assert all_rows(case.conn) == after
     assert not case.conn.in_transaction
     with pytest.raises(WorkbenchCommandRejected) as budget_type:
@@ -329,11 +308,11 @@ def test_result_second_write_and_receipt_failure_are_all_atomic(job_case, monkey
     assert (captured_scope["run_options"]["primary_objective"], captured_scope["objective_label"]) == ("min_overdue", "最少超期")
     before = production_facts(case.conn)
     save = WorkbenchRunResultRepository.save
-    compute = worker_module.compute_owned_snapshot
+    compute = worker_module.compute_archived_run
     executed, computed, receipt_stage = [], [], []
 
-    def capture_compute(snapshot, row):
-        prepared = compute(snapshot, row)
+    def capture_compute(row, decision_baseline):
+        prepared = compute(row, decision_baseline)
         computed.append(prepared)
         return prepared
 
@@ -350,7 +329,7 @@ def test_result_second_write_and_receipt_failure_are_all_atomic(job_case, monkey
         ))
         raise sqlite3.OperationalError("result receipt failed")
 
-    monkeypatch.setattr(worker_module, "compute_owned_snapshot", capture_compute)
+    monkeypatch.setattr(worker_module, "compute_archived_run", capture_compute)
     monkeypatch.setattr(WorkbenchRunResultRepository, "save", broken_save)
     with pytest.raises(sqlite3.OperationalError):
         WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 12, 1, 0, 100000)).execute(accepted["run_ref"], admit_claim=nullcontext(True))
@@ -479,20 +458,19 @@ def test_result_second_write_and_receipt_failure_are_all_atomic(job_case, monkey
     assert json.loads(packet.result["result_json"]) == packet.result_body.document()
     storage_json = [packet.result["result_json"], packet.result["error_json"]]
     for encoded, raw in zip(packet.candidates, artifacts[0][0]):
-        assert set(encoded) == {"candidate_ref", "key", "sequence", "task_count", "artifact_json", "tasks"}
+        assert set(encoded) == {"candidate_ref", "key", "sequence", "strategy_role", "task_count", "artifact_json", "tasks"}
         assert json.loads(encoded["artifact_json"]) == raw["artifact"]
         assert json.loads(encoded["artifact_json"])["target_objectives"] == artifacts[0][1].selection["target_objectives"]
         storage_json.append(encoded["artifact_json"])
         for task, raw_task in zip(encoded["tasks"], raw["tasks"]):
             assert set(task) == {
                 "row_ref", "operation_ref", "ordinal", "op_id", "source", "machine_id", "operator_id",
-                "start_us", "end_us", "locked",
+                "start_us", "end_us", "retention_reason",
             }
-            for field in ("op_id", "source", "machine_id", "operator_id"):
+            for field in ("op_id", "source", "machine_id", "operator_id", "retention_reason"):
                 assert task[field] == raw_task[field]
             start, end = raw_task["start_time"], raw_task["end_time"]
             assert (task["start_us"], task["end_us"]) == (datetime_to_us(start), datetime_to_us(end))
-            assert bool(task["locked"]) is raw_task["locked"]
     for encoded, raw in [(packet.read_models["run_model"], models[0]["run_model"])] + list(zip(
             packet.read_models["candidate_models"], models[0]["candidate_models"])):
         for key, value in encoded.items():
@@ -511,12 +489,6 @@ def test_result_second_write_and_receipt_failure_are_all_atomic(job_case, monkey
         if row["arrangement_json"] is not None:
             storage_json.append(row["arrangement_json"])
         storage_json.append(row["preparation_json"])
-    for row in packet.read_models["side_resources"]:
-        storage_json.append(row["window_rows_json"])
-        storage_json.append(row["day_filter_summaries_json"])
-        storage_json.append(row["drill_bounds_json"])
-    for row in packet.read_models["side_resource_days"]:
-        storage_json.append(row["period_json"])
     assert Counter(encoded for during, encoded in encodings if during == "prepare") == Counter(storage_json)
     assert not any(during == "persist" for during, encoded in encodings)
     receipt_json = case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (next_run["run_ref"],)).fetchone()[0]
@@ -626,7 +598,7 @@ def test_recovery_history_entry_failure_rolls_back_the_whole_batch(job_case, mon
                                        ("run:" + ref,)).fetchone()) == ("interrupted", receipt_ref)
 
 
-def test_worker_shares_capture_inside_compute_and_recaptures_only_for_persistence(job_case, monkeypatch):
+def test_worker_computes_and_persists_without_live_production_capture(job_case, monkeypatch):
     from core.services.workbench.facts.production_capture import ProductionFactsCapture
     from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
 
@@ -647,8 +619,7 @@ def test_worker_shares_capture_inside_compute_and_recaptures_only_for_persistenc
     monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", table_once)
     completed = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert completed["state"] == "complete"
-    assert len(captures) == 2 and captures[0] is not case.conn and captures[1] is case.conn
-    assert tables and set(tables.values()) == {1}
+    assert captures == [] and not tables
 
 
 _RUN_KEY = "run-request-00000001"
@@ -703,8 +674,10 @@ def test_run_preview_admission_issues_do_not_mutate_preflight_blockers_and_block
     ref_ok = case.preflight()
     observed = []
 
-    def tracking_resolver(conn, admitted_input, *, facts, material_day):
-        prepared = evaluate_preflight_input_prepared(conn, admitted_input, facts=facts, material_day=material_day)
+    def tracking_resolver(conn, admitted_input, *, facts, material_day, evaluated_at):
+        prepared = evaluate_preflight_input_prepared(
+            conn, admitted_input, facts=facts, material_day=material_day, evaluated_at=evaluated_at
+        )
         observed.append(prepared)
         return prepared
 
@@ -752,8 +725,8 @@ def test_decision_read_model_row_is_admitted_once_and_finished_once(job_case):
     admitted = dict(case.conn.execute(sql, (run_ref,)).fetchone())
     assert admitted["header_json"] is None and admitted["process_json"] is None
     assert "dispositions_json" not in admitted
-    assert all(admitted[name + "_json"] is not None for name in ("scope", "context", "memberships",
-                                                                  "calendar", "official", "official_arrangements"))
+    assert all(admitted[name + "_json"] is not None for name in ("scope", "context", "memberships", "calendar",
+                                                                  "official", "official_arrangements", "official_occupancy"))
     assert "arrangements" not in json.loads(admitted["official_json"])
     # 无基准候选的参照按需在读取时算，不进受理存档。
     assert "missing_candidate_reference" not in json.loads(admitted["context_json"])
@@ -774,16 +747,25 @@ def test_decision_read_model_row_is_admitted_once_and_finished_once(job_case):
                       "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', scope_json='{}' WHERE run_ref=?",
                       "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', calendar_json='{}' WHERE run_ref=?",
                       "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', official_arrangements_json='{}' WHERE run_ref=?",
+                      "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', official_occupancy_json='{}' WHERE run_ref=?",
                       "DELETE FROM WorkbenchRunDecisionReadModels WHERE run_ref=?"):
         with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
             case.conn.execute(statement, (run_ref,))
     case.conn.rollback()
 
-    assert WorkbenchRunWorker(case.conn, clock=datetime.now).execute(run_ref, admit_claim=nullcontext(True))["state"] == "complete"
+    statements = []
+    case.conn.set_trace_callback(statements.append)
+    try:
+        result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(run_ref, admit_claim=nullcontext(True))
+    finally:
+        case.conn.set_trace_callback(None)
+    assert result["state"] == "complete"
+    # 完结按受理保存的正式侧紧凑占用算默认资源，不再解码正式安排。
+    assert not any("official_arrangements_json" in statement for statement in statements)
     finished = dict(case.conn.execute(sql, (run_ref,)).fetchone())
     assert json.loads(finished["header_json"])["state"] == "complete" and finished["process_json"] is not None
-    assert {name: finished[name] for name in ("scope_json", "calendar_json", "official_arrangements_json")} == {
-        name: admitted[name] for name in ("scope_json", "calendar_json", "official_arrangements_json")}
+    admitted_columns = ("scope_json", "calendar_json", "official_arrangements_json", "official_occupancy_json")
+    assert {name: finished[name] for name in admitted_columns} == {name: admitted[name] for name in admitted_columns}
     assert "default_resource_cohorts" in json.loads(finished["official_json"])
     assert "arrangements" not in json.loads(finished["official_json"])
     for statement in ("UPDATE WorkbenchRunDecisionReadModels SET header_json='{}' WHERE run_ref=?",
@@ -839,7 +821,7 @@ def test_production_facts_capture_and_scoped_archive_make_zero_schema_queries(jo
         capture = ProductionFactsCapture(case.conn)
         scope = resolve_active_scope(case.conn, batch_refs=[batch_ref])
         capture.bind_scope(scope)
-        archive = capture.scoped_archive([batch_ref])
+        archive = capture.scoped_archive([batch_ref], baseline_version=None, busy_operation_refs=())
         validate_production_archive(archive)
         batches = capture.business_table("Batches")
     finally:
@@ -876,12 +858,9 @@ def test_run_preview_write_token_expiry_is_capped_by_input_ref_expiry(job_case):
 
 def test_accept_revalidates_input_ref_under_write_lock_after_concurrent_retry_saw_expiry(job_case, monkeypatch):
     import threading
-    from contextlib import closing
 
     from core.services.workbench.commands import WorkbenchCommandService
     from tests.workbench.run_jobs_support import connection
-    from web.public_token_registry import drop_public_token
-    from web.routes.workbench.preflight import INPUT_SCOPE
 
     case = job_case
     ref, token = case.intent()
@@ -910,12 +889,14 @@ def test_accept_revalidates_input_ref_under_write_lock_after_concurrent_retry_sa
     worker_thread = threading.Thread(target=run_first)
     worker_thread.start()
     assert prefetched.wait(timeout=10), "first request did not finish prefetch"
-    # 首请求已完成锁外 prefetch，此时原检查票到期（写票仍在注册表中）；同键重试在第二条真实连接先拿到 409 snapshot_stale。
+    # 首请求已完成锁外 prefetch，此时原检查票到期（写票仍在）；同键重试在第二条真实连接只查两次回执即 409 snapshot_stale。
     drop_public_token(INPUT_SCOPE, ref)
-    with closing(connection(case.path)) as retry_conn:
-        with pytest.raises(WorkbenchCommandRejected) as retry_err:
-            service(retry_conn).accept(ref, token, key)
+    retry_reads = []
+    with closing(connection(case.path)) as retry_conn, pytest.raises(WorkbenchCommandRejected) as retry_err:
+        retry_conn.set_trace_callback(retry_reads.append)
+        service(retry_conn).accept(ref, token, key)
     assert (retry_err.value.code, retry_err.value.status) == ("snapshot_stale", 409)
+    assert [sql.split(" FROM ")[1].split()[0] for sql in retry_reads if sql.startswith("SELECT")] == ["WorkbenchCommandReceipts"] * 2
     retry_done.set()
     worker_thread.join(timeout=10)
     assert not worker_thread.is_alive()
@@ -928,15 +909,12 @@ def test_accept_revalidates_input_ref_under_write_lock_after_concurrent_retry_sa
 def test_accept_prefers_input_already_used_over_expired_ticket_and_rejection_skips_wake(job_case, monkeypatch):
     """同一检查票并发先用后锁内优先报 input_already_used；HTTP 确定拒绝绝不无效唤醒 worker。"""
     import threading
-    from contextlib import closing
     from types import SimpleNamespace
 
     from flask import Blueprint, g
 
     from core.services.workbench.commands import WorkbenchCommandService
     from tests.workbench.run_jobs_support import connection
-    from web.public_token_registry import drop_public_token
-    from web.routes.workbench.preflight import INPUT_SCOPE
     from web.routes.workbench.scheduling_jobs import register_scheduling_job_routes
 
     case = job_case
@@ -975,7 +953,7 @@ def test_accept_prefers_input_already_used_over_expired_ticket_and_rejection_ski
     assert isinstance(outcome.get("error"), WorkbenchCommandRejected)
     assert outcome["error"].code == "input_already_used"
 
-    # HTTP 确定拒绝（错票 stale_write）不得调用 dispatcher.wake()。
+    # HTTP 确定拒绝不得调用 dispatcher.wake()：活检查票配坏写票返 409 stale_write。
     wakes = []
     case.app.config["WORKBENCH_RUN_JOBS_ENABLED"] = True
     case.app.extensions["workbench_run_dispatcher"] = SimpleNamespace(wake=lambda: wakes.append(True))
@@ -987,16 +965,15 @@ def test_accept_prefers_input_already_used_over_expired_ticket_and_rejection_ski
     def _bind_db():
         g.db = case.conn
 
-    client = case.app.test_client()
-    resp = client.post(
+    fresh_ref, fresh_token = case.intent()
+    resp = case.app.test_client().post(
         "/api/workbench/v1/scheduling/runs",
-        json={"input_ref": ref, "write_token": "bad-token", "request_key": "reject-no-wake-001"},
+        json={"input_ref": fresh_ref, "write_token": "bad-token", "request_key": "reject-no-wake-001"},
     )
     assert resp.status_code == 409 and resp.get_json()["error"]["code"] == "stale_write"
     assert wakes == []
 
     # BM-5：运行器未开通时，坏票仍须在 Step-0 先返 409 stale_write，合法票才返 503 run_worker_not_connected。
-    fresh_ref, fresh_token = case.intent()
     disabled_svc = service(case.conn, enabled=False)
     with pytest.raises(WorkbenchCommandRejected) as bad_disabled:
         disabled_svc.accept(fresh_ref, "bad-token", "bm5-disabled-bad-token-01")
@@ -1007,11 +984,13 @@ def test_accept_prefers_input_already_used_over_expired_ticket_and_rejection_ski
 
 
 def test_run_preview_admits_input_ref_before_sql_once_and_accept_uses_confirm_live(job_case, monkeypatch):
-    """F1：preview 进 SQL 前完成 input_ref 类型与令牌一次性准入（[]/{} 返 400 非 500、过期票不进库）；accept 锁内仅 confirm_live。"""
+    """F1：preview 进 SQL 前完成 input_ref 类型与令牌一次性准入（[]/{} 返 400 非 500、过期票不进库）；accept 锁内仅 confirm_live；
+    A9：受理后正式计划换版，原活票预览在现场重查前按永久消费拒绝。"""
     from types import SimpleNamespace
 
     from flask import Blueprint, g
 
+    from core.services.workbench.run import jobs
     from web.routes.workbench import preflight as preflight_routes
     from web.routes.workbench import write_context
     from web.routes.workbench.scheduling_jobs import register_scheduling_job_routes
@@ -1048,30 +1027,20 @@ def test_run_preview_admits_input_ref_before_sql_once_and_accept_uses_confirm_li
 
     # 2. 合法 preview 仅解析一次 preflight 续读令牌（不再二次查表取 expires_at）。
     valid_ref = case.preflight()
-    resolve_calls = []
-    orig_resolve = preflight_routes.resolve_public_token_with_expiry
-
-    def tracked_resolve(*args, **kwargs):
-        resolve_calls.append(args)
-        return orig_resolve(*args, **kwargs)
-
+    resolve_calls, orig_resolve = [], preflight_routes.resolve_public_token_with_expiry
     with monkeypatch.context() as patch:
-        patch.setattr(preflight_routes, "resolve_public_token_with_expiry", tracked_resolve)
+        patch.setattr(preflight_routes, "resolve_public_token_with_expiry",
+                      lambda *args, **kwargs: resolve_calls.append(args) or orig_resolve(*args, **kwargs))
         preview_resp = client.post("/api/workbench/v1/scheduling/runs/preview", json={"input_ref": valid_ref})
     assert preview_resp.status_code == 200, preview_resp.get_data(as_text=True)
     assert len(resolve_calls) == 1
     write_token = preview_resp.get_json()["data"]["write_context"]["write_token"]
 
     # 3. accept 锁内直接调 confirm_live，不重复走 confirm_snapshot。
-    live_calls = []
-    orig_confirm_live = write_context.AdmittedWriteContext.confirm_live
-
-    def tracked_live(self):
-        live_calls.append(self.token)
-        return orig_confirm_live(self)
-
+    live_calls, orig_confirm_live = [], write_context.AdmittedWriteContext.confirm_live
     with monkeypatch.context() as patch:
-        patch.setattr(write_context.AdmittedWriteContext, "confirm_live", tracked_live)
+        patch.setattr(write_context.AdmittedWriteContext, "confirm_live",
+                      lambda ticket: live_calls.append(ticket.token) or orig_confirm_live(ticket))
         patch.setattr(
             write_context.AdmittedWriteContext,
             "confirm_snapshot",
@@ -1083,6 +1052,15 @@ def test_run_preview_admits_input_ref_before_sql_once_and_accept_uses_confirm_li
         )
     assert accept_resp.status_code == 202, accept_resp.get_data(as_text=True)
     assert live_calls == [write_token]
+
+    # 4. 受理后正式计划换了版本：原活票预览先按永久消费拒绝，409 input_already_used，零次现场重查。
+    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"}])
+    case.conn.commit()
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs.WorkbenchRunService, "_resolve", lambda *_args: pytest.fail("已用检查票不应再做现场重查"))
+        used_resp = client.post("/api/workbench/v1/scheduling/runs/preview", json={"input_ref": valid_ref})
+    assert (used_resp.status_code, used_resp.get_json()["error"]["code"]) == (409, "input_already_used")
 
 
 def test_real_create_app_run_preview_admits_expired_input_ref_before_opening_db(db_env, monkeypatch):
@@ -1125,14 +1103,9 @@ def test_real_create_app_run_preview_admits_expired_input_ref_before_opening_db(
     assert second_pre.status_code == 200, second_pre.get_data(as_text=True)
     live_ref = second_pre.get_json()["data"]["input_ref"]
 
-    connect_calls = []
-    orig_get_connection = factory.get_connection
-
-    def tracked_get_connection(*args, **kwargs):
-        connect_calls.append(args)
-        return orig_get_connection(*args, **kwargs)
-
-    monkeypatch.setattr(factory, "get_connection", tracked_get_connection)
+    connect_calls, orig_get_connection = [], factory.get_connection
+    monkeypatch.setattr(factory, "get_connection",
+                        lambda *args, **kwargs: connect_calls.append(args) or orig_get_connection(*args, **kwargs))
 
     # 1. 非法格式与已过期真票在开库前直接拒绝（400/409），开库次数严格为 0。
     bad_resp = client.post("/api/workbench/v1/scheduling/runs/preview", json={"input_ref": []})

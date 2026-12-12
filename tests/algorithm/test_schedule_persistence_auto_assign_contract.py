@@ -65,13 +65,11 @@ def _no_point_evidence(row: Any) -> None:
 
 
 def _build_payload(results: List[Any], *, allowed_op_ids: Set[int], operations: List[BatchOperation]):
-    # 与生产 workbench/run/input 同口径：工序来源表由本次全部工序派生，本次输入没有缺资源工序、排产没有报错。
+    # 与生产 workbench/run/input 同口径：工序来源表由本次全部工序派生。
     return build_validated_schedule_payload(
         results,
         allowed_op_ids=allowed_op_ids,
-        operations=operations,
         operation_sources={op.id: op.source for op in operations},
-        missing_internal_resource_op_ids=set(),
         point_validator=_no_point_evidence,
     )
 
@@ -109,9 +107,13 @@ def test_schedule_payload_error_priority_and_no_actionable_details() -> None:
     details = _assert_validation_reason(
         [_result(1, start_offset=1, end_offset=1), _result(2, start_offset=2, end_offset=2)],
         allowed_op_ids={1, 2},
-        reason="no_actionable_schedule_rows",
+        reason="invalid_schedule_rows",
     )
     assert len(details.get("validation_errors") or []) == 2, details
+
+    # 合法 0 行结果不伪装成损坏载荷，由共同候选发布边界定型为确定性业务拒绝。
+    empty_payload = _build_payload([], allowed_op_ids={1, 2}, operations=_operations({1: "internal", 2: "internal"}))
+    assert empty_payload.schedule_rows == [] and empty_payload.scheduled_op_ids == set()
 
 
 def test_schedule_payload_rejects_duplicate_op_id_before_persistence() -> None:
@@ -237,16 +239,16 @@ def test_schedule_schema_rejects_duplicate_version_op_rows() -> None:
         ensure_history_head(conn, 22)
         insert_schedule_row(
             conn, 21, 1, "2026-01-01T08:00:00", "2026-01-01T09:00:00",
-            machine_id="MC_A", operator_id="OP_A", lock_status="unlocked",
+            machine_id="MC_A", operator_id="OP_A",
         )
         with pytest.raises(sqlite3.IntegrityError):
             insert_schedule_row(
                 conn, 21, 1, "2026-01-01T10:00:00", "2026-01-01T11:00:00",
-                machine_id="MC_B", operator_id="OP_B", lock_status="unlocked",
+                machine_id="MC_B", operator_id="OP_B",
             )
         insert_schedule_row(
             conn, 22, 1, "2026-01-01T10:00:00", "2026-01-01T11:00:00",
-            machine_id="MC_B", operator_id="OP_B", lock_status="unlocked",
+            machine_id="MC_B", operator_id="OP_B",
         )
     finally:
         conn.close()
@@ -331,6 +333,15 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         def add_effective_hours(self, dt: datetime, hours: float, priority=None, operator_id=None) -> datetime:
             return dt + timedelta(hours=float(hours))
 
+        def advance_effective_hours(
+            self, start: datetime, hours: float, *, priority=None, operator_id=None, finish_by=None
+        ):
+            slot_start = self.adjust_to_working_time(start, priority=priority, operator_id=operator_id)
+            slot_end = self.add_effective_hours(slot_start, hours, priority=priority, operator_id=operator_id)
+            if finish_by is not None and slot_end > finish_by:
+                return slot_start, slot_end, "deadline_exceeded"
+            return slot_start, slot_end, None
+
         def working_hours_between(self, start: datetime, end: datetime, priority=None, operator_id=None) -> float:
             return (end - start).total_seconds() / 3600.0
 
@@ -369,15 +380,19 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         ledger_operation_ref="op-ref-1",
         ledger_execution_state="complete",
         target_quantity=1,
+        disposition_kind="completed",
     )
-    guardrail_facts = SimpleNamespace(resource_execution={1: ({1: fact}, "snap-1")})
-    _, completed_ids, seeds, _ = build_execution_guardrails_from_projections(
+    eval_at = _make_dt(2)
+    guardrail_facts = SimpleNamespace(resource_execution={(1, eval_at): ({1: fact}, "snap-1")})
+    guardrail = build_execution_guardrails_from_projections(
         [op],
         prev_version=1,
         execution_projections=AdmittedExecutionProjections(by_ref={}, plan_identity=None),
         facts=guardrail_facts,
         guarded_op_ids={1},
+        evaluated_at=eval_at,
     )
+    completed_ids, seeds = guardrail.completed_op_ids, guardrail.execution_seed_results
     assert completed_ids == {1} and len(seeds) == 1
     seed = seeds[0]
     assert (seed["machine_id"], seed["operator_id"]) == ("M 1", "O 1")
@@ -389,10 +404,13 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
             frozen_op_ids={1},
             freeze_seed_results=[{**seed, "machine_id": "M1"}],
             execution_completed_op_ids={1},
+            execution_continuation_op_ids=set(),
             execution_seed_results=[seed],
             actual_group_intervals={},
             raise_schedule_empty_result_fn=lambda *_a, **_kw: None,
             validate_fixed_operator_qualifications_fn=lambda *_a, **_kw: None,
+            allow_all_seeded=False,
+            execution_topology_starts={1: _make_dt(0)},
         )
     assert conflict_exc.value.details is not None
     assert conflict_exc.value.details["reason"] == "execution_seed_conflict"
@@ -415,11 +433,16 @@ def test_whitespace_padded_resource_identities_stay_distinct_from_trimmed_siblin
         dispositions=[{"op_id": 1, "operation_ref": "op-ref-1", "predecessor_refs": []}],
         algo_ops=[make_algo_op(id=1, op_code="B001_01", batch_id="B001", seq=1)],
     )
-    validate_candidate(prepared_guard, [arrangement_row(seed)])
+    from core.services.workbench.run.compute_validation import prepare_candidate_validation_context
+
+    guard_ctx = prepare_candidate_validation_context(prepared_guard)
+    validate_candidate(prepared_guard, [arrangement_row(seed)], failure_details=(), context=guard_ctx)
     with pytest.raises(CandidateRunInputError) as guard_exc:
         validate_candidate(
             prepared_guard,
             [arrangement_row({**seed, "machine_id": "M1"})],
+            failure_details=(),
+            context=guard_ctx,
         )
     assert guard_exc.value.code == "protected_seed_changed"
 

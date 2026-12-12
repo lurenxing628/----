@@ -9,7 +9,7 @@ const { commandStub } = require('./command_stub.cjs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const root = path.resolve(input.root), loaded = [];
 const document = {body: {style: {}}, documentElement: {setAttribute() {}}, addEventListener() {}, removeEventListener() {}, elementFromPoint: () => null,
-  querySelector: () => null, querySelectorAll: () => []};
+  querySelector: () => null, querySelectorAll: () => [], activeElement: null};
 const runtime = vm.createContext({console, document, URL, URLSearchParams, Map, Set, Date,
   setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, FormData, Blob, Headers, Response, TextEncoder, TextDecoder, innerWidth: 1280, innerHeight: 800});
 runtime.window = runtime; runtime.self = runtime;
@@ -39,12 +39,32 @@ load('static/workbench/vendor/react-18.3.1.production.min.js');
 const realReact = runtime.React;
 const fixtureAsOf = '2026-05-11T12:00:00';
 // Stub DOM nodes for object refs: the harness has no parent chain, so ancestor lookups find nothing.
-const stubNode = () => ({scrollLeft: 0, scrollTop: 0, clientWidth: 1000, clientHeight: 440,
-  focus() {}, closest: () => null, getBoundingClientRect: () => ({left:0, top:0, width:1000, height:440}), querySelector: () => null, querySelectorAll: () => [],
-  getContext: () => canvasContext});
+const stubNode = () => {
+  const node = {
+    scrollLeft: 0, scrollTop: 0, clientWidth: 1000, clientHeight: 440,
+    focus() { document.activeElement = node; },
+    scrollIntoView() {},
+    contains: other => other === node,
+    closest: () => null,
+    getBoundingClientRect: () => ({left:0, top:0, width:1000, height:440}),
+    querySelector: () => null, querySelectorAll: () => [],
+    getContext: () => canvasContext,
+  };
+  return node;
+};
 // Mounted trees (h.mount) keep hook state per component instance; tests/_support/hook_host.cjs describes the identities.
 const treeHost = createTreeHost(realReact, {refNode: stubNode}), mountTree = treeHost.mount;
 runtime.React = Object.assign({}, realReact, treeHost.hooks);
+// 挂载树里按属性选择器找宿主节点（[name] 或 [name="value"]，取当前这一轮渲染的树）：契约把它挂到 ref 替身的 querySelector 上，
+// 验证组件按身份找回节点并聚焦；找到的节点 focus() 后成为 document.activeElement。
+function query(mounted) {
+  return selector => {
+    const match = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
+    assert(match, 'Unsupported selector ' + selector);
+    const node = mounted.nodes.find(item => match[2] === undefined ? item.props[match[1]] !== undefined : String(item.props[match[1]]) === match[2]);
+    return node ? {props: node.props, focus() { document.activeElement = node; }, scrollIntoView() {}} : null;
+  };
+}
 // Compile and load initial workbench modules; additional modules are compiled on demand via h.module(relPath).
 document.getElementById = id => id === 'workbench-boot' ? {textContent:'{}'} : {setAttribute() {}, replaceChildren() {}};
 document.createElement = () => ({setAttribute() {}});
@@ -104,7 +124,7 @@ function fixture(specs) {
     .map(([label,start,end], index) => ({plan_ref:reference(100), task_ref:reference(index+1), operation_ref:reference(index+20),
       batch_id:'B1', sequence:(index+1)*10, process_label:label, piece_id:'piece-a', quantity:null, batch_quantity:null,
       quantity_reason:'plan_target_not_recorded', quantity_basis:null, start, end,
-      machine_ref:reference(200), operator_ref:reference(201), supplier_ref:null, occupied_segments:[]}));
+      machine_ref:reference(200), machine_label:'Machine 1', operator_ref:reference(201), operator_label:'Operator 1', supplier_ref:null, occupied_segments:[]}));
   // 正式计划的身份与来源按 plan/projection.py 的 project_official_plan、build_plan_provenance：采用候选生成的第 5 版，排产受理时自动保存了原安排。
   return {plan:{plan_ref:reference(100),kind:'official',version:5,is_current_official:true,display_name:'正式采用方案'}, tasks, task_count:tasks.length, tasks_complete:true,
     provenance:{source_kind:'candidate_adoption',source_ref:reference(300),source_label:'候选 A',run_ref:reference(301),
@@ -156,7 +176,7 @@ function processFixture() {
 const serve = routes => (runtime.fetch = route.routeFetch(routes, {origin: runtime.location.origin}));
 // 本机存储替身（tests/_support/memory_storage.cjs）：契约按页面换一份，挂到 h.runtime.localStorage / sessionStorage。
 // 命令会话替身（tests/_support/command_stub.cjs）：挂载收 command 的组件时补齐会话协议（写入依据登记表等）。
-const h = {runtime,module:getModule,getModule,setStub,setStubs,load,loaded,render,mount:mountTree,serve,route,memoryStorage,commandStub,walk,text,styles,fixture,processFixture,prepare,gantt,slice,reference,
+const h = {runtime,module:getModule,getModule,setStub,setStubs,load,loaded,render,mount:mountTree,query,serve,route,memoryStorage,commandStub,walk,text,styles,fixture,processFixture,prepare,gantt,slice,reference,
   clone:value => JSON.parse(JSON.stringify(value)), equal:(left,right) => assert.strictEqual(JSON.stringify(left),JSON.stringify(right))};
 // Programs may await mounted trees settling.
 const AsyncFunction = (async () => {}).constructor;

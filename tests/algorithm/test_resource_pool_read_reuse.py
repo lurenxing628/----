@@ -11,8 +11,6 @@ from core.services.personnel.operator_qualification import OperatorQualification
 from core.services.scheduler import resource_pool_builder
 from core.services.workbench.run.input import prepare_solver_input
 from core.services.workbench.run.input_runtime import (
-    downtime_overlap,
-    held_machine_downtimes,
     prepare_solver_resources,
     runtime_resource_inputs,
 )
@@ -45,7 +43,6 @@ def test_empty_downtime_is_read_once_when_extending_pool(schema_conn):
         with PreflightFacts.open(conn) as facts:
             runtime = runtime_resource_inputs(facts)
             assert runtime_resource_inputs(facts) is runtime
-            assert runtime.resources is facts.capture.resource_facts()
             downtime = resource_pool_builder.load_machine_downtimes(
                 algo_ops=[make_algo_op(machine_id="M_A")],
                 start_dt=START, downtimes=runtime.downtimes,
@@ -139,18 +136,14 @@ def test_spaced_machine_downtime_stays_on_its_own_machine(schema_conn):
     conn.executemany("INSERT INTO Machines(machine_id, name) VALUES (?, ?)", [("M 1", "spaced"), ("M1", "plain")])
     _insert_downtime(conn, "M 1", datetime(2026, 10, 14, 9), datetime(2026, 10, 14, 10))
     conn.commit()
-    spaced, plain = ({"op_id": op_id, "op_code": "OP" + str(op_id), "batch_id": "B1", "seq": op_id,
-                      "machine_id": mid, "operator_id": "O1", "start_time": START, "end_time": datetime(2026, 10, 14, 11),
-                      "source": "internal", "op_type_name": "T", "op_type_id": "T1", "seed_source": "freeze_window"}
-                     for op_id, mid in ((1, "M 1"), (2, "M1")))
-    stop = (datetime(2026, 10, 14, 9), datetime(2026, 10, 14, 10))
+    stop, span = (datetime(2026, 10, 14, 9), datetime(2026, 10, 14, 10)), (START, datetime(2026, 10, 14, 11))
     with PreflightFacts.open(conn) as facts:
-        assert runtime_resource_inputs(facts).downtimes == {"M 1": [stop]}
-        assert held_machine_downtimes([plain], facts=facts) == {"M1": []}
-        downtimes = held_machine_downtimes([spaced, plain], facts=facts)
-    assert downtimes == {"M 1": [stop], "M1": []}
-    assert downtime_overlap(spaced, downtimes) == stop
-    assert downtime_overlap(plain, downtimes) is None
+        runtime = runtime_resource_inputs(facts)
+        assert runtime.downtimes == {"M 1": [stop]}
+        # 按库里原设备号分组：带空格的 "M 1" 的停机不落到 "M1" 上。
+        spaced, plain = runtime.downtime_index("M 1"), runtime.downtime_index("M1")
+        assert spaced.overlaps(*span) and spaced.between(*span) == [stop]
+        assert not plain.overlaps(*span) and plain.between(*span) == []
 
 
 def _seed_multi_work_type_pool(conn):
@@ -197,7 +190,7 @@ def test_multi_work_type_pool_loads_qualifications_once_and_keeps_selection(sche
     conn.set_trace_callback(sql.append)
     try:
         with PreflightFacts.open(conn) as facts:
-            resources = runtime_resource_inputs(facts).resources
+            resources = facts.capture.resource_facts()
             resources.validate_fixed([make_algo_op(op_type_id="OT_B", machine_id="M_A", operator_id="O_SKILLED")])
             for _ in range(2):
                 pool = resource_pool_builder.build_resource_pool(
@@ -235,7 +228,9 @@ def test_spaced_resource_identities_pass_preflight_and_candidate_input(run_case)
     assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
     fixed_settings = run_case.settings("B1", missing_resource_policy="exclude")
-    preflight_fixed = PreflightService(conn).evaluate_input(fixed_settings, material_day=date.today().isoformat()).data
+    preflight_fixed = PreflightService(conn).evaluate_input(
+        fixed_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert preflight_fixed["counts"]["ready_tasks"] == 1
     assert preflight_fixed["counts"]["blocked_tasks"] == 0
     assert preflight_fixed["blockers"] == []
@@ -251,7 +246,9 @@ def test_spaced_resource_identities_pass_preflight_and_candidate_input(run_case)
     conn.execute("UPDATE BatchOperations SET machine_id=NULL, operator_id=NULL WHERE id=?", (run_case.op_id,))
     conn.commit()
     auto_settings = run_case.settings("B1", missing_resource_policy="auto_assign")
-    preflight_auto = PreflightService(conn).evaluate_input(auto_settings, material_day=date.today().isoformat()).data
+    preflight_auto = PreflightService(conn).evaluate_input(
+        auto_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
+    ).data
     assert preflight_auto["counts"]["auto_assign_required"] == 1
     assert preflight_auto["counts"]["eligible_tasks"] == 1
     assert preflight_auto["counts"]["blocked_tasks"] == 0

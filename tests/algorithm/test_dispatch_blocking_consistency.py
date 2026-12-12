@@ -26,6 +26,17 @@ class _StubCalendarService:
     def add_effective_hours(self, start: datetime, hours: float, priority=None, operator_id=None) -> datetime:
         return start + timedelta(hours=float(hours or 0.0))
 
+    def advance_effective_hours(
+        self, start: datetime, hours: float, *, priority=None, operator_id=None, finish_by=None
+    ):
+        slot_start = self.adjust_to_working_time(start, priority=priority, operator_id=operator_id)
+        if finish_by is not None and (slot_start > finish_by if hours == 0.0 else slot_start >= finish_by):
+            return (slot_start, slot_start, "deadline_exceeded") if hours == 0.0 else (None, None, "deadline_exceeded")
+        slot_end = self.add_effective_hours(slot_start, hours, priority=priority, operator_id=operator_id)
+        if finish_by is not None and slot_end > finish_by:
+            return slot_start, slot_end, "deadline_exceeded"
+        return slot_start, slot_end, None
+
     def working_hours_between(self, start: datetime, end: datetime, priority=None, operator_id=None) -> float:
         return (end - start).total_seconds() / 3600.0
 

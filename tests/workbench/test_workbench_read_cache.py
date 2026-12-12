@@ -640,7 +640,9 @@ def test_plan_read_cache_hits_shares_alias_invalidates_on_db_write_and_never_sha
     refreshed = plan_api.read("/" + ref + "/workspace")
     assert any("FROM SCHEDULE " in sql.upper() for sql in plan_api.statements)
     machine_labels = [r["label"] for r in refreshed["data"]["resources"] if r["kind"] == "machine"]
-    assert "Renamed lathe" in machine_labels
+    assert "Renamed lathe" not in machine_labels
+    cal_machine_labels = [r["label"] for r in refreshed["data"]["projections"]["calendar"]["resources"] if r["kind"] == "machine"]
+    assert "Renamed lathe" in cal_machine_labels
     # Old token is now rejected 409 even though the new version is cached.
     assert_error(plan_api.get("/" + ref + "/workspace", snapshot_ref=token), "snapshot_stale", status=409)
 
@@ -1149,7 +1151,7 @@ def test_decision_reference_workspace_process_and_resource_workspace_regressions
     assert len(cache._entries) == 0
 
 
-def test_decision_batches_tokenless_404_leader_and_stale_token_follower_same_wave(candidate_case, monkeypatch):
+def test_decision_batches_other_scope_token_rejects_before_any_read_and_tokenless_reports_404(candidate_case, monkeypatch):
     from core.services.workbench.run import decision_queries as dq_mod
 
     case = candidate_case
@@ -1163,49 +1165,58 @@ def test_decision_batches_tokenless_404_leader_and_stale_token_follower_same_wav
     client, _ = api(case)
     cache = get_read_cache(case.app)
 
-    # Obtain a real token bound to a DIFFERENT scope (overview/summary) so resolve_read_snapshot succeeds
-    # and scope mismatch is caught by admit_binding against the batches binding_fact!
+    # A live token of another scope (the summary read): it resolves, but its known scope differs from the batches query.
     sum_resp = client.get(BASE + "/runs/" + run_ref + "/decision/summary")
     assert sum_resp.status_code == 200
     other_scope_token = sum_resp.get_json()["meta"]["snapshot_ref"]
     cache.clear()
 
     batches_path = BASE + "/runs/" + run_ref + "/decision/batches"
-    unknown_batch = "f" * 48
-    leader_entered = threading.Event()
+    query = {"selected_candidate_ref": refs[0], "batch_ref": "f" * 48}
+    admit_reads: List[int] = []
+    detail_reads: List[int] = []
+    orig_admit = dq_mod.admit_detail_filters
     orig_decision_details = dq_mod.decision_details
 
+    def counted_admit(*args, **kwargs):
+        admit_reads.append(1)
+        return orig_admit(*args, **kwargs)
+
+    def counted_decision_details(*args, **kwargs):
+        detail_reads.append(1)
+        return orig_decision_details(*args, **kwargs)
+
+    monkeypatch.setattr(dq_mod, "admit_detail_filters", counted_admit)
+    monkeypatch.setattr(dq_mod, "decision_details", counted_decision_details)
+    # The whole-request gate rejects the other scope's token on its known fields, before the read wave starts.
+    stale = client.get(batches_path, query_string={**query, "snapshot_ref": other_scope_token})
+    assert (stale.status_code, stale.get_json()["error"]["code"]) == (409, "snapshot_stale")
+    assert admit_reads == [] and detail_reads == []
+    # Without a token the request runs upfront detail admission alone and rejects the unknown batch before bind_snapshot/details.
+    missing = client.get(batches_path, query_string=query)
+    assert (missing.status_code, missing.get_json()["error"]["code"]) == (404, "entity_not_found")
+    assert admit_reads == [1] and detail_reads == []
+
+
+def test_tokened_follower_checks_failed_leaders_published_binding_and_gets_its_own_rejection(monkeypatch):
+    """领跑者发布绑定后遇瞬时 500：同波次带票的跟随者先按自己的票核领跑者已发布的绑定，得到自己的 409，不继承领跑者的失败。"""
+    cache, budget, in_compute, published = WorkbenchReadCache(), ReadBudget(2), threading.Event(), ("scope", ("canonical", b"v2"))
+    def own_token(fact):  # 跟随者的票绑定在较早的事实上，核到领跑者发布的新事实即过期
+        assert fact == published
+        raise WorkbenchCommandRejected("snapshot_stale", "已过期", 409)
+    def read(compute, admit_binding):
+        with pytest.raises(WorkbenchCommandRejected) as rejected:
+            cache.get_or_compute(("k", 1), slot_budget=budget, open_snapshot=lambda: nullcontext("ctx"), compute=compute,
+                                 read_actual_key=lambda _c: ("k", 1), encode=lambda b: CachedValue(b, len(b)), admit_binding=admit_binding)
+        return rejected.value.status, rejected.value.code
     with _sync_flight_waiters(monkeypatch, 1) as follower_waiting:
-        def paused_decision_details(*args, **kwargs):
-            leader_entered.set()
+        def leader(_ctx, publish_binding):
+            publish_binding(published)
+            in_compute.set()
             assert follower_waiting.wait(5)
-            return orig_decision_details(*args, **kwargs)
-
-        monkeypatch.setattr(dq_mod, "decision_details", paused_decision_details)
-
-        def run_tokenless_leader() -> Tuple[int, str]:
-            resp = case.app.test_client().get(
-                batches_path,
-                query_string={"selected_candidate_ref": refs[0], "batch_ref": unknown_batch},
-            )
-            return resp.status_code, resp.get_json()["error"]["code"]
-
-        def run_stale_follower() -> Tuple[int, str]:
-            assert leader_entered.wait(5)
-            resp = case.app.test_client().get(
-                batches_path,
-                query_string={
-                    "selected_candidate_ref": refs[0],
-                    "batch_ref": unknown_batch,
-                    "snapshot_ref": other_scope_token,
-                },
-            )
-            return resp.status_code, resp.get_json()["error"]["code"]
-
-        leader_out, follower_out = _run_daemon_threads([run_tokenless_leader, run_stale_follower], timeout=10.0)
-
-    assert leader_out == (404, "entity_not_found")
-    assert follower_out == (409, "snapshot_stale")
+            raise WorkbenchCommandRejected("storage_failure", "瞬时读取失败", 500)
+        outcomes = _run_daemon_threads([lambda: read(leader, None), lambda: in_compute.wait(5) and read(pytest.fail, own_token)])
+    assert outcomes == [(500, "storage_failure"), (409, "snapshot_stale")]
 
 
 def test_plan_tasks_50_stale_v1_tokens_on_v2_rename_all_409_in_single_snapshot(plan_api, monkeypatch):

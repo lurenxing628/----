@@ -142,7 +142,8 @@ def test_hours_batch_uses_prepared_rows_and_rolls_back_a_failed_second_write(fil
     with monkeypatch.context() as patch:
         patch.setattr(WorkbenchProcessQueryRepository, "part_closure", observed)
         receipt = success(file_api.file_post("hours", "confirm", body))
-    assert calls == [[PART]]
+    # 1 次用于锁内重检预览闭包，1 次用于写入后单次结算工作流确认章。
+    assert calls == [[PART], [PART]]
     assert receipt["data"]["summary"]["update"] == 2
     node_contract(receipt, "hours", body=body)
 
@@ -356,10 +357,11 @@ def test_route_file_preview_joins_the_dictionaries_without_judging_workflows(fil
         preview = file_api.preview_rows("route", rows)
     [row] = preview["data"]["rows"]
     assert row["result"] == "update" and row["route_summary"]["can_confirm_route"], row
-    assert [item["change"] for item in row["route_summary"]["differences"]] == ["retained", "retained", "changed"]
+    # 30 只把“检验”改写成未登记的“终检”：仅文字更正，保留原工种绑定。
+    assert [item["change"] for item in row["route_summary"]["differences"]] == ["retained", "retained", "text_corrected"]
 
 
-_SHOWN_OPERATION = ("source_suggestion", "supplier_label", "external_days", "basis")
+_SHOWN_OPERATION = ("source_suggestion", "supplier_label", "external_days", "basis", "pending", "issues")
 
 
 def test_route_file_and_form_previews_report_a_retained_operation_missing_its_cycle_alike(file_api):
@@ -387,34 +389,32 @@ def test_route_previews_show_every_operation_of_a_repeated_sequence(file_api):
     summary = row["route_summary"]
     assert row["result"] == "rejected" and not form["can_confirm_route"] and not summary["can_confirm_route"]
     assert summary["counts"]["operations"] == 3
+    # 10 改写成未登记的“抛光”只是文字更正，保留原绑定；20 两道都改绑到别的已登记工种。
     assert [(item["sequence"], item["change"], item["before"], item["after"]) for item in summary["differences"]] == [
-        (10, "changed", "车削", "抛光"), (20, "changed", "热处理", "车削"), (20, "changed", "热处理", "检验"),
+        (10, "text_corrected", "车削", "抛光"), (20, "changed", "热处理", "车削"), (20, "changed", "热处理", "检验"),
         (30, "removed", "检验", None)]
     shown = [{key: op[key] for key in _SHOWN_OPERATION} for op in form["operations"]]
     assert [item["operation"] for item in summary["differences"]] == shown + [None]
     assert form["baseline"]["operation_count"] == 3
-    assert form["changes"] == {"added": [], "removed": [30], "retained": [], "same_sequence_changed": [10, 20, 20]}
+    assert form["changes"] == {"added": [], "removed": [30], "retained": [], "text_corrected": [10],
+                               "same_sequence_changed": [20, 20]}
 
 
-_UNREGISTERED = "这个工种还没登记，工艺路线可以先确认；归属要先建档，暂时不能据此排产。"
+_UNBOUND = [("source_unknown", "这道工序尚未明确自制或外协归属。"), ("op_type_unbound", "这道工序缺少明确工种。")]
 
 
-@pytest.mark.parametrize("name,before,after,issues", [
-    ("未登记工种", None, None, [("unknown_op_type", _UNREGISTERED)]),
-    ("未登记工种", None, "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('NEW-OP','未登记工种','internal')",
-     [("op_type_unbound", "这道工序还没选定工种；同名工种已经登记，请在归属步骤选定，暂时不能据此排产。")]),
-    ("喷涂", "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PAINT','喷涂','external')", None,
-     [("supplier_missing", "这道工序的供应商未填写。"), ("value_missing", "外协周期未填写。")]),
-], ids=["unregistered", "registered_later", "outsourced_without_supplier"])
-def test_route_previews_report_a_retained_operation_missing_its_binding_alike(file_api, name, before, after, issues):
-    # 先保存只有 10 一道工序的路线，再追加 20 车削：保留下来的 10 沿用原工序的绑定，它缺的工种或供应商要照样报出来，
-    # 表单预检与文件预检的诊断一致，不能只显示“检查通过”。
+@pytest.mark.parametrize("name,before,issues,pending", [
+    ("未登记工种", None, _UNBOUND, "op_type_required"),
+    ("喷涂", "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PAINT','喷涂','external')",
+     [("supplier_missing", "这道工序的供应商未填写。"), ("value_missing", "外协周期未填写。")], "no_supplier_available"),
+], ids=["unregistered", "outsourced_without_supplier"])
+def test_route_previews_report_a_retained_operation_missing_its_binding_alike(file_api, name, before, issues, pending):
+    # 先保存只有 10 一道工序的路线，再追加 20 车削：保留下来的 10 沿用原工序的绑定，它的归属诊断与详情同一套，
+    # 还在等选的那一项单独给出；表单预检与文件预检的诊断一致，不能只显示“检查通过”。
     if before is not None:
         file_api.execute(before)
     file_api.confirm("route_confirm", {"route": {"mode": "text", "route_raw": "10: " + name}, "discard_group_refs": []},
                      "PROC-002")
-    if after is not None:
-        file_api.execute(after)
     route = "10: " + name + "\n20: 车削"
     form = success(file_api.post("route-preview", {"mode": "text", "route_raw": route}, "PROC-002"))["data"]
     [row] = file_api.preview_rows("route", [{"business_code": "PROC-002", "route_raw": route}])["data"]["rows"]
@@ -422,25 +422,34 @@ def test_route_previews_report_a_retained_operation_missing_its_binding_alike(fi
     expected = [{"code": code, "message": message} for code, message in issues]
     retained = next(op for op in form["operations"] if op["sequence"] == 10)
     assert form["changes"]["retained"] == [10] and form["changes"]["added"] == [20]
-    assert retained["issues"] == expected
+    assert retained["issues"] == expected and retained["pending"]["code"] == pending
     assert form["diagnostics"] == [{**issue, "severity": "warning", "sequence": 10} for issue in expected]
     assert summary["can_confirm_route"] and summary["diagnostics"] == form["diagnostics"]
     assert summary["counts"] == form["counts"] == {"operations": 2, "recognized": 2 - (retained["op_type_ref"] is None),
                                                    "unknown": int(retained["op_type_ref"] is None)}
 
 
-def test_hours_file_import_batches_part_changes_and_resets_confirmation_once_per_part(file_api, monkeypatch):
-    """OD8：工时导入按零件批量复用已算变更（区分本行工序工时与外协组周期），同一零件只清一次确认章。"""
-    from core.services.process import template_hours as template_hours_mod
+def test_route_previews_bind_unbound_operation_when_op_type_registered_later(file_api):
+    """先保存未登记工种，再补建同名工种：表单预检与文件预检均原地补绑，精准给出补绑说明并清除缺工种待选。"""
+    file_api.confirm("route_confirm", {"route": {"mode": "text", "route_raw": "10: 未登记工种"}, "discard_group_refs": []},
+                     "PROC-002")
+    file_api.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('NEW-OP','未登记工种','internal')")
+    route = "10: 未登记工种\n20: 车削"
+    form = success(file_api.post("route-preview", {"mode": "text", "route_raw": route}, "PROC-002"))["data"]
+    [row] = file_api.preview_rows("route", [{"business_code": "PROC-002", "route_raw": route}])["data"]["rows"]
+    summary = row["route_summary"]
+    bound = next(op for op in form["operations"] if op["sequence"] == 10)
+    assert form["changes"]["same_sequence_changed"] == [10] and form["changes"]["added"] == [20]
+    assert bound["op_type_ref"] is not None and bound["source_suggestion"] == "internal"
+    assert bound["issues"] == [] and bound["pending"] is None
+    assert "已自动匹配已登记同名工种" in bound["basis"] and "名称已改为另一已登记工种" not in bound["basis"]
+    assert summary["can_confirm_route"] and summary["diagnostics"] == []
+    assert summary["counts"] == form["counts"] == {"operations": 2, "recognized": 2, "unknown": 0}
 
+
+def test_hours_file_import_writes_operation_hours_and_merged_group_cycle(file_api):
+    """工时导入一次写入本行工序工时与合并外协组周期，结算后零件工时章齐全。"""
     file_api.prepare()
-    reset_calls = []
-    orig_reset = template_hours_mod.reset_part_confirmations_from
-
-    def tracked_reset(conn, part_no, stage):
-        reset_calls.append((part_no, stage))
-        return orig_reset(conn, part_no, stage)
-
     preview = file_api.preview_rows(
         "hours",
         [
@@ -450,11 +459,8 @@ def test_hours_file_import_batches_part_changes_and_resets_confirmation_once_per
         ],
     )
     assert preview["data"]["can_confirm"], preview
-    with monkeypatch.context() as patch:
-        patch.setattr(template_hours_mod, "reset_part_confirmations_from", tracked_reset)
-        receipt = success(file_api.file_post("hours", "confirm", file_api.file_body(preview)))
+    receipt = success(file_api.file_post("hours", "confirm", file_api.file_body(preview)))
     assert receipt["result"] == "committed"
-    assert reset_calls == [(PART, "hours")]
     assert [row["result"] for row in receipt["data"]["rows"]] == ["committed", "committed", "committed"]
     with file_api.database() as conn:
         saved = {
@@ -465,8 +471,10 @@ def test_hours_file_import_batches_part_changes_and_resets_confirmation_once_per
             ).fetchall()
         }
         group_days = conn.execute("SELECT total_days FROM ExternalGroups WHERE group_id='PROC-G'").fetchone()[0]
+        part_hours_stamp = conn.execute("SELECT hours_confirmed_at FROM Parts WHERE part_no=?", (PART,)).fetchone()[0]
     assert saved == {10: (0.75, 1.25, None), 20: (0.0, 0.0, 3.25), 30: (0.25, 0.75, None)}
     assert group_days == 8.5
+    assert part_hours_stamp is not None
 
 
 def test_route_file_parses_and_confirms_existing_unparsed_part_with_identical_route_raw(file_api):
@@ -482,7 +490,7 @@ def test_route_file_parses_and_confirms_existing_unparsed_part_with_identical_ro
     assert preview["data"]["can_confirm"], preview
     [row] = preview["data"]["rows"]
     assert row["result"] == "update"
-    assert row["requires_confirmation"] is True
+    assert row["has_batch_reference"] is False
     assert row["route_summary"] is not None and row["route_summary"]["can_confirm_route"] is True
     assert [(d["sequence"], d["change"], d["after"]) for d in row["route_summary"]["differences"]] == [
         (10, "added", "车削"),
@@ -501,19 +509,19 @@ def test_route_file_parses_and_confirms_existing_unparsed_part_with_identical_ro
 
 
 def test_hours_file_unchanged_zero_hour_row_does_not_require_zero_confirmation(file_api):
-    """R5-MIN18：工时文件里本来就是零工时且本轮未改动（changes 为空）的工序，不再误报 zero_confirmation_required。"""
+    """零单件工时复核退场后，工时文件不再返回 zero_review_required，写入 unit_hours=0 直接通过并结算。"""
     file_api.prepare()
     file_api.execute("UPDATE PartOperations SET setup_hours=0, unit_hours=0 WHERE part_no=? AND seq=10", (PART,))
     preview = file_api.preview_rows(
         "hours",
         [
             {"business_code": PART, "sequence": 10, "setup_hours": 0, "unit_hours": 0},
-            {"business_code": PART, "sequence": 30, "setup_hours": 0.25, "unit_hours": 0.75},
+            {"business_code": PART, "sequence": 30, "setup_hours": 0.25, "unit_hours": 0},
         ],
     )
     data = preview["data"]
     assert data["can_confirm"] is True, data
-    assert data["zero_review_required"] is False, data
+    assert "zero_review_required" not in data, data
     by_seq = {row["sequence"]: row for row in data["rows"]}
     assert by_seq[10]["result"] == "unchanged" and by_seq[10]["requires_confirmation"] is False
     assert by_seq[30]["result"] == "update" and by_seq[30]["requires_confirmation"] is False
@@ -522,9 +530,10 @@ def test_hours_file_unchanged_zero_hour_row_does_not_require_zero_confirmation(f
     assert receipt["result"] == "committed"
     with file_api.database() as conn:
         saved = conn.execute(
-            "SELECT setup_hours, unit_hours FROM PartOperations WHERE part_no=? AND seq=30", (PART,)
+            "SELECT setup_hours, unit_hours, hours_confirmed_at FROM PartOperations WHERE part_no=? AND seq=30",
+            (PART,),
         ).fetchone()
-    assert tuple(saved) == (0.25, 0.75)
+    assert (saved[0], saved[1]) == (0.25, 0.0) and saved[2] is not None
 
 
 def test_sequence_domain_is_unified_across_form_route_route_file_and_hours_files(file_api):
@@ -701,54 +710,11 @@ def test_process_route_csv_roundtrips_valid_long_route_above_128kib_and_preserve
     )
 
 
-def test_process_references_by_ids_uses_active_entity_unique_index_after_analyze(file_api, monkeypatch):
-    """R2-MIN-3 & R2-OD-11/13：ANALYZE 后 references_by_ids 走 idx_workbench_refs_active_key 唯一索引点查；无 CR 工作表零临时流复制；单零件工时拒绝异图号。"""
+def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_returns(file_api, monkeypatch):
+    """R2-OD-11/13：单零件工时拒绝异图号；无 CR 工作表零临时流复制。"""
     import openpyxl
 
     from core.services.workbench.facts import process_file_xml
-    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
-
-    with file_api.database() as conn:
-        conn.executemany(
-            "INSERT OR IGNORE INTO OpTypes(op_type_id, name, category) VALUES (?, ?, 'internal')",
-            [(f"OT-IDX-{idx:03d}", f"索引工种-{idx:03d}") for idx in range(100)],
-        )
-        conn.executemany(
-            "INSERT OR IGNORE INTO Suppliers(supplier_id, name, default_days, status) VALUES (?, ?, 2.0, 'active')",
-            [(f"SUP-IDX-{idx:03d}", f"索引供应商-{idx:03d}") for idx in range(100)],
-        )
-        conn.execute("ANALYZE")
-        conn.commit()
-
-        repo = WorkbenchProcessQueryRepository(conn)
-        traced_sql = []
-        conn.set_trace_callback(traced_sql.append)
-        try:
-            references, identities = repo.references_by_ids(
-                {"OT-IDX-001", "OT-IDX-050"},
-                {"SUP-IDX-002", "SUP-IDX-099"},
-            )
-        finally:
-            conn.set_trace_callback(None)
-        assert {row["op_type_id"] for row in references["OpTypes"]} == {"OT-IDX-001", "OT-IDX-050"}
-        assert {row["supplier_id"] for row in references["Suppliers"]} == {"SUP-IDX-002", "SUP-IDX-099"}
-        assert {(row["kind"], row["entity_key"], row["active"]) for row in identities} == {
-            ("op_type", "OT-IDX-001", 1),
-            ("op_type", "OT-IDX-050", 1),
-            ("supplier", "SUP-IDX-002", 1),
-            ("supplier", "SUP-IDX-099", 1),
-        }
-
-        identity_sql = next(sql for sql in traced_sql if "WITH requested" in sql)
-        plan_steps = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + identity_sql)]
-        assert any(
-            "USING INDEX idx_workbench_refs_active_key (kind=? AND entity_key=?)" in step
-            and "SEARCH" in step
-            for step in plan_steps
-        ), plan_steps
-        assert not any("SCAN" in step and "WorkbenchEntityRefs" in step for step in plan_steps), plan_steps
-        assert not any("idx_workbench_refs_kind" in step for step in plan_steps), plan_steps
-        assert not any("USE TEMP B-TREE" in step for step in plan_steps), plan_steps
 
     # R2-OD-11：单零件工时导入遇到异图号报“这一行不属于当前零件”。
     target_ref = file_api.ref()

@@ -6,6 +6,9 @@ from datetime import datetime
 from core.services.workbench.run import compute as compute_module
 from tests.workbench.run_candidate_support import compute, install_representatives
 
+#: 无票首读直调读服务：没有续读票可核范围，绑定只交回事实。
+FIRST_READ = {"bind_snapshot": lambda scope, state: state, "require_scope": lambda *_args, **_kwargs: None}
+
 
 def operation_ref(case, op_id):
     return case.conn.execute(
@@ -23,18 +26,14 @@ def add_pair(case, machine="M2", operator="O2", label=r"备用'甲\N"):
 
 def representative_archive(case, monkeypatch, settings=None, *, count=1, edits=None):
     """Save a real current run with ``count`` representatives, then give chosen ones explicit arrangements."""
-    real_outcomes = compute_module._candidate_outcomes
+    real_compute = compute_module._compute_in_read_snapshot
 
-    def outcomes_with_edits(conn, schedule_input, comparison, *, calendar, validation_context):
-        outcomes = real_outcomes(
-            conn,
-            schedule_input,
-            comparison,
-            calendar=calendar,
-            validation_context=validation_context,
-        )
+    def compute_with_edits(business):
+        computed = real_compute(business)
+        outcomes = dict(computed.candidate_outcomes)
+        candidates = computed.candidate_comparison.candidates
         for index, edit in (edits or {}).items():
-            key = comparison.candidates[index].candidate_key
+            key = candidates[index].candidate_key
             outcome = outcomes[key]
             payload = outcome.validated_payload
             rows = []
@@ -50,15 +49,11 @@ def representative_archive(case, monkeypatch, settings=None, *, count=1, edits=N
                     end_time=datetime.fromisoformat(item["end_time"]),
                 ))
             updated_payload = replace(payload, schedule_rows=list(rows))
-            outcomes[key] = replace(
-                outcome,
-                validated_payload=updated_payload,
-                resolved_intervals={row.op_id: (row.start_time, row.end_time) for row in rows},
-            )
-        return outcomes
+            outcomes[key] = replace(outcome, validated_payload=updated_payload)
+        return replace(computed, candidate_outcomes=outcomes)
 
     with monkeypatch.context() as archived:
         install_representatives(archived, count)
         if edits:
-            archived.setattr(compute_module, "_candidate_outcomes", outcomes_with_edits)
+            archived.setattr(compute_module, "_compute_in_read_snapshot", compute_with_edits)
         return compute(case, settings)

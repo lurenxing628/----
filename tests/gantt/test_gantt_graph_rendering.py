@@ -43,7 +43,8 @@ for (const isCandidate of [false,true]) {
   const component=isCandidate?'RunCandidateGantt':'PlanGantt', data=isCandidate?candidate:plan;
   const model=h.module(isCandidate?'RunCandidateModel.js':'PlanGanttModel.js');
   const Component=h.module(component+'.jsx').default;
-  const choices=[], props={data,prepared:h.prepare(model,data),...(isCandidate?{subject:'候选'}:{graph:GanttGraph.create(data.gantt_graph),baselineSlice:h.slice(),graphSlice:h.slice(),mode:'machine',onModeChange:()=>{}}),query:'',selected:null,onSelect:(task,before)=>choices.push(isCandidate?task:{task,before}),
+  const emptyBaseline={enabled:false,result:null,retainedResult:null,error:null,busy:false,toggle(){},retry(){}};
+  const choices=[], props={data,prepared:h.prepare(model,data),...(isCandidate?{subject:'候选',canCompare:false,changedOps:new Set(),baseline:emptyBaseline,changedOnly:false,onChangedOnlyChange:()=>{},onBaselineSelect:()=>{},selectedSegment:null,baselineSelected:null,locateRequest:null,onConsumeLocate:()=>{},expanded:false,onToggleExpanded:()=>{}}:{graph:GanttGraph.create(data.gantt_graph),baselineSlice:h.slice(),graphSlice:h.slice(),mode:'machine',onModeChange:()=>{}}),query:'',selected:null,onSelect:(task,before)=>choices.push(isCandidate?task:{task,before}),
     onQuery:()=>{},asOf:'2026-05-11T12:00:00'};
   const edges=tree=>h.walk(tree).filter(node=>node.props['data-gantt-edge']);
   const gantt=h.mount(Component,props);
@@ -52,10 +53,13 @@ for (const isCandidate of [false,true]) {
   assert(h.walk(tree).some(node=>node.props.className==='wb-gantt-route-caption'),'The hover caption reserves its slot before interaction');
   assert(h.walk(tree).some(node=>node.type==='button'&&h.text(node.children)==='清除工艺聚焦'&&node.props.disabled),'The clear action reserves its slot before interaction');
   if (!isCandidate) assert.equal(h.walk(tree).filter(node=>node.props['data-gantt-critical']).length,3);
-  const target=tree=>h.walk(tree).find(node=>isCandidate?node.props['data-candidate-lane']:
-    node.props['data-plan-task']===data.tasks[1].task_ref);
-  const pointer={clientX:300,clientY:20};
-  (isCandidate?target(tree).props.onMouseMove:target(tree).props.onMouseEnter)(pointer);
+  // 候选泳道画布与正式甘特 DOM 行的轨道都按绘制几何命中指针下的条（正式甘特的条按钮不接指针）。
+  const target=tree=>isCandidate?h.walk(tree).find(node=>node.props['data-candidate-lane']):
+    h.walk(tree).find(node=>node.props.className==='plan-track'&&h.walk(node).some(child=>child.props['data-plan-task']===data.tasks[1].task_ref));
+  const bar=!isCandidate&&h.walk(tree).find(node=>node.type==='button'&&node.props['data-plan-task']===data.tasks[1].task_ref);
+  const track={getBoundingClientRect:()=>({left:0,top:0}),closest:()=>null};
+  const pointer=isCandidate?{clientX:300,clientY:20}:{clientX:bar.props.style.left+bar.props.style.width/2,clientY:20,currentTarget:track,target:track};
+  target(tree).props.onMouseMove(pointer);
   // The pointer reaches the owning gantt: its route caption and related lines follow the hovered task.
   tree=gantt.update();
   assert.equal(edges(tree).filter(node=>node.props['data-gantt-edge-kind']==='related').length,2);
@@ -94,8 +98,9 @@ try {
     const data=isCandidate?candidate:plan, task=data.tasks[1];
     const Component=h.module(isCandidate?'RunCandidateGantt.jsx':'PlanGantt.jsx').default;
     const model=h.module(isCandidate?'RunCandidateModel.js':'PlanGanttModel.js');
+    const emptyBaseline={enabled:false,result:null,retainedResult:null,error:null,busy:false,toggle(){},retry(){}};
     const tree=h.render(Component,{
-      data,prepared:h.prepare(model,data),...(isCandidate?{subject:'候选'}:{graph:GanttGraph.create(data.gantt_graph),baselineSlice:h.slice(),graphSlice:h.slice(),mode:'machine',onModeChange:()=>{}}),query:'',selected:isCandidate?task:{task,before:false},onSelect:()=>{},onQuery:()=>{},asOf:'2026-05-11T12:00:00'});
+      data,prepared:h.prepare(model,data),...(isCandidate?{subject:'候选',canCompare:false,changedOps:new Set(),baseline:emptyBaseline,changedOnly:false,onChangedOnlyChange:()=>{},onBaselineSelect:()=>{},selectedSegment:null,baselineSelected:null,locateRequest:null,onConsumeLocate:()=>{},expanded:false,onToggleExpanded:()=>{}}:{graph:GanttGraph.create(data.gantt_graph),baselineSlice:h.slice(),graphSlice:h.slice(),mode:'machine',onModeChange:()=>{}}),query:'',selected:isCandidate?task:{task,before:false},onSelect:()=>{},onQuery:()=>{},asOf:'2026-05-11T12:00:00'});
     const nodes=h.walk(tree), rows=nodes.filter(node=>String(node.props.className||'').split(/\s+/).includes(isCandidate?'rc-lane':'plan-lane'));
     const slices=nodes.filter(node=>node.props['data-gantt-graph-lines']);
     assert.equal(rows.length,3); assert.equal(slices.length,rows.length,'Printing must not keep an independently paginating whole-chart SVG');
@@ -154,7 +159,7 @@ const ref=h.reference(100),snapshot='f'.repeat(32),task={task_ref:ref,plan_ref:r
     data_gaps:[],reports:[],voided_reports:[],write_context:{write_token:null,capabilities:{},blocked_reasons:[]},completion_basis:null}};
 // The detail read answers at the network: FieldAPI, transport and FieldContract.detail check the envelope.
 h.serve({['POST /api/workbench/v1/execution/tasks/'+ref]:()=>h.route.envelope({task:h.clone(task)},{snapshot_ref:snapshot,as_of:'2026-10-12T08:00:00'})});
-const props={taskRef:ref,scope:{},snapshot,revision:0,command:h.commandStub({phase:'idle',busy:false}),taskOutOfScope:false,reportRetired:false,onTaskStatus(){}}, detail=h.mount(FieldDetail,props);
+const props={taskRef:ref,scope:{},snapshot,command:h.commandStub({phase:'idle',busy:false}),taskOutOfScope:false,reportRetired:false,onTaskStatus(){},isCurrentOfficial:false,refreshing:false,progress:{locked:false}}, detail=h.mount(FieldDetail,props);
 h.walk(await detail.settle()).find(node=>node.type==='button'&&h.text(node)==='作业时间线').props.onClick({currentTarget:{},preventDefault(){}});
 let nodes=h.walk(detail.update()),bar=nodes.find(node=>node.props.className==='field-timeline-bar planned');
 assert(bar,'A positive interval must render the actual planned bar');
@@ -163,7 +168,7 @@ assert(parseFloat(bar.props.style.width)>0,'Sub-millisecond positive duration mu
 assert(nodes.filter(node=>node.props.className==='wb-gantt-axis-band').every(node=>Number.isFinite(node.props.style.left)&&Number.isFinite(node.props.style.width)));
 task.planned_end=task.planned_start;
 Object.assign(task,{event_kind:'point',duration_seconds:0,occupies_resources:false});
-detail.render({...props,revision:1}); nodes=h.walk(await detail.settle());
+detail.render({...props,snapshot:'e'.repeat(32)}); nodes=h.walk(await detail.settle());
 assert(nodes.some(node=>node.props['data-field-point']==='plan'));
 assert(!nodes.some(node=>node.props.className==='field-timeline-bar planned'),'A real point keeps the existing marker contract');
 return true;

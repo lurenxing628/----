@@ -5,9 +5,13 @@ import io
 import json
 from contextlib import nullcontext
 from copy import deepcopy
+from datetime import datetime
+from types import SimpleNamespace
 
+import pytest
 from openpyxl import load_workbook
 
+from core.models.workbench_run_baseline import baseline_reason
 from core.models.workbench_terms import (
     ADMISSION_STATUS_LABELS,
     BASELINE_KIND_LABELS,
@@ -22,8 +26,11 @@ from core.models.workbench_terms import (
     RECOMMENDATION_STATE_LABELS,
     RESOURCE_VIEW_LABELS,
 )
+from core.services.capacity.plan_calendar_intervals import instant
 from core.services.workbench.facts.decision_metrics import metric_definitions, metric_delta, metric_value
+from core.services.workbench.facts.decision_read_models import build_changeover_metrics
 from core.services.workbench.facts.decision_selection_explanation import selection_explanation
+from core.services.workbench.run.decision_changeovers import changeover_event_ref
 from core.services.workbench.run.decision_recommendation import RecommendationSupport
 from core.services.workbench.run.decision_recommendation_export import (
     COMPLETION_HEADERS,
@@ -32,11 +39,12 @@ from core.services.workbench.run.decision_recommendation_export import (
     REMAINING_HEADERS,
     _explanations,
 )
-from core.services.workbench.run.decision_tradeoffs import aggregate_tradeoffs, tradeoff_entry
+from core.services.workbench.run.decision_tradeoffs import aggregate_tradeoffs, changeover_supports, tradeoff_entry
 from tests.workbench.identity_metadata_support import insert_row
 from tests.workbench.run_candidate_support import BASE, api, compute
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_decision_support import operation_ref
+from tests.workbench.test_changeover_projection import MACHINE, WHOLE_DAY, at, changeovers, task
 from tests.workbench.test_run_decision_api import _assert_summary_matches_full, decision, decision_summary
 from tests.workbench.test_run_decision_impact_api import detail
 
@@ -63,7 +71,7 @@ def test_tradeoffs_prioritize_business_groups_and_keep_all_differences_and_neutr
     for definition in definitions:
         value, direction = values.get(definition["key"], (0, "equal"))
         delta = {"value": value, "state": "comparable", "direction": direction,
-                 "reference_value": 10, "selected_value": 10 + value}
+                 "reference_value": 10, "selected_value": 10 + value, "reference_state": "complete", "selected_state": "complete"}
         if definition["key"] == "scheduled_setup_hours":
             delta.update(value=-2, selected_value=8, state="different_coverage", direction="neutral")
         # 两条比较链只给交付指标传共同排齐集合（已排序、无重复），其余指标传空列表。
@@ -72,7 +80,7 @@ def test_tradeoffs_prioritize_business_groups_and_keep_all_differences_and_neutr
                                       compared_batch_refs=compared if definition["group"] == "delivery" else []))
     original = deepcopy(entries)
     result = aggregate_tradeoffs(entries, definitions)
-    assert len(result["all_differences"]) == len(definitions) == 52
+    assert len(result["all_differences"]) == len(definitions) == 54
     assert result["all_differences"] == original and entries == original
     assert [item["metric_key"] for item in result["benefits"]] == [
         "unplanned_operation_count", "overdue_count", "machine_high_pressure_count"]
@@ -92,12 +100,21 @@ def test_tradeoffs_prioritize_business_groups_and_keep_all_differences_and_neutr
     assert (catalog["operator_high_pressure_count"]["label"], catalog["operator_high_pressure_count"]["unit"]) == ("高负荷人员", "人")
     # 说明句的数与页面差值格（RunDecisionMetrics.jsx 的 deltaText）同一规则：读接口的原始差值，百分数是比率差乘 100，
     # 半位向远离零进位、千位分组；只有舍入后为零的非零差值才写“不到”。期望文字取自页面函数在 node 里的实算。
+    for key, prev_num, sel_num, den, expected_diff, change in (
+            ("machine_utilization_ratio", 7.8, 7.9, 8.0, 0.0125, "增加 1.3 个百分点"),  # 8 小时班多占 6 分钟：精确 1.25 个百分点
+            ("machine_utilization_ratio", 7.7, 7.8, 8.0, 0.0125, "增加 1.3 个百分点"),  # 8 小时班多占 6 分钟：Fraction 消除 1.2499999999999956 尾差
+            ("machine_utilization_ratio", 16.0, 16.1, 160.0, 0.000625, "增加 0.1 个百分点"),  # 160 小时多占 6 分钟：0.0625
+            ("machine_utilization_ratio", 16.0, 15.95, 160.0, -0.0003125, "减少不到 0.1 个百分点"),  # 160 小时容量少占 3 分钟：0.03125
+            ("machine_utilization_ratio", 4.0, 4.016, 8.0, 0.002, "增加 0.2 个百分点")):
+        definition = catalog[key]
+        prev_metric = {**metric_value(prev_num / den, member_unit="machine"), "numerator_hours": prev_num, "denominator_hours": den}
+        sel_metric = {**metric_value(sel_num / den, member_unit="machine"), "numerator_hours": sel_num, "denominator_hours": den}
+        delta = metric_delta(definition, sel_metric, prev_metric)
+        item = tradeoff_entry(definition, delta, scope=definition["scope"], supporting_refs=[], compared_batch_refs=[])
+        assert item["value"] == expected_diff and item["state"] == "comparable"
+        assert item["text"] == definition["label"] + change + "。"
     for key, previous, selected, change in (
-            ("machine_utilization_ratio", 7.8 / 8, 7.9 / 8, "增加 1.3 个百分点"),  # 8 小时班多占 6 分钟：1.25 个百分点
-            ("machine_utilization_ratio", 7.7 / 8, 7.8 / 8, "增加 1.2 个百分点"),  # 原始差乘百是 1.2499999999999956
-            ("machine_utilization_ratio", 16 / 160, 16.1 / 160, "增加 0.1 个百分点"),  # 160 小时多占 6 分钟：0.0625
-            ("machine_utilization_ratio", 16 / 160, 15.95 / 160, "减少不到 0.1 个百分点"),  # 160 小时容量少占 3 分钟：0.03125
-            ("machine_utilization_ratio", 0.5, 0.502, "增加 0.2 个百分点"),
+            ("machine_util_avg", 7.7 / 8, 7.8 / 8, "增加 1.2 个百分点"),  # 原始浮点差乘百是 1.2499999999999956
             ("makespan_hours", 1, 0.999, "减少不到 0.01 小时"),
             ("makespan_hours", 10, 10.125, "增加 0.13 小时"),  # 恰好半位（7 分 30 秒）向远离零进位
             ("makespan_hours", 120.25, 1354.75, "增加 1,234.5 小时")):
@@ -108,13 +125,96 @@ def test_tradeoffs_prioritize_business_groups_and_keep_all_differences_and_neutr
         assert item["text"] == definition["label"] + change + "。"
 
 
+def test_changeover_supports_name_only_the_events_the_other_side_does_not_share():
+    """R18-A2：推荐与值班台共用的切换依据（``changeover_supports``）只看切换次数朝差值方向变化的设备：先消去两侧完全相同的
+    切换（两道工序、工种与报工分段都相同），再把同一对工序与工种的其余切换一对一消去，只指向剩下的事件；次数减少时指向基准一侧。
+    两侧都在设备一上做 a→b→c，所选侧 a 分两段报工，又把 d 从另一台挪到 c 之后：分段不同的 a→b 与完全相同的 b→c 都抵消，
+    依据只有 c→d。设备三两侧各换型一次、只是先后对调，次数没变，不作依据。"""
+    operator = {"ref": "operator:one", "label": "归档人员"}
+    third = {"ref": "machine:three", "label": "第三台"}
+    reference = [task("a", "T1", "车削", at("08:00:00"), at("09:00:00")),
+                 task("b", "T2", "铣削", at("09:00:00"), at("10:00:00")),
+                 task("c", "T1", "车削", at("10:00:00"), at("11:00:00")),
+                 task("d", "T2", "铣削", at("11:00:00"), at("12:00:00"), machine={"ref": "machine:two", "label": "另一台"}),
+                 task("e", "T1", "车削", at("08:00:00"), at("09:00:00"), machine=third),
+                 task("f", "T2", "铣削", at("09:00:00"), at("10:00:00"), machine=third)]
+    selected = [dict(reference[0], retention_reason="report_protected"), *reference[1:3], dict(reference[3], machine=MACHINE),
+                dict(reference[4], start=at("09:00:00"), end=at("10:00:00")), dict(reference[5], start=at("08:00:00"), end=at("09:00:00"))]
+    actual = {"row:a": ((instant(at("08:00:00")), instant(at("08:30:00")), MACHINE, operator),
+                        (instant(at("08:30:00")), instant(at("09:00:00")), MACHINE, operator))}
+    scans = {"reference": changeovers(reference, **WHOLE_DAY), "selected": changeovers(selected, actual, **WHOLE_DAY)}
+    shown = {name: [(event["machine_ref"], event["previous_operation_ref"], event["next_operation_ref"], event["previous_segment_index"])
+                    for event in scans[name]["events"]] for name in scans}
+    assert shown == {
+        "reference": [(MACHINE["ref"], "operation:a", "operation:b", None), ("machine:three", "operation:e", "operation:f", None),
+                      (MACHINE["ref"], "operation:b", "operation:c", None)],
+        "selected": [(MACHINE["ref"], "operation:a", "operation:b", 1), ("machine:three", "operation:f", "operation:e", None),
+                     (MACHINE["ref"], "operation:b", "operation:c", None), (MACHINE["ref"], "operation:c", "operation:d", None)]}
+    definition = next(row for row in metric_definitions() if row["key"] == "type_changeover_count")
+    window = (datetime.fromisoformat(at("00:00:00")), datetime.fromisoformat("2026-09-10T00:00:00"))
+    source = SimpleNamespace(
+        run={"run_ref": "run"}, comparison_mode="candidates", reference_ref="reference", selected_ref="candidate",
+        baseline={"state": "available"}, closed_out_operation_refs=frozenset(), resource_view="selected_batches",
+        operation_refs=frozenset(row["operation_ref"] for row in reference), operation_batch_ref=lambda ref: "batch:one",
+        scope={"range_start": window[0].isoformat(), "range_end": window[1].isoformat()}, window_bounds=window)
+    looked_up = []
+
+    def bounds(side, operation_refs):
+        looked_up.append((side, operation_refs))
+        return dict.fromkeys(operation_refs)
+
+    for side, (before, after) in (("selected", ("reference", "selected")), ("reference", ("selected", "reference"))):
+        previous, current = (build_changeover_metrics(scans[name])["type_changeover_count"] for name in (before, after))
+        delta = metric_delta(definition, current, previous)
+        assert (delta["state"], delta["value"]) == ("comparable", 1 if side == "selected" else -1)
+        events = {"reference": scans[before]["events"], "selected": scans[after]["events"]}
+        [support] = changeover_supports(source, "candidate", definition, delta, events.__getitem__, bounds)
+        extra = scans["selected"]["events"][3]
+        assert (support["kind"], support["side"], support["candidate_ref"]) == ("changeover", side, "candidate")
+        assert support["ref"] == changeover_event_ref(side, extra)
+        assert (support["drill"]["operation_ref"], support["drill"]["selected_row_ref"]) == ("operation:d", "row:d")
+        assert support["drill"]["candidate_ref"] == ("candidate" if side == "selected" else "reference")
+    assert looked_up == [("selected", ["operation:d"]), ("reference", ["operation:d"])]
+    # 差值为 0 或不可比：不读事件也不查边界，调用方只列整页切换明细。
+    for delta in ({"state": "comparable", "value": 0}, {"state": "different_coverage", "value": None}):
+        assert changeover_supports(source, "candidate", definition, delta, pytest.fail, pytest.fail) == []
+
+
+def test_recommendation_export_note_adds_only_the_reason_its_sentence_leaves_out():
+    """R15-A6：两侧范围不同的交付差值，说明句不写具体原因（页面另列“说明 N”）：推荐导出的“说明”格把原因接在句后；
+    缺少可比较数值的说明句已是“指标名：原因”，照原句不重复。两侧各自的状态随取舍条目原样交出。"""
+    definitions = {row["key"]: row for row in metric_definitions()}
+    delivery = {**metric_value(1, total=2, covered_refs=["b1", "b2"], member_unit="batch"), "closed_out_batch_refs": []}
+    changed = tradeoff_entry(definitions["overdue_count"],
+                             metric_delta(definitions["overdue_count"], delivery, delivery, delivery_comparable=False),
+                             scope="common_completed_batches", supporting_refs=[], compared_batch_refs=["b1", "b2"])
+    absent = baseline_reason("no_admission_baseline")
+    missing = tradeoff_entry(definitions["changed_operation_count"], metric_delta(
+        definitions["changed_operation_count"], metric_value(3, total=3, member_unit="operation"),
+        metric_value(None, total=3, unknown=3, reason=absent, member_unit="operation")),
+        scope="full_admission", supporting_refs=[], compared_batch_refs=[])
+    assert (changed["state"], changed["reference_state"], changed["selected_state"]) == ("different_coverage", "complete", "complete")
+    assert (missing["state"], missing["reference_state"], missing["selected_state"]) == ("unavailable", "unavailable", "complete")
+    basis = {"primary_objective": "min_overdue", "target_objectives": ["min_overdue"], "selected_candidate_ref": None,
+             "objective_winners": {"min_overdue": None}, "objective_winner_reasons": {"min_overdue": None},
+             "objective_field_order": {"min_overdue": []}, "selected_score": [], "reason_code": None,
+             "explanation": {"entries": [], "issues": []}}
+    data = {"selection_basis": basis, "recommendation": {"state": "available", "recommendation_type": "partial", "headline": "synthetic",
+            "current_comparison": {"benefits": [], "costs": [], "all_differences": [changed, missing]}}}
+    notes = {row["指标标识"]: row["说明"] for row in _explanations(data) if row["record_kind"] == "difference"}
+    assert notes == {"overdue_count": "超期批次的两侧评价范围不同，按各自范围列出。（交付依据或实绩时间不同）",
+                     "changed_operation_count": "调整工序：" + absent["message"]}
+
+
 def test_selection_explanation_reads_the_saved_business_selection():
     basis = {"primary_objective": "min_changeover",
              "objective_field_order": {"min_changeover": ["failed_ops", "changeover_count", "makespan_hours"],
                                        "min_overdue": ["failed_ops", "overdue_count"]},
-             "selected_score": [0, 1, None], "scoring_scope": {"is_complete": True, "components_known": True}}
+             "selected_score": [0, 1, None], "scoring_scope": {"is_complete": True, "components_known": True},
+             "strategy_cards": None}
+    candidates_by_ref = {"cand-1": {"candidate_ref": "cand-1", "strategy_role": None}}
     recorded = deepcopy(basis)
-    explanation = selection_explanation(basis)
+    explanation = selection_explanation(basis, candidates_by_ref)
     assert explanation["headline"] == "按“最少换型次数”推荐本次找到的最佳完整方案。"
     rows = {item["key"]: item for item in explanation["entries"]}
     assert list(rows) == ["shared_objectives", "score_failed_ops", "score_changeover_count", "score_makespan_hours"]
@@ -123,18 +223,35 @@ def test_selection_explanation_reads_the_saved_business_selection():
             rows["score_changeover_count"]["unit"]) == ("算法工种切换", 1, "次")
     assert rows["score_makespan_hours"]["state"] == "unavailable" and rows["score_makespan_hours"]["selected_value"] is None
     assert explanation["issues"] == [] and basis == recorded
-    partial = selection_explanation(dict(basis, scoring_scope={"is_complete": False, "components_known": True}))
+    partial = selection_explanation(dict(basis, scoring_scope={"is_complete": False, "components_known": True}), candidates_by_ref)
     assert partial["headline"] == "在本次已安排工序和完整批次范围内，按“最少换型次数”推荐最佳方案。" and partial["issues"] == []
-    unknown = selection_explanation(dict(basis, scoring_scope={"is_complete": False, "components_known": False}))
+    unknown = selection_explanation(dict(basis, scoring_scope={"is_complete": False, "components_known": False}), candidates_by_ref)
     assert unknown["headline"] == "已保存算法选中的部分安排；所选范围缺少完整评分依据。"
     assert unknown["issues"] == [{"code": "score_components_unavailable", "message": "所选范围缺少完整评分分量。"}]
+
+    # 策略卡 A 不可用、实际仅生成 B/C 两套方案时，推荐说明按实际套数写“两套”，不硬编码“三套”。
+    two_cards = {
+        "cand-b": {"candidate_ref": "cand-b", "strategy_role": "rush_minimal_shift", "label": "急单最小顺延"},
+        "cand-c": {"candidate_ref": "cand-c", "strategy_role": "global_reoptimize", "label": "整盘重优"},
+    }
+    two_basis = {
+        **basis,
+        "selected_candidate_ref": "cand-b",
+        "strategy_cards": {
+            "insert_only": {"available": False, "reason": "原计划冲突"},
+            "rush_minimal_shift": {"available": True},
+            "global_reoptimize": {"available": True},
+            "objective_winner_candidate_ref": "cand-b",
+        },
+    }
+    two_exp = selection_explanation(two_basis, two_cards)
+    assert "两套" in two_exp["headline"] and "三套" not in two_exp["headline"]
+    assert "本轮生成两套候选方案" in two_exp["entries"][0]["text"]
 
 
 def test_operation_supports_keep_known_changes_and_removed_reference_arrangements(candidate_case, monkeypatch):
     """调整工序的支撑证据与调整计数读同一份保存比较：正式计划之后新增的工序、正式计划里有而候选因缺料未排的工序与换设备
     工序各指向持有安排的一侧；两侧都没有安排的工序不算调整。"""
-    from datetime import datetime
-
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.run.decision import operation_change_metrics_from_sql
     from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
@@ -220,7 +337,8 @@ def test_operation_supports_keep_known_changes_and_removed_reference_arrangement
              "selected_score": [], "reason_code": "primary_objective_best_found",
              "scoring_scope": None, "evidence_state": "complete", "explanation": {"entries": [], "issues": []}}
     entry = tradeoff_entry(definition, {"value": None, "reference_value": None, "selected_value": None,
-                                        "state": "unavailable", "direction": "neutral"},
+                                        "state": "unavailable", "direction": "neutral",
+                                        "reference_state": "unavailable", "selected_state": "unavailable"},
                            scope=definition["scope"], supporting_refs=changed, compared_batch_refs=[])
     data = {"selection_basis": basis, "recommendation": {"state": "available", "recommendation_type": "partial", "headline": "synthetic",
             "current_comparison": {"benefits": [], "costs": [], "all_differences": [entry]}}}
@@ -228,6 +346,48 @@ def test_operation_supports_keep_known_changes_and_removed_reference_arrangement
     assert removed_export and all(row["相关明细候选编号"] == selected for row in removed_export)
     filters = {row["相关明细筛选字段"]: row["相关明细筛选值"] for row in removed_export}
     assert filters["side"] == "reference" and filters["reference_view"] is True and filters["plan_ref"] == plan["plan_ref"]
+
+
+def test_batch_supports_open_the_batch_among_every_delivery_state(candidate_case):
+    """R17-A2：采用后 B1 工时从 2 小时改为 10 小时，再排时越过 9 日交期。推荐与值班台的超期依据同一构造：打开批次明细里的
+    B1，交付筛选放开为全部，批次身份同时写在目标顶层。人员指标的集合依据按人员打开资源明细。"""
+    from core.models.workbench_run_candidate import RunCandidateReadScope
+    from core.services.workbench.run.candidate_comparison import read_candidate_comparison
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
+    from tests.workbench.run_decision_support import FIRST_READ
+
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET quantity=1, due_date='2026-09-09' WHERE batch_id='B1'")
+    refs = []
+    for number, hours in ((1, 2), (2, 10)):
+        case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (hours, case.op_id))
+        case.conn.commit()
+        accepted = case.accept(key="rec-batch-support-run-" + str(number))
+        result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        refs.append(result["candidates"][0]["candidate_ref"])
+        if number == 1:
+            service(case.conn).adopt(refs[0], preview(case, refs[0]), "rec-batch-support-adoption", INTENT)
+    window = {"range_start": "2026-09-09T00:00:00", "range_end": "2026-09-26T00:00:00"}
+    client, _ = api(case)
+    recommended = {row["metric_key"]: row for row in decision_summary(
+        client, result["run_ref"], comparison_mode="admission_official", selected_candidate_ref=refs[1], **window,
+    )["data"]["recommendation"]["current_comparison"]["all_differences"]}
+    dashboard, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(refs[1], **window), **FIRST_READ)
+    shown = {row["metric_key"]: row for row in dashboard["tradeoffs"]["all_differences"]}
+    b1 = case.ref("batch", "B1")
+    for name in ("overdue_count", "total_tardiness_hours"):
+        assert recommended[name]["direction"] == "worse"
+        [support] = recommended[name]["supporting_refs"]
+        assert (support["kind"], support["ref"], support["side"], support["drill"]["batch_ref"]) == ("batch", b1, "selected", b1)
+        assert (support["drill"]["comparison_tab"], support["drill"]["detail_query"]) == ("batches", {"batch_ref": b1, "delivery_filter": "all"})
+        assert shown[name]["supporting_refs"] == recommended[name]["supporting_refs"]
+    # 只有一名人员：加权占用分布差异两侧都是 0，差值没有单资源可拆，挂人员集合。
+    assert (recommended["operator_balance_cv"]["state"], recommended["operator_balance_cv"]["value"]) == ("comparable", 0)
+    [collection] = recommended["operator_balance_cv"]["supporting_refs"]
+    assert (collection["kind"], collection["drill"]["comparison_tab"]) == ("collection", "resources")
+    assert collection["drill"]["detail_query"] == {"resource_kind": "operator"}
+    assert shown["operator_balance_cv"]["supporting_refs"] == recommended["operator_balance_cv"]["supporting_refs"]
 
 
 def test_unspecified_due_is_excluded_from_common_completed_delivery(candidate_case):
@@ -336,7 +496,7 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
     assert (conclusion["范围"], conclusion["状态"], conclusion["比较对象值"]) == (
         METRIC_SCOPE_LABELS["full_admission"], "已有推荐方案", "有工序未排齐")
     differences = {row["指标标识"]: row for row in rows if row["record_kind"] == "difference"}
-    assert len(differences) == 52
+    assert len(differences) == 54
     definitions = {entry["key"]: entry for entry in data["metric_definitions"]}
     for entry in recommendation["current_comparison"]["all_differences"]:
         exported = differences[entry["metric_key"]]
@@ -344,9 +504,12 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
         assert exported["指标版本"] == entry["metric_version"]
         assert exported["范围"] == METRIC_SCOPE_LABELS[entry["scope"]] and exported["来源"] == METRIC_SOURCE_LABELS[entry["source"]]
         assert exported["状态"] == RECOMMENDATION_STATE_LABELS[entry["state"]]
-        # 没有差值写“完整差值待确认”，有数（含 0）才写方向词表的中文。
-        assert exported["变化方向"] == ("完整差值待确认" if entry["value"] is None else DECISION_DIRECTION_LABELS[entry["direction"]])
-        assert exported["说明"] == entry["text"]
+        # 两侧都不适用写“本范围不适用”，其余没有差值写“完整差值待确认”，有数（含 0）才写方向词表的中文。
+        assert exported["变化方向"] == (RECOMMENDATION_STATE_LABELS["not_applicable"] if entry["state"] == "not_applicable" else "完整差值待确认" if entry["value"] is None else DECISION_DIRECTION_LABELS[entry["direction"]])
+        # 说明句没写出的原因（不是“指标名：原因”，页面另列为“说明 N”）接在句后括号里；句子已写出原因的照原句。
+        reason = entry["reason"]
+        appended = reason is not None and entry["text"] != entry["label"] + "：" + reason["message"]
+        assert exported["说明"] == (entry["text"] + "（" + reason["message"] + "）" if appended else entry["text"])
         for field, key in (("基准值", "reference_value"), ("比较对象值", "selected_value"), ("差值", "value")):
             if entry[key] is None:
                 assert exported[field] == ""
@@ -355,6 +518,9 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
                 assert float(exported[field]) == round(entry[key] * 100, 10)
             else:
                 assert float(exported[field]) == entry[key]
+    # 两份候选的计算用时都不适用：说明写具体原因（共同优化计时），不只写“不适用”。
+    shared_run_time = "计算用时：计算用时属于本轮共同优化。"
+    assert differences["elapsed_seconds"]["说明"] == shared_run_time
     supports = [row for row in rows if row["record_kind"] == "support"]
     support_targets = {(entry["metric_key"], support["ref"] or ""): support["drill"]["candidate_ref"]
                        for entry in recommendation["current_comparison"]["all_differences"] for support in entry["supporting_refs"]}
@@ -405,6 +571,8 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
                 key = values[index["指标标识"]].value
                 assert values[index["指标版本"]].value == definitions[key]["metric_version"]
                 assert values[index["指标版本"]].data_type == "s"
+                if key == "elapsed_seconds":
+                    assert values[index["说明"]].value == shared_run_time
             elif values[index["record_kind"]].value == "fixed_selection":
                 fixed_cells[values[index["指标标识"]].value] = values
         assert set(fixed_cells) == set(expected_fixed)
@@ -472,13 +640,29 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
     assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
 
 
-def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_export_index(candidate_case):
-    """具体切换事件的推荐依据直达甘特并带齐分段序号（含 0），仅在导出表白名单中同步保留。"""
-    from datetime import datetime
+def _changeover_collection(item):
+    """切换差值为零或不可比：依据只是整页切换明细，不读事件。"""
+    [support] = item["supporting_refs"]
+    assert (support["kind"], support["ref"], support["side"]) == ("collection", None, "selected")
+    assert (support["drill"]["comparison_tab"], support["drill"]["detail_query"]) == ("changeovers", {})
+    return support
 
+
+def _event_drill(item):
+    """切换明细页同一事件后一道工序的甘特定位，去掉明细页自带的返回页签，就是依据该有的定位。"""
+    return {key: value for key, value in item["drill"]["next"].items() if key != "comparison_tab"}
+
+
+def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_export_index(candidate_case, monkeypatch):
+    """R18-A2：正式计划把 B1 第 1 道（车）放 M1、B2 第 1 道与 B1 第 2 道（都精车）放 M2，没有切换；两道第 1 道都分两段在 M1、M2
+    报实绩后再排，推荐方案在两台设备各多一次切换（分段 0、1）。推荐依据不读安排明细，直达这两段后一道工序的甘特位置，与切换
+    明细页同一事件的定位逐字段相同，导出带齐分段序号；有切换设备数按设备打开切换明细的所选侧。值班台同一比较给出同样两条依据。
+    以推荐方案自身为基准，两项差值都是 0，依据都只是整页切换明细。"""
+    from core.services.workbench.run.decision_source import DecisionSource
     from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.dashboard_support import api as dashboard_api
     from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
-    from tests.workbench.run_decision_support import add_pair
+    from tests.workbench.run_decision_support import add_pair, representative_archive
 
     case = candidate_case
     day = "2026-09-09"
@@ -488,19 +672,19 @@ def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_expor
         case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,'T2')", (machine_id,))
     case.batch("B2", quantity=3)
     op_b2 = case.operation("B2", seq=1, op_type_id="T2", op_type_name="精车", setup_hours=0, unit_hours=1)
-    # B1 第 2 道（T2，未报工）让下一轮仍有可排工序。
-    case.operation("B1", seq=2, op_type_id="T2", op_type_name="精车")
+    # B1 第 2 道（精车，未报工）让下一轮仍有可排工序。
+    op_finish = case.operation("B1", seq=2, op_type_id="T2", op_type_name="精车")
     case.conn.commit()
-    first_accepted = case.accept(key="rec-changeover-seg-run-1", settings=case.settings("B1", "B2", start_date=day))
-    first_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
-        first_accepted["run_ref"], admit_claim=nullcontext(True))
-    assert first_result is not None
-    version = service(case.conn).adopt(
-        first_result["candidates"][0]["candidate_ref"],
-        preview(case, first_result["candidates"][0]["candidate_ref"]),
-        "rec-changeover-seg-adopt-1",
-        INTENT,
-    )["data"]["official_plan"]["version"]
+
+    def apart(row):
+        machine = "M1" if row["op_id"] == case.op_id else "M2"
+        row.update(machine_id=machine, operator_id="O" + machine[1])
+
+    _, first_refs = representative_archive(case, monkeypatch, case.settings("B1", "B2", start_date=day), edits={0: apart})
+    version = service(case.conn).adopt(first_refs[0], preview(case, first_refs[0]), "rec-changeover-seg-adopt-1",
+                                       INTENT)["data"]["official_plan"]["version"]
+    assert {row[0]: row[1] for row in case.conn.execute("SELECT op_id, machine_id FROM Schedule WHERE version=?", (version,))} == {
+        case.op_id: "M1", op_b2: "M2", op_finish: "M2"}
     m1, m2 = case.ref("machine", "M1"), case.ref("machine", "M2")
     o1, o2 = case.ref("operator", "O1"), case.ref("operator", "O2")
     for op_id, first_hour in ((case.op_id, 8), (op_b2, 9)):
@@ -518,68 +702,86 @@ def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_expor
     assert second_result is not None and second_result["state"] == "complete", second_result
     run_ref = second_result["run_ref"]
     selected_ref = second_result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
-    summary_doc = decision_summary(client, run_ref, selected_candidate_ref=selected_ref, reference_candidate_ref=selected_ref)
+    client, statements = api(case)
+    names = ("type_changeover_count", "changed_machine_count")
+
+    # 以推荐方案自身为基准：两侧事件相同，差值为 0，不定位具体切换。
+    own = decision_summary(client, run_ref, selected_candidate_ref=selected_ref, reference_candidate_ref=selected_ref)["data"]
+    diffs = {item["metric_key"]: item for item in own["recommendation"]["current_comparison"]["all_differences"]}
+    for name in names:
+        assert (diffs[name]["state"], diffs[name]["value"], diffs[name]["selected_value"]) == ("comparable", 0, 2)
+        assert _changeover_collection(diffs[name])["drill"]["candidate_ref"] == selected_ref
+
+    # 对比正式计划：切换依据只读保存的事件与工序边界，不解码安排明细。
+    official = {"selected_candidate_ref": selected_ref, "comparison_mode": "admission_official"}
+    reads, orig_arr, orig_intervals = [], DecisionSource.operation_arrangements, DecisionSource.task_intervals
+    statements.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(DecisionSource, "operation_arrangements", lambda self, key: (reads.append(key), orig_arr(self, key))[1])
+        patch.setattr(DecisionSource, "task_intervals", lambda self, key: (reads.append(key), orig_intervals(self, key))[1])
+        summary_doc = decision_summary(client, run_ref, **official)
+    assert reads == [] and not any("arrangements_json" in sql for sql in statements)
     data, snapshot = summary_doc["data"], summary_doc["meta"]["snapshot_ref"]
-    changeover_entry = next(
-        item for item in data["recommendation"]["current_comparison"]["all_differences"]
-        if item["metric_key"] == "type_changeover_count"
-    )
-    supports = changeover_entry["supporting_refs"]
-    assert len(supports) == 2
-    by_machine = {item["drill"]["resource_ref"]: item for item in supports}
-    assert set(by_machine) == {m1, m2}
-    next_op_ref = operation_ref(case, op_b2)
-    next_row_refs = {item["drill"]["selected_row_ref"] for item in supports}
-    assert len(next_row_refs) == 1
-    [next_row_ref] = next_row_refs
-    assert len({item["ref"] for item in supports}) == 2
-    for machine, segment in ((m1, 0), (m2, 1)):
-        support = by_machine[machine]
+    recommended = data["recommendation"]["candidate_ref"]
+    assert recommended == selected_ref
+    diffs = {item["metric_key"]: item for item in data["recommendation"]["current_comparison"]["all_differences"]}
+    for name in names:
+        assert (diffs[name]["state"], diffs[name]["reference_value"], diffs[name]["selected_value"]) == ("comparable", 0, 2)
+    supports = diffs["type_changeover_count"]["supporting_refs"]
+    events = detail(client, run_ref, "changeovers", event_side="selected", **official)["data"]["items"]
+    assert [item["ref"] for item in supports] == [item["event_ref"] for item in events]
+    next_op_ref, [next_row_ref] = operation_ref(case, op_b2), {item["next_row_ref"] for item in events}
+    for support, event, (machine, segment) in zip(supports, events, ((m1, 0), (m2, 1))):
         drill = support["drill"]
-        assert support["kind"] == "changeover" and support["side"] == "selected"
-        assert "comparison_tab" not in drill and "detail_query" not in drill
-        assert "selected_candidate_ref" not in drill
-        assert drill["resource_kind"] == "machine" and drill["resource_ref"] == machine
-        assert drill["operation_ref"] == next_op_ref and drill["selected_row_ref"] == next_row_ref
+        assert (support["kind"], support["side"], support["candidate_ref"]) == ("changeover", "selected", recommended)
+        assert drill == _event_drill(event)
+        assert not {"comparison_tab", "detail_query", "selected_candidate_ref"} & set(drill)
+        assert (drill["candidate_ref"], drill["resource_kind"], drill["resource_ref"]) == (recommended, "machine", machine)
+        assert (drill["operation_ref"], drill["selected_row_ref"], drill["selected_segment_index"]) == (next_op_ref, next_row_ref, segment)
         assert support["ref"].startswith(f"selected:{machine}:") and support["ref"].endswith(f":{next_row_ref}:{segment}")
-        assert drill["selected_segment_index"] == segment
-        assert drill["candidate_ref"] == data["recommendation"]["candidate_ref"]
+    # 有切换设备数：只在所选侧切换的两台设备，各自打开切换明细里这台设备的所选侧事件。
+    machine_supports = diffs["changed_machine_count"]["supporting_refs"]
+    assert [item["ref"] for item in machine_supports] == sorted((m1, m2))
+    for support in machine_supports:
+        drill = support["drill"]
+        assert (support["kind"], support["side"], support["candidate_ref"]) == ("resource", "selected", recommended)
+        assert (drill["candidate_ref"], drill["selected_candidate_ref"], drill["comparison_tab"]) == (recommended, recommended, "changeovers")
+        assert drill["detail_query"] == {"machine_ref": support["ref"], "event_side": "selected"}
+        shown = detail(client, run_ref, "changeovers", **official, **drill["detail_query"])["data"]["items"]
+        assert [item["event_ref"] for item in shown] == [event["event_ref"] for event in events
+                                                         if event["machine_ref"] == support["ref"]]
 
-    csv_response = client.get(
-        BASE + "/runs/" + run_ref + "/decision/export",
-        query_string={
-            "selected_candidate_ref": selected_ref,
-            "reference_candidate_ref": selected_ref,
-            "snapshot_ref": snapshot,
-            "section": "recommendation",
-            "format": "csv",
-        },
-    )
+    csv_response = client.get(BASE + "/runs/" + run_ref + "/decision/export",
+                              query_string={**official, "snapshot_ref": snapshot, "section": "recommendation", "format": "csv"})
     assert csv_response.status_code == 200, csv_response.get_data(as_text=True)
-    rows = list(csv.DictReader(io.StringIO(csv_response.data.decode("utf-8-sig"))))
-    seg_rows = [
-        row for row in rows
-        if row["record_kind"] == "support"
-        and row["指标标识"] == "type_changeover_count"
-        and row["相关明细筛选字段"] == "selected_segment_index"
-    ]
-    assert {row["相关明细筛选值"] for row in seg_rows} == {"0", "1"}
-    assert {row["相关明细永久编号"] for row in seg_rows} == {item["ref"] for item in supports}
-    assert len({row["相关明细永久编号"] for row in seg_rows}) == 2
-    assert all(row["相关明细页签"] == "gantt" for row in seg_rows)
+    rows = [row for row in csv.DictReader(io.StringIO(csv_response.data.decode("utf-8-sig"))) if row["record_kind"] == "support"]
+    seg_rows = [row for row in rows if row["指标标识"] == "type_changeover_count" and row["相关明细筛选字段"] == "selected_segment_index"]
+    assert {(row["相关明细永久编号"], row["相关明细筛选值"]) for row in seg_rows} == {
+        (item["ref"], str(item["drill"]["selected_segment_index"])) for item in supports}
+    assert {row["相关明细页签"] for row in rows if row["指标标识"] == "type_changeover_count"} == {"gantt"}
+    machine_rows = [row for row in rows if row["指标标识"] == "changed_machine_count"]
+    assert {(row["相关明细永久编号"], row["相关明细页签"], row["相关明细筛选字段"], row["相关明细筛选值"]) for row in machine_rows} == {
+        (ref, "changeovers", field, value) for ref in (m1, m2)
+        for field, value in (("side", "selected"), ("machine_ref", ref), ("event_side", "selected"))}
+
+    # 值班台按同一规则、同一比较窗给出同样两条依据。
+    dashboard = dashboard_api(case).get("/api/workbench/v1/dashboard/candidates/" + selected_ref + "/comparison")
+    assert dashboard.status_code == 200, dashboard.get_json()
+    entry = next(item for item in dashboard.get_json()["data"]["tradeoffs"]["all_differences"]
+                 if item["metric_key"] == "type_changeover_count")
+    assert (entry["state"], entry["value"]) == ("comparable", 2)
+    assert entry["supporting_refs"] == supports
 
 
-def test_recommendation_stability_and_changeover_supports_skip_arrangements_and_keep_point_and_predecessor_drills(
+def test_recommendation_stability_supports_skip_arrangements_and_changeover_details_keep_point_and_predecessor_drills(
     candidate_case, monkeypatch
 ):
-    """稳定性证据与换型证据在默认决策摘要上零加载 arrangements_json / operation_arrangements / task_intervals，
-    逐字段与全量安排钻取一致，且保留点事件 +1us 边界与换型明细页范围外前序工序钻取。"""
-    from datetime import datetime, timedelta
+    """稳定性证据在默认决策摘要上零加载 arrangements_json / operation_arrangements / task_intervals，逐字段与全量安排
+    钻取一致；两侧切换次数相同，切换依据只给整页明细。保留点事件 +1us 边界与换型明细页范围外前序工序钻取。"""
+    from datetime import timedelta
 
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.facts.decision_read_models import task_bounds as resolve_task_bounds
-    from core.services.workbench.run.decision_changeovers import changeover_event_drill
     from core.services.workbench.run.decision_impact import drill_target
     from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
     from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -614,7 +816,10 @@ def test_recommendation_stability_and_changeover_supports_skip_arrangements_and_
     v1_ref = first_result["candidates"][0]["candidate_ref"]
     service(case.conn).adopt(v1_ref, preview(case, v1_ref), "rec-zero-decode-adopt-v1", INTENT)
 
-    # 采用后再给 B2 追加一道零时长点事件工序（setup=0, unit=0），第二轮排产只选 B2（总计 3 道工序）。
+    from tests.workbench.batch_support import withdraw_batch
+
+    withdraw_batch(case.conn, "B1")
+    # 采用后撤出 B1，再给 B2 追加一道零时长点事件工序（setup=0, unit=0），第二轮排产只选 B2（总计 3 道工序）。
     op_point = case.operation("B2", seq=3, op_type_id="T2", op_type_name="Drilling", setup_hours=0.0, unit_hours=0.0,
                               machine_id="M2", operator_id="O2")
     case.conn.commit()
@@ -629,9 +834,9 @@ def test_recommendation_stability_and_changeover_supports_skip_arrangements_and_
             row.update(machine_id="M1", operator_id="O1")
 
     run_ref, refs = representative_archive(
-        case, monkeypatch, case.settings("B2", start_date="2026-09-09"), edits={0: edit_candidate},
+        case, monkeypatch, case.settings("B2", start_date="2026-09-09"), edits={1: edit_candidate},
     )
-    selected = refs[0]
+    selected = refs[1]
     point_op_ref = operation_ref(case, op_point)
     changeover_op_ref = operation_ref(case, op_changeover)
 
@@ -653,10 +858,12 @@ def test_recommendation_stability_and_changeover_supports_skip_arrangements_and_
     diffs = {item["metric_key"]: item for item in summary_doc["data"]["recommendation"]["current_comparison"]["all_differences"]}
     stability_supports = diffs["changed_operation_count"]["supporting_refs"]
     machine_supports = diffs["machine_change_count"]["supporting_refs"]
-    changeover_supports = diffs["type_changeover_count"]["supporting_refs"]
     assert {point_op_ref, changeover_op_ref} <= {item["ref"] for item in stability_supports}
     assert [item["ref"] for item in machine_supports] == [changeover_op_ref]
-    assert len(changeover_supports) == 1 and changeover_supports[0]["drill"]["operation_ref"] == changeover_op_ref
+    # 正式计划在 M1 上 B1 后接 B2 第 1 道、推荐方案在 M1 上 B2 第 1 道后接第 2 道，各切换一次：差值为 0，不指向任何一侧的事件。
+    for name in ("type_changeover_count", "changed_machine_count"):
+        assert (diffs[name]["state"], diffs[name]["reference_value"], diffs[name]["selected_value"]) == ("comparable", 1, 1)
+        _changeover_collection(diffs[name])
 
     # 与基于全量 operation_arrangements + task_intervals 计算出的钻取逐字段比对。
     store = CandidateStore(case.conn)
@@ -686,22 +893,6 @@ def test_recommendation_stability_and_changeover_supports_skip_arrangements_and_
             expected["candidate_ref"] = selected
             expected.update(resource_view=source.resource_view, selected_row_ref=task["row_ref"])
             assert item["drill"] == expected
-
-        event = source.changeovers.events(selected)[0]
-        next_task = sel_arr[event["next_operation_ref"]]
-        expected_changeover_drill = changeover_event_drill(
-            source,
-            event,
-            prefix="next",
-            side="selected",
-            candidate_ref=selected,
-            batch_ref=next_task["batch_ref"],
-            operation_ref=next_task["operation_ref"],
-            row_ref=next_task["row_ref"],
-            window_bounds=source.window_bounds,
-            task_bounds=resolve_task_bounds([next_task], sel_intervals),
-        )
-        assert changeover_supports[0]["drill"] == expected_changeover_drill
 
         # 点事件在窗口终点时，稳定性证据的 +1us 边界仍然完整保留。
         point_dt = sel_intervals[sel_arr[point_op_ref]["row_ref"]][0]
@@ -800,3 +991,246 @@ def test_requirement_exports_name_external_merge_rules_and_leave_internal_cells_
     # 内制工序做到窗口当天快收工，外协三道都排不进窗口，留作剩余需求。
     assert {row["工序永久编号"]: row["外协合并模式"] for row in remaining} == {
         operation_ref(case, external[seq]): labels[str(seq)] for seq in (2, 3, 4)}
+
+
+def test_recommendation_changeover_decrease_points_at_the_reference_candidate(candidate_case):
+    """R18-A2：主目标是“切换更少”时推荐 M1 上少切换一次的方案（compute_two_objectives）。以另一份方案为基准，切换次数差值为
+    -1，依据落在基准一侧：基准方案的两次切换推荐方案都没有，甘特定位打开基准方案本身，与切换明细页基准侧同一事件逐字段相同。
+    两份方案都只在 M1 上切换，有切换设备数差值为 0，只给整页切换明细。"""
+    from tests.workbench.run_candidate_support import compute_two_objectives
+
+    case = candidate_case
+    case.config(objective="min_changeover")
+    run_ref, refs = compute_two_objectives(case)
+    client, _ = api(case)
+    recommended = decision_summary(client, run_ref)["data"]["recommendation"]["candidate_ref"]
+    [reference_ref] = [ref for ref in refs if ref != recommended]
+    query = {"selected_candidate_ref": recommended, "reference_candidate_ref": reference_ref}
+    diffs = {item["metric_key"]: item for item in
+             decision_summary(client, run_ref, **query)["data"]["recommendation"]["current_comparison"]["all_differences"]}
+    entry = diffs["type_changeover_count"]
+    assert (entry["state"], entry["value"], entry["reference_value"], entry["selected_value"]) == ("comparable", -1, 2, 1)
+    events = detail(client, run_ref, "changeovers", **query)["data"]["items"]
+    pairs = {side: {(event["previous_operation_ref"], event["next_operation_ref"]) for event in events if event["event_side"] == side}
+             for side in ("reference", "selected")}
+    assert len(pairs["reference"]) == 2 and not pairs["reference"] & pairs["selected"]
+    removed = [event for event in events if event["event_side"] == "reference"]
+    assert [support["ref"] for support in entry["supporting_refs"]] == [event["event_ref"] for event in removed]
+    for support, event in zip(entry["supporting_refs"], removed):
+        assert (support["kind"], support["side"], support["candidate_ref"]) == ("changeover", "reference", recommended)
+        assert support["drill"] == _event_drill(event) and support["drill"]["candidate_ref"] == reference_ref
+    machines = diffs["changed_machine_count"]
+    assert (machines["state"], machines["value"], machines["selected_value"]) == ("comparable", 0, 1)
+    assert _changeover_collection(machines)["drill"]["reference_candidate_ref"] == reference_ref
+
+
+def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batches(candidate_case, monkeypatch):
+    """R3-B2 + C4-3：受理 2 批、共同排齐 1 批时，RecommendationSupport.batches 仅按共同排齐批次查 impact
+    且 0 次读取两侧交付行，绝不扫描全量 impacts；无共同排齐批次真实方向 neutral 时 0 次查库；
+    默认窗推荐候选与自身比较（资源零差值）时 window_row / 资源窗口批量测量 0 次。"""
+    from core.services.workbench.facts.candidate_store import CandidateStore
+    from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_candidate_adoption_support import INTENT
+    from tests.workbench.run_candidate_adoption_support import service as adoption_service
+
+    def _run_key(key, settings):
+        accepted = case.accept(key=key, settings=settings)
+        finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+            accepted["run_ref"], admit_claim=nullcontext(True)
+        )
+        assert finished is not None and finished["state"] in ("complete", "partial"), finished
+        return finished["run_ref"], [row["candidate_ref"] for row in finished["candidates"]]
+
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id='B1'")
+    case.batch("B2", due_date="2026-09-09")
+    b2_op = case.operation("B2", seq=1, setup_hours=1, unit_hours=0)
+    case.conn.commit()
+    v1_run_ref, v1_refs = _run_key("r3-b2-rec-base-run-01", case.settings("B1", "B2"))
+    adopter = adoption_service(case.conn)
+    checked = adopter.preview(v1_refs[0])
+    assert checked["validation"]["can_adopt"], checked
+    adopted = adopter.adopt(v1_refs[0], checked["write_context"]["write_token"], "r3-b2-rec-adopt-official-v1", INTENT)
+    assert adopted["result"] == "committed", adopted
+
+    # B2 工时超出窗口导致新排产中 B2 未排齐，同时次日起排令 B1 完工推迟、拖期恶化，使共同排齐集仅为 {B1}。
+    case.conn.execute("UPDATE BatchOperations SET setup_hours=100.0 WHERE id=?", (b2_op,))
+    case.conn.commit()
+    run_ref, refs = _run_key("r3-b2-rec-cmp-run-02", case.settings("B1", "B2", start_date="2026-09-11"))
+    selected = refs[0]
+    b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
+
+    store = CandidateStore(case.conn)
+    with store.snapshot():
+        source = DecisionSource(
+            store,
+            run_ref,
+            admitted_query=admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=selected),
+        )
+        common = source.completion.common(selected)
+        assert set(source.batch_refs) == {b1_ref, b2_ref}
+        assert common["common_completed_batch_refs"] == [b1_ref]
+
+        list_calls = []
+        impact_ref_calls = []
+        delivery_ref_calls = []
+        orig_impacts = source.impacts_repo.impacts_by_batch_refs
+        orig_deliveries = source.side_delivery_rows
+
+        def _forbid_list_impacts(*args, **kwargs):
+            list_calls.append((args, kwargs))
+            raise AssertionError("RecommendationSupport.batches should not call list_impacts")
+
+        def _tracked_impacts(**kwargs):
+            impact_ref_calls.append(list(kwargs["batch_refs"]))
+            return orig_impacts(**kwargs)
+
+        def _tracked_deliveries(key, batch_refs):
+            delivery_ref_calls.append((key, list(batch_refs)))
+            return orig_deliveries(key, batch_refs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(source.impacts_repo, "list_impacts", _forbid_list_impacts)
+            mp.setattr(source.impacts_repo, "impacts_by_batch_refs", _tracked_impacts)
+            mp.setattr(source, "side_delivery_rows", _tracked_deliveries)
+            supports = RecommendationSupport(source, selected).batches("worse", "total_tardiness_hours")
+
+        assert list_calls == []
+        assert impact_ref_calls == [[b1_ref]]
+        assert delivery_ref_calls == []
+        assert [item["ref"] for item in supports] == [b1_ref]
+
+    # 无共同排齐批次（受理时无正式计划）：真实方向为 neutral，0 次 impacts / delivery 查询
+    with store.snapshot():
+        empty_source = DecisionSource(
+            store,
+            v1_run_ref,
+            admitted_query=admit_decision_query(comparison_mode="admission_official"),
+        )
+        empty_common = empty_source.completion.common(empty_source.selected_ref)
+        assert empty_common["common_completed_batch_refs"] == []
+        assert empty_common["metric_deltas"]["total_tardiness_hours"]["direction"] == "neutral"
+        empty_impact_calls = []
+        empty_delivery_calls = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                empty_source.impacts_repo,
+                "impacts_by_batch_refs",
+                lambda **kw: empty_impact_calls.append(kw),
+            )
+            mp.setattr(
+                empty_source,
+                "side_delivery_rows",
+                lambda *a, **kw: empty_delivery_calls.append((a, kw)),
+            )
+            assert RecommendationSupport(empty_source, empty_source.selected_ref).batches("neutral", "total_tardiness_hours") == []
+        assert empty_impact_calls == [] and empty_delivery_calls == []
+
+    # C4-3：默认窗推荐候选与自身比较（资源指标零差值）时，window_row 与资源窗口批量测量 0 次
+    from core.services.workbench.run.decision_resource_engine import DecisionResources
+
+    window_row_calls = []
+    prepare_calls = []
+    orig_window_row = DecisionResources.window_row
+    orig_prepare_windows = DecisionResources.prepare_windows
+
+    def _tracked_window_row(self, key, ref, *args, **kwargs):
+        window_row_calls.append((key, ref))
+        return orig_window_row(self, key, ref, *args, **kwargs)
+
+    def _tracked_prepare_windows(self, keys, resources, threshold):
+        prepare_calls.append((list(keys), [row["ref"] for row in resources]))
+        return orig_prepare_windows(self, keys, resources, threshold)
+
+    client, _ = api(case)
+    with monkeypatch.context() as mp:
+        mp.setattr(DecisionResources, "window_row", _tracked_window_row)
+        mp.setattr(DecisionResources, "prepare_windows", _tracked_prepare_windows)
+        own_summary = decision_summary(
+            client, run_ref, selected_candidate_ref=selected, reference_candidate_ref=selected
+        )["data"]["recommendation"]
+    assert window_row_calls == [] and prepare_calls == []
+    resource_diffs = [
+        row for row in own_summary["current_comparison"]["all_differences"]
+        if row["source"] == "archived_resource_calendar"
+    ]
+    assert resource_diffs and all(
+        all(ref["kind"] == "collection" for ref in row["supporting_refs"]) for row in resource_diffs
+    )
+
+
+
+def test_default_window_resource_supports_measure_each_kind_in_one_batch(candidate_case, monkeypatch):
+    """R1：正式版 v1 在 9 日排 B1（M1/O1）与 B2（M2/O2），采用后两道工序加长再排。默认窗推荐的资源依据从保存的占用按需测量：
+    每类资源第一次取窗口时才在两侧把整类共同目录一次批量测量，两台设备、两名人员的日历各按类规整一批，不逐资源再扫；
+    依据与同窗实时计算逐项一致。"""
+    from core.services.workbench.facts.archived_calendar import ArchivedCalendar
+    from core.services.workbench.run.decision_resource_engine import ResourceWindowMetrics
+    from core.services.workbench.run.decision_source import DecisionSource
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_candidate_adoption_support import INTENT
+    from tests.workbench.run_candidate_adoption_support import service as adoption_service
+    from tests.workbench.run_decision_support import add_pair
+    from web.read_cache import get_read_cache
+
+    def _run(key):
+        accepted = case.accept(key=key, settings=case.settings("B1", "B2"))
+        finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+            accepted["run_ref"], admit_claim=nullcontext(True)
+        )
+        assert finished is not None and finished["state"] == "complete", finished
+        return finished["run_ref"], finished["candidates"][0]["candidate_ref"]
+
+    case = candidate_case
+    add_pair(case)
+    case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET unit_hours=2 WHERE id=?", (case.op_id,))
+    case.batch("B2", quantity=1)
+    b2_op = case.operation("B2", unit_hours=4, machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    _, original = _run("r1-resource-support-v1")
+    adopter = adoption_service(case.conn)
+    preview = adopter.preview(original)
+    assert preview["validation"]["can_adopt"], preview
+    adopter.adopt(original, preview["write_context"]["write_token"], "r1-resource-support-adopt", INTENT)
+    for op_id, hours in ((case.op_id, 3), (b2_op, 7.5)):
+        case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (hours, op_id))
+    case.conn.commit()
+    run_ref, candidate = _run("r1-resource-support-again")
+    client, _ = api(case)
+    query = {"comparison_mode": "admission_official", "selected_candidate_ref": candidate}
+
+    calendar_batches = []
+    orig_iter_calendars = ArchivedCalendar.iter_resource_calendars
+
+    def _tracked_iter_calendars(self, resources, start, end):
+        calendar_batches.append(sorted(row["ref"] for row in resources))
+        return orig_iter_calendars(self, resources, start, end)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ArchivedCalendar, "iter_resource_calendars", _tracked_iter_calendars)
+        default = decision_summary(client, run_ref, **query)["data"]["recommendation"]
+    kind_refs = [sorted(case.ref(kind, code) for code in codes)
+                 for kind, codes in (("machine", ("M1", "M2")), ("operator", ("O1", "O2")))]
+    assert sorted(calendar_batches) == sorted(kind_refs)
+    resource_backed = {row["metric_key"].split("_", 1)[0] for row in default["current_comparison"]["all_differences"]
+                       if row["source"] == "archived_resource_calendar"
+                       and any(ref["kind"] == "resource" for ref in row["supporting_refs"])}
+    assert resource_backed == {"machine", "operator"}
+
+    # 同一请求第二次读会命中 HTTP 读缓存；清掉后才真正按非默认窗走实时窗口测量。
+    get_read_cache(client.application).clear()
+    live_measured = []
+    orig_prepare_keys = ResourceWindowMetrics.prepare_keys
+
+    def _tracked_prepare_keys(self, keys):
+        live_measured.append(sorted(keys))
+        return orig_prepare_keys(self, keys)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DecisionSource, "is_default_window", property(lambda _source: False))
+        mp.setattr(ResourceWindowMetrics, "prepare_keys", _tracked_prepare_keys)
+        live = decision_summary(client, run_ref, **query)["data"]["recommendation"]
+    assert live_measured, "非默认窗要实时测量两侧资源窗口"
+    assert live == default

@@ -4,6 +4,7 @@
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandOutcome
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+from data.repositories.schedule_version_archive_repo import LIVE_VERSION_BATCH_IDS_SQL
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from tests.workbench.dashboard_support import NOW, api
 from tests.workbench.dashboard_support import dashboard_case as _dashboard_case  # noqa: F401
@@ -34,7 +35,7 @@ def _report(case, version, op_id, quantity, start, end):
         "remark": ""}, request_key=f"pending-pool-report-{case.counter:08d}", admit_context=lambda *_: noop)
 
 
-def _publish_stage_v2(conn, rows, *, deferred_operation_ids, version=2):
+def _publish_stage_v2(conn, rows, *, deferred_op_ids, version=2):
     """在同一发布事务里写入分阶段策略的正式版本（含待料工序清单），不事后改写 ScheduleHistory。"""
     candidate_ref, run_ref = format(0xC0000000 + version, "048x"), format(0xA0000000 + version, "048x")
     request_key = f"fixture-plan-adopt-{version:04d}"
@@ -65,16 +66,16 @@ def _publish_stage_v2(conn, rows, *, deferred_operation_ids, version=2):
         baseline_captured_task_count=baseline_count,
         material_policy={"ready_check": True, "material_strategy": "stage",
                          "start_date": "2026-09-10", "end_date": "2026-09-10"},
-        deferred_operation_ids=deferred_operation_ids,
+        deferred_op_ids=deferred_op_ids,
     )
     insert_schedule_rows(
-        conn, version, [{**row, "op_type_ref": None, "op_type_label": None} for row in rows], sync_history=True
+        conn, version, [{**row, "op_type_ref": None, "op_type_label": None} for row in rows]
     )
     official = {"plan_ref": plan_ref, "version": version, "kind": "official", "is_current_official": True,
                 "baseline_ref": baseline_ref, "source_run_ref": run_ref}
     WorkbenchCommandRepository(conn).insert(
         request_key=request_key, receipt_ref=format(0xB0000000 + version, "032x"), action="scheduling.candidate.adopt",
-        context_ref=candidate_ref, input_json=content_text({"confirm": True, **PLAN_INTENT}, json_input=True),
+        context_ref=candidate_ref, input_json=content_text(PLAN_INTENT, json_input=True),
         outcome=WorkbenchCommandOutcome("committed", {"candidate_ref": candidate_ref, "run_ref": run_ref,
                                                       "official_plan": official, "row_count": len(rows)}),
     )
@@ -120,7 +121,7 @@ def test_pending_pool_counts_only_batches_neither_in_the_current_plan_nor_report
             {"op_id": started_op, "machine_id": "DM1", "operator_id": "DO1",
              "start_time": "2026-09-10T10:00:00", "end_time": "2026-09-10T11:00:00"},
         ],
-        deferred_operation_ids=[deferred],
+        deferred_op_ids=[deferred],
         version=3,
     )
     case.conn.commit()
@@ -134,13 +135,17 @@ def test_pending_pool_counts_only_batches_neither_in_the_current_plan_nor_report
     finally:
         case.conn.set_trace_callback(None)
     assert direct_data["categories"]["delivery"]["unknown_count"] == 1
-    # 同一读快照内 plan_context 与 ledger 复用仓储缓存：latest_history_row() 轻量头与按需单列文档各只查 1 次，0 次额外 ScheduleHistory 头查询，不拉其他大文档列，首行排程零额外点查。
+    # 同一读快照内 plan_context 与 ledger 复用仓储缓存：latest_history_row() 轻量头只查 1 次，
+    # 冻结历史段只读 gantt_graph_json 1 次，其余三份大文档列零读取；本版批次头、待料工序与在用底盘批次各读 1 次，首行排程零额外点查。
     assert sum("FROM ScheduleHistory" in s for s in sql) == 2, sql
+    assert sum("SELECT gantt_graph_json FROM ScheduleHistory WHERE version =" in s for s in sql) == 1, sql
     assert sum(
         "SELECT version, plan_ref," in s and "FROM ScheduleHistory WHERE version > 0 ORDER BY version DESC LIMIT 1" in s
         for s in sql
     ) == 1, sql
-    assert sum("SELECT deferred_operation_ids_json FROM ScheduleHistory WHERE version =" in s for s in sql) == 1, sql
+    assert [sum(("FROM " + table + " WHERE version =") in s for s in sql)
+            for table in ("ScheduleVersionBatches", "ScheduleDeferredOperations")] == [1, 1], sql
+    assert sum(LIVE_VERSION_BATCH_IDS_SQL in s for s in sql) == 1, sql
     assert not any("algorithm_json" in s or "operation_effort_json" in s or "material_policy_json" in s for s in sql), sql
     assert sum("SELECT id AS source_row_id FROM Schedule WHERE version =" in s for s in sql) == 0, sql
 

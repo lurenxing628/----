@@ -1,7 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const { compile } = require('../../scripts/workbench/compile.cjs');
-const { routeFetch, browser, loadTransport, json, file, failure } = require('./route_fetch.cjs');
+const { routeFetch, browser, loadTransport, envelope, json, file, failure } = require('./route_fetch.cjs');
 const { memoryStorage } = require('../_support/memory_storage.cjs');
 const root = path.resolve(__dirname, '../..'), app = path.join(root, 'frontend/workbench/app');
 const runRef = 'a'.repeat(48), first = 'b'.repeat(48), recommended = 'c'.repeat(48), third = 'd'.repeat(48);
@@ -11,7 +11,7 @@ const coreMetricKeys = ['expected_operation_count', 'scheduled_operation_count',
 const routes = {}, network = routeFetch(routes), DECISION = 'GET /api/workbench/v1/scheduling/runs/*/decision';
 const h = (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter(value => value !== null && value !== false && value !== undefined) });
 const writes = [], navigation = [], remembered = [];
-const React = { createElement: h, Fragment: 'fragment', useId: () => 'process-chart', useMemo: fn => fn(), useState: initial => { let value = typeof initial === 'function' ? initial() : initial; return [value, update => { value = typeof update === 'function' ? update(value) : update; writes.push(value); }]; }, useRef: initial => ({ current: initial }), useEffect: () => {}, useLayoutEffect: () => {}, useReducer: () => [0, () => {}] };
+const React = { createElement: h, Fragment: 'fragment', useContext: context => context._currentValue, useId: () => 'process-chart', useMemo: fn => fn(), useState: initial => { let value = typeof initial === 'function' ? initial() : initial; return [value, update => { value = typeof update === 'function' ? update(value) : update; writes.push(value); }]; }, useRef: initial => ({ current: initial }), useEffect: () => {}, useLayoutEffect: () => {}, useReducer: () => [0, () => {}] };
 const defaultQueryStub = { useQuery: (load, deps, { enabled = true } = {}) => { const result = enabled ? load() : null; return { result, shown: result, loading: false, error: null }; } };
 const baseStubs = {
   'ResourceControls.jsx': { Button: 'button', Modal: 'modal', ErrorBox: 'error-box', Pager: 'pager', EmptyState: 'empty-state' },
@@ -25,7 +25,7 @@ const baseStubs = {
   'RunCandidateAnalysis.jsx': {},
   'RunDecisionDetails.jsx': { Pane: 'detail-pane' },
 };
-const files = ['WorkbenchFormat.js', 'WorkbenchTerms.js', 'resource-contract.js', 'FieldContract.js', 'PointContract.js', 'RunGenerationContract.js', 'RunCandidateAPI.js', 'RunBaselineAPI.js', 'RunDecisionAPI.js', 'RunDecisionMetrics.jsx', 'RunDecisionExport.jsx', 'RunDecisionRecommendation.jsx', 'RunDecisionComparison.jsx', 'RunDecisionCompletion.jsx', 'RunDecisionProcessChart.jsx', 'RunDecisionProcess.jsx'];
+const files = ['WorkbenchFormat.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'resource-contract.js', 'FieldContract.js', 'PointContract.js', 'RunGenerationContract.js', 'RunCandidateAPI.js', 'RunBaselineAPI.js', 'RunDecisionAPI.js', 'RunDecisionMetrics.jsx', 'RunDecisionExport.jsx', 'RunDecisionRecommendation.jsx', 'RunDecisionComparison.jsx', 'RunDecisionCompletion.jsx', 'RunDecisionProcessChart.jsx', 'RunDecisionProcess.jsx'];
 const built = compile({ sources: files.map(name => ({ path: name, code: fs.readFileSync(path.join(app, name), 'utf8') })) });
 function createSandbox({ react = React, stubs = {}, win = {}, globals = {} } = {}) {
   return vm.createContext({
@@ -65,7 +65,8 @@ const memberUnitFor = key => ['overdue_count', 'total_tardiness_hours', 'weighte
   : ['expected_operation_count', 'scheduled_operation_count', 'unplanned_operation_count', 'deferred_operation_count', 'changed_operation_count', 'scheduled_setup_hours', 'type_changeover_count'].includes(key) ? 'operation'
   : key.startsWith('machine_') ? 'machine' : key.startsWith('operator_') ? 'operator' : 'record';
 const metric = { scope: 'full_admission', value: 2, state: 'complete', known_subtotal: 2, known_count: 3, unknown_count: 0, total_count: 3, reason: null, metric_version: 'decision-preparation-v4', member_unit: 'record' };
-const delta = { value: -1, state: 'comparable', direction: 'better', reference_value: 3, selected_value: 2 };
+// 差值的生产形状（facts/decision_metrics.py 的 metric_delta）：两侧各自的状态随差值交出。
+const delta = { value: -1, state: 'comparable', direction: 'better', reference_value: 3, selected_value: 2, reference_state: 'complete', selected_state: 'complete' };
 const clone = value => JSON.parse(JSON.stringify(value));
 const fieldOrders = {
   min_overdue: ['failed_ops', 'overdue_count', 'weighted_tardiness_hours', 'total_tardiness_hours', 'makespan_hours', 'changeover_count'],
@@ -86,6 +87,7 @@ const generation = (objective, index) => ({ representative_objectives: [objectiv
   first_found_elapsed_ms: 10 * (index + 1), search_evidence_ref: { run_ref: runRef, source_event_id: null } });
 const candidateObjectives = ['min_tardiness', 'min_overdue', 'min_changeover'];
 const candidates = [first, recommended, third].map((candidate_ref, index) => ({ candidate_ref, label: ['拖期更轻方案', '交期优先方案', '切换更少方案'][index], status: 'partial', completeness: 'partial', task_count: 3,
+  unplanned_reason_summary: { has_window_truncation: false, items: [] },
   ...generation(candidateObjectives[index], index), selection_role: index === 1 ? ['recommended', 'min_overdue'] : [candidateObjectives[index]],
   coverage: { schedulable: { state: 'complete', scheduled_count: 3, expected_count: 3, missing_count: 0, deferred_count: 1 }, delivery: { complete_batch_count: 1, closed_out_batch_count: 0, batch_count: 2, deferred_batch_count: 1 } },
   metrics: Object.fromEntries(definitions.map(row => [row.key, { ...metric, member_unit: memberUnitFor(row.key) }])), deltas: Object.fromEntries(definitions.map(row => [row.key, { ...delta }])) }));
@@ -110,12 +112,14 @@ const allDifferences = definitions.map((definition, index) => {
   const tab = definition.group === 'delivery' || definition.group === 'time' ? 'batches' : definition.group === 'resources' ? 'resources' : definition.group === 'stability' ? 'operations' : definition.key === 'type_changeover_count' ? 'changeovers' : 'preparation';
   return { metric_key: definition.key, label: definition.label, unit: definition.unit, precision: definition.precision,
     value: direction === 'worse' ? 1 : -1, reference_value: 3, selected_value: direction === 'worse' ? 4 : 2, state: neutral ? 'different_coverage' : 'comparable', direction,
+    reference_state: 'complete', selected_state: 'complete',
     scope: definition.group === 'delivery' ? 'common_completed_batches' : definition.scope, source: definition.source, metric_version: 'decision-preparation-v4', reason: neutral ? { code: 'preparation_allocation_changed', message: '两侧计入的工序不同，工时按各自范围汇总。' } : null,
     text: neutral ? '两侧计入的工序不同，' + definition.label + '减少 1 小时。推荐方案未安排工序及已保存的工时见明细。' : definition.label + '按本次保存差值核对。', compared_batch_count: definition.group === 'delivery' ? 1 : 0, sample_compared_batch_refs: definition.group === 'delivery' ? ['e'.repeat(48)] : [],
     supporting_refs: [{ kind: { batches: 'batch', resources: 'resource', operations: 'operation', preparation: 'preparation', changeovers: 'changeover' }[tab], ref: 'e'.repeat(48), candidate_ref: recommended,
       drill: { run_ref: runRef, candidate_ref: recommended, reference_candidate_ref: first, comparison_mode: 'candidates', resource_view: 'selected_batches', range_start, range_end, comparison_tab: tab, detail_query: {} } }] };
 });
-const data = { run: { run_ref: runRef, accepted_at: range_start, finished_at: range_end }, scope: { run_ref: runRef, comparison_mode: 'candidates', resource_view: 'selected_batches', resource_refs: { machine: [], operator: [] }, selected_candidate_ref: third, reference: { kind: 'candidate', candidate_ref: first }, reference_state: 'available', range_start, range_end, batch_count: 1, operation_count: 1, run_options: runOptions }, candidates, metric_definitions: definitions, catalog_complete: true,
+const data = { run: { run_ref: runRef, accepted_at: range_start, finished_at: range_end }, scope: { run_ref: runRef, comparison_mode: 'candidates', resource_view: 'selected_batches', resource_refs: { machine: [], operator: [] }, selected_candidate_ref: third, reference: { kind: 'candidate', candidate_ref: first }, reference_state: 'available', range_start, range_end, batch_count: 1, operation_count: 1, run_options: runOptions }, replan_input: { batch_refs: ['e'.repeat(48)], start_date: '2026-10-01', end_date: '2026-10-04', ready_check: true, material_strategy: 'stage', missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals', hold_window: null, time_budget_seconds: 10 }, candidates, metric_definitions: definitions, catalog_complete: true,
+  reference_attributions: { admission_official: 'plan_difference', [first]: 'plan_difference', [recommended]: 'plan_difference', [third]: null },
   baseline: { kind: 'candidate', candidate_ref: first, baseline_ref: null, version: null, label: candidates[0].label, state: 'available', source_candidate_ref: null },
   recommendation: { recommendation_version: 'decision-recommendation-v1', candidate_ref: recommended, viewed_candidate_ref: third, state: 'available', recommendation_type: 'schedulable_scope', headline: '本次应排工序已安排，待料工序继续暂缓。',
     axes: { algorithm: { state: 'selected', reason_code: basis.reason_code, evidence_state: basis.evidence_state }, completion: { schedulable: candidates[1].coverage.schedulable, delivery: completionScope }, preflight: { state: 'not_checked', source: 'existing_adoption_preview' } }, completion_scope: completionScope,
@@ -184,7 +188,7 @@ assert(text(baselineCard).includes('对照'));
 const partialData = clone(data), longReason = '部分批次的全链安排或交期资料缺失，已知小计列出当前可核对的交付结果。';
 partialData.candidates.forEach(candidate => { for (const [key, subtotal] of [['overdue_count', 1], ['total_tardiness_hours', 11.61]]) {
   candidate.metrics[key] = { ...candidate.metrics[key], value: null, state: 'partial', known_subtotal: subtotal, known_count: 9, unknown_count: 1, total_count: 10, reason: { code: 'delivery_incomplete', message: longReason } };
-  candidate.deltas[key] = { value: null, state: 'unavailable', direction: 'neutral', reference_value: null, selected_value: null };
+  candidate.deltas[key] = { value: null, state: 'unavailable', direction: 'neutral', reference_value: null, selected_value: null, reference_state: 'partial', selected_state: 'partial', reason: { code: 'delivery_incomplete', message: longReason } };
 } });
 const partialTable = expand(h(D.CandidateTable, { data: partialData, selectedRef: third, referenceRef: first, onSelect: () => {}, onReference: () => {}, busy: false }));
 const partialVisible = visibleText(partialTable).replace(/\s+/g, ' ');
@@ -265,16 +269,18 @@ function detailsFixture(section, query = {}) {
       change_kind: query.change_kind || 'all', sort: query.sort || (section === 'batches' ? 'worsened' : 'sequence'), order: query.order || (section === 'batches' ? 'desc' : 'asc') },
     filter_options: { batches: [{ ref: batchRef, label: 'B-001' }], resources: section === 'operations' ? [{ ref: resourceRef, label: '车床', kind: 'machine' }] : [] },
     items: [{ batch_ref: batchRef, operation_ref: operationRef, before: { row_ref: otherRowRef }, after: { row_ref: rowRef }, change_kinds: ['moved'],
+      ...(section === 'batches' ? { batch_id: 'B-001', color_tier: 'neutral', slack_hours: null, machine_change_count: 0, operation_changes_state: 'complete' } : {}),
       ...(section === 'operations' ? { effort: clone(standardEffort), runtime_effort: {
         before: sideEffort(formal ? { kind: 'run', run_ref: 'e'.repeat(48), candidate_ref: 'f'.repeat(48), plan_ref: planRef, version: 7 } : { kind: 'run', run_ref: runRef, candidate_ref: scope.reference.candidate_ref }),
         after: sideEffort({ kind: 'run', run_ref: runRef, candidate_ref: scope.selected_candidate_ref }) } } : {}),
       drill: { selected: drill, reference: formal ? { ...drill, reference_view: true, plan_ref: planRef } : { ...drill, candidate_ref: first } } }],
     page: { number: query.page || 1, size: query.size || 20, total: 21, pages: Math.max(1, Math.ceil(21 / (query.size || 20))), has_more: (query.page || 1) === 1 },
+    ...(section === 'batches' ? { impact_summary: { red: 0, orange: 0, yellow: 0, green: 0, neutral: 1 } } : {}),
     summary: { operation_changes: { changed_operation_count: { ...metric, member_unit: 'operation' }, machine_change_count: { ...metric, member_unit: 'operation' } },
       before: { state: 'complete', batch_count: 1, complete_batch_count: 1, closed_out_batch_count: 0, completed_actual_batch_count: 0, deferred_batch_count: 0, overdue_count: 0, total_tardiness_hours: 0, known_due_count: 1, unknown_due_count: 0, due_eligible_count: 1, excluded_due_count: 0, invalid_due_count: 0 },
       after: { state: 'complete', batch_count: 1, complete_batch_count: 1, closed_out_batch_count: 0, completed_actual_batch_count: 0, deferred_batch_count: 0, overdue_count: 0, total_tardiness_hours: 0, known_due_count: 1, unknown_due_count: 0, due_eligible_count: 1, excluded_due_count: 0, invalid_due_count: 0 },
       common_completed_batch_count: 1, common_delivery: { before: {}, after: {}, delay_delta_hours: 0, overdue_delta_count: 0 } },
-    metric_version: 'decision-delivery-v2' } };
+    metric_version: 'decision-delivery-v2', resource_business_codes: {} } };
 }
 function referenceFixture(query = {}) {
   return { ...clone(payload), data: { plan_ref: planRef, candidate: { candidate_ref: third, run_ref: runRef, label: officialBaseline.label,
@@ -392,13 +398,27 @@ async function recommendationContracts() {
   assert(compactShown.includes(basis.explanation.headline), '推荐主文使用保存的推荐主因，完整目标、容差和原数继续保留');
   assert(!compactShown.includes('主要收益') && text(compact).includes('主要收益') && text(compact).includes('主要代价'), '紧凑入口仍在原生详情内保留全部当前取舍');
   const summaryData = clone(data);
-  summaryData.difference_summary = { scope: 'full_admission', items: ['overdue_count', 'total_tardiness_hours', 'makespan_hours'].map((key, index) => ({ ...definitions.find(row => row.key === key), value: [0, null, 0.00009][index], state: index === 1 ? 'unavailable' : 'comparable', direction: ['equal', 'neutral', 'worse'][index], reference_value: [2, null, 12][index], selected_value: [2, null, 12.00009][index], reference_coverage: { ...metric, member_unit: memberUnitFor(key) }, selected_coverage: { ...metric, member_unit: memberUnitFor(key) } })) };
+  summaryData.difference_summary = { scope: 'full_admission', items: ['overdue_count', 'total_tardiness_hours', 'makespan_hours'].map((key, index) => {
+    const sideState = index === 1 ? 'partial' : 'complete', coverage = { ...metric, member_unit: memberUnitFor(key), state: sideState };
+    return { ...definitions.find(row => row.key === key), value: [0, null, 0.00009][index], state: index === 1 ? 'unavailable' : 'comparable', direction: ['equal', 'neutral', 'worse'][index], reference_value: [2, null, 12][index], selected_value: [2, null, 12.00009][index],
+      reference_state: sideState, selected_state: sideState, reference_coverage: coverage, selected_coverage: clone(coverage) };
+  }) };
   const summarySaved = clone(summaryData), summary = expand(h(D.DifferenceSummary, { data: summaryData }));
   const zero = nodes(summary).find(row => row.props['data-summary-metric'] === 'overdue_count'), unknown = nodes(summary).find(row => row.props['data-summary-metric'] === 'total_tardiness_hours'), tiny = nodes(summary).find(row => row.props['data-summary-metric'] === 'makespan_hours');
   assert(zero.props.className.endsWith('rd-equal') && visibleText(zero).includes('持平'), '真实零差值保持中性');
   assert(visibleText(unknown).includes('待确认') && !visibleText(unknown).includes('0 小时'), '完整未知值不补零');
   assert(visibleText(tiny).replace(/\s+/g, '').includes('+<0.001小时') && nodes(tiny).some(row => row.props.title === '0.00009'), '微小真实差值保留方向、量级与完整原值');
   assert.deepEqual(clone(summaryData), summarySaved, '三项摘要直接消费DTO，不重算指标');
+  // 排产范围内的批次都没填交期：超期差值两侧都不适用（delivery_metric_values 的 not_applicable），主值、悬停与展开两侧都写
+  // “本范围不适用”，不写成“待确认”；展开两侧各读自己的覆盖状态。
+  const idleData = clone(data), idleCoverage = { ...metric, value: null, known_subtotal: 0, known_count: 0, unknown_count: 0, total_count: 0, state: 'not_applicable', member_unit: 'batch' };
+  idleData.difference_summary = { scope: 'full_admission', items: [{ ...definitions.find(row => row.key === 'overdue_count'), value: null, state: 'not_applicable', direction: 'neutral',
+    reference_value: null, selected_value: null, reference_state: 'not_applicable', selected_state: 'not_applicable', reason: null, reference_coverage: idleCoverage, selected_coverage: clone(idleCoverage) }] };
+  const idle = nodes(expand(h(D.DifferenceSummary, { data: idleData }))).find(row => row.props['data-summary-metric'] === 'overdue_count');
+  const idleValue = nodes(idle).find(row => row.type === 'strong'), idleSides = nodes(idle).find(row => row.type === 'small' && text(row).startsWith('固定对照'));
+  assert.equal(text(idleValue).trim(), Terms.delta_states.not_applicable, '两侧都不适用的主值写本范围不适用');
+  assert.equal(idleValue.props.title, Terms.delta_states.not_applicable, '悬停与主值同一说法');
+  assert.equal(text(idleSides).replace(/\s+/g, ' ').trim(), '固定对照 本范围不适用 → 当前查看 本范围不适用', '展开两侧按各自覆盖状态写不适用');
   for (const tab of ['delivery', 'differences']) {
     const page = expand(h(comparisonWorkspace({ decisionSummary: () => ({ ...payload, data: summaryData }) }), { ...workspaceDefaults, initialContext: { run_ref: runRef, candidate_ref: third, reference_candidate_ref: first, range_start, range_end, comparison_tab: tab } }));
     assert.equal(nodes(page).filter(node => node.props.className === 'rd-difference-summary').length, tab === 'differences' ? 1 : 0, '三项差异只在差异页出现：' + tab);
@@ -424,16 +444,45 @@ async function recommendationContracts() {
   const partial = clone(data); partial.recommendation.recommendation_type = 'partial'; partial.recommendation.completion_scope.unplanned_operation_count = 2; partial.recommendation.completion_scope.unknown_batch_count = 1;
   const partialShown = text(expand(h(Recommendation, { data: partial, onSelect: () => {}, onSupport: () => {} }))).replace(/\s+/g, ' ');
   assert(partialShown.includes(Terms.completion_summary(partial.recommendation.completion_scope)), '部分结果推荐详情沿共同摘要明确未安排与待确认批次');
+  // 共同排齐集合非空而交付差值带原因（如清空交期）：计数与原因写在同一句，不再笼统写“交付变化比较双方工序都已排齐的 N 批”。
+  const dueCleared = clone(data);
+  Object.assign(dueCleared.recommendation.current_comparison.common_completed_delivery, { state: 'unavailable', delay_delta_hours: null, overdue_delta_count: null,
+    reason: { code: 'common_due_invalid', message: '两份安排都已排齐工序的批次里有未记录交期的，无法比较交期。' } });
+  const dueClearedShown = text(expand(h(Recommendation, { data: dueCleared, onSelect: () => {}, onSupport: () => {} }))).replace(/\s+/g, ' ');
+  assert(dueClearedShown.includes('双方工序都已排齐 1 批；两份安排都已排齐工序的批次里有未记录交期的，无法比较交期。') && !dueClearedShown.includes('交付变化比较双方工序都已排齐的'), dueClearedShown);
   const noDue = clone(payload), currentNoDue = noDue.data.recommendation.current_comparison;
-  for (const entry of currentNoDue.all_differences.filter(row => row.scope === 'common_completed_batches')) Object.assign(entry, { value: null, reference_value: null, selected_value: null, state: 'not_applicable', direction: 'neutral', text: entry.label + '在当前范围不适用。', reason: { code: 'common_due_unspecified', message: '两份安排都已排齐工序的批次均未填写交期。' } });
+  for (const entry of currentNoDue.all_differences.filter(row => row.scope === 'common_completed_batches')) {
+    const reason = { code: 'common_due_unspecified', message: '两份安排都已排齐工序的批次均未填写交期。' };
+    Object.assign(entry, { value: null, reference_value: null, selected_value: null, state: 'not_applicable', direction: 'neutral',
+      reference_state: 'not_applicable', selected_state: 'not_applicable', text: entry.label + '：' + reason.message, reason });
+  }
   currentNoDue.benefits = currentNoDue.all_differences.filter(row => row.direction === 'better').slice(0, 3); currentNoDue.costs = currentNoDue.all_differences.filter(row => row.direction === 'worse').slice(0, 3);
   Object.assign(currentNoDue.common_completed_delivery, { state: 'not_applicable', delay_delta_hours: null, overdue_delta_count: null });
   assert.deepEqual(await read(noDue), clone(noDue.data));
   const noDueTree = expand(h(RecommendationMod.Differences, { items: currentNoDue.all_differences }));
-  const noDueRow = text(nodes(noDueTree).find(row => row.props['data-recommendation-difference'] === 'overdue_count'));
-  assert(noDueRow.includes('本范围不适用') && noDueRow.includes('超期批次在当前范围不适用。'), '未指定交期独立表达不适用，不转成零或未知');
+  const noDueRowNode = nodes(noDueTree).find(row => row.props['data-recommendation-difference'] === 'overdue_count'), noDueRow = text(noDueRowNode);
+  assert(/本范围不适用\s*（说明 \d+）/.test(noDueRow) && !noDueRow.includes('两份安排都已排齐工序的批次均未填写交期。'), '未指定交期独立表达不适用，不转成零或未知；行内只写不适用与说明编号，不重复原因原文');
+  assert(!nodes(noDueRowNode).some(node => String(node.props.title).includes('两份安排都已排齐工序的批次均未填写交期。')) && text(noDueRowNode.children[3]).trim() === Terms.delta_states.not_applicable, '折叠成状态词的原因行，悬停不再带原因原文，差值格也不重复写不适用');
+  // 交付依据不同：两条交付差值共用一个原因。正文沿后端写法并指向同一条说明，差值格只写差值本身与范围状态，原因原文在整张表里只出现一次。
+  const basisReason = { code: 'delivery_basis_changed', message: '交付依据或实绩时间不同' };
+  const basisRows = clone(data).recommendation.current_comparison.all_differences.filter(row => row.scope === 'common_completed_batches')
+    .map(row => ({ ...row, value: null, state: 'different_coverage', direction: 'neutral', reason: basisReason, text: row.label + '的两侧评价范围不同，按各自范围列出。' }));
+  const basisTree = expand(h(RecommendationMod.Differences, { items: basisRows })), basisShown = nodes(basisTree).filter(row => row.props['data-recommendation-difference']);
+  assert.equal(text(basisTree).split(basisReason.message).length - 1, 1, '交付依据不同的原因原文在整张表里只出现一次');
+  assert(basisShown.length === 2 && basisShown.every(row => {
+    const note = nodes(row.children[0]).find(node => node.type === 'small');
+    return note.props['aria-describedby'] === 'rd-recommend-reason-1' && text(note).includes('（说明 1）') && text(row.children[3]).replace(/\s+/g, ' ').trim() === Terms.delta_states.different_coverage;
+  }), '两条交付行指向同一条说明，差值格直接写比较范围不同不重复状态词');
   assert(nodes(noDueTree).some(row => row.type === 'p' && text(row).includes('两份安排都已排齐工序的批次均未填写交期。')), '不适用正文与共同范围的具体原因各自显示');
   assert.equal(nodes(noDueTree).filter(row => row.type === 'p' && row.props.id && row.props.id.startsWith('rd-recommend-reason-')).length, 2, '全部差值中的重复理由按实际不同原因保留一次');
+  const sideCells = (tree, key) => nodes(tree).find(row => row.props['data-recommendation-difference'] === key).children.slice(1, 3).map(cell => text(cell).trim());
+  assert.deepEqual(sideCells(noDueTree, 'overdue_count'), [Terms.delta_states.not_applicable, Terms.delta_states.not_applicable], '两侧都不适用的交付值各写本范围不适用');
+  // 只有一侧不适用：候选的计算用时属于共同优化（不适用），受理时正式计划未保存这项指标（缺资料），两格各读自己一侧的状态。
+  const officialMissing = { code: 'official_algorithm_metric_missing', message: '排产时的正式计划未保存这项计算指标。' };
+  const elapsed = { ...currentNoDue.all_differences[0], metric_key: 'elapsed_seconds', label: '计算用时', unit: '秒', precision: 2, scope: 'candidate_search', source: 'saved_algorithm',
+    value: null, reference_value: null, selected_value: null, state: 'unavailable', direction: 'neutral', reference_state: 'unavailable', selected_state: 'not_applicable',
+    reason: officialMissing, text: '计算用时：' + officialMissing.message, supporting_refs: [] };
+  assert.deepEqual(sideCells(expand(h(RecommendationMod.Differences, { items: [elapsed] })), 'elapsed_seconds'), ['资料待确认', Terms.delta_states.not_applicable], '单侧不适用与单侧缺资料分开表达');
   const remainingWork = clone(completionScope.remaining_work), remainingDefinitions = prepKeys.map(key => ({ key, label: key, unit: '小时', precision: 3, source: 'runtime_operation_effort', scope: 'full_admission' }));
   for (const key of prepKeys) remainingWork.metrics[key] = { ...remainingWork.metrics[key], value: null, state: 'partial', known_count: 2, unknown_count: 1, reason: { code: 'remaining_requirement_missing', message: longReason } };
   const sharedRemaining = RecommendationMod.RemainingMetrics({ work: remainingWork, definitions: remainingDefinitions, label: '剩余工时' }), remainingMetrics = nodes(sharedRemaining).filter(row => row.type === MetricsMod.Metric);
@@ -469,6 +518,56 @@ async function recommendationContracts() {
     for (const query of Object.values(target.context.detail_queries)) { assert.equal(query.snapshot_ref, undefined); assert.equal(query.day_snapshot_ref, undefined, '新推荐支撑范围清除原候选各页签快照'); }
   }
   assert.deepEqual([...seen].sort(), ['changeovers', 'delivery', 'differences', 'preparation', 'resources'], '五类聚合支撑进入实际独立页签');
+  // R18-A2：工种切换依据按后端真实形状写动作词：整页切换明细与按设备打开的切换明细都写“查看切换”；按设备看当前基准一侧
+  // （detail_query.event_side）时完整表标明基准、紧凑行只写动作；直达甘特的基准侧切换事件沿用“查看基准”。
+  const changeoverDrill = query => ({ run_ref: runRef, candidate_ref: recommended, selected_candidate_ref: recommended, reference_candidate_ref: first, comparison_mode: 'candidates',
+    resource_view: 'selected_batches', range_start, range_end, comparison_tab: 'changeovers', detail_query: query });
+  const machineSupport = side => ({ kind: 'resource', ref: resourceRef, candidate_ref: recommended, side: 'selected', drill: changeoverDrill({ machine_ref: resourceRef, event_side: side }) });
+  const changeoverTargets = [{ kind: 'collection', ref: null, candidate_ref: recommended, side: 'selected', drill: changeoverDrill({}) }, machineSupport('selected'), machineSupport('reference'),
+    { kind: 'changeover', ref: ['reference', resourceRef, otherRowRef, '', rowRef, '0'].join(':'), candidate_ref: recommended, side: 'reference', drill: { run_ref: runRef, candidate_ref: first,
+      reference_candidate_ref: first, comparison_mode: 'candidates', range_start, range_end, batch_ref: batchRef, operation_ref: operationRef, drill_range_adjusted: false,
+      resource_ref: resourceRef, resource_kind: 'machine', resource_view: 'selected_batches', selected_row_ref: rowRef, selected_segment_index: 0 } }];
+  const supportButtons = (targets, compact) => nodes(expand(h(RecommendationMod.Support, { targets, onSupport: () => {}, compact }))).filter(node => node.type === 'button')
+    .map(node => [text(node).trim(), node.props['aria-label']]);
+  assert.deepEqual(supportButtons(changeoverTargets, false), [['查看切换', '查看切换'], ['查看切换', '查看切换'], ['当前基准 · 查看切换', '当前基准 · 查看切换'],
+    ['当前基准 · 查看切换', '当前基准 · 查看切换']], '切换明细与切换事件依据都写查看切换，基准一侧标明当前基准');
+  assert.deepEqual(changeoverTargets.map(target => supportButtons([target], true)[0]), [['查看切换', '查看切换'], ['查看切换', '查看切换'], ['查看切换', '当前基准 · 查看切换'],
+    ['查看基准', '当前基准 · 查看切换']], '紧凑行只写动作，基准侧甘特事件写查看基准');
+  // 按设备的切换依据带着设备与方案侧进入切换明细页签，不沿用原页签的切换筛选。按设备的依据只由「有切换设备数」差值产出
+  // （decision_tradeoffs.changeover_supports），这里按真实生产负差形态补上这一行差值并挂在它上面。
+  const machinePayload = clone(payload), machineDifferences = machinePayload.data.recommendation.current_comparison.all_differences;
+  machineDifferences.push({
+    metric_key: 'changed_machine_count', label: '有切换设备数', unit: '台', precision: 0,
+    source: 'archived_changeover_events', scope: 'fixed_changeover_window', metric_version: 'type_changeover_v2',
+    value: -1, reference_value: 2, selected_value: 1, state: 'comparable', direction: 'better',
+    reference_state: 'complete', selected_state: 'complete', reason: null, text: '有切换设备数减少 1 台。',
+    compared_batch_count: 0, sample_compared_batch_refs: [], supporting_refs: [machineSupport('reference')],
+  });
+  const machinePage = expand(h(comparisonWorkspace({ decisionSummary: () => machinePayload }), { ...workspaceDefaults, initialContext: original, onNavigate: (page, context) => links.push({ page, context }) }));
+  const machineRow = nodes(machinePage).find(row => row.props['data-recommendation-difference'] === 'changed_machine_count');
+  const machineButton = nodes(machineRow).find(node => node.type === 'button');
+  assert(text(machineRow).includes('2 台') && text(machineRow).includes('1 台') && text(machineRow).includes('减少 1 台'), text(machineRow));
+  assert.equal(text(machineButton).trim(), '当前基准 · 查看切换');
+  machineButton.props.onClick();
+  assert.equal(links.at(-1).page, 'analysis'); assert.equal(links.at(-1).context.comparison_tab, 'changeovers'); assert.equal(links.at(-1).context.candidate_ref, recommended);
+  assert.deepEqual(clone(links.at(-1).context.detail_queries.changeovers), { machine_ref: resourceRef, event_side: 'reference', page: 1 }, '按设备的切换依据进入该设备基准一侧的切换明细');
+  // 推荐依据按后端真实形状跳转：精确批次支撑（顶层 batch_ref 与 detail_query 同批、全部交付筛选）定位到该批，不沿用页内旧选中的 B2；
+  // 人员集合支撑只带资源种类进入资源页，旧资源筛选与旧选中批次都不带过去。
+  const b2Ref = 'd'.repeat(48), exactSupport = clone(payload), exactRows = exactSupport.data.recommendation.current_comparison.all_differences;
+  const exactRow = key => exactRows.find(row => row.metric_key === key);
+  const exactDrill = (key, tab, extra) => ({ ...clone(exactRow(key).supporting_refs[0].drill), comparison_tab: tab, ...extra });
+  exactRow('total_tardiness_hours').supporting_refs = [{ kind: 'batch', ref: batchRef, candidate_ref: recommended, side: 'selected',
+    drill: exactDrill('total_tardiness_hours', 'batches', { batch_ref: batchRef, detail_query: { batch_ref: batchRef, delivery_filter: 'all' } }) }];
+  exactRow('operator_high_pressure_count').supporting_refs = [{ kind: 'collection', ref: null, candidate_ref: recommended, side: 'selected',
+    drill: exactDrill('operator_high_pressure_count', 'resources', { detail_query: { resource_kind: 'operator' } }) }];
+  const exactPage = expand(h(comparisonWorkspace({ decisionSummary: () => exactSupport }), { ...workspaceDefaults, initialContext: { ...original, selected_batch_ref: b2Ref }, onNavigate: (page, context) => links.push({ page, context }) }));
+  const clickSupport = key => nodes(nodes(exactPage).find(row => row.props['data-recommendation-difference'] === key)).find(node => node.type === 'button').props.onClick();
+  clickSupport('total_tardiness_hours');
+  assert.equal(links.at(-1).context.comparison_tab, 'delivery'); assert.equal(links.at(-1).context.selected_batch_ref, batchRef, '精确批次支撑定位到该批，不沿用旧选中 B2');
+  assert.deepEqual(clone(links.at(-1).context.detail_queries.delivery), { batch_ref: batchRef, delivery_filter: 'all', page: 1 }, '已按期批次按全部交付筛选进入交期页');
+  clickSupport('operator_high_pressure_count');
+  assert.equal(links.at(-1).context.comparison_tab, 'resources'); assert.equal(links.at(-1).context.selected_batch_ref, null, '集合支撑不串到旧选中批次，由目标页自选首行');
+  assert.deepEqual(clone(links.at(-1).context.detail_queries.resources), { resource_kind: 'operator', page: 1 }, '人员集合支撑进入资源页只看人员');
   const direct = clone(payload), directEntry = direct.data.recommendation.current_comparison.all_differences.find(row => row.metric_key === 'changed_operation_count');
   Object.assign(directEntry.supporting_refs[0].drill, { operation_ref: operationRef, selected_row_ref: rowRef, range_start: '2026-09-30T00:00:00', range_end: '2026-10-06T00:00:00', drill_range_adjusted: true });
   delete directEntry.supporting_refs[0].drill.comparison_tab; delete directEntry.supporting_refs[0].drill.detail_query;
@@ -504,7 +603,7 @@ function hooks() {
   const useMemo = (make, deps) => { const index = cursor++; if (!slots[index] || !same(slots[index].deps, deps)) slots[index] = { deps, value: make() }; return slots[index].value; };
   const useCallback = (fn, deps) => useMemo(() => fn, deps);
   const useEffect = (effect, deps) => { const index = cursor++, old = slots[index]; if (!old || !same(old.deps, deps)) { slots[index] = { deps, cleanup: old && old.cleanup }; effects.push(() => { if (slots[index].cleanup) slots[index].cleanup(); slots[index].cleanup = effect(); }); } };
-  return { React: { createElement: h, Fragment: 'fragment', useId: () => 'process-chart', useMemo, useCallback, useEffect, useLayoutEffect() {},
+  return { React: { createElement: h, Fragment: 'fragment', useContext: context => context._currentValue, useId: () => 'process-chart', useMemo, useCallback, useEffect, useLayoutEffect() {},
     useRef(initial) { const index = cursor++; if (!slots[index]) slots[index] = { current: initial }; return slots[index]; },
     useState(initial) { const index = cursor++; if (!slots[index]) slots[index] = { value: typeof initial === 'function' ? initial() : initial }; return [slots[index].value, update => { slots[index].value = typeof update === 'function' ? update(slots[index].value) : update; }]; },
     useReducer(reducer, initial) { const [value, set] = this.useState(initial); return [value, action => set(old => reducer(old, action))]; } },
@@ -532,8 +631,26 @@ function schedulingNavigationContracts() {
   const analysis = PlanCenterWorkspace({ view: 'analysis', variant: 'candidate', initialContext: context, onNavigate });
   const candidate = nodes(analysis).find(node => node.type === 'candidate-workspace'), navigation = candidate.props.navigation;
   assert(navigation, '候选分析页将唯一计划中心导航交给比较工作区');
+  // A6：试调只带来源页实际生效的筛选——读取时间窗、指定批次、候选页按资源收窄；空白搜索词不写，非空搜索词原样带去初始化试调搜索框。
+  const trialScope = value => { candidate.props.renderTrial({ candidateRef: third, back: { view: 'gantt', context }, ...value }).props.onClick(); return clone(links.at(-1).context.scope); };
+  assert.deepEqual(trialScope({ scope: {}, query: '' }), {}, '空搜索词不写进试调显示范围');
+  assert.deepEqual(trialScope({ scope: { range_start, range_end }, query: '   ' }), { range_start, range_end }, '全空白搜索词不写进试调显示范围');
+  assert.deepEqual(trialScope({ scope: { range_start, range_end, batch_ref: batchRef, sort: 'start', order: 'asc' }, query: ' 车削 ', resourceFocus: { kind: 'operator', ref: resourceRef } }),
+    { query: ' 车削 ', range_start, range_end, batch_refs: [batchRef], resource_type: 'operator', resource_ref: resourceRef }, '候选页的时间窗、批次与资源收窄一起带入试调');
+  assert.deepEqual(clone(links.at(-1).context.base), { candidate_ref: third });
   assert.strictEqual(candidate.props.initialContext, context); assert.strictEqual(candidate.props.onNavigate, onNavigate);
-  assert.deepEqual(clone(candidate.props.runHistoryReturn), { view: 'analysis', context: { source: 'run_history', history_topic: 'run_catalog', history_query: historyQuery } }, '共同列表上下文由Scheduling生成并去掉run/candidate选择');
+  assert.deepEqual(clone(candidate.props.runHistoryReturn), { view: 'analysis', context: { source: 'run_history', history_topic: 'run_catalog', history_query: historyQuery }, options: { returnBack: true } }, '共同列表上下文由Scheduling生成并去掉run/candidate选择；来源正是这张记录列表时声明页内返回');
+  // 页内返回认本页严格祖先链上任意深度的记录列表：隔一层（候选甘特从方案对比打开）同样是返回；列表自己带着上游返回链（值班台打开的记录列表）时，
+  //   返回目标保留它，壳层回到列表那一层的深度，列表上「返回值班台」仍在。来源是历史走势专题时，「排产记录」是一次新的打开，不恢复列表滚动。
+  const listContext = context.return_to.context, nested = { ...original, return_to: { view: 'analysis', context: { ...original, return_to: { view: 'analysis', context: listContext } } } };
+  const nestedReturn = nodes(PlanCenterWorkspace({ view: 'gantt', variant: 'candidate', initialContext: nested, onNavigate })).find(node => node.type === 'candidate-workspace').props.runHistoryReturn;
+  assert.deepEqual(clone(nestedReturn), { view: 'analysis', context: { source: 'run_history', history_topic: 'run_catalog', history_query: historyQuery }, options: { returnBack: true } }, '列表在返回链更远处时同样是页内返回，带回原列表条件');
+  const dashboardBack = { view: 'dashboard', context: { tab: 'records' } }, rootedList = { ...listContext, return_to: dashboardBack };
+  const rooted = { ...original, return_to: { view: 'analysis', context: { ...original, return_to: { view: 'analysis', context: rootedList } } } };
+  assert.deepEqual(clone(nodes(PlanCenterWorkspace({ view: 'gantt', variant: 'candidate', initialContext: rooted, onNavigate })).find(node => node.type === 'candidate-workspace').props.runHistoryReturn),
+    { view: 'analysis', context: { return_to: dashboardBack, source: 'run_history', history_topic: 'run_catalog', history_query: historyQuery }, options: { returnBack: true } }, '返回的记录列表保留它自己的上游返回链');
+  const fromTrend = { ...original, return_to: { view: 'analysis', context: { source: 'run_history', history_topic: 'decision_history', history_query: historyQuery } } };
+  assert.deepEqual(clone(nodes(PlanCenterWorkspace({ view: 'analysis', variant: 'candidate', initialContext: fromTrend, onNavigate })).find(node => node.type === 'candidate-workspace').props.runHistoryReturn.options), { returnBack: false }, '从历史走势专题打开时「排产记录」换到记录列表专题，不按返回恢复');
   assert.equal(nodes(expand(analysis)).filter(node => node.props.className === 'scheduling-navigation').length, 0, '比较页外层保留内容入口，不再创建第二个导航条');
   const navigationTree = expand(navigation), buttons = nodes(navigationTree).filter(node => node.type === 'button');
   assert.equal(nodes(navigationTree).filter(node => node.props.className === 'scheduling-navigation').length, 1);
@@ -554,15 +671,28 @@ function schedulingNavigationContracts() {
   const history = expand(PlanCenterWorkspace({ view: 'analysis', variant: 'history', initialContext: { source: 'run_history', history_query: historyQuery }, onNavigate }));
   const historyWork = nodes(history).find(node => node.type === 'history-workspace'); assert.equal(nodes(history).filter(node => node.props.className === 'scheduling-navigation').length, 0); assert(historyWork.props.navigation); assert.equal(nodes(expand(historyWork.props.navigation)).filter(node => node.props.className === 'scheduling-navigation').length, 1); assert.deepEqual(clone(historyWork.props.initialContext), historyQuery);
   // 页面记忆里的列表条件带着本次快照钉（RunHistoryWorkspace 的 remembered）；“排产记录”入口发出的返回条件不带它。
-  const pinned = expand(PlanCenterWorkspace({ view: 'analysis', variant: 'history', initialContext: { source: 'run_history', history_query: { ...historyQuery, snapshot_ref: 'S'.repeat(32) } }, onNavigate }));
-  nodes(expand(nodes(pinned).find(node => node.type === 'history-workspace').props.navigation)).find(node => node.type === 'button' && node.props.icon === 'history').props.onClick();
+  const pinnedOptions = [], pinnedNavigation = PlanCenterWorkspace({ view: 'analysis', variant: 'history', initialContext: { source: 'run_history', history_query: { ...historyQuery, snapshot_ref: 'S'.repeat(32) } }, onNavigate: (page, next, options) => { pinnedOptions.push(options); onNavigate(page, next); } });
+  nodes(expand(nodes(expand(pinnedNavigation)).find(node => node.type === 'history-workspace').props.navigation)).find(node => node.type === 'button' && node.props.icon === 'history').props.onClick();
   assert.deepEqual(clone(links.at(-1)), { page: 'analysis', context: { source: 'run_history', history_topic: 'run_catalog', history_query: historyQuery } }, '返回排产记录去掉快照钉，其余列表条件原样带回');
+  assert.deepEqual(clone(pinnedOptions), [{ returnBack: false }], '记录列表页自己的「排产记录」入口是重新读取，不是页内返回');
+  // 排产记录带着上游返回链（如从值班台的条目进来）：导航里直接回上游，值班台写「返回值班台」，其他来源写「返回」；不带返回链时没有这个按钮。
+  const upstreamBack = back => nodes(expand(nodes(expand(PlanCenterWorkspace({ view: 'analysis', variant: 'history', onNavigate,
+    initialContext: { source: 'run_history', history_query: historyQuery, ...(back ? { return_to: back } : {}) } }))).find(node => node.type === 'history-workspace').props.navigation))
+    .filter(node => node.type === 'button' && node.props.icon === 'chevron-left');
+  const buttonText = node => text(node).trim();
+  const toDashboard = upstreamBack(dashboardBack);
+  assert.deepEqual(toDashboard.map(buttonText), ['返回值班台'], '从值班台进来的排产记录显示「返回值班台」');
+  toDashboard[0].props.onClick();
+  assert.deepEqual(clone(links.at(-1)), { page: 'dashboard', context: dashboardBack.context }, '「返回值班台」回到值班台原来的状态');
+  assert.deepEqual(upstreamBack({ view: 'batches', context: { scope: { query: 'B1' } } }).map(buttonText), ['返回'], '从其他页面进来的排产记录显示「返回」');
+  assert.deepEqual(upstreamBack(null), [], '不带上游返回链的排产记录没有直接返回按钮');
   runFiles(navCtx, ['RunCandidateWorkspace.jsx']);
   const comparison = navMod('RunCandidateWorkspace.jsx').RunCandidateWorkspace(candidate.props);
   assert.equal(comparison.type, 'comparison-workspace'); assert.strictEqual(comparison.props.navigation, navigation, '实际候选分发器继续透传导航到比较组件');
-  return { navigation, runHistoryReturn: candidate.props.runHistoryReturn };
+  return { navigation, runHistoryReturn: candidate.props.runHistoryReturn, pageContext: candidate.props.initialContext };
 }
-function comparisonHeaderContracts({ navigation, runHistoryReturn }) {
+// 页头夹具用导航契约里这一页的真实上下文（返回链指向打开它的排产记录列表），runHistoryReturn 由同一上下文生成。
+function comparisonHeaderContracts({ navigation, runHistoryReturn, pageContext }) {
   for (const times of [[range_start, range_end], ['2026-10-01T08:30:12.250', '2026-10-05T18:45:00'], ['2026-12-31T23:59:45.250', '2027-01-01T08:00:05']]) {
     const state = hooks(), queries = [], snapshots = [], links = [], value = bindRecommendationScope(clone(payload));
     value.data.scope.range_start = times[0]; value.data.scope.range_end = times[1]; bindRecommendationScope(value);
@@ -576,8 +706,8 @@ function comparisonHeaderContracts({ navigation, runHistoryReturn }) {
     });
     vm.runInContext(comparisonCode, headerCtx, { filename: 'RunDecisionComparison.jsx' });
     const Workspace = headerCtx.__wbRuntime.getModule('RunDecisionComparison.jsx').Workspace;
-    const returnRun = { run_ref: first, range_start: '2026-09-30T00:00:00', range_end }, props = { navigation, runHistoryReturn, initialContext: { ...original, range_start: times[0], range_end: times[1], return_run_context: returnRun },
-      onNavigate: (page, context) => links.push({ page, context }), renderAdoption: () => null, renderTrial: () => null };
+    const props = { navigation, runHistoryReturn, initialContext: { ...pageContext, range_start: times[0], range_end: times[1] },
+      onNavigate: (page, context, options) => links.push({ page, context, ...(options === undefined ? {} : { options }) }), renderAdoption: () => null, renderTrial: () => null };
     let tree;
     const render = () => { tree = state.render(() => expand(Workspace(props))); state.flush(); };
     render(); const untouched = clone(value), originalSnapshot = clone(snapshots.at(-1));
@@ -589,7 +719,9 @@ function comparisonHeaderContracts({ navigation, runHistoryReturn }) {
     assert(headerTools && scopeTools);
     const back = nodes(headerTools).find(node => node.type === 'button' && node.props.icon === 'chevron-left'), rangeButton = nodes(tree).find(node => node.type === 'button' && node.props.icon === 'calendar-days');
     assert(back && rangeButton); assert(nodes(scopeTools).some(node => node.type === 'button' && node.props.icon === 'download')); assert(nodes(scopeTools).some(node => node.type === 'button' && node.props.icon === 'refresh-cw'));
-    back.props.onClick(); assert.deepEqual(clone(links.at(-1)), clone({ page: runHistoryReturn.view, context: runHistoryReturn.context }), '页头直接使用共同列表目标，保留原筛选与列表页签');
+    back.props.onClick(); assert.deepEqual(clone(links.at(-1)), clone({ page: runHistoryReturn.view, context: runHistoryReturn.context, options: runHistoryReturn.options }), '页头直接使用共同列表目标，保留原筛选与列表页签，并透传页内返回声明');
+    assert.deepEqual(clone(links.at(-1).context.history_query), clone(pageContext.return_to.context.history_query), '「返回排产记录」回到打开这一页的那张列表，原筛选与页码不变');
+    assert.equal(links.at(-1).options.returnBack, true, '打开这一页的正是这张记录列表：页头返回是页内返回');
     for (const time of times) {
       const completeTime = Format.dateTime(time, { seconds: true, fractions: true });
       assert(rangeButton.props.title.includes(completeTime) && rangeButton.props['aria-label'].includes(completeTime), '紧凑显示保留完整起止时间的可访问说明');
@@ -607,11 +739,11 @@ function comparisonHeaderContracts({ navigation, runHistoryReturn }) {
   }
 }
 const turns = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
-async function candidateWorkspace(context, value, loadWorkspace = () => value) {
+async function candidateWorkspace(context, value, loadWorkspace = () => value, answers = {}) {
   const state = hooks(), calls = [], recalled = [], links = [], captions = [], controls = { ...baseStubs['RunCandidateControls.jsx'], Catalog: 'catalog', Generation: 'generation', Detail: 'candidate-detail' };
   const gantt = 'candidate-gantt', ganttComponent = props => h(gantt, props); ganttComponent.TaskList = 'candidate-task-list';
   // The candidate workspace's own reads are answered on its API module objects (component ownership); their HTTP paths belong to the API contracts.
-  const record = name => async (...args) => { calls.push({ name, args }); return ['workspace', 'referenceWorkspace'].includes(name) ? loadWorkspace(...args) : null; };
+  const record = name => async (...args) => { calls.push({ name, args }); return answers[name] ? answers[name](...args) : ['workspace', 'referenceWorkspace'].includes(name) ? loadWorkspace(...args) : null; };
   const cwCtx = createSandbox({
     react: state.React,
     stubs: {
@@ -622,9 +754,9 @@ async function candidateWorkspace(context, value, loadWorkspace = () => value) {
       'RunCandidateAPI.js': { ...CandidateAPI, catalog: record('catalog'), workspace: record('workspace') },
       'RunCandidateAnalysisAPI.js': { analysis: record('analysis'), adoptions: record('adoptions') },
       'RunDecisionAPI.js': { ...API, referenceWorkspace: record('referenceWorkspace') },
-      'WorkbenchPageContext.jsx': { useSnapshot: current => recalled.push(current) },
+      'WorkbenchPageContext.jsx': { useSnapshot: current => recalled.push(current), usePageLocate: () => ({ scrollRestored: true, locateBoard: false, consumeLocateBoard() {}, unlockSidebar() {} }) },
       'WorkbenchCaption.jsx': { useCaption: current => captions.push(current) },
-      'RunCandidateAnalysis.jsx': {},
+      'RunCandidateAnalysis.jsx': { Overview: 'analysis-overview', Batches: 'analysis-batches', History: 'analysis-history' },
     },
   });
   const cwMod = runFiles(cwCtx, ['shared/session/query.js', 'WorkbenchFormat.js', 'WorkbenchDatePickerModel.js', 'PointContract.js', 'PointGanttModel.js', 'GanttGraph.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunBaselineControls.jsx', 'RunCandidateGantt.jsx', 'RunCandidateWorkspace.jsx']);
@@ -634,7 +766,7 @@ async function candidateWorkspace(context, value, loadWorkspace = () => value) {
   ganttComponent.TaskList = cwMod('RunCandidateGantt.jsx').RunCandidateGantt.TaskList;
   cwCtx.__wbRuntime.setStub('RunCandidateGantt.jsx', ganttComponent);
   const props = { view: 'gantt', initialContext: context, onNavigate: (page, current) => links.push({ page, context: current }),
-    renderAdoption: (ref, metadata) => h('adoption', { candidateRef: ref, ...metadata }), renderTrial: () => h('trial'), navigation: null, runHistoryReturn: { view: 'analysis', context: {} } };
+    renderAdoption: (ref, metadata) => h('adoption', { candidateRef: ref, ...metadata }), renderTrial: value => h('trial', value), navigation: null, runHistoryReturn: { view: 'analysis', context: {} } };
   let tree;
   const render = async () => { for (let i = 0; i < 4; i++) { tree = state.render(() => expand(h(cwMod('RunCandidateWorkspace.jsx').RunCandidateWorkspace, props))); state.flush(); await turns(); } return tree; };
   await render();
@@ -904,10 +1036,79 @@ async function workspaceContracts() {
     const failed = await candidateWorkspace({ candidate_ref: third }, value, () => { throw capacityError; });
     assert.equal(nodes(failed.tree).find(node => node.type === 'adoption'), undefined, '主读取失败时不渲染采用入口');
   }
+  // 同一候选原地刷新：完整依据与采用记录经 keep 继续显示，可比较状态、变化工序集合与「只看变化」不在刷新期间翻转（甘特画板不因此归零）；
+  // 依赖当前结果的批次甘特、定位末端工序和打开原计划在刷新落定前锁住，落定后恢复。
+  {
+    const held = [], hold = { on: false };
+    const answer = make => (...args) => hold.on ? new Promise(resolve => held.push(() => resolve(make(...args)))) : make(...args);
+    const leaf = data => ({ ok: true, schema_version: 1, data, warnings: [], meta: { snapshot_ref: snapshot } });
+    const analysisData = { candidate_ref: third, run_ref: runRef, baseline: { comparison_available: true, reason: null }, operations: { changed_operation_refs: [operationRef] } };
+    const page = await candidateWorkspace({ run_ref: runRef, candidate_ref: third }, value, answer(() => value),
+      { analysis: answer(() => leaf(analysisData)), adoptions: answer(() => leaf({ total: 1, items: [] })) });
+    const ganttProps = () => nodes(page.tree).find(node => node.type === 'candidate-gantt').props;
+    const refresh = async () => { hold.on = true; nodes(page.tree).find(node => node.props['aria-label'] === '刷新候选方案').props.onClick(); await page.render(); };
+    const release = async () => { hold.on = false; while (held.length) held.shift()(); await page.render(); };
+    assert.equal(ganttProps().canCompare, true);
+    ganttProps().onChangedOnlyChange(true); await page.render();
+    assert.equal(ganttProps().changedOnly, true, '可比较时勾选只看变化生效');
+    // 刷新读取进行中甘特与任务明细保留上一次结果：甘特标为 busy（锁住按旧行身份的选中），明细「详情」锁住；读回后恢复。
+    const taskDetails = () => nodes(page.tree).filter(node => node.type === 'button' && String(node.props['aria-label']).startsWith('工序详情 '));
+    const taskTable = () => nodes(page.tree).find(node => node.props.className === 'rc-virtual-table');
+    assert.deepEqual([ganttProps().busy, taskDetails().length, taskDetails().some(node => node.props.disabled), taskTable().props['aria-busy']], [false, 3, false, undefined], '读取落定时甘特与明细「详情」可用');
+    await refresh();
+    assert.deepEqual([ganttProps().busy, taskDetails().length, taskDetails().every(node => node.props.disabled === true), taskTable().props['aria-busy']], [true, 3, true, true], '刷新读取进行中甘特标为 busy，明细「详情」保留位置但锁住');
+    await release();
+    assert.deepEqual([ganttProps().busy, taskDetails().some(node => node.props.disabled)], [false, false], '刷新落定后甘特与明细「详情」恢复');
+    nodes(page.tree).find(node => node.props.id === 'rc-detail-tab-delivery').props.onClick(); await page.render();
+    const batches = () => nodes(page.tree).find(node => node.type === 'analysis-batches');
+    assert(!batches().props.busy, '完整依据落定后交付对照的跳转可用');
+    await refresh();
+    assert.equal(held.length, 2, '刷新同时重读候选与完整依据');
+    assert.equal(ganttProps().canCompare, true, '原地刷新期间可比较状态不翻转');
+    assert.equal(ganttProps().changedOnly, true, '原地刷新期间只看变化不假翻转，画板归位不被触发');
+    assert(ganttProps().changedOps.has(operationRef), '原地刷新期间变化工序集合沿用上一次结果');
+    assert.equal(batches().props.busy, true, '刷新落定前交付对照的批次甘特与定位末端工序锁住');
+    await release();
+    assert(!batches().props.busy, '刷新落定后交付对照的跳转恢复');
+    nodes(page.tree).find(node => node.props.id === 'rc-detail-tab-history').props.onClick(); await page.render();
+    const history = () => nodes(page.tree).find(node => node.type === 'analysis-history');
+    assert(!history().props.busy, '采用记录落定后打开原计划可用');
+    await refresh();
+    assert(history(), '原地刷新期间采用记录继续显示上一次结果');
+    assert.equal(history().props.busy, true, '刷新落定前打开原计划锁住');
+    await release();
+    assert(!history().props.busy, '刷新落定后打开原计划恢复');
+    history().props.onPlan({ plan_ref: planRef });
+    assert.equal(page.links.at(-1).context.plan_ref, planRef); assert.equal(page.links.at(-1).context.return_to.context.candidate_tab, 'history', '打开原计划的返回链接带当前明细页签');
+  }
+  // 采用记录只属于候选本身：采用记录开着时换读取范围，主读取读回新的快照票，采用记录不跟着重读。
+  {
+    let ticket = 'a';
+    const adoptionsLeaf = { ok: true, schema_version: 1, data: { total: 0, items: [] }, warnings: [], meta: { snapshot_ref: snapshot } };
+    const page = await candidateWorkspace({ run_ref: runRef, candidate_ref: third }, value, () => { const next = clone(value); next.meta.snapshot_ref = ticket.repeat(32); return next; },
+      { adoptions: () => adoptionsLeaf });
+    const reads = name => page.calls.filter(call => call.name === name).length;
+    nodes(page.tree).find(node => node.props.id === 'rc-detail-tab-history').props.onClick(); await page.render();
+    assert.equal(reads('adoptions'), 1, '打开采用记录读取一次');
+    ticket = 'b';
+    nodes(page.tree).find(node => node.type === 'button' && text(node) === '读取范围').props.onClick(); await page.render();
+    nodes(page.tree).find(node => node.props['aria-label'] === '候选读取开始').props.onChange({ target: { value: '2026-10-01 00:00:00' } }); await page.render();
+    nodes(page.tree).find(node => node.props['aria-label'] === '候选读取结束').props.onChange({ target: { value: '2026-10-02 00:00:00' } }); await page.render();
+    nodes(page.tree).find(node => node.type === 'form' && node.props.className === 'rc-range').props.onSubmit({ preventDefault() {} }); await page.render();
+    assert.equal(reads('workspace'), 2, '换读取范围重读候选');
+    assert.equal(nodes(page.tree).find(node => node.props.transfer === 'export').props.disabled, false, '新范围已读回');
+    assert.equal(reads('adoptions'), 1, '换读取范围读回新的快照票时采用记录不重读');
+  }
   const base = { run_ref: runRef, candidate_ref: third, operation_ref: operationRef, selected_row_ref: otherRowRef };
   const candidate = await candidateWorkspace(base, value);
   assert.equal(candidate.chosen.row_ref, rowRef, 'rowRef 指向其他工序时按 operation_ref 定位目标工序');
   assert(!candidate.captions.at(-1).range, '共享页头保持唯一候选身份，时间范围由甘特读取工具负责');
+  // A6：候选页按资源真实收窄了可见安排时，试调入口拿到这份资源筛选；没有资源收窄时不带。
+  assert.equal(nodes(candidate.tree).find(node => node.type === 'trial').props.resourceFocus, null, '没有资源收窄时试调入口不带资源筛选');
+  const focusedValue = clone(value);
+  focusedValue.data.tasks[1].occupied_operator_refs = [resourceRef];
+  const focused = await candidateWorkspace({ ...base, resource_kind: 'operator', resource_ref: resourceRef }, focusedValue);
+  assert.deepEqual(clone(nodes(focused.tree).find(node => node.type === 'trial').props.resourceFocus), { ref: resourceRef, kind: 'operator' }, '候选页的资源收窄交给试调入口');
   // 页头读取范围与折叠说明（标题、时间边界、导出句）都读当前展示结果的 time_scope。
   const rangeTexts = tree => { const heading = nodes(tree).find(node => node.type === 'span' && node.props.title && text(node).includes('查看范围')), notes = nodes(tree).find(node => node.type === 'details' && text(node).includes('时间边界'));
     return { heading: text(heading).replace(/\s+/g, ''), title: heading.props.title, summary: text(notes.children[0]).trim(), notes: text(notes).replace(/\s+/g, '') }; };
@@ -917,8 +1118,13 @@ async function workspaceContracts() {
   assert.equal(detailToggle.props['aria-expanded'], true); detailToggle.props.onClick(); await candidate.render();
   assert(!nodes(candidate.tree).some(node => node.type === 'candidate-detail')); assert.equal(candidate.calls.length, reads, '甘特工具栏详情开关只切换展示，不重读或改变工序定位');
   assert.strictEqual(nodes(candidate.tree).find(node => node.type === 'candidate-gantt').props.selected, candidate.chosen);
-  nodes(candidate.tree).find(node => node.type === 'candidate-gantt').props.onSelect(value.data.tasks[2]); await candidate.render();
-  assert(!nodes(candidate.tree).some(node => node.type === 'candidate-detail'), '普通甘特选择保持收起详情');
+  nodes(candidate.tree).find(node => node.type === 'candidate-gantt').props.onSelect(value.data.tasks[2], null, false); await candidate.render();
+  assert(!nodes(candidate.tree).some(node => node.type === 'candidate-detail'), '键盘步进甘特选择保持收起详情');
+  nodes(candidate.tree).find(node => node.type === 'candidate-gantt').props.onSelect(value.data.tasks[2], null, true); await candidate.render();
+  assert.strictEqual(nodes(candidate.tree).find(node => node.type === 'candidate-detail').props.task, value.data.tasks[2], '显式点击甘特条选中工序并自动展开详情');
+  const closeAfterClick = nodes(expand(nodes(candidate.tree).find(node => node.type === 'candidate-gantt').props.toolbarActions)).find(node => node.type === 'button');
+  closeAfterClick.props.onClick(); await candidate.render();
+  assert(!nodes(candidate.tree).some(node => node.type === 'candidate-detail'));
   const taskRow = nodes(candidate.tree).find(node => node.props['data-row-ref'] === secondSegmentRef);
   nodes(taskRow).find(node => node.type === 'button' && node.props.icon === 'search').props.onClick(); await candidate.render();
   const reopened = nodes(candidate.tree).find(node => node.type === 'candidate-detail'); assert.strictEqual(reopened.props.task, value.data.tasks[2], '现有任务表详情按钮选中原工序并展开');
@@ -975,7 +1181,7 @@ async function workspaceContracts() {
   assert.deepEqual(clone(sourceFixture), sourceSaved);
 }
 // The single production mount (RunDecisionComparison.Workspace) always passes these props.
-const detailPaneDefaults = { selectedBatchRef: null, onSelectBatch() {}, chainQuery: {}, onChainQuery() {}, onDrill() {}, onChooseReference() {}, enabled: true };
+const detailPaneDefaults = { selectedBatchRef: null, selectedBatch: null, selectedBatchWindowMatch: false, onSelectBatch() {}, onHydrateBatch() {}, closedOutIntent: { arm() {}, cancel() {}, consume() { return false; } }, pairSummary: null, onResolvePairSummary() {}, chainQuery: {}, onChainQuery() {}, onDrill() {}, onChooseReference() {}, liveBatchState: { entries: new Map(), errors: new Set() }, pinRevision: 0, onReportPinRefs() {}, onRefreshPinActions() {}, enabled: true };
 async function paneContracts() {
   {
     // The pane reads RunDecisionAPI.decisionDetails itself; this ownership check answers it on the module object (its HTTP path is in transportContracts).
@@ -987,7 +1193,7 @@ async function paneContracts() {
         'resource-contract.js': {},
       },
     });
-    const paneMod1 = runFiles(paneCtx1, ['shared/session/query.js', 'RunDecisionDetails.jsx']);
+    const paneMod1 = runFiles(paneCtx1, ['WorkbenchFormat.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'shared/session/query.js', 'RunDecisionDetails.jsx']);
     const props = { result: clone(summaryPayload), section: 'differences', query: {}, onQuery: value => { props.query = value; }, ...detailPaneDefaults };
     let tree;
     const render = async () => { for (let i = 0; i < 3; i++) { tree = state.render(() => paneMod1('RunDecisionDetails.jsx').Pane(props)); state.flush(); await turns(); } };
@@ -998,7 +1204,10 @@ async function paneContracts() {
     waiting[0].resolve(equal); await render();
     assert(text(tree).includes('工序安排一致。') && !text(tree).includes('未结案'), '安排一致取全范围批次明细共同metric，没有结案退出时不提结案');
     nodes(tree).find(row => row.type === 'button' && row.props.icon === 'refresh-cw').props.onClick(); await render();
-    assert(!text(tree).includes('工序安排一致'), '刷新明细清除旧的安排一致判断');
+    assert(text(tree).includes('工序安排一致。') && nodes(tree).find(row => row.type === 'button' && text(row) === '查看全部批次').props.disabled === true,
+      '刷新明细读取进行中保留上一次的安排一致判断（同分面展示保留值），依赖当前结果的动作不可用');
+    waiting[1].resolve(detailsFixture('batches', waiting[1].q)); await render();
+    assert(!text(tree).includes('工序安排一致'), '刷新后的新明细到达即换掉旧的安排一致判断');
     props.result.data.scope.selected_candidate_ref = first; await render();
     assert(text(tree).includes('正在查看同一个方案') && waiting.length === 2, '相同方案判断继续使用永久候选身份');
     // 排产时没有正式计划：调整工序未知（operation_change_metrics_from_sql 的 no_admission_baseline），明细显示这一真实原因。
@@ -1013,15 +1222,16 @@ async function paneContracts() {
   }
   {
     // 结案退出 + 在排工序零调整：提示只说未结案工序一致；从交期页带入旧选中 B2 及 B2 资源筛选时，查看全部批次清掉旧 selected_batch_ref 与旧 resource_ref，自动选中结案批次 B1 并展开真实工序链，子表切到移除安排/排产状态变化不收起。
-    const state = hooks(), reads = [], b2Ref = 'd'.repeat(48), b2ResourceRef = '6'.repeat(48), operatorRef = '7'.repeat(48);
+    const state = hooks(), reads = [], heldDetails = [], b2Ref = 'd'.repeat(48), b2ResourceRef = '6'.repeat(48), operatorRef = '7'.repeat(48);
+    let holdDetails = false;
     const delivery = (planned, closed, count = 1) => ({ operation_count: count, scheduled_operation_count: closed ? 0 : count, ordinary_unscheduled_operation_count: 0, deferred_operation_count: 0, completion_state: 'complete',
       planned_finish: planned, partial_planned_finish: null, risk: 'on_time', delay_hours: 0, delivery_source: closed ? 'closed_out_actual' : 'planned' });
     const closedOp = { operation_ref: operationRef, batch_ref: batchRef, batch_label: 'B1', part_label: '件一', sequence: 1, process_label: '车削', piece_id: null, quantity: 3,
-      before: { row_ref: rowRef, start: '2026-10-01T08:00:00', end: '2026-10-01T10:00:00', machine: { ref: resourceRef, label: '设备 1' }, operator: { ref: operatorRef, label: '人员 1' }, supplier: null, source: 'internal', locked: false, occupied_segments: [], data_gaps: [] }, after: null,
+      before: { row_ref: rowRef, start: '2026-10-01T08:00:00', end: '2026-10-01T10:00:00', machine: { ref: resourceRef, label: '设备 1' }, operator: { ref: operatorRef, label: '人员 1' }, supplier: null, source: 'internal', retention_reason: 'none', occupied_segments: [], data_gaps: [] }, after: null,
       before_state: { status: 'arranged', reason: null }, after_state: { status: 'closed_out', reason: { code: 'closed_out_batch', message: '整批已在排产起日前完工结案，采用后退出新正式计划。' } },
       start_delta_hours: null, end_delta_hours: null, status_changed: true, machine_changed: null, operator_changed: null, supplier_changed: null, source_changed: null,
       changed_fields: ['status', 'start', 'end', 'machine', 'operator', 'source'], change_kinds: ['removed', 'status_changed'],
-      constraints: { execution_state: 'complete', data_quality: 'complete', protected_at_admission: true, selected_locked: null, reference_locked: false, known_completed_quantity: 3, remaining_quantity: 0, first_actual_start: '2026-09-30T08:00:00', confirmed_finish: '2026-09-30T10:00:00', reasons: [{ code: 'actuals_preserved', message: '已开工工序保留原安排。' }] }, data_gaps: [] };
+      constraints: { execution_state: 'complete', data_quality: 'complete', protected_at_admission: true, selected_retention_reason: null, reference_retention_reason: 'none', known_completed_quantity: 3, remaining_quantity: 0, first_actual_start: '2026-09-30T08:00:00', confirmed_finish: '2026-09-30T10:00:00', reasons: [{ code: 'actuals_preserved', message: '已开工工序保留原安排。' }] }, data_gaps: [] };
     const usesResource = (op, ref) => [op.before, op.after].some(side => side && (
       (side.machine && side.machine.ref === ref) || (side.operator && side.operator.ref === ref)
       || side.occupied_segments.some(seg => (seg.machine && seg.machine.ref === ref) || (seg.operator && seg.operator.ref === ref))
@@ -1051,12 +1261,16 @@ async function paneContracts() {
         const batchDrill = ref => ({ selected: { ...selectedDrill, batch_ref: ref }, reference: { ...referenceDrill, batch_ref: ref } });
         // 全部批次里排第 1 行的是在排的超期批次（零调整），按期结案退出的批次排第 2 行：自动选中必须落在结案批次上，不能盲取第 1 行。
         const allBatches = [
-          { batch_ref: b2Ref, batch_id: 'B2', part_no: 'P2', part_label: '件二', quantity: 3, priority: 'normal', due_date: '2026-09-20', due_state: 'specified', due_issue: null,
+          { batch_ref: b2Ref, batch_id: 'B2', plan_code: null, part_no: 'P2', part_label: '件二', quantity: 3, priority: 'normal', due_date: '2026-09-20', due_state: 'specified', due_issue: null,
             before: { ...delivery('2026-09-25T10:00:00', false, 2), risk: 'overdue', delay_hours: 120 }, after: { ...delivery('2026-09-25T10:00:00', false, 2), risk: 'overdue', delay_hours: 120 }, finish_delta_hours: 0, delay_delta_hours: 0, change_kinds: ['unchanged'], attention_kinds: ['overdue'],
-            operation_change_count: 0, operation_unknown_count: 0, operation_changes_state: 'complete', drill: batchDrill(b2Ref) },
-          { batch_ref: batchRef, batch_id: 'B1', part_no: 'P1', part_label: '件一', quantity: 3, priority: 'normal', due_date: '2026-10-05', due_state: 'specified', due_issue: null,
+            operation_change_count: 0, operation_unknown_count: 0, operation_changes_state: 'complete',
+            color_tier: 'green', old_finish_at: '2026-09-25T10:00:00', new_finish_at: '2026-09-25T10:00:00', shift_hours: 0, slack_hours: -120, machine_change_count: 0, is_pinned: false, still_overdue: true, due_date_changed: false, attribution_kind: 'plan_difference', reason_code: null, membership_state: 'both',
+            drill: batchDrill(b2Ref) },
+          { batch_ref: batchRef, batch_id: 'B1', plan_code: null, part_no: 'P1', part_label: '件一', quantity: 3, priority: 'normal', due_date: '2026-10-05', due_state: 'specified', due_issue: null,
             before: delivery('2026-10-01T10:00:00', false, 1), after: delivery('2026-09-30T10:00:00', true, 1), finish_delta_hours: null, delay_delta_hours: null, change_kinds: ['unknown'], attention_kinds: [],
-            operation_change_count: 0, operation_unknown_count: 0, operation_changes_state: 'complete', drill: batchDrill(batchRef) }];
+            operation_change_count: 0, operation_unknown_count: 0, operation_changes_state: 'complete',
+            color_tier: 'neutral', old_finish_at: '2026-10-01T10:00:00', new_finish_at: '2026-09-30T10:00:00', shift_hours: null, slack_hours: 134, machine_change_count: 0, is_pinned: false, still_overdue: false, due_date_changed: false, attribution_kind: 'plan_difference', reason_code: null, membership_state: 'both',
+            drill: batchDrill(batchRef) }];
         value.data.filter_options.batches = [{ ref: b2Ref, label: 'B2' }, { ref: batchRef, label: 'B1' }];
         value.data.selected_batch = q.selected_batch_ref ? allBatches.find(row => row.batch_ref === q.selected_batch_ref) || null : null;
         value.data.items = q.change_kind === 'changed' ? [] : allBatches;
@@ -1070,20 +1284,44 @@ async function paneContracts() {
       stubs: {
         'resource-contract.js': {},
         'RunDecisionExport.jsx': { Export: 'decision-export' },
-        'RunDecisionAPI.js': { ...API, decisionDetails: async (run, q, section) => { reads.push({ q: clone(q), section }); return answer(q, section); } },
+        // holdDetails 为真时明细读取挂起（heldDetails），由测试按次放行，停在「父级已换票、明细自己的读取还在途」的窗口。
+        'RunDecisionAPI.js': { ...API, decisionDetails: (run, q, section) => { reads.push({ q: clone(q), section }); const value = answer(q, section);
+          return holdDetails ? new Promise(resolve => heldDetails.push(() => resolve(value))) : Promise.resolve(value); } },
       },
     });
-    const detailsMod = runFiles(ctx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
+    const detailsMod = runFiles(ctx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
     const result = clone(summaryPayload); result.data.scope = comparisonScope({ comparison_mode: 'admission_official' }); result.data.baseline = clone(officialBaseline);
+    let pendingClosedOut = null;
     const props = { result, section: 'differences', query: {}, onQuery: value => { props.query = value; }, ...detailPaneDefaults,
       selectedBatchRef: b2Ref, chainQuery: { batch_ref: b2Ref, change_kind: 'changed', resource_ref: b2ResourceRef },
-      onSelectBatch: ref => {
-        if (ref !== props.selectedBatchRef && props.query.snapshot_ref !== undefined) {
-          const { snapshot_ref: _drop, ...rest } = props.query;
-          props.query = rest;
-        }
-        props.selectedBatchRef = ref;
-      }, onChainQuery: value => { props.chainQuery = value; } };
+      onSelectBatch: batchRow => {
+        pendingClosedOut = null;
+        props.selectedBatchRef = batchRow ? batchRow.batch_ref : null;
+        props.selectedBatch = batchRow;
+        props.selectedBatchWindowMatch = Boolean(batchRow);
+      },
+      onHydrateBatch: batchRow => {
+        props.selectedBatch = batchRow;
+        props.selectedBatchWindowMatch = Boolean(batchRow);
+      },
+      closedOutIntent: {
+        arm: (snapshotRef, queryKey) => { pendingClosedOut = { snapshotRef, queryKey }; },
+        cancel: () => { pendingClosedOut = null; },
+        consume: (snapshotRef, queryKey, items) => {
+          const intent = pendingClosedOut;
+          if (!intent) return false;
+          pendingClosedOut = null;
+          if (intent.snapshotRef !== snapshotRef || intent.queryKey !== queryKey) return false;
+          const closedRow = items.find(row => row.after.delivery_source === 'closed_out_actual');
+          if (!closedRow) return false;
+          props.selectedBatchRef = closedRow.batch_ref;
+          props.selectedBatch = closedRow;
+          props.selectedBatchWindowMatch = true;
+          props.chainQuery = { ...props.chainQuery, batch_ref: closedRow.batch_ref, resource_ref: undefined, change_kind: 'all', page: 1, snapshot_ref: undefined };
+          return true;
+        },
+      }, onResolvePairSummary: summary => { props.pairSummary = summary; },
+      onChainQuery: value => { props.chainQuery = value; } };
     let tree;
     const render = async () => { for (let i = 0; i < 4; i++) { tree = state.render(() => expand(detailsMod.Pane(props))); state.flush(); await turns(); } };
     const chain = () => nodes(tree).find(node => node.props['aria-label'] === '选中批次的工序安排差异');
@@ -1108,6 +1346,7 @@ async function paneContracts() {
     assert(closedText.includes('已结案退出') && closedText.includes('移除安排') && closedText.includes('排产状态变化'), closedText);
     assert(closedText.replace(/\s+/g, '').includes('设备：设备1·人员：人员1'), closedText);
     assert(fullClosedText.includes('当前保存的需求') && fullClosedText.includes('已报完工工序') && fullClosedText.includes('固定对照需求') && fullClosedText.includes('本次新排') && fullClosedText.includes('准备 0.5 小时') && fullClosedText.includes('加工 1.5 小时') && fullClosedText.includes('归档工序标准记录') && fullClosedText.includes('实际开工') && !fullClosedText.includes('准备 0 小时'), fullClosedText);
+    assert(fullClosedText.includes('当前方案保留原因 无安排 · 固定对照保留原因 无'), '两侧保留原因按词表显示，没有安排的一侧写无安排：' + fullClosedText);
     const closedRowNode = nodes(chain()).find(node => node.props['data-decision-operation'] === operationRef);
     const closedSelectedBtn = nodes(closedRowNode).find(node => node.type === 'button' && text(node).trim() === '查看当前甘特');
     const closedRefBtn = nodes(closedRowNode).find(node => node.type === 'button' && text(node).trim() === '查看对照甘特');
@@ -1123,9 +1362,25 @@ async function paneContracts() {
     const allSelects = () => nodes(tree).filter(node => node.type === 'select');
     assert(allSelects().length >= 6 && allSelects().every(node => node.props.disabled === false), '就绪时批次与工序链筛选下拉框均可用');
     props.stale = true; await render();
-    assert(allSelects().length >= 6 && allSelects().every(node => node.props.disabled === true), '切换基准过渡展示（stale=true）期间禁用批次与工序链全部筛选排序下拉框');
+    assert(allSelects().length >= 6 && allSelects().every(node => node.props.disabled === true), 'RunDecisionDetails.Pane 直接处于过渡展示（stale=true，如交期面板）时禁用批次与工序链全部筛选排序下拉框');
     props.stale = false; await render();
     assert(allSelects().every(node => node.props.disabled === false), '退出过渡展示后筛选排序下拉框恢复可用');
+    // 同一候选父刷新（首屏换快照票，候选、对照与时间窗不变）：批次表、五档汇总与右侧工序链按新票各重读一次，
+    // 读取进行中继续显示上一次结果、不闪空，依赖当前结果的导出不交出；新结果读回后恢复。
+    const batchRows = () => nodes(tree).filter(node => node.props['data-decision-batch'] !== undefined);
+    const tierStrip = () => nodes(tree).find(node => node.props.className === 'wb-impact-summary');
+    const chainRows = () => nodes(chain()).filter(node => node.props['data-decision-operation'] !== undefined);
+    const exports = () => nodes(tree).filter(node => node.type === 'decision-export');
+    const before = { batches: batchRows().length, tiers: text(tierStrip()), operations: chainRows().length, reads: reads.length };
+    assert(before.batches > 0 && before.operations > 0 && before.tiers.includes('批') && exports().length === 2 && exports().every(node => node.props.result), '父刷新前批次表、五档汇总与工序链都已读到');
+    holdDetails = true; props.result = { ...props.result, meta: { ...props.result.meta, snapshot_ref: 'r'.repeat(32) } }; await render();
+    assert.deepEqual(reads.slice(before.reads).map(row => row.section).sort(), ['batches', 'operations'], '换首屏票时批次与工序链各按新票重读一次');
+    assert.equal(batchRows().length, before.batches, '同候选父刷新的读取进行中批次表不闪空');
+    assert.equal(text(tierStrip()), before.tiers, '同候选父刷新的读取进行中五档汇总不闪空');
+    assert(chain() && chainRows().length === before.operations && chain().props['aria-busy'] === true, '同候选父刷新的读取进行中右侧工序链不闪空并标 aria-busy');
+    assert(exports().every(node => node.props.result === null), '读取进行中批次与工序链导出不交出旧结果');
+    holdDetails = false; heldDetails.splice(0).forEach(resolve => resolve()); await render();
+    assert(exports().every(node => node.props.result) && chain().props['aria-busy'] === undefined, '新结果读回后导出恢复');
   }
   const calls = [], state = hooks();
   const paneCtx2 = createSandbox({
@@ -1135,7 +1390,7 @@ async function paneContracts() {
       'RunDecisionAPI.js': { ...API, decisionDetails: async (run, q, section) => { calls.push(clone(q)); if (calls.length === 1) throw new Error('读取失败'); return detailsFixture(section, q); } },
     },
   });
-  const paneMod2 = runFiles(paneCtx2, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx']);
+  const paneMod2 = runFiles(paneCtx2, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx']);
   const detailsMod = paneMod2('RunDecisionDetails.jsx');
   const props = { result: payload, section: 'delivery', query: {}, onQuery: next => { props.query = next; }, ...detailPaneDefaults };
   let tree;
@@ -1160,21 +1415,32 @@ async function paneContracts() {
   Object.assign(deferred.items[0], { batch_id: 'B-001', quantity: 1, priority: 'normal', due_date: '2026-10-05', due_state: 'specified', due_issue: null });
   deferred.items[0].before = { operation_count: 2, scheduled_operation_count: 1, ordinary_unscheduled_operation_count: 0, deferred_operation_count: 1, completion_state: 'deferred', planned_finish: null, partial_planned_finish: finish, risk: 'unknown', delay_hours: null };
   deferred.items[0].after = clone(deferred.items[0].before);
-  Object.assign(deferred.items[0], { finish_delta_hours: null, delay_delta_hours: null, operation_change_count: 1, operation_unknown_count: 0, operation_changes_state: 'complete', attention_kinds: ['deferred'] });
-  const selected = [], master = expand(h(detailsMod.BatchList, { data: deferred, difference: true, selectedRef: batchRef, onSelect: ref => selected.push(ref) }));
+  Object.assign(deferred.items[0], { finish_delta_hours: null, delay_delta_hours: null, operation_change_count: 1, operation_unknown_count: 0, operation_changes_state: 'complete', attention_kinds: ['deferred'], color_tier: 'neutral', shift_hours: null, slack_hours: null, machine_change_count: 0, is_pinned: false, still_overdue: false, due_date_changed: false, attribution_kind: 'plan_difference', reason_code: null, membership_state: 'both' });
+  const defaultPinProps = { onPinBatch() {}, onPinAndReplan() {}, pinBusy: false, stale: false, liveBatchState: { entries: new Map([[batchRef, 'deleted']]), errors: new Set() } };
+  const selected = [], master = expand(h(detailsMod.BatchList, { data: deferred, difference: true, selectedRef: batchRef, onSelect: row => selected.push(row.batch_ref), ...defaultPinProps }));
   const masterText = visibleText(master).replace(/\s+/g, ' ');
   assert(masterText.includes('1 道工序有变化') && masterText.includes('批次末端 差值待确认'), '双侧待料无整批完工时末端差值待确认并保留中间工序变化');
   assert(!masterText.includes('道工序差值待确认') && !masterText.includes('预计按期'), '已计入变化的工序不重复记作未知，待料缺项保留真实未知交付');
+  // 主表完工格没有整批完工时刻时与导出同词（WorkbenchTerms.delivery_completion_label），已排部分结束时刻另起小字。
+  const masterCells = (tree, ref) => nodes(nodes(tree).find(node => node.props['data-decision-batch'] === ref)).filter(node => node.type === 'td').map(cell => visibleText(cell).replace(/\s+/g, ' '));
+  const partialText = '已排部分至 ' + Format.compactDateTime(finish), deferredCells = masterCells(master, batchRef);
+  assert(deferredCells[2].includes('因缺料暂未安排') && deferredCells[2].includes(partialText) && !deferredCells[2].includes('待料未排'), '纯待料批次完工格显示因缺料暂未安排并保留已排部分结束时刻：' + deferredCells[2]);
+  // C1：同时有普通漏排与阶段待料的批次是 incomplete，完工格写工序未排齐，不因有待料改口；右侧交付状态仍分列两种原因的道数。
+  const mixed = clone(deferred);
+  mixed.items[0].after = { ...clone(deferred.items[0].after), operation_count: 3, ordinary_unscheduled_operation_count: 1, deferred_operation_count: 1, completion_state: 'incomplete' };
+  const [, , mixedFinish, mixedRisk] = masterCells(expand(h(detailsMod.BatchList, { data: mixed, difference: false, selectedRef: null, onSelect() {}, ...defaultPinProps })), batchRef);
+  assert(mixedFinish.includes('工序未排齐') && mixedFinish.includes(partialText) && !mixedFinish.includes('因缺料暂未安排') && !mixedFinish.includes('待料未排'), '混合未排批次完工格显示工序未排齐并保留已排部分结束时刻：' + mixedFinish);
+  assert(mixedRisk.includes('1 道工序因其他原因未安排') && mixedRisk.includes('1 道工序因缺料暂未安排') && mixedRisk.includes('1 / 3 道已安排'), '混合未排批次交付状态保留两种原因的道数：' + mixedRisk);
   nodes(master).find(row => row.type === 'button').props.onClick(); assert.equal(selected.at(-1), batchRef);
   const opSample = detailsFixture('operations', { comparison_mode: 'admission_official' }).data.items[0], chainOperatorRef = '7'.repeat(48);
   const singleEffort = { ...clone(opSample.effort), target_quantity: 1, remaining_quantity: 1, standard_total_hours: 1 };
   const singleSideEffort = side => ({ ...clone(side), target_quantity: 1, execution_target_quantity: 1, remaining_quantity: 1, processing_standard_hours: 0.5, required_standard_hours: 1, standard: clone(singleEffort) });
-  const arrangement = (start, end) => ({ row_ref: rowRef, start, end, machine: { ref: resourceRef, label: '设备 1' }, operator: { ref: chainOperatorRef, label: '人员 1' }, supplier: null, source: 'internal', locked: false, occupied_segments: [], data_gaps: [] });
+  const arrangement = (start, end) => ({ row_ref: rowRef, start, end, machine: { ref: resourceRef, label: '设备 1' }, operator: { ref: chainOperatorRef, label: '人员 1' }, supplier: null, source: 'internal', retention_reason: 'none', occupied_segments: [], data_gaps: [] });
   const known = { operation_ref: operationRef, batch_ref: batchRef, batch_label: 'B-001', part_label: '零件', sequence: 1, process_label: '车削', piece_id: null, quantity: 1,
     before: arrangement('2026-10-01T11:06:00', '2026-10-01T13:00:00'),
     after: arrangement('2026-10-01T11:10:48', '2026-10-01T13:00:00'),
     before_state: { status: 'arranged', reason: null }, after_state: { status: 'arranged', reason: null }, start_delta_hours: 0.08, end_delta_hours: 0, status_changed: false, machine_changed: false, operator_changed: false, supplier_changed: false, source_changed: false, changed_fields: ['start'], change_kinds: ['moved'],
-    runtime_effort: { before: singleSideEffort(opSample.runtime_effort.before), after: singleSideEffort(opSample.runtime_effort.after) }, effort: clone(singleEffort), constraints: { execution_state: 'unreported', data_quality: 'complete', protected_at_admission: false, selected_locked: false, reference_locked: false, known_completed_quantity: 0, remaining_quantity: 1, first_actual_start: null, confirmed_finish: null, reasons: [] }, data_gaps: [], drill: deferred.items[0].drill };
+    runtime_effort: { before: singleSideEffort(opSample.runtime_effort.before), after: singleSideEffort(opSample.runtime_effort.after) }, effort: clone(singleEffort), constraints: { execution_state: 'unreported', data_quality: 'complete', protected_at_admission: false, selected_retention_reason: 'none', reference_retention_reason: 'none', known_completed_quantity: 0, remaining_quantity: 1, first_actual_start: null, confirmed_finish: null, reasons: [] }, data_gaps: [], drill: deferred.items[0].drill };
   const deferredSideEffort = side => ({ ...clone(side), target_quantity: null, quantity_basis: 'unknown', execution_target_quantity: 1, remaining_quantity: 1, allocation_state: 'deferred', requirement_role: 'not_scheduled', setup_state: 'unknown', setup_standard_hours: null, processing_standard_hours: null, required_standard_hours: null, state: 'unavailable', data_gaps: [{ code: 'runtime_requirement_not_constructed', field: 'runtime_requirement', message: '工序未进入本次排槽需求构造，实际标准需求未知。' }], standard: clone(singleEffort) });
   const unknown = { ...clone(known), operation_ref: missingOperationRef, sequence: 2, before: null, after: null, before_state: { status: 'deferred', reason: { code: 'material_deferred', message: '排产时因缺料保留为待料未排。' } }, after_state: { status: 'deferred', reason: { code: 'input_operation_skipped', message: '缺料未安排：该工序物料未齐套。' } }, start_delta_hours: null, end_delta_hours: null, status_changed: false, machine_changed: null, operator_changed: null, supplier_changed: null, source_changed: null, changed_fields: [], change_kinds: ['unchanged'], runtime_effort: { before: deferredSideEffort(opSample.runtime_effort.before), after: deferredSideEffort(opSample.runtime_effort.after) } };
   const chainData = { ...deferred, scope: comparisonScope({ comparison_mode: 'admission_official' }), baseline: clone(officialBaseline), items: [known, unknown] }, savedChain = clone(chainData), chain = expand(h(detailsMod.OperationChain, { data: chainData, difference: true }));
@@ -1188,8 +1454,8 @@ async function paneContracts() {
       'RunDecisionAPI.js': { ...API, decisionDetails: async () => detailsFixture('operations') },
     },
   });
-  const drillDetailsMod = runFiles(drillCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
-  const renderBatchChain = batch => drillState.render(() => expand(h(drillDetailsMod.BatchChain, { result: payload, batch, difference: false, query: {}, onQuery() {}, onDrill: target => drillTargets.push(target), headingRef: { current: null }, enabled: false })));
+  const drillDetailsMod = runFiles(drillCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
+  const renderBatchChain = (batch, result = payload) => drillState.render(() => expand(h(drillDetailsMod.BatchChain, { result, batch, difference: false, query: {}, onQuery() {}, onDrill: target => drillTargets.push(target), batchDrill: target => drillTargets.push(target), onRefreshPinActions() {}, headingRef: { current: null }, enabled: false, ...defaultPinProps })));
   const deferredBatch = { ...clone(deferred.items[0]), drill: { ...clone(deferred.items[0].drill), selected: batchDrill } };
   nodes(renderBatchChain(deferredBatch)).find(row => row.type === 'button' && text(row) === '查看未安排工序').props.onClick();
   assert.deepEqual(clone(drillTargets[0]), { ...batchDrill, candidate_tab: 'unplanned' }, '待料未排批次钻取携带 candidate_tab=unplanned');
@@ -1200,6 +1466,15 @@ async function paneContracts() {
   assert.equal('detail_tab' in drillTargets[1], false);
   const completeBatch = { ...clone(deferredBatch), after: { ...clone(deferredBatch.after), ordinary_unscheduled_operation_count: 0, deferred_operation_count: 0 } };
   assert(!nodes(renderBatchChain(completeBatch)).some(row => row.type === 'button' && text(row) === '查看未安排工序'), '工序已排齐的批次不显示查看未安排工序按钮');
+  // 批次末端与拖期：未指定交期的批次拖期写“未指定交期”，没有比较基准时写“比较基准缺失”，都不写“差值待确认”。
+  const chainDelay = (batch, result) => nodes(renderBatchChain(batch, result)).filter(row => row.type === 'span').map(row => text(row).replace(/\s+/g, ' ').trim()).find(value => value.startsWith('拖期'));
+  assert.equal(chainDelay({ ...clone(completeBatch), due_date: '9999-12-31', due_state: 'unspecified', due_issue: null, delay_delta_hours: null }), '拖期 未指定交期');
+  assert.equal(chainDelay({ ...clone(completeBatch), delay_delta_hours: null }, { ...clone(payload), data: { ...clone(data), baseline: { ...clone(data.baseline), state: 'unavailable' } } }), '拖期 ' + Terms.arrangement_states.unavailable);
+  // 两侧交付依据或实绩时间不同（批次行 delivery_comparable 为 false）：批次末端与拖期都写这一句；可比较但交期已清空的拖期写“未记录交期”。
+  const basisChain = text(renderBatchChain({ ...clone(completeBatch), delivery_comparable: false, finish_delta_hours: null, delay_delta_hours: null })).replace(/\s+/g, ' ');
+  assert.equal(basisChain.split('交付依据或实绩时间不同').length - 1, 2, basisChain);
+  assert(basisChain.includes('拖期 交付依据或实绩时间不同'), basisChain);
+  assert.equal(chainDelay({ ...clone(completeBatch), delivery_comparable: true, due_date: null, due_state: 'invalid', due_issue: 'due_date_missing', delay_delta_hours: null }), '拖期 未记录交期');
   const batchUnplanned = referenceFixture(); batchUnplanned.data.unplanned_operations = [{ operation_ref: operationRef, batch_ref: batchRef, batch_label: 'B-001', part_label: '零件', sequence: 1, process_label: '车削', piece_id: null, data_gaps: [], row_ref: null, occupied_machine_refs: [], occupied_operator_refs: [], occupied_segments: [], reason: { message: '保存记录中的未安排工序' } }]; batchUnplanned.data.unplanned_operation_count = 1;
   const drilledWorkspace = await candidateWorkspace(drillTargets[0], batchUnplanned);
   assert.equal(nodes(drilledWorkspace.tree).find(node => node.props.id === 'rc-detail-tab-unplanned').props['aria-selected'], true, '接收端候选工作区消费 candidate_tab=unplanned 切到未安排工序页签');
@@ -1236,7 +1511,7 @@ function completionFixture(q = {}, state = 'complete') {
       completion_state: unfinished && state === 'unknown' ? 'unknown' : unfinished ? 'incomplete' : 'complete', schedule_complete: !unfinished,
       delivery_source: closedOut ? 'closed_out_actual' : 'planned',
       scheduled_operation_count: closedOut ? 0 : 1, unplanned_operation_count: count, deferred_operation_count: 0,
-      remaining_work: { operation_count: count, metrics: clone(metrics) }, issues: unfinished ? [state === 'unknown' ? 'operations_missing' : 'operations_unscheduled'] : [],
+      remaining_work: { operation_count: count, metrics: clone(metrics) }, issues: unfinished ? [state === 'unknown' ? 'no_admission_baseline' : 'operations_unscheduled'] : [],
       remaining_drill: count ? { ...clone(drill), detail_query: { work_scope: 'remaining', batch_ref } } : null };
   });
   const closedOut = items.filter(row => row.delivery_source === 'closed_out_actual');
@@ -1279,10 +1554,12 @@ async function completionContracts() {
   const evidenceText = text(expand(h(RecommendationMod.CompletionEvidence, { scope: closedOutScope, data, candidateRef: recommended, onSupport: () => {} }))).replace(/\s+/g, ' ');
   assert(evidenceText.includes('已结案退出 1 批'), evidenceText);
   // The pane reads RunDecisionAPI.completionBatches itself; this ownership check answers it on the module object.
-  const state = hooks(), calls = [], links = [];
+  const state = hooks(), calls = [], links = []; let unlocks = 0;
   const compCtx = createSandbox({
     react: state.React,
     stubs: {
+      // 用户改工序安排筛选、批次顺序、翻页或每页条数时解开侧栏锁；首读、刷新与父读取换候选不解锁。
+      'WorkbenchPageContext.jsx': { usePageLocate: () => ({ unlockSidebar() { unlocks++; } }) },
       'RunDecisionAPI.js': { ...API, completionBatches: (run, value, signal) => { calls.push({ value: clone(value), signal }); return Promise.resolve(completionFixture(value, value.completion_filter === 'ordinary' ? 'ordinary' : value.completion_filter === 'closed_out' ? 'closed_out' : 'complete')); } },
     },
   });
@@ -1296,13 +1573,16 @@ async function completionContracts() {
   assert(!nodes(tree).some(row => row.type === 'button' && row.props.icon === 'search'), '零剩余工序不生成活动剩余需求跳转');
   assert(!nodes(tree).some(row => row.type === 'details' && row.props.className === 'rd-completion-demand'), '零剩余工序不生成默认需求入口');
   assert(nodes(tree).some(row => row.props['data-completion-metric']), '零剩余的原metric仍保留在原生数量资料中');
+  nodes(tree).find(row => row.props['aria-label'] === '刷新批次工序安排').props.onClick(); await render();
+  assert.equal(unlocks, 0, '工序安排首读与刷新不解锁侧栏');
   nodes(tree).find(row => row.type === 'pager').props.onPage(2); await render();
-  assert.equal(calls.at(-1).value.page, 2); assert.equal(calls.at(-1).value.snapshot_ref, snapshot);
+  assert.equal(calls.at(-1).value.page, 2); assert.equal(calls.at(-1).value.snapshot_ref, snapshot); assert.equal(unlocks, 1, '工序安排翻页解锁侧栏');
   props.result.data.scope.selected_candidate_ref = first; bindRecommendationScope(props.result); props.query = { ...props.query, page: 1 }; delete props.query.snapshot_ref; await render();
   assert.equal(calls.at(-1).value.page, 1); assert.equal(calls.at(-1).value.snapshot_ref, undefined); assert.equal(calls.at(-1).value.selected_candidate_ref, first);
   assert.equal(props.query.completion_candidate_ref, undefined, '工序安排叶不保存第二条候选选择');
+  assert.equal(unlocks, 1, '父读取换候选不解锁侧栏');
   nodes(tree).find(row => row.type === 'select' && row.props.value === 'complete').props.onChange({ target: { value: 'closed_out' } }); await render();
-  assert.equal(calls.at(-1).value.completion_filter, 'closed_out');
+  assert.equal(calls.at(-1).value.completion_filter, 'closed_out'); assert.equal(unlocks, 2, '工序安排换筛选解锁侧栏');
   const closedOutRow = nodes(tree).find(row => row.type === 'tr' && row.props['data-completion-batch']);
   const closedOutRowText = visibleText(closedOutRow).replace(/\s+/g, ' ');
   assert(closedOutRowText.includes('已结案退出') && closedOutRowText.includes('本次不排（已完工退出）') && !closedOutRowText.includes('已排 0 道') && !closedOutRowText.includes('工序已排齐'), closedOutRowText);
@@ -1525,6 +1805,11 @@ async function unifiedGenerationContracts() {
     elapsedMs: acceptedImprovement.summary.elapsed_ms, lastImprovementElapsedMs: acceptedImprovement.summary.last_improvement_elapsed_ms };
   let curveTree; const renderCurve = () => { curveTree = curveState.render(() => expand(curveMod('RunDecisionProcessChart.jsx').Chart(curveProps))); };
   renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-ms'] !== undefined).props['data-process-last-improvement-ms'], 15);
+  {
+    const finalSlot = nodes(curveTree).find(node => node.props.className === 'rd-process-chart-summary').children[1];
+    assert.equal(finalSlot.props['data-process-winner-reason'], undefined);
+    assert(text(finalSlot).includes('最终结果') && text(finalSlot).includes(' ' + acceptedImprovement.selected_objective.unit) && !text(finalSlot).includes('—'), '有 final 时最终结果槽位展示真实数值与单位');
+  }
   assert.deepEqual(nodes(curveTree).filter(node => node.type === 'option').map(node => text(node).replace(/\s+/g, '')),
     ['算法超期批次（批次）', '算法加权拖期（小时）', '算法总拖期（小时）', '已排跨度（小时）', '算法工种切换（次）'], '观察指标的名称与单位直接取保存的评分字段');
   const improvementButton = nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段'));
@@ -1542,14 +1827,28 @@ async function unifiedGenerationContracts() {
   delete sampledQuery.section;
   const acceptedSampled = await readProcess(envelope(sampled), sampled.run_ref, sampledQuery);
   assert.deepEqual(acceptedSampled, clone(sampled)); assert.equal(controlledRaw.sampled_provenance.actual_http, false);
-  assert.equal(controlledRaw.sampled_provenance.decoder_calls, 0); assert(!sampled.progress.points.some(point => point.flags.includes('strict_improvement')), '实际sampler将999ms改善点和1000ms final放入同桶，保留final');
-  assert.deepEqual(sampled.progress.points.map(point => point.elapsed_ms), [10, 1000]); assert.equal(sampled.summary.first_improvement_elapsed_ms, 999); assert.equal(sampled.summary.last_improvement_elapsed_ms, 999);
+  assert.equal(controlledRaw.sampled_provenance.decoder_calls, 0);
+  assert.deepEqual(sampled.progress.points.map(point => [point.elapsed_ms, point.flags]),
+    [[10, ['first_valid', 'first_expected_complete']], [999, ['strict_improvement']], [1000, ['final']]], '预算内 3 点全部保留：[10, 999(strict_improvement), 1000(final)]');
+  assert.equal(sampled.summary.first_improvement_elapsed_ms, 999); assert.equal(sampled.summary.last_improvement_elapsed_ms, 999);
   Object.assign(curveProps, { progress: acceptedSampled.progress, objective: acceptedSampled.selected_objective, scopes: acceptedSampled.scopes,
     elapsedMs: acceptedSampled.summary.elapsed_ms, lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms });
   renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-ms'] !== undefined).props['data-process-last-improvement-ms'], 999);
+  assert(nodes(curveTree).some(node => node.type === 'circle' && node.props['data-progress-flags'] === 'strict_improvement'), '预算内 999ms 改善点完整上屏');
   const sampledWindow = nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段'));
-  assert.equal(sampledWindow.props.disabled, false); assert(text(sampledWindow).includes('999 毫秒'), '抽样省略末改善点仍显示真实保存时刻');
+  assert.equal(sampledWindow.props.disabled, false); assert(text(sampledWindow).includes('999 毫秒'));
   sampledWindow.props.onClick(); renderCurve(); assert.equal(curveTree.props['data-process-window'], 'improvements');
+  assert.equal(nodes(curveTree).filter(node => node.type === 'circle' && node.props['data-progress-flags'] === 'final').length, 0);
+  const withoutImprovementPoint = { ...acceptedSampled.progress,
+    points: acceptedSampled.progress.points.filter(point => !point.flags.includes('strict_improvement')),
+    sampling: { ...acceptedSampled.progress.sampling, retained_point_count: 2 } };
+  Object.assign(curveProps, { progress: withoutImprovementPoint, objective: acceptedSampled.selected_objective, scopes: acceptedSampled.scopes,
+    elapsedMs: acceptedSampled.summary.elapsed_ms, lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms });
+  renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-ms'] !== undefined).props['data-process-last-improvement-ms'], 999);
+  assert.equal(nodes(curveTree).filter(node => node.type === 'circle' && node.props['data-progress-flags'] === 'strict_improvement').length, 0);
+  const omittedWindow = nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段'));
+  assert.equal(omittedWindow.props.disabled, false); assert(text(omittedWindow).includes('999 毫秒'), '超预算抽样省略末改善点时图表仍显示真实保存时刻 999 毫秒');
+  assert.equal(curveTree.props['data-process-window'], 'improvements');
   assert.equal(nodes(curveTree).filter(node => node.type === 'circle' && node.props['data-progress-flags'] === 'final').length, 0);
   const withoutInitial = { ...acceptedSampled.progress, points: acceptedSampled.progress.points.map(point => ({ ...point, flags: point.flags.filter(flag => flag !== 'first_valid') })) };
   Object.assign(curveProps, { progress: withoutInitial, objective: acceptedSampled.selected_objective, scopes: acceptedSampled.scopes,
@@ -1558,12 +1857,57 @@ async function unifiedGenerationContracts() {
   nodes(curveTree).find(node => node.type === 'select' && node.props['aria-label'] === '计算过程观察指标').props.onChange({ target: { value: 'makespan_hours' } });
   renderCurve();
   assert.equal(curveTree.props['data-process-metric'], 'makespan_hours', '缺少first_valid锚点时切换次要指标不抛错');
+  {
+    const observedWithoutFinal = acceptedSampled.progress.points.filter(point => !point.flags.includes('final'));
+    assert.equal(observedWithoutFinal.length, 2);
+    for (const [code, reasonText] of [
+      ['partial_scopes_incomparable', '该方向候选方案完成的工序或批次集合不同，无法直接比较，未单独指定最优方案。'],
+      ['score_components_unavailable', '该方向所选范围缺少完整评分依据，未单独指定最优方案。'],
+    ]) {
+      const unavailableState = hooks(), unavailableCtx = createSandbox({ react: unavailableState.React });
+      const unavailableMod = runFiles(unavailableCtx, ['RunDecisionProcessChart.jsx']);
+      const unavailableProgress = {
+        ...acceptedSampled.progress,
+        points: observedWithoutFinal,
+        sampling: { ...acceptedSampled.progress.sampling, event_total_count: observedWithoutFinal.length, retained_point_count: observedWithoutFinal.length },
+        winner_reason_code: code,
+        winner_reason_text: reasonText,
+      };
+      const unavailableTree = unavailableState.render(() => expand(unavailableMod('RunDecisionProcessChart.jsx').Chart({
+        progress: unavailableProgress,
+        objective: acceptedSampled.selected_objective,
+        scopes: acceptedSampled.scopes,
+        elapsedMs: acceptedSampled.summary.elapsed_ms,
+        sourceEventId: null,
+        lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms,
+      })));
+      const finalSlot = nodes(unavailableTree).find(node => node.props['data-process-winner-reason'] === code);
+      assert(finalSlot, '三卡无赢家时最终结果槽位输出 data-process-winner-reason');
+      const slotText = text(finalSlot);
+      assert(slotText.includes('最终结果') && slotText.includes(reasonText), '三卡无赢家时展示后端唯一中文原因');
+      assert(!slotText.includes('—') && !slotText.includes(' ' + acceptedSampled.selected_objective.unit), '三卡无赢家时省去空数值占位与孤立单位');
+      assert.equal(nodes(unavailableTree).filter(node => node.type === 'circle' && node.props.className === 'rd-process-point').length, observedWithoutFinal.length, '三卡无赢家仍保留全部观察点');
+    }
+    const bareState = hooks(), bareCtx = createSandbox({ react: bareState.React });
+    const bareMod = runFiles(bareCtx, ['RunDecisionProcessChart.jsx']);
+    const bareTree = bareState.render(() => expand(bareMod('RunDecisionProcessChart.jsx').Chart({
+      progress: { ...acceptedSampled.progress, points: observedWithoutFinal, winner_reason_code: null, winner_reason_text: null },
+      objective: acceptedSampled.selected_objective,
+      scopes: acceptedSampled.scopes,
+      elapsedMs: acceptedSampled.summary.elapsed_ms,
+      sourceEventId: null,
+      lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms,
+    })));
+    const bareSlot = nodes(bareTree).find(node => node.props.className === 'rd-process-chart-summary').children[1];
+    assert.equal(bareSlot.props['data-process-winner-reason'], undefined);
+    assert(text(bareSlot).includes('—') && text(bareSlot).includes(' ' + acceptedSampled.selected_objective.unit), '无 final 且无原因时保留 — 与单位');
+  }
   // These card-count variants exercise presentation only; they reuse the captured business facts.
   for (const count of [1, 2, 3]) {
     const shown = clone(native); shown.candidates = Array.from({ length: count }, (_, index) => ({ ...clone(native.candidates[0]),
       candidate_ref: String(index + 80).padStart(48, '0'), representative_objectives: index === 0 ? ['min_overdue', 'min_tardiness'] : ['min_changeover'] }));
     const cards = expand(h(ugComparison.CandidateTable, { data: shown, selectedRef: shown.candidates[0].candidate_ref, referenceRef: nativeCandidate, onSelect: () => {} }));
-    assert.equal(cards.props['data-unified-candidates'], count); assert.equal(nodes(cards).filter(node => node.props['data-decision-candidate']).length, count);
+    assert.equal(cards.props['data-strategy-slots'], count); assert.equal(nodes(cards).filter(node => node.props['data-decision-candidate']).length, count);
     assert(text(cards).includes('交期优先 · 拖期更轻') && text(cards).includes('推荐'), '合并代表方向与保存的推荐标记共同显示');
   }
   const partial = clone(native); partial.candidates[0].representative_objectives = []; partial.candidates[0].label = '算法选中的部分结果';
@@ -1581,8 +1925,15 @@ async function unifiedGenerationContracts() {
   assert(nodes(evidence).some(node => node.type === 'reference' && (node.props.value === native.selection_basis.selected_candidate_ref || node.props.entries && Object.values(node.props.entries).includes(native.selection_basis.selected_candidate_ref))), '推荐详情保留永久编号');
   const compareState = hooks(), compareQueries = [], returns = [], display = clone(native), fullDisplay = clone(processRaw.decision_overview);
   assert.deepEqual(await readDecision(envelope(processRaw.decision_overview), nativeRun, { selected_candidate_ref: nativeCandidate }), clone(processRaw.decision_overview));
-  for (const container of [display, fullDisplay]) container.candidates.push(...[first, third].map((reference, index) => ({ ...clone(container.candidates[0]), candidate_ref: reference,
-    label: ['拖期更轻代表方案', '切换更少代表方案'][index], selection_role: [], representative_objectives: [['min_tardiness'], ['min_changeover']][index] })));
+  for (const container of [display, fullDisplay]) {
+    container.candidates.push(...[first, third].map((reference, index) => ({ ...clone(container.candidates[0]), candidate_ref: reference,
+      label: ['拖期更轻代表方案', '切换更少代表方案'][index], selection_role: [], representative_objectives: [['min_tardiness'], ['min_changeover']][index] })));
+    const hasOfficial = container.baseline && container.baseline.kind === 'admission_official' && container.baseline.state === 'available';
+    container.reference_attributions = {
+      admission_official: hasOfficial ? 'plan_difference' : null,
+      ...Object.fromEntries(container.candidates.map(row => [row.candidate_ref, row.candidate_ref === container.scope.selected_candidate_ref ? null : 'plan_difference'])),
+    };
+  }
   const compareReads = { ...API };
   const compareCtx = createSandbox({
     react: compareState.React,
@@ -1788,16 +2139,18 @@ async function unifiedGenerationContracts() {
     assert.strictEqual(findBridgesShell(), bridgesShell, '翻页加载期间参考排法接续外壳保持挂载');
     assert.equal(recordsShell.open, true); assert.equal(catalogShell.open, true); assert.equal(stagesShell.open, true); assert.equal(sourceShell.open, true);
     assert.equal(coverageShell.open, true); assert.equal(originShell.open, true); assert.equal(bridgesShell.open, true);
-    assert(text(stagesShell).includes('正在等待当前方向阶段。'));
-    assert(text(sourceShell).includes('正在等待候选来源与方向记录。'));
-    assert(text(coverageShell).includes('正在等待进展记录说明。'));
-    assert(text(originShell).includes('正在等待实际生成与派工。'));
-    assert(text(bridgesShell).includes('正在等待参考排法接续。'));
-    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] !== undefined), false, '翻页加载期间清空旧页记录行');
-    assert.equal(objectiveSelect.props.disabled, true);
-    assert.equal(text(objectiveSelect).trim(), '正在读取保存的优化过程。');
-    assert(!text(objectiveSelect).includes('切换更少'), '优化方向加载占位不混用候选卡片简称');
-    assert.equal(pagerShell.props.page, 2); assert.equal(pagerShell.props.pages, undefined); assert.equal(pagerShell.props.disabled, true);
+    // 同一记录类别翻页的读取进行中继续显示上一页（read.shown，面板标 aria-busy）；导出、翻页、换方向与定位来源只认当前读取结果，一律锁住。
+    const processSection = () => walkDom(rootDom).find(node => node.props && node.props.className === 'rd-process');
+    const exportButton = () => walkDom(rootDom).find(node => node.type === 'button' && text(node).trim() === '导出优化过程');
+    const anchorButtons = () => walkDom(catalogShell).filter(node => node.type === 'button');
+    const readLocks = () => [exportButton(), objectiveSelect, nextBtn, prevBtn, ...anchorButtons()];
+    assert(![stagesShell, sourceShell, coverageShell, originShell, bridgesShell].some(node => text(node).includes('正在等待')), '翻页读取期间各外壳继续显示上一页内容');
+    assert.equal(processSection().props['aria-busy'], true, '翻页读取期间面板标 aria-busy');
+    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] === 1), true, '翻页读取期间保留上一页记录行');
+    assert(readLocks().length >= 6 && readLocks().every(node => node.disabled), '翻页读取期间导出、翻页、换方向与定位来源全部锁住');
+    assert.notEqual(text(objectiveSelect).trim(), '正在读取保存的优化过程。', '读取期间方向选择保留上一结果的方向');
+    assert(!text(objectiveSelect).includes('切换更少'), '优化方向不混用候选卡片简称');
+    assert.equal(pagerShell.props.page, 1, '分页器随展示停在上一页'); assert.equal(pagerShell.props.pages, 3); assert.equal(pagerShell.props.disabled, true);
     assert.strictEqual(doc.activeElement, doc.body, '下一页按钮在加载期禁用后焦点落回body');
     await settleAsync();
     assert.equal(pendingReads.length, 2);
@@ -1867,16 +2220,28 @@ async function unifiedGenerationContracts() {
     oldAnchorBtn.props.onClick();
     await settleAsync();
     assert.equal(pendingReads.length, 8);
-    assert.equal(rootDom.contains(oldAnchorBtn), false, '加载期间候选来源表格卸载');
+    assert.equal(rootDom.contains(oldAnchorBtn), true, '换来源定位的读取期间候选来源表格保留上一结果'); assert.equal(oldAnchorBtn.disabled, true, '读取未落定时定位来源锁住');
     assert.strictEqual(doc.activeElement, doc.body);
     pendingReads[7].resolve(await makeProcessPage(pendingReads[7].q));
     await settleAsync();
     const newAnchorRow = walkDom(rootDom).find(node => node.props && node.props['data-process-candidate'] === first);
     const newAnchorBtn = walkDom(newAnchorRow).find(node => node.type === 'button');
-    assert.notStrictEqual(newAnchorBtn, oldAnchorBtn);
-    assert.equal(rootDom.contains(oldAnchorBtn), false);
+    assert.strictEqual(newAnchorBtn, oldAnchorBtn, '保留展示期间定位来源按钮不重挂');
     assert.equal(rootDom.contains(newAnchorBtn), true);
-    assert.strictEqual(doc.activeElement, newAnchorBtn, '原定位来源按钮卸载重挂后按data-process-candidate恢复焦点到新按钮');
+    assert.strictEqual(doc.activeElement, newAnchorBtn, '读回后按 data-process-candidate 把焦点还给定位来源按钮');
+    // 方案对比父读取进行中（stale）：本面板停读并继续显示已读结果，换方向、换记录类别、排序、刷新与定位来源一律锁住；父读取落定后原样恢复、不重读。
+    const processControl = label => walkDom(rootDom).find(node => node.props && node.props['aria-label'] === label);
+    const groupButtons = node => walkDom(node).filter(child => child.type === 'button');
+    const processLocks = () => [...['刷新优化过程', '优化方向', '优化过程排序', '优化过程顺序'].map(processControl), ...groupButtons(processControl('优化过程记录视图')),
+      ...groupButtons(walkDom(rootDom).find(node => node.props && node.props.className === 'rd-process-catalog'))];
+    assert(processLocks().length >= 8 && processLocks().every(node => !node.disabled), '本面板落定后换方向、记录类别、排序、刷新与定位来源可用');
+    asyncProps.stale = true; await settleAsync();
+    assert.equal(pendingReads.length, 8, '父读取进行中本面板不发起新读取');
+    assert(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] !== undefined), '父读取进行中继续显示已读记录');
+    assert(processLocks().every(node => node.disabled), '父读取进行中换方向、记录类别、排序、刷新与定位来源锁住');
+    asyncProps.stale = false; await settleAsync();
+    assert.equal(pendingReads.length, 8, '父读取落定且本面板身份未变时不重读');
+    assert(processLocks().every(node => !node.disabled), '父读取落定后依赖动作恢复');
     const sortSelect = walkDom(rootDom).find(node => node.props && node.props['aria-label'] === '优化过程排序');
     sortSelect.focus(); assert.strictEqual(doc.activeElement, sortSelect);
     sortSelect.props.onChange({ target: { value: 'elapsed_ms' } });
@@ -1923,6 +2288,17 @@ async function unifiedGenerationContracts() {
     assert.equal(coverageShell.open, true); assert.equal(originShell.open, true); assert.equal(bridgesShell.open, true);
     assert.equal(text(bridgesShell.querySelector(':scope > summary')).replace(/\s+/g, ' '), '参考排法接续 · 1 项');
     assert.equal(walkDom(bridgesShell).some(node => node.props && node.props.className === 'wb-table rd-process-bridge-table'), true);
+    // 方案对比父读取换了首屏票（同候选原地刷新）：本面板按新票重读一次；读取进行中继续显示上一次过程并标 aria-busy，
+    // 导出、翻页、换方向与定位来源全部锁住；新票读回后恢复。
+    asyncProps.result = { ...asyncProps.result, meta: { ...asyncProps.result.meta, snapshot_ref: 'p'.repeat(32) } }; await settleAsync();
+    assert.equal(pendingReads.length, 12, '换首屏票按新票重读一次');
+    assert(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] !== undefined), '换首屏票的读取期间继续显示上一次过程记录');
+    assert(![stagesShell, sourceShell, coverageShell, originShell, bridgesShell].some(node => text(node).includes('正在等待')), '换首屏票的读取期间各外壳不闪空');
+    assert.equal(processSection().props['aria-busy'], true, '换首屏票的读取期间面板标 aria-busy');
+    assert(readLocks().every(node => node.disabled), '换首屏票的读取期间导出、翻页、换方向与定位来源全部锁住');
+    pendingReads[11].resolve(await makeProcessPage(pendingReads[11].q)); await settleAsync();
+    assert.equal(processSection().props['aria-busy'], undefined);
+    assert(!exportButton().disabled && !objectiveSelect.disabled && !nextBtn.disabled && anchorButtons().every(node => !node.disabled), '新票读回后导出、翻页、换方向与定位来源恢复');
   }
   const exportState = hooks(), exportCtx = createSandbox({ react: exportState.React });
   vm.runInContext(outputs.find(output => output.path === 'RunDecisionExport.jsx').code, exportCtx, { filename: 'RunDecisionExport.jsx' });
@@ -1942,17 +2318,29 @@ async function adoptionContextContracts() {
   const context = createSandbox({
     react: state.React,
     stubs: {
-      'WorkbenchHandlerMemory.js': { read: () => ({ value: '经办人' }), write() {}, useHint: () => '' },
+      'ResourceControls.jsx': { ...baseStubs['ResourceControls.jsx'], Field: 'field' },
+      'WorkbenchHandlerMemory.js': { default: { useHint: () => null }, useHint: () => null },
     },
   });
   browser(context, network); loadTransport(context);
   const adoptMod = runFiles(context, ['RunAdoptionAPI.js', 'RunAdoptionControls.jsx', 'RunAdoptionAction.jsx']);
   const A = adoptMod('RunAdoptionAPI.js').default;
   assert.deepEqual(clone(A.input({ reason: '  ' + '原'.repeat(1000) + '  ', declared_operator: '  ' + '人'.repeat(100) + '  ' })),
-    { confirm: true, reason: '原'.repeat(1000), declared_operator: '人'.repeat(100) });
-  // 字数上限归后端（422 带字段路径）；前端只管两项必填并固定 confirm: true。
-  assert.deepEqual(clone(A.input({ reason: '原'.repeat(1001), declared_operator: '人' })), { confirm: true, reason: '原'.repeat(1001), declared_operator: '人' });
-  assert.throws(() => A.input({ reason: '  ', declared_operator: '人' }), /请填写采用原因和经办人/);
+    { reason: '原'.repeat(1000), declared_operator: '人'.repeat(100) });
+  // 字数上限归后端（422 带字段路径）；前端只管经办人必填，原因选填、不填就不带这一项，由后端记下缺省说明。
+  assert.deepEqual(clone(A.input({ reason: '原'.repeat(1001), declared_operator: '人' })), { reason: '原'.repeat(1001), declared_operator: '人' });
+  assert.deepEqual(clone(A.input({ reason: '  ', declared_operator: '人' })), { declared_operator: '人' });
+  assert.throws(() => A.input({ reason: '原因', declared_operator: '  ' }),
+    error => error.message === '请填写经办人。' && error.fields.length === 1 && error.fields[0].path === 'declared_operator');
+  const { Dialog } = adoptMod('RunAdoptionControls.jsx');
+  const dialogBase = { value: { candidate_ref: first, run_ref: runRef, baseline: { plan_ref: recommended, version: 1 }, task_count: 1 }, result: null,
+    draft: { reason: '', declared_operator: '王班长' }, busy: false, unconfirmed: false, canStart: true, onChange() {}, onClose() {}, onPreview() {}, onConfirm() {}, onReplay() {}, onNavigate() {} };
+  const previewBlocked = text(state.render(() => expand(h(Dialog, { ...dialogBase, error: null,
+    preview: { validation: { can_adopt: false, issues: [{ batch_id: 'B1', operation_code: 'OP-10', message: '预计完工已过' }] } } }))));
+  assert(previewBlocked.includes('批次 B1 · OP-10') && previewBlocked.includes('预计完工已过'), 'A13: 采用预检明细展示批次与工序编号');
+  const adoptBlocked = text(state.render(() => expand(h(Dialog, { ...dialogBase, preview: null,
+    error: { message: '无法采用', conflicts: [{ batch_id: 'B2', operation_code: 'OP-20', message: '暂停余量未知' }] } }))));
+  assert(adoptBlocked.includes('批次 B2 · OP-20') && adoptBlocked.includes('暂停余量未知'), 'A13: 409 冲突明细展示批次与工序编号');
   state.unmount();
 }
 async function dashboardReadContracts() {
@@ -1969,7 +2357,7 @@ async function dashboardReadContracts() {
   browser(context, requests); loadTransport(context);
   const dashMod = runFiles(context, ['shared/session/query.js', 'DashboardContract.js', 'DashboardAnalysisAPI.js']);
   const C = dashMod('DashboardContract.js').default, Q = dashMod('DashboardAnalysisAPI.js');
-  const Session = dashMod('shared/session/query.js').default;
+  const Session = dashMod('shared/session/query.js');
   const LIST = 'GET /api/workbench/v1/dashboard', ANALYSIS = 'GET /api/workbench/v1/dashboard/analysis';
   for (const analysis of [false, true]) {
     dashboardRoutes[analysis ? ANALYSIS : LIST] = () => new Promise(() => {});
@@ -2039,6 +2427,7 @@ async function dashboardReadContracts() {
     item_ref: first, subject: '交期风险-单测',
     handling: { status: 'new', owner: '', deadline: '', action: '', remark: '', completed_at: '', completion_evidence: '', evidence_reference_text: '' },
     allowed_transitions: ['new', 'following'], risk: {},
+    transition_rules: { reopen: null, transitions: { new: { backward: false, required_fields: [] }, following: { backward: false, required_fields: ['owner', 'deadline', 'action'] } } },
     write_context: { write_token: 'w'.repeat(32), capabilities: { transition: true } },
   };
   const handlingMeta = { request_ref: 'a'.repeat(32), source: 'production', time_basis: 'factory_local', snapshot_ref: snapshot, as_of: range_start };
@@ -2056,7 +2445,7 @@ async function dashboardReadContracts() {
   const handlingCmd = { saved: null, busy: false, unconfirmed: false, isUnconfirmed: () => false, frozen: () => null, error: null, ledger: HandlingBasis.createBasisLedger(), clearRejection() {}, abandon() {}, runRefresh: fn => fn(), submit: async () => {} };
   const handlingRead = { data: { item: handlingItem } };
   const handlingTree = handlingState.render(() => expand(DashboardHandling({
-    basis: HandlingBasis.useWriteBasis(handlingCmd.ledger, handlingRead), scope: { category: 'delivery', snapshot_ref: 'x'.repeat(32) }, command: handlingCmd, onClose() {}, onFinish() {},
+    basis: HandlingBasis.useWriteBasis(handlingCmd.ledger, handlingRead), scope: { category: 'delivery', snapshot_ref: 'x'.repeat(32) }, command: handlingCmd, onClose() {}, settlement: { phase: 'idle', loading: false, done: false, error: null, retry() {} },
   })));
   handlingState.flush();
   const reloadBtn = nodes(handlingTree).find(node => node.type === 'button' && text(node).includes('刷新最新条目'));
@@ -2086,7 +2475,7 @@ function comparisonHarness() {
     removeEventListener(type, fn) { if (listeners.has(type)) listeners.get(type).delete(fn); },
     dispatchEvent(event) { for (const fn of Array.from(listeners.get(event.type) || [])) fn(event); return true; },
     __wbStubs: { 'RunCandidateWorkspace.jsx': 'candidate-workspace', 'RunAdoptionControls.jsx': { Dialog: 'adoption-dialog' },
-      'WorkbenchPageContext.jsx': { useSnapshot() {} }, 'WorkbenchCaption.jsx': { useCaption() {} }, 'WorkbenchHandlerMemory.js': { read: () => ({ value: '经办人' }), write() {}, useHint: () => '' } } });
+      'WorkbenchPageContext.jsx': { useSnapshot() {} }, 'WorkbenchCaption.jsx': { useCaption() {} } } });
   browser(ctx, network);
   ctx.CustomEvent = class { constructor(type, options) { this.type = type; this.detail = options.detail; } };
   const reactPath = path.join(root, 'static/workbench/vendor/react-18.3.1.production.min.js');
@@ -2094,8 +2483,10 @@ function comparisonHarness() {
   const tree = createTreeHost(ctx.React, { refNode: () => ({ ownerDocument: page, parentElement: { contains: () => false }, querySelector: () => null, querySelectorAll: () => [], focus() {}, matches: () => false, contains: () => false }) });
   ctx.React = { ...ctx.React, ...tree.hooks };
   const mod = runFiles(ctx, ['SchedulingWorkspace.jsx', 'RunDecisionComparison.jsx', 'RunAdoptionAPI.js']);
-  // 网络：方案对比摘要每次读取都挂起，由测试按次应答；明细、采用预检与采用照实记录。
-  const net = { summaries: [], details: [], previews: [], adopts: [], hold: new Set(), held: [], adopt: () => assert.fail('本场景不提交采用') };
+  // 网络：方案对比摘要每次读取都挂起，由测试按次应答；明细、实时批次、采用预检与采用照实记录。
+  const net = { summaries: [], details: [], liveBatchQueries: [], previews: [], adopts: [], hold: new Set(), held: [],
+    decorateDetails: null, liveBatches: () => envelope({ items: [] }), export: () => assert.fail('本场景不导出'), adopt: () => assert.fail('本场景不提交采用'),
+    adoptions: () => envelope({ total: 0, items: [] }), adoptionReads: [] };
   routes['GET /api/workbench/v1/scheduling/runs/*/decision/summary'] = call => new Promise(resolve => net.summaries.push({ query: call.query, resolve }));
   // 明细读取按后端契约答整数 page/size；带票翻页回同一张票，否则每次签发新票（ticket），供核对续票只取自当前结果。
   // net.hold 里的分区挂起应答，由测试按次放行（net.held），用来停在「父级结果已到、明细自己的读取还在途」的窗口。
@@ -2105,7 +2496,14 @@ function comparisonHarness() {
     const value = section === 'completion-batches' ? completionFixture(query, 'ordinary') : detailsFixture(section, query), ticket = query.snapshot_ref || ('leaf-' + net.details.length).padEnd(32, '0');
     value.meta.snapshot_ref = ticket; net.details.push({ section, query, ticket });
     if (section === 'operations') { value.data.items = []; value.data.page.total = 0; value.data.page.pages = 1; }
+    if (net.decorateDetails) net.decorateDetails(section, value, query);
     return net.hold.has(section) ? new Promise(resolve => net.held.push(() => resolve(value))) : value;
+  };
+  routes['GET /api/workbench/v1/scheduling/runs/*/decision/export'] = call => net.export(call);
+  routes['POST /api/workbench/v1/entities/batch/pin-actions'] = call => {
+    net.liveBatchQueries.push(clone(call.body));
+    const reply = () => net.liveBatches(call);
+    return net.hold.has('liveBatches') ? new Promise(resolve => net.held.push(() => resolve(reply()))) : reply();
   };
   routes['POST /api/workbench/v1/scheduling/candidates/*/adopt-preview'] = call => {
     const candidateRef = call.path.split('/').at(-2); net.previews.push(candidateRef);
@@ -2114,6 +2512,11 @@ function comparisonHarness() {
         validation: { status: 'valid', can_adopt: true, issues: [] }, write_context: { write_token: 'w'.repeat(32), expires_at: '2026-10-20T10:00:00', capabilities: { 'scheduling.candidate.adopt': true }, blocked_reasons: [] } } };
   };
   routes['POST /api/workbench/v1/scheduling/candidates/*/adopt'] = call => { net.adopts.push(call.path.split('/').at(-2)); return net.adopt(call); };
+  // 此方案的采用记录：net.hold 里有 adoptions 时挂起，由测试按次放行。
+  routes['GET /api/workbench/v1/scheduling/candidates/*/adoptions'] = call => {
+    net.adoptionReads.push(call.path.split('/').at(-2));
+    return net.hold.has('adoptions') ? new Promise(resolve => net.held.push(() => resolve(net.adoptions(call)))) : net.adoptions(call);
+  };
   const answer = index => {
     const q = net.summaries[index].query, value = clone(summaryPayload);
     value.data.scope = { ...comparisonScope(q), resource_refs: { machine: [], operator: [] }, batch_count: 1, operation_count: 1 };
@@ -2128,7 +2531,7 @@ function comparisonHarness() {
     const all = () => walk(mounted.tree), labelOf = node => treeText(node).replace(/\s+/g, '');
     const buttons = label => all().filter(node => node.type === 'button' && labelOf(node) === label);
     const adoptionRoot = () => all().find(node => node.props && node.props['data-run-adoption-action'] === 'true');
-    return { mounted, all, labelOf, buttons, button: label => buttons(label)[0], adoptionRoot,
+    return { mounted, all, walk, labelOf, buttons, button: label => buttons(label)[0], adoptionRoot,
       card: ref => walk(all().find(node => node.props && node.props['data-decision-candidate'] === ref)).find(node => node.type === 'button'),
       adoption: () => walk(adoptionRoot()), adoptionButton: () => walk(adoptionRoot()).find(node => node.type === 'button'),
       dialog: () => all().find(node => node.type === 'adoption-dialog'), text: node => treeText(node),
@@ -2154,7 +2557,7 @@ async function actionIdentityContracts() {
   const detailReads = net.details.length, linkCount = links.length;
   click(card(first)); await mounted.settle();
   assert.equal(net.summaries.length, 2); assert.equal(net.summaries[1].query.selected_candidate_ref, first);
-  assert(page.text(page.all().find(node => node.props && node.props.className === 'rd-selected-name')).includes(label(third)), '挂起期间页面继续显示上一个候选，不闪空');
+  assert(page.text(page.all().find(node => node.props && node.props.className === 'rd-selected-name')).includes(label(first)), 'P8: 挂起期间顶部查看控件即时跟随最新意图，不闪空');
   assert.equal(button('看甘特').props.disabled, true, '挂起期间不能用旧候选看甘特');
   assert.equal(button('试调').props.disabled, true, '挂起期间不能用旧候选新增试调');
   assert.equal(adoptionButton().props.disabled, true, '挂起期间没有当前候选，不能发起新的采用预检');
@@ -2164,7 +2567,11 @@ async function actionIdentityContracts() {
   for (const name of locateLabels) assert(buttons(name).length && buttons(name).every(node => node.props.disabled), '挂起期间明细里的' + name + '不可点，不会跳到旧候选的甘特');
   for (const name of detailExports) assert(buttons(name).length && buttons(name).every(node => node.props.disabled), '挂起期间明细不能' + name + '旧候选');
   assert.equal(net.details.length, detailReads, '挂起期间明细不按旧候选发起新读取');
-  assert(page.supports().length > 0 && page.supports().every(node => node.props.disabled), '挂起期间推荐依据链接不可点，不会按旧候选跳转');
+  const pendingRec = page.all().find(node => node.props && node.props['aria-label'] === '推荐方案与推荐理由');
+  assert(page.walk(pendingRec).some(node => node.type === 'details' && node.props.className === 'rd-recommend-evidence'), 'A4: 挂起期间保留推荐详情容器不卸载');
+  assert(!page.walk(pendingRec).some(node => node.props && node.props.className === 'rd-tradeoffs'), 'A4: 挂起期间推荐详情内隐藏旧 tradeoffs');
+  assert(!page.walk(pendingRec).some(node => node.props && typeof node.props.className === 'string' && node.props.className.includes('rd-recommend-differences')), 'A4: 挂起期间推荐详情内隐藏旧差值表');
+  assert(page.supports().every(node => node.props.disabled), '挂起期间保留的推荐依据链接不可点，不会按旧候选跳转');
   assert.equal(links.length, linkCount);
 
   // b 的结果一到，动作立即对应 b。
@@ -2173,12 +2580,16 @@ async function actionIdentityContracts() {
   for (const name of detailExports) assert(buttons(name).every(node => !node.props.disabled), name + '恢复可用');
   click(buttons('查看当前甘特')[0]);
   assert.equal(links.at(-1).view, 'gantt'); assert.equal(links.at(-1).context.candidate_ref, first, '明细定位落到当前候选的甘特');
-  assert(page.supports().every(node => !node.props.disabled), '新结果到达后推荐依据链接恢复可点');
+  const settledRec = page.all().find(node => node.props && node.props['aria-label'] === '推荐方案与推荐理由');
+  assert(page.walk(settledRec).some(node => node.props && node.props.className === 'rd-tradeoffs'), 'A4: 新结果到达后推荐 tradeoffs 同批恢复');
+  assert(page.walk(settledRec).some(node => node.props && typeof node.props.className === 'string' && node.props.className.includes('rd-recommend-differences')), 'A4: 新结果到达后推荐差值表同批恢复');
+  assert(page.supports().length > 0 && page.supports().every(node => !node.props.disabled), '新结果到达后推荐依据链接恢复可点');
   click(page.supports()[0]); assert.equal(links.length, linkCount + 2, '推荐依据链接对当前结果照常跳转');
   click(button('看甘特'));
   assert.equal(links.at(-1).view, 'gantt'); assert.equal(links.at(-1).context.candidate_ref, first); assert.equal(links.at(-1).context.return_to.context.candidate_ref, first);
   click(button('试调'));
   assert.equal(links.at(-1).view, 'trial'); assert.deepEqual(clone(links.at(-1).context.base), { candidate_ref: first }, '试调以当前候选为原来源');
+  assert.deepEqual(clone(links.at(-1).context.scope), { range_start, range_end }, '方案对比页只带读取时间窗，不写空搜索词');
   assert.equal(adoptionButton().props['aria-label'], '采用前核对 ' + label(first));
   click(adoptionButton()); await mounted.settle();
   assert.deepEqual(net.previews, [first], '新的采用预检只对当前候选发起');
@@ -2187,6 +2598,224 @@ async function actionIdentityContracts() {
   mounted.unmount();
   console.log(JSON.stringify({ decision_action_identity: { pending_window_actions: 0, previews: net.previews.length } }));
 }
+// 采用记录「打开原计划」与各明细的依赖动作只认落定的方案对比：在「工序安排」页签刷新方案对比期间（stale）锁住，
+// 落定后打开原计划的返回链接带页内切到的当前页签（入口上下文没有 comparison_tab）。
+async function adoptionReturnContracts() {
+  const { net, answer, open, links } = comparisonHarness();
+  const plan = { plan_ref: planRef, label: '正式计划 v7', version: 7 };
+  net.adoptions = () => envelope({ total: 1, items: [{ receipt_ref: 'e'.repeat(32), official_plan: plan, row_count: 3, committed_at_utc: '2026-10-20T01:00:00Z',
+    adoption: { adopted_at: '2026-10-20T09:00:00', declared_operator: '张三', application_operator: '李四', reason: '交期更稳' } }] });
+  const page = open(actionContext), { mounted, all, click } = page;
+  const byLabel = label => all().find(node => node.props && node.props['aria-label'] === label);
+  await mounted.settle(); answer(0); await mounted.settle();
+  assert(!byLabel('刷新影响明细').props.disabled, '方案对比落定后交期明细的刷新可用');
+  click(all().find(node => node.props && node.props.id === 'rd-tab-completion')); await mounted.settle();
+  all().find(node => node.type === 'details' && node.props.className === 'rd-official').props.onToggle({ currentTarget: { open: true } }); await mounted.settle();
+  const openPlan = () => byLabel('打开原采用计划 v7');
+  assert.equal(net.adoptionReads.length, 1); assert(!openPlan().props.disabled, '采用记录落定后打开原计划可用');
+  for (const label of ['批次工序安排筛选', '工序安排批次顺序', '刷新批次工序安排']) assert(!byLabel(label).props.disabled, label + '在方案对比落定后可用');
+  click(byLabel('刷新方案对比')); await mounted.settle();
+  assert.equal(net.summaries.length, 2, '刷新方案对比重读摘要，读取挂起');
+  assert(openPlan(), '父读取进行中采用记录继续显示上一次结果');
+  assert.equal(openPlan().props.disabled, true, '父读取进行中返回上下文还没带上当前页签，打开原计划锁住');
+  for (const label of ['批次工序安排筛选', '工序安排批次顺序', '刷新批次工序安排']) assert.equal(byLabel(label).props.disabled, true, label + '在父读取进行中锁住，不按旧范围改读或清空');
+  click(all().find(node => node.props && node.props.id === 'rd-tab-delivery')); await mounted.settle();
+  assert.equal(byLabel('刷新影响明细').props.disabled, true, '父读取进行中交期明细的刷新锁住');
+  click(all().find(node => node.props && node.props.id === 'rd-tab-completion')); await mounted.settle();
+  answer(1); await mounted.settle();
+  assert.equal(net.adoptionReads.length, 2, '新首屏快照到了才按新票重读采用记录');
+  assert(!openPlan().props.disabled, '方案对比与采用记录都落定后打开原计划恢复');
+  click(openPlan());
+  assert.equal(links.at(-1).view, 'analysis'); assert.equal(links.at(-1).context.plan_ref, planRef);
+  assert.equal(links.at(-1).context.return_to.context.comparison_tab, 'completion', '打开原计划的返回链接带页内切到的工序安排页签');
+  mounted.unmount();
+}
+// R2-A5：方案差异页签与外层数据来源在过渡期（stale=true）绝不混显旧对照（覆盖自比→异方案、异方案→自比、异方案 A→B 三方向）。
+async function differenceTransitionContracts() {
+  const { net, answer, open } = comparisonHarness();
+  const page = open({ run_ref: runRef, candidate_ref: third, comparison_mode: 'candidates', reference_candidate_ref: third, range_start, range_end, comparison_tab: 'differences' });
+  const { mounted, all, walk } = page;
+  const refSelect = () => all().find(node => node.type === 'select' && node.props && node.props['aria-label'] === '候选比较基准');
+  const outerSource = () => all().find(node => node.type === 'details' && node.props && node.props.className === 'rd-official rd-data-source');
+  const diffLoading = () => all().find(node => node.props && node.props['data-difference-loading'] !== undefined);
+  const diffSummary = () => all().find(node => node.props && node.props.className === 'rd-difference-summary');
+  const diffWorkspace = () => all().find(node => node.props && node.props.className === 'rd-impact rd-batch-workspace');
+  const innerSource = () => all().find(node => node.type === 'details' && node.props && node.props.className === 'rd-delivery-source');
+  const diffPanel = () => all().find(node => node.props && node.props['data-decision-panel'] === 'differences');
+  const sourceText = () => page.text(outerSource());
+  const assertCleanPending = (step, oldRef) => {
+    assert(diffLoading() && page.text(diffLoading()).includes('正在读取对照'), step + '：过渡期显示统一读取对照提示');
+    assert.equal(diffSummary(), undefined, step + '：过渡期撤下旧 DifferenceSummary');
+    assert.equal(diffWorkspace(), undefined, step + '：过渡期撤下旧差异明细面板（含旧表、旧工序链与旧自比提示）');
+    assert.equal(innerSource(), undefined, step + '：过渡期撤下旧内层数据来源');
+    assert(!page.text(diffPanel()).includes('正在查看同一个方案'), step + '：过渡期不混显旧的“正在查看同一个方案”');
+    assert.equal(outerSource().props.open, true, step + '：过渡期保留外层数据来源折叠展开状态');
+    const st = sourceText();
+    assert(st.includes(runRef) && st.includes('排产时选中的批次和工序') && st.includes('正在读取对照'), step + '：外层数据来源保留排产记录编号、固定说明与过渡提示');
+    assert(!st.includes('资源和切换比较范围') && !st.includes('本次刷新时间'), step + '：外层数据来源过渡期隐藏旧时间窗与旧刷新时间');
+    assert(!st.includes(oldRef), step + '：外层数据来源绝不把旧基准编号标成当前基准');
+  };
+
+  // 初始就绪：自比（third vs third），展开外层数据来源
+  await mounted.settle(); answer(0); await mounted.settle();
+  outerSource().props.onToggle({ currentTarget: { open: true } }); await mounted.settle();
+  assert(page.text(diffPanel()).includes('正在查看同一个方案'), '自比就绪时显示同一方案提示');
+  assert.equal(diffSummary(), undefined, '自比就绪时不显示三项差异摘要');
+  assert(sourceText().includes(third) && sourceText().includes('资源和切换比较范围') && sourceText().includes('本次刷新时间'), '自比就绪时外层数据来源展示当前编号、时间窗与刷新时间');
+
+  // 方向 1：自比（third vs third）→ 异方案（third vs first）
+  refSelect().props.onChange({ target: { value: first } }); await mounted.settle();
+  assert.equal(refSelect().props.value, first, '自比→异方案：顶部选框即时反映新对照意图');
+  assert(!all().some(node => node.props && node.props['data-reference-same'] !== undefined), '自比→异方案：顶部立即撤下同一方案标记');
+  assertCleanPending('自比→异方案', third);
+  answer(1); await mounted.settle();
+  assert.equal(diffLoading(), undefined, '自比→异方案到位后撤下过渡提示');
+  assert(diffSummary() && diffWorkspace(), '自比→异方案到位后恢复新差异摘要与明细表');
+  assert(sourceText().includes(first) && sourceText().includes(third) && sourceText().includes('资源和切换比较范围'), '自比→异方案到位后外层数据来源恢复新基准编号与时间窗');
+
+  // 方向 2：异方案（third vs first）→ 自比（third vs third）
+  refSelect().props.onChange({ target: { value: third } }); await mounted.settle();
+  assert.equal(refSelect().props.value, third, '异方案→自比：顶部选框即时反映自比意图');
+  assert(all().some(node => node.props && node.props['data-reference-same'] !== undefined), '异方案→自比：顶部即时显示当前对照为同一方案');
+  assertCleanPending('异方案→自比', first);
+  answer(2); await mounted.settle();
+  assert.equal(diffLoading(), undefined, '异方案→自比到位后撤下过渡提示');
+  assert.equal(diffSummary(), undefined, '异方案→自比到位后不显示三项差异摘要');
+  assert(page.text(diffPanel()).includes('正在查看同一个方案'), '异方案→自比到位后恢复同一方案提示');
+  assert(sourceText().includes(third) && !sourceText().includes(first), '异方案→自比到位后外层数据来源更新为自比基准且无旧基准残留');
+
+  // 先切回异方案 A（third vs first），再测方向 3：异方案 A（first）→ 异方案 B（recommended）
+  refSelect().props.onChange({ target: { value: first } }); await mounted.settle();
+  answer(3); await mounted.settle();
+  assert(diffSummary() && diffWorkspace() && sourceText().includes(first), '异方案 A 就绪');
+  refSelect().props.onChange({ target: { value: recommended } }); await mounted.settle();
+  assert.equal(refSelect().props.value, recommended, '异方案 A→B：顶部选框即时反映新基准 B');
+  assertCleanPending('异方案 A→B', first);
+  answer(4); await mounted.settle();
+  assert.equal(diffLoading(), undefined, '异方案 A→B 到位后撤下过渡提示');
+  assert(diffSummary() && diffWorkspace(), '异方案 A→B 到位后恢复新差异摘要与明细表');
+  assert(sourceText().includes(recommended) && !sourceText().includes(first), '异方案 A→B 到位后外层数据来源仅显示新基准 B');
+  assert(walk(diffPanel()).some(node => node.props && node.props.className === 'rd-impact rd-batch-workspace'), '异方案 A→B 新差异面板正常挂载');
+  mounted.unmount();
+}
+// 同主体刷新方案对比的平滑交接：新首屏到达前，已挂载的明细继续拿刷新前接纳的条件与上一次首屏，读取身份不变、不闪空、不按旧票新读；
+// 新首屏落定那一帧一次交接新首屏与去票回第 1 页的条件，各明细只读一次；方案差异的摘要与面板、交期五档汇总条同期保留并标忙，换比较主体时照旧立即撤下。
+async function sameSubjectRefreshContracts() {
+  {
+    // 父层交接（资源页签，明细换成桩，只证父层的条件交接，真实资源面板的逐日关窗链另有资源契约覆盖）：页面记忆里的资源条件不带快照票，
+    // 逐日明细打开的资源在本次比较的资源集合里；翻页、逐日翻页照资源面板的正常翻页续用读回的票。逐帧核对明细拿到的首屏与条件；
+    // 交接期间明细改了自己的条件（关闭逐日明细），屏上立即按改后条件显示，请求侧照刷新规则去票回第 1 页；同一主体切资源口径同样交接。
+    const state = hooks(), held = [], decisionReads = { ...API }, dayRef = '5'.repeat(48);
+    const ctx = createSandbox({ react: state.React, stubs: { 'RunDecisionAPI.js': decisionReads, 'RunDecisionResources.jsx': { Pane: 'resource-pane' } } });
+    const ws = runFiles(ctx, ['shared/session/query.js', 'RunDecisionComparison.jsx']);
+    decisionReads.resourceWorkspace = (run, q, leaf) => new Promise(resolve => {
+      const value = clone(summaryPayload); value.data.scope = { ...comparisonScope(q), resource_refs: { machine: [], operator: [dayRef] }, batch_count: 1, operation_count: 1 };
+      value.data.baseline.candidate_ref = value.data.scope.reference.candidate_ref; value.meta.snapshot_ref = String(held.length).padStart(32, '0');
+      held.push({ leaf: clone(leaf), resolve: () => resolve(resourceWorkspaceFixture(bindRecommendationScope(value), leaf)) });
+    });
+    const saved = { resource_kind: 'operator', page: 2, heatmap_page: 2, day_resource_ref: dayRef, day_page: 2 };
+    const props = { ...workspaceDefaults, initialContext: { ...original, comparison_tab: 'resources', detail_queries: { resources: saved } } }, frames = [];
+    const render = async () => { for (let i = 0; i < 3; i++) { const tree = state.render(() => expand(ws('RunDecisionComparison.jsx').Workspace(props))); frames.push({ tree, pane: nodes(tree).find(row => row.type === 'resource-pane') }); state.flush(); await turns(); } };
+    const pane = () => frames.at(-1).pane;
+    await render(); held[0].resolve(); await render();
+    const first = pane().props.result;
+    assert.deepEqual(clone(pane().props.query), saved, '页面记忆里的资源条件原样交给资源明细');
+    // 用户翻到第 3 页、逐日明细也翻到第 3 页：资源明细续用自己读回的票（资源面板 change(..., 'page') 与 dayQuery(..., true) 的写法）。
+    const paged = { ...saved, page: 3, snapshot_ref: 'r'.repeat(32), day_page: 3, day_snapshot_ref: 's'.repeat(32) };
+    pane().props.onQuery({ ...saved, page: 3, snapshot_ref: 'r'.repeat(32) }); await render();
+    pane().props.onQuery(paged); await render();
+    assert.equal(held.length, 1, '明细翻页不重读首屏');
+    nodes(frames.at(-1).tree).find(row => row.props['aria-label'] === '刷新方案对比').props.onClick(); await render();
+    assert.equal(held.length, 2); assert.equal(held[1].leaf.page, 1);
+    assert.deepEqual([held[1].leaf.snapshot_ref, held[1].leaf.day_snapshot_ref], [undefined, undefined], '刷新的父请求带去票回第 1 页的新条件');
+    assert.strictEqual(pane().props.result, first, '新首屏到达前资源明细继续拿上一次首屏');
+    assert.deepEqual(clone(pane().props.query), paged, '新首屏到达前资源明细继续拿刷新前翻到的条件与票，读取身份不变');
+    assert.equal(pane().props.stale, true, '交接期间明细仍按过渡展示锁住动作');
+    // 关闭逐日明细：照资源面板 closeDays 去掉逐日资源与逐日票。
+    const closed = clone(paged); delete closed.day_resource_ref; delete closed.day_snapshot_ref;
+    pane().props.onQuery(closed); await render();
+    assert.deepEqual(clone(pane().props.query), closed, '交接期间明细改的条件立即按改后条件显示');
+    const handoffStart = frames.length; held[1].resolve(); await render();
+    const landed = frames.slice(handoffStart).filter(frame => frame.pane.props.result !== first), expected = { ...closed, page: 1, heatmap_page: 1, day_page: 1 };
+    delete expected.snapshot_ref;
+    assert(landed.length > 0 && landed.every(frame => frame.pane.props.stale === false), '新首屏落定后明细退出过渡展示');
+    for (const frame of landed) assert.deepEqual(clone(frame.pane.props.query), expected, '新首屏落定的那一帧起明细同时拿到去票回第 1 页的条件，不出现新首屏配旧条件的一帧');
+    assert.equal(held.length, 2, '交接不另发父读取');
+    // 同一主体切资源口径（统计对象）：明细先翻到第 2 页，再切口径重读首屏；新首屏到达前资源明细继续拿上一次首屏与翻到的条件，读取身份不变、不闪空；
+    // 落定后换成新首屏与去票回第 1 页的条件。
+    const landedResult = pane().props.result, repaged = { ...clone(pane().props.query), page: 2, snapshot_ref: 'q'.repeat(32) };
+    pane().props.onQuery(repaged); await render();
+    pane().props.onView('full_candidate'); await render();
+    assert.equal(held.length, 3, '切资源口径重读首屏');
+    assert.strictEqual(pane().props.result, landedResult, '切资源口径的新首屏到达前资源明细继续拿上一次首屏');
+    assert.deepEqual(clone(pane().props.query), repaged, '切资源口径的新首屏到达前资源明细继续拿翻到的条件与票');
+    assert.equal(pane().props.stale, true, '切资源口径交接期间明细锁住动作');
+    held[2].resolve(); await render();
+    const viewed = { ...repaged, page: 1 }; delete viewed.snapshot_ref;
+    assert.deepEqual([pane().props.result !== landedResult, pane().props.stale, clone(pane().props.query)], [true, false, viewed], '切资源口径的新首屏落定后明细换成新首屏与去票回第 1 页的条件');
+    state.unmount();
+  }
+  const { net, answer, open } = comparisonHarness();
+  const page = open(actionContext), { mounted, all, click, card } = page;
+  const byLabel = label => all().find(node => node.props && node.props['aria-label'] === label);
+  const reads = section => net.details.filter(row => row.section === section);
+  const release = async () => { for (const resolve of net.held.splice(0)) resolve(); await mounted.settle(); };
+  const rows = () => all().filter(node => node.props && node.props['data-decision-batch'] !== undefined);
+  const strip = label => all().find(node => node.props && node.props.className === 'wb-impact-summary' && node.props['aria-label'] === label);
+  const counted = label => page.text(strip(label)).includes(' 批');
+  await mounted.settle(); answer(0); await mounted.settle();
+  // 交期与未排翻到第 2 页（续用明细自己的票）后刷新方案对比。
+  click(byLabel('当前交期与未排下一页')); await mounted.settle();
+  assert.equal(reads('batches').at(-1).query.page, 2); assert(reads('batches').at(-1).query.snapshot_ref, '翻页续用明细自己的票');
+  const pagedRows = rows().length, batchReads = reads('batches').length, chainReads = reads('operations').length;
+  assert(pagedRows > 0 && counted('交期与未排影响档位统计'));
+  click(byLabel('刷新方案对比')); await mounted.settle();
+  assert.equal(net.summaries.length, 2, '刷新方案对比重读摘要，读取挂起');
+  assert.equal(rows().length, pagedRows, '同主体刷新期间交期明细继续显示刷新前的第 2 页，不闪空');
+  assert(counted('交期与未排影响档位统计'), '同主体刷新期间五档汇总条保留上一次计数');
+  assert.equal(byLabel('当前交期与未排下一页').props.disabled, true, '同主体刷新期间翻页锁住');
+  assert.equal(byLabel('刷新选中批次工序链').props.disabled, true, '同主体刷新期间工序链刷新锁住，不按旧首屏票重读');
+  assert.equal(reads('batches').length, batchReads); assert.equal(reads('operations').length, chainReads, '父读取进行中明细与工序链都不按旧首屏票新读');
+  // 新首屏落定：同一帧交接新票与回第 1 页的条件，明细只读一次；读回前继续显示上一次结果。
+  net.hold.add('batches'); answer(1); await mounted.settle();
+  assert.equal(reads('batches').length, batchReads + 1, '新首屏落定后交期明细只读一次，没有按旧条件的二次读取');
+  assert.equal(reads('batches').at(-1).query.page, 1, '交接后的明细读取回第 1 页'); assert.equal(reads('batches').at(-1).query.snapshot_ref, undefined, '交接后的明细读取不带旧票');
+  assert.equal(reads('operations').length, chainReads + 1, '工序链按新首屏只读一次');
+  assert.equal(rows().length, pagedRows, '新明细读回前继续显示上一次结果');
+  await release(); net.hold.delete('batches'); await mounted.settle();
+  assert.equal(reads('batches').length, batchReads + 1, '读回后不再补读');
+  assert.equal(byLabel('当前交期与未排下一页').props.disabled, false, '读回后翻页恢复');
+  // 方案差异：同主体刷新期间差异摘要与面板保留并标忙，依赖当前结果的筛选锁住；读回后恢复。
+  click(all().find(node => node.props && node.props.id === 'rd-tab-differences')); await mounted.settle();
+  const summary = () => all().find(node => node.props && node.props.className === 'rd-difference-summary');
+  const workspace = () => all().find(node => node.props && node.props.className === 'rd-impact rd-batch-workspace' && node.props['aria-label'] === '方案差异与选中批次详情');
+  const loadingHint = () => all().find(node => node.props && node.props['data-difference-loading'] !== undefined);
+  assert(summary() && workspace() && summary().props['aria-busy'] === undefined, '方案差异落定时显示差异摘要与面板');
+  const diffRows = rows().length, diffReads = reads('batches').length;
+  click(byLabel('刷新方案对比')); await mounted.settle();
+  assert.equal(net.summaries.length, 3);
+  assert(summary() && summary().props['aria-busy'] === true, '同主体刷新期间保留差异摘要并标忙');
+  assert(workspace() && rows().length === diffRows, '同主体刷新期间保留方案差异面板与已读批次');
+  assert.equal(loadingHint(), undefined, '同主体刷新不撤成读取对照提示');
+  assert(counted('方案差异影响档位统计'), '同主体刷新期间方案差异五档计数保留');
+  assert.equal(byLabel('影响明细变化类型').props.disabled, true, '同主体刷新期间差异筛选锁住');
+  answer(2); await mounted.settle();
+  assert.equal(reads('batches').length, diffReads + 1, '方案差异按新首屏只读一次');
+  assert(summary() && summary().props['aria-busy'] === undefined && workspace(), '新首屏落定后差异摘要取消标忙');
+  // 换对照（比较主体变了）：照旧立即撤下差异摘要与面板。
+  all().find(node => node.type === 'select' && node.props && node.props['aria-label'] === '候选比较基准').props.onChange({ target: { value: first } }); await mounted.settle();
+  assert.equal(summary(), undefined); assert.equal(workspace(), undefined, '换对照的读取进行中立即撤下上一个主体的差异摘要与面板');
+  assert(loadingHint(), '换对照的读取进行中显示读取对照提示');
+  answer(3); await mounted.settle();
+  assert(summary() && workspace(), '新对照落定后恢复差异摘要与面板');
+  // 换候选：交期五档汇总条照旧撤下，不把上一个候选的计数挂在新选择名下。
+  click(all().find(node => node.props && node.props.id === 'rd-tab-delivery')); await mounted.settle();
+  assert(counted('交期与未排影响档位统计'));
+  click(card(recommended)); await mounted.settle();
+  assert(!counted('交期与未排影响档位统计'), '换候选的读取进行中撤下上一个候选的五档计数');
+  answer(4); await mounted.settle();
+  mounted.unmount();
+}
 // d 的采用被拒时错误留在当前弹窗内；关闭并切换到 b 后错误与旧预检自动清零，只对 b 发起新预检。
 async function rejectedIdentityContracts() {
   const { net, answer, open, label } = comparisonHarness();
@@ -2194,7 +2823,7 @@ async function rejectedIdentityContracts() {
   net.adopt = () => json(failure('entity_not_found', '所选候选方案已不存在。'), 404);
   await mounted.settle(); answer(0); await mounted.settle();
   click(adoptionButton()); await mounted.settle();
-  dialog().props.onChange({ reason: '核对后采用', declared_operator: '经办人' }); dialog().props.onConsent(true); await mounted.settle();
+  dialog().props.onChange({ reason: '核对后采用', declared_operator: '经办人' }); await mounted.settle();
   await dialog().props.onConfirm(); await mounted.settle();
   assert.deepEqual(net.previews, [third]); assert.deepEqual(net.adopts, [third]);
   assert.equal(dialog().props.error.code, 'entity_not_found');
@@ -2210,7 +2839,8 @@ async function rejectedIdentityContracts() {
   mounted.unmount();
 }
 // 叶面板只按当前身份的结果交出定位、导出、翻页和续票：换时间窗、换筛选、换候选期间，
-// 父级过渡展示（stale）或叶面板自己的新读取在途（交期与未排不保留旧值；工序安排保留旧值防闪烁）时，看甘特与依据跳转、分页都不可点，翻页不串用旧票。
+// 父级过渡展示（stale）或叶面板自己的新读取在途（交期与未排同分面翻页、排序、切档位保留旧值，换批次、交期筛选或变化类型等分面撤下；工序安排保留旧值防闪烁）时，
+// 看甘特与依据跳转、分页都不可点，翻页不串用旧票。
 async function leafIdentityContracts() {
   const { net, answer, open, links } = comparisonHarness();
   const page = open(actionContext), { mounted, all, click, card } = page;
@@ -2346,8 +2976,8 @@ async function focusReturnContracts() {
   const ctx = vm.createContext({ document, navigator: { userAgent: 'node' }, setTimeout, clearTimeout, setImmediate, queueMicrotask, MessageChannel, performance, console,
     AbortController, DOMException, URLSearchParams, HTMLIFrameElement: class {},
     __wbStubs: { ...baseStubs, 'WorkbenchPageContext.jsx': { useSnapshot() {} }, 'RunDecisionRecommendation.jsx': { Panel: 'recommendation-panel' },
-      // 读取身份由 keep 区分：只有方案对比摘要的读取带 keep，其余读取在本场景都不发起。
-      'shared/session/query.js': { useQuery: (load, deps, { keep } = {}) => keep === undefined ? idle : read } } });
+      // 读取身份由 keep 区分：方案对比摘要的读取以排产编号为 keep；完整指标、采用记录等子读取在本场景都不发起。
+      'shared/session/query.js': { useQuery: (load, deps, { keep } = {}) => keep === runRef ? read : idle } } });
   ctx.window = ctx; ctx.self = ctx;
   for (const name of ['react-18.3.1.production.min.js', 'react-dom-18.3.1.production.min.js']) {
     const file = path.join(root, 'static/workbench/vendor', name);
@@ -2414,21 +3044,29 @@ async function focusReturnContracts() {
   act(() => click(outside)); read = pending(read.shown); paint();
   read = ready(summary({ ...actionContext, selected_candidate_ref: recommended })); paint();
   assert.equal(second.isConnected, false); assert.ok(document.activeElement === outside, '焦点不在旧面板里时不改动焦点');
-  // 同为候选对照、只换对照方案 A → B：面板按新的比较基准重建，焦点交给方案差异页签；隐藏的交期面板同时重建，不争抢焦点。
-  act(() => click(document.getElementById('rd-tab-differences'))); const sameMode = panel('differences'), sameModeDelivery = panel('delivery');
+  // 同为候选对照、只换对照方案 A → B：差异面板在 stale 过渡期立即撤下旧明细，焦点立刻交给方案差异页签不落回 body；新结果到达后隐藏的交期面板同时重建。
+  act(() => click(document.getElementById('rd-tab-differences'))); const sameMode = panel('differences'), sameModePane = sameMode.childNodes[0], sameModeDelivery = panel('delivery');
+  sameModePane.focus();
   act(() => handlers(reference()).onChange({ target: { value: first } })); read = pending(read.shown); paint();
-  assert.ok(panel('differences') === sameMode, '读取进行中继续显示按原对照方案算的面板');
-  sameMode.childNodes[0].focus(); read = ready(summary({ ...actionContext, selected_candidate_ref: recommended, reference_candidate_ref: first })); paint();
-  assert.equal(sameMode.isConnected, false, '同一比较模式下换对照方案后旧面板按新 key 卸载'); assert.equal(sameModeDelivery.isConnected, false, '隐藏的交期面板同时重建');
-  assert.equal(focused(), 'rd-tab-differences', '同模式换对照方案时焦点交给方案差异页签');
-  // 换到正式计划对照：在方案差异页签里操作旧面板，新结果到达后焦点交给方案差异页签。
-  const differences = panel('differences');
+  assert.equal(sameModePane.isConnected, false, 'R2-A5: 读取进行中立即撤下旧差异明细，不混显原对照面板');
+  assert.ok(document.find(node => node.attributes['data-difference-loading'] !== undefined), 'R2-A5: 过渡期显示统一读取对照提示');
+  assert.equal(focused(), 'rd-tab-differences', 'R2-A5: 旧差异明细在 stale 撤下时焦点立即回落到方案差异页签，不掉回 body');
+  read = ready(summary({ ...actionContext, selected_candidate_ref: recommended, reference_candidate_ref: first })); paint();
+  assert.equal(sameMode.isConnected, false, '同一比较模式下换对照方案后旧面板容器按新 key 卸载'); assert.equal(sameModeDelivery.isConnected, false, '隐藏的交期面板同时重建');
+  assert.ok(panel('differences').childNodes.length > 0, '新结果到达后重新挂载最新差异明细');
+  assert.equal(focused(), 'rd-tab-differences', '同模式换对照方案后焦点保持在方案差异页签');
+  // 换到正式计划对照：焦点停在方案差异旧明细内时切模式，stale 立即撤下旧明细并把焦点交给方案差异页签。
+  const differences = panel('differences'), diffPane = differences.childNodes[0];
+  diffPane.focus();
   act(() => handlers(reference()).onChange({ target: { value: 'admission_official' } })); read = pending(read.shown); paint();
-  differences.childNodes[0].focus(); read = ready(summary({ ...actionContext, selected_candidate_ref: recommended, comparison_mode: 'admission_official' })); paint();
+  assert.equal(diffPane.isConnected, false, '换比较模式过渡期立即撤下旧差异明细');
+  assert.equal(focused(), 'rd-tab-differences', '换比较模式过渡期焦点交给方案差异页签');
+  read = ready(summary({ ...actionContext, selected_candidate_ref: recommended, comparison_mode: 'admission_official' })); paint();
   assert.equal(differences.isConnected, false, '换比较模式后旧面板按新 key 卸载');
-  assert.equal(focused(), 'rd-tab-differences', '换比较模式时焦点交给方案差异页签');
-  // 读取失败：比较区整块卸载，焦点不论停在明细面板、明细页签、比较基准下拉框还是时间窗按钮，都交给顶栏常驻的刷新按钮。
-  const failing = panel('differences'), tabs = document.getElementById('rd-tab-differences');
+  assert.equal(focused(), 'rd-tab-differences', '换比较模式完成后焦点仍在方案差异页签');
+  // 读取失败：比较区整块卸载，焦点不论停在明细面板（交期面板过渡期仍在）、明细页签、比较基准下拉框还是时间窗按钮，都交给顶栏常驻的刷新按钮。
+  act(() => click(document.getElementById('rd-tab-delivery')));
+  const failing = panel('delivery'), tabs = document.getElementById('rd-tab-delivery');
   act(() => click(card(first))); read = pending(read.shown); paint();
   failing.childNodes[0].focus(); read = failed; paint();
   assert.equal(failing.isConnected, false, '读取失败后比较区整块卸载'); assert.equal(tabs.isConnected, false, '页签随比较区一起卸载');
@@ -2455,7 +3093,8 @@ async function focusReturnContracts() {
   console.log(JSON.stringify({ decision_focus_return: { candidate_switch: 'rd-tab-delivery', outside_focus_kept: true, same_mode_reference_switch: 'rd-tab-differences', mode_switch: 'rd-tab-differences',
     read_failure: { panel: 'rd-refresh', tab: 'rd-refresh', reference: 'rd-refresh', range_entry: 'rd-refresh' }, retry_kept: 'rd-refresh' } }));
 }
-// 候选分析页的批次交付对照：排产时没有正式计划，原正式计划一格按 baseline.available 写“比较基准缺失”，候选一侧照常显示。
+// 候选分析页的批次交付对照：排产时没有正式计划，原正式计划一格按 baseline.available 写“比较基准缺失”，候选一侧照常显示；
+// 超期变化一格明确交期批次同写“比较基准缺失”，未指定交期批次写“不适用”。
 function candidateAnalysisContracts() {
   const analysis = runFiles(createSandbox(), ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'RunCandidateAnalysis.jsx'])('RunCandidateAnalysis.jsx');
   const before = { completion_state: 'unknown', planned_finish: null, partial_planned_finish: null, scheduled_operation_count: null, unscheduled_operation_count: null,
@@ -2464,18 +3103,117 @@ function candidateAnalysisContracts() {
     ordinary_unscheduled_operation_count: 0, deferred_operation_count: 0, risk: 'on_time', delay_hours: 0, last_operations: [] };
   const metric = { closed_out_batch_count: 0, completed_actual_batch_count: 0 };
   const row = { batch_ref: '7'.repeat(48), batch_id: 'B7', part_label: '轴', before, after, delay_delta_hours: null };
-  const data = { baseline: { available: false }, metrics: { overdue_count: metric }, before_metrics: { overdue_count: metric }, batches: [row] };
-  const cells = nodes(expand(h(analysis.Batches, { data, onBatch() {}, onLast() {} }))).find(node => node.props['data-analysis-batch'] === row.batch_ref)
-    .children.map(cell => text(cell).replace(/\s+/g, ' ').trim());
+  const unspecified = { ...row, batch_ref: '8'.repeat(48), batch_id: 'B8', after: { ...after, due_date: '9999-12-31', due_state: 'unspecified' } };
+  const data = { baseline: { available: false }, metrics: { overdue_count: metric }, before_metrics: { overdue_count: metric }, batches: [row, unspecified] };
+  const tree = nodes(expand(h(analysis.Batches, { data, onBatch() {}, onLast() {} })));
+  const cellsOf = ref => tree.find(node => node.props['data-analysis-batch'] === ref).children.map(cell => text(cell).replace(/\s+/g, ' ').trim());
+  const cells = cellsOf(row.batch_ref);
   assert.equal(cells[2], '比较基准缺失', cells.join(' | '));
   assert(cells[3].includes('工序已排齐'), cells.join(' | '));
+  assert.equal(cells[4], '比较基准缺失', '明确交期批次在没有正式基准时拖期变化写比较基准缺失，不写不适用：' + cells.join(' | '));
+  assert.equal(cellsOf(unspecified.batch_ref)[4], '不适用', '未指定交期批次的拖期变化不适用');
+}
+// 原安排对照列表的执行主体一列：两边都有安排时，来源、设备、人员或外协供应商有变化写「原 … → 新 …」，没变化只写一次；
+// 只有新安排写「新：」，只有原安排写「原：」，两边都没有写「尚未安排」。说法经 ArrangementExecutor：外协写冻结的外协供应商，自制写设备与人员。
+function baselineExecutorContracts() {
+  const state = hooks(), ctx = createSandbox({ react: state.React, stubs: { 'RunBaselineAPI.js': {} } });
+  const Panel = runFiles(ctx, ['WorkbenchFormat.js', 'WorkbenchTerms.js', 'FieldContract.js', 'ArrangementExecutor.js', 'PointContract.js', 'PointGanttModel.js', 'SegmentLaneModel.js', 'PlanGanttModel.js',
+    'RunCandidateModel.js', 'RunBaselineModel.js', 'shared/session/query.js', 'RunBaselineControls.jsx'])('RunBaselineControls.jsx').Panel;
+  const internal = (machine, operator) => ({ source: 'internal', machine: { label: machine }, operator: { label: operator }, supplier: null });
+  const external = supplier => ({ source: 'external', machine: null, operator: null, supplier: supplier ? { label: supplier } : null });
+  const unchanged = { machine_changed: false, operator_changed: false, supplier_changed: false };
+  const row = (n, status, candidate, baseline, delta = unchanged) => ({ operation_ref: String(n).padStart(48, 'a'), batch_label: 'B' + n, process_label: '工序' + n, sequence: n, status,
+    candidate, baseline_segment: baseline, delta, execution_affected: false, reasons: [], data_gaps: [] });
+  const rows = [
+    row(1, 'matched', internal('设备2', '人员1'), internal('设备1', '人员1'), { ...unchanged, machine_changed: true }),
+    row(2, 'matched', internal('设备1', '人员1'), internal('设备1', '人员1')),
+    row(3, 'matched', external('协作厂甲'), internal('设备1', '人员1')),
+    row(4, 'matched', external(null), external('协作厂乙'), { ...unchanged, supplier_changed: true }),
+    row(5, 'newly_scheduled', internal('设备3', '人员2'), null),
+    row(6, 'baseline_only', null, external('协作厂乙')),
+    row(7, 'unscheduled', null, null),
+  ];
+  const props = { state: { enabled: true, busy: false, error: null, retry() {}, result: { warnings: [], data: { generation: { accepted_at: '2026-10-01T08:00:00' },
+    baseline: { captured_task_count: 6, reason: null }, execution_affected_count: 0, data_gaps: [] } } }, rows, chosen: null, onChoose() {}, workspace: {} };
+  const render = () => { const tree = state.render(() => expand(h(Panel, props))); state.flush(); return tree; };
+  nodes(render()).find(node => node.type === 'details' && node.props.className === 'rb-panel').props.onToggle({ currentTarget: { open: true } });
+  const shown = Object.fromEntries(nodes(render()).filter(node => node.props['data-baseline-operation']).map(node => {
+    const cell = node.children.filter(child => child.type === 'span')[4];
+    assert.equal(text(cell), cell.props.title, '执行主体一格的可见文字与悬停说明同一句');
+    return [node.props['data-baseline-operation'], cell.props.title];
+  }));
+  assert.deepEqual(rows.map(r => shown[r.operation_ref]), [
+    '原 设备 设备1 · 人员 人员1 → 新 设备 设备2 · 人员 人员1',
+    '设备 设备1 · 人员 人员1',
+    '原 设备 设备1 · 人员 人员1 → 新 外协供应商：协作厂甲',
+    '原 外协供应商：协作厂乙 → 新 未指定外协供应商',
+    '新：设备 设备3 · 人员 人员2',
+    '原：外协供应商：协作厂乙',
+    '尚未安排',
+  ], '执行主体：有变化写原 → 新、没变化只写一次、只有一边写原：或新：，两边都没有写尚未安排');
+  // 打印：屏幕上折叠着的对照明细在打印期间按展开渲染完整列表（超出虚拟窗口的 12 行也在，行与内层不写虚拟滚动的定位和定高），
+  // 每行带执行主体；打印撑开引起的 toggle 不回写屏幕折叠态，打印结束回到折叠。
+  {
+    const printRows = rows.concat(Array.from({ length: 10 }, (_, index) => row(20 + index, 'matched', internal('设备1', '人员1'), internal('设备1', '人员1'))));
+    let printing = false;
+    const printRender = () => { const tree = state.render(() => expand(h(Panel, { ...props, rows: printRows, printing }))); state.flush(); return tree; };
+    let tree = printRender();
+    const panel = () => nodes(tree).find(node => node.type === 'details' && node.props.className === 'rb-panel');
+    const printed = () => nodes(tree).filter(node => node.props['data-baseline-operation']);
+    panel().props.onToggle({ currentTarget: { open: false } }); tree = printRender();
+    assert.deepEqual([panel().props.open, printed().length], [false, 0], '屏幕上收起对照明细');
+    printing = true; tree = printRender();
+    assert.equal(panel().props.open, true, '打印期间屏幕上折叠着的对照明细展开');
+    assert.deepEqual(printed().map(node => node.props['data-baseline-operation']), printRows.map(r => r.operation_ref), '打印铺开全部 17 行对照，不止虚拟窗口');
+    assert(printed().every(node => node.props.style === undefined), '打印行不写虚拟滚动的绝对位置');
+    assert.equal(nodes(tree).find(node => node.props['data-baseline-list']).children[0].props.style, undefined, '打印内层不写虚拟滚动的定高与定位');
+    assert.equal(text(printed()[0].children.filter(child => child.type === 'span')[4]), '原 设备 设备1 · 人员 人员1 → 新 设备 设备2 · 人员 人员1', '打印行带原侧执行主体');
+    panel().props.onToggle({ currentTarget: { open: true } });
+    printing = false; tree = printRender();
+    assert.equal(panel().props.open, false, '打印撑开的 toggle 不回写，打印结束回到屏幕折叠态');
+    assert(!printed().length, '回到折叠态后不渲染对照行');
+  }
+}
+// 同一比较主体改资源比较时间窗：新首屏到达前交期明细继续显示已翻到的第 2 页并标忙、翻页锁住，不按旧票新读；新首屏落定后明细只按新时间窗读一次第 1 页。
+// 刷新全部方案指标与顶栏刷新是同一个 reload，父读取进行中一并锁住；当前所看的「更多结果」按钮打印时保留名称。
+async function sameSubjectRangeHandoffContracts() {
+  const { net, answer, open } = comparisonHarness();
+  const page = open(actionContext), { mounted, all, click } = page;
+  const byLabel = label => all().find(node => node.props && node.props['aria-label'] === label);
+  const reads = section => net.details.filter(row => row.section === section);
+  const rows = () => all().filter(node => node.props && node.props['data-decision-batch'] !== undefined);
+  await mounted.settle(); answer(0); await mounted.settle();
+  click(byLabel('当前交期与未排下一页')); await mounted.settle();
+  const pagedRows = rows().length, batchReads = reads('batches').length, chainReads = reads('operations').length;
+  assert(pagedRows > 0 && reads('batches').at(-1).query.page === 2);
+  click(all().find(node => node.type === 'button' && node.props['data-resource-range-entry'] !== undefined)); await mounted.settle();
+  byLabel('资源比较时间窗开始').props.onChange({ target: { value: '2026-10-02T00:00:00' } }); await mounted.settle();
+  byLabel('资源比较时间窗结束').props.onChange({ target: { value: '2026-10-04T00:00:00' } }); await mounted.settle();
+  all().find(node => node.type === 'form' && node.props.className === 'rc-range').props.onSubmit({ preventDefault() {} }); await mounted.settle();
+  assert.equal(net.summaries.length, 2); assert.equal(net.summaries[1].query.range_start, '2026-10-02T00:00:00', '改时间窗重读首屏');
+  assert.equal(rows().length, pagedRows, '同一主体改时间窗期间交期明细继续显示第 2 页，不闪空');
+  assert.deepEqual([reads('batches').length, reads('operations').length], [batchReads, chainReads], '父读取进行中明细与工序链都不按旧首屏票新读');
+  assert.equal(byLabel('当前交期与未排下一页').props.disabled, true, '改时间窗交接期间翻页锁住');
+  const section = all().find(node => node.props && node.props.className === 'rd-impact rd-batch-workspace' && node.props['aria-label'] === '当前交期与未排批次');
+  assert.equal(section.props['aria-busy'], true, '改时间窗交接期间交期与未排面板标忙');
+  answer(1); await mounted.settle();
+  assert.equal(reads('batches').length, batchReads + 1, '新首屏落定后交期明细只读一次');
+  assert.deepEqual([reads('batches').at(-1).query.page, reads('batches').at(-1).query.range_start], [1, '2026-10-02T00:00:00'], '交接后按新时间窗读第 1 页');
+  click(all().find(node => node.props && node.props.id === 'rd-tab-metrics')); await mounted.settle();
+  click(byLabel('刷新方案对比')); await mounted.settle();
+  assert.equal(byLabel('刷新全部方案指标').props.disabled, true, '方案对比首屏读取进行中刷新全部方案指标锁住');
+  const pressed = all().filter(node => node.type === 'button' && node.props['aria-pressed'] === true && node.props.id === 'rd-tab-metrics');
+  assert.deepEqual(pressed.map(node => node.props['data-wb-print-value']), [''], '当前所看的「更多结果」按钮打印时保留名称');
+  assert.equal(all().filter(node => node.type === 'button' && node.props.role === 'tab' && node.props['data-wb-print-value'] === '').length, 0, '看「更多结果」时主页签都不标打印');
+  mounted.unmount();
 }
 async function main() {
   comparisonHeaderContracts(schedulingNavigationContracts());
   candidateAnalysisContracts();
+  baselineExecutorContracts();
   await detailContracts(); await referenceContracts(); await recommendationContracts(); await transportContracts(); await workspaceContracts(); await paneContracts(); await completionContracts();
   await processPaneContracts(); await processTransportContracts(); await unifiedGenerationContracts();
-  await adoptionContextContracts(); await dashboardReadContracts(); await actionIdentityContracts(); await rejectedIdentityContracts(); await leafIdentityContracts();
+  await adoptionContextContracts(); await dashboardReadContracts(); await actionIdentityContracts(); await adoptionReturnContracts(); await differenceTransitionContracts(); await sameSubjectRefreshContracts(); await sameSubjectRangeHandoffContracts(); await rejectedIdentityContracts(); await leafIdentityContracts();
   await focusReturnContracts();
   // M6: 无候选运行切到 admission_official（「排产时的正式计划」）时，保留切回同次候选的选项、优化过程不发必 404 请求，导出契约真实命中并无阻碍。
   {
@@ -2572,6 +3310,1772 @@ async function main() {
     assert.equal(exportCalls.length, 1, 'M6: recommendation export route actually invoked once');
     assert.equal(exportCalls[0].query.comparison_mode, 'admission_official');
     assert.equal(exportCalls[0].query.section, 'recommendation');
+  }
+  // Batch 5：三张策略卡（ABC 全可用默认对照 A / 仅 BC 可用默认对照正式版）、对照下拉真实归因、四色影响账单与钉死幂等重放。
+  {
+    // 夹具 1：ABC 三卡全可用，默认对照 A（candidates）。
+    const abcData = clone(data);
+    abcData.candidates[0].strategy_role = 'insert_only';
+    abcData.candidates[0].label = 'A 原计划不动·见缝插针';
+    abcData.candidates[1].strategy_role = 'rush_minimal_shift';
+    abcData.candidates[1].label = 'B 急单按期·最小顺延（推荐）';
+    abcData.candidates[2].strategy_role = 'global_reoptimize';
+    abcData.candidates[2].label = 'C 全厂重新统筹';
+    abcData.scope.selected_candidate_ref = recommended;
+    abcData.scope.comparison_mode = 'candidates';
+    abcData.scope.reference = { kind: 'candidate', candidate_ref: first };
+    abcData.scope.reference_state = 'available';
+    abcData.reference_attributions = { admission_official: 'plan_difference', [first]: 'plan_difference', [recommended]: null, [third]: 'plan_difference' };
+    abcData.selection_basis.strategy_cards = {
+      insert_only: { available: true, reason: null, conflicts: [] },
+      rush_minimal_shift: { available: true, cut_status: 'all_released_unmet', unmet_rush_batch_ids: ['B-RUSH'], unknown_rush_batch_ids: [], machine_change_count: 2, reused_from_role: null, failure_reason: null },
+      global_reoptimize: { available: true, reused_from_role: 'rush_minimal_shift', reused_label: '沿用急单按期方案', failure_reason: null },
+      objective_winner_candidate_ref: third,
+      default_comparison: { comparison_mode: 'candidates', reference_candidate_ref: first },
+    };
+    const abcCards = expand(h(D.CandidateTable, { data: abcData, selectedRef: recommended, referenceRef: first, onSelect: () => {}, busy: false }));
+    const abcText = text(abcCards);
+    assert(abcText.includes('B 急单按期·最小顺延（推荐）'), 'Batch 5: ABC 夹具 B 卡展示策略标签');
+    assert.equal(nodes(abcCards).filter(node => node.props && node.props.className === 'rd-badge rd-recommended').length, 0, 'Batch 5: 标签已含（推荐）时不重复显示推荐徽标');
+    assert(abcText.includes('沿用急单按期方案'), 'Batch 5: C 卡展示沿用 B 徽标');
+    assert(abcText.includes('仍有急单超期：B-RUSH'), 'Batch 5: B 卡展示未满足急单');
+    assert(!nodes(abcCards).some(node => node.props && node.props['data-strategy-insert-only-unavailable']), 'Batch 5: ABC 全可用时不展示 A 不可行卡');
+
+    // 夹具 2：仅 BC 两卡可用且 A 不可行，默认对照正式版。
+    const bcData = clone(abcData);
+    bcData.candidates = bcData.candidates.slice(1);
+    bcData.selection_basis.objective_winners.min_tardiness = recommended;
+    bcData.scope.comparison_mode = 'admission_official';
+    bcData.scope.selected_candidate_ref = recommended;
+    bcData.scope.reference = { kind: 'admission_official', baseline_ref: 'e'.repeat(48), version: 2, candidate_ref: null };
+    bcData.scope.reference_state = 'available';
+    bcData.baseline = clone(officialBaseline);
+    bcData.reference_attributions = { admission_official: 'plan_difference', [recommended]: null, [third]: 'plan_difference' };
+    bcData.selection_basis.strategy_cards = {
+      insert_only: { available: false, reason: '急单交期无法在不改动原计划下满足。', conflicts: [{ operation_ref: operationRef, operation_code: 'B-RUSH#10', batch_ref: batchRef, batch_id: 'B-RUSH', code: 'conflict', message: '设备占满' }] },
+      rush_minimal_shift: { available: true, cut_status: 'all_released_unmet', unmet_rush_batch_ids: ['B-RUSH'], unknown_rush_batch_ids: [], machine_change_count: 2, reused_from_role: null, failure_reason: null },
+      global_reoptimize: { available: true, reused_from_role: 'rush_minimal_shift', reused_label: '沿用急单按期方案', failure_reason: null },
+      objective_winner_candidate_ref: third,
+      default_comparison: { comparison_mode: 'admission_official', reference_candidate_ref: null },
+    };
+    const bcCards = expand(h(D.CandidateTable, { data: bcData, selectedRef: recommended, referenceRef: null, onSelect: () => {}, busy: false }));
+    const bcText = text(bcCards);
+    assert.equal(nodes(bcCards).filter(node => node.props['data-decision-candidate']).length, 2, '仅渲染 2 张可用候选卡');
+    assert.equal(bcCards.props['data-strategy-slots'], 3, 'A 不可行 + BC 两卡时 data-strategy-slots 为 3 以同屏三列排布');
+    assert.equal(abcCards.props['data-strategy-slots'], 3, 'ABC 三卡全可用时 data-strategy-slots 为 3');
+    const unavailCard = nodes(bcCards).find(node => node.props && node.props['data-strategy-insert-only-unavailable']);
+    assert(unavailCard, 'Batch 5: 仅 BC 可用且 A 不可行时展示不可行卡');
+    const unavailDisclosure = nodes(unavailCard).find(node => node.type === 'details' && node.props.className === 'rd-card-disclosure');
+    assert(unavailDisclosure && !unavailDisclosure.props.open, 'A 不可行冲突明细默认折叠在 .rd-card-disclosure 中');
+    assert(text(unavailDisclosure.children[0]).includes('共 1 道底盘工序原安排冲突'), 'A 不可行折叠摘要写冲突工序数量');
+    assert(nodes(unavailDisclosure).some(node => node.props && node.props['data-insert-only-conflict'] === operationRef), '折叠内保留冲突定位属性');
+    assert(bcText.includes('B-RUSH · B-RUSH#10：设备占满'), 'Batch 5: A 不可行时列出冲突工序');
+    // B 卡未满足急单：按钮内只放短计数摘要，完整编号清单放在与按钮同级的 <details className="rd-card-disclosure"> 中，严禁嵌套进 <button> 内部。
+    const rushCardNode = nodes(abcCards).find(node => node.props && node.props['data-strategy-role'] === 'rush_minimal_shift');
+    const rushChoiceBtn = nodes(rushCardNode).find(node => node.type === 'button' && node.props.className === 'rd-candidate-choice');
+    const rushDetails = nodes(rushCardNode).find(node => node.type === 'details' && node.props['data-unmet-rush-details']);
+    assert(rushChoiceBtn && text(rushChoiceBtn).includes('仍有 1 批急单超期'), 'B 卡按钮内展示简短计数摘要');
+    assert(!nodes(rushChoiceBtn).some(node => node.type === 'details'), '严禁把 <details> 嵌套进 <button> 内部');
+    assert(rushDetails && !rushDetails.props.open && text(rushDetails).includes('仍有急单超期：B-RUSH'), 'B 卡批次编号清单放在同级折叠明细中');
+    const runResultCss = fs.readFileSync(path.join(app, 'styles/34-run-result.css'), 'utf8');
+    assert(runResultCss.includes('[data-strategy-slots="3"]') && runResultCss.includes('@container decision-results (max-width: 888px)') && runResultCss.includes('.rd-candidate-grid[data-strategy-slots="3"]'), '34-run-result.css 按 data-strategy-slots 控制列数且保留窄屏降列');
+    const bcRec = expand(h(Recommendation, { data: bcData, onSelect: () => {}, onSupport: () => {} }));
+    const bcRecText = text(bcRec);
+    assert(bcRecText.includes('推荐方案与选择依据') && bcRecText.includes('主目标评分最优') && bcRecText.includes('遍历可释放切点后仍有急单超期'), 'Batch 5: 推荐详情展示策略依据与主目标最优');
+    assert(bcRecText.includes('未满足急单（超期）') && bcRecText.includes('B-RUSH'), 'Batch 5 R2: 有明确超期急单时显示未满足急单（超期）');
+
+    // A10：relaxed_feasible 结论与无交期急单“交付待确认”分离（绝不把无交期急单标为超期）。
+    const relaxedData = clone(abcData);
+    relaxedData.selection_basis.strategy_cards.rush_minimal_shift = {
+      available: true, cut_status: 'relaxed_feasible', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 1, reused_from_role: null, failure_reason: null,
+    };
+    const relaxedRecText = text(expand(h(Recommendation, { data: relaxedData, onSelect: () => {}, onSupport: () => {} })));
+    assert(relaxedRecText.includes('松弛资源后急单全部按期'), 'Batch 5 R2 A10: relaxed_feasible 展示松弛资源后急单全部按期');
+
+    const unknownOnlyData = clone(abcData);
+    unknownOnlyData.selection_basis.strategy_cards.rush_minimal_shift = {
+      available: true, cut_status: 'all_released_unmet', unmet_rush_batch_ids: ['B-NODUE'], unknown_rush_batch_ids: ['B-NODUE'], machine_change_count: 0, reused_from_role: null, failure_reason: null,
+    };
+    const unknownCardsText = text(expand(h(D.CandidateTable, { data: unknownOnlyData, selectedRef: recommended, referenceRef: first, onSelect: () => {}, busy: false })));
+    assert(unknownCardsText.includes('急单交付待确认：B-NODUE') && !unknownCardsText.includes('仍有急单超期'), 'Batch 5 R2 A10: 仅无交期急单时卡片只写急单交付待确认，不标超期');
+    const unknownRec = expand(h(Recommendation, { data: unknownOnlyData, onSelect: () => {}, onSupport: () => {} }));
+    const unknownRecText = text(unknownRec);
+    assert(unknownRecText.includes('遍历可释放切点后急单交付待确认') && !unknownRecText.includes('仍有急单超期'), 'Batch 5 R2 A10: all_released_unmet 无明确超期急单时写急单交付待确认');
+    assert(nodes(unknownRec).some(n => n.props && n.props['data-strategy-unknown-rush']) && !nodes(unknownRec).some(n => n.props && n.props['data-strategy-unmet-rush']), 'Batch 5 R2 A10: 仅渲染急单交付待确认项');
+
+    const mixedRushData = clone(abcData);
+    mixedRushData.selection_basis.strategy_cards.rush_minimal_shift = {
+      available: true, cut_status: 'all_released_unmet', unmet_rush_batch_ids: ['B-LATE', 'B-NODUE'], unknown_rush_batch_ids: ['B-NODUE'], machine_change_count: 0, reused_from_role: null, failure_reason: null,
+    };
+    const mixedCardsText = text(expand(h(D.CandidateTable, { data: mixedRushData, selectedRef: recommended, referenceRef: first, onSelect: () => {}, busy: false })));
+    assert(mixedCardsText.includes('仍有急单超期：B-LATE') && mixedCardsText.includes('急单交付待确认：B-NODUE'), 'Batch 5 R2 A10: 同时存在超期与无交期急单时卡片分别标出');
+    const mixedRecText = text(expand(h(Recommendation, { data: mixedRushData, onSelect: () => {}, onSupport: () => {} })));
+    assert(mixedRecText.includes('遍历可释放切点后仍有急单超期') && mixedRecText.includes('未满足急单（超期）') && mixedRecText.includes('急单交付待确认'), 'Batch 5 R2 A10: 推荐详情分别列出超期与待确认急单');
+
+    const reusedUnmetData = clone(abcData);
+    reusedUnmetData.selection_basis.strategy_cards.rush_minimal_shift = {
+      available: true, cut_status: 'all_released_unmet', unmet_rush_batch_ids: ['B-RUSH'], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: 'insert_only', failure_reason: null,
+    };
+    const reusedUnmetRecText = text(expand(h(Recommendation, { data: reusedUnmetData, onSelect: () => {}, onSupport: () => {} })));
+    assert(reusedUnmetRecText.includes('遍历可释放切点后仍有急单超期，沿用 A 原计划不动·见缝插针方案'), 'R21-A3: all_released_unmet 且回退复用 insert_only 时如实写出两段事实');
+
+    // R2-A8：无急单 B 独立求解（no_rush_recomputed）与有急单（latest_feasible）使用中性标题「B 方案求解结论」与各自准确文案。
+    const noRushRecomputedData = clone(abcData);
+    noRushRecomputedData.selection_basis.strategy_cards.rush_minimal_shift = {
+      available: true, cut_status: 'no_rush_recomputed', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: null,
+    };
+    const noRushRecText = text(expand(h(Recommendation, { data: noRushRecomputedData, onSelect: () => {}, onSupport: () => {} })));
+    assert(noRushRecText.includes('B 方案求解结论') && !noRushRecText.includes('急单按期求解结论'), 'R2-A8: 求解结论标题改为中性准确的 B 方案求解结论');
+    assert(noRushRecText.includes('无急单，已重新排出可用方案'), 'R2-A8: no_rush_recomputed 展示无急单独立重排文案');
+
+    const latestFeasibleData = clone(abcData);
+    latestFeasibleData.selection_basis.strategy_cards.rush_minimal_shift = {
+      available: true, cut_status: 'latest_feasible', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: null,
+    };
+    const latestRecText = text(expand(h(Recommendation, { data: latestFeasibleData, onSelect: () => {}, onSupport: () => {} })));
+    assert(latestRecText.includes('B 方案求解结论') && latestRecText.includes('按最小顺延找到可行解'), 'R2-A8: 原有 latest_feasible 仍保留按最小顺延找到可行解文案');
+
+    // R3-A1：B 方案未产出（available: false，含新 unavailable、budget_exhausted 与历史归档 all_released_unmet）时使用真实“仅 C 产出”候选目录，如实展示失败原因，绝不误报急单结论或取当前最好方案。
+    const makeCOnlyUnavailableData = rushMeta => {
+      const cOnlyData = clone(bcData);
+      const cCandidate = clone(cOnlyData.candidates.find(c => c.candidate_ref === third));
+      cCandidate.label = 'C 全厂重新统筹（推荐）';
+      cCandidate.selection_role = ['recommended', 'min_overdue', 'min_tardiness', 'min_changeover'];
+      cOnlyData.candidates = [cCandidate];
+      cOnlyData.scope.selected_candidate_ref = third;
+      cOnlyData.reference_attributions = { admission_official: 'plan_difference', [third]: null };
+      cOnlyData.recommendation.candidate_ref = third;
+      cOnlyData.recommendation.viewed_candidate_ref = third;
+      cOnlyData.recommendation.current_comparison.candidate_ref = third;
+      cOnlyData.recommendation.current_comparison.viewed_candidate_ref = third;
+      cOnlyData.recommendation.current_comparison.reference = clone(cOnlyData.scope.reference);
+      cOnlyData.selection_basis.selected_candidate_ref = third;
+      cOnlyData.selection_basis.objective_winners = { min_overdue: third, min_tardiness: third, min_changeover: third };
+      cOnlyData.selection_basis.objective_winner_reasons = { min_overdue: null, min_tardiness: null, min_changeover: null };
+      cOnlyData.selection_basis.strategy_cards = {
+        insert_only: clone(bcData.selection_basis.strategy_cards.insert_only),
+        rush_minimal_shift: rushMeta,
+        global_reoptimize: { available: true, reused_from_role: null, reused_label: null, failure_reason: null },
+        objective_winner_candidate_ref: third,
+        default_comparison: { comparison_mode: 'admission_official', reference_candidate_ref: null },
+      };
+      return cOnlyData;
+    };
+
+    const bUnavailableData = makeCOnlyUnavailableData({
+      available: false, cut_status: 'unavailable', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: '批次 B1 第 1 道无法赶在固定后道前排入。',
+    });
+    const bUnavailRecText = text(expand(h(Recommendation, { data: bUnavailableData, onSelect: () => {}, onSupport: () => {} })));
+    assert(bUnavailRecText.includes('B 方案求解结论') && bUnavailRecText.includes('未产出可用方案：批次 B1 第 1 道无法赶在固定后道前排入。'), 'R3-A1: unavailable + failure_reason 展示真实失败原因');
+    assert(bUnavailRecText.includes('C 全厂重新统筹（推荐）') && !bUnavailRecText.includes('沿用急单按期方案'), 'R3-A1: 仅 C 产出时推荐 C 且无 C 沿用 B');
+    assert(!bUnavailRecText.includes('遍历可释放切点后') && !bUnavailRecText.includes('取当前最好方案'), 'R3-A1: B 未产出时绝不误报急单结论或取当前最好方案');
+
+    const bLegacyArchiveData = makeCOnlyUnavailableData({
+      available: false, cut_status: 'all_released_unmet', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: 'B 方案未通过发布复核。',
+    });
+    const bLegacyRecText = text(expand(h(Recommendation, { data: bLegacyArchiveData, onSelect: () => {}, onSupport: () => {} })));
+    assert(bLegacyRecText.includes('未产出可用方案：B 方案未通过发布复核。') && !bLegacyRecText.includes('遍历可释放切点后'), 'R3-A1: 历史归档 available=false + all_released_unmet 兼容展示真实失败原因');
+
+    const bBudgetUnavailData = makeCOnlyUnavailableData({
+      available: false, cut_status: 'budget_exhausted', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: '急单按期方案在预算内未能完成计算。',
+    });
+    const bBudgetUnavailText = text(expand(h(Recommendation, { data: bBudgetUnavailData, onSelect: () => {}, onSupport: () => {} })));
+    assert(bBudgetUnavailText.includes('未产出可用方案：急单按期方案在预算内未能完成计算。') && !bBudgetUnavailText.includes('取当前最好方案'), 'R3-A1: available=false + budget_exhausted 展示真实预算耗尽原因且不误报取当前最好方案');
+
+    // A7: OperationChain / ChainTimeline 按 SegmentLaneModel.pieces(side) 全段求时间轴包络与读屏说明，消除前段历史实绩负 left 越界。
+    {
+      const segDetailCtx = createSandbox();
+      const segDetailsMod = runFiles(segDetailCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
+      const segOpSample = detailsFixture('operations', { comparison_mode: 'admission_official' }).data.items[0];
+      const multiSegAfter = {
+        row_ref: rowRef, start: '2026-10-01T13:00:00', end: '2026-10-01T15:00:00',
+        machine: { ref: resourceRef, label: 'M1' }, operator: { ref: '7'.repeat(48), label: 'O1' }, supplier: null, source: 'internal', retention_reason: 'wip_continuation',
+        occupied_segments: [
+          { role: 'actual', start: '2026-10-01T08:00:00', end: '2026-10-01T10:00:00', machine: { ref: resourceRef, label: 'M1' }, operator: { ref: '7'.repeat(48), label: 'O1' } },
+          { role: 'planned', start: '2026-10-01T13:00:00', end: '2026-10-01T15:00:00', machine: { ref: resourceRef, label: 'M1' }, operator: { ref: '7'.repeat(48), label: 'O1' } },
+        ],
+        data_gaps: [],
+      };
+      const multiSegOp = {
+        operation_ref: operationRef, batch_ref: batchRef, batch_label: 'B-001', part_label: '零件', sequence: 10, process_label: '车削', piece_id: null, quantity: 10,
+        before: null, after: multiSegAfter, before_state: { status: 'missing', reason: null }, after_state: { status: 'arranged', reason: null },
+        start_delta_hours: null, end_delta_hours: null, change_kinds: ['moved'],
+        runtime_effort: segOpSample.runtime_effort, effort: segOpSample.effort,
+        constraints: { execution_state: 'started', data_quality: 'complete', protected_at_admission: true, selected_retention_reason: 'wip_continuation', reference_retention_reason: null, known_completed_quantity: 4, remaining_quantity: 6, first_actual_start: '2026-10-01T08:00:00', confirmed_finish: null, reasons: [] },
+        data_gaps: [], drill: { selected: null, reference: null },
+      };
+      const multiChainTree = expand(h(segDetailsMod.OperationChain, { data: { baseline: { state: 'absent' }, items: [multiSegOp], resource_business_codes: {} }, difference: false, onDrill: null }));
+      const bars = nodes(multiChainTree).filter(n => n.props && String(n.props.className || '').includes('rd-chain-bar'));
+      assert.equal(bars.length, 2, 'A7: 多段工序渲染 2 条时间轴条');
+      for (const bar of bars) {
+        const leftPct = parseFloat(bar.props.style.left);
+        assert(leftPct >= 0 && leftPct <= 100, 'A7: 历史实绩段与计划尾段均落在 0%..100% 画幅内，禁止负 left 越界：' + bar.props.style.left);
+      }
+      const tlImg = nodes(multiChainTree).find(n => n.props && n.props.className === 'rd-chain-timeline');
+      assert(tlImg.props['aria-label'].includes('08:00:00') && tlImg.props['aria-label'].includes('15:00:00'), 'A7: 读屏 aria-label 覆盖全部实绩与计划段起止');
+    }
+
+    // 对照下拉归因：B 对正式版显示“方案差”（绝不硬编码“现场偏差”）；A 对正式版显示“现场偏差”；无正式版时不贴“现场偏差”。
+    const renderDropdownOptions = overviewData => {
+      const ws = comparisonWorkspace({ decisionSummary: () => ({ ...clone(summaryPayload), data: overviewData }) });
+      const tree = expand(ws({ ...workspaceDefaults, initialContext: { run_ref: runRef }, runHistoryReturn }));
+      const sel = nodes(tree).find(node => node.type === 'select' && node.props['aria-label'] === '候选比较基准');
+      return nodes(sel).filter(node => node.type === 'option').map(node => ({ value: node.props.value, text: text(node).trim() }));
+    };
+    const bcOptions = renderDropdownOptions(bcData);
+    const bcOfficial = bcOptions.find(opt => opt.value === 'admission_official');
+    assert(bcOfficial.text.includes('方案差') && !bcOfficial.text.includes('现场偏差'), 'Batch 5: 选中 B 时对照正式版标为方案差，不显示现场偏差');
+    const aSelectedData = clone(abcData);
+    aSelectedData.scope.selected_candidate_ref = first;
+    aSelectedData.scope.comparison_mode = 'admission_official';
+    aSelectedData.baseline = clone(officialBaseline);
+    aSelectedData.reference_attributions = { admission_official: 'site_deviation', [first]: null, [recommended]: 'plan_difference', [third]: 'plan_difference' };
+    const aOptions = renderDropdownOptions(aSelectedData);
+    assert(aOptions.find(opt => opt.value === 'admission_official').text.includes('现场偏差'), 'Batch 5: 选中 A 时对照正式版标为现场偏差');
+    assert(aOptions.find(opt => opt.value === recommended).text.includes('方案差'), 'Batch 5: A 与 B 互比标为方案差');
+    const noOfficialData = clone(bcData);
+    noOfficialData.scope.reference_state = 'unavailable';
+    noOfficialData.reference_attributions = { admission_official: null, [recommended]: null, [third]: 'plan_difference' };
+    const noOfficialOpt = renderDropdownOptions(noOfficialData).find(opt => opt.value === 'admission_official');
+    assert(!noOfficialOpt.text.includes('现场偏差') && !noOfficialOpt.text.includes('方案差'), 'Batch 5: 无可比正式计划时不贴归因标签');
+
+    // Fresh entry without comparison_mode omits comparison_mode so backend resolves B−A / B−official.
+    const autoCalls = [];
+    const autoState = hooks();
+    const autoReads = {
+      ...API,
+      decisionSummary: (run, q) => { autoCalls.push(clone(q)); return clone(summaryPayload); },
+    };
+    const autoCtx = createSandbox({
+      react: autoState.React,
+      stubs: { 'RunDecisionAPI.js': autoReads, 'RunDecisionDetails.jsx': { Pane: 'detail-pane' } },
+    });
+    const autoComp = runFiles(autoCtx, ['RunDecisionComparison.jsx'])('RunDecisionComparison.jsx');
+    autoState.render(() => autoComp.Workspace({ ...workspaceDefaults, initialContext: { run_ref: runRef }, runHistoryReturn, onNavigate: () => {}, renderAdoption: () => null }));
+    autoState.flush();
+    assert.equal(autoCalls.length, 1);
+    assert.equal(autoCalls[0].comparison_mode, undefined, 'Batch 5: 首次进入不传 comparison_mode，由后端决定默认 B−A 或 B−正式计划');
+    autoState.unmount();
+
+    // detailScope & Four-Color Impact Bill + Pin/Pin-and-Replan in RunDecisionDetails (loading/error/deleted/in_plan/not_in_plan/pinned).
+    const tierQuery = API.detailScope(runRef, { ...query, color_tier: 'red' }, 'batches');
+    assert.equal(tierQuery.color_tier, 'red', 'Batch 5: detailScope 接纳 color_tier');
+    assert.throws(() => API.detailScope(runRef, { ...query, color_tier: 'purple' }, 'batches'), /影响档位/);
+    const pinCalls = [], replanCalls = [];
+    const impactData = detailsFixture('batches', tierQuery).data;
+    impactData.items[0] = {
+      ...impactData.items[0],
+      priority: 'urgent',
+      color_tier: 'red', slack_hours: -3.5, machine_change_count: 2,
+      is_pinned: true, still_overdue: true, due_date_changed: true,
+      attribution_kind: 'plan_difference', reason_code: 'original_infeasible', membership_state: 'both',
+    };
+    const b5DetailCtx = createSandbox();
+    const b5DetailsMod = runFiles(b5DetailCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
+
+    const renderBatchList = (liveBatchState, extra = {}) => expand(h(b5DetailsMod.BatchList, {
+      data: impactData, difference: true, selectedRef: impactData.items[0].batch_ref,
+      onSelect: () => {}, onPinBatch: () => {}, onPinAndReplan: () => {}, pinBusy: false, liveBatchState, ...extra,
+    }));
+    const pinButtonOf = tree => nodes(tree).find(node => node.props && node.props['data-decision-pin'] === impactData.items[0].batch_ref);
+
+    // Loading / error / deleted states must NOT fall back to frozen row.is_pinned=true.
+    const loadingPinBtn = pinButtonOf(renderBatchList({ entries: new Map(), errors: new Set() }));
+    assert.equal(loadingPinBtn.props.disabled, true, '实时状态加载中禁用钉死动作');
+    assert.equal(text(loadingPinBtn).trim(), '钉死', '加载中不回退到冻结的 row.is_pinned');
+
+    const errPinBtn = pinButtonOf(renderBatchList({ entries: new Map(), errors: new Set([impactData.items[0].batch_ref]) }));
+    assert.equal(errPinBtn.props.reason, '批次实时状态读取失败，请刷新后重试。');
+    assert.equal(text(errPinBtn).trim(), '钉死', '读取失败时不回退到冻结的 row.is_pinned');
+
+    const deletedPinBtn = pinButtonOf(renderBatchList({ entries: new Map([[impactData.items[0].batch_ref, 'deleted']]), errors: new Set() }));
+    assert.equal(deletedPinBtn.props.reason, '该批次已删除，不能钉死。');
+
+    const pinOk = { allowed: true, reason_code: null, reason: '' };
+    const pinOutOfPlan = { allowed: false, reason_code: 'not_in_plan', reason: '不在当前正式计划里，不能钉死。' };
+    const pinPaused = { allowed: false, reason_code: 'operation_paused', reason: '该批次有工序处于暂停让机状态，请先取消暂停或复工报工后再钉死。' };
+    const liveEntry = (pinned, pin_action) => ({ entries: new Map([[impactData.items[0].batch_ref, { ref: impactData.items[0].batch_ref, pinned, pin_action }]]), errors: new Set() });
+    const liveInPlan = liveEntry(false, pinOk);
+    const impactTree = renderBatchList(liveInPlan, { onPinBatch: (row, next) => pinCalls.push([row.batch_ref, next]), onPinAndReplan: row => replanCalls.push(row.batch_ref) });
+    const impactText = text(impactTree);
+    for (const expected of ['新增超期', '急件', '仍超期', '交期已改', '方案差', '原安排已不成立', '超期 3.5 小时', '换设备 2 道', '钉死该批并重新排产']) {
+      assert(impactText.includes(expected), 'Batch 5 影响账单应包含：' + expected);
+    }
+    const urgentRushBadge = nodes(impactTree).find(node => node.props && node.props['data-impact-rush']);
+    assert(urgentRushBadge && urgentRushBadge.props['data-impact-rush'] === 'urgent' && text(urgentRushBadge) === '急件', 'urgent 渲染急件徽章');
+    const criticalData = clone(impactData); criticalData.items[0].priority = 'critical';
+    const criticalTree = renderBatchList(liveInPlan, { data: criticalData });
+    const criticalBadge = nodes(criticalTree).find(node => node.props && node.props['data-impact-rush']);
+    assert(criticalBadge && criticalBadge.props['data-impact-rush'] === 'critical' && text(criticalBadge) === '特急', 'critical 渲染特急徽章');
+    assert(!text(criticalTree).includes('急件'), 'critical 不再被降级标为急件');
+    const normalData = clone(impactData); normalData.items[0].priority = 'normal';
+    const normalTree = renderBatchList(liveInPlan, { data: normalData });
+    assert(!nodes(normalTree).some(node => node.props && node.props['data-impact-rush']), 'normal 不渲染急件/特急徽章');
+    const pinBtn = pinButtonOf(impactTree);
+    const replanBtn = nodes(impactTree).find(node => node.props && node.props['data-decision-pin-replan'] === impactData.items[0].batch_ref);
+    assert.equal(pinBtn.props.reason, '', 'membership_state=both 且实时在用计划内允许钉死');
+    assert.equal(replanBtn.props.reason, '', 'membership_state=both 且实时在用计划内允许钉死并重排');
+    pinBtn.props.onClick(); replanBtn.props.onClick();
+    assert.deepEqual(pinCalls, [[impactData.items[0].batch_ref, true]]);
+    assert.deepEqual(replanCalls, [impactData.items[0].batch_ref]);
+
+    // slack_hours=0 -> 刚好到期; slack_hours=null -> 未记录; 2 位小数与近零口径统一。
+    const zeroSlackData = clone(impactData); zeroSlackData.items[0].slack_hours = 0;
+    assert(text(renderBatchList(liveInPlan, { data: zeroSlackData })).includes('刚好到期'), 'slack_hours=0 显示刚好到期');
+    const nullSlackData = clone(impactData); nullSlackData.items[0].slack_hours = null;
+    assert(text(renderBatchList(liveInPlan, { data: nullSlackData })).includes('未记录'), 'slack_hours=null 显示未记录');
+    const fracSlackData = clone(impactData); fracSlackData.items[0].slack_hours = 466.733;
+    const fracSlackText = text(renderBatchList(liveInPlan, { data: fracSlackData }));
+    assert(fracSlackText.includes('余量 466.73 小时') && !fracSlackText.includes('466.733'), '交期裕量统一为最多 2 位小数');
+    const tinySlackData = clone(impactData); tinySlackData.items[0].slack_hours = -0.004;
+    assert(text(renderBatchList(liveInPlan, { data: tinySlackData })).includes('超期不到 0.01 小时'), '极小非零超期走 WorkbenchFormat 近零口径');
+    // 交付/拖期小时口径统一 2 位小数（汇总总拖期、已知小计、共同排齐拖期差、批次主表拖期与完工变化、单批详情拖期与变化），同时保持 RDD.delta 工序级 3 位小数导出不变。
+    const precisionData = clone(impactData);
+    precisionData.items[0].slack_hours = -12.346;
+    precisionData.items[0].after.delay_hours = 12.346;
+    precisionData.items[0].finish_delta_hours = 1.236;
+    precisionData.items[0].delay_delta_hours = -0.004;
+    const precListText = text(renderBatchList(liveInPlan, { data: precisionData }));
+    assert(precListText.includes('超期 12.35 小时') && precListText.includes('· 12.35 小时') && !precListText.includes('12.346'), '主表交期裕量与拖期小时同为 2 位小数');
+    assert(precListText.includes('推迟 1.24 小时') && !precListText.includes('1.236'), '主表批次末端变化统一为 2 位小数');
+    const summarySample = {
+      baseline: { state: 'available', kind: 'admission_official' },
+      summary: {
+        before: { state: 'complete', batch_count: 1, complete_batch_count: 1, closed_out_batch_count: 0, completed_actual_batch_count: 0, deferred_batch_count: 0, overdue_count: 1, total_tardiness_hours: 12.346, known_due_count: 1, unknown_due_count: 0, due_eligible_count: 1, excluded_due_count: 0, invalid_due_count: 0 },
+        after: { state: 'partial', batch_count: 2, complete_batch_count: 1, closed_out_batch_count: 0, completed_actual_batch_count: 0, deferred_batch_count: 0, overdue_count: null, known_overdue_count: 1, total_tardiness_hours: null, known_tardiness_hours: 3.456, known_due_count: 1, unknown_due_count: 1, due_eligible_count: 2, excluded_due_count: 0, invalid_due_count: 0 },
+        common_completed_batch_count: 1,
+        common_delivery: { state: 'complete', before: { state: 'complete', total_tardiness_hours: 12.346, overdue_count: 1, batch_count: 1, complete_batch_count: 1, closed_out_batch_count: 0, completed_actual_batch_count: 0, deferred_batch_count: 0, known_due_count: 1, unknown_due_count: 0, due_eligible_count: 1, excluded_due_count: 0, invalid_due_count: 0 },
+          after: { state: 'complete', total_tardiness_hours: 3.456, overdue_count: 1, batch_count: 1, complete_batch_count: 1, closed_out_batch_count: 0, completed_actual_batch_count: 0, deferred_batch_count: 0, known_due_count: 1, unknown_due_count: 0, due_eligible_count: 1, excluded_due_count: 0, invalid_due_count: 0 },
+          delay_delta_hours: -8.891, overdue_delta_count: 0, reason: null },
+      },
+    };
+    const precSummaryText = text(expand(h(b5DetailsMod.Summary, { data: summarySample }))).replace(/\s+/g, ' ');
+    assert(precSummaryText.includes('总拖期 12.35 小时') && precSummaryText.includes('已知小计 3.46 小时') && precSummaryText.includes('减少 8.89 小时'), precSummaryText);
+    assert(!precSummaryText.includes('12.346') && !precSummaryText.includes('3.456') && !precSummaryText.includes('8.891'), '汇总区拖期全部收口到 2 位小数');
+    assert.equal(b5DetailsMod.delta(0.0001), '推迟不到 0.001 小时', '导出给工序级使用的 RDD.delta 保持 3 位小数契约');
+
+    // RunHistoryControls 文案与 TrialResults 不折行样式契约。
+    const histCtx = createSandbox({ stubs: { 'RunHistoryAPI.js': {}, 'ResourceControls.jsx': { default: { Button: 'button' }, Pager: 'pager' } } });
+    const HistControls = runFiles(histCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchReferences.jsx', 'RunHistoryControls.jsx'])('RunHistoryControls.jsx');
+    const mkRun = (state, count) => ({
+      run_ref: '9'.repeat(48), state, accepted_at: '2026-10-01T08:00:00', started_at: '2026-10-01T08:00:01', finished_at: '2026-10-01T08:00:05',
+      candidate_count: 3, task_count: 10, counts_final: true, error: null,
+      scope_summary: { start_date: '2026-10-01', end_date: '2026-10-07', batch_count: count, ready_check: true, material_strategy: 'stage',
+        missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals', hold_window: null,
+        run_options: { primary_objective: 'min_overdue', target_objectives: ['min_overdue'], time_budget_seconds: 15, algo_mode: 'improve', graph_analysis_mode: 'off' } },
+    });
+    const histText = text(expand(h(HistControls.Table, { runs: [mkRun('complete', 5), mkRun('partial', 3)], busy: false, onOpen: () => {} }))).replace(/\s+/g, ' ');
+    assert(histText.includes('候选已通过发布复核，采用前还需核对现场') && !histText.includes('计算结束，约束未核验'), 'complete 副文案对齐真实发布复核事实');
+    assert(histText.includes('已保存部分结果，能否采用请看候选的采用前核对'), 'partial 副文案对齐采用前核对口径');
+    assert(histText.includes('排产范围 5 批') && !histText.includes('选批 5 批'), '排产记录范围写排产范围 N 批');
+    const trialCss = fs.readFileSync(path.join(app, 'styles/32-process-trial.css'), 'utf8');
+    const sharedCss = fs.readFileSync(path.join(app, 'styles/22-shared-controls.css'), 'utf8');
+    assert(trialCss.includes('.tt-nowrap{white-space:nowrap}') && /\.wb-tier-badge[^}]*white-space:\s*nowrap/.test(sharedCss), '22-shared-controls.css 为共享影响徽章提供 white-space:nowrap，32-process-trial.css 保留 .tt-nowrap');
+
+    const outPinBtn = pinButtonOf(renderBatchList(liveEntry(false, pinOutOfPlan)));
+    assert.equal(outPinBtn.props.reason, pinOutOfPlan.reason, '实时已不在当前正式计划里时复用同一套钉死禁用原因');
+
+    const pausedTree = renderBatchList(liveEntry(false, pinPaused));
+    assert.equal(pinButtonOf(pausedTree).props.reason, pinPaused.reason, 'A12: 正式批次有开放暂停时禁用钉死并显示后端原因');
+    assert.equal(nodes(pausedTree).find(node => node.props && node.props['data-decision-pin-replan'] === impactData.items[0].batch_ref).props.reason, pinPaused.reason, 'A12: 开放暂停时钉死并重排同步受控');
+
+    const pinnedTree = renderBatchList(liveEntry(true, pinOk), { onPinBatch: (row, next) => pinCalls.push([row.batch_ref, next]) });
+    const unpinBtn = pinButtonOf(pinnedTree);
+    assert.equal(text(unpinBtn).trim(), '解除钉死', '实时已钉死时切换为解除钉死');
+    assert.equal(unpinBtn.props.reason, '', '已钉死批次仍可解钉');
+    assert.equal(nodes(pinnedTree).find(node => node.props && node.props['data-decision-pin-replan'] === impactData.items[0].batch_ref), undefined, '实时已钉死时不再显示钉死并重排');
+    unpinBtn.props.onClick();
+    assert.deepEqual(pinCalls.at(-1), [impactData.items[0].batch_ref, false]);
+
+    // Decision workspace pinAndReplan + RunAdoptionAction bidirectional lock:
+    // - pinLocked disables recommendation candidate switch / support drill, preserves real candidateRef in renderAdoption while passing externalLocked=true, and blocks adopt-preview & adopt (0 requests);
+    // - reverse symmetry: adoption unconfirmed/busy notifies RunDecisionComparison to lock pinBatch/pinAndReplan (0 pin requests) while adoption's own replay stays operable.
+    let seq = 0, failFirst = true, returnNullSummary = false;
+    const pinRequests = [], navEvents = [], guardStates = [], summaryReads = [];
+    const pinState = hooks();
+    let capturedPaneProps = null, capturedAdoptionArgs = null;
+    const pinCrypto = { getRandomValues: bytes => { seq += 1; for (let i = 0; i < bytes.length; i += 1) bytes[i] = (seq * 19 + i) & 0xff; return bytes; } };
+    const pinCtx = createSandbox({
+      react: pinState.React,
+      win: { crypto: pinCrypto },
+      globals: { crypto: pinCrypto },
+      stubs: {
+        'WorkbenchGuards.js': { useDirtyGuard: opts => { guardStates.push(Boolean(opts && opts.dirty)); return 'decision-pin-guard'; } },
+        'RunDecisionAPI.js': { ...API, decisionSummary: (_r, q) => { summaryReads.push(clone(q)); return returnNullSummary ? null : clone(summaryPayload); } },
+        'BatchAPI.js': {
+          default: {
+            list: async () => ({ data: { entities: [] } }),
+            pin: async (refVal, pinned, requestKey) => {
+              pinRequests.push({ refVal, pinned, requestKey });
+              if (failFirst) {
+                failFirst = false;
+                const err = new Error('服务暂不可用');
+                err.confirmedUncommitted = false;
+                throw err;
+              }
+              return { ok: true, committed: true };
+            },
+          },
+        },
+        'RunDecisionDetails.jsx': { Pane: p => { capturedPaneProps = p; return h('detail-pane', p); } },
+      },
+    });
+    const pinComp = runFiles(pinCtx, ['RunDecisionRecommendation.jsx', 'RunDecisionComparison.jsx'])('RunDecisionComparison.jsx');
+    const renderPinWs = () => {
+      const t = pinState.render(() => expand(pinComp.Workspace({
+        ...workspaceDefaults, initialContext: { run_ref: runRef }, runHistoryReturn,
+        renderAdoption: (candidateRef, metadata) => { capturedAdoptionArgs = { candidateRef, metadata }; return h('adoption-slot', { candidateRef, ...metadata }); },
+        onNavigate: (view, ctxVal) => navEvents.push({ view, ctxVal }),
+      })));
+      pinState.flush();
+      return t;
+    };
+    let pinWsTree = renderPinWs();
+    assert.equal(guardStates.at(-1), false, 'Batch 5: 初始无未决钉死时离开守卫未激活');
+    await capturedPaneProps.onPinAndReplan({ batch_ref: batchRef, batch_id: 'B-PIN-1' });
+    pinWsTree = renderPinWs();
+    assert.equal(pinRequests.length, 1);
+    assert.equal(navEvents.length, 0, 'Batch 5: 结果未知时不提前跳转重排');
+    assert.equal(guardStates.at(-1), true, 'Batch 5: 存在未决钉死意图时激活离开守卫');
+    assert.equal(capturedPaneProps.pinBusy, true, 'Batch 5: 存在未决钉死意图时锁住行内钉死按钮');
+    assert.equal(nodes(pinWsTree).find(node => node.type === 'button' && text(node).trim() === '返回排产记录').props.disabled, true, 'Batch 5: 未决钉死期间禁用顶栏返回按钮');
+    assert.equal(nodes(pinWsTree).find(node => node.props && node.props.id === 'rd-refresh').props.disabled, true, 'Batch 5: 未决钉死期间禁用刷新按钮');
+    assert(nodes(pinWsTree).filter(node => node.props && node.props.className === 'rd-candidate-choice').every(node => node.props.disabled === true), 'Batch 5: 未决钉死期间禁用候选卡片切换');
+    assert.equal(nodes(pinWsTree).find(node => node.type === 'select' && node.props['aria-label'] === '候选比较基准').props.disabled, true, 'Batch 5: 未决钉死期间禁用对照下拉');
+    assert.equal(nodes(pinWsTree).find(node => node.props && node.props['data-resource-range-entry']).props.disabled, true, 'Batch 5: 未决钉死期间禁用时间窗按钮');
+    assert.equal(nodes(pinWsTree).find(node => node.type === 'button' && text(node).trim() === '看甘特').props.disabled, true, 'Batch 5: 未决钉死期间禁用看甘特按钮');
+    // A12: 推荐切卡与依据钻取按钮禁用，且 choose 入口同步拦截发 0 次读取。
+    const recSwitchBtn = nodes(pinWsTree).find(node => node.type === 'button' && String(node.props['aria-label'] || '').startsWith('查看推荐方案：'));
+    assert(recSwitchBtn && recSwitchBtn.props.disabled === true, 'Batch 5 R2 A12: pinLocked 期间禁用推荐切换候选按钮');
+    const summaryCountBeforeRecClick = summaryReads.length;
+    recSwitchBtn.props.onClick();
+    pinWsTree = renderPinWs();
+    assert.equal(summaryReads.length, summaryCountBeforeRecClick + 1, 'Batch 5 R2 A12: pinLocked 期间点击推荐切卡不改变 selected_candidate_ref');
+    assert.equal(summaryReads.at(-1).selected_candidate_ref, undefined, 'Batch 5 R2 A12: choose 同步拦截，未写入新候选');
+    const recSupports = nodes(nodes(pinWsTree).find(n => n.props && n.props['aria-label'] === '推荐方案与推荐理由')).filter(n => n.type === 'button' && !String(n.props['aria-label'] || '').startsWith('查看推荐方案：'));
+    assert(recSupports.length > 0 && recSupports.every(n => n.props.disabled === true), 'Batch 5 R2 A12: pinLocked 期间禁用推荐依据钻取按钮');
+    // A12: renderAdoption 保留真实 selected.candidate_ref 并透传 externalLocked=true。
+    assert.equal(capturedAdoptionArgs.candidateRef, third, 'Batch 5 R2 A12: pinLocked 期间 renderAdoption 保留真实 selected.candidate_ref，不置 null');
+    assert.equal(capturedAdoptionArgs.metadata.externalLocked, true, 'Batch 5 R2 A12: pinLocked 期间向 renderAdoption 透传 externalLocked=true');
+
+    const replayBtn = nodes(pinWsTree).find(node => node.props && node.props['data-decision-pin-replay']);
+    const abandonBtn = nodes(pinWsTree).find(node => node.props && node.props['data-decision-pin-abandon']);
+    assert(replayBtn && !replayBtn.props.disabled, 'Batch 5: 决策页结果未知时展示可点击未决重放入口');
+    assert(abandonBtn && !abandonBtn.props.disabled, 'Batch 5: 决策页结果未知时展示可点击放弃重试入口');
+    // Even if overview data becomes unavailable, pinError and pending banner remain visible and operable.
+    returnNullSummary = true;
+    const noDataTree = renderPinWs();
+    assert(nodes(noDataTree).some(node => node.type === 'error-box' && node.props.error), 'Batch 5: 无概览数据时仍保留 pinError 提示');
+    assert(nodes(noDataTree).some(node => node.props && node.props['data-decision-pin-pending']), 'Batch 5: 无概览数据时仍保留未决重试/放弃横幅');
+    returnNullSummary = false;
+    pinWsTree = renderPinWs();
+    await nodes(pinWsTree).find(node => node.props && node.props['data-decision-pin-replay']).props.onClick();
+    pinWsTree = renderPinWs();
+    assert.equal(pinRequests.length, 2);
+    assert.equal(pinRequests[1].requestKey, pinRequests[0].requestKey, 'Batch 5: 决策页重放必须复用冻结的原 request_key');
+    assert.deepEqual(JSON.parse(JSON.stringify(navEvents)), [{ view: 'run', ctxVal: {} }], 'Batch 5: 确认成功回执后再跳转去重排');
+    assert.equal(guardStates.at(-1), false, 'Batch 5: 确认成功后释放离开守卫');
+    assert(!nodes(pinWsTree).some(node => node.props && node.props['data-decision-pin-pending']), 'Batch 5: 确认成功后关闭未决提示条');
+
+    // A12 反向对称：采用中/采用未决通过 onLockChange(true) 锁住 pinBatch/pinAndReplan（发 0 次钉死请求）。
+    capturedAdoptionArgs.metadata.onLockChange(true);
+    pinWsTree = renderPinWs();
+    assert.equal(capturedPaneProps.pinBusy, true, 'Batch 5 R2 A12: adoptionLocked=true 时锁住行内钉死按钮');
+    assert.equal(capturedAdoptionArgs.metadata.externalLocked, false, 'Batch 5 R2 A12: adoptionLocked 不反向锁死采用自身 externalLocked');
+    const pinCountDuringAdopt = pinRequests.length;
+    await capturedPaneProps.onPinBatch({ batch_ref: batchRef, batch_id: 'B-PIN-1' }, true);
+    await capturedPaneProps.onPinAndReplan({ batch_ref: batchRef, batch_id: 'B-PIN-1' });
+    assert.equal(pinRequests.length, pinCountDuringAdopt, 'Batch 5 R2 A12: adoptionLocked=true 时发起 pinBatch/pinAndReplan 发出 0 次请求');
+    capturedAdoptionArgs.metadata.onLockChange(false);
+    pinWsTree = renderPinWs();
+    assert.equal(capturedPaneProps.pinBusy, false, 'Batch 5 R2 A12: adoptionLocked 释放后恢复行内钉死按钮');
+    pinState.unmount();
+
+    // A12 真实 RunAdoptionAction 契约：externalLocked=true 时禁用入口与已打开弹窗内的重新预检/确认提交，发 0 次 adopt-preview / adopt，且不丢失已打开弹窗上下文；自身未决时通过 onLockChange 通知宿主。
+    const adoptLockEvents = [], adoptPreviewCalls = [], adoptSubmitCalls = [];
+    const adoptState = hooks();
+    let adopt503Once = true;
+    const adoptCtx = createSandbox({
+      react: adoptState.React,
+      win: { crypto: pinCrypto, localStorage: memoryStorage() },
+      globals: { crypto: pinCrypto, localStorage: memoryStorage() },
+      stubs: {
+        'WorkbenchGuards.js': { useDirtyGuard: () => 'adopt-g', confirmLeave: async () => true },
+        'RunAdoptionControls.jsx': {
+          Button: 'button',
+          Dialog: 'adopt-dialog',
+        },
+        'RunAdoptionAPI.js': {
+          preview: async refVal => {
+            adoptPreviewCalls.push(refVal);
+            return { candidate_ref: refVal, run_ref: runRef, baseline: { plan_ref: planRef, version: 7 }, task_count: 3, validation: { can_adopt: true, issues: [] }, write_context: { write_token: 'w'.repeat(32) } };
+          },
+          input: d => ({ reason: d.reason || '', declared_operator: d.declared_operator || '王班长' }),
+          adopt: async (_p, _t, _v, key) => {
+            adoptSubmitCalls.push(key);
+            if (adopt503Once) {
+              adopt503Once = false;
+              const err = new Error('服务暂不可用');
+              err.confirmedUncommitted = false;
+              throw err;
+            }
+            return { receipt_ref: 'r'.repeat(32), data: { official_plan: { plan_ref: planRef, version: 8 }, row_count: 3 } };
+          },
+          invalidatesAdoptionPreview: () => false,
+        },
+      },
+    });
+    const adoptActionMod = runFiles(adoptCtx, ['shared/contract/kit.js', 'WorkbenchHandlerMemory.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'RunAdoptionAction.jsx'])('RunAdoptionAction.jsx');
+    let adoptExternalLocked = false;
+    const renderAdopt = () => {
+      const t = adoptState.render(() => expand(h(adoptActionMod.RunAdoptionAction, {
+        candidateRef: third, candidateDisplay: { candidate_ref: third, label: '切换更少方案' }, candidateCatalog: candidates,
+        externalLocked: adoptExternalLocked, onLockChange: v => adoptLockEvents.push(v), onAdopted() {}, onNavigate() {},
+      })));
+      adoptState.flush();
+      return t;
+    };
+    let adoptTree = renderAdopt();
+    // 1. Open dialog via preview (1 preview call).
+    await nodes(adoptTree).find(n => n.type === 'button').props.onClick();
+    adoptTree = renderAdopt();
+    assert.equal(adoptPreviewCalls.length, 1);
+    assert(nodes(adoptTree).some(n => n.type === 'adopt-dialog'), '采用弹窗已打开');
+    // 2. Flip externalLocked=true (pinLocked): dialog stays mounted with preview intact, trigger disabled, onPreview/onConfirm fire 0 requests!
+    adoptExternalLocked = true;
+    adoptTree = renderAdopt();
+    assert.equal(nodes(adoptTree).find(n => n.type === 'button').props.disabled, true, 'externalLocked=true 禁用采用入口按钮');
+    const lockedDialog = nodes(adoptTree).find(n => n.type === 'adopt-dialog');
+    assert(lockedDialog && lockedDialog.props.preview && lockedDialog.props.externalLocked === true, 'externalLocked=true 保留已打开弹窗预检上下文并透传锁态');
+    await lockedDialog.props.onPreview();
+    await lockedDialog.props.onConfirm();
+    assert.equal(adoptPreviewCalls.length, 1, 'externalLocked=true 时重新预检发出 0 次 adopt-preview 请求');
+    assert.equal(adoptSubmitCalls.length, 0, 'externalLocked=true 时确认正式采用发出 0 次 adopt 请求');
+    // 3. Release externalLocked, submit -> 503 unconfirmed -> onLockChange(true), then replay succeeds -> onLockChange(false).
+    adoptExternalLocked = false;
+    adoptTree = renderAdopt();
+    await nodes(adoptTree).find(n => n.type === 'adopt-dialog').props.onConfirm();
+    adoptTree = renderAdopt();
+    assert.equal(adoptSubmitCalls.length, 1);
+    assert.equal(adoptLockEvents.at(-1), true, '采用结果未知进入未决重放态时通过 onLockChange(true) 锁住宿主钉死动作');
+    await nodes(adoptTree).find(n => n.type === 'adopt-dialog').props.onReplay();
+    adoptTree = renderAdopt();
+    assert.equal(adoptSubmitCalls.length, 2);
+    assert.equal(adoptSubmitCalls[1], adoptSubmitCalls[0], '采用重放复用冻结原键');
+    assert.equal(adoptLockEvents.at(-1), false, '采用确认后通过 onLockChange(false) 释放宿主锁');
+    adoptState.unmount();
+
+    // #12 真实父子组件契约（RunDecisionComparison + RunAdoptionAction + RunDecisionDetails）：
+    // 新批次采用前（含页外选中批次头）提示不在正式版不能钉死；预览/503 未决不触发重读；
+    // 同键重放确收进入 onAdopted() 后无需手工整页刷新即触发 1 次实时批次状态重读，读取中禁用，读通后列表与页外详情头同步恢复可钉死资格，且采用回执与候选选择不丢失。
+    {
+      const offPageRef = '9'.repeat(48);
+      const { net, answer, open } = comparisonHarness();
+      let adopted = false, livePaused = false, failFirstAdopt = true, failLiveRead = false;
+      net.decorateDetails = (section, value) => {
+        if (section !== 'batches') return;
+        value.data.selected_batch = { ...clone(value.data.items[0]), batch_ref: offPageRef, batch_id: 'B-OFF' };
+      };
+      net.liveBatches = () => failLiveRead
+        ? json(failure('service_unavailable', '实时批次状态读取失败', { retryable: true }), 503)
+        : envelope({
+            items: [batchRef, offPageRef].map(r => ({
+              ref: r, pinned: false,
+              pin_action: !adopted ? pinOutOfPlan : livePaused ? pinPaused : pinOk,
+            })),
+          });
+      net.adopt = () => {
+        if (failFirstAdopt) { failFirstAdopt = false; return json(failure('service_unavailable', '服务暂不可用', { retryable: true }), 503); }
+        adopted = true;
+        return { ...envelope({ official_plan: { plan_ref: planRef, version: 8 }, row_count: 3 }), committed: true, result: 'committed', receipt_ref: 'e'.repeat(32) };
+      };
+      const page = open({ ...actionContext, selected_batch_ref: offPageRef });
+      const { mounted, all, adoptionButton, dialog, click } = page;
+      const pinButtons = refVal => all().filter(n => n.props && n.props['data-decision-pin'] === refVal);
+      const replanButtons = refVal => all().filter(n => n.props && n.props['data-decision-pin-replan'] === refVal);
+      await mounted.settle(); answer(0); await mounted.settle();
+      assert.equal(net.liveBatchQueries.length, 1, '#12: 初始仅发起 1 次实时批次状态读取覆盖列表与页外选中批次');
+      assert.deepEqual(net.liveBatchQueries[0].batch_refs, [batchRef, offPageRef].sort());
+      for (const r of [batchRef, offPageRef]) {
+        const btn = pinButtons(r)[0];
+        assert(btn && btn.props['data-wb-disabled-reason'] === '不在当前正式计划里，不能钉死。' && btn.props['aria-disabled'] === true, '#12: 采用前列表行与页外选中详情头均提示不在正式版不能钉死');
+      }
+      // 预览与 503 未决不触发实时批次重读。
+      click(adoptionButton()); await mounted.settle();
+      assert.equal(net.liveBatchQueries.length, 1, '#12: 采用预检不触发额外实时批次重读');
+      dialog().props.onChange({ reason: '确认采用', declared_operator: '王班长' }); await mounted.settle();
+      await dialog().props.onConfirm(); await mounted.settle();
+      assert.equal(dialog().props.unconfirmed, true, '#12: 503 保持未决重放上下文');
+      assert.equal(net.liveBatchQueries.length, 1, '#12: 采用 503 未决时不触发 onAdopted 重读');
+      // 同键重放确收后触发 1 次实时批次重读；读取中禁用，读通后同步恢复可钉死资格，且保留采用回执与当前候选。
+      net.hold.add('liveBatches');
+      await dialog().props.onReplay(); await mounted.settle();
+      assert.equal(net.liveBatchQueries.length, 2, '#12: 采用确收后自动触发 1 次实时批次状态重读（无需整页刷新）');
+      assert.equal(net.summaries.length, 1, '#12: 联动刷新只重读实时批次资格，不整页重载概览');
+      assert(dialog().props.result && dialog().props.result.data.official_plan.version === 8, '#12: 保留采用回执');
+      for (const r of [batchRef, offPageRef]) {
+        const btn = pinButtons(r)[0];
+        assert(btn && btn.props.disabled === true && btn.props['data-wb-disabled-reason'] === '正在读取批次实时状态…', '#12: 实时批次重读中禁用列表行与页外详情头钉死按钮');
+      }
+      net.held.splice(0).forEach(fn => fn()); net.hold.delete('liveBatches'); await mounted.settle();
+      for (const r of [batchRef, offPageRef]) {
+        const btn = pinButtons(r)[0];
+        assert(btn && !btn.props.disabled && !btn.props['aria-disabled'] && btn.props['data-wb-disabled-reason'] === undefined, '#12: 采用确收读通后列表行与页外选中详情头同步恢复可钉死资格');
+      }
+      assert(dialog().props.result && page.text(all().find(n => n.props && n.props.className === 'rd-selected-name')).includes('切换更少方案'), '#12: 资格恢复后采用回执与候选选择保持不丢失');
+      // A12: 正式批次存在开放暂停时，列表行与页外选中详情头的钉死与钉死并重排均同步禁用并展示后端原因；取消暂停/复工后恢复可钉。
+      livePaused = true;
+      click(all().find(n => n.props && n.props['aria-label'] === '刷新影响明细')); await mounted.settle();
+      for (const r of [batchRef, offPageRef]) {
+        for (const btn of [pinButtons(r)[0], replanButtons(r)[0]]) {
+          assert(btn && btn.props['data-wb-disabled-reason'] === pinPaused.reason && btn.props['aria-disabled'] === true, 'A12: 开放暂停时列表行与页外选中头同步禁用钉死及钉死并重排');
+        }
+      }
+      livePaused = false;
+      click(all().find(n => n.props && n.props['aria-label'] === '刷新影响明细')); await mounted.settle();
+      for (const r of [batchRef, offPageRef]) {
+        for (const btn of [pinButtons(r)[0], replanButtons(r)[0]]) {
+          assert(btn && !btn.props.disabled && !btn.props['aria-disabled'] && btn.props['data-wb-disabled-reason'] === undefined, 'A12: 取消暂停或复工后列表行与页外选中头恢复可钉死及钉死并重排');
+        }
+      }
+      // 实时批次读取失败时显示原因。
+      failLiveRead = true;
+      click(all().find(n => n.props && n.props['aria-label'] === '刷新影响明细')); await mounted.settle();
+      for (const r of [batchRef, offPageRef]) {
+        assert.equal(pinButtons(r)[0].props['data-wb-disabled-reason'], '批次实时状态读取失败，请刷新后重试。', '#12: 实时批次状态读取失败显示明确原因');
+      }
+      mounted.unmount();
+    }
+  }
+  // 首次排产无正式基准（no_admission_baseline）：仅 changed_operation_count 与 machine_change_count 显示“未知”，
+  // 不误伤其他使用 no_admission_baseline 的指标、部分覆盖小计（runtime_requirement_missing）或合法 0 值。
+  {
+    const absentReason = { code: 'no_admission_baseline', message: '排产时没有正式计划可供对比。' };
+    const unavailableDelta = { value: null, state: 'unavailable', direction: 'neutral', reference_value: null, selected_value: null, reference_state: 'unavailable', selected_state: 'unavailable', reason: absentReason };
+    for (const [key, label] of [['changed_operation_count', '调整工序'], ['machine_change_count', '换设备工序']]) {
+      const def = { key, label, group: 'stability', unit: '工序', precision: 0, source: 'candidate_comparison' };
+      const absentMetric = { value: null, state: 'unavailable', known_subtotal: null, known_count: 0, unknown_count: 3, total_count: 3, member_unit: 'operation', reason: absentReason };
+      assert.equal(MetricsMod.metricCoverage(absentMetric, def).pending, '未知', key + ' 首排无正式基准显示未知');
+      const absentMetricTree = expand(h(MetricsMod.Metric, { metric: absentMetric, definition: def, delta: unavailableDelta }));
+      assert.equal(text(nodes(absentMetricTree).find(n => n.type === 'strong')), '未知', key + ' Metric 首排显示未知');
+      assert.equal(text(nodes(absentMetricTree).find(n => n.props && n.props.className === 'rd-change rd-neutral')), '未知', key + ' Metric 资料说明差值显示未知');
+      assert(!text(absentMetricTree).includes('差值待确认'), key + ' Metric 不再出现差值待确认');
+      assert.equal(MetricsMod.deltaValueText(unavailableDelta, def), '未知', key + ' deltaValueText 首排返回未知');
+      assert.equal(MetricsMod.deltaDirectionText(unavailableDelta), '完整差值待确认', key + ' deltaDirectionText 保持不变');
+      assert.equal(text(nodes(expand(h(MetricsMod.CompactValue, { metric: absentMetric, definition: def }))).find(n => n.type === 'strong')), '未知', key + ' CompactValue 首排显示未知');
+      const zeroOpsAbsent = { ...absentMetric, unknown_count: 0, total_count: 0 };
+      assert.equal(MetricsMod.metricCoverage(zeroOpsAbsent, def).pending, '未知', key + ' 0 道工序且无正式基准仍显示未知');
+      const zeroMetric = { value: 0, state: 'complete', known_subtotal: 0, known_count: 3, unknown_count: 0, total_count: 3, member_unit: 'operation', reason: null };
+      assert.equal(text(nodes(expand(h(MetricsMod.Metric, { metric: zeroMetric, definition: def }))).find(n => n.type === 'strong')), '0 工序', key + ' 合法 0 值不受影响');
+      assert.equal(MetricsMod.deltaValueText({ value: 0, state: 'comparable', direction: 'equal', reference_value: 0, selected_value: 0, reference_state: 'complete', selected_state: 'complete', reason: null }, def), '持平', key + ' 合法 0 差值不受影响');
+      const diffItem = { metric_key: key, label, unit: '工序', precision: 0, source: 'candidate_comparison', ...unavailableDelta, text: label + '：' + absentReason.message, supporting_refs: [] };
+      const diffTree = expand(h(RecommendationMod.Differences, { items: [diffItem], onSupport() {} }));
+      const diffRow = nodes(diffTree).find(n => n.props && n.props['data-recommendation-difference'] === key);
+      const diffCells = nodes(diffRow).filter(n => n.type === 'td').map(cell => text(cell));
+      assert.equal(diffCells[0], '未知', key + ' 推荐差值基准列显示未知');
+      assert.equal(diffCells[1], '未知', key + ' 推荐差值推荐方案列显示未知');
+      assert.equal(diffCells[2], '未知', key + ' 推荐差值格仅显示一次未知');
+      assert(!text(diffRow).includes('资料待确认') && !text(diffRow).includes('差值待确认'), key + ' 推荐差值行不误标资料待确认或差值待确认');
+    }
+    // 非稳定性指标同样带 no_admission_baseline，不能被改写成“未知”。
+    const makespanDef = { key: 'makespan_hours', label: '安排总时长', group: 'time', unit: '小时', precision: 2, source: 'saved_algorithm' };
+    const makespanAbsent = { value: null, state: 'unavailable', known_subtotal: null, known_count: 0, unknown_count: 1, total_count: 1, member_unit: 'record', reason: absentReason };
+    assert.notEqual(MetricsMod.metricCoverage(makespanAbsent, makespanDef).pending, '未知', '非稳定性指标 no_admission_baseline 不被误改为未知');
+    assert.equal(MetricsMod.deltaValueText(unavailableDelta, makespanDef), '差值待确认', '非稳定性指标 deltaValueText 保持差值待确认');
+    const makespanDiff = { metric_key: 'makespan_hours', label: '安排总时长', unit: '小时', precision: 2, source: 'saved_algorithm', ...unavailableDelta, selected_value: 4, selected_state: 'complete', text: '安排总时长：' + absentReason.message, supporting_refs: [] };
+    const makespanRow = nodes(expand(h(RecommendationMod.Differences, { items: [makespanDiff], onSupport() {} }))).find(n => n.props && n.props['data-recommendation-difference'] === 'makespan_hours');
+    const makespanCells = nodes(makespanRow).filter(n => n.type === 'td').map(cell => text(cell));
+    assert.equal(makespanCells[0], '资料待确认', '非稳定性指标基准缺值保持资料待确认');
+    assert(makespanCells[2].includes('差值待确认'), '非稳定性指标推荐差值格保持差值待确认');
+    // 部分覆盖小计（runtime_requirement_missing）保持待确认与已知小计。
+    const prepDef = { key: 'scheduled_setup_hours', label: '新安排准备标准工时', group: 'preparation', unit: '小时', precision: 3, source: 'runtime_operation_effort' };
+    const prepPartial = { value: null, state: 'partial', known_subtotal: 4.5, known_count: 2, unknown_count: 1, total_count: 3, member_unit: 'operation', reason: { code: 'runtime_requirement_missing', message: '部分工序缺工时。' } };
+    const prepCov = MetricsMod.metricCoverage(prepPartial, prepDef);
+    assert.equal(prepCov.pending, '1 道工序待确认');
+    assert.equal(prepCov.known, '已知准备 4.5 小时');
+  }
+  // Wave 2 契约集合：读链解耦、翻页稳挂工序链、轻量钉死错态无死回调、跨范围差值与推荐口径保真、同名资源编码消歧、图表3位精度与死属性清理。
+  {
+    const pinOk = { allowed: true, reason_code: null, reason: '' };
+    const assertPinAvailable = (btn, msg) => assert(btn && btn.props.disabled === false && !btn.props['aria-disabled'] && btn.props['data-wb-disabled-reason'] === undefined, msg);
+    const replyLiveBatches = (pinned = false) => req => {
+      assert(Array.isArray(req.body && req.body.batch_refs));
+      return envelope({ items: req.body.batch_refs.map(r => ({ ref: r, pinned: typeof pinned === 'function' ? pinned() : pinned, pin_action: pinOk })) });
+    };
+    // 1. 读链解耦、真实 21 批两页增量钉死复用、列表报错不卡死锚点资格按钮与零调整无往返抖动
+    const batchRefs21 = Array.from({ length: 21 }, (_, idx) => (idx + 0x201).toString(16).padStart(48, '0'));
+    const b1 = batchRefs21[0], b2 = batchRefs21[1], b21 = batchRefs21[20];
+    const make21Rows = baseRow => batchRefs21.map((ref, idx) => ({ ...clone(baseRow), batch_ref: ref, batch_id: 'B-W2-' + String(idx + 1).padStart(2, '0') }));
+    const { net, answer, open } = comparisonHarness();
+    let failPage2Read = false, failAllBatchRead = false;
+    net.decorateDetails = (section, value, query) => {
+      if (section === 'batches') {
+        const pageNum = Number(query.page || 1);
+        if (failAllBatchRead || (pageNum === 2 && failPage2Read)) throw new Error('batch-read-boom');
+        const rows21 = make21Rows(value.data.items[0]);
+        value.data.items = pageNum === 2 ? rows21.slice(20) : rows21.slice(0, 20);
+        value.data.page = { number: pageNum, size: 20, total: 21, pages: 2, has_more: pageNum === 1 };
+        value.data.selected_batch = query.selected_batch_ref ? rows21.find(r => r.batch_ref === query.selected_batch_ref) || null : null;
+      }
+    };
+    net.liveBatches = replyLiveBatches();
+    const page = open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates' });
+    const { mounted, all, click } = page;
+    await mounted.settle(); answer(0); await mounted.settle();
+    const batchCalls = () => net.details.filter(call => call.section === 'batches');
+    const opCalls = () => net.details.filter(call => call.section === 'operations');
+    assert.equal(batchCalls().length, 1, 'Wave 2: 首开无锚仅发 1 次 /decision/batches，自动选首行不触发二次列表请求');
+    assert.equal(batchCalls()[0].query.selected_batch_ref, undefined, 'Wave 2: 首开无锚不带 selected_batch_ref');
+    assert.equal(opCalls().length, 1, 'Wave 2: 自动选首行后发起 1 次 /decision/operations');
+    assert.equal(net.liveBatchQueries.length, 1, 'Wave 2: 首开仅发 1 次轻量 /pin-actions');
+    assert.equal(net.liveBatchQueries[0].batch_refs.length, 20, 'Wave 2: 第 1 页 20 批一次查齐钉死资格');
+    // 点击当页第二行：0 次 /decision/batches、0 次 /pin-actions，仅切换右侧工序链读取
+    const b2Btn = all().find(n => n.type === 'button' && n.props && n.props['aria-label'] && n.props['aria-label'].includes('B-W2-02'));
+    click(b2Btn); await mounted.settle();
+    assert.equal(batchCalls().length, 1, 'Wave 2: 点击当页行发 0 次 /decision/batches');
+    assert.equal(net.liveBatchQueries.length, 1, 'Wave 2: 点击当页行发 0 次 /pin-actions');
+    assert.equal(opCalls().length, 2, 'Wave 2: 切换选中批只触发 1 次 /decision/operations');
+    assert.equal(opCalls().at(-1).query.batch_ref, b2);
+    // 翻到第 2 页：不传 selected_batch_ref，仅对尚未覆盖的 [b21] 增量查 1 次 /pin-actions，右侧 <BatchChain> 保持稳定挂载且 0 次重发 /decision/operations
+    const nextPageBtn = all().find(n => n.type === 'button' && n.props && (n.props['aria-label'] === '当前交期与未排下一页' || n.props['aria-label'] === '方案差异批次下一页'));
+    click(nextPageBtn); await mounted.settle();
+    assert.equal(batchCalls().length, 2, 'Wave 2: 翻页发 1 次 /decision/batches');
+    assert.equal(batchCalls().at(-1).query.page, 2);
+    assert.equal(batchCalls().at(-1).query.selected_batch_ref, undefined, 'Wave 2: 锚点已解析后翻页不再重复传 selected_batch_ref');
+    assert.equal(opCalls().length, 2, 'Wave 2: 批次列表翻页不重发 /decision/operations');
+    assert.equal(net.liveBatchQueries.length, 2, 'Wave 2: 翻第 2 页仅增量发 1 次 /pin-actions');
+    assert.deepEqual(clone(net.liveBatchQueries[1].batch_refs), [b21], 'Wave 2: 翻第 2 页仅查询尚未覆盖的缺失批次 [b21]');
+    assert(all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && page.text(n).includes('B-W2-02')), 'Wave 2: 翻页后右侧工序链保持 B-W2-02 稳定挂载');
+    // 翻页后点选第 2 页行 B-W2-21：可见集合缩为 [b21]，missingRefs 为空，0 次重复 /pin-actions POST！
+    const b21Btn = all().find(n => n.type === 'button' && n.props && n.props['aria-label'] && n.props['aria-label'].includes('B-W2-21'));
+    click(b21Btn); await mounted.settle();
+    assert.equal(net.liveBatchQueries.length, 2, 'R1-B1: 翻页后点选当页行 B-W2-21 发 0 次重复 /pin-actions POST');
+    assert.equal(opCalls().length, 3);
+    assert.equal(opCalls().at(-1).query.batch_ref, b21);
+    // 回到第 1 页再触发第 2 页列表报错：已解析锚点 B-W2-21 在当前代已覆盖，列表报错时不卡死锚点顶部钉死按钮；刷新升代后列表仍报错时仍单独点查锚点！
+    const prevPageBtn = all().find(n => n.type === 'button' && n.props && (n.props['aria-label'] === '当前交期与未排上一页' || n.props['aria-label'] === '方案差异批次上一页'));
+    click(prevPageBtn); await mounted.settle();
+    assert.equal(net.liveBatchQueries.length, 2, 'R1-B1: 回到已覆盖的第 1 页发 0 次重复 /pin-actions POST');
+    failPage2Read = true;
+    const nextPageBtn2 = all().find(n => n.type === 'button' && n.props && (n.props['aria-label'] === '当前交期与未排下一页' || n.props['aria-label'] === '方案差异批次下一页'));
+    click(nextPageBtn2); await mounted.settle();
+    const anchorSectionOnErr = all().find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+    assert(anchorSectionOnErr, 'R1-B1: 列表报错时已解析锚点仍稳定挂载');
+    const anchorPinOnErr = all().find(n => n.props && n.props['data-decision-pin'] === b21);
+    assertPinAvailable(anchorPinOnErr, 'R1-B1: 列表报错时已覆盖锚点的钉死按钮直接可用，不卡死在 loading 或误判删除');
+    // 在列表持续报错下触发明细刷新（升代）：仍单独点查锚点 [b21]，完成后按钮恢复可用
+    failAllBatchRead = true;
+    const refreshDetailBtn = all().find(n => n.type === 'button' && n.props && n.props['aria-label'] === '刷新影响明细');
+    click(refreshDetailBtn); await mounted.settle();
+    assert.equal(net.liveBatchQueries.length, 3, 'R1-B1: 列表报错且代升级时仍对锚点发起单独点查');
+    assert.deepEqual(clone(net.liveBatchQueries[2].batch_refs), [b21], 'R1-B1: 列表报错且代升级时仅点查锚点本身');
+    const anchorPinAfterReload = all().find(n => n.props && n.props['data-decision-pin'] === b21);
+    assertPinAvailable(anchorPinAfterReload, 'R1-B1: 单独点查锚点后钉死按钮恢复可用，绝不卡死或误判删除');
+    failAllBatchRead = false;
+    failPage2Read = false;
+    // 同一候选自比提示
+    const refSelect = all().find(n => n.type === 'select' && n.props && n.props['aria-label'] === '候选比较基准');
+    refSelect.props.onChange({ target: { value: third } }); await mounted.settle(); answer(1); await mounted.settle();
+    assert(all().some(n => n.props && n.props['data-reference-same'] !== undefined && page.text(n).includes('当前对照为同一方案')), 'Wave 2: 对照下拉选择与当前查看相同候选时显示“当前对照为同一方案”');
+    mounted.unmount();
+
+    // 2. 深链进页外锚（21 批两页）：首包带一次 selected_batch_ref，随后翻页不重复带
+    {
+      const deep = comparisonHarness();
+      deep.net.decorateDetails = (section, value, query) => {
+        if (section === 'batches') {
+          const pageNum = Number(query.page || 1);
+          const rows21 = make21Rows(value.data.items[0]);
+          value.data.items = pageNum === 2 ? rows21.slice(20) : rows21.slice(0, 20);
+          value.data.page = { number: pageNum, size: 20, total: 21, pages: 2, has_more: pageNum === 1 };
+          value.data.selected_batch = query.selected_batch_ref ? rows21.find(r => r.batch_ref === query.selected_batch_ref) || null : null;
+        }
+      };
+      deep.net.liveBatches = replyLiveBatches();
+      const deepPage = deep.open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates', selected_batch_ref: b21 });
+      await deepPage.mounted.settle(); deep.answer(0); await deepPage.mounted.settle();
+      const deepBatchCalls = () => deep.net.details.filter(c => c.section === 'batches');
+      assert.equal(deepBatchCalls().length, 1);
+      assert.equal(deepBatchCalls()[0].query.selected_batch_ref, b21, 'Wave 2: 深链页外锚首包附带一次 selected_batch_ref');
+      const nextBtn = deepPage.all().find(n => n.type === 'button' && n.props && (n.props['aria-label'] === '当前交期与未排下一页' || n.props['aria-label'] === '方案差异批次下一页'));
+      deepPage.click(nextBtn); await deepPage.mounted.settle();
+      assert.equal(deepBatchCalls().length, 2);
+      assert.equal(deepBatchCalls().at(-1).query.selected_batch_ref, undefined, 'Wave 2: 深链锚点解析后翻页不再重复带 selected_batch_ref');
+      deepPage.mounted.unmount();
+    }
+
+    // 2b. 零调整差异页首开等待 activeSummary 定型，不出现 all -> changed -> all 往返抖动
+    {
+      const zeroDiff = comparisonHarness();
+      zeroDiff.net.decorateDetails = (section, value) => {
+        if (section === 'batches') {
+          value.data.summary.operation_changes.changed_operation_count = { ...metric, value: 0, known_subtotal: 0, scope: 'full_admission', state: 'complete', member_unit: 'operation' };
+          value.data.items = [];
+          value.data.page = { number: 1, size: 20, total: 0, pages: 1, has_more: false };
+          value.data.selected_batch = null;
+        }
+      };
+      zeroDiff.net.liveBatches = replyLiveBatches();
+      const zeroPage = zeroDiff.open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates', comparison_tab: 'differences' });
+      await zeroPage.mounted.settle(); zeroDiff.answer(0); await zeroPage.mounted.settle();
+      const zeroOpCalls = zeroDiff.net.details.filter(c => c.section === 'operations');
+      assert.equal(zeroOpCalls.length, 0, 'R1-B1: 零调整差异页首开不盲发 /decision/operations');
+      zeroPage.mounted.unmount();
+    }
+
+    // 3. 跨范围差值口径保真（RunDecisionMetrics + DifferenceSummary）与推荐部分共同批加注（RunDecisionRecommendation）
+    {
+      const def = { key: 'total_tardiness_hours', label: '总拖期', group: 'delivery', unit: '小时', precision: 2, source: 'archived_delivery' };
+      const diffNoReason = { state: 'different_coverage', value: null, direction: 'neutral', reason: null };
+      const diffWithReason = { state: 'different_coverage', value: null, direction: 'neutral', reason: { code: 'delivery_basis_changed', message: '交付依据或实绩时间不同' } };
+      assert.equal(MetricsMod.deltaValueText(diffNoReason, def), '比较范围不同');
+      assert.equal(MetricsMod.deltaText(diffNoReason, def), '比较范围不同');
+      assert.equal(MetricsMod.deltaText(diffWithReason, def), '比较范围不同 · 交付依据或实绩时间不同');
+      assert.equal(MetricsMod.deltaDirectionText(diffNoReason), '比较范围不同');
+      // Metric 中 delta.reason.message 已拼进 deltaText，不与“资料说明”重复
+      const metricTree = expand(h(MetricsMod.Metric, { metric: { value: 1, state: 'complete', member_unit: 'batch', known_count: 2, total_count: 2, unknown_count: 0, known_subtotal: 1, reason: null }, definition: def, delta: diffWithReason }));
+      const metricRendered = text(metricTree);
+      assert(metricRendered.includes('比较范围不同 · 交付依据或实绩时间不同'), 'R1-B1: Metric 保留比较范围不同主词与具体原因');
+      assert.equal(metricRendered.split('交付依据或实绩时间不同').length - 1, 1, 'R1-B1: Metric 不在资料说明里重复同一句原因');
+      assert(!metricRendered.includes('资料说明'), 'R1-B1: 无其他原因时不渲染多余资料说明');
+      // DifferenceSummary：相邻两张交付卡共带 delivery_basis_changed 时，每张卡主值只写“比较范围不同”一次，共同原因在 .rd-difference-summary 内集中展示一次
+      const diffSummaryData = clone(data);
+      for (const idx of [0, 1]) {
+        diffSummaryData.difference_summary.items[idx] = {
+          ...diffSummaryData.difference_summary.items[idx],
+          value: null,
+          state: 'different_coverage',
+          direction: 'neutral',
+          reason: { code: 'delivery_basis_changed', message: '交付依据或实绩时间不同' },
+        };
+      }
+      const diffSummaryTree = expand(h(D.DifferenceSummary, { data: diffSummaryData }));
+      const diffText = text(diffSummaryTree);
+      assert(diffText.includes('比较范围不同') && diffText.includes('交付依据或实绩时间不同'), 'R1-B1: DifferenceSummary 显示词表状态词与去重后的具体原因');
+      assert.equal(diffText.split('交付依据或实绩时间不同').length - 1, 1, 'R1-B1: 相邻两张交付卡共同原因在 DifferenceSummary 内仅集中展示 1 次');
+      assert(!diffText.includes('比较范围不同 · 比较范围不同'), 'R1-B1: DifferenceSummary 不重复拼接状态词');
+      for (const idx of [0, 1]) {
+        const cardNode = nodes(diffSummaryTree).find(n => n.props && n.props['data-summary-metric'] === diffSummaryData.difference_summary.items[idx].key);
+        assert.equal(text(cardNode).split('比较范围不同').length - 1, 1, 'R1-B1: 单卡内仅显示一次状态词');
+      }
+      // 无 reason 时只渲染一次状态词且不渲染空原因区
+      const diffSummaryNoReason = clone(diffSummaryData);
+      diffSummaryNoReason.difference_summary.items[0].reason = null;
+      diffSummaryNoReason.difference_summary.items[1].reason = null;
+      const noReasonTree = expand(h(D.DifferenceSummary, { data: diffSummaryNoReason }));
+      const noReasonMetric = nodes(noReasonTree).find(n => n.props && n.props['data-summary-metric'] === diffSummaryData.difference_summary.items[0].key);
+      assert.equal(text(noReasonMetric).split('比较范围不同').length - 1, 1, 'Wave 2: DifferenceSummary 无原因时不重复渲染状态词');
+      assert(!nodes(noReasonTree).some(n => n.props && n.props.className === 'rd-difference-summary-reasons'), 'R1-B1: 无原因时不渲染原因区');
+
+      const partialRecData = clone(data);
+      partialRecData.scope.batch_count = 5;
+      partialRecData.scope.reference_state = 'available';
+      partialRecData.recommendation.current_comparison = {
+        ...clone(partialRecData.recommendation.current_comparison),
+        reference: { kind: 'candidate', candidate_ref: first },
+        benefits: [{
+          metric_key: 'total_tardiness_hours', label: '总拖期', unit: '小时', precision: 2, source: 'delivery',
+          state: 'comparable', value: -2, direction: 'better', reason: null,
+          text: '总拖期减少 2 小时', scope: 'common_completed_batches', compared_batch_count: 3, supporting_refs: [],
+        }],
+        costs: [{
+          metric_key: 'overdue_count', label: '超期批次', unit: '批', precision: 0, source: 'delivery',
+          state: 'comparable', value: 1, direction: 'worse', reason: null,
+          text: '超期增加 1 批', scope: 'common_completed_batches', compared_batch_count: 3, supporting_refs: [],
+        }],
+      };
+      const bannerState = hooks(), bannerCtx = createSandbox({ react: bannerState.React });
+      const recBannerMod = runFiles(bannerCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'RunDecisionMetrics.jsx', 'RunDecisionRecommendation.jsx'])('RunDecisionRecommendation.jsx');
+      const recTree = bannerState.render(() => expand(recBannerMod.Panel({ data: partialRecData, onSelect() {}, onSupport() {} })));
+      const collapsedSupplement = nodes(recTree).find(n => n.props && n.props.className === 'rd-recommend-tradeoff');
+      assert(collapsedSupplement && text(collapsedSupplement).includes('（双方共同排齐 3 批内）'), 'Wave 2: 推荐折叠横幅对部分共同批收益/代价显式加注范围');
+      const fullRecData = clone(partialRecData);
+      fullRecData.recommendation.current_comparison.benefits[0].compared_batch_count = 5;
+      fullRecData.recommendation.current_comparison.costs[0].compared_batch_count = 5;
+      const fullRecTree = bannerState.render(() => expand(recBannerMod.Panel({ data: fullRecData, onSelect() {}, onSupport() {} })));
+      assert(!text(fullRecTree).includes('（双方共同排齐 5 批内）'), 'Wave 2: 覆盖全部批次时不重复加注部分范围');
+      const expandedTree = expand(h(RecommendationMod.TradeoffItems, { items: partialRecData.recommendation.current_comparison.benefits, batchCount: 5, onSupport() {} }));
+      assert(text(expandedTree).includes('（双方共同排齐 3 批内）'), 'Wave 2: 展开取舍项共用部分共同批范围加注');
+    }
+
+    // 4. 同名资源编码消歧（OperationChain + BatchChain 资源筛选）与 PinActions 错误分支无死回调
+    {
+      const detState = hooks(), detCtx = createSandbox({ react: detState.React, stubs: { 'shared/session/query.js': defaultQueryStub } });
+      const detMod = runFiles(detCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'BatchContract.js', 'PointGanttModel.js', 'SegmentLaneModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
+      const m1 = '1'.repeat(48), m2 = '2'.repeat(48), o1 = '3'.repeat(48), s1 = '4'.repeat(48);
+      const opData = detailsFixture('operations').data;
+      opData.resource_business_codes = { [m1]: 'M1', [m2]: 'M2', [o1]: 'O1', [s1]: 'SUP1' };
+      opData.filter_options.resources = [
+        { kind: 'machine', ref: m1, label: '数控车床' },
+        { kind: 'machine', ref: m2, label: '数控车床' },
+      ];
+      opData.items[0] = {
+        ...opData.items[0],
+        sequence: 1,
+        process_label: '车削',
+        piece_id: null,
+        quantity: 3,
+        before_state: { status: 'scheduled' },
+        after_state: { status: 'scheduled' },
+        start_delta_hours: 0,
+        end_delta_hours: 0,
+        constraints: {
+          protected_at_admission: false,
+          selected_retention_reason: null,
+          reference_retention_reason: null,
+          execution_state: 'unreported',
+          data_quality: 'complete',
+          known_completed_quantity: 0,
+          remaining_quantity: 3,
+          first_actual_start: null,
+          confirmed_finish: null,
+          reasons: [],
+        },
+        data_gaps: [],
+        after: {
+          row_ref: rowRef,
+          source: 'internal',
+          start: '2026-09-09T08:00:00',
+          end: '2026-09-09T10:00:00',
+          machine: { ref: m1, label: '数控车床' },
+          operator: { ref: o1, label: '张工' },
+          supplier: null,
+          data_gaps: [],
+          occupied_segments: [
+            { role: 'actual', start: '2026-09-09T08:00:00', end: '2026-09-09T09:00:00', machine: { ref: m1, label: '数控车床' }, operator: { ref: o1, label: '张工' } },
+            { role: 'planned', start: '2026-09-09T09:00:00', end: '2026-09-09T10:00:00', machine: { ref: m2, label: '数控车床' }, operator: { ref: o1, label: '张工' } },
+          ],
+        },
+      };
+      opData.items.push({
+        ...clone(opData.items[0]),
+        operation_ref: '5'.repeat(48),
+        sequence: 2,
+        process_label: '电镀',
+        before: null,
+        after: {
+          row_ref: secondSegmentRef,
+          source: 'external',
+          start: '2026-09-09T10:00:00',
+          end: '2026-09-10T10:00:00',
+          machine: null,
+          operator: null,
+          supplier: { ref: s1, label: '华东外协' },
+          data_gaps: [],
+          occupied_segments: [],
+        },
+      });
+      const chainText = text(expand(h(detMod.OperationChain, { data: opData, difference: false, onDrill() {} })));
+      assert(chainText.includes('M1 · 数控车床') && chainText.includes('M2 · 数控车床'), 'Wave 2: OperationChain 同名设备与分段用 编码 · 名称 消歧');
+      assert(chainText.includes('O1 · 张工') && chainText.includes('SUP1 · 华东外协'), 'Wave 2: OperationChain 人员与外协供应商带业务编码');
+      // BatchList 错误态 PinActions 无死回调，stale=true 禁用行按钮
+      const listData = detailsFixture('batches').data;
+      listData.items[0] = {
+        ...listData.items[0],
+        part_no: 'P1',
+        part_label: '零件',
+        due_date: '2026-09-25',
+        due_state: 'valid',
+        due_issue: null,
+        priority: 'normal',
+        is_pinned: false,
+        still_overdue: false,
+        due_date_changed: false,
+        attribution_kind: null,
+        reason_code: null,
+        operation_change_count: 1,
+        operation_unknown_count: 0,
+        delivery_comparable: true,
+        finish_delta_hours: 0,
+        after: {
+          planned_finish: '2026-09-10T10:00:00',
+          partial_planned_finish: null,
+          delivery_source: 'planned',
+          risk: 'on_time',
+          delay_hours: null,
+          operation_count: 1,
+          scheduled_operation_count: 1,
+          ordinary_unscheduled_operation_count: 0,
+          deferred_operation_count: 0,
+        },
+      };
+      const errListTree = expand(h(detMod.BatchList, {
+        data: listData, difference: true, selectedRef: listData.items[0].batch_ref,
+        onSelect() {}, onPinBatch() {}, onPinAndReplan() {}, pinBusy: false, stale: true,
+        liveBatchState: { entries: new Map(), errors: new Set([listData.items[0].batch_ref]) },
+      }));
+      const errPinBtns = nodes(errListTree).filter(n => n.props && (n.props['data-decision-pin'] || n.props['data-decision-pin-replan']));
+      assert(errPinBtns.length >= 2 && errPinBtns.every(n => n.props.disabled === true && n.props.onClick === undefined), 'Wave 2: PinActions 错误态禁用且无死 onClick 回调');
+      const staleRowBtns = nodes(errListTree).filter(n => n.type === 'button' && n.props && n.props['aria-pressed'] !== undefined);
+      assert(staleRowBtns.length >= 1 && staleRowBtns.every(n => n.props.disabled === true), 'Wave 2: BatchList 在 stale 期间禁用行点击');
+    }
+
+    // 5. 计算过程图 3 位精度与原值 title（选用真实连续小时类目标 min_tardiness）、无影响账单 aria-label、无死 data-sticky-key、策略卡 align-items: start
+    {
+      const controlled = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/unified_process_controlled.json'), 'utf8')).improvement;
+      const tardinessObj = controlled.objectives.find(o => o.primary_metric_key === 'total_tardiness_hours');
+      const tardinessFieldOrder = tardinessObj.score_fields.map(f => f.key);
+      assert.deepEqual(tardinessFieldOrder, ['failed_ops', 'total_tardiness_hours', 'overdue_count', 'weighted_tardiness_hours', 'makespan_hours', 'changeover_count']);
+      const precProgress = clone(controlled.progress);
+      // 按 min_tardiness.score_fields 索引与 3 批规模构造自洽向量：[failed_ops, total_tardiness_hours, overdue_count, weighted_tardiness_hours, makespan_hours, changeover_count]
+      const tardinessScores = [
+        [0, 12.3456789, 2, 18.5, 16.0, 2],
+        [0, 9.8765432, 1, 14.2, 15.0, 1],
+        [0, 9.8765432, 1, 14.2, 15.0, 1],
+      ];
+      precProgress.points.forEach((pt, idx) => {
+        pt.search_objective = tardinessObj.name;
+        pt.field_order = [...tardinessFieldOrder];
+        pt.score = tardinessScores[idx];
+        pt.primary_value = tardinessScores[idx][1];
+      });
+      const precState = hooks(), precCtx = createSandbox({ react: precState.React });
+      const precChart = runFiles(precCtx, ['WorkbenchFormat.js', 'RunDecisionProcessChart.jsx'])('RunDecisionProcessChart.jsx');
+      const precTree = precState.render(() => expand(precChart.Chart({
+        progress: precProgress,
+        objective: tardinessObj,
+        scopes: controlled.scopes,
+        elapsedMs: controlled.summary.elapsed_ms,
+        lastImprovementElapsedMs: controlled.summary.last_improvement_elapsed_ms,
+      })));
+      const summarySlot = nodes(precTree).find(n => n.props && n.props.className === 'rd-process-chart-summary');
+      const strongs = nodes(summarySlot).filter(n => n.type === 'strong');
+      assert(text(strongs[0]).includes('12.346') && strongs[0].props.title === '12.3456789', 'Wave 2: 过程图连续小时指标首值按 3 位精度显示且保留原值 title');
+      assert(text(strongs[1]).includes('9.877') && strongs[1].props.title === '9.8765432', 'Wave 2: 过程图连续小时指标终值按 3 位精度显示且保留原值 title');
+      const summaryText = text(summarySlot).replace(/\s+/g, ' ');
+      assert(summaryText.includes('12.346 小时') && summaryText.includes('9.877 小时'), 'Wave 2: 过程图连续小时指标摘要带小时单位');
+      const pointTitles = nodes(precTree).filter(n => n.type === 'circle').map(n => text(n).replace(/\s+/g, ''));
+      assert(pointTitles[0].includes('观察值原数：12.3456789。') && pointTitles[1].includes('观察值原数：9.8765432。') && pointTitles[2].includes('观察值原数：9.8765432。'), 'Wave 2: 过程图悬停点与终点复用保留精确原值');
+
+      for (const fileName of ['RunDecisionDetails.jsx', 'RunDecisionPreparation.jsx', 'RunDecisionProcess.jsx', 'RunDecisionCompletion.jsx']) {
+        const src = fs.readFileSync(path.join(app, fileName), 'utf8');
+        assert(!src.includes('data-sticky-key'), 'Wave 2: ' + fileName + ' 不再包含无读者死属性 data-sticky-key');
+        if (fileName === 'RunDecisionDetails.jsx') {
+          assert(!src.includes('影响账单颜色档位'), 'Wave 2: RunDecisionDetails 移除覆盖可见标签的 aria-label="影响账单颜色档位"');
+        }
+        if (fileName === 'RunDecisionProcess.jsx' || fileName === 'RunDecisionCompletion.jsx') {
+          assert(src.includes('data-wb-scroll-key'), 'Wave 2: ' + fileName + ' 保留导航读者所需的 data-wb-scroll-key');
+        }
+      }
+      const css = fs.readFileSync(path.join(app, 'styles/34-run-result.css'), 'utf8');
+      assert(/\.rd-candidate-grid\s*\{[^}]*align-items:\s*start/.test(css), 'Wave 2: .rd-candidate-grid 启用 align-items: start 避免卡片纵向联动拉长');
+    }
+
+    // 6. R2-B2 契约：双页签共享钉死资格、左栏筛选与顶栏刷新保锚稳态、跨视图差值主词与部分共同批括注
+    {
+      // 6a. 双页签共享钉死资格：交期与未排 -> 方案差异对已覆盖批次 0 次重复 /pin-actions；任一页签刷新升代后切回另一页同步反映新状态
+      const shared = comparisonHarness();
+      let livePinned = false;
+      shared.net.decorateDetails = (section, value) => {
+        if (section === 'batches') {
+          const rows21 = make21Rows(value.data.items[0]);
+          value.data.items = rows21.slice(0, 3);
+          value.data.page = { number: 1, size: 20, total: 3, pages: 1, has_more: false };
+        }
+      };
+      shared.net.liveBatches = replyLiveBatches(() => livePinned);
+      const sp = shared.open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates' });
+      await sp.mounted.settle(); shared.answer(0); await sp.mounted.settle();
+      assert.equal(shared.net.liveBatchQueries.length, 1, 'R2-B2: 交期页首开查 1 次 /pin-actions');
+      // 切换到方案差异页签：同样 3 个批次均已在同代缓存中，0 次重复 /pin-actions
+      const diffTab = sp.all().find(n => n.props && n.props.id === 'rd-tab-differences');
+      sp.click(diffTab); await sp.mounted.settle();
+      assert.equal(shared.net.liveBatchQueries.length, 1, 'R2-B2: 切到方案差异页签对已覆盖批次发 0 次重复 /pin-actions');
+      // 在方案差异页点击刷新影响明细（模拟外部已钉死），统一升代后两页签同步更新为「解除钉死」
+      livePinned = true;
+      const diffPanel = () => sp.all().find(n => n.props && n.props['data-decision-panel'] === 'differences');
+      const deliveryPanel = () => sp.all().find(n => n.props && n.props['data-decision-panel'] === 'delivery');
+      const diffReloadBtn = sp.walk(diffPanel()).find(n => n.props && n.props['aria-label'] === '刷新影响明细');
+      sp.click(diffReloadBtn); await sp.mounted.settle();
+      assert.equal(shared.net.liveBatchQueries.length, 2, 'R2-B2: 方案差异页刷新推进共享代次重查 1 次 /pin-actions');
+      assert.equal(sp.text(sp.walk(diffPanel()).find(n => n.props && n.props['data-decision-pin'] === b1)).trim(), '解除钉死', 'R2-B2: 方案差异页更新为解除钉死');
+      // 切回交期与未排页签：立刻显示「解除钉死」且 0 次重复 /pin-actions
+      const delivTab = sp.all().find(n => n.props && n.props.id === 'rd-tab-delivery');
+      sp.click(delivTab); await sp.mounted.settle();
+      assert.equal(shared.net.liveBatchQueries.length, 2, 'R2-B2: 切回交期页复用新代共享缓存发 0 次重复 /pin-actions');
+      assert.equal(sp.text(sp.walk(deliveryPanel()).find(n => n.props && n.props['data-decision-pin'] === b1)).trim(), '解除钉死', 'R2-B2: 切回交期页同步显示解除钉死，不出现陈旧钉死按钮');
+      sp.mounted.unmount();
+
+      // 6b. 零调整下已解析锚点在左栏 change_kind 往返（all -> changed -> all）不卸载 <BatchChain>（0 次重发 /operations）；
+      //     同窗顶栏 reload 后即使取消左栏批次读取，已解析锚点、右栏工序链与锚点钉死按钮仍保持可用
+      const steady = comparisonHarness();
+      steady.net.decorateDetails = (section, value, query) => {
+        if (section === 'batches') {
+          value.data.summary.operation_changes.changed_operation_count = { ...metric, value: 0, known_subtotal: 0, scope: 'full_admission', state: 'complete', member_unit: 'operation' };
+          const rows21 = make21Rows(value.data.items[0]);
+          value.data.items = query.change_kind === 'changed' ? [] : rows21.slice(0, 2);
+          value.data.page = { number: 1, size: 20, total: value.data.items.length, pages: 1, has_more: false };
+          value.data.selected_batch = query.selected_batch_ref ? rows21.find(r => r.batch_ref === query.selected_batch_ref) || null : null;
+        }
+      };
+      steady.net.liveBatches = replyLiveBatches();
+      const st = steady.open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates', comparison_tab: 'differences' });
+      await st.mounted.settle(); steady.answer(0); await st.mounted.settle();
+      // 点击查看全部批次 -> 自动选中首行 b1 并打开右侧工序链
+      const viewAllBtn = st.all().find(n => n.type === 'button' && st.text(n).trim() === '查看全部批次');
+      st.click(viewAllBtn); await st.mounted.settle();
+      const steadyOpCalls = () => steady.net.details.filter(c => c.section === 'operations');
+      assert.equal(steadyOpCalls().length, 1, 'R2-B2: 零调整点查看全部批次后拉 1 次工序链');
+      assert(st.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && st.text(n).includes('B-W2-01')));
+      // 左栏变化类型切回 changed 再切回 all：右侧 <BatchChain> 保持挂载，0 次重复 /decision/operations
+      const changeSelect = () => st.all().find(n => n.type === 'select' && n.props && n.props['aria-label'] === '影响明细变化类型');
+      changeSelect().props.onChange({ target: { value: 'changed' } }); await st.mounted.settle();
+      assert(st.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && st.text(n).includes('B-W2-01')), 'R2-B2: 左栏切回有明确变化不卸载已解析工序链');
+      assert.equal(steadyOpCalls().length, 1, 'R2-B2: 左栏切回有明确变化 0 次重发 /decision/operations');
+      changeSelect().props.onChange({ target: { value: 'all' } }); await st.mounted.settle();
+      assert.equal(steadyOpCalls().length, 1, 'R2-B2: 左栏切回全部 0 次重发 /decision/operations');
+      // 顶栏刷新：模拟左栏批次读取挂起并被用户取消，总览就绪后已解析锚点、右栏工序链与锚点钉死按钮仍可用
+      steady.net.hold.add('batches');
+      const topRefresh = st.all().find(n => n.props && n.props.id === 'rd-refresh');
+      st.click(topRefresh); await st.mounted.settle(); steady.answer(1); await st.mounted.settle();
+      const cancelBatchBtn = st.all().find(n => n.type === 'button' && st.text(n).trim() === '取消读取');
+      assert(cancelBatchBtn, 'R2-B2: 左栏批次读取进行中提供取消按钮');
+      st.click(cancelBatchBtn); await st.mounted.settle();
+      const anchorChainAfterReload = st.all().find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+      assert(anchorChainAfterReload && st.text(anchorChainAfterReload).includes('B-W2-01'), 'R2-B2: 顶栏刷新取消左栏读取后已解析锚点与右栏工序链仍可用');
+      const anchorPinAfterTopReload = st.walk(anchorChainAfterReload).find(n => n.props && n.props['data-decision-pin'] === b1);
+      assertPinAvailable(anchorPinAfterTopReload, 'R2-B2: 顶栏刷新取消左栏读取后锚点钉死按钮仍可用');
+      st.mounted.unmount();
+
+      // 6d. R3-B1 契约：右栏工序链刷新 & 工序导出 409 刷新推进共享钉死代次（左栏零重读）；
+      //     21 批第 2 页左栏刷新不提前抢发 [anchor, b21]、回第 1 页一次查齐 [b1..b20]，左栏 paused 时右栏锚点仍可刷新钉死资格；
+      //     零调整且无结案退出批时，选中 B-2 -> 切「有明确变化」-> 点空态「查看全部批次」保住 B-2 且 0 次额外 /decision/operations。
+      {
+        const r3 = comparisonHarness();
+        let livePinned = false;
+        r3.net.decorateDetails = (section, value, query) => {
+          if (section === 'batches') {
+            const pageNum = Number(query.page || 1);
+            const rows21 = make21Rows(value.data.items[0]);
+            value.data.items = pageNum === 2 ? rows21.slice(20) : rows21.slice(0, 20);
+            value.data.page = { number: pageNum, size: 20, total: 21, pages: 2, has_more: pageNum === 1 };
+            value.data.selected_batch = query.selected_batch_ref ? rows21.find(r => r.batch_ref === query.selected_batch_ref) || null : null;
+          }
+        };
+        r3.net.liveBatches = replyLiveBatches(() => livePinned);
+        r3.net.export = () => json(failure('snapshot_stale', '工序快照已变化，请刷新后重新核对。'), 409);
+        const rp = r3.open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates' });
+        await rp.mounted.settle(); r3.answer(0); await rp.mounted.settle();
+        const r3Batches = () => r3.net.details.filter(c => c.section === 'batches');
+        const r3Ops = () => r3.net.details.filter(c => c.section === 'operations');
+        assert.equal(r3Batches().length, 1);
+        assert.equal(r3Ops().length, 1);
+        assert.equal(r3.net.liveBatchQueries.length, 1);
+        // 选中 B-W2-02，随后模拟外部已钉死 -> 点右栏「刷新选中批次工序链」：推 1 次 /pin-actions、更新左右栏按钮、左栏 /decision/batches 零重读
+        rp.click(rp.all().find(n => n.type === 'button' && n.props && n.props['aria-label'] && n.props['aria-label'].includes('B-W2-02')));
+        await rp.mounted.settle();
+        assert.equal(r3Batches().length, 1);
+        assert.equal(r3Ops().length, 2);
+        livePinned = true;
+        const rightRefreshBtn = rp.all().find(n => n.type === 'button' && n.props && n.props['aria-label'] === '刷新选中批次工序链');
+        rp.click(rightRefreshBtn); await rp.mounted.settle();
+        assert.equal(r3Batches().length, 1, 'R3-B1: 右栏刷新选中批次工序链不重读左栏 /decision/batches');
+        assert.equal(r3Ops().length, 3, 'R3-B1: 右栏刷新重读 1 次 /decision/operations');
+        assert.equal(r3.net.liveBatchQueries.length, 2, 'R3-B1: 右栏刷新推进 1 次共享 /pin-actions');
+        const rightDetail = () => rp.all().find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+        const leftRow = refVal => rp.all().find(n => n.type === 'tr' && n.props && n.props['data-decision-batch'] === refVal);
+        const rightPinBtn = () => rp.walk(rightDetail()).find(n => n.props && n.props['data-decision-pin'] === b2);
+        const leftPinBtn = () => rp.walk(leftRow(b2)).find(n => n.props && n.props['data-decision-pin'] === b2);
+        assertPinAvailable(rightPinBtn(), 'R3-B1: 右栏刷新后工序链头部 PinActions 可用');
+        assertPinAvailable(leftPinBtn(), 'R3-B1: 右栏刷新后左栏列表 PinActions 同步可用');
+        assert.equal(rp.text(rightPinBtn()).trim(), '解除钉死', 'R3-B1: 右栏刷新后工序链头部更新为解除钉死');
+        assert.equal(rp.text(leftPinBtn()).trim(), '解除钉死', 'R3-B1: 右栏刷新后左栏列表同步更新为解除钉死');
+        // 工序导出遇 409 snapshot_stale 点「刷新后重新核对」：同样推进共享 /pin-actions 且左栏零重读
+        livePinned = false;
+        rp.click(rp.walk(rightDetail()).find(n => n.type === 'button' && rp.text(n).trim() === '导出工序变化'));
+        await rp.mounted.settle();
+        rp.click(rp.all().find(n => n.type === 'button' && rp.text(n).trim() === '下载 XLSX'));
+        await rp.mounted.settle();
+        const exportRefreshBtn = rp.all().find(n => n.type === 'button' && rp.text(n).trim() === '刷新后重新核对');
+        assert(exportRefreshBtn, 'R3-B1: 工序导出 409 显示刷新后重新核对按钮');
+        rp.click(exportRefreshBtn); await rp.mounted.settle();
+        assert.equal(r3Batches().length, 1, 'R3-B1: 工序导出 409 刷新不重读左栏 /decision/batches');
+        assert.equal(r3Ops().length, 4, 'R3-B1: 工序导出 409 刷新重读 1 次 /decision/operations');
+        assert.equal(r3.net.liveBatchQueries.length, 3, 'R3-B1: 工序导出 409 刷新推进 1 次共享 /pin-actions');
+        assertPinAvailable(rightPinBtn(), 'R3-B1: 工序导出 409 刷新后右栏 PinActions 恢复可用');
+        assert.equal(rp.text(rightPinBtn()).trim(), '钉死', 'R3-B1: 工序导出 409 刷新后右栏更新为钉死');
+        assert.equal(rp.text(leftPinBtn()).trim(), '钉死', 'R3-B1: 工序导出 409 刷新后左栏同步更新为钉死');
+        // 翻到第 2 页 -> 挂起 /decision/batches -> 点左栏「刷新影响明细」：第 1 页返回前不抢发 [b2, b21] 或 [b2]，返回后仅发 1 次 [b1..b20]
+        const nextBtn = rp.all().find(n => n.type === 'button' && n.props && n.props['aria-label'] === '当前交期与未排下一页');
+        rp.click(nextBtn); await rp.mounted.settle();
+        assert.equal(r3.net.liveBatchQueries.length, 4);
+        assert.deepEqual(clone(r3.net.liveBatchQueries[3].batch_refs), [b21]);
+        r3.net.hold.add('batches');
+        rp.click(rp.all().find(n => n.type === 'button' && n.props && n.props['aria-label'] === '刷新影响明细'));
+        await rp.mounted.settle();
+        assert.equal(r3.net.liveBatchQueries.length, 4, 'R3-B1: 第 2 页点左栏刷新回第 1 页期间不提前抢发旧页 [b2, b21] 或单锚 [b2] 的 /pin-actions');
+        r3.net.held.splice(0).forEach(fn => fn()); r3.net.hold.delete('batches');
+        await rp.mounted.settle();
+        assert.equal(r3.net.liveBatchQueries.length, 5, 'R3-B1: 第 1 页返回后仅发 1 次 /pin-actions');
+        assert.deepEqual(clone(r3.net.liveBatchQueries[4].batch_refs), batchRefs21.slice(0, 20).sort(), 'R3-B1: 新代仅查第 1 页 20 批（含锚点 b2），零旧页 b21 泄漏且不拆包');
+        assertPinAvailable(rightPinBtn(), 'R3-B1: 第 1 页查齐后右栏 PinActions 可用');
+        // 左栏刷新挂起期间取消读取（paused=true）：不再等待列表，单独为右栏已解析锚点 b2 查 1 次 /pin-actions 并保持可用
+        r3.net.hold.add('batches');
+        rp.click(rp.all().find(n => n.type === 'button' && n.props && n.props['aria-label'] === '刷新影响明细'));
+        await rp.mounted.settle();
+        assert.equal(r3.net.liveBatchQueries.length, 5, 'R3-B1: 挂起未取消前不提前发 /pin-actions');
+        rp.click(rp.all().find(n => n.type === 'button' && rp.text(n).trim() === '取消读取'));
+        await rp.mounted.settle();
+        assert.equal(r3.net.liveBatchQueries.length, 6, 'R3-B1: 左栏 paused 后为已解析锚点发起 1 次 /pin-actions');
+        assert.deepEqual(clone(r3.net.liveBatchQueries[5].batch_refs), [b2], 'R3-B1: 左栏 paused 时仅查右栏锚点 b2');
+        assertPinAvailable(rightPinBtn(), 'R3-B1: 左栏 paused 时右栏锚点 PinActions 正常可用');
+        r3.net.held.splice(0).forEach(fn => fn()); r3.net.hold.delete('batches');
+        rp.mounted.unmount();
+
+        // 零调整且 closedOut === 0：选中 B-2 -> 切「有明确变化」-> 点空态「查看全部批次」，右栏保住 B-2 且 /decision/operations 保持 2 次（零额外重发）
+        const keep = comparisonHarness();
+        keep.net.decorateDetails = (section, value, query) => {
+          if (section === 'batches') {
+            value.data.summary.operation_changes.changed_operation_count = { ...metric, value: 0, known_subtotal: 0, scope: 'full_admission', state: 'complete', member_unit: 'operation' };
+            value.data.summary.after.closed_out_batch_count = 0;
+            const rows21 = make21Rows(value.data.items[0]);
+            value.data.items = query.change_kind === 'changed' ? [] : rows21.slice(0, 2);
+            value.data.page = { number: 1, size: 20, total: value.data.items.length, pages: 1, has_more: false };
+            value.data.selected_batch = query.selected_batch_ref ? rows21.find(r => r.batch_ref === query.selected_batch_ref) || null : null;
+          }
+        };
+        keep.net.liveBatches = replyLiveBatches();
+        const kp = keep.open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates', comparison_tab: 'differences' });
+        await kp.mounted.settle(); keep.answer(0); await kp.mounted.settle();
+        const keepOps = () => keep.net.details.filter(c => c.section === 'operations');
+        // 首开无锚点空态 -> 点查看全部批次自动选 B-1（1 次 operations）
+        kp.click(kp.all().find(n => n.type === 'button' && kp.text(n).trim() === '查看全部批次'));
+        await kp.mounted.settle();
+        assert.equal(keepOps().length, 1);
+        // 点选 B-2（第 2 次 operations）
+        kp.click(kp.all().find(n => n.type === 'button' && n.props && n.props['aria-label'] && n.props['aria-label'].includes('B-W2-02')));
+        await kp.mounted.settle();
+        assert.equal(keepOps().length, 2);
+        assert.equal(keepOps().at(-1).query.batch_ref, b2);
+        // 左栏切「有明确变化」进空态，右栏仍稳在 B-2
+        kp.all().find(n => n.type === 'select' && n.props && n.props['aria-label'] === '影响明细变化类型').props.onChange({ target: { value: 'changed' } });
+        await kp.mounted.settle();
+        assert(kp.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && kp.text(n).includes('B-W2-02')), 'R3-B1: 切有明确变化空态时右栏仍稳在 B-2');
+        assert.equal(keepOps().length, 2);
+        // 点空态「查看全部批次」：保住右栏锚点 B-2，不跳回 B-1，零额外 /decision/operations
+        kp.click(kp.all().find(n => n.type === 'button' && kp.text(n).trim() === '查看全部批次'));
+        await kp.mounted.settle();
+        assert(kp.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && kp.text(n).includes('B-W2-02')), 'R3-B1: 零调整无结案退出批时点空态查看全部批次保住右栏锚点 B-2');
+        assert.equal(keepOps().length, 2, 'R3-B1: 保住右栏锚点 B-2，/decision/operations 保持 2 次零额外重发');
+        const b2Row = kp.all().find(n => n.type === 'tr' && n.props && n.props['data-decision-batch'] === b2);
+        assert(b2Row && b2Row.props['aria-selected'] === true, 'R3-B1: 查看全部批次恢复列表后 B-2 仍保持选中态');
+        kp.mounted.unmount();
+
+        // closedOut > 0 但新返回第 1 页不含结案行（如结案批在第 2 页），或左栏读取中点取消读取（paused）：
+        // 点空态「查看全部批次」不提前抹空右栏锚点，读取中/取消/第 1 页无结案行均保住原右栏锚点 B-2 且 0 次额外 /decision/operations。
+        const closedOffPage = comparisonHarness();
+        closedOffPage.net.decorateDetails = (section, value, query) => {
+          if (section === 'batches') {
+            value.data.summary.operation_changes.changed_operation_count = { ...metric, value: 0, known_subtotal: 0, scope: 'full_admission', state: 'complete', member_unit: 'operation' };
+            value.data.summary.after.closed_out_batch_count = 1;
+            const rows21 = make21Rows(value.data.items[0]);
+            rows21[20].after = { ...rows21[20].after, delivery_source: 'closed_out_actual' };
+            const pageNum = Number(query.page || 1);
+            value.data.items = query.change_kind === 'changed' ? [] : (pageNum === 2 ? rows21.slice(20) : rows21.slice(0, 20));
+            value.data.page = { number: pageNum, size: 20, total: query.change_kind === 'changed' ? 0 : 21, pages: query.change_kind === 'changed' ? 1 : 2, has_more: query.change_kind !== 'changed' && pageNum === 1 };
+            value.data.selected_batch = query.selected_batch_ref ? rows21.find(r => r.batch_ref === query.selected_batch_ref) || null : null;
+          }
+        };
+        closedOffPage.net.liveBatches = replyLiveBatches();
+        const cp = closedOffPage.open({ run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first, comparison_mode: 'candidates', comparison_tab: 'differences', selected_batch_ref: b2 });
+        await cp.mounted.settle(); closedOffPage.answer(0); await cp.mounted.settle();
+        const cpOps = () => closedOffPage.net.details.filter(c => c.section === 'operations');
+        assert.equal(cpOps().length, 1);
+        assert(cp.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && cp.text(n).includes('B-W2-02')));
+        // 挂起第 1 页返回：点击「查看全部批次」瞬间与读取中均不抹空右栏 B-2；点取消读取（paused）仍稳住 B-2 且 0 次额外 /operations
+        closedOffPage.net.hold.add('batches');
+        cp.click(cp.all().find(n => n.type === 'button' && cp.text(n).trim() === '查看全部批次'));
+        await cp.mounted.settle();
+        assert(cp.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && cp.text(n).includes('B-W2-02')), 'R3-B1: closedOut>0 点击查看全部批次读取期间不提前抹空右栏锚点 B-2');
+        cp.click(cp.all().find(n => n.type === 'button' && cp.text(n).trim() === '取消读取'));
+        await cp.mounted.settle();
+        assert(cp.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && cp.text(n).includes('B-W2-02')), 'R3-B1: closedOut>0 点击查看全部批次后取消读取仍保住右栏锚点 B-2');
+        assert.equal(cpOps().length, 1, 'R3-B1: 读取中取消不触发额外 /decision/operations');
+        closedOffPage.net.held.splice(0).forEach(fn => fn()); closedOffPage.net.hold.delete('batches');
+        // 切回有明确变化空态后再次点「查看全部批次」并让第 1 页（不含结案批，结案批在第 2 页）正常返回：仍保住原锚点 B-2 且 0 次额外 /operations
+        cp.all().find(n => n.type === 'select' && n.props && n.props['aria-label'] === '影响明细变化类型').props.onChange({ target: { value: 'changed' } });
+        await cp.mounted.settle();
+        cp.click(cp.all().find(n => n.type === 'button' && cp.text(n).trim() === '查看全部批次'));
+        await cp.mounted.settle();
+        assert(cp.all().some(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail' && cp.text(n).includes('B-W2-02')), 'R3-B1: closedOut>0 但第 1 页不含结案行时保住原右栏锚点 B-2，不回落首行 B-1');
+        assert.equal(cpOps().length, 1, 'R3-B1: closedOut>0 但第 1 页不含结案行时 0 次额外 /decision/operations');
+        const cpB2Row = cp.all().find(n => n.type === 'tr' && n.props && n.props['data-decision-batch'] === b2);
+        assert(cpB2Row && cpB2Row.props['aria-selected'] === true, 'R3-B1: 第 1 页无结案行时原锚点 B-2 在列表保持选中态');
+        cp.mounted.unmount();
+
+        // 6e. C4-1：跨页签选批与结案优先意图父级 Workspace 统一所有权契约
+        const b3 = batchRefs21[2];
+        const setupClosedOutWorkspace = ({ initialBatchRef = b2, deliveryOrder = [b2, b3], failDiffAll = () => false } = {}) => {
+          const h = comparisonHarness();
+          h.net.decorateDetails = (section, value, query) => {
+            if (section === 'batches') {
+              value.data.summary.operation_changes.changed_operation_count = { ...metric, value: 0, known_subtotal: 0, scope: 'full_admission', state: 'complete', member_unit: 'operation' };
+              value.data.summary.after.closed_out_batch_count = 1;
+              const rows = make21Rows(value.data.items[0]).slice(0, 3);
+              rows[0].after = { ...rows[0].after, delivery_source: 'closed_out_actual' };
+              const byRef = new Map(rows.map(r => [r.batch_ref, r]));
+              const isDelivery = query.delivery_filter === 'attention';
+              if (!isDelivery && query.change_kind === 'all' && failDiffAll()) throw new Error('diff-all-boom');
+              value.data.items = isDelivery
+                ? deliveryOrder.map(r => byRef.get(r))
+                : (query.change_kind === 'changed' ? [] : [rows[1], rows[0], rows[2]]);
+              value.data.page = { number: 1, size: 20, total: value.data.items.length, pages: 1, has_more: false };
+              value.data.selected_batch = query.selected_batch_ref ? byRef.get(query.selected_batch_ref) || null : null;
+            }
+          };
+          h.net.liveBatches = replyLiveBatches();
+          const ctx = {
+            run_ref: runRef, selected_candidate_ref: third, reference_candidate_ref: first,
+            comparison_mode: 'candidates', comparison_tab: 'differences',
+            ...(initialBatchRef ? { selected_batch_ref: initialBatchRef } : {}),
+          };
+          const ws = h.open(ctx);
+          const diffPanel = () => ws.all().find(n => n.props && n.props['data-decision-panel'] === 'differences');
+          const deliveryPanel = () => ws.all().find(n => n.props && n.props['data-decision-panel'] === 'delivery');
+          const opsFor = refVal => h.net.details.filter(c => c.section === 'operations' && c.query.batch_ref === refVal);
+          return { h, ws, diffPanel, deliveryPanel, opsFor };
+        };
+        // (1) 核心回归：differences 点查看全部批次 -> 切 delivery 显式选 B3 -> 切回 differences 放行响应 -> 仍保持 B3 且 0 次 B1 工序请求
+        {
+          const { h, ws, diffPanel, deliveryPanel, opsFor } = setupClosedOutWorkspace({ initialBatchRef: b2 });
+          await ws.mounted.settle(); h.answer(0); await ws.mounted.settle();
+          assert.equal(opsFor(b2).length, 1);
+          h.net.hold.add('batches');
+          ws.click(ws.walk(diffPanel()).find(n => n.type === 'button' && ws.text(n).trim() === '查看全部批次'));
+          await ws.mounted.settle();
+          assert.equal(h.net.held.length, 1, 'C4-1: differences 查看全部批次请求挂起在途');
+          h.net.hold.delete('batches');
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-delivery'));
+          await ws.mounted.settle();
+          ws.click(ws.walk(deliveryPanel()).find(n => n.type === 'button' && n.props && n.props['aria-label'] && n.props['aria-label'].includes('B-W2-03')));
+          await ws.mounted.settle();
+          assert.equal(opsFor(b3).length, 1, 'C4-1: delivery 显式点选 B3 提交新锚点');
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-differences'));
+          await ws.mounted.settle();
+          h.net.held.splice(0).forEach(fn => fn());
+          await ws.mounted.settle();
+          const diffChain = ws.walk(diffPanel()).find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+          assert(diffChain && ws.text(diffChain).includes('B-W2-03'), 'C4-1: 切回 differences 放行含结案批 B1 响应后仍保持 B3');
+          const b3Row = ws.walk(diffPanel()).find(n => n.type === 'tr' && n.props && n.props['data-decision-batch'] === b3);
+          assert(b3Row && b3Row.props['aria-selected'] === true, 'C4-1: differences 列表 B3 保持选中态');
+          assert.equal(opsFor(b1).length, 0, 'C4-1: 跨页签选 B3 撤销待选意图，0 次 B1 工序请求');
+          ws.mounted.unmount();
+        }
+        // (2) 仅切 delivery 浏览（未选批，delivery 被动 hydrate 既有锚点 B2）再切回 differences：同一差异查询仍完成结案优先意图，切到 B1
+        {
+          const { h, ws, diffPanel, opsFor } = setupClosedOutWorkspace({ initialBatchRef: b2 });
+          await ws.mounted.settle(); h.answer(0); await ws.mounted.settle();
+          h.net.hold.add('batches');
+          ws.click(ws.walk(diffPanel()).find(n => n.type === 'button' && ws.text(n).trim() === '查看全部批次'));
+          await ws.mounted.settle();
+          h.net.hold.delete('batches');
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-delivery'));
+          await ws.mounted.settle();
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-differences'));
+          await ws.mounted.settle();
+          h.net.held.splice(0).forEach(fn => fn());
+          await ws.mounted.settle();
+          const diffChain = ws.walk(diffPanel()).find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+          assert(diffChain && ws.text(diffChain).includes('B-W2-01'), 'C4-1: 仅浏览 delivery 未选批再切回 differences，同一查询完成结案优先意图切至 B1');
+          assert.equal(opsFor(b1).length, 1, 'C4-1: 完成结案优先意图后拉取 1 次 B1 工序链');
+          assert.equal(opsFor(b1)[0].query.change_kind, 'all');
+          assert.equal(opsFor(b1)[0].query.resource_ref, undefined);
+          ws.mounted.unmount();
+        }
+        // (3) 无锚点时切 delivery 首屏自动选首行 B3 撤销挂起意图
+        {
+          const { h, ws, diffPanel, opsFor } = setupClosedOutWorkspace({ initialBatchRef: null, deliveryOrder: [b3, b2] });
+          await ws.mounted.settle(); h.answer(0); await ws.mounted.settle();
+          h.net.hold.add('batches');
+          ws.click(ws.walk(diffPanel()).find(n => n.type === 'button' && ws.text(n).trim() === '查看全部批次'));
+          await ws.mounted.settle();
+          h.net.hold.delete('batches');
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-delivery'));
+          await ws.mounted.settle();
+          assert.equal(opsFor(b3).length, 1, 'C4-1: 无锚点切 delivery 自动选首行 B3');
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-differences'));
+          await ws.mounted.settle();
+          h.net.held.splice(0).forEach(fn => fn());
+          await ws.mounted.settle();
+          const diffChain = ws.walk(diffPanel()).find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+          assert(diffChain && ws.text(diffChain).includes('B-W2-03'), 'C4-1: delivery 自动选首行 B3 已撤销结案意图，切回 differences 保持 B3');
+          assert.equal(opsFor(b1).length, 0, 'C4-1: 无锚点 delivery 自动选首行撤销意图后 0 次 B1 工序请求');
+          ws.mounted.unmount();
+        }
+        // (4) delivery 显式重选同一批 B2 亦撤销挂起意图
+        {
+          const { h, ws, diffPanel, deliveryPanel, opsFor } = setupClosedOutWorkspace({ initialBatchRef: b2 });
+          await ws.mounted.settle(); h.answer(0); await ws.mounted.settle();
+          h.net.hold.add('batches');
+          ws.click(ws.walk(diffPanel()).find(n => n.type === 'button' && ws.text(n).trim() === '查看全部批次'));
+          await ws.mounted.settle();
+          h.net.hold.delete('batches');
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-delivery'));
+          await ws.mounted.settle();
+          ws.click(ws.walk(deliveryPanel()).find(n => n.type === 'button' && n.props && n.props['aria-label'] && n.props['aria-label'].includes('B-W2-02')));
+          await ws.mounted.settle();
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-tab-differences'));
+          await ws.mounted.settle();
+          h.net.held.splice(0).forEach(fn => fn());
+          await ws.mounted.settle();
+          const diffChain = ws.walk(diffPanel()).find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+          assert(diffChain && ws.text(diffChain).includes('B-W2-02'), 'C4-1: delivery 重选同一批 B2 撤销结案意图，切回 differences 保持 B2');
+          assert.equal(opsFor(b1).length, 0, 'C4-1: 重选同一批撤销意图后 0 次 B1 工序请求');
+          ws.mounted.unmount();
+        }
+        // (5) differences 报错后重刷 / 顶栏刷新均撤销旧待选意图
+        {
+          let shouldFail = true;
+          const { h, ws, diffPanel, opsFor } = setupClosedOutWorkspace({ initialBatchRef: b2, failDiffAll: () => shouldFail });
+          await ws.mounted.settle(); h.answer(0); await ws.mounted.settle();
+          ws.click(ws.walk(diffPanel()).find(n => n.type === 'button' && ws.text(n).trim() === '查看全部批次'));
+          await ws.mounted.settle();
+          shouldFail = false;
+          ws.click(ws.walk(diffPanel()).find(n => n.type === 'button' && n.props && n.props['aria-label'] === '刷新影响明细'));
+          await ws.mounted.settle();
+          const diffChain = ws.walk(diffPanel()).find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+          assert(diffChain && ws.text(diffChain).includes('B-W2-02'), 'C4-1: differences 报错后重刷不再消费旧结案意图，保持 B2');
+          assert.equal(opsFor(b1).length, 0, 'C4-1: 报错撤销意图后 0 次 B1 工序请求');
+          ws.mounted.unmount();
+        }
+        {
+          const { h, ws, diffPanel, opsFor } = setupClosedOutWorkspace({ initialBatchRef: b2 });
+          await ws.mounted.settle(); h.answer(0); await ws.mounted.settle();
+          h.net.hold.add('batches');
+          ws.click(ws.walk(diffPanel()).find(n => n.type === 'button' && ws.text(n).trim() === '查看全部批次'));
+          await ws.mounted.settle();
+          ws.click(ws.all().find(n => n.props && n.props.id === 'rd-refresh'));
+          await ws.mounted.settle();
+          h.net.hold.delete('batches');
+          h.answer(1);
+          await ws.mounted.settle();
+          h.net.held.splice(0).forEach(fn => fn());
+          await ws.mounted.settle();
+          const diffChain = ws.walk(diffPanel()).find(n => n.type === 'section' && n.props && n.props.className === 'rd-batch-detail');
+          assert(diffChain && ws.text(diffChain).includes('B-W2-02'), 'C4-1: 顶栏刷新撤销旧结案意图，保持 B2');
+          assert.equal(opsFor(b1).length, 0, 'C4-1: 顶栏刷新撤销意图后 0 次 B1 工序请求');
+          ws.mounted.unmount();
+        }
+      }
+
+      // 6c. 跨视图差值主词（RunCandidateAnalysis）与部分共同排齐括注（DashboardCandidatePanels）
+      const crossState = hooks(), crossCtx = createSandbox({ react: crossState.React });
+      const crossRun = runFiles(crossCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'RunCandidateModel.js', 'RunCandidateAnalysis.jsx', 'DashboardCandidatePanels.jsx']);
+      const CandAnalysisMod = crossRun('RunCandidateAnalysis.jsx');
+      const DashPanelsMod = crossRun('DashboardCandidatePanels.jsx');
+      const baseAnalysis = {
+        candidate_ref: third, batch_count: 2,
+        baseline: { available: true, comparison_available: true, reason: null },
+        operations: { operation_count: 2 },
+        metrics: {
+          overdue_count: { state: 'complete', value: 1, known_subtotal: 1, unknown_count: 0, total_count: 2, reason: null, due_eligible_count: 2, known_due_count: 2, unknown_due_count: 0, excluded_due_count: 0, invalid_due_count: 0, closed_out_batch_count: 0, completed_actual_batch_count: 0 },
+          total_tardiness_hours: { state: 'complete', value: 4, known_subtotal: 4, unknown_count: 0, total_count: 2, reason: null, closed_out_batch_count: 0, completed_actual_batch_count: 0 },
+          changed_operation_count: { state: 'complete', value: 0, known_subtotal: 0, unknown_count: 0, total_count: 2, reason: null },
+          machine_change_count: { state: 'complete', value: 0, known_subtotal: 0, unknown_count: 0, total_count: 2, reason: null },
+        },
+        before_metrics: { overdue_count: { state: 'complete', value: 0, due_eligible_count: 2, known_due_count: 2, unknown_due_count: 0, excluded_due_count: 0, invalid_due_count: 0, closed_out_batch_count: 0, completed_actual_batch_count: 0 } },
+        delivery_metric_deltas: {
+          overdue_count: { state: 'different_coverage', value: null, direction: 'neutral', reason: { code: 'delivery_basis_changed', message: '交付依据或实绩时间不同' } },
+          total_tardiness_hours: { state: 'different_coverage', value: null, direction: 'neutral', reason: null },
+        },
+      };
+      const analysisTxt = text(expand(h(CandAnalysisMod.Overview, { data: baseAnalysis }))).replace(/\s+/g, '');
+      assert(analysisTxt.includes('预计超期批次变化：比较范围不同·交付依据或实绩时间不同'), 'R2-B2: RunCandidateAnalysis 保留状态主词比较范围不同并拼原因');
+      assert(analysisTxt.includes('总拖期（小时）变化：比较范围不同') && !analysisTxt.includes('总拖期（小时）变化：比较范围不同·'), 'R2-B2: RunCandidateAnalysis 无原因时仅写比较范围不同');
+      const dashPartial = {
+        baseline: { available: true },
+        batch_refs: ['b1', 'b2', 'b3', 'b4', 'b5'],
+        tradeoffs: {
+          benefits: [{ metric_key: 'total_tardiness_hours', label: '总拖期', text: '总拖期减少 2 小时', scope: 'common_completed_batches', compared_batch_count: 3, sample_compared_batch_refs: [], supporting_refs: [] }],
+          costs: [{ metric_key: 'overdue_count', label: '超期批次', text: '超期增加 1 批', scope: 'common_completed_batches', compared_batch_count: 5, sample_compared_batch_refs: [], supporting_refs: [] }],
+          all_differences: [],
+        },
+      };
+      const dashTradeoffTxt = text(expand(h(DashPanelsMod.Tradeoffs, { data: dashPartial }))).replace(/\s+/g, ' ');
+      assert(dashTradeoffTxt.includes('总拖期减少 2 小时') && dashTradeoffTxt.includes('（双方共同排齐 3 批内）'), 'R2-B2: DashboardCandidatePanels 部分共同批收益附带括号说明');
+      assert(!dashTradeoffTxt.includes('（双方共同排齐 5 批内）'), 'R2-B2: DashboardCandidatePanels 全量覆盖不重复加注');
+    }
+
+    // 7. P8 契约：五档筛选芯片替换下拉框 + 同分面 keep / 换分面清空不谎报 0 + 普通交期行换设备数 + A→B→A 切回不吞 + 过渡态推荐文案与已确认返回上下文
+    {
+      // 7a. RunDecisionDetails.Pane：无影响档位 <select>；点档位芯片在途保留同分面五档计数；改 delivery_filter 换分面在途清空计数不误显 0 批；普通交期行可比显换设备数、不可比不谎报 0。
+      const p8State = hooks(), p8Waiting = [];
+      const p8Ctx = createSandbox({
+        react: p8State.React,
+        stubs: {
+          'RunDecisionAPI.js': { ...API, decisionDetails: (run, q, section) => new Promise(resolve => p8Waiting.push({ q: clone(q), section, resolve })) },
+          'resource-contract.js': {},
+        },
+      });
+      const p8Mod = runFiles(p8Ctx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'shared/session/query.js', 'BatchContract.js', 'PlanGanttModel.js', 'RunCandidateModel.js', 'RunOperationEffort.jsx', 'RunDecisionDetails.jsx'])('RunDecisionDetails.jsx');
+      const p8Props = { result: clone(summaryPayload), stale: false, section: 'delivery', query: {}, onQuery: v => { p8Props.query = v; }, ...detailPaneDefaults };
+      let p8Tree;
+      const p8Render = async () => { for (let i = 0; i < 3; i++) { p8Tree = p8State.render(() => expand(p8Mod.Pane(p8Props))); p8State.flush(); await turns(); } };
+      await p8Render();
+      assert(!nodes(p8Tree).some(n => n.type === 'label' && text(n).includes('影响档位') && nodes(n).some(c => c.type === 'select')), 'P8: 方案对比页退役影响档位 <select> 下拉框');
+      const initStrip = nodes(p8Tree).find(n => n.props && n.props.className === 'wb-impact-summary');
+      assert(initStrip && !text(initStrip).includes('0 批'), 'P8: 首次读取到达前汇总条不误显 0 批');
+      const p8First = detailsFixture('batches', p8Waiting[0].q);
+      p8First.data.impact_summary = { red: 2, orange: 1, yellow: 3, green: 4, neutral: 0 };
+      p8First.data.items[0] = { ...p8First.data.items[0], color_tier: 'yellow', machine_change_count: 2, operation_changes_state: 'complete' };
+      p8Waiting[0].resolve(p8First);
+      await p8Render();
+      assert(text(nodes(p8Tree).find(n => n.props && n.props.className === 'wb-impact-summary')).includes('新增超期 2 批'), 'P8: 渲染后端交付的五档计数');
+      const mcBadge = nodes(p8Tree).find(n => n.props && n.props['data-impact-machine-changes']);
+      assert(mcBadge && text(mcBadge) === '换设备 2 道' && mcBadge.props.className === 'rd-badge', 'P8/A5/B7: 直接消费可空 machine_change_count 并仅挂共享 .rd-badge');
+      // A5：后端对不可比行直接返回 machine_change_count: null，可比零换设备返回 0；前端均不渲染「换设备」噪音徽章，也不保留前端二次门槛。
+      for (const value of [null, 0]) {
+        const hiddenData = clone(p8First.data);
+        hiddenData.items[0].machine_change_count = value;
+        const hiddenTree = expand(h(p8Mod.BatchList, { data: hiddenData, difference: false, selectedRef: null, onSelect() {}, onPinBatch() {}, onPinAndReplan() {}, pinBusy: false, stale: false, liveBatchState: { entries: new Map(), errors: new Set() } }));
+        assert(!nodes(hiddenTree).some(n => n.props && n.props['data-impact-machine-changes']) && !text(hiddenTree).includes('换设备 0 道') && !text(hiddenTree).includes('换设备 2 道'),
+          'P8/A5: machine_change_count=' + String(value) + ' 不渲染换设备徽章');
+      }
+      // 值班台逐批表不再以 delivery_comparable 吞掉合法 machine_change_count，且 machine_change_count: null 不渲染徽章。
+      {
+        const dashState = hooks(), dashCtx = createSandbox({ react: dashState.React });
+        const dashRun = runFiles(dashCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'WorkbenchPlanImpact.jsx', 'DashboardCandidatePanels.jsx']);
+        const DashMod = dashRun('DashboardCandidatePanels.jsx');
+        const PlanImpactMod = dashRun('WorkbenchPlanImpact.jsx');
+        assert.equal(PlanImpactMod.default, undefined, 'P8/B7: WorkbenchPlanImpact 移除冗余 default 导出');
+        const side = { completion_state: 'complete', planned_finish: '2026-10-11T10:00:00', partial_planned_finish: null, scheduled_operation_count: 2, unscheduled_operation_count: 0, ordinary_unscheduled_operation_count: 0, deferred_operation_count: 0, risk: 'on_time', delay_hours: 0, due_date: '2026-10-12', due_state: 'specified', due_issue: null, delivery_source: 'planned', priority: 'urgent' };
+        const dashTree = expand(h(DashMod.Batches, {
+          data: {
+            baseline: { available: true },
+            summary: { before: { closed_out_batch_count: 0, completed_actual_batch_count: 0 }, after: { closed_out_batch_count: 0, completed_actual_batch_count: 0 } },
+            batches: [
+              { batch_ref: '1'.repeat(48), batch_id: 'B-MC', part_label: '件1', color_tier: 'yellow', before: side, after: side, delay_delta_hours: null, delivery_comparable: false, machine_change_count: 3, is_pinned: true, still_overdue: false, due_date_changed: false, attribution_kind: 'plan_difference', reason_code: null },
+              { batch_ref: '2'.repeat(48), batch_id: 'B-NULL', part_label: '件2', color_tier: 'neutral', before: side, after: side, delay_delta_hours: null, delivery_comparable: true, machine_change_count: null, is_pinned: false, still_overdue: false, due_date_changed: false, attribution_kind: null, reason_code: null },
+            ],
+          },
+          selected: null,
+          onSelect() {},
+        }));
+        const bMcRow = nodes(dashTree).find(n => n.props && n.props['data-comparison-batch'] === '1'.repeat(48));
+        const bNullRow = nodes(dashTree).find(n => n.props && n.props['data-comparison-batch'] === '2'.repeat(48));
+        assert(text(bMcRow).includes('换设备 3 道'), 'P8/A5: 值班台直接消费 machine_change_count，不受 delivery_comparable=false 误拦');
+        assert(!text(bNullRow).includes('换设备'), 'P8/A5: 值班台 machine_change_count=null 不展示换设备徽章');
+        assert(!nodes(bMcRow).some(n => n.props && typeof n.props.className === 'string' && /\b(rd-rush|rd-pinned|rd-overdue|rd-due-changed|rd-attribution|rd-reason|rd-machine-changes)\b/.test(n.props.className)),
+          'P8/B7: ImpactBadges 已剥离 7 个无消费者纯装饰类名');
+      }
+      // 仅切换单个档位芯片（all -> red）：同分面身份不变，读取在途保留五档计数（含 新增超期 2 批）
+      const redChip = nodes(p8Tree).find(n => n.type === 'button' && n.props && n.props['data-color-tier'] === 'red');
+      redChip.props.onClick();
+      await p8Render();
+      const p8BatchReads = p8Waiting.filter(item => item.section === 'batches');
+      assert.equal(p8BatchReads.length, 2);
+      assert.equal(p8BatchReads[1].q.color_tier, 'red');
+      const keepStrip = nodes(p8Tree).find(n => n.props && n.props.className === 'wb-impact-summary');
+      assert(text(keepStrip).includes('新增超期 2 批'), 'P8: 仅切换档位在途通过 useQuery.keep 保留同分面五档计数');
+      // 改 delivery_filter 换分面身份：新计数到达前清掉旧计数且不误显 0 批
+      p8Props.query = { ...p8Props.query, delivery_filter: 'overdue' };
+      await p8Render();
+      const switchedStrip = nodes(p8Tree).find(n => n.props && n.props.className === 'wb-impact-summary');
+      assert(!text(switchedStrip).includes('新增超期 2 批') && !text(switchedStrip).includes('0 批'), 'P8: 改筛选换分面身份后新计数到达前不保留旧数也不误显 0 批');
+      p8State.unmount();
+
+      // 7b. A→B→A 切回不吞 + 控件即时跟随最新 query 意图 + 过渡态推荐文案 + 返回上下文仅发布已确认范围
+      const abaState = hooks(), abaPending = [], abaSnapshots = [];
+      const abaCtx = createSandbox({
+        react: abaState.React,
+        stubs: {
+          'WorkbenchPageContext.jsx': { useSnapshot: (val, active) => abaSnapshots.push({ val: clone(val), active: Boolean(active) }) },
+          'RunDecisionAPI.js': { ...API, decisionSummary: (_r, q) => new Promise(resolve => abaPending.push({ q: clone(q), resolve })) },
+          'RunDecisionDetails.jsx': { Pane: 'detail-pane' },
+        },
+      });
+      const abaComp = runFiles(abaCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'RunDecisionMetrics.jsx', 'RunDecisionRecommendation.jsx', 'shared/session/query.js', 'RunDecisionComparison.jsx'])('RunDecisionComparison.jsx');
+      let abaTree;
+      const abaRender = async () => {
+        for (let i = 0; i < 3; i++) {
+          abaTree = abaState.render(() => expand(abaComp.Workspace({ ...workspaceDefaults, initialContext: { run_ref: runRef }, runHistoryReturn, onNavigate() {}, renderAdoption: () => null })));
+          abaState.flush(); await turns();
+        }
+      };
+      await abaRender();
+      assert.equal(abaPending.length, 1);
+      const mkSummary = (selRef, { official = false, attribution = 'plan_difference' } = {}) => {
+        const res = clone(summaryPayload);
+        res.data.scope = {
+          ...comparisonScope({ selected_candidate_ref: selRef, ...(official ? { comparison_mode: 'admission_official', reference_candidate_ref: undefined } : {}) }),
+          resource_refs: { machine: [], operator: [] }, batch_count: 1, operation_count: 1,
+        };
+        res.data.baseline = official
+          ? { kind: 'admission_official', candidate_ref: null, baseline_ref: 'e'.repeat(48), version: 2, label: '正式计划第 2 版', state: 'available', source_candidate_ref: null }
+          : { ...res.data.baseline, candidate_ref: res.data.scope.reference.candidate_ref };
+        res.data.reference_attributions = {
+          admission_official: attribution,
+          [first]: selRef === first ? null : attribution,
+          [recommended]: selRef === recommended ? null : attribution,
+          [third]: selRef === third ? null : attribution,
+        };
+        return bindRecommendationScope(res);
+      };
+      abaPending[0].resolve(mkSummary(third, { official: true, attribution: 'site_deviation' }));
+      await abaRender();
+      assert.equal(abaSnapshots.at(-1).active, true, 'P8: 已确认结果发布返回上下文');
+      const refOptions = () => {
+        const sel = nodes(abaTree).find(n => n.type === 'select' && n.props && n.props['aria-label'] === '候选比较基准');
+        return nodes(sel).filter(n => n.type === 'option').map(n => ({ value: n.props.value, text: text(n) }));
+      };
+      assert(refOptions().find(o => o.value === 'admission_official').text === '正式计划第 2 版（现场偏差）', 'A4: 已确认结果展示正式版标签与归因后缀');
+      assert(refOptions().find(o => o.value === first).text.includes('（现场偏差）'), 'A4: 已确认结果展示候选对照归因后缀');
+      // A(third) -> B(first) 在途：卡片不被 disabled 锁死、选中态跟随最新意图 B、撤下旧 referenceOptionSuffix/tradeoffs/Differences、保固定容器与主理由
+      const cardBtn = ref => nodes(nodes(abaTree).find(n => n.props && n.props['data-decision-candidate'] === ref)).find(n => n.props && n.props.className === 'rd-candidate-choice');
+      cardBtn(first).props.onClick();
+      await abaRender();
+      assert.equal(abaPending.length, 2);
+      assert.equal(abaPending[1].q.selected_candidate_ref, first);
+      assert.equal(cardBtn(first).props['aria-pressed'], true, 'P8: 过渡期候选卡片选中态跟随最新意图 B');
+      assert.equal(cardBtn(third).props.disabled, false, 'P8: 过渡期候选卡片不因 loading 锁死，允许立即切回 A');
+      assert.equal(abaSnapshots.at(-1).active, false, 'P8: 过渡态不发布未确认返回上下文');
+      assert.equal(refOptions().find(o => o.value === 'admission_official').text, '相对正式计划', 'A4: 过渡态正式版选项退回通用标签且不拼旧归因后缀');
+      assert(!refOptions().some(o => o.text.includes('现场偏差') || o.text.includes('方案差')), 'A4: 过渡态下拉选项不拼旧 referenceOptionSuffix');
+      const recNode = () => nodes(abaTree).find(n => n.props && n.props['aria-label'] === '推荐方案与推荐理由');
+      assert(text(nodes(recNode()).find(n => n.props && n.props.className === 'rd-recommend-cause')).includes(data.selection_basis.explanation.headline), 'P8: 过渡态保留固定推荐理由');
+      assert(nodes(recNode()).some(n => n.type === 'details' && n.props && n.props.className === 'rd-recommend-evidence'), 'A4: 过渡态保留推荐详情容器不卸载');
+      assert(!nodes(recNode()).some(n => n.props && n.props.className === 'rd-tradeoffs'), 'A4: 过渡态推荐详情隐藏旧 tradeoffs');
+      assert(!nodes(recNode()).some(n => n.props && typeof n.props.className === 'string' && n.props.className.includes('rd-recommend-differences')), 'A4: 过渡态推荐详情隐藏旧差值表');
+      assert(!text(recNode()).includes('双方工序都已排齐'), 'A4: 过渡态推荐详情隐藏旧共同批提示');
+      assert(text(recNode()).includes('正在读取对照'), 'P8: 过渡态基准相关差值明标「正在读取对照」');
+      // B 仍在途时立即切回 A(third)：绝不被旧 data.scope.selected_candidate_ref === third 吞掉！
+      cardBtn(third).props.onClick();
+      await abaRender();
+      assert.equal(abaPending.length, 3, 'P8: A→B→A 切回必须发起回到 A 的新读取，绝不吞掉');
+      assert.equal(abaPending[2].q.selected_candidate_ref, third);
+      assert.equal(cardBtn(third).props['aria-pressed'], true, 'P8: 切回 A 后选中态立即回到 A');
+      // 晚到的 B 返回必须被忽略，仍保持过渡态且不泄漏 B 的归因/差值
+      abaPending[1].resolve(mkSummary(first, { official: false, attribution: 'plan_difference' }));
+      await abaRender();
+      assert.equal(cardBtn(third).props['aria-pressed'], true, 'A4: 晚到 B 被忽略，选中态保持最新意图 A');
+      assert.equal(abaSnapshots.at(-1).active, false, 'A4: 晚到 B 被忽略，不提前发布返回上下文');
+      assert(!nodes(recNode()).some(n => n.props && n.props.className === 'rd-tradeoffs'), 'A4: 晚到 B 被忽略，仍隐藏 tradeoffs');
+      assert(!refOptions().some(o => o.text.includes('方案差') || o.text.includes('现场偏差')), 'A4: 晚到 B 被忽略，不泄漏 B 的归因后缀');
+      // 最新 A 结果到位后，归因后缀、tradeoffs、差值表与返回上下文同批恢复
+      abaPending[2].resolve(mkSummary(third, { official: true, attribution: 'plan_difference' }));
+      await abaRender();
+      assert.equal(abaSnapshots.at(-1).active, true, 'A4: 最新 A 到位后恢复发布返回上下文');
+      assert.equal(refOptions().find(o => o.value === 'admission_official').text, '正式计划第 2 版（方案差）', 'A4: 最新结果到位后正式版标签与归因后缀同批恢复');
+      assert(refOptions().find(o => o.value === first).text.includes('（方案差）'), 'A4: 最新结果到位后候选归因后缀同批恢复');
+      assert(nodes(recNode()).some(n => n.props && n.props.className === 'rd-tradeoffs'), 'A4: 最新结果到位后 tradeoffs 同批恢复');
+      assert(nodes(recNode()).some(n => n.props && typeof n.props.className === 'string' && n.props.className.includes('rd-recommend-differences')), 'A4: 最新结果到位后差值表同批恢复');
+      assert(text(recNode()).includes('双方工序都已排齐'), 'A4: 最新结果到位后共同批提示同批恢复');
+      abaState.unmount();
+    }
+    // B1-Sched UX Perfection: 指标表按 common 分层（主表 + 可折叠「更多指标」）、partial 横幅按 has_window_truncation 条件展示调期按钮、外协/零工时点展示保真。
+    {
+      const detailsTree = expand(h(D.Details, { data, selectedRef: third }));
+      const coreTable = nodes(detailsTree).find(n => n.type === 'table' && n.props['aria-label'] === '全部候选核心指标比较');
+      const moreDetails = nodes(detailsTree).find(n => n.type === 'details' && n.props['data-rd-more-metrics']);
+      const coreKeys = nodes(coreTable).filter(n => n.props && n.props['data-metric-key']).map(n => n.props['data-metric-key']);
+      const moreKeys = nodes(moreDetails).filter(n => n.props && n.props['data-metric-key']).map(n => n.props['data-metric-key']);
+      assert.deepStrictEqual(coreKeys, data.metric_definitions.filter(d => d.common !== false).map(d => d.key), 'B1-Sched: 主指标表仅展示 common !== false 指标');
+      assert.deepStrictEqual(moreKeys, data.metric_definitions.filter(d => d.common === false).map(d => d.key), 'B1-Sched: 更多指标折叠区承接 common === false 指标');
+      assert(text(moreDetails).replace(/\s+/g, '').includes('更多指标·' + moreKeys.length + '项'), 'B1-Sched: 折叠标题展示更多指标数量');
+
+      const DetailsMod = getBaseMod('RunDecisionDetails.jsx');
+      const extWithSupplier = expand(h(DetailsMod.Arrangement, {
+        row: { source: 'external', start: range_start, end: range_end, supplier: { ref: 'a'.repeat(48), label: '华东热处理' }, machine: null, operator: null, duration_seconds: 3600, data_gaps: [] },
+        absent: false, state: { status: 'scheduled' }, codes: {},
+      }));
+      assert(text(extWithSupplier).includes('外协供应商：华东热处理') && !text(extWithSupplier).includes('设备：未记录'), 'B1-Sched: 外协工序显示供应商而不误报设备/人员未记录');
+      const extNoSupplier = expand(h(DetailsMod.Arrangement, {
+        row: { source: 'external', start: range_start, end: range_end, supplier: null, machine: null, operator: null, duration_seconds: 3600, data_gaps: [] },
+        absent: false, state: { status: 'scheduled' }, codes: {},
+      }));
+      assert(text(extNoSupplier).includes('未指定外协供应商') && !text(extNoSupplier).includes('设备：未记录'), 'B1-Sched: 缺供应商的外协工序按共同执行主体说法显示未指定外协供应商');
+      const zeroPoint = expand(h(DetailsMod.Arrangement, {
+        row: { source: 'internal', start: range_start, end: range_start, machine: { ref: 'b'.repeat(48), label: '车床' }, operator: { ref: 'c'.repeat(48), label: '张三' }, duration_seconds: 0, occupied_segments: [], data_gaps: [] },
+        absent: false, state: { status: 'scheduled' }, codes: {},
+      }));
+      assert(text(zeroPoint).includes('零工时工序'), 'B1-Sched: duration_seconds===0 明确标注零工时工序');
+
+      // PartialReasonBanner：仅在选中 partial 候选且 has_window_truncation === true 时渲染「调整结束日期重新排产」按钮，直接消费归档 replan_input。
+      for (const [hasTruncation, expectedBtn] of [[true, true], [false, false]]) {
+        const partialPayload = clone(summaryPayload);
+        const replanInput = {
+          batch_refs: ['b'.repeat(48)],
+          start_date: '2026-11-01',
+          end_date: '2026-11-07',
+          ready_check: true,
+          material_strategy: 'stage',
+          missing_resource_policy: 'auto_assign',
+          completed_policy: 'preserve_actuals',
+          hold_window: null,
+          time_budget_seconds: 30,
+        };
+        partialPayload.data.replan_input = replanInput;
+        const target = partialPayload.data.candidates.find(c => c.candidate_ref === third);
+        target.status = 'partial';
+        target.unplanned_reason_summary = {
+          has_window_truncation: hasTruncation,
+          items: [{ code: hasTruncation ? 'schedule_window_exceeded' : 'fixed_successor_deadline_exceeded', label: hasTruncation ? '超出排产结束日期' : '受固定后道约束无法排入', operation_count: 2 }],
+        };
+        const navs = [], pState = hooks();
+        const pCtx = createSandbox({
+          react: pState.React,
+          stubs: {
+            'WorkbenchPageContext.jsx': { useSnapshot: () => {} },
+            'RunDecisionAPI.js': { ...API, decisionSummary: async () => partialPayload },
+            'RunDecisionDetails.jsx': { Pane: 'detail-pane' },
+          },
+        });
+        const pComp = runFiles(pCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'RunDecisionMetrics.jsx', 'RunDecisionRecommendation.jsx', 'shared/session/query.js', 'RunDecisionComparison.jsx'])('RunDecisionComparison.jsx');
+        let pTree;
+        for (let i = 0; i < 3; i++) {
+          pTree = pState.render(() => expand(pComp.Workspace({ ...workspaceDefaults, initialContext: { run_ref: runRef, candidate_ref: third }, onNavigate: (v, c) => navs.push({ v, c }) })));
+          pState.flush(); await turns();
+        }
+        const banner = nodes(pTree).find(n => n.props && n.props['data-partial-reason-banner']);
+        assert(banner, 'B1-Sched: partial 候选展示未排原因横幅');
+        const adjustBtn = nodes(banner).find(n => n.props && n.props['data-adjust-end-date']);
+        assert.equal(Boolean(adjustBtn), expectedBtn, 'B1-Sched: 仅 has_window_truncation 时渲染调整结束日期按钮');
+        if (adjustBtn) {
+          assert.equal(adjustBtn.props.disabled, false, 'B1-Sched: liveSelected 与 liveData.replan_input 就绪时可点击');
+          adjustBtn.props.onClick();
+          assert.equal(navs.at(-1).v, 'run');
+          assert.deepEqual(
+            Object.fromEntries(Object.entries(navs.at(-1).c).filter(([k]) => k !== 'return_to')),
+            replanInput,
+            'B1-Sched: 改期重排完整透传后端归档 replan_input'
+          );
+          assert.equal(navs.at(-1).c.return_to.view, 'analysis');
+        }
+        pState.unmount();
+      }
+      // R2 B2：读回过渡态（stale：read.result 为 null、仅留 read.shown）时，改期重排按钮保持禁用且不触发导航。
+      {
+        const stalePayload = clone(summaryPayload);
+        stalePayload.data.replan_input = { batch_refs: ['b'.repeat(48)], start_date: '2026-11-01', end_date: '2026-11-07' };
+        const staleTarget = stalePayload.data.candidates.find(c => c.candidate_ref === third);
+        staleTarget.status = 'partial';
+        staleTarget.unplanned_reason_summary = {
+          has_window_truncation: true,
+          items: [{ code: 'schedule_window_exceeded', label: '超出排产结束日期', operation_count: 1 }],
+        };
+        const staleNavs = [], sState = hooks();
+        const sCtx = createSandbox({
+          react: sState.React,
+          stubs: {
+            'WorkbenchPageContext.jsx': { useSnapshot: () => {} },
+            // 方案对比摘要（keep 为排产编号）停在过渡展示态；完整指标、采用记录等子读取在本场景不发起。
+            'shared/session/query.js': {
+              useQuery: (load, deps, { keep } = {}) => keep === runRef
+                ? { result: null, shown: stalePayload, loading: true, error: null, reload: () => {} }
+                : { result: null, shown: null, loading: false, error: null, reload: () => {} },
+            },
+            'RunDecisionDetails.jsx': { Pane: 'detail-pane' },
+          },
+        });
+        const sComp = runFiles(sCtx, ['WorkbenchFormat.js', 'RunGenerationContract.js', 'WorkbenchTerms.js', 'RunDecisionMetrics.jsx', 'RunDecisionRecommendation.jsx', 'RunDecisionComparison.jsx'])('RunDecisionComparison.jsx');
+        const sTree = sState.render(() => expand(sComp.Workspace({ ...workspaceDefaults, initialContext: { run_ref: runRef, candidate_ref: third }, onNavigate: (v, c) => staleNavs.push({ v, c }) })));
+        const staleBtn = nodes(sTree).find(n => n.props && n.props['data-adjust-end-date']);
+        assert(staleBtn && staleBtn.props.disabled === true, 'R2 B2: 过渡展示态（!liveSelected）改期重排按钮必须禁用');
+        staleBtn.props.onClick();
+        assert.equal(staleNavs.length, 0, 'R2 B2: 过渡展示态点击改期重排按钮不得触发导航');
+        sState.unmount();
+      }
+    }
   }
   console.log('decision comparison contract: unified candidates/formal scope, business-objective recommendation/completion, unified process read/export, single-leaf paging/export, verified curve segments, cancellation and original-viewer gantt return passed');
 }

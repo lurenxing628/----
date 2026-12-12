@@ -1,12 +1,19 @@
 """AS-owned fixtures: actual SQLite, actual ledger, actual scheduling engine."""
 
+from datetime import datetime
+
 import pytest
 
 from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.models.workbench_preflight import admit_preflight_input
 from core.services.workbench.execution.ledger import ExecutionLedgerService
+from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.facts.plan_closeout import closeout_scope
-from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
+from core.services.workbench.facts.production_capture import (
+    ProductionFactsCapture,
+    official_baseline,
+    resolve_active_scope,
+)
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.run_input_rows import admit_run_dispositions
 from core.services.workbench.run.compute import compute_candidate_run
@@ -73,7 +80,7 @@ class RunCase(LedgerCase):
             capture.bind_scope(resolve_active_scope(self.conn, batch_refs=run_input.settings["batch_refs"]))
             version = max((row["version"] for row in capture.table("ScheduleHistory")), default=0)
             closeout_by_batch = closeout_scope(capture.table("BatchOperations"), set(selected),
-                                               capture.latest_plan_rows(version))
+                                               capture.active_chassis_scope(version).batch_ids)
             facts = PreflightFacts(self.conn, ledger=scope, capture=capture)
             closure = closure_projections(facts, closeout_by_batch)
             return run_execution_projections(run_input.dates.start, closure, facts=facts)
@@ -106,33 +113,65 @@ def run_case(schema_conn):
     yield case
 
 
-def admitted_dispositions(conn, settings, projections):
+DEFAULT_EVALUATED_AT = datetime(2026, 9, 10, 12)
+
+
+def admitted_dispositions(conn, settings, projections, *, evaluated_at=DEFAULT_EVALUATED_AT):
     """The operation dispositions an admission classifies and archives for these settings."""
-    return prepare_run_input(conn, settings, projections).dispositions
+    return prepare_run_input(conn, settings, projections, evaluated_at=evaluated_at).dispositions
 
 
-def compute_admitted(conn, settings, projections, dispositions):
-    """Worker form: one production capture, its projections and the admission's dispositions in one read snapshot."""
+def compute_admitted(conn, settings, projections, dispositions, *, evaluated_at=DEFAULT_EVALUATED_AT):
+    """Worker form: freeze a real scoped archive, then compute from ArchivedFactsCapture without live DB access."""
     admitted = admit_run_dispositions(dispositions)
     run_input = admit_preflight_input(settings)
     with candidate_read_snapshot(conn):
         capture = ProductionFactsCapture(conn)
         capture.bind_scope(resolve_active_scope(conn, batch_refs=run_input.settings["batch_refs"]))
-        return compute_candidate_run(conn, run_input, projections, capture=capture, dispositions=admitted)
+        baseline_version = official_baseline(capture)["version"]
+        busy_refs = [
+            ref
+            for ref, row in projections.by_ref.items()
+            if row.execution_state != "unreported"
+        ]
+        archive = capture.scoped_archive(
+            run_input.settings["batch_refs"],
+            baseline_version=baseline_version,
+            busy_operation_refs=busy_refs,
+        )
+    return compute_candidate_run(
+        run_input,
+        projections,
+        capture=ArchivedFactsCapture(archive),
+        dispositions=admitted,
+        evaluated_at=evaluated_at,
+    )
 
 
-def compute_run(conn, settings, projections):
+def compute_run(conn, settings, projections, *, evaluated_at=DEFAULT_EVALUATED_AT):
     """Admit, then compute as the worker does."""
-    return compute_admitted(conn, settings, projections, admitted_dispositions(conn, settings, projections))
+    return compute_admitted(
+        conn,
+        settings,
+        projections,
+        admitted_dispositions(conn, settings, projections, evaluated_at=evaluated_at),
+        evaluated_at=evaluated_at,
+    )
 
 
-def prepare_run_input(conn, settings, projections, **kwargs):
+def prepare_run_input(conn, settings, projections, *, evaluated_at=DEFAULT_EVALUATED_AT, **kwargs):
     """Production preparation form: input admitted on the submit side, caller-owned facts bound to one capture."""
     run_input = admit_preflight_input(settings)
     with candidate_read_snapshot(conn), PreflightFacts.open(conn) as facts:
         facts.capture.bind_scope(resolve_active_scope(conn, batch_refs=run_input.settings["batch_refs"]))
-        return prepare_business_input(conn, run_input, projections, facts=facts,
-                                      selection=select_scope(facts, run_input.settings["batch_refs"]), **kwargs)
+        return prepare_business_input(
+            run_input,
+            projections,
+            facts=facts,
+            selection=select_scope(facts, run_input.settings["batch_refs"]),
+            evaluated_at=evaluated_at,
+            **kwargs,
+        )
 
 
 def unchanged(case, action):

@@ -528,7 +528,6 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
 
     op_calls, task_calls, rev_calls, selected_ref_calls = [], [], [], []
     orig_ops = WorkbenchExecutionRepository.operation_rows
-    orig_tasks = WorkbenchExecutionRepository.task_rows
     orig_selected_refs = WorkbenchCalibrationQueryRepository.selected_report_refs
     orig_content = calibration_samples.content_text
 
@@ -537,11 +536,14 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
         "operation_rows",
         lambda repo, refs: (op_calls.append(list(refs)), orig_ops(repo, refs))[1],
     )
-    monkeypatch.setattr(
-        WorkbenchExecutionRepository,
-        "task_rows",
-        lambda repo, refs, plan_ref: (task_calls.append(list(refs)), orig_tasks(repo, refs, plan_ref))[1],
-    )
+    for name in ("in_use_task_rows", "archived_task_rows"):
+        orig_tasks = getattr(WorkbenchExecutionRepository, name)
+        monkeypatch.setattr(
+            WorkbenchExecutionRepository,
+            name,
+            lambda repo, refs, plan_ref, orig_tasks=orig_tasks: (
+                task_calls.append(list(refs)), orig_tasks(repo, refs, plan_ref))[1],
+        )
     monkeypatch.setattr(
         WorkbenchCalibrationQueryRepository,
         "selected_report_refs",
@@ -561,7 +563,9 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
             read = service.read(CalibrationQuery())
             assert op_calls == [] and task_calls == []
             assert selected_ref_calls == [] and rev_calls == []
-        list_data = calibration_workspace(evaluate_calibration(read, as_of=NOW), CalibrationQuery(), clamp_page=True)
+        list_data = calibration_workspace(
+            evaluate_calibration(read, as_of=NOW), CalibrationQuery(), clamp_page=True, check_suggestion_ref=None
+        )
     finally:
         case.conn.set_trace_callback(None)
     assert op_calls == [] and task_calls == []

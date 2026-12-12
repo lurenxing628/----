@@ -456,9 +456,10 @@ def test_storage_keeps_in_range_cycles_and_bumps_their_source_revisions(tmp_path
 def _context_and_arrival(conn):
     """One batch external operation with its frozen merged-group context, and one material arrival and reviewed row."""
     _cycles(conn)
+    conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('BX', 'P', 1)")
     op_id = conn.execute(
         "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, source, supplier_id, ext_days) "
-        "VALUES ('B-ext', 'B', 1, 'Heat', 'external', 'S', 2)"
+        "VALUES ('BX-ext', 'BX', 1, 'Heat', 'external', 'S', 2)"
     ).lastrowid
     tpl_id = conn.execute("SELECT id FROM PartOperations WHERE part_no='P' AND seq=1").fetchone()[0]
     tpl_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1", (str(tpl_id),)).fetchone()[0]
@@ -637,13 +638,13 @@ def test_storage_keeps_every_datetime_instant_as_the_same_exact_integer(tmp_path
         assert tuple(stored) == ("integer", instant, "integer", instant)
 
 
-def test_empty_file_db_bootstraps_v52_in_single_pass(tmp_path):
+def test_empty_file_db_bootstraps_current_version_in_single_pass(tmp_path):
     fresh_db = tmp_path / "fresh_single_pass.db"
     fresh_db.touch()
     database.ensure_schema(str(fresh_db), LOGGER)
     with database.get_connection(str(fresh_db)) as conn:
         version_row = conn.execute("SELECT version FROM SchemaVersion WHERE id = 1").fetchone()
-        assert version_row is not None and version_row[0] == CURRENT_SCHEMA_VERSION == 52
+        assert version_row is not None and version_row[0] == CURRENT_SCHEMA_VERSION
 
 
 def test_storage_types_operation_names_and_piece_ids(tmp_path):

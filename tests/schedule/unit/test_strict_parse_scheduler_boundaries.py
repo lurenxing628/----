@@ -102,7 +102,7 @@ def test_native_preparation_caches_due_dates_for_piece_batches_and_preserves_val
     prep = prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=[piece_op], batches=batches,
         required_hours_by_op_id=required_hours_by_op_id([piece_op], batches), seed_results=[], resource_pool=DISABLED_RESOURCE_POOL,
-        outside_occupancies=(),
+        historical_occupancies=(),
         graph_ready_context=None)
 
     piece_batch = prep.operation_batch(piece_op, batches["B1"])
@@ -119,7 +119,7 @@ def test_native_preparation_caches_due_dates_for_piece_batches_and_preserves_val
     bad_prep = prepare_native_schedule_inputs(
         {}, scheduler=scheduler, operations=bad_ops, batches=invalid_batches,
         required_hours_by_op_id=required_hours_by_op_id(bad_ops, invalid_batches), seed_results=[],
-        outside_occupancies=(),
+        historical_occupancies=(),
         resource_pool=DISABLED_RESOURCE_POOL, graph_ready_context=None)
     assert bad_prep.all_batch_due_dates_valid() is False
     with pytest.raises(ValidationError) as due_exc:

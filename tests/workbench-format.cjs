@@ -165,11 +165,23 @@ if (process.argv[2] === '--timezone') {
   assert.equal(F.number(1234.5678, { digits: 3, trim: true }), '1,234.568');
   assert.equal(F.hours(0.05, { digits: 3, trim: true }), '0.05 小时');
   assert.equal(F.hours(3.25, { digits: 2 }), '3.25 小时');
-  for (const hours of [0.123451, 0.123452, 1e-25, Number.MIN_VALUE]) {
+  for (const hours of [0.123451, 0.123452, 0.0625, 5 / 60]) {
     assert.equal(F.hours(hours, { exact: true }), String(hours) + ' 小时');
   }
+  assert.equal(F.hours(0, { exact: true }), '0 小时');
   assert.equal(F.number(-0, { exact: true }), '0');
   invalid(() => F.hours(1, { exact: 'yes' }));
+  invalid(() => F.hours(1, { magnitude: 'yes' }));
+  for (const bad of [{ magnitude: true }, { magnitude: false }, { magnitude: 'yes' }, { exact: 'yes' }]) invalid(() => F.number(1, bad));
+  for (const bad of [{ exact: true }, { exact: false }, { exact: 'yes' }, { magnitude: true }, { magnitude: false }, { magnitude: 'yes' }]) invalid(() => F.percent(0.5, bad));
+  // 浏览态工时最多 3 位小数，非零极小值写“不到 0.001 小时”，不与合法 0 混淆。
+  assert.equal(F.hours(0, { digits: 3, trim: true, magnitude: true }), '0 小时');
+  assert.equal(F.hours(-0, { digits: 3, trim: true, magnitude: true }), '0 小时');
+  assert.equal(F.hours(5 / 60, { digits: 3, trim: true, magnitude: true }), '0.083 小时');
+  assert.equal(F.hours(0.0004, { digits: 3, trim: true, magnitude: true }), '不到 0.001 小时');
+  assert.equal(F.hours(0.0625, { digits: 3, trim: true, magnitude: true }), '0.063 小时');
+  assert.equal(F.hours(1.5, { digits: 3, trim: true, magnitude: true }), '1.5 小时');
+  assert.equal(F.hours(null, { digits: 3, trim: true, magnitude: true }), '未知');
   for (const days of [0.00001, 0.04, 0.25, 3.25, 6.75]) {
     assert.equal(F.number(days, { digits: 20, trim: true }), String(days), 'entered external days must remain visible');
   }
@@ -183,12 +195,30 @@ if (process.argv[2] === '--timezone') {
   assert.equal(F.percent(1, 0), '100%');
   assert.equal(F.percent(1.2), '120.0%');
   assert.equal(F.percent(-0.125, 2), '-12.50%');
-  const maxPercentDigits = '17976931348623157' + '0'.repeat(294);
-  assert.equal(F.percent(Number.MAX_VALUE), maxPercentDigits.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.0%');
+  // 资源展示统一为“编码 · 名称”，仅完整编码前缀加分隔符去重，严防 M1 误吞 M10。
+  assert.equal(F.resourceLabel('3140073', '三坐标立式加工中心 CFV1050i'), '3140073 · 三坐标立式加工中心 CFV1050i');
+  assert.equal(F.resourceLabel('M1', 'M10 加工中心'), 'M1 · M10 加工中心');
+  assert.equal(F.resourceLabel('M1', 'M10'), 'M1 · M10');
+  assert.equal(F.resourceLabel('M1', 'M1 加工中心'), 'M1 · 加工中心');
+  assert.equal(F.resourceLabel('M1', 'M1  车床'), 'M1 · 车床');
+  assert.equal(F.resourceLabel('M1', 'M1 · 加工中心'), 'M1 · 加工中心');
+  assert.equal(F.resourceLabel('M1', 'M1·车床'), 'M1 · 车床');
+  assert.equal(F.resourceLabel('M1', 'M1 ·车床'), 'M1 · 车床');
+  assert.equal(F.resourceLabel('M1', 'M1· 车床'), 'M1 · 车床');
+  assert.equal(F.resourceLabel('M1', 'M1'), 'M1');
+  assert.equal(F.resourceLabel('M1', ''), 'M1');
+  assert.equal(F.resourceLabel('M1', null), 'M1');
+  assert.equal(F.resourceLabel('', '三坐标立式加工中心 CFV1050i'), '三坐标立式加工中心 CFV1050i');
+  assert.equal(F.resourceLabel(null, '三坐标立式加工中心 CFV1050i'), '三坐标立式加工中心 CFV1050i');
+  assert.equal(F.resourceLabel(null, undefined), '未知');
+  assert.equal(F.resourceLabel('', ''), '未知');
   for (const value of ['12', false, true, NaN, Infinity, -Infinity, {}, []]) invalid(() => F.number(value));
   for (const digits of [-1, 21, 1.5, '2', null]) invalid(() => F.number(1, { digits }));
   for (const value of ['0.1', Infinity, NaN, false]) invalid(() => F.percent(value));
   for (const digits of [-1, 21, 1.5, '2', null]) invalid(() => F.percent(0.5, digits));
+  assert.equal(F.reportRevisionValue('effective_processing_hours', null, { hoursApplicable: true }), '未知');
+  assert.equal(F.reportRevisionValue('effective_processing_hours', null, { hoursApplicable: false }), '不适用');
+  assert.equal(F.reportRevisionValue('completed_quantity', null, { hoursApplicable: false }), '未知');
   assert(Object.isFrozen(F));
   for (const timezone of ['Asia/Shanghai', 'UTC', 'America/New_York']) {
     const result = spawnNodeSync([__filename, '--timezone'], { env: { ...process.env, TZ: timezone } }, `WorkbenchFormat (${timezone})`);
