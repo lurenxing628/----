@@ -417,7 +417,7 @@ class TestV5AuditFixes(unittest.TestCase):
             try:
                 m5.OUT_DIR = td
                 m5.PACKETS_DIR = pkts_dir
-                m5.run_14_case_regression = lambda m1, m2, m3_fe, po_ast: [
+                m5.run_14_case_regression = lambda m1, m2, m3_fe, dml_ast: [
                     {"id": "CE-1", "target": "forced_fail", "expectation": "fail", "passed": False, "evidence": "forced_failure"}
                 ]
                 rc = m5.main(["--fail-on-regression"])
@@ -767,25 +767,13 @@ class TestV5AuditFixes(unittest.TestCase):
         self.assertIsNotNone(expected)
         self.assertEqual(run_v5_v8_cov.load_official_contracts(), expected)
 
-    def test_20_ce14_ast_locates_part_operation_repo_three_subquery_updates(self):
-        info = m5._locate_part_operation_repo_subquery_updates()
-        self.assertEqual(
-            set(info["method_spans"].keys()),
-            {"invalidate_op_type_confirmations", "invalidate_supplier_confirmations"},
-        )
-        updates = info["subquery_updates"]
-        self.assertEqual(len(updates), 3, f"Expected 3 subquery UPDATEs, got {updates}")
-        self.assertEqual(
-            sum(1 for u in updates if u["method"] == "invalidate_op_type_confirmations"),
-            1,
-        )
-        self.assertEqual(
-            sum(1 for u in updates if u["method"] == "invalidate_supplier_confirmations"),
-            2,
-        )
-        for u in updates:
-            lo, hi = info["method_spans"][u["method"]]
-            self.assertTrue(lo <= u["line"] <= hi, f"UPDATE line {u} outside method span {(lo, hi)}")
+    def test_20_ce14_ast_locates_operation_log_repo_subquery_delete(self):
+        info = m5._locate_operation_log_repo_subquery_dml()
+        self.assertEqual(set(info["method_spans"].keys()), {"delete_oldest_before"})
+        stmts = info["subquery_dml"]
+        self.assertEqual(len(stmts), 1, f"Expected 1 subquery DELETE, got {stmts}")
+        lo, hi = info["method_spans"]["delete_oldest_before"]
+        self.assertTrue(lo <= stmts[0]["line"] <= hi, f"DELETE line {stmts[0]} outside method span {(lo, hi)}")
 
     def test_21_ce7_runs_real_ts_classifier_on_synthetic_fixture(self):
         ok, ev, hits = m5._run_synthetic_ce7_ts_classifier()
@@ -1312,7 +1300,7 @@ class TestV5AuditFixes(unittest.TestCase):
             orig_pkts = m5.PACKETS_DIR
             m5.PACKETS_DIR = td
             try:
-                po_ast = m5._locate_part_operation_repo_subquery_updates()
+                dml_ast = m5._locate_operation_log_repo_subquery_dml()
                 ce6_loc = m5._locate_part_repo_create_reread()
                 base_m1 = {"hits": [], "stats": {"select_star_all_json_consumed_excluded_count": 0}}
                 base_m2 = {"hits": []}
@@ -1342,7 +1330,7 @@ class TestV5AuditFixes(unittest.TestCase):
                 reg_ce6_pass = [{"id": "CE-6", "passed": True, "evidence": "write_table='Parts', table='WorkbenchEntityRefs', reread_kind='trigger_or_derived_reread'"}]
                 ep06_empty = m5._summarize_ep06_status(base_m1, m4_empty, ep_locs)
                 fk_empty = {"baseline_rev": m5._PRE_FIX_BASELINE_REV, "hits": [], "open": [], "verified": [], "verdict_counts": {v: 0 for v in m1.FK_ACCESS_VERDICTS}, "fixed_since_baseline": [], "baseline_gaps_no_longer_fk": []}
-                idx_empty = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_empty, base_arc, po_ast, ep_locs, reg_ce6_pass, ep06_empty, fk_empty)
+                idx_empty = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_empty, base_arc, dml_ast, ep_locs, reg_ce6_pass, ep06_empty, fk_empty)
                 ep06_entry = next(p for p in idx_empty if p["id"] == "V5_EP06")
                 self.assertEqual(ep06_entry["category"], "resolved_historical_defect")
                 with open(ep06_entry["file"], encoding="utf-8") as fh:
@@ -1357,7 +1345,7 @@ class TestV5AuditFixes(unittest.TestCase):
                     {"callsites": ["data/repositories/workbench_preflight_facts_repo.py:99"]}
                 ]
                 ep06_hit = m5._summarize_ep06_status(base_m1, m4_ep06_hit, ep_locs)
-                idx_ep06_dyn = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_ep06_hit, base_arc, po_ast, ep_locs, reg_ce6_pass, ep06_hit, fk_empty)
+                idx_ep06_dyn = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_ep06_hit, base_arc, dml_ast, ep_locs, reg_ce6_pass, ep06_hit, fk_empty)
                 self.assertEqual(next(p for p in idx_ep06_dyn if p["id"] == "V5_EP06")["category"], "new_candidate_sql_perf")
                 ledger_ep06_dyn = m5._build_dynamic_findings_ledger(base_m2, base_m3_ep, m4_ep06_hit, base_arc, ep_locs, ep06_hit, fk_empty)
                 self.assertEqual(next(x for x in ledger_ep06_dyn if x["ep"] == "V5_EP06")["status"], "CONFIRMED_OPEN")
@@ -1383,7 +1371,7 @@ class TestV5AuditFixes(unittest.TestCase):
                         "count": 2,
                     }
                 ]
-                idx_wrong = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_wrong_site, base_arc, po_ast, ep_locs, reg_ce6_pass, ep06_empty, fk_empty)
+                idx_wrong = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_wrong_site, base_arc, dml_ast, ep_locs, reg_ce6_pass, ep06_empty, fk_empty)
                 with open(next(p for p in idx_wrong if p["id"] == "V5_EP18")["file"], encoding="utf-8") as fh:
                     ep18_md_wrong = fh.read()
                 self.assertIn("未观测到", ep18_md_wrong)
@@ -1404,7 +1392,7 @@ class TestV5AuditFixes(unittest.TestCase):
                         "count": 3,
                     }
                 ]
-                idx_obs = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_observed, base_arc, po_ast, ep_locs, reg_ce6_pass, ep06_empty, fk_empty)
+                idx_obs = m5.generate_20_evidence_packets(base_m1, base_m2, base_m3_fe, base_m3_ep, m4_observed, base_arc, dml_ast, ep_locs, reg_ce6_pass, ep06_empty, fk_empty)
                 with open(next(p for p in idx_obs if p["id"] == "V5_EP18")["file"], encoding="utf-8") as fh:
                     ep18_md_obs = fh.read()
                 self.assertIn("实测捕获 1 组", ep18_md_obs)
@@ -1637,9 +1625,9 @@ class TestV5AuditFixes(unittest.TestCase):
         from core.infrastructure.schema_declaration import load_schema_sql
         from core.infrastructure.sqlite_udf import configure_connection
         from core.models.supplier import Supplier
+        from data.repositories.base_repo import BaseRepository
         from data.repositories.machine_repo import MachineRepository
         from data.repositories.supplier_repo import SupplierRepository
-        from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 
         # (1) R6-MAJ2: Same-code Machine('M1') vs Supplier('M1') NEVER misattributes Machine lookup to Suppliers trigger!
         orig_state = m4._STATE
@@ -1660,14 +1648,15 @@ class TestV5AuditFixes(unittest.TestCase):
             # Tx 2: create Supplier M1 via production SupplierRepository, then read BOTH machine M1 and supplier M1
             conn.execute("BEGIN IMMEDIATE")
             SupplierRepository(conn).create(Supplier(supplier_id="M1", name="同号外协商"))
-            id_repo = WorkbenchIdentityRepository(conn)
-            machine_id = id_repo.find_active("machine", "M1")
-            supplier_id = id_repo.find_active("supplier", "M1")
+            # The ledger only records SQL issued from a core/data/web frame, so the two equality reads go through BaseRepository.
+            identity_sql = "SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs WHERE kind = ? AND entity_key = ? AND active = 1"
+            machine_id = BaseRepository(conn).fetchone(identity_sql, ("machine", "M1"))
+            supplier_id = BaseRepository(conn).fetchone(identity_sql, ("supplier", "M1"))
             conn.execute("COMMIT")
             conn.close()
             self.assertIsNotNone(machine_id)
             self.assertIsNotNone(supplier_id)
-            self.assertNotEqual(machine_id.ref, supplier_id.ref)
+            self.assertNotEqual(machine_id["ref"], supplier_id["ref"])
             derived_recs = [
                 rec for rec in st.tx_wr_key_matched.values()
                 if rec.get("write_table") == "Suppliers"
@@ -2192,7 +2181,7 @@ class TestV5AuditFixes(unittest.TestCase):
             orig_pkts = m5.PACKETS_DIR
             m5.PACKETS_DIR = td
             try:
-                po_ast = m5._locate_part_operation_repo_subquery_updates()
+                dml_ast = m5._locate_operation_log_repo_subquery_dml()
                 ep_locs = m5._locate_shared_ep_positions()
                 base_m1 = {"hits": [], "stats": {"select_star_all_json_consumed_excluded_count": 0}}
                 base_m2 = {"hits": []}
@@ -2221,13 +2210,13 @@ class TestV5AuditFixes(unittest.TestCase):
                 reg_ce6_fail = [{"id": "CE-6", "passed": False, "evidence": "caught=False, reread_kind=None"}]
                 ep06_st = m5._summarize_ep06_status(base_m1, m4_empty, ep_locs)
                 idx_fail = m5.generate_20_evidence_packets(
-                    base_m1, base_m2, base_m3_fe, base_m3_ep, m4_empty, base_arc, po_ast, ep_locs, reg_ce6_fail, ep06_st,
+                    base_m1, base_m2, base_m3_fe, base_m3_ep, m4_empty, base_arc, dml_ast, ep_locs, reg_ce6_fail, ep06_st,
                     {"baseline_rev": m5._PRE_FIX_BASELINE_REV, "hits": [], "open": [], "verified": [], "verdict_counts": {v: 0 for v in m1.FK_ACCESS_VERDICTS}, "fixed_since_baseline": [], "baseline_gaps_no_longer_fk": []},
                 )
                 ep08_md = pathlib.Path(next(p for p in idx_fail if p["id"] == "V5_EP08")["file"]).read_text(encoding="utf-8")
                 self.assertIn("1 次 `UPDATE`", ep08_md)
                 self.assertIn("<=3", ep08_md)
-                for tbl_name in ("SideBatches", "OperationCatalog", "SideOperations", "SideResources", "SideResourceDays", "CatalogMachines"):
+                for tbl_name in ("SideBatches", "OperationCatalog", "SideOperations", "CatalogMachines"):
                     self.assertIn(tbl_name, ep08_md)
                 ep18_md = pathlib.Path(next(p for p in idx_fail if p["id"] == "V5_EP18")["file"]).read_text(encoding="utf-8")
                 self.assertIn("CE-6 自动化回归验证 FAIL：caught=False, reread_kind=None", ep18_md)

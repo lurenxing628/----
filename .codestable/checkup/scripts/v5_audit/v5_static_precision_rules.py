@@ -4965,7 +4965,7 @@ def run_tx_write_then_reread_analysis(
     changed: Set[str],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """V5 Fixed `v5_tx_write_then_reread`:
-    1. Top-level SQL verb separation already excludes `subquery_inside_dml` (`PartOperationRepository.{invalidate_op_type_confirmations,invalidate_supplier_confirmations}` in `part_operation_repo.py` = 0 FP!).
+    1. Top-level SQL verb separation already excludes `subquery_inside_dml` (`OperationLogRepository.delete_oldest_before` in `operation_log_repo.py` = 0 FP!).
     2. Explicitly requires TWO SEPARATE SQL STATEMENTS (`leaf_sql_line` & `exec_call_id` distinct).
     3. Classifies post-write multi-row aggregate / derived-state sync reads (`GROUP BY`/`SUM`/`COUNT`
        or batch active-row scans that sync a derived summary table like `_sync_operation_states`) as

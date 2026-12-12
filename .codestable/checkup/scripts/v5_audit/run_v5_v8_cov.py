@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -26,7 +27,10 @@ PARSER_SCRIPT = Path(_SCRIPT_DIR) / "parse_v8_cov_v5.cjs"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from scripts.workbench.node_runtime import execute_selected_node, select_node_runtime  # noqa: E402
-from tests.workbench.test_ui_refinement_node_contracts import test_shared_ui_node_contract  # noqa: E402
+from tests.workbench.test_ui_refinement_node_contracts import (  # noqa: E402
+    history_condition_field_sets,
+    test_shared_ui_node_contract,
+)
 from web.routes.workbench.navigation_metadata import NAVIGATION_RULES  # noqa: E402
 
 
@@ -98,6 +102,9 @@ def main() -> None:
     contracts = load_official_contracts()
     base_env = dict(os.environ)
     base_env["WORKBENCH_NAVIGATION_RULES"] = json.dumps(NAVIGATION_RULES)
+    # 历史契约的条件字段与官方登记入口同源：取自真实历史响应，流程临时库放仓外。
+    with tempfile.TemporaryDirectory(prefix="v5_history_fields_") as history_dir:
+        base_env["WORKBENCH_HISTORY_CONDITION_FIELDS"] = json.dumps(history_condition_field_sets(Path(history_dir)))
 
     explicit_node = (base_env.get("APS_V5_NODE_BIN") or "").strip() or None
     runtime = select_node_runtime(base_env, explicit_node=explicit_node)

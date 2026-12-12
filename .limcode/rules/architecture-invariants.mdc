@@ -19,7 +19,7 @@ core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessI
   ├─→ core/services/scheduler/（SolverInput/SolverResources、CalendarEngine、CalendarAdmin）
   │     ↓
   │   core/algorithms/ → core/algorithm_runtime/ → core/algorithm_contracts/
-  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 52）
+  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 53）
         ↑
       core/infrastructure/（连接、事务、Schema 契约、备份与安全文件边界）
 ```
@@ -98,4 +98,4 @@ core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessI
 
 ## 关键技术选型（变更前必须创建 ADR）
 
-Python 3.8 | Flask 2.3.3 | SQLite（Schema v52） | openpyxl 3.0.10（表格文件读写只用 openpyxl） | React 18.3.1（宿主 esbuild 离线编译 ESM，目标 Chrome 109） | PyInstaller 4.10
+Python 3.8 | Flask 2.3.3 | SQLite（Schema 版本见 `migration_state.CURRENT_SCHEMA_VERSION`） | openpyxl 3.0.10（表格文件读写只用 openpyxl） | React 18.3.1（宿主 esbuild 离线编译 ESM，目标 Chrome 109） | PyInstaller 4.10

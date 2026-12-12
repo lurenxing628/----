@@ -625,7 +625,7 @@ def test_seed_and_schedule_checks_validation_can_adopt_without_removed_scope_com
         def command(self, path: str, write_context: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
             assert path.endswith("/scheduling/candidates/cand-1/adopt")
             assert write_context == {"write_token": "tok-2"}
-            assert payload["confirm"] is True
+            assert payload == {"reason": "ROUTEDEMO 隔离库样例重跑", "declared_operator": "route_demo"}
             return {"data": {"official_plan": {"version": 3, "plan_ref": "plan-3"}}}
 
     class FakeInjector:

@@ -43,7 +43,7 @@ py -3.8 -m venv .venv
 - 联网准备机运行 `python scripts/prepare_win7_offline.py download`，把源码与 `offline/win7/` 一起带到 Win7 SP1 x64 / PowerShell 5.1 打包机；执行 `setup_win7_build.bat` 后运行 `build_win7_portable.bat`，生成并检查 `dist/APS_Portable_Win7_x64.zip`，无需 Inno Setup。
 - 目标机完整解压后双击 `启动_排产系统_Chrome.bat`；无需管理员安装，也无需选择本地账户或域账户。
 - 数据库、备份、日志和浏览器配置统一放在便携目录内的 `user-data/`；目录必须对当前账户可写，同一份数据一次只允许一个实例使用。
-- `aps-portable.txt` 标记阻止便携版读取外部数据路径环境变量（本版已移除 Windows 注册表读取）。本版固定数据库结构版本 `v52`，不接收 `v51` 及更早旧库（或高于 `v52` 的新版库）及异版备份（启动阶段直连旧库或新版库会拒绝启动，主程序退出码 `14`、便携启动器 BAT/`Start.cmd` 返回 `6`，并在 `launcher.log` 与 `aps_launch_error.txt` 直接写出明确的 `SchemaVersion` 版本不兼容提示；工作台系统维护恢复选入旧版或新版备份时原数据库没有改动，软件不停机，界面返回 409 `backup_version_incompatible` 并直接展示版本不兼容提示，详细 `SchemaVersion` 原因写入服务端日志；无法读取、文件损坏、空文件或结构不完整仍返回 409 `backup_integrity_failed`「所选备份无法读取、文件损坏或结构不完整，原数据库没有改动，软件照常可用，不用重启。请换一个完整备份再试。」）；旧版目录或历史安装版请原样保留备查，新便携包首次启动建立 `v52` 空库（基础资料、零件工艺与批次通过工作台模板导入导出迁入），仅同为 `v52` 的备份可在系统维护页恢复，首次启动不会自动迁移旧库。
+- `aps-portable.txt` 标记阻止便携版读取外部数据路径环境变量（本版已移除 Windows 注册表读取）。程序只接收与自己同一数据库结构版本（`CURRENT_SCHEMA_VERSION`）且结构一致的库与备份，不升级迁移旧库（启动阶段直连旧版或新版库会拒绝启动，主程序退出码 `14`、便携启动器 BAT/`Start.cmd` 返回 `6`，并在 `launcher.log` 与 `aps_launch_error.txt` 直接写出明确的 `SchemaVersion` 版本不兼容提示；系统管理 → 备份恢复选入旧版或新版备份时原数据库没有改动，软件不停机，界面返回 409 `backup_version_incompatible` 并直接展示写明两边版本号的提示；无法读取、文件损坏、空文件或结构不完整仍返回 409 `backup_integrity_failed`）。换新版本程序时旧目录原样保留备查，新包首次启动建立空库、不会自动迁移旧库；拿不准是否同版本时可拿旧备份在新目录试恢复，版本不同时按说明书「换到新库」列导入资料，步骤见随包 `README_PORTABLE.txt` 与 `DELIVERY_WIN7.md`。
 - Chrome109 运行时只保证打开 APS 本地页面，不承诺完整桌面 Chrome 能力。
 - 构建、升级、数据迁移与 PowerShell 5.1 编码约定见 `DELIVERY_WIN7.md`。
 - 构建依赖锁定在 `requirements-win7-build.txt`；随包 `WIN7_ACCEPTANCE.txt` 提供实机验收及记录表。只拿 GitHub 源码不能离线出包，须先备齐上述材料。

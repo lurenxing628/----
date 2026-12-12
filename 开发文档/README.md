@@ -18,7 +18,7 @@
 - [试调、联动重排与条件试算整体方案](../.codestable/roadmap/trial-scenario-planning/trial-scenario-planning-roadmap.md)：2026-10-13 留存，完整联动重排与条件试算路线图预留未启动（基础手动试调工作台已上线）。包含行业做法、现有基础、交互与计算设计、性能取舍、分阶段依赖和验收场景。
 - [APS 与项目管理系统的试调实践调研](../.codestable/compound/2026-10-13-explore-aps-trial-scenario-practices.md)：七款产品的具体机制、资源条件试算、共享资料边界及来源。
 - [统一优化与业务多方案重构设计](../.codestable/features/2026-10-13-unified-scheduling-optimization/unified-scheduling-optimization-design.md)：已落地实现。取消固定图档，保留最多三份有真实业务取舍的方案；涵盖最好结果共享、跨目标去重、总预算、速度质量验收及排产决策工作台衔接。
-- [APS 全局架构收敛设计与一次性迁移方案](../.codestable/roadmap/aps-architecture-consolidation/aps-architecture-consolidation-roadmap.md)：历史阶段定稿（2026-11-10 `A0`～`A5` 收敛阶段曾以当时 Schema v45 与 7 条命令回执协议为阶段基线；现行已推进至 v52 单机离线定型，架构现状见 `../.codestable/architecture/workbench-shell.md` 与 `service-scheduler.md`）。
+- [APS 全局架构收敛设计与一次性迁移方案](../.codestable/roadmap/aps-architecture-consolidation/aps-architecture-consolidation-roadmap.md)：历史阶段定稿（2026-11-10 `A0`～`A5` 收敛阶段曾以当时 Schema v45 与 7 条命令回执协议为阶段基线；现行 Schema 版本以 `core/infrastructure/migration_state.py` 的 `CURRENT_SCHEMA_VERSION` 为准，架构现状见 `../.codestable/architecture/workbench-shell.md` 与 `service-scheduler.md`）。
 
 ### 当前排产实测
 

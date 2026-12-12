@@ -28,7 +28,7 @@ items:
     status: completed
     feature: null
     minimal_loop: false
-    notes: 持久存储与Schema(v45)零变更，无需离线数据转换器或离线对账脚本；各业务域统一为先验轻量修订指纹、按用途取完整关系闭包（batch/scope.py支持batch_closure目标零件及外协组闭包加载，列表/选择/导出跳过无消费workflow_snapshot，workbench_batch_facts_repo.py大参数集走SELECT rowid AS rowid分块查询并配合单参CTE下推超32,766参数过滤；process/scope.py、resource/scope.py、execution/field_workspace_scope.py、execution/actual_gantt_scope.py、trial/piece_scope.py显式事实作用域单向供数），删除self._snapshot临时属性偷渡与_RawProcessFacts(dict)偷跑SQL，领域层收口capabilities/blocked_reasons；抽离web/routes/workbench/commands.py通用命令路由，同包同步切换后端7条回执链路（5类数据库命令共享WorkbenchCommandService四字段信封，排产受理与系统维护外部日志各保其职）、全部前端回执消费者、错误回执expect与契约fixture，删除校准采用404特判
+    notes: 持久存储与Schema(v45)零变更，无需离线数据转换器或离线对账脚本；各业务域统一为先验轻量修订指纹、按用途取完整关系闭包（batch/scope.py支持batch_closure目标零件及外协组闭包加载，列表/选择/导出跳过无消费workflow_snapshot，workbench_batch_fact_reads.py大参数集走SELECT rowid AS rowid分块查询并配合单参CTE下推超32,766参数过滤；process/scope.py、resource/scope.py、execution/field_workspace_scope.py、execution/actual_gantt_scope.py、trial/piece_scope.py显式事实作用域单向供数），删除self._snapshot临时属性偷渡与_RawProcessFacts(dict)偷跑SQL，领域层收口capabilities/blocked_reasons；抽离web/routes/workbench/commands.py通用命令路由，同包同步切换后端7条回执链路（5类数据库命令共享WorkbenchCommandService四字段信封，排产受理与系统维护外部日志各保其职）、全部前端回执消费者、错误回执expect与契约fixture，删除校准采用404特判
   - slug: tooling-definition
     description: A4 保留quality_gate_shared.py公共底座，落地单一GateCheckSpec，删除0调用死代码孤岛与重复pyright并退役临时扫描器
     depends_on: [ownership-contracts]

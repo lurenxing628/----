@@ -1545,10 +1545,10 @@ def _eval_ast_str_variants(node: ast.AST, env: Dict[str, List[str]]) -> List[str
     return []
 
 
-def _locate_part_operation_repo_subquery_updates() -> Dict[str, Any]:
-    """Use Python AST to locate `PartOperationRepository` target method spans and subquery UPDATE calls."""
-    rel = "data/repositories/part_operation_repo.py"
-    target_methods = ("invalidate_op_type_confirmations", "invalidate_supplier_confirmations")
+def _locate_operation_log_repo_subquery_dml() -> Dict[str, Any]:
+    """Use Python AST to locate the `OperationLogRepository.delete_oldest_before` span and its single-statement subquery DELETE."""
+    rel = "data/repositories/operation_log_repo.py"
+    target_methods = ("delete_oldest_before",)
     src = pathlib.Path(os.path.join(REPO_ROOT, rel)).read_text(encoding="utf-8")
     tree = ast.parse(src, filename=rel)
 
@@ -1560,9 +1560,9 @@ def _locate_part_operation_repo_subquery_updates() -> Dict[str, Any]:
                 module_env[stmt.targets[0].id] = vals
 
     method_spans: Dict[str, Tuple[int, int]] = {}
-    subquery_updates: List[Dict[str, Any]] = []
+    subquery_dml: List[Dict[str, Any]] = []
     for cls in tree.body:
-        if not isinstance(cls, ast.ClassDef) or cls.name != "PartOperationRepository":
+        if not isinstance(cls, ast.ClassDef) or cls.name != "OperationLogRepository":
             continue
         for item in cls.body:
             if not isinstance(item, ast.FunctionDef) or item.name not in target_methods:
@@ -1590,10 +1590,10 @@ def _locate_part_operation_repo_subquery_updates() -> Dict[str, Any]:
                     and node.args
                 ):
                     sql_variants = _eval_ast_str_variants(node.args[0], local_env)
-                    if any("UPDATE " in s.upper() and "SELECT " in s.upper() for s in sql_variants):
-                        subquery_updates.append({"method": item.name, "line": int(node.lineno)})
+                    if any("DELETE " in s.upper() and "SELECT " in s.upper() for s in sql_variants):
+                        subquery_dml.append({"method": item.name, "line": int(node.lineno)})
 
-    subquery_updates.sort(key=lambda x: (x["line"], x["method"]))
+    subquery_dml.sort(key=lambda x: (x["line"], x["method"]))
     all_lines = [ln for span in method_spans.values() for ln in span]
     span_start = min(all_lines) if all_lines else 0
     span_end = max(all_lines) if all_lines else 0
@@ -1602,7 +1602,7 @@ def _locate_part_operation_repo_subquery_updates() -> Dict[str, Any]:
         "method_spans": method_spans,
         "span_start": span_start,
         "span_end": span_end,
-        "subquery_updates": subquery_updates,
+        "subquery_dml": subquery_dml,
     }
 
 
@@ -1732,14 +1732,14 @@ def _execute_h01_post_candidate_history() -> Tuple[bool, str]:
                 version, plan_ref, adopted_at, batch_count, op_count,
                 request_key, source_kind, source_ref,
                 run_ref, baseline_kind, baseline_captured_at, baseline_captured_task_count,
-                material_policy_json, deferred_operation_ids_json,
+                material_policy_json,
                 plan_start_time, plan_end_time, end_includes_point,
                 gantt_node_count, gantt_graph_json
             ) VALUES (
                 1, ?, '2026-11-27T08:00:00', 1, 3,
                 ?, 'candidate_adoption', ?,
                 ?, 'empty', '2026-11-27T08:00:00', 0,
-                '{}', '[]',
+                '{}',
                 '2026-11-27T08:00:00', '2026-11-27T10:00:00', 0,
                 0, '{}'
             )""",
@@ -2176,7 +2176,7 @@ def run_14_case_regression(
     m1: Dict[str, Any],
     m2: Dict[str, Any],
     m3_fe: Dict[str, Any],
-    po_ast: Dict[str, Any],
+    dml_ast: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     import v5_unified_plugin as m4_plugin
 
@@ -2660,31 +2660,26 @@ def run_14_case_regression(
         ce13_ev,
     )
 
-    # CE-14: AST-located PartOperationRepository target methods (3 subquery UPDATEs, 0 FP in & out of span) & workbench_execution_report_repo.py (BOTH `append_many` AND `append_void`!)
-    po_spans = po_ast["method_spans"]
-    po_subquery_updates = po_ast["subquery_updates"]
-    po_all_hits = [
+    # CE-14: AST-located OperationLogRepository.delete_oldest_before (1 subquery DELETE, 0 FP in & out of span) & workbench_execution_report_repo.py (BOTH `append_many` AND `append_void`!)
+    dml_spans = dml_ast["method_spans"]
+    dml_subquery_stmts = dml_ast["subquery_dml"]
+    dml_all_hits = [
         h for h in m2["hits"]
         if h["rule"] == "v5_tx_write_then_reread"
-        and h["path"] == "data/repositories/part_operation_repo.py"
+        and h["path"] == "data/repositories/operation_log_repo.py"
     ]
 
-    def _in_po_target_spans(line_no: int) -> bool:
-        return any(lo <= line_no <= hi for lo, hi in po_spans.values())
+    def _in_dml_target_spans(line_no: int) -> bool:
+        return any(lo <= line_no <= hi for lo, hi in dml_spans.values())
 
-    ce14_po_in_span_fp = [h for h in po_all_hits if _in_po_target_spans(int(h.get("line", 0)))]
-    ce14_po_out_span_fp = [h for h in po_all_hits if not _in_po_target_spans(int(h.get("line", 0)))]
+    ce14_dml_in_span_fp = [h for h in dml_all_hits if _in_dml_target_spans(int(h.get("line", 0)))]
+    ce14_dml_out_span_fp = [h for h in dml_all_hits if not _in_dml_target_spans(int(h.get("line", 0)))]
     ce14_er_fp = [
         h for h in m2["hits"]
         if h["rule"] == "v5_tx_write_then_reread"
         and h["path"] == "data/repositories/workbench_execution_report_repo.py"
     ]
-    po_methods_ok = (
-        set(po_spans.keys()) == {"invalidate_op_type_confirmations", "invalidate_supplier_confirmations"}
-        and len(po_subquery_updates) == 3
-        and sum(1 for u in po_subquery_updates if u["method"] == "invalidate_op_type_confirmations") == 1
-        and sum(1 for u in po_subquery_updates if u["method"] == "invalidate_supplier_confirmations") == 2
-    )
+    dml_methods_ok = set(dml_spans.keys()) == {"delete_oldest_before"} and len(dml_subquery_stmts) == 1
     er_samples = m2["stats"]["tx_reread"]["excluded_post_write_aggregation"]
     er_append_many_excl = any(
         isinstance(x, dict)
@@ -2702,17 +2697,17 @@ def run_14_case_regression(
     )
     _add(
         "CE-14",
-        f"part_operation_repo.py:{po_ast['span_start']}-{po_ast['span_end']} & workbench_execution_report_repo.py (append_many + append_void)",
-        "AST 定位 `PartOperationRepository` 两目标方法行区间并检出全部 3 条带子查询 `UPDATE`，区间内外均 0 误报，且同时验证 `append_many` 与 `append_void` 均被归入 `post_write_aggregation` 排除",
-        len(ce14_po_in_span_fp) == 0
-        and len(ce14_po_out_span_fp) == 0
+        f"operation_log_repo.py:{dml_ast['span_start']}-{dml_ast['span_end']} & workbench_execution_report_repo.py (append_many + append_void)",
+        "AST 定位 `OperationLogRepository.delete_oldest_before` 行区间并检出其 1 条带子查询 `DELETE`，区间内外均 0 误报，且同时验证 `append_many` 与 `append_void` 均被归入 `post_write_aggregation` 排除",
+        len(ce14_dml_in_span_fp) == 0
+        and len(ce14_dml_out_span_fp) == 0
         and len(ce14_er_fp) == 0
-        and po_methods_ok
+        and dml_methods_ok
         and er_append_many_excl
         and er_append_void_excl,
         (
-            f"po_spans={po_spans}, subquery_updates={po_subquery_updates}, "
-            f"po_in_span_fp={len(ce14_po_in_span_fp)}, po_out_span_fp={len(ce14_po_out_span_fp)}, "
+            f"dml_spans={dml_spans}, subquery_dml={dml_subquery_stmts}, "
+            f"dml_in_span_fp={len(ce14_dml_in_span_fp)}, dml_out_span_fp={len(ce14_dml_out_span_fp)}, "
             f"er_fp={len(ce14_er_fp)}, append_many_excl={er_append_many_excl}, append_void_excl={er_append_void_excl}"
         ),
     )
@@ -3531,7 +3526,7 @@ def generate_20_evidence_packets(
     m3_ep: Dict[str, Any],
     m4: Dict[str, Any],
     arc_probe: Dict[str, Any],
-    po_ast_ep17: Dict[str, Any],
+    dml_ast_ep17: Dict[str, Any],
     ep_locs: Dict[str, Any],
     reg_14: List[Dict[str, Any]],
     ep06_status: Dict[str, Any],
@@ -4036,17 +4031,17 @@ def generate_20_evidence_packets(
         {
             "id": "V5_EP08",
             "slug": "workbench_run_repo_loop_dml_n_plus_1",
-            "title": f"[驳回-假阳性] workbench_run_repo.py:{ep08_lo}-{ep08_hi} 明细写入实为 6 处 `executemany`（旧版被 trace 按行放大）",
+            "title": f"[驳回-假阳性] workbench_run_repo.py:{ep08_lo}-{ep08_hi} 明细写入实为 4 处 `executemany`（旧版被 trace 按行放大）",
             "category": "rejected_false_positive_adjudicated",
             "rule": "v5_loop_dml_n_plus_1 (FIXED_EXECUTEMANY_DEPTH)",
             "motif": "G (Rejected FP)",
             "gate_tier": "夜间统一动态车道（已修 executemany 计数）",
             "location": f"data/repositories/workbench_run_repo.py:{ep08_lo}-{ep08_hi}",
             "symbol": "WorkbenchRunRepository.finish_prepared_decision_read_models",
-            "cluster_scope": "Codex 严审 + 主代理亲核源码实证驳回：`finish_prepared_decision_read_models` 为 1 次 `UPDATE` + `<=3` 条候选 `execute` + 6 张明细表 `executemany`，旧版仅因 trace 将 6 处 `executemany` 按行放大而误报！",
-            "summary": "`finish_prepared_decision_read_models` 先执行 1 次 `UPDATE WorkbenchRunDecisionReadModels`、按候选（最多 3 条）执行 `INSERT INTO WorkbenchRunCandidateReadModels`（`<=3` 次 `execute`），随后对 6 张明细表（`SideBatches`、`OperationCatalog`、`SideOperations`、`SideResources`、`SideResourceDays`、`CatalogMachines`）全部使用 `self.conn.executemany(...)` 批量写入。旧版插件因 SQLite `set_trace_callback` 在 `executemany` 内部按行触发回调，将这 6 处批量写入误放大成逐行 N+1 写入。",
+            "cluster_scope": "Codex 严审 + 主代理亲核源码实证驳回：`finish_prepared_decision_read_models` 为 1 次 `UPDATE` + `<=3` 条候选 `execute` + 4 张明细表 `executemany`，旧版仅因 trace 将 4 处 `executemany` 按行放大而误报！",
+            "summary": "`finish_prepared_decision_read_models` 先执行 1 次 `UPDATE WorkbenchRunDecisionReadModels`、按候选（最多 3 条）执行 `INSERT INTO WorkbenchRunCandidateReadModels`（`<=3` 次 `execute`），随后对 4 张明细表（`SideBatches`、`OperationCatalog`、`SideOperations`、`CatalogMachines`）全部使用 `self.conn.executemany(...)` 批量写入。旧版插件因 SQLite `set_trace_callback` 在 `executemany` 内部按行触发回调，将这 4 处批量写入误放大成逐行 N+1 写入。",
             "prod_callers": [
-                f"`data/repositories/workbench_run_repo.py:{ep08_lo}-{ep08_hi}`（1 次 `UPDATE` + `<=3` 条候选 `execute` + 6 张明细表 `executemany`）"
+                f"`data/repositories/workbench_run_repo.py:{ep08_lo}-{ep08_hi}`（1 次 `UPDATE` + `<=3` 条候选 `execute` + 4 张明细表 `executemany`）"
             ],
             "test_callers": ["`tests/workbench/test_dashboard_api.py`（大字段测试夹具）"],
             "dynamic_evidence": [
@@ -4057,16 +4052,16 @@ def generate_20_evidence_packets(
                         for d in run_dml_dyn[:4]
                     )
                     if run_dml_dyn
-                    else "修复后 0 条 `executemany` 误报（6 处 `executemany` 已按每调用计 1 次批量 DML）"
+                    else "修复后 0 条 `executemany` 误报（4 处 `executemany` 已按每调用计 1 次批量 DML）"
                 ),
             ],
             "schema_context": [
-                "先 1 次 `UPDATE WorkbenchRunDecisionReadModels` + `<=3` 条 `INSERT INTO WorkbenchRunCandidateReadModels`；随后 6 张明细表（`SideBatches`、`OperationCatalog`、`SideOperations`、`SideResources`、`SideResourceDays`、`CatalogMachines`）均以 `executemany` 批量写入"
+                "先 1 次 `UPDATE WorkbenchRunDecisionReadModels` + `<=3` 条 `INSERT INTO WorkbenchRunCandidateReadModels`；随后 4 张明细表（`SideBatches`、`OperationCatalog`、`SideOperations`、`CatalogMachines`）均以 `executemany` 批量写入"
             ],
             "ast_probe_origin": ["N/A（`_TrackedConnection._v5_executemany_depth` 抑制按行 trace 回调的负控）"],
-            "opposite_path": ["保持现状；1 次 `UPDATE` + `<=3` 候选 `execute` + 6 张明细表 `executemany` 无性能动刀依据"],
+            "opposite_path": ["保持现状；1 次 `UPDATE` + `<=3` 候选 `execute` + 4 张明细表 `executemany` 无性能动刀依据"],
             "snippet_lines": code_window("data/repositories/workbench_run_repo.py", ep08_mid, 10),
-            "recommendation": "REJECTED_FALSE_POSITIVE — 6 张明细表均已使用 `executemany`，旧版误报系 `set_trace_callback` 按行放大所致，已在 `v5_unified_plugin.py` 根治。",
+            "recommendation": "REJECTED_FALSE_POSITIVE — 4 张明细表均已使用 `executemany`，旧版误报系 `set_trace_callback` 按行放大所致，已在 `v5_unified_plugin.py` 根治。",
             "control_label": "rejected_false_positive",
         },
         {
@@ -4385,32 +4380,32 @@ def generate_20_evidence_packets(
         # --- 4 Legit-Boundary Negative Controls ---
         {
             "id": "V5_EP17",
-            "slug": "neg_ctrl_part_operation_repo_dml_subquery",
+            "slug": "neg_ctrl_operation_log_repo_dml_subquery",
             "title": (
-                f"[合法边界负样本] part_operation_repo.py:{po_ast_ep17['span_start']}-{po_ast_ep17['span_end']} "
+                f"[合法边界负样本] operation_log_repo.py:{dml_ast_ep17['span_start']}-{dml_ast_ep17['span_end']} "
                 "单语句 DML 内部子查询"
             ),
             "category": "legit_boundary_negative_control",
             "rule": "v5_tx_write_then_reread (EXCLUDED)",
             "motif": "G (Negative Control)",
             "gate_tier": "反例回归集 (CE-14)",
-            "location": f"data/repositories/part_operation_repo.py:{po_ast_ep17['span_start']}-{po_ast_ep17['span_end']}",
-            "symbol": "PartOperationRepository.invalidate_op_type_confirmations / invalidate_supplier_confirmations",
-            "cluster_scope": "V4 曾误报为高危事务写后回读，V5 按“独立语句 + 同主键”彻底排除两目标方法共 3 条带子查询 UPDATE（区间内外均 0 误报）",
+            "location": f"data/repositories/operation_log_repo.py:{dml_ast_ep17['span_start']}-{dml_ast_ep17['span_end']}",
+            "symbol": "OperationLogRepository.delete_oldest_before",
+            "cluster_scope": "V5 按“独立语句 + 同主键”排除单条 DML 语句内嵌的子查询：目标方法 1 条带子查询 DELETE（区间内外均 0 误报）",
             "summary": (
-                f"`PartOperationRepository` 两目标方法（L{po_ast_ep17['span_start']}-L{po_ast_ep17['span_end']}）中共 "
-                f"{len(po_ast_ep17['subquery_updates'])} 条带子查询 `UPDATE`（行号：{[u['line'] for u in po_ast_ep17['subquery_updates']]}）"
-                "均为单条原子 DML 语句内的子查询，并非写后另起一条 SELECT 重复回读。"
+                f"`OperationLogRepository.delete_oldest_before`（L{dml_ast_ep17['span_start']}-L{dml_ast_ep17['span_end']}）中共 "
+                f"{len(dml_ast_ep17['subquery_dml'])} 条带子查询 `DELETE`（行号：{[u['line'] for u in dml_ast_ep17['subquery_dml']]}）"
+                "为单条原子 DML 语句内的子查询，并非写后另起一条 SELECT 重复回读。"
             ),
-            "prod_callers": ["`PartOperationRepository` 在事务内批量失效关联零件确认状态"],
-            "test_callers": ["CE-14 自动化回归验证 PASS：`po_in_span_fp=0, po_out_span_fp=0`"],
-            "dynamic_evidence": ["动态事务账本确认仅发生原子 `UPDATE` 执行事件，无后续同键回读"],
-            "schema_context": ["涉及表 `Parts`、`PartOperations` 与 `ExternalGroups`（单语句原子操作）"],
-            "ast_probe_origin": ["V5 用 AST 定位两方法区间与 3 条带子查询 UPDATE，并按独立 SQL 语句切分事件自动排除单语句内嵌子查询"],
+            "prod_callers": ["`core/services/system/maintenance/cleanup_task.py` 清理操作日志时按截止时间删除最旧的若干条"],
+            "test_callers": ["CE-14 自动化回归验证 PASS：`dml_in_span_fp=0, dml_out_span_fp=0`"],
+            "dynamic_evidence": ["N/A（本负样本无动态实测；结论来自下方第 6 栏的静态 AST 核对）"],
+            "schema_context": ["涉及表 `OperationLogs`（单语句原子操作）"],
+            "ast_probe_origin": ["V5 用 AST 定位目标方法区间与 1 条带子查询 DELETE，并按独立 SQL 语句切分事件自动排除单语句内嵌子查询"],
             "opposite_path": ["保持原状；任何工具若报此位点均为假阳性"],
             "snippet_lines": code_window(
-                "data/repositories/part_operation_repo.py",
-                po_ast_ep17["subquery_updates"][0]["line"] if po_ast_ep17["subquery_updates"] else po_ast_ep17["span_start"],
+                "data/repositories/operation_log_repo.py",
+                dml_ast_ep17["subquery_dml"][0]["line"] if dml_ast_ep17["subquery_dml"] else dml_ast_ep17["span_start"],
                 12,
             ),
             "recommendation": "NEGATIVE_CONTROL_EXCLUDE — 排除词表：`subquery_inside_dml`。",
@@ -4958,7 +4953,7 @@ def _build_dynamic_findings_ledger(
         "ep": "V5_EP08",
         "status": "REJECTED_FP",
         "title": f"`workbench_run_repo.py:{ep08_lo}-{ep08_hi}` `finish_prepared_decision_read_models`",
-        "detail": f"Codex 实证驳回：L{ep08_lo}-{ep08_hi} 为 1 次 `UPDATE` + `<=3` 候选 `execute` + 6 张明细表 `executemany`（旧版被 trace 将 6 处 `executemany` 按行放大）；修复后已归入 `bulk_executemany_dml`",
+        "detail": f"Codex 实证驳回：L{ep08_lo}-{ep08_hi} 为 1 次 `UPDATE` + `<=3` 候选 `execute` + 4 张明细表 `executemany`（旧版被 trace 将 4 处 `executemany` 按行放大）；修复后已归入 `bulk_executemany_dml`",
     })
     items.append({
         "ep": "V5_EP12",
@@ -5301,12 +5296,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if v4_master is None:
         print("[V5 M5] Note: optional historical baseline v4_master.json not present; running standalone V5 audit.")
 
-    # Single AST parse of part_operation_repo.py shared by CE-14 and EP17.
-    po_ast = _locate_part_operation_repo_subquery_updates()
+    # Single AST parse of operation_log_repo.py shared by CE-14 and EP17.
+    dml_ast = _locate_operation_log_repo_subquery_dml()
 
     # FAIL-BEFORE-PUBLISH: Run 14-case regression suite BEFORE generating/overwriting ANY official outputs!
     print("[V5 M5] Deliverable 2 (Pre-Publish Gate): 14-Case Automated Regression Scorecard...")
-    reg_14 = run_14_case_regression(m1, m2, m3_fe, po_ast)
+    reg_14 = run_14_case_regression(m1, m2, m3_fe, dml_ast)
     reg_pass = sum(1 for c in reg_14 if c["passed"])
     if args.fail_on_regression and reg_pass < len(reg_14):
         print(f"[V5 M5] FAIL: --fail-on-regression active and {len(reg_14) - reg_pass}/{len(reg_14)} regression(s) failed!", file=sys.stderr)
@@ -5366,7 +5361,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ep_locs = _locate_shared_ep_positions()
     ep06_status = _summarize_ep06_status(m1, m4, ep_locs)
     fk_status = _summarize_fk_index_status(m1)
-    packets_idx = generate_20_evidence_packets(m1, m2, m3_fe, m3_ep, m4, arc_probe, po_ast, ep_locs, reg_14, ep06_status, fk_status)
+    packets_idx = generate_20_evidence_packets(m1, m2, m3_fe, m3_ep, m4, arc_probe, dml_ast, ep_locs, reg_14, ep06_status, fk_status)
 
     print("[V5 M5] Deliverable 6: Assembling V5 Rule Census, Master JSON & Markdown Report...")
     rule_census = build_v5_rule_census(m1, m2, m3_fe, m3_ep, m4, n1_rec, arc_probe)

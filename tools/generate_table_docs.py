@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Dict, List
 
 from core.models.workbench_table_catalog import all_descriptors, table_descriptor
-from core.models.workbench_table_descriptor import INSTRUCTION_SHEET, writable_columns
+from core.models.workbench_table_descriptor import CARRY_OVER_HEADING, INSTRUCTION_SHEET, writable_columns
 from tools.long_gate_paths import resolve_repo_root
 
 MANUAL_REL = "static/docs/scheduler_manual.md"
@@ -56,29 +56,31 @@ def sample_table(descriptor: Dict[str, object]) -> List[str]:
 
 
 def table_section(descriptor: Dict[str, object]) -> List[str]:
-    """一张表的完整说明：列表格、通用规则、示例。内容和模板里的「填写说明」表同源。"""
+    """一张表的完整说明：列表格、通用规则、换到新库、示例。内容和模板里的「填写说明」表同源。"""
     lines = [_HINT, ""]
     lines.extend(columns_table(descriptor))
     lines.extend(["", "规则：", ""])
     lines.extend(rules_list(descriptor))
+    lines.extend(["", CARRY_OVER_HEADING + "：" + _cell(descriptor["carry_over"]["rule"])])
     lines.extend(["", "照着填的例子：", ""])
     lines.extend(sample_table(descriptor))
-    lines.extend(["", "下载到的文件里，第一张表是数据表，第二张固定叫「" + INSTRUCTION_SHEET
+    lines.extend(["", "下载到的 Excel 文件里，第一张表是数据表，第二张固定叫「" + INSTRUCTION_SHEET
                   + "」，写的就是上面这些内容。", ""])
     return lines
 
 
 def overview_section() -> List[str]:
-    """总表：有哪些表、各有多少列、一次最多多少行。"""
+    """总表：有哪些表、各有多少列、一次最多多少行、换到新库能不能带过去。"""
     lines = [_HINT, "",
-             "| 表 | 工作表名 | 可填列 | 只读参考列 | 一次最多 | 文件上限 | 写入方式 |",
-             "|---|---|---:|---:|---:|---:|---|"]
+             "| 表 | 工作表名 | 可填列 | 只读参考列 | 一次最多 | 文件上限 | 写入方式 | " + CARRY_OVER_HEADING + " |",
+             "|---|---|---:|---:|---:|---:|---|---|"]
     for descriptor in all_descriptors():
         writable = len(writable_columns(descriptor))
         lines.append("| " + " | ".join([
             _cell(descriptor["display_name"]), _cell(descriptor["sheet_name"]),
             str(writable), str(len(descriptor["columns"]) - writable), str(descriptor["row_limit"]),
             _megabytes(descriptor["byte_limit"]), _cell(" / ".join(descriptor["modes"])),
+            _cell(descriptor["carry_over"]["label"]),
         ]) + " |")
     lines.append("")
     return lines

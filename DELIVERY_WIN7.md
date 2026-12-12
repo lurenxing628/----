@@ -4,15 +4,15 @@
 
 需要每个交付文件都小于 80 MB（严格小于 80,000,000 字节）时，有两条互相独立的分包交付链，按载荷选用：
 
-- **标准分包（含 Chrome109，`scripts/portable_delivery.py`）**：内置 Chrome109 的 `chrome.dll` 单独 ZIP 压缩后仍约 85.3 MB，超过上限，所以先**新建一个全新的空输出目录**，用 7-Zip 把便携目录压成连续分卷 `APS_Portable.7z.001`、`APS_Portable.7z.002`…（严禁复用留有旧分卷的目录，避免上次构建残留尾卷混入本次打包），再由脚本先执行与单 ZIP/直解分包同源的便携目录准入（含当前 `v52` `schema.sql`、`aps-portable.txt` 便携标记、禁带运行态根目录含 `user-data` 与 `sample-context`），并核验 7z 归档头与真实解压结果（拦截尾卷/尾随数据告警，核对 `APS_Portable/` 的目录集合、相对路径与逐文件字节同源一致、拦截空 `user-data/` 等违规目录）后，才封装成编号外层 ZIP：第 1 包带部署脚本（`Install.cmd` / `Install.ps1`）、随包 `7za.exe` 和文件清单，其后每包装一个分卷。目标机把全部编号 ZIP 放在同一目录，只解压第 1 包并运行其中的 `Install.cmd`（调用当前 v52 `Install.ps1`，兼容 Win7 自带 PowerShell 2.0；下文 PowerShell 5.1 要求适用于原构建流水线）：
+- **标准分包（含 Chrome109，`scripts/portable_delivery.py`）**：内置 Chrome109 的 `chrome.dll` 单独 ZIP 压缩后仍约 85.3 MB，超过上限，所以先**新建一个全新的空输出目录**，用 7-Zip 把便携目录压成连续分卷 `APS_Portable.7z.001`、`APS_Portable.7z.002`…（严禁复用留有旧分卷的目录，避免上次构建残留尾卷混入本次打包），再由脚本先执行与单 ZIP/直解分包同源的便携目录准入（含当前程序的 `schema.sql`、`aps-portable.txt` 便携标记、禁带运行态根目录含 `user-data` 与 `sample-context`），并核验 7z 归档头与真实解压结果（拦截尾卷/尾随数据告警，核对 `APS_Portable/` 的目录集合、相对路径与逐文件字节同源一致、拦截空 `user-data/` 等违规目录）后，才封装成编号外层 ZIP：第 1 包带部署脚本（`Install.cmd` / `Install.ps1`）、随包 `7za.exe` 和文件清单，其后每包装一个分卷。目标机把全部编号 ZIP 放在同一目录，只解压第 1 包并运行其中的 `Install.cmd`（调用现行 `Install.ps1`，兼容 Win7 自带 PowerShell 2.0；下文 PowerShell 5.1 要求适用于原构建流水线）：
   1. **前置目录与归档准入**：`-VerifyOnly` 与正式安装均先检查 `support.csv` / `parts.csv`、从编号外层 ZIP 补齐缺失的后续 `.7z.00N` 分卷（在安装根目录 `_p.<8hex>` 暂存目录通过 `7za.exe x` 解压校验 CRC 并核对分卷字节数后移入），并校验 `files.csv` 清单合法性（必含 `aps-portable.txt` / `schema.sql` / `aps-launcher.ps1` 与唯一顶层启动 `.bat`，并拦截违规运行态目录）；在此之上，`-VerifyOnly` 校验模式豁免对已存在目标目录的限制，专门执行 `7za.exe l -slt -sccUTF-8` 核验归档目录与文件清单匹配 `files.csv` 并执行 `7za.exe t` 完整归档完整性测试（两者均拦截 `WARNINGS:` / `There are data after the end of archive` 尾卷告警；该 `7za l` / `7za t` 仅属 `-VerifyOnly` 校验模式，非正式安装共用步骤），正式安装则要求目标目录不存在（全新空目录，已存在目录一律拒绝且不覆写），随后直接进入同卷暂存解压并逐项核验落盘文件；
   2. **同卷暂存解压与原子迁入**：正式安装先在目标目录同卷建立 `_i.<8hex>` 独立暂存目录，在 `7za.exe x` 解压过程中完成全归档 CRC 校验并拦截 `WARNINGS:` / `There are data after the end of archive` 尾卷告警（拒绝混入清单外的残留分卷），再对落盘目录与文件逐项核验（匹配 `files.csv`、拒绝符号链接与违规运行态目录），全部通过后再原子移入新的 `Application` 目录（中途失败不留半截 `Application`，支持原地重试；清理 `_p.<8hex>` / `_i.<8hex>` 暂存目录若遇文件占用或权限异常，会输出 `Cleanup warning` 告警供人工清理，而非无条件静默完成；安装后拉起 Explorer 失败仅作非致命提示，不改写安装成功结果）；
-  3. **启动与数据**：部署完成后运行 `Application/Start.cmd`。首次启动建立 `v52` 空库；需要带同版本业务数据时，部署后复制同为 `v52` 且 Schema 结构一致的 `user-data/`，或从系统维护页恢复同版本且同 `v52` Schema 结构的备份。
+  3. **启动与数据**：部署完成后运行 `Application/Start.cmd`。首次启动建立空库；需要带同一数据库版本的业务数据时，按下文「升级、搬迁与旧安装数据」处理。
 - **直解分包带初始库（`scripts/ready_portable_delivery.py`）**：`python -m scripts.ready_portable_delivery PAYLOAD DATABASE README OUTPUT`（`assets/README_READY.txt` 专用于五分厂演示数据集，含 93 批、858 道工序；交付空库或其他业务库时须传入与实际数据一致的说明文件）生成普通 Deflate 编号 ZIP 组，不带 `Install.cmd`、`7za.exe`，载荷里出现这类旧部署文件或 `.7z` 分卷即拒绝。每个原文件先单独压缩实测，任何一个达到上限就拒绝出包；标准 Chrome109 的 `chrome.dll` 过不了这一关，所以这条链只适用于每个文件单独压缩后都小于上限的载荷。包内根目录是 `APS/`，主程序改名为 `APS.exe`，启动入口改名为 `Start.cmd`，初始库放在 `APS/user-data/db/aps.db`。目标机把全部编号 ZIP 直接解压到同一目录，再运行 `APS/Start.cmd`。
 
-两个脚本的 `--name` 都在读取载荷之前，按生成的编号 ZIP 名（`<name>_01.zip` 起）核对 Win32 合法性：拒绝控制字符、`<>:"/\|?*`，以及第一个点之前的主名是 `CON`、`PRN`、`AUX`、`NUL`、`COM1`～`COM9`、`LPT1`～`LPT9` 的名字（例如 `CON.v1` 被拒，`CON` 生成 `CON_01.zip` 可用）。`ready_portable_delivery.py` 随包的初始库按系统维护恢复同一条准入（`admit_backup`）只读核验，必须是结构完整的 `v52` 库（无表、0 字节、非 `v52` 版本或结构残缺的无效库直接拒绝出包；已初始化且结构完整的 `v52` 空业务库允许通过），核验通过后从该只读连接复制一份一致的 SQLite 快照打入压缩包。
+两个脚本的 `--name` 都在读取载荷之前，按生成的编号 ZIP 名（`<name>_01.zip` 起）核对 Win32 合法性：拒绝控制字符、`<>:"/\|?*`，以及第一个点之前的主名是 `CON`、`PRN`、`AUX`、`NUL`、`COM1`～`COM9`、`LPT1`～`LPT9` 的名字（例如 `CON.v1` 被拒，`CON` 生成 `CON_01.zip` 可用）。`ready_portable_delivery.py` 随包的初始库按系统维护恢复同一条准入（`admit_backup`）只读核验，必须是当前数据库结构版本且结构完整的库（无表、0 字节、版本不同或结构残缺的无效库直接拒绝出包；已初始化且结构完整的当前版本空业务库允许通过），核验通过后从该只读连接复制一份一致的 SQLite 快照打入压缩包。
 
-> **历史基线归档说明**：[2026-09-28 用户交付记录](.codestable/audits/2026-09-28-win7-user-delivery.md)、[2026-10-07 用户交付记录](.codestable/audits/2026-10-07-win7-user-delivery.md) 及 [2026-10-07 实机验收](.codestable/audits/2026-10-07-win7-latest-native-acceptance.md) 属于旧版 Schema 与旧版打包/安装脚本阶段的历史实机基线归档，仅作演进备查，**不代表**当前 `v52` 交付包与现行 `Install.ps1`（前置目录与归档准入 + 同卷暂存原子迁入）的实机终验结果。
+> **历史基线归档说明**：[2026-09-28 用户交付记录](.codestable/audits/2026-09-28-win7-user-delivery.md)、[2026-10-07 用户交付记录](.codestable/audits/2026-10-07-win7-user-delivery.md) 及 [2026-10-07 实机验收](.codestable/audits/2026-10-07-win7-latest-native-acceptance.md) 属于旧版 Schema 与旧版打包/安装脚本阶段的历史实机基线归档，仅作演进备查，**不代表**当前交付包与现行 `Install.ps1`（前置目录与归档准入 + 同卷暂存原子迁入）的实机终验结果。
 
 ## 使用与数据位置
 
@@ -121,10 +121,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .limcode/skills/aps-package-
 
 ## 升级、搬迁与旧安装数据
 
-当前交付包固定数据库结构版本为 **`v52`**。程序启动与系统维护的备份恢复均严格要求数据库为**同版本（`v52`）且同 Schema 结构**（表、列、索引与触发器集合与当前 `v52` 声明完全一致），不执行自动升级迁移：启动阶段直连 `v51` 及更早旧库（或高于 `v52` 的新版库）会拒绝启动（主程序退出码 `14`，便携启动器 BAT/`Start.cmd` 返回 `6`），并在启动日志 `launcher.log` 与 `aps_launch_error.txt` 直接写出明确的 `SchemaVersion` 版本不兼容提示；工作台系统维护恢复阶段选入旧版或新版备份时原数据库没有改动，软件不停机，界面返回 409 `backup_version_incompatible` 并直接展示版本不兼容提示（例如旧版提示“所选备份是 v51 旧版数据，当前程序仅支持 v52，不支持旧版升级迁移；原数据库没有改动，软件照常可用，不用重启。请保留旧版目录备查，并通过模板导入迁入业务数据。”），详细 `SchemaVersion` 原因写入服务端日志；无法读取、文件损坏、空文件或 `v52` Schema 结构（含触发器集合）不一致/不完整仍返回 409 `backup_integrity_failed`。
+当前程序的数据库结构版本以 `core/infrastructure/migration_state.py` 的 `CURRENT_SCHEMA_VERSION` 为准，交付文档不手抄版本号。程序启动与系统维护的备份恢复只接收**同一数据库结构版本且同 Schema 结构**（表、列、索引与触发器集合与当前声明完全一致）的库，不执行自动升级迁移：启动阶段直连旧版本库（或更高版本的库）会拒绝启动（主程序退出码 `14`，便携启动器 BAT/`Start.cmd` 返回 `6`），并在启动日志 `launcher.log` 与 `aps_launch_error.txt` 直接写出明确的 `SchemaVersion` 版本不兼容提示；系统管理 → 备份恢复选入旧版或新版备份时原数据库没有改动，软件不停机，界面返回 409 `backup_version_incompatible` 并直接展示写明备份与当前程序各是第几版的中文提示（旧版备份与启动直连旧库共用同一句下一步引导 `migration_state.OLDER_VERSION_GUIDANCE`），详细 `SchemaVersion` 原因写入服务端日志；无法读取、文件损坏、空文件或 Schema 结构（含触发器集合）不一致/不完整仍返回 409 `backup_integrity_failed`。
 
-- **旧版便携目录或历史安装版（`v51` 及更早）**：请**原样保留旧目录备查**，将新 ZIP 解压到新的空目录首次启动建立新的 `v52` 空库（基础资料、零件工艺与批次可通过工作台模板导入导出迁入）。**不要**把旧版 `user-data/` 复制到新包，也**不要**把旧结构备份恢复进新包。新包不自动读取、迁移或清理旧安装数据。
-- **同版本补丁升级（同为 `v52` 且 Schema 结构一致）**：仅当后续补丁包仍为同一数据库版本（`v52`）且 Schema 结构完全一致时，将新 ZIP 解压到新的空目录，按上文 `--runtime-stop` 正常退出旧程序后把同版本同结构的 `user-data/` 完整复制到新目录再启动（或通过系统维护页恢复同版本同结构备份）；仍保留旧目录作为副本，避免边运行边覆盖程序文件。
+现场换新版本程序的用户步骤以随包 [`README_PORTABLE.txt`](assets/README_PORTABLE.txt) 为准，要点如下：
+
+- **旧版目录原样保留**：将新 ZIP 解压到新的空目录首次启动建立空库；新包不自动读取、迁移或清理旧安装数据，也不要覆盖旧程序目录。
+- **拿不准是否同一数据库版本**：把旧版 `user-data/backups/` 里的一个 `aps_backup_*.db`（不改名）复制到新目录的 `user-data/backups/`，在新程序的系统管理 → 备份恢复刷新清单后试恢复。程序先检查备份文件完整性、数据库版本及表结构（表、列、索引与触发器）是否与当前程序完全匹配：版本不同返回 409 `backup_version_incompatible` 并提示两边版本号，文件损坏或结构不完整返回 409 `backup_integrity_failed`，这两种情况新库均不改动、软件照常可用；通过检查才进入恢复，界面提示恢复成功后关闭整个软件再启动（恢复失败、已自动还原到保护副本时同样要重启）。
+- **同一数据库版本且表结构未变的补丁包**：也可以按上文 `--runtime-stop` 正常退出新旧程序后，用旧版同版本同表结构的 `user-data/` 替换新目录的 `user-data/` 再启动；仍保留旧目录作为副本，避免边运行边覆盖程序文件。
+- **数据库版本不同**：**不要**把旧版 `user-data/` 复制到新包，也恢复不了旧版备份；按使用说明书 1.0「工作台能导入导出的表」的「换到新库」列（由各表描述的 `carry_over` 生成）在旧版程序导出资料表再导入新库。正式计划和排产记录、现场报工、外协登记、批次的物料需求和到料登记等不在导入表里，不跨库导入，留在旧版目录备查；报工文件只能导回仍保有对应计划任务的原库。
 - **换目录或电脑**：正常退出后，复制整个 `APS_Portable/` 目录。
 - **移除便携版**：正常退出并确认业务数据已备份后，删除其整个目录即可。
 
@@ -132,10 +136,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .limcode/skills/aps-package-
 
 - `validate_dist_exe.py` 核对实际数据库路径、运行时身份、HTTP 页面与静态载荷，并实读一次值班台接口 `GET /api/workbench/v1/dashboard`：要求 200、分析无错误、六类分类计数齐全（页面壳 200 不能单独证明仓储查询与业务读路径正常；缺少 JSON1 时进程在首次触库前即直接拒绝启动，不会进入页面）。绿色版应生成 `user-data/logs/` 和 `user-data/db/aps.db`。
 - 浏览器最小冒烟只证明 APS 专用浏览器可以拉起并短时存活；不能代替目标机完整使用验收。
-- **当前 v52 实机验收范围**：Win7 / PowerShell 5.1 现场须针对当前 v52 成品及现行 `Install.ps1`（前置目录与归档准入 + 同卷暂存原子迁入）执行验证：中文＋空格目录解压/部署、双击启动、再次启动、正常退出、备份恢复、关闭后整目录搬迁、存在旧安装记录及切换账户后的路径隔离。
-- **历史基线与专项实测归档（勿与当前 v52 全量实机验收混同）**：
+- **当前版本实机验收范围**：Win7 / PowerShell 5.1 现场须针对当前成品及现行 `Install.ps1`（前置目录与归档准入 + 同卷暂存原子迁入）执行验证：中文＋空格目录解压/部署、双击启动、再次启动、正常退出、备份恢复、关闭后整目录搬迁、存在旧安装记录及切换账户后的路径隔离。
+- **历史基线与专项实测归档（勿与当前版本全量实机验收混同）**：
   - `2026-09-28` 与 `2026-10-07` 的 Win7 交付及实机审计记录（`.codestable/audits/2026-09-28-win7-user-delivery.md`、`2026-10-07-win7-user-delivery.md`、`2026-10-07-win7-latest-native-acceptance.md`）属于旧版 Schema 与旧版安装脚本阶段的历史基线归档。
-  - `2026-11-18` 修复版 Win7 SP1 x64 专项实测仅验证当时启动器行为：5000 被占用时改用 5705，两个并发 BAT 复用同一后台，放回旧契约后新实例正常打开 Chrome（2026-11-18 Win7 原生验收修复版现场实测记录）。复测当前 v52 及后续版本时，须重新核对实际监听、运行契约、启动日志与完整验收表；Windows 专属自动化及其余边界见 `开发文档/技术债务治理台账.md` 的 `risk:launcher-bind-host-port-win7`。
+  - `2026-11-18` 修复版 Win7 SP1 x64 专项实测仅验证当时启动器行为：5000 被占用时改用 5705，两个并发 BAT 复用同一后台，放回旧契约后新实例正常打开 Chrome（2026-11-18 Win7 原生验收修复版现场实测记录）。复测当前及后续版本时，须重新核对实际监听、运行契约、启动日志与完整验收表；Windows 专属自动化及其余边界见 `开发文档/技术债务治理台账.md` 的 `risk:launcher-bind-host-port-win7`。
 - 启动失败先看 `user-data/logs/launcher.log`，再看同目录 `aps_launch_error.txt`；不要通过删除运行锁来强行开启第二个实例。
 - macOS 上的路径、打包合同、静态编码测试不等于 Windows EXE 或 PowerShell 5.1 真机通过。
 

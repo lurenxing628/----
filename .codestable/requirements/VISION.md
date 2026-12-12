@@ -1,6 +1,6 @@
 ---
 doc_type: requirements-index
-last_reviewed: 2026-09-10
+last_reviewed: 2026-12-04
 ---
 
 # APS 能力愿景索引
@@ -9,8 +9,8 @@ last_reviewed: 2026-09-10
 
 ## 当前有效
 
-- [把几套排程方案讲成人能看懂的对比](candidate-comparison-business-view.md) — 同次全部候选、保存的推荐、任选基准、差值、总览导出和甘特回跳。
-- [工作台真实业务流程](workbench-production-workflows.md)：统一维护资料、排产候选与采用、现场台账、试调、报表和维护；当前源码已接入，最终全站验收与旧UI退役仍在收口。
+- [把几套排程方案讲成人能看懂的对比](candidate-comparison-business-view.md) — 有在用底盘时输出 A/B/C 三张策略卡、无底盘时输出 1～3 份业务目标代表候选；统一四色批次影响账单、保存的推荐、任选基准、差值、总览导出和甘特回跳。
+- [工作台真实业务流程](workbench-production-workflows.md)：统一维护资料（工艺自动结算与批量改派、授权矩阵与设备反向勾选、12 表导入公共底座）、批次全生命周期（计划号、自动与批量生成工序、分卡/子卡拆批与撤销、差异同步、撤出与钉死）、在制续占/暂停让机与归档计算、分段与外协免工时报工、分批回厂同步报工、一稿多案与保存并采用试调、报表和维护；Schema v53 源码已接入。
 - [只读甘特图结果查看能力](gantt-readonly-result-view.md) — 调度员可以安全查看正式排产结果，不会误以为拖动任务条已经改了计划。
 - [记录车间实际开工完工和异常](shop-floor-execution-feedback.md) — 让现场实际开工、完工和异常反馈独立记录，不混进原来的计划时间。
 - [看清资源派工和日历明细](resource-dispatch-calendar-readable-output.md) — 让计划员在资源派工里看清每天每个人和每台设备的任务，并能导出明细查问题。

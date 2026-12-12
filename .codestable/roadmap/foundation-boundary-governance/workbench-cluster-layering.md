@@ -274,8 +274,8 @@ python3 -m tools.scan_import_cycles --fail-on-new-cycle
 | `dashboard_candidate_metrics` | run | `run/candidate_metrics.py` |
 | `piece_adoption` | run | `run/piece_adoption.py` |
 | `piece_adoption_execution` | run | `run/piece_adoption_execution.py`（已并入 `run/input_execution.py`） |
-| `piece_adoption_facts` | run | `run/piece_adoption_facts.py` |
-| `piece_adoption_trial` | run | `run/piece_adoption_trial.py` |
+| `piece_adoption_facts` | run | `run/piece_adoption_facts.py`（已删，归档处置准入并入 `facts/candidate_projection.py`，现场采用对照并入 `run/candidate_adoption_validation.py` 与 `facts/work_freshness.py`） |
+| `piece_adoption_trial` | run | `run/piece_adoption_trial.py`（已迁至 `trial/piece_scope.py`） |
 | `preflight` | run | `run/preflight.py` |
 | `preflight_execution` | run | `run/preflight_execution.py`（2026-11 已删，闭包投影由 `run/jobs_facts.py:closure_projections` 一次装载） |
 | `preflight_facts` | run | `run/preflight_facts.py` |

@@ -48,7 +48,7 @@ description: 按明确的 APS Win7 打包或交付验收请求，构建含主程
 ### 2) 交付口径
 
 - 对外正式交付：`APS_Portable_Win7_x64.zip`（以及基于同一准备载荷生成的 80 MB 标准分包与直解分包）；解压到可写本机目录后双击启动，无需管理员权限或系统级配置。
-- 便携标记 `aps-portable.txt` 必须保留；全部持久数据固定位于 `user-data/`，外部 `APS_*` 环境变量不得改写便携数据位置。本版固定数据库结构版本 `v52`，不接收 `v51` 及更早旧库或旧结构备份（启动阶段直连旧库或高于 `v52` 的新版库拒绝启动，主程序退出码 `14`、便携启动器 BAT/`Start.cmd` 返回 `6`，并在 `launcher.log` 与 `aps_launch_error.txt` 直接写出 `SchemaVersion` 版本不兼容提示；工作台系统维护恢复选入旧版或新版备份时原数据库没有改动，软件不停机，界面返回 409 `backup_version_incompatible` 并直接展示版本不兼容中文提示，详细 `SchemaVersion` 原因写入服务端日志；无法读取、文件损坏或结构不完整仍返回 409 `backup_integrity_failed`）；旧版目录原样保留备查，新便携包首次启动建立 `v52` 空库（基础资料、零件工艺与批次通过工作台模板导入导出迁入），仅同为 `v52` 的备份可在系统维护页恢复，不自动迁移或清理旧数据。
+- 便携标记 `aps-portable.txt` 必须保留；全部持久数据固定位于 `user-data/`，外部 `APS_*` 环境变量不得改写便携数据位置。程序只接收与自己同一数据库结构版本（`core/infrastructure/migration_state.py` 的 `CURRENT_SCHEMA_VERSION`，交付说明不手抄版本号）且结构一致的库与备份（启动阶段直连旧版或新版库拒绝启动，主程序退出码 `14`、便携启动器 BAT/`Start.cmd` 返回 `6`，并在 `launcher.log` 与 `aps_launch_error.txt` 直接写出 `SchemaVersion` 版本不兼容提示；系统管理 → 备份恢复选入旧版或新版备份时原数据库没有改动，软件不停机，界面返回 409 `backup_version_incompatible` 并直接展示写明两边版本号的中文提示，详细 `SchemaVersion` 原因写入服务端日志；无法读取、文件损坏或结构不完整仍返回 409 `backup_integrity_failed`）；换新版本程序时旧目录原样保留备查，新便携包首次启动建立空库、不自动迁移或清理旧数据，版本不同时按说明书「换到新库」列导入资料，用户步骤以 `assets/README_PORTABLE.txt` 为准。
 - 开发用裸 `onedir`：仅 `build_win7_onedir.bat` 产物，用于主 EXE 与 `validate_dist_exe.py` 冷启动验收，不含便携启动器与内置浏览器运行时。
 
 ### 3) 冷启动验收（强制）

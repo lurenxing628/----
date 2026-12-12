@@ -334,7 +334,7 @@ def _seed_and_schedule(base_url: str, wait_seconds: int) -> Dict[str, Any]:
     adopt_preview = client.post(BASE + "/scheduling/candidates/" + candidate_ref + "/adopt-preview", {})["data"]
     if adopt_preview["validation"]["can_adopt"] is not True:
         raise RuntimeError(f"Candidate {candidate_ref} failed adopt-preview: {adopt_preview['validation']}")
-    receipt = client.command(BASE + "/scheduling/candidates/" + candidate_ref + "/adopt", adopt_preview["write_context"], {"confirm": True, "reason": "ROUTEDEMO 隔离库样例重跑", "declared_operator": "route_demo"})
+    receipt = client.command(BASE + "/scheduling/candidates/" + candidate_ref + "/adopt", adopt_preview["write_context"], {"reason": "ROUTEDEMO 隔离库样例重跑", "declared_operator": "route_demo"})
     official_plan = receipt["data"]["official_plan"]
     return {"version": int(official_plan["version"]), "plan_ref": str(official_plan["plan_ref"])}
 
