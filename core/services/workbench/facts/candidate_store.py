@@ -78,6 +78,7 @@ def _candidate_record(row):
         "run_ref": row[1],
         "task_count": row[2],
         "sequence": row[3],
+        "strategy_role": row[6],
         "artifact": artifact,
     }
 
@@ -105,12 +106,22 @@ def _receipt_record(state, raw) -> RunReceipt:
             if ref in candidates_by_ref:
                 corrupt()
             candidates_by_ref[ref] = row
+        operation_effort = body["operation_effort"]
+        if (
+            type(operation_effort) is not dict
+            or set(operation_effort) != {"effort_basis", "by_candidate"}
+            or type(operation_effort["effort_basis"]) is not str
+            or type(operation_effort["by_candidate"]) is not dict
+            or set(operation_effort["by_candidate"]) != set(candidates_by_ref)
+            or any(type(items) is not list for items in operation_effort["by_candidate"].values())
+        ):
+            corrupt()
         return PersistedReceipt(
             state,
             candidates,
             body["selection"],
             body["summary"],
-            body["operation_effort"],
+            operation_effort,
             candidates_by_ref=candidates_by_ref,
         )
     if (state not in (RunState.FAILED.value, RunState.INTERRUPTED.value)
@@ -186,14 +197,15 @@ class CandidateStore:
         for row in self.repo.candidate_manifest_rows(run_ref, MAX_CANDIDATES + 1):
             bounded_size(len(rows) + 1, MAX_CANDIDATES)
             bounded_size(row[2], MAX_RUN_RECORD_TASKS)
-            bounded_size(row[4], MAX_ARTIFACT_BYTES)
-            total_bytes += row[4]
+            bounded_size(row[5], MAX_ARTIFACT_BYTES)
+            total_bytes += row[5]
             bounded_size(total_bytes, MAX_COLLECTION_BYTES)
             rows.append({
                 "candidate_ref": row[0],
                 "run_ref": row[1],
                 "task_count": row[2],
                 "sequence": row[3],
+                "strategy_role": row[4],
             })
         self._manifest_by_run[run_ref] = rows
         return rows
@@ -263,7 +275,7 @@ class CandidateStore:
         """The candidate's saved arrangements in ordinal order, typed once here.
 
         The ``WorkbenchRunCandidateTasks`` DDL holds the row identities, the source domain, both instants as integers
-        a datetime can hold, start_us <= end_us and the lock domain; a gapless ordinal and one row per
+        a datetime can hold, start_us <= end_us and the retention-reason domain; a gapless ordinal and one row per
         task its candidate row counts are beyond it and are checked here, so the rows are as many as the candidate's
         validated operations (``_candidate_record``).
         """

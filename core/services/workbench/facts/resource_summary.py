@@ -2,14 +2,33 @@
 
 from fractions import Fraction
 from math import sqrt
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
-from core.services.capacity.plan_calendar_intervals import HOUR_MICROSECONDS
+from core.services.capacity.plan_calendar_intervals import HOUR_MICROSECONDS, hours_microseconds
 
 HOUR_FIELDS = ("available_hours", "occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours",
                "span_occupied_hours", "span_summed_hours", "span_overlap_hours", "overlap_span_hours")
-FLAG_FIELDS = {"high_pressure_count": "high_pressure", "zero_capacity_task_count": "zero_capacity_task",
-               "conflict_resource_count": "conflict"}
+FLAG_FIELDS = {
+    "high_pressure_count": "high_pressure",
+    "off_shift_actual_work_count": "off_shift_actual_work",
+    "zero_capacity_reservation_count": "zero_capacity_reservation",
+    "conflict_resource_count": "conflict",
+}
+
+
+def resource_metric_known(row: Dict[str, Any], field: str) -> bool:
+    """Whether one resource's window row holds the fact the resource metric ``field`` reads."""
+    if field in FLAG_FIELDS:
+        return row[FLAG_FIELDS[field]] is not None
+    if field == "unknown_day_resource_count":
+        return True
+    if field == "used_resource_count":
+        return row["operation_count"] is not None
+    if field == "utilization_ratio":
+        return row["available_hours"] is not None and row["occupied_hours"] is not None
+    if field == "balance_cv":
+        return row["available_hours"] is not None and (row["available_hours"] == 0 or row["occupied_hours"] is not None)
+    return row[field] is not None
 
 
 def _issues(items):
@@ -25,28 +44,22 @@ def _issues(items):
     return result
 
 
-def _microseconds(hours):
-    """Restore a resource row's hours to the integer microseconds they came from.
-
-    The shared resource windows measure durations in integer microseconds and hand each row those counts divided by
-    ``HOUR_MICROSECONDS`` (``plan_calendar_intervals``, ``resource_utilization_metrics``; a derived field subtracts two
-    such values). Within the ``MAX_CALENDAR_DATES``-day window, and for a real workshop's summed load, the float error
-    stays far below half a microsecond, so rounding returns the exact integer."""
-    return round(hours * HOUR_MICROSECONDS)
-
-
-def _total_hours(values):
+def _total_us(values) -> int:
     """A group's hour total adds its rows' restored microseconds as integers and converts to hours once.
 
     Adding the per-row float hours regroups their rounding: moving 0.1 hours of work from one machine to another
     left the same 6.1 hours a binary tail apart, which read as a change. Integer totals keep equal workloads equal,
-    and the occupancy and demand ratios divide these same totals."""
-    return sum(_microseconds(value) for value in values) / HOUR_MICROSECONDS
+    and the occupancy and demand ratios divide these same integer totals via ``Fraction``."""
+    return sum(hours_microseconds(value) for value in values)
 
 
-def _sum(values, *, empty=False):
+def _sum_us(values, *, empty=False) -> Optional[int]:
     known = [value for value in values if value is not None]
-    return _total_hours(known) if known or empty else None
+    return _total_us(known) if known or empty else None
+
+
+def _hours_or_none(value_us: Optional[int]) -> Optional[float]:
+    return None if value_us is None else value_us / HOUR_MICROSECONDS
 
 
 def _count(values):
@@ -66,16 +79,16 @@ def _full_window_pairs(rows):
             and row["occupied_hours"] is not None]
 
 
-def _known_day_totals(rows, field):
+def _known_day_totals_us(rows, field):
     """Ratio subtotals share the known calendar days; incomplete work stays excluded."""
     values = [(_known(row, field), _known(row, "available_hours")) for row in rows if row["work_available"]]
     pairs = [(numerator, denominator) for numerator, denominator in values
              if numerator is not None and denominator is not None]
-    return _sum([numerator for numerator, _ in pairs]), _sum([denominator for _, denominator in pairs])
+    return _sum_us([numerator for numerator, _ in pairs]), _sum_us([denominator for _, denominator in pairs])
 
 
-def _ratio(numerator, denominator):
-    return numerator / denominator if numerator is not None and denominator is not None and denominator > 0 else None
+def _ratio(numerator_us: Optional[int], denominator_us: Optional[int]) -> Optional[float]:
+    return float(Fraction(numerator_us, denominator_us)) if numerator_us is not None and denominator_us is not None and denominator_us > 0 else None
 
 
 def _balance(rows):
@@ -84,7 +97,7 @@ def _balance(rows):
     With each resource's restored integer capacity ``c`` and occupancy ``o`` (``C = Σc``, ``O = Σo``), the weighted
     variance over the squared mean ``O / C`` is ``CV² = C × Σ(o² / c) / O² − 1``. ``Fraction`` keeps that exact, so
     scaling every resource's work alike keeps the same CV instead of a rounding tail."""
-    positive = [(_microseconds(row["available_hours"]), _microseconds(row["occupied_hours"]))
+    positive = [(hours_microseconds(row["available_hours"]), hours_microseconds(row["occupied_hours"]))
                 for row in rows if row["available_hours"] > 0]
     capacity = sum(c for c, _ in positive)
     occupied = sum(o for _, o in positive)
@@ -123,11 +136,14 @@ def resource_summary(windows, *, kind, identity_issues=(), work_available=True):
               "unknown_capacity_count": sum(row["available_hours"] is None for row in rows),
               "unknown_workload_count": len(identity),
               "unknown_workload_resource_count": len(rows) if identity or not work_available else sum(not row["work_available"] for row in rows)}
+    totals_us: Dict[str, Optional[int]] = {}
     for field in HOUR_FIELDS:
         values = [row[field] for row in rows]
-        result[field] = None if (field != "available_hours" and workload_unknown) or None in values else _total_hours(values)
-        result["known_" + field] = _sum([_known(row, field, work_available) for row in rows],
-                                      empty=not rows and (field == "available_hours" or work_available and not identity))
+        total_us = None if (field != "available_hours" and workload_unknown) or None in values else _total_us(values)
+        totals_us[field] = total_us
+        result[field] = _hours_or_none(total_us)
+        result["known_" + field] = _hours_or_none(_sum_us([_known(row, field, work_available) for row in rows],
+                                      empty=not rows and (field == "available_hours" or work_available and not identity)))
     for field in ("task_count", "operation_count"):
         values = [row[field] for row in rows]
         result[field] = None if workload_unknown or None in values else sum(values)
@@ -153,18 +169,64 @@ def resource_summary(windows, *, kind, identity_issues=(), work_available=True):
     peak_unknown = any(row["available_hours"] is None or not row["work_available"] for row in peak_rows)
     result["peak_utilization"] = None if identity or not work_available or peak_unknown or None in peaks or not peaks else max(peaks)
     result["known_peak_utilization"] = max((value for value in known_peaks if value is not None), default=None)
-    numerator, denominator = result["occupied_hours"], result["available_hours"]
-    known_numerator, known_denominator = _known_day_totals(rows if work_available else [], "occupied_hours")
-    known_load, known_load_capacity = _known_day_totals(rows if work_available else [], "summed_load_hours")
-    result.update(numerator_hours=numerator, denominator_hours=denominator,
-                  known_numerator_hours=known_numerator, known_denominator_hours=known_denominator,
-                  utilization_ratio=_ratio(numerator, denominator), demand_ratio=_ratio(result["summed_load_hours"], denominator),
-                  known_utilization_ratio=_ratio(known_numerator, known_denominator),
-                  known_demand_ratio=_ratio(known_load, known_load_capacity))
+    numerator_us, denominator_us = totals_us["occupied_hours"], totals_us["available_hours"]
+    known_numerator_us, known_denominator_us = _known_day_totals_us(rows if work_available else [], "occupied_hours")
+    known_load_us, known_load_capacity_us = _known_day_totals_us(rows if work_available else [], "summed_load_hours")
+    result.update(numerator_hours=result["occupied_hours"], denominator_hours=result["available_hours"],
+                  known_numerator_hours=_hours_or_none(known_numerator_us),
+                  known_denominator_hours=_hours_or_none(known_denominator_us),
+                  utilization_ratio=_ratio(numerator_us, denominator_us),
+                  demand_ratio=_ratio(totals_us["summed_load_hours"], denominator_us),
+                  known_utilization_ratio=_ratio(known_numerator_us, known_denominator_us),
+                  known_demand_ratio=_ratio(known_load_us, known_load_capacity_us))
     result.update(_balance_fields(rows, bool(identity), work_available))
     unknown = workload_unknown or result["unknown_capacity_count"] > 0 or any(row["state"] in ("partial", "unavailable") for row in rows)
     known = any(result["known_" + field] is not None for field in HOUR_FIELDS)
     result["state"] = ("unavailable" if identity or not work_available else "not_applicable") if not rows else (
         "complete" if not unknown else "partial" if known else "unavailable")
     result["issues"] = _issues([item for row in rows for item in row["issues"]] + identity)
+    return result
+
+
+def _contribution(field, old, new):
+    """One resource's own share of the change of its kind's ``field`` total between two sides' windows, counted as
+    ``resource_summary`` counts that total; None for the occupancy ratio of a resource without capacity on a side."""
+    if field in HOUR_FIELDS:
+        return hours_microseconds(new[field]) - hours_microseconds(old[field])
+    if field in FLAG_FIELDS:
+        return int(new[FLAG_FIELDS[field]]) - int(old[FLAG_FIELDS[field]])
+    if field == "used_resource_count":
+        return int(new["operation_count"] > 0) - int(old["operation_count"] > 0)
+    # The one remaining resource metric, utilization_ratio.
+    old_cap_us, new_cap_us = hours_microseconds(old["available_hours"]), hours_microseconds(new["available_hours"])
+    if old_cap_us > 0 and new_cap_us > 0:
+        return (Fraction(hours_microseconds(new["occupied_hours"]), new_cap_us)
+                - Fraction(hours_microseconds(old["occupied_hours"]), old_cap_us))
+    return None
+
+
+def supporting_resource_refs(resources, before_window, after_window, definition, delta) -> List[str]:
+    """Up to three resources, in the order of ``resources`` (the comparison's common catalog), whose own change moves
+    ``definition``'s resource total the way its comparable, non-zero ``delta`` went; ``before_window(ref)`` and
+    ``after_window(ref)`` return each side's window row for one resource ref and are called only for comparable,
+    non-zero per-resource differences. A comparable difference already means every resource of the kind has both
+    sides' facts: ``resource_summary`` leaves a total unknown when any row lacks it. Both sides measure each resource
+    on its one archived calendar, so the unknown-day count never differs. The capacity-weighted balance has no
+    per-resource share, so it names none."""
+    if delta["state"] != "comparable" or delta["value"] == 0:
+        return []
+    kind, field = definition["key"].split("_", 1)
+    if field == "balance_cv":
+        return []
+    positive = delta["value"] > 0
+    result = []
+    for resource in resources:
+        if resource["kind"] != kind:
+            continue
+        ref = resource["ref"]
+        diff = _contribution(field, before_window(ref), after_window(ref))
+        if diff is not None and (diff > 0 if positive else diff < 0):
+            result.append(ref)
+            if len(result) == 3:
+                break
     return result

@@ -9,7 +9,7 @@ from core.services.workbench.facts.gantt_graph import gantt_graph_summary, proje
 from .baseline import PlanBaselineFacts, PlanBaselineResolution, build_plan_baseline_summary
 from .calendar import project_plan_calendar
 from .delivery import read_plan_delivery
-from .occupancy import SeedSegmentsRead, project_plan_occupancy
+from .occupancy import VersionOccupancy, project_plan_occupancy
 
 
 def plan_process_order(history: Dict[str, Any]) -> Dict[str, Any]:
@@ -28,7 +28,7 @@ def plan_gantt_graph(context, version: int, scoped_batch_ids: Optional[Set[str]]
             return gantt_graph_summary("full_plan", context.history(version)["gantt_node_count"], nodes_complete=False)
         count = context.repo.count_scoped_gantt_nodes(version, scoped_batch_ids)
         return gantt_graph_summary("full_plan", count, nodes_complete=count == 0)
-    graph = project_scoped_gantt_graph(context.gantt_graph(version), scoped_batch_ids)
+    graph = project_scoped_gantt_graph(context.history_documents(version).gantt_graph, scoped_batch_ids)
     return {**graph, "node_count": len(graph["nodes"]), "nodes_complete": True}
 
 
@@ -38,13 +38,12 @@ def workspace_projections(
     entry,
     scope,
     resources,
-    seed_read: SeedSegmentsRead,
+    occupancy: VersionOccupancy,
     baseline_resolution: PlanBaselineResolution,
     registered_resource_keys: Set[Tuple[str, str]],
-    logger,
     context,
 ) -> Tuple[Dict[str, Any], PlanBaselineFacts, Dict[str, Any]]:
-    """``seed_read`` is the workspace's execution-seed segments of its scoped rows, the calendar selection's rows."""
+    """``occupancy`` is this version's frozen occupancy segments of its scoped rows, the calendar selection's rows."""
     baseline, baseline_facts = build_plan_baseline_summary(
         entry=entry,
         scope=scope,
@@ -54,12 +53,12 @@ def workspace_projections(
     )
     selected = context.calendar_selection(entry, scope)
     calendar, calendar_facts = project_plan_calendar(
-        conn, scope=scope, resources=resources, selected=selected, seed_read=seed_read, include_windows=False
+        conn, scope=scope, resources=resources, selected=selected, occupancy=occupancy, include_windows=False
     )
-    occupancy = project_plan_occupancy(
+    occupancy_dto = project_plan_occupancy(
         scope=scope, calendar_facts=calendar_facts, selected=selected, include_segments=False
     )
-    delivery = read_plan_delivery(entry=entry, scope=scope, context=context, scoped_rows=selected.rows, logger=logger)
+    delivery = read_plan_delivery(entry=entry, scope=scope, context=context, scoped_rows=selected.rows)
     state = delivery["summary"]["state"]
     delivery = dict(delivery, state="available" if state == "complete" else state)
     version = entry.version
@@ -68,7 +67,7 @@ def workspace_projections(
     public = {
         "baseline": baseline,
         "calendar": calendar,
-        "occupancy": occupancy,
+        "occupancy": occupancy_dto,
         "delivery_risks": delivery,
         "process_order": plan_process_order(baseline_resolution.history),
     }

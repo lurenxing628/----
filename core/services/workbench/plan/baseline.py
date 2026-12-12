@@ -10,7 +10,7 @@ own version's frozen ``gantt_graph_json`` segments while merging adjacent identi
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -18,18 +18,17 @@ from core.models.workbench_plan_scope import PlanReadScope
 from core.shared.local_datetime import LocalWindow
 from core.shared.pagination import page_count
 
+from .occupancy import VersionOccupancy
 from .projection import (
     build_plan_provenance,
-    project_frozen_tasks,
     project_plan,
     project_tasks,
-    resource_ref,
     row_frozen_resource_entries,
     row_resource_entries,
 )
 from .read_context import PlanReadContext, overlaps_us
 
-_CHANGE_FIELDS = ("start", "end", "machine_ref", "operator_ref")
+_CHANGE_FIELDS = ("start", "end", "machine_ref", "operator_ref", "supplier_ref")
 
 
 @dataclass(frozen=True)
@@ -54,10 +53,14 @@ def _unavailable() -> Dict[str, Any]:
     }
 
 
-def _in_scope(row: Optional[Dict[str, Any]], window: Optional[LocalWindow]) -> bool:
+def _in_scope(
+    row: Optional[Dict[str, Any]],
+    window: Optional[LocalWindow],
+    extra_ops: Collection[str],
+) -> bool:
     if row is None:
         return False
-    return window is None or overlaps_us(row, window.bounds_us)
+    return window is None or overlaps_us(row, window.bounds_us) or row["operation_ref"] in extra_ops
 
 
 @dataclass(frozen=True)
@@ -72,67 +75,36 @@ class _Pair:
     after_in_scope: bool
 
 
-@dataclass(frozen=True)
-class _FrozenOccupiedSegments:
-    by_operation: Dict[str, List[Dict[str, Any]]]
-
-    def task_segments(self, operation_ref: str) -> List[Dict[str, Any]]:
-        return self.by_operation.get(operation_ref, [])
-
-
-def _is_frozen_seed_row(row: Mapping[str, Any]) -> bool:
-    return row["source"] == "internal" and row["basis_kind"] == "execution_seed" and not row["is_point_event"]
-
-
-def _has_frozen_seed_rows(rows: Sequence[Mapping[str, Any]]) -> bool:
-    return any(_is_frozen_seed_row(row) for row in rows)
-
-
-def _frozen_segments_by_operation(graph: Mapping[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
-    return {
-        node["operation_ref"]: node["segments"]
-        for node in graph["nodes"]
-        if "segments" in node and node["segments"]
-    }
+def _append_resource(
+    seq: List[Dict[str, Optional[str]]],
+    ref: Optional[str],
+    label: Optional[str],
+) -> None:
+    if ref is not None and (not seq or seq[-1]["ref"] != ref):
+        seq.append({"ref": ref, "label": label})
 
 
 def _ordered_resources(
     row: Optional[Mapping[str, Any]],
     *,
-    segments_by_op: Mapping[str, Sequence[Mapping[str, Any]]],
-    live_resources: Any,
+    occupancy: VersionOccupancy,
 ) -> Dict[str, List[Dict[str, Optional[str]]]]:
     """Ordered resource sequence of one arrangement side: adjacent identical segment resources merged.
 
-    Positive-duration internal ``execution_seed`` rows on both ``before`` and ``after`` consume their own
-    version's frozen ``segments`` (``machine_label`` / ``operator_label``) from ``gantt_graph_json`` while
-    merging adjacent identical resources. External rows, point events and planned/derived rows use the row's
-    own resource.
+    Both ``before`` and ``after`` consume their own version's frozen ``segments`` (``machine_label`` /
+    ``operator_label``) from ``gantt_graph_json`` via ``VersionOccupancy`` and the version's own frozen
+    row labels (``machine_ref``/``machine_label``, ``operator_ref``/``operator_label``).
     """
     if row is None:
         return {"machine": [], "operator": []}
-    if _is_frozen_seed_row(row):
-        segments = segments_by_op[row["operation_ref"]]
-        ordered: Dict[str, List[Dict[str, Optional[str]]]] = {}
+    actual = occupancy.actual_segments(row)
+    ordered: Dict[str, List[Dict[str, Optional[str]]]] = {"machine": [], "operator": []}
+    for segment in actual:
+        _append_resource(ordered["machine"], segment.machine_ref, segment.machine_label)
+        _append_resource(ordered["operator"], segment.operator_ref, segment.operator_label)
+    if row["basis_kind"] != "execution_seed" or not actual:
         for kind in ("machine", "operator"):
-            key = kind + "_ref"
-            label_key = kind + "_label"
-            seq: List[Dict[str, Optional[str]]] = []
-            for segment in segments:
-                ref = segment[key]
-                if not seq or seq[-1]["ref"] != ref:
-                    seq.append({"ref": ref, "label": segment[label_key]})
-            ordered[kind] = seq
-        return ordered
-    ordered = {}
-    for kind in ("machine", "operator"):
-        if live_resources is None:
-            ref = row[kind + "_ref"]
-            label = row[kind + "_label"]
-        else:
-            ref = resource_ref(row, kind, live_resources)
-            label = row[kind + "_name"]
-        ordered[kind] = [] if ref is None else [{"ref": ref, "label": label}]
+            _append_resource(ordered[kind], row[kind + "_ref"], row[kind + "_label"])
     return ordered
 
 
@@ -143,19 +115,22 @@ def _changed_fields(
     before_resources: Mapping[str, Sequence[Mapping[str, Optional[str]]]],
     after_resources: Mapping[str, Sequence[Mapping[str, Optional[str]]]],
 ) -> List[str]:
-    """The compared fields that differ: times as stored microseconds, resources as each version's ordered
-    occupied-segment resource sequence (or the row's own resource when unsegmented)."""
+    """The compared fields that differ: times as stored microseconds, machines and operators as each version's
+    ordered occupied-segment resource sequence (or the row's own resource when unsegmented), the outsourcing
+    supplier as the permanent ref each version's row froze."""
     before = {
         "start": old["start_us"],
         "end": old["end_us"],
         "machine_ref": tuple(item["ref"] for item in before_resources["machine"]),
         "operator_ref": tuple(item["ref"] for item in before_resources["operator"]),
+        "supplier_ref": old["supplier_ref"],
     }
     after = {
         "start": new["start_us"],
         "end": new["end_us"],
         "machine_ref": tuple(item["ref"] for item in after_resources["machine"]),
         "operator_ref": tuple(item["ref"] for item in after_resources["operator"]),
+        "supplier_ref": new["supplier_ref"],
     }
     return [key for key in _CHANGE_FIELDS if before[key] != after[key]]
 
@@ -213,33 +188,6 @@ def _available_envelope(
     }
 
 
-def _frozen_occupied(
-    rows: Sequence[Mapping[str, Any]],
-    segments_by_op: Mapping[str, Sequence[Mapping[str, Any]]],
-) -> _FrozenOccupiedSegments:
-    by_op: Dict[str, List[Dict[str, Any]]] = {}
-    for row in rows:
-        if not _is_frozen_seed_row(row):
-            continue
-        raw = segments_by_op[row["operation_ref"]]
-        by_op[row["operation_ref"]] = [
-            {
-                "start": seg["start"],
-                "end": seg["end"],
-                "machine": {
-                    "ref": seg["machine_ref"],
-                    "label": seg["machine_label"],
-                },
-                "operator": {
-                    "ref": seg["operator_ref"],
-                    "label": seg["operator_label"],
-                },
-            }
-            for seg in raw
-        ]
-    return _FrozenOccupiedSegments(by_op)
-
-
 def _items(
     context: PlanReadContext,
     scope,
@@ -248,37 +196,29 @@ def _items(
     base_version: int,
     selected_version: int,
     base_ref: str,
-    after_resources,
 ) -> List[Dict[str, Any]]:
     """The page's compared operations with their display tasks: only this page's rows are projected, and each
-    version's execution-seed segments come from its own frozen gantt_graph."""
+    version's occupancy segments come from its own frozen gantt_graph."""
     before_rows = [pair.before for pair in page if pair.before is not None]
     after_rows = [pair.after for pair in page if pair.after is not None]
     out_of_scope_rows = [pair.after for pair in page if pair.after is not None and not pair.after_in_scope]
-    before_segments = (
-        _frozen_segments_by_operation(context.gantt_graph(base_version))
-        if _has_frozen_seed_rows(before_rows)
-        else {}
-    )
-    after_segments = (
-        _frozen_segments_by_operation(context.gantt_graph(selected_version))
-        if _has_frozen_seed_rows(after_rows)
-        else {}
-    )
-    before_occupied = _frozen_occupied(before_rows, before_segments)
-    after_occupied = _frozen_occupied(out_of_scope_rows, after_segments)
-    before_tasks = {task["task_ref"]: task for task in project_frozen_tasks(base_ref, before_rows, before_occupied)}
+    before_occupancy = context.version_occupancy(base_version, before_rows)
+    after_occupancy = context.version_occupancy(selected_version, after_rows)
+    before_efforts = context.paused_remainder_efforts(base_version, before_rows, before_occupancy)
+    after_efforts = context.paused_remainder_efforts(selected_version, out_of_scope_rows, after_occupancy)
+    before_tasks = {
+        task["task_ref"]: task
+        for task in project_tasks(base_ref, before_rows, before_occupancy, efforts=before_efforts)
+    }
     out_of_scope_tasks = {
         task["task_ref"]: task
-        for task in project_tasks(scope.plan_ref, out_of_scope_rows, after_resources, after_occupied)
+        for task in project_tasks(scope.plan_ref, out_of_scope_rows, after_occupancy, efforts=after_efforts)
     }
     items = []
     for pair in page:
         old, new = pair.before, pair.after
-        before_res = _ordered_resources(old, segments_by_op=before_segments, live_resources=None)
-        after_res = _ordered_resources(
-            new, segments_by_op=after_segments, live_resources=after_resources
-        )
+        before_res = _ordered_resources(old, occupancy=before_occupancy)
+        after_res = _ordered_resources(new, occupancy=after_occupancy)
         changed = (
             _changed_fields(old, new, before_resources=before_res, after_resources=after_res)
             if old is not None and new is not None
@@ -326,17 +266,17 @@ def build_plan_baseline_summary(
     if resolution.resolved is None:
         return _unavailable(), PlanBaselineFacts(provenance, [])
     base_version, base_ref, base_entry = resolution.resolved
+    base_extra_ops = context.frozen_window_ops(base_version, scope.window)
+    selected_extra_ops = context.frozen_window_ops(entry.version, scope.window)
     total, out_of_scope_after_rows, before_rows = context.repo.read_baseline_summary(
         base_version=base_version,
         selected_version=entry.version,
         window=scope.window,
+        base_extra_ops=base_extra_ops,
+        selected_extra_ops=selected_extra_ops,
     )
     data = _available_envelope(scope, resolution.history, base_entry, base_ref, total)
-    out_of_scope_entries = (
-        row_resource_entries(out_of_scope_after_rows, context.resource_identities(out_of_scope_after_rows))
-        if out_of_scope_after_rows
-        else []
-    )
+    out_of_scope_entries = row_resource_entries(out_of_scope_after_rows) if out_of_scope_after_rows else []
     registered_resource_keys.update((item["kind"], item["ref"]) for item in out_of_scope_entries)
     frozen_entries = row_frozen_resource_entries(before_rows, registered_resource_keys)
     return data, PlanBaselineFacts(provenance, out_of_scope_entries + frozen_entries)
@@ -359,12 +299,16 @@ def build_plan_baseline_page(
     if resolution.resolved is None:
         return dict(_unavailable(), page=_page(0, page, size))
     base_version, base_ref, base_entry = resolution.resolved
+    base_extra_ops = context.frozen_window_ops(base_version, scope.window)
+    selected_extra_ops = context.frozen_window_ops(entry.version, scope.window)
     total, paged_refs, before_by_op, after_by_op = context.repo.page_baseline_pairs(
         base_version=base_version,
         selected_version=entry.version,
         window=scope.window,
         offset=(page - 1) * size,
         limit=size,
+        base_extra_ops=base_extra_ops,
+        selected_extra_ops=selected_extra_ops,
     )
     page_dto = _page(total, page, size)
     data = _available_envelope(scope, resolution.history, base_entry, base_ref, total)
@@ -375,13 +319,12 @@ def build_plan_baseline_page(
             op_ref,
             old,
             new,
-            _in_scope(old, scope.window),
-            _in_scope(new, scope.window),
+            _in_scope(old, scope.window, base_extra_ops),
+            _in_scope(new, scope.window, selected_extra_ops),
         )
         for op_ref in paged_refs
         for old, new in ((before_by_op.get(op_ref), after_by_op.get(op_ref)),)
     ]
-    after_resources = context.resource_identities(list(after_by_op.values()))
     items = _items(
         context,
         scope,
@@ -389,6 +332,5 @@ def build_plan_baseline_page(
         base_version=base_version,
         selected_version=entry.version,
         base_ref=base_ref,
-        after_resources=after_resources,
     )
     return dict(data, items=items, items_complete=len(items) == total, page=page_dto)

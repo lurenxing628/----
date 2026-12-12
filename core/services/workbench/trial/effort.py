@@ -1,53 +1,103 @@
 """Saved trial requirement lineage; geometry never manufactures runtime work."""
 
+from typing import AbstractSet, Any, Dict, Mapping, Optional, Tuple, Union
+
 from core.algorithm_contracts.operation_effort import RUNTIME_REQUIREMENT_BASIS
+from core.algorithm_runtime.operation_effort import continuation_operation_effort
 from core.models.enums import OperationRequirementRole, OperationSetupState, SourceType
+from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
 from core.services.workbench.facts.candidate_facts import operation_type_identity
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
+from core.services.workbench.facts.stored_algo_inputs import stored_batch_operation
 from core.services.workbench.facts.trial_origin import invalid_trial_snapshot
 
-from .arrangements import same_arrangement
+from .arrangements import is_new_slot
+from .calendar import effective_slot_quantity, prepare_slot_work, row_duration_result
 
 
-def retained_role(execution_state):
-    """保留行的角色只看本工序建稿受理时的台账四态：合并外协组的整组实绩锚不代表组内未报工成员已开工。"""
-    if execution_state == "complete":
-        return OperationRequirementRole.COMPLETED.value
-    if execution_state == "unreported":
-        return OperationRequirementRole.RETAINED.value
-    return OperationRequirementRole.EXECUTION.value  # 台账另两态 started、partial：本工序已有报工、尚未完工
+def member_execution(
+    op_ref: str,
+    *,
+    effective_refs: AbstractSet[str],
+    live_execution: Mapping[str, Mapping[str, Any]],
+    admission_execution: Mapping[str, Mapping[str, Any]],
+) -> Mapping[str, Any]:
+    """Single source of truth for one member's timepoint execution: live when effective, admission when exited/invalidated."""
+    return live_execution[op_ref] if op_ref in effective_refs else admission_execution[op_ref]
 
 
-def _retained(value, execution):
-    role = retained_role(execution["execution_state"])
-    state = (OperationSetupState.EXTERNAL.value if value["source"] == SourceType.EXTERNAL.value
-             else OperationSetupState.ALREADY_COMPLETED.value if role == OperationRequirementRole.COMPLETED.value
-             else OperationSetupState.RETAINED_IN_EXECUTION.value
-             if role == OperationRequirementRole.EXECUTION.value and value["setup_standard_hours"] is not None
-             else value["setup_state"])
-    updates = {
+def _apply_execution(
+    value: Mapping[str, Any],
+    execution: Mapping[str, Any],
+    *,
+    retained: bool = False,
+) -> Dict[str, Any]:
+    state_name = execution["execution_state"]
+    external = value["source"] == SourceType.EXTERNAL.value
+    updates: Dict[str, Any] = {
         "execution_target_quantity": execution["target_quantity"],
         "execution_quantity_basis": execution["target_basis"],
         "remaining_quantity": execution["remaining_quantity"],
-        "requirement_role": role,
-        "setup_state": state,
     }
-    if is_valid_completed_execution(execution):
-        updates["data_gaps"] = []
+    if state_name == "complete":
+        updates["requirement_role"] = OperationRequirementRole.COMPLETED.value
+        updates["setup_state"] = (
+            OperationSetupState.EXTERNAL.value if external else OperationSetupState.ALREADY_COMPLETED.value
+        )
+        if is_valid_completed_execution(execution):
+            updates["data_gaps"] = []
+    elif retained or value["setup_state"] == OperationSetupState.ALREADY_COMPLETED.value:
+        if retained:
+            updates["requirement_role"] = (
+                OperationRequirementRole.RETAINED.value
+                if state_name == "unreported"
+                else OperationRequirementRole.EXECUTION.value
+            )
+        if external:
+            setup_state = OperationSetupState.EXTERNAL.value
+        elif value["setup_standard_hours"] is None:
+            setup_state = OperationSetupState.UNKNOWN.value
+        elif state_name != "unreported":
+            setup_state = OperationSetupState.RETAINED_IN_EXECUTION.value
+        else:
+            setup_state = OperationSetupState.PENDING.value
+        updates["setup_state"] = setup_state
     return dict(value, **updates)
+
+
+def _paused_effort(
+    row,
+    execution: Mapping[str, Any],
+    slot_quantity: Optional[int],
+    prepared_slot_work: Mapping[Tuple[str, Optional[int]], Any],
+):
+    """暂停余段按当前执行投影与剩余件数生成 ``new_schedule`` 账本项；原工时缺失时返回 None。"""
+    cached = prepared_slot_work.get((row["row_ref"], effective_slot_quantity(row["original"], slot_quantity)))
+    if cached is not None:
+        if isinstance(cached, WorkbenchCommandRejected):
+            return None
+        _, _, effort = cached
+    else:
+        try:
+            _, _, effort = prepare_slot_work(row["original"], execution=execution, slot_quantity=slot_quantity)
+        except WorkbenchCommandRejected:
+            return None
+    return dict(effort.to_dict(), operation_ref=row["operation_ref"])
 
 
 def _closed_out_unarranged(value, execution):
     external = value["source"] == SourceType.EXTERNAL.value
-    updates = {
+    updates: Dict[str, Any] = {
         "requirement_role": OperationRequirementRole.COMPLETED.value,
         "setup_state": OperationSetupState.EXTERNAL.value if external else OperationSetupState.ALREADY_COMPLETED.value,
         "execution_target_quantity": execution["target_quantity"],
         "execution_quantity_basis": execution["target_basis"],
         "remaining_quantity": 0,
-        "data_gaps": [],
     }
+    if is_valid_completed_execution(execution):
+        updates["data_gaps"] = []
     if not external:
         updates.update(
             setup_standard_hours=0.0,
@@ -57,42 +107,155 @@ def _closed_out_unarranged(value, execution):
     return dict(value, **updates)
 
 
-def operation_effort_ledger(rows, admission, *, before_efforts, closed_out_refs):
-    """Collect source records or actual committed slot records, once per operation.
+def _disposition_hold(fact: Optional[ExecutionFact]) -> Tuple[Optional[str], Optional[int]]:
+    """``(kind, slot_quantity)`` of a paused remainder or WIP continuation disposition, ``(None, None)`` otherwise."""
+    if fact is not None and fact.disposition_kind in ("paused", "continuation"):
+        return fact.disposition_kind, fact.slot_quantity
+    return None, None
 
-    ``before_efforts`` is the source's ledger admitted by operation. Returns the ledger as a draft stores it (None
-    when neither the source nor any slot records one) and the same records by operation: each was admitted when it
-    was collected, a retained one is built from an admitted source record.
-    """
-    source = admission["source"]["operation_effort"]
-    current_items = [row["current"]["operation_effort"] for row in rows if "operation_effort" in row["current"]]
-    current = saved_operation_efforts({"effort_basis": RUNTIME_REQUIREMENT_BASIS, "items": current_items},
-                                      identities={row["operation_ref"]: row["original"]["operation"]["id"] for row in rows},
-                                      on_corrupt=invalid_trial_snapshot)
-    arranged = {row["operation_ref"] for row in rows}
-    items = []
-    for ref, item in before_efforts.items():
-        if ref in arranged:
-            continue
-        if ref in closed_out_refs:
-            items.append(_closed_out_unarranged(item, admission["execution"][ref]))
-        elif item["requirement_role"] != OperationRequirementRole.COMPLETED.value:
-            items.append(item)
+
+def preparation_dispositions(rows, dispositions: Mapping[int, ExecutionFact]) -> Dict[str, Dict[str, Any]]:
+    """By operation ref, the paused remainder or WIP continuation disposition of each of ``rows`` that holds one in
+    ``dispositions`` (``ExecutionAnchors.dispositions``), as ``{"kind", "slot_quantity"}``: a draft's creation records
+    them in its admission (``admission["preparation_dispositions"]``) so a row later out of the trial's effective scope
+    is settled by them (``operation_effort_ledger``)."""
+    result = {}
     for row in rows:
-        value = current.get(row["operation_ref"])
-        if value is None and (row["original"].get("execution_anchor") is not None
-                              or same_arrangement(row["current"], row["original"]["arrangement"])):
-            original_value = before_efforts.get(row["operation_ref"])
-            value = (_retained(original_value, admission["execution"][row["operation_ref"]])
-                     if original_value is not None else None)
+        kind, slot_quantity = _disposition_hold(dispositions.get(row["original"]["operation"]["id"]))
+        if kind is not None:
+            result[row["operation_ref"]] = {"kind": kind, "slot_quantity": slot_quantity}
+    return result
+
+
+def _held(row, *, effective: bool, dispositions: Mapping[int, ExecutionFact], frozen_held):
+    """``(kind, slot_quantity)`` of the paused remainder or WIP continuation ``row``'s preparation settles by: an
+    effective row's from this check's ``ExecutionFact``, one out of the trial's effective scope from its draft's
+    creation record (``frozen_held``); ``(None, None)`` for any other row."""
+    if effective:
+        return _disposition_hold(dispositions.get(row["original"]["operation"]["id"]))
+    frozen = frozen_held.get(row["operation_ref"])
+    return (None, None) if frozen is None else (frozen["kind"], frozen["slot_quantity"])
+
+
+def operation_effort_ledger(
+    rows,
+    admission,
+    *,
+    trial_rows,
+    before_efforts,
+    unarranged_refs,
+    effective_refs,
+    dispositions: Mapping[int, ExecutionFact],
+    live_execution: Mapping[str, Mapping[str, Any]],
+    prepared_slot_work: Mapping[Tuple[str, Optional[int]], Any],
+) -> Optional[Dict[str, Any]]:
+    """Collect source records or actual committed slot records, once per trial operation.
+
+    ``before_efforts`` is the source's ledger already admitted with member ``op_id`` checks; ``unarranged_refs`` are
+    the trial's unarranged source members (``TrialOrigin.unarranged``), keeping any out-of-scope source ledger rows
+    out of the trial; ``effective_refs`` selects each unarranged member's timepoint execution (``member_execution``:
+    ``live_execution`` for effective members, ``admission["execution"]`` for exited or invalidated background
+    members). Each row reads its settled facts (``trial_rows``, ``TrialRowFacts``): its timepoint execution and its
+    selected current arrangement. Unarranged members whose timepoint execution is complete emit
+    ``_closed_out_unarranged`` when the source has a record; incomplete ones whose source record was ``completed`` keep
+    no runtime item (never faking runtime hours from static standards). A non-anchored row its selected arrangement
+    moved to a new slot with a committed effort keeps that slot's quantity and standard hours while syncing its
+    timepoint execution quantities and completion role/state even if live production later pauses it; otherwise a
+    paused remainder emits a ``new_schedule`` record over its ``slot_quantity``, a confirmed continuation
+    ``continuation_operation_effort``, and retained/background rows sync from the source. An effective row is settled by
+    this check's dispositions (``_held``); a row out of the trial's effective scope is frozen at its pre-replay base, so
+    by the ones its draft's creation recorded (``admission["preparation_dispositions"]``).
+    """
+    admission_execution = admission["execution"]
+    # 只有选定安排带工时证据的行（新排槽）进存储准入：先筛出这几行，再按它们建身份索引。
+    slots = [row for row in rows if is_new_slot(trial_rows[row["operation_ref"]].arrangement)]
+    current = (
+        saved_operation_efforts(
+            {
+                "effort_basis": RUNTIME_REQUIREMENT_BASIS,
+                "items": [trial_rows[row["operation_ref"]].arrangement["operation_effort"] for row in slots],
+            },
+            identities={row["operation_ref"]: row["original"]["operation"]["id"] for row in slots},
+            on_corrupt=invalid_trial_snapshot,
+        )
+        if slots
+        else {}
+    )
+    items = []
+    for ref in unarranged_refs:
+        item = before_efforts.get(ref)
+        if item is None:
+            continue
+        execution = member_execution(
+            ref,
+            effective_refs=effective_refs,
+            live_execution=live_execution,
+            admission_execution=admission_execution,
+        )
+        if execution["execution_state"] == "complete":
+            items.append(_closed_out_unarranged(item, execution))
+        elif item["requirement_role"] != OperationRequirementRole.COMPLETED.value:
+            items.append(_apply_execution(item, execution))
+    for row in rows:
+        held = _held(
+            row, effective=row["operation_ref"] in effective_refs, dispositions=dispositions,
+            frozen_held=admission["preparation_dispositions"],
+        )
+        value = _row_effort(row, trial_rows[row["operation_ref"]].execution, held, current=current,
+                            before_efforts=before_efforts, prepared_slot_work=prepared_slot_work)
         if value is not None:
-            if value["op_id"] != row["original"]["operation"]["id"]:
-                invalid_trial_snapshot()
             items.append(value)
-    admitted = {item["operation_ref"]: item for item in items}
-    if source is None and not items:
-        return None, admitted
-    return {"effort_basis": RUNTIME_REQUIREMENT_BASIS, "items": items}, admitted
+    if admission["source"]["operation_effort"] is None and not items:
+        return None
+    return {"effort_basis": RUNTIME_REQUIREMENT_BASIS, "items": items}
+
+
+def _row_effort(row, execution, held, *, current, before_efforts, prepared_slot_work) -> Optional[Dict[str, Any]]:
+    """One trial row's runtime record (``operation_effort_ledger``): its committed new slot's, its paused remainder's
+    or WIP continuation's (``held``), else its source record synced to ``execution``; None without one."""
+    op_ref = row["operation_ref"]
+    held_kind, slot_quantity = held
+    if "execution_anchor" not in row["original"] and op_ref in current:
+        return _apply_execution(current[op_ref], execution)
+    if held_kind == "paused":
+        return _paused_effort(row, execution, slot_quantity, prepared_slot_work)
+    if held_kind is not None:
+        effort = continuation_operation_effort(
+            stored_batch_operation(row["original"]["operation"]),
+            target_quantity=execution["target_quantity"],
+            quantity_basis=execution["target_basis"],
+            remaining_quantity=execution["remaining_quantity"],
+        )
+        return dict(effort.to_dict(), operation_ref=op_ref)
+    original_value = before_efforts.get(op_ref)
+    return None if original_value is None else _apply_execution(original_value, execution, retained=True)
+
+
+def slot_hours_result(
+    row: Mapping[str, Any],
+    *,
+    execution: Mapping[str, Any],
+    effort_item: Optional[Mapping[str, Any]],
+    point_proven: bool,
+    is_effective: bool,
+    prepared_slot_work: Optional[Mapping[Tuple[str, Optional[int]], Any]] = None,
+) -> Union[Dict[str, Any], WorkbenchCommandRejected]:
+    """Single source of truth for one trial row's displayed duration across live drafts and saved scenarios."""
+    slot_quantity: Optional[int] = None if effort_item is None else effort_item["slot_quantity"]
+    if slot_quantity is None and is_effective and execution["open_pause"] is not None:
+        slot_quantity = execution["remaining_quantity"]
+    prepared = (
+        None
+        if prepared_slot_work is None
+        else prepared_slot_work.get((row["row_ref"], effective_slot_quantity(row["original"], slot_quantity)))
+    )
+    return row_duration_result(
+        row["original"],
+        execution=execution,
+        slot_quantity=slot_quantity,
+        point_proven=point_proven,
+        prepared=prepared,
+    )
 
 
 def slot_operation_types(rows, refs, work_types):

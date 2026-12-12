@@ -22,7 +22,6 @@ from .metric_gate import gate_history_metric
 from .metrics import project_history_metrics
 
 _WINDOW_FIELDS = ("mode", "start", "end", "days", "anchor", "time_basis", "boundary", "state", "cohort")
-_QUANTITY_FIELDS = ("value", "state", "known_subtotal", "known_count", "unknown_count", "total_count", "covered_batch_refs")
 
 
 def reason(code, message):
@@ -143,10 +142,11 @@ def window_comparable(before, after, definition):
 
 
 def range_changed(before, after, capacity_before, capacity_after):
+    # 范围恒完整（metrics._scope）：批次总量的状态、计数与覆盖都由批次成员决定，另会变的只有按保存数量求出的合计。
     previous, selected = before["scope"], after["scope"]
-    if any(previous[key] != selected[key] for key in ("state", "batch_refs", "operation_refs", "demand_hours")):
+    if any(previous[key] != selected[key] for key in ("batch_refs", "operation_refs", "demand_hours")):
         return True
-    if any(previous["batch_quantity"][key] != selected["batch_quantity"][key] for key in _QUANTITY_FIELDS):
+    if previous["batch_quantity"]["value"] != selected["batch_quantity"]["value"]:
         return True
     left, right = (entry["reading_context"]["resource_window"] for entry in (before, after))
     if any(left[key] != right[key] for key in _WINDOW_FIELDS):
@@ -188,8 +188,8 @@ def configuration_pair(reader, before_descriptor, after_descriptor):
     )
 
 
-def _analyzed_condition_pair(reader, before_descriptor, after_descriptor, query, cache):
-    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
+def _analyzed_condition_pair(reader, before_descriptor, after_descriptor, window: Optional[LocalWindow], cache):
+    """The pair's production conditions over the one window the detail compares (``_shared_window``)."""
     key = (
         before_descriptor["entry_ref"] if before_descriptor else None,
         after_descriptor["entry_ref"] if after_descriptor else None,
@@ -197,10 +197,7 @@ def _analyzed_condition_pair(reader, before_descriptor, after_descriptor, query,
     )
     if key not in cache:
         before, selected = _comparison_packets(reader, before_descriptor, after_descriptor)
-        cache[key] = analyze_prepared_history_conditions(
-            reader.condition_side(before, window),
-            reader.condition_side(selected, window),
-        )
+        cache[key] = analyze_prepared_history_conditions(*reader.condition_pair(before, selected, window))
     return cache[key]
 
 
@@ -214,7 +211,8 @@ def condition_pair(
     all_rows,
 ):
     before_side, after_side, cond_analysis = _analyzed_condition_pair(
-        reader, before_descriptor, after_descriptor, query, cache
+        reader, before_descriptor, after_descriptor, _shared_window(query, descriptor=after_descriptor, reader=reader),
+        cache,
     )
     return materialize_history_conditions(
         before_side,
@@ -246,28 +244,26 @@ def _observed_connection(before, after):
 
 
 def _trend_condition_gate(reader, reference_descriptor, after_descriptor, query, cache):
+    """A trend point's condition state, the detail's for the same window (``_analyzed_condition_pair``): two saved
+    window-independent digests that differ decide it; equal ones with the two default-window digests (each entry's own
+    default window's conditions) decide it when both default windows are the one the detail compares. An entry saves
+    that digest only while its outside facts are its protecting ones whatever the scans consult
+    (``extract_entry_condition_digests``), so with both saved the union the detail reads adds nothing on either side;
+    otherwise that window projects in full."""
     if reference_descriptor is None:
         return "unknown", "unknown"
-    ref_static = reference_descriptor["static_condition_digest"]
-    cur_static = after_descriptor["static_condition_digest"]
-    is_default_7d = query["range_start"] is None and query["resource_window_days"] == 7
-    if ref_static is not None and cur_static is not None:
-        if ref_static != cur_static:
-            return "different", objective_comparison_state(
-                reference_descriptor["objective"], after_descriptor["objective"]
-            )
-        if is_default_7d:
-            ref_cal7d = reference_descriptor["default_7d_calendar_digest"]
-            cur_cal7d = after_descriptor["default_7d_calendar_digest"]
-            if ref_cal7d is not None and cur_cal7d is not None:
-                return (
-                    ("equal" if ref_cal7d == cur_cal7d else "different"),
-                    objective_comparison_state(
-                        reference_descriptor["objective"], after_descriptor["objective"]
-                    ),
-                )
+    pair = (reference_descriptor, after_descriptor)
+    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
+    statics = [descriptor["static_condition_digest"] for descriptor in pair]
+    windowed = [descriptor["default_7d_calendar_digest"] for descriptor in pair]
+    default_windows = reader.common_window is None and query["resource_window_days"] == 7 and all(
+        reader.window_bounds(reader.metric_packet(descriptor), 7) == window for descriptor in pair
+    )
+    if None not in statics and (statics[0] != statics[1] or default_windows and None not in windowed):
+        state = "equal" if statics[0] == statics[1] and windowed[0] == windowed[1] else "different"
+        return state, objective_comparison_state(reference_descriptor["objective"], after_descriptor["objective"])
     before_side, after_side, cond_analysis = _analyzed_condition_pair(
-        reader, reference_descriptor, after_descriptor, query, cache
+        reader, reference_descriptor, after_descriptor, window, cache
     )
     objective_state = objective_comparison_state(
         ensure_history_objective(before_side["prepared"]),

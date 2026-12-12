@@ -18,7 +18,7 @@ def _unique_keys(*groups: Iterable[str]) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(merged))
 
 
-# 批次领域：依赖 schedule_references（仅 op_id/version 变化或增删才推进，仅改排期时间不推进），不含 schedule_rows；
+# 批次领域：依赖 schedule_references（仅 op_id/operation_ref/version 变化或增删才推进，仅改排期时间不推进），不含 schedule_rows；
 # 读到的身份（批次、零件、模板工序、外协组、设备、人员、供应商、工种、物料及批次工序）均由
 # 对应主表触发器同语句维护，不绑全域身份表、命令回执与未读的设备组/班次/工种政策表。
 BATCH_SOURCE_KEYS: Tuple[str, ...] = (
@@ -74,6 +74,18 @@ PROCESS_SOURCE_KEYS: Tuple[str, ...] = _unique_keys(
         "batch_external_contexts",
         "workbench_template_lineage",
     ),
+)
+
+# 工艺空选工种批量匹配（refs=[]）：仅绑模板与工种/供应商目录修订，不绑批次侧表与工种合并政策，
+# 确保修改无关批次交期/备注或默认合并策略绝不使批量补绑确认报 409 stale_write。
+PROCESS_OP_TYPE_MATCH_SOURCE_KEYS: Tuple[str, ...] = (
+    "parts",
+    "part_operations",
+    "external_groups",
+    "op_types",
+    "suppliers",
+    "workbench_supplier_profiles",
+    "workbench_supplier_op_types",
 )
 
 # 物料领域：只绑物料列表、明细、列筛选、批删预检与文件导出实际读取的物料主表与批次物料需求表；
@@ -219,6 +231,10 @@ OUTSOURCING_SOURCE_KEYS: Tuple[str, ...] = (
     "parts",
     "suppliers",
 )
+# 外协目标查询额外读取批次冻结外协上下文（BatchExternalContexts），以同源交付合并段有效工艺周期。
+OUTSOURCING_TARGET_SOURCE_KEYS: Tuple[str, ...] = OUTSOURCING_SOURCE_KEYS + ("batch_external_contexts",)
+# 外协详情与历史另外并列读各成员在执行台账里的已报合格数量。
+OUTSOURCING_DETAIL_SOURCE_KEYS: Tuple[str, ...] = OUTSOURCING_SOURCE_KEYS + ("execution_ledger",)
 
 # 预检领域（覆盖 ProductionFactsCapture 读取的全部生产输入表；
 # 严格不含 outsourcing、dashboard_items、SystemConfig、run_jobs、trial_records、dashboard_handling）
@@ -279,12 +295,11 @@ TRIAL_CATALOG_SOURCE_KEYS: Tuple[str, ...] = ("trial_records",)
 PLAN_CATALOG_SOURCE_KEYS: Tuple[str, ...] = ("schedule_history",)
 
 # 计划领域（精确覆盖 /plans/<plan_ref>/{workspace,tasks,gantt-graph,capacity,baseline,export} 实际读取的表；
-# 读到的批次、设备、人员身份均由各自主表触发器同语句维护，不绑全域身份表，也不绑计划不读的物料、数量拆分、外协、值班台与运行/试调表）
+# 回看已发布版本只读这一版自有的排程行、冻结甘特分段、版本批头与待料工序（随 schedule_history 推进），不读活表批次、批次工序与报工台账；
+# 读到的设备、人员与工种身份均由各自主表触发器同语句维护，不绑全域身份表，也不绑计划不读的物料、数量拆分、外协、报工台账、值班台与运行/试调表）
 PLAN_SOURCE_KEYS: Tuple[str, ...] = (
     "schedule_history",
     "schedule_rows",
-    "batches",
-    "batch_operations",
     "machines",
     "machine_op_types",
     "machine_downtimes",
@@ -298,7 +313,6 @@ PLAN_SOURCE_KEYS: Tuple[str, ...] = (
     "workbench_shift_profiles",
     "workbench_shift_pattern_days",
     "workbench_calendar_defaults",
-    "execution_ledger",
 )
 
 # 看板首屏领域（由 PREFLIGHT_SOURCE_KEYS 派生，显式补入看板在途外协所需的 outsourcing、
@@ -371,17 +385,23 @@ EXECUTION_SOURCE_KEYS: Tuple[str, ...] = (
     "execution_ledger",
 )
 
-# 实际甘特与 CSV 导出领域：只绑实际甘特工作区与导出真实读取的表（计划头行、计划行、批次、批次工序、
-# 设备、人员与报工台账）；不读零件名称、外协上下文与设备/人员技能档案，这些改动不让实际甘特与导出读票过期。
+# 实际甘特与 CSV 导出领域：只绑实际甘特工作区与导出真实读取的表（计划头行、计划行、工序身份（由批次工序触发器维护，
+# 随 batch_operations 推进）、设备、人员与报工台账）；批次号、零件、数量与工作量都取这一版排程行冻结的列，不读活表批次，
+# 也不读零件名称、外协上下文与设备/人员技能档案，这些改动不让实际甘特与导出读票过期。
 ACTUAL_GANTT_SOURCE_KEYS: Tuple[str, ...] = (
     "schedule_history",
     "schedule_rows",
-    "batches",
     "batch_operations",
     "machines",
     "operators",
     "execution_ledger",
 )
+
+# 现场回看历史正式版本的页面票：列表、详情、普通导出与分次模板都按页面范围与这组键核对来票。那一版的任务、批次号、
+# 零件与工作量都取版本归档冻结的列，页面另读的只有工序身份、设备人员名称与报工台账，正好是实际甘特那六张表，
+# 所以直接用同一组键。页面票只证明页面所见仍新鲜：同一读事务里另读的活表事实（归档详情为结案维护读的活工序行、
+# 模板读的在用任务）不归页面票管，由各自的写票或一次性产物负责。查看当前正式计划仍绑 EXECUTION_SOURCE_KEYS。
+ARCHIVED_FIELD_SOURCE_KEYS: Tuple[str, ...] = ACTUAL_GANTT_SOURCE_KEYS
 
 # 各类报表共用的计划头行与计划行；读到的设备、人员、批次身份都由各自主表的触发器维护，身份变化同时推进
 # 主表修订，所以不绑全域身份表；schedule_references 只是 Schedule 改动的子集，已由 schedule_rows 覆盖。

@@ -1,5 +1,6 @@
 """All same-run candidates under one admission archive and one viewing reference."""
 
+from core.models.enums import PlanImpactReferenceKind
 from core.services.workbench.facts.decision_metrics import (
     COVERAGE_MEMBER_FIELDS,
     METRIC_DEFINITIONS_BY_KEY,
@@ -8,6 +9,8 @@ from core.services.workbench.facts.decision_metrics import (
     metric_value,
     unavailable_operation_change_metrics,
 )
+from core.services.workbench.facts.decision_read_models import ALL_RESOURCE_METRIC_KEYS
+from core.services.workbench.facts.plan_impacts import impact_attribution
 
 from .decision_recommendation import recommendation
 from .decision_session import decision_read, decision_snapshot_scope
@@ -24,11 +27,11 @@ CORE_COVERAGE = ("schedulable", "delivery")
 
 
 def operation_change_metrics_from_sql(source, candidate_ref):
-    if source.baseline["state"] != "available":
+    counts = source.pair_impact_aggregate(candidate_ref)
+    if counts is None:
         # 与选侧 SQL 对比同一口径：只数受理时仍在计划里的工序，整批结案退出的不计。
         # 仅有候选的运行进入此处，同次候选模式必有可用基准；不可用只发生在排产时无正式计划。
         return unavailable_operation_change_metrics(source.active_operation_refs)
-    counts = source.repo.operation_change_counts(source.run["run_ref"], source.side_key("reference"), candidate_ref)
     return {key: metric_value(counts[column], total=counts["total"], member_unit="operation")
             for key, column in (("changed_operation_count", "changed"), ("machine_change_count", "machines"))}
 
@@ -55,6 +58,7 @@ def read_run_decision_summary(
 
 def _read_projection(conn, run_ref, projection, bind_snapshot, admitted_query: AdmittedDecisionQuery):
     with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
+        source.preload_official()
         snapshot = bind_snapshot(decision_snapshot_scope(source), source.state())
         return projection(source), snapshot
 
@@ -70,16 +74,15 @@ def _enriched_candidates(source, candidates, keys, *, metric_keys=None):
     names = {source.computation_key(key) for key in keys}
     wanted = None if metric_keys is None else set(metric_keys)
     definitions = METRIC_DEFINITIONS_BY_KEY if wanted is not None else {}
-    need_resources = wanted is None or any(
-        definitions[key]["source"] == "archived_resource_calendar" for key in wanted if key in definitions
-    )
+    resource_keys = ALL_RESOURCE_METRIC_KEYS if wanted is None else (wanted & ALL_RESOURCE_METRIC_KEYS)
+    need_resources = bool(resource_keys)
     need_preparation = wanted is None or any(
         definitions[key]["source"] == "runtime_operation_effort" for key in wanted if key in definitions
     )
     need_changeovers = wanted is None or bool({"type_changeover_count", "changed_machine_count"} & wanted)
     need_changes = wanted is None or bool({"changed_operation_count", "machine_change_count"} & wanted)
     if need_resources:
-        source.resources.prepare_keys(keys)
+        source.resources.prepare_keys(keys, metric_keys=resource_keys)
     result = {}
     for candidate in candidates:
         key = candidate["candidate_ref"]
@@ -87,7 +90,7 @@ def _enriched_candidates(source, candidates, keys, *, metric_keys=None):
             continue
         candidate = {**candidate, "metrics": dict(candidate["metrics"]), "coverage": dict(candidate["coverage"])}
         if need_resources:
-            candidate["metrics"].update(source.resources.metrics(key))
+            candidate["metrics"].update(source.resources.metrics(key, keys=resource_keys))
             candidate["coverage"]["resources"] = (
                 source.resources.overview_coverage(key)
                 if wanted is None
@@ -121,7 +124,7 @@ def _enriched_reference(source, previous, before_coverage, candidates):
     if reference_candidate is not None:
         return reference_candidate["metrics"], reference_candidate["coverage"]
     previous, before_coverage = dict(previous), dict(before_coverage)
-    previous.update(source.resources.metrics("reference"))
+    previous.update(source.resources.metrics("reference", keys=ALL_RESOURCE_METRIC_KEYS))
     previous.update(source.preparation.metrics("reference"))
     previous.update(source.changeovers.metrics("reference"))
     before_coverage["resources"] = source.resources.overview_coverage("reference")
@@ -133,12 +136,34 @@ def _reference_operation_refs(source):
     return source.scheduled_refs("reference") if source.comparison_mode == "admission_official" or source.reference_ref else set()
 
 
-def _compute_deltas(source, candidate, previous, definitions, *, before_refs=None, existing=None):
+def _compute_deltas(
+    source,
+    candidate,
+    previous,
+    definitions,
+    *,
+    before_refs=None,
+    active_refs=None,
+    before_makespan_refs=None,
+    existing=None,
+):
     ref = candidate["candidate_ref"]
     metrics = candidate["metrics"]
-    need_work = any(d["key"] in ("makespan_hours", "changeover_count") and d["key"] in metrics for d in definitions)
+    need_work = any(d["key"] == "changeover_count" and d["key"] in metrics for d in definitions)
+    need_makespan = any(d["key"] == "makespan_hours" and d["key"] in metrics for d in definitions)
     need_delivery = any(d["group"] == "delivery" and d["key"] in metrics for d in definitions)
-    same_work = source.scheduled_refs(ref) == before_refs if need_work else True
+    same_side = source.computation_key(ref) == source.computation_key("reference")
+    if same_side:
+        same_work = True
+        same_makespan = True
+    else:
+        after_refs = source.scheduled_refs(ref) if (need_work or need_makespan) else None
+        same_work = after_refs == before_refs if need_work else True
+        same_makespan = (
+            (after_refs & active_refs) == before_makespan_refs
+            if need_makespan and after_refs is not None and active_refs is not None
+            else True
+        )
     same_delivery = source.completion.delivery_comparable(ref) if need_delivery else True
     deltas = dict(existing) if existing is not None else {}
     for definition in definitions:
@@ -149,15 +174,34 @@ def _compute_deltas(source, candidate, previous, definitions, *, before_refs=Non
                 metrics[key],
                 previous[key],
                 work_scope_comparable=same_work,
+                makespan_comparable=same_makespan,
                 delivery_comparable=same_delivery,
             )
     return deltas
 
 
 def _set_deltas(source, candidates, previous, definitions):
-    before_refs = _reference_operation_refs(source)
+    need_work = any(d["key"] == "changeover_count" for d in definitions)
+    need_makespan = any(d["key"] == "makespan_hours" for d in definitions)
+    ref_key = source.computation_key("reference")
+    need_compare = (need_work or need_makespan) and any(
+        source.computation_key(candidate["candidate_ref"]) != ref_key for candidate in candidates
+    )
+    before_refs = _reference_operation_refs(source) if need_compare else None
+    active_refs = source.active_operation_refs if (need_makespan and need_compare) else None
+    before_makespan_refs = (
+        before_refs & active_refs if (before_refs is not None and active_refs is not None) else None
+    )
     for candidate in candidates:
-        candidate["deltas"] = _compute_deltas(source, candidate, previous, definitions, before_refs=before_refs)
+        candidate["deltas"] = _compute_deltas(
+            source,
+            candidate,
+            previous,
+            definitions,
+            before_refs=before_refs,
+            active_refs=active_refs,
+            before_makespan_refs=before_makespan_refs,
+        )
 
 
 def _public_metrics(values):
@@ -167,13 +211,53 @@ def _public_metrics(values):
     }
 
 
+def _reference_attributions(source, candidates, selected):
+    """Attribution kind for each reference option in the comparison selector."""
+    official_identity = source.context["official_members"]["identity"]
+    official_available = official_identity["state"] == "available"
+    selected_ref = None if selected is None else selected["candidate_ref"]
+    selected_role = None if selected is None else selected["strategy_role"]
+    result = {
+        "admission_official": impact_attribution(
+            strategy_role=selected_role,
+            target_ref=selected_ref,
+            reference_kind=(
+                PlanImpactReferenceKind.OFFICIAL_PLAN.value
+                if official_available
+                else PlanImpactReferenceKind.NONE.value
+            ),
+            reference_ref=official_identity["plan_ref"] if official_available else "",
+        )
+    }
+    for row in candidates:
+        ref = row["candidate_ref"]
+        result[ref] = impact_attribution(
+            strategy_role=selected_role,
+            target_ref=selected_ref,
+            reference_kind=PlanImpactReferenceKind.RUN_CANDIDATE.value,
+            reference_ref=ref,
+        )
+    return result
+
+
+def _replan_input(source):
+    raw = source.input
+    return {
+        **raw,
+        "batch_refs": list(raw["batch_refs"]),
+        **({"hold_window": dict(raw["hold_window"])} if isinstance(raw.get("hold_window"), dict) else {}),
+    }
+
+
 def _overview_data(source, candidates, previous, before_coverage, definitions, recommendation_candidates):
     selected = next((row for row in candidates if row["candidate_ref"] == source.selected_ref), None)
     for candidate in candidates:
         candidate["metrics"] = _public_metrics(candidate["metrics"])
-    return {"run": source.run, "scope": source.scope, "capture_ref": source.run["run_ref"],
+    return {"run": source.run, "scope": source.scope, "replan_input": _replan_input(source),
+            "capture_ref": source.run["run_ref"],
             "catalog_complete": source.finished, "metric_definitions": definitions,
             "candidates": candidates, "selection_basis": source.basis,
+            "reference_attributions": _reference_attributions(source, candidates, selected),
             "recommendation": recommendation(source, recommendation_candidates, definitions),
             "difference_summary": _difference_summary(selected, previous, definitions),
             "baseline": {**source.baseline, "metrics": _public_metrics(previous), "coverage": before_coverage},

@@ -1,5 +1,7 @@
 """Read-only preview, then serialized revalidation and one durable adoption receipt."""
 
+from functools import partial
+
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_run_adoption import (
     ADOPT_ACTION,
@@ -9,15 +11,20 @@ from core.models.workbench_run_adoption import (
 )
 from core.models.workbench_run_job import validate_run_ref
 from core.services.workbench.history_entries.writer import record_candidate_adoption_entry
-from core.services.workbench.plan.official_persistence import persist_official_plan_in_tx
+from core.services.workbench.plan.official_persistence import (
+    generation_adoption_labels,
+    generation_resource,
+    persist_official_plan_in_tx,
+)
 
 from .adoption_host import AdoptionCommandHost
-from .candidate_adoption_validation import validate_adoption
+from .candidate_adoption_validation import adoption_provenance_and_snapshots, validate_adoption
 
 
 def _persist_adoption_in_tx(
     conn, evidence: CandidateAdoptionEvidence, intent, request_key, *, application_operator, adopted_at
 ):
+    provenance, task_snapshots = adoption_provenance_and_snapshots(evidence)
     audit = {
         "source": "workbench_candidate_adoption",
         "action": "adopt_run_candidate",
@@ -32,11 +39,14 @@ def _persist_adoption_in_tx(
         prepared=evidence.prepared,
         payload=evidence.outcome.validated_payload,
         baseline=evidence.baseline,
-        provenance=evidence.provenance,
-        task_snapshots=evidence.task_snapshots,
+        provenance=provenance,
+        task_snapshots=task_snapshots,
+        deferred_reasons=evidence.deferred_reasons,
         audit=audit,
         application_operator=application_operator,
         adopted_at=adopted_at,
+        adoption_labels=generation_adoption_labels(evidence.generation_facts),
+        frozen_resource=partial(generation_resource, evidence.generation_facts),
     )
     plan = {**written.official_plan, "source_run_ref": evidence.run_ref}
     return WorkbenchCommandOutcome(
@@ -48,7 +58,7 @@ def _persist_adoption_in_tx(
             request_key=request_key,
             receipt_ref=receipt_ref,
             committed_at_utc=committed_at_utc,
-            provenance=evidence.provenance,
+            provenance=provenance,
             capture=evidence.capture,
             facts=evidence.generation_facts,
             receipt=evidence.receipt,
@@ -74,24 +84,36 @@ class WorkbenchRunCandidateAdoptionService(AdoptionCommandHost):
         validate_run_ref(candidate_ref)
         try:
             evidence = self._prepare_preview(candidate_ref, validate_adoption)
-        except CandidateAdoptionBlocked as exc:
-            reason = {"code": exc.code, "message": str(exc), "severity": "blocker"}
-            return {"candidate_ref": candidate_ref, "validation": {"status": "blocked", "can_adopt": False,
-                    "issues": [reason]}, "write_context": {"write_token": None, "expires_at": None,
-                    "capabilities": {ADOPT_ACTION: False}, "blocked_reasons": [reason]}}
         except WorkbenchCommandRejected as exc:
-            if exc.code != "snapshot_stale" or not exc.conflicts:
+            if not isinstance(exc, CandidateAdoptionBlocked) and (exc.code != "snapshot_stale" or not exc.conflicts):
                 raise
             reason = {"code": exc.code, "message": str(exc), "severity": "blocker"}
-            issues = [reason, *exc.conflicts]
-            return {"candidate_ref": candidate_ref, "validation": {"status": "blocked", "can_adopt": False,
-                    "issues": issues}, "write_context": {"write_token": None, "expires_at": None,
-                    "capabilities": {ADOPT_ACTION: False}, "blocked_reasons": issues}}
+            issues = (
+                exc.conflicts
+                if exc.conflicts and exc.conflicts[0]["code"] == exc.code
+                else [reason, *exc.conflicts]
+            )
+            return {
+                "candidate_ref": candidate_ref,
+                "validation": {"status": "blocked", "can_adopt": False, "issues": issues},
+                "write_context": {
+                    "write_token": None,
+                    "expires_at": None,
+                    "capabilities": {ADOPT_ACTION: False},
+                    "blocked_reasons": issues,
+                },
+            }
         return {"candidate_ref": candidate_ref, "run_ref": evidence.run_ref,
-                **self._preview_result(candidate_ref, evidence)}
+                **self._preview_result(candidate_ref, evidence, warnings=())}
 
     def adopt(self, candidate_ref, write_token, request_key, value):
         validate_run_ref(candidate_ref)
-        intent = adoption_input(value)
+        intent = adoption_input(value, default_reason="正式采用排产方案")
+
+        def validate(conn, ref, confirm_snapshot, *, evaluated_at):
+            evidence = validate_adoption(conn, ref, evaluated_at=evaluated_at)
+            confirm_snapshot(evidence.snapshot)
+            return evidence
+
         return self._execute_adoption(candidate_ref, write_token, request_key, intent,
-                                      validate=validate_adoption, persist=_persist_adoption_in_tx)
+                                      validate=validate, persist=_persist_adoption_in_tx)

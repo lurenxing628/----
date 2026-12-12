@@ -1,10 +1,12 @@
 """One metric catalog and coverage-aware values for the run decision overview."""
 
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Tuple
 
 from core.algorithm_contracts.changeover_events import CHANGEOVER_METRIC_VERSION
 from core.models.workbench_run_baseline import baseline_reason
+from core.services.capacity.plan_calendar_intervals import HOUR_MICROSECONDS, hours_microseconds
 
 from .delivery_projection import delivery_summary, known_delivery_batch_refs
 from .preflight_dependencies import material_deferred_ids
@@ -53,7 +55,8 @@ RESOURCE_METRICS = (
     ("overlap_hours", "班内排程冲突", "小时", 2, "lower", False),
     ("utilization_ratio", "占用比例", "%", 1, "neutral", False),
     ("high_pressure_count", "高负荷资源", "项", 0, "lower", True),
-    ("zero_capacity_task_count", "零容量工作证据", "项", 0, "neutral", False),
+    ("off_shift_actual_work_count", "非工作时段实绩", "项", 0, "neutral", False),
+    ("zero_capacity_reservation_count", "零容量时段预约", "项", 0, "lower", False),
     ("conflict_resource_count", "班表内安排冲突", "项", 0, "lower", False),
     ("unknown_day_resource_count", "班表未知资源", "项", 0, "lower", False),
     ("balance_cv", "占用分布差异", "比值", 3, "lower", False),
@@ -137,6 +140,14 @@ def delivery_coverage(items):
     )
 
 
+def delivery_summary_from_coverage(coverage: Mapping[str, Any]) -> Dict[str, Any]:
+    """Restore ``delivery_summary``'s public fields from archived ``coverage['delivery']``."""
+    return {
+        **{key: value for key, value in coverage.items() if key not in ("state", "delivery_state")},
+        "state": coverage["delivery_state"],
+    }
+
+
 def delivery_metric_values(summary, covered_refs=None, closed_out_refs=None):
     unknown = summary["unknown_due_count"]
     reason = {"code": "delivery_evidence_incomplete", "message": "部分批次的工序安排或交期资料缺失，已列出资料齐全批次的结果。"} if unknown else None
@@ -202,22 +213,20 @@ def project_official_core_metrics(tasks, operation_refs, deferred_refs, availabl
                                   closed_out_refs):
     """Project the saved official arrangement without reading its source archive.
 
-    Both the coverage metrics and the operation-change metrics count the admission's active operations
-    (``closed_out_refs`` left the plan whole), matching the candidates' operation coverage scope."""
+    ``tasks`` is the already-selected official rows for ``operation_refs``; both the coverage metrics and the
+    operation-change metrics count the admission's active operations (``closed_out_refs`` left the plan whole),
+    matching the candidates' operation coverage scope. Without an official plan at admission (``available`` false)
+    every value it cannot know gives that one reason; a saved plan lacks only its algorithm metrics, and its span
+    while it arranged none of these operations."""
     refs = frozenset(operation_refs)
-    tasks = [task for task in tasks if task["operation_ref"] in refs]
-    summary = delivery_summary(delivery_items)
-    coverage = {**summary, "state": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
-                "delivery_state": summary["state"]}
-    reason = {"code": "official_algorithm_metric_missing", "message": "排产时的正式计划未保存这项计算指标。"}
+    coverage, delivery_values = delivery_coverage(delivery_items)
+    absent_reason = baseline_reason("no_admission_baseline")
+    reason = ({"code": "official_algorithm_metric_missing", "message": "排产时的正式计划未保存这项计算指标。"}
+              if available else absent_reason)
     values = {definition["key"]: metric_value(None, state="unavailable", unknown=1, scope=definition["scope"],
               reason=reason, metric_version=definition["metric_version"], member_unit="record")
               for definition in _METRIC_DEFINITIONS}
-    values.update(delivery_metric_values(
-        summary,
-        covered_refs=known_delivery_batch_refs(delivery_items),
-        closed_out_refs=closed_out_delivery_batch_refs(delivery_items),
-    ))
+    values.update(delivery_values)
     active_refs = refs - closed_out_refs
     deferred = set(deferred_refs) & active_refs
     expected = active_refs - deferred
@@ -233,39 +242,101 @@ def project_official_core_metrics(tasks, operation_refs, deferred_refs, availabl
                        ("deferred_operation_count", len(deferred)),
                        ("changed_operation_count", 0), ("machine_change_count", 0)):
         values[key] = metric_value(value if available else None, total=active, unknown=0 if available else active,
-                                   state="complete" if available else "unavailable", member_unit="operation")
-    spans = [task_intervals[task["row_ref"]] for task in tasks] if available and tasks else []
+                                   state="complete" if available else "unavailable",
+                                   reason=None if available else absent_reason, member_unit="operation")
+    spans = [task_intervals[task["row_ref"]] for task in tasks if task["operation_ref"] in active_refs] if available and tasks else []
     span = (max(end for _, end in spans) - min(start for start, _ in spans)).total_seconds() / 3600.0 if spans else None
-    values["makespan_hours"] = metric_value(span, unknown=int(span is None), scope="full_candidate", member_unit="record")
+    makespan_reason = (absent_reason if not available else
+                       baseline_reason("no_comparable_operations") if span is None else None)
+    values["makespan_hours"] = metric_value(span, unknown=int(span is None), scope="full_candidate",
+                                            reason=makespan_reason, member_unit="record")
     return values, {"schedulable": counts, "delivery": coverage}
 
 
-def unavailable_operation_change_metrics(operation_refs):
+def unavailable_operation_change_metrics(operation_refs, *, scope="full_admission"):
     """Operation-change metrics while the admission captured no official plan to compare against: each of
-    ``operation_refs`` is unknown."""
+    ``operation_refs`` is unknown, counted in their ``scope``."""
     item = baseline_reason("no_admission_baseline")
-    return {key: metric_value(None, unknown=len(operation_refs), total=len(operation_refs), reason=item, member_unit="operation")
+    return {key: metric_value(None, unknown=len(operation_refs), total=len(operation_refs), reason=item, scope=scope,
+                              member_unit="operation")
             for key in ("changed_operation_count", "machine_change_count")}
 
 
-def metric_delta(definition, selected, previous, *, work_scope_comparable=True, delivery_comparable=True):
+def _missing_side_reason(selected, previous):
+    """The reason of the side actually missing its value: among the sides without a value that give a reason, one
+    not merely not applicable first, else the first (a side only not applicable gives its own reason when the other
+    has a value or none); none when no such side gives one."""
+    missing = [side for side in (selected, previous) if side["value"] is None and side["reason"] is not None]
+    return next((side["reason"] for side in missing if side["state"] != "not_applicable"),
+                missing[0]["reason"] if missing else None)
+
+
+def ratio_difference(after_num: float, after_den: float, before_num: float, before_den: float) -> float:
+    """Exact difference of two microsecond-backed ratios, converted to float once."""
+    return float(
+        Fraction(hours_microseconds(after_num), hours_microseconds(after_den))
+        - Fraction(hours_microseconds(before_num), hours_microseconds(before_den))
+    )
+
+
+def metric_difference(definition, selected_metric: Mapping[str, Any], previous_metric: Mapping[str, Any]):
+    """``selected - previous`` of two comparable metrics of ``definition``, the one difference every comparison takes.
+    Saved delivery and calendar hours are integer microseconds published as hours, so they subtract restored integers
+    (``hours_microseconds``); archived resource utilization ratios subtract exact ``Fraction`` ratios from their
+    restored numerator/denominator hours."""
+    if definition["source"] in ("archived_delivery", "archived_resource_calendar") and definition["unit"] == "小时":
+        return (
+            hours_microseconds(selected_metric["value"]) - hours_microseconds(previous_metric["value"])
+        ) / HOUR_MICROSECONDS
+    if definition["source"] == "archived_resource_calendar" and definition["unit"] == "%":
+        return ratio_difference(
+            selected_metric["numerator_hours"],
+            selected_metric["denominator_hours"],
+            previous_metric["numerator_hours"],
+            previous_metric["denominator_hours"],
+        )
+    return selected_metric["value"] - previous_metric["value"]
+
+
+def metric_delta(
+    definition,
+    selected,
+    previous,
+    *,
+    work_scope_comparable=True,
+    makespan_comparable=True,
+    delivery_comparable=True,
+):
+    """The difference of two sides' values of ``definition``. Two sides both not applicable leave a not-applicable
+    difference with their reason; a side without a value leaves no difference, with the reason of the side missing
+    it (``_missing_side_reason``), work demand (``preparation_delta``) included. Every difference carries each side's
+    own state (``reference_state`` / ``selected_state``): a side without a value reads whether that side alone is
+    not applicable or unknown."""
+    sides = {"reference_state": previous["state"], "selected_state": selected["state"]}
     if definition["source"] == "runtime_operation_effort":
-        return preparation_delta(selected, previous)
-    value, reference = selected["value"], previous.get("value")
+        result = {**preparation_delta(selected, previous), **sides}
+        if result["state"] == "unavailable":
+            result["reason"] = _missing_side_reason(selected, previous)
+        return result
+    value, reference = selected["value"], previous["value"]
     if definition["source"] == "archived_changeover_events":
-        same_base_coverage = selected.get("covered_operation_refs") == previous.get("covered_operation_refs")
+        same_base_coverage = selected["covered_operation_refs"] == previous["covered_operation_refs"]
     else:
-        same_base_coverage = (selected["total_count"] == previous.get("total_count")
+        same_base_coverage = (selected["total_count"] == previous["total_count"]
                               and selected.get("covered_batch_refs") == previous.get("covered_batch_refs")
                               and selected.get("closed_out_batch_refs", []) == previous.get("closed_out_batch_refs", [])
                               and selected.get("covered_resource_refs") == previous.get("covered_resource_refs"))
     same_coverage = same_base_coverage
-    if definition["key"] in ("makespan_hours", "changeover_count"):
+    if definition["key"] == "makespan_hours":
+        same_coverage = same_coverage and makespan_comparable
+    elif definition["key"] == "changeover_count":
         same_coverage = same_coverage and work_scope_comparable
     if definition["group"] == "delivery":
         same_coverage = same_coverage and delivery_comparable
-    state = "unavailable" if value is None or reference is None else "comparable" if same_coverage else "different_coverage"
-    difference = value - reference if state == "comparable" else None
+    state = ("not_applicable" if selected["state"] == previous["state"] == "not_applicable"
+             else "unavailable" if value is None or reference is None
+             else "comparable" if same_coverage else "different_coverage")
+    difference = metric_difference(definition, selected, previous) if state == "comparable" else None
     improvement = definition["improvement"]
     direction = "neutral" if difference is None else "equal" if difference == 0 else "neutral" if improvement == "neutral" else (
         "better" if (difference < 0) == (improvement == "lower") else "worse")
@@ -275,10 +346,18 @@ def metric_delta(definition, selected, previous, *, work_scope_comparable=True, 
         "direction": direction,
         "reference_value": reference,
         "selected_value": value,
+        **sides,
     }
-    if state == "different_coverage" and same_base_coverage:
+    if state == "not_applicable":
+        result["reason"] = selected["reason"]
+    elif state == "unavailable":
+        result["reason"] = _missing_side_reason(selected, previous)
+    elif state == "different_coverage" and same_base_coverage:
         if definition["group"] == "delivery" and not delivery_comparable:
             result["reason"] = {"code": "delivery_basis_changed", "message": "交付依据或实绩时间不同"}
-        elif definition["key"] in ("makespan_hours", "changeover_count") and not work_scope_comparable:
+        elif (
+            (definition["key"] == "makespan_hours" and not makespan_comparable)
+            or (definition["key"] == "changeover_count" and not work_scope_comparable)
+        ):
             result["reason"] = {"code": "work_scope_changed", "message": "比较的工序范围不同"}
     return result

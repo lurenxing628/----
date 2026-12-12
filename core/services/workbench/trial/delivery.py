@@ -1,0 +1,217 @@
+"""Each side's delivery of a trial's source batches over all their source members, from the rows' settled facts
+(``build_trial_intervals``)."""
+
+from collections import defaultdict
+from datetime import datetime
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, Mapping, Tuple
+
+from core.services.workbench.facts.delivery_projection import (
+    DeliveryBatch,
+    DeliveryTask,
+    delivery_summary,
+    project_delivery_batch,
+)
+from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
+from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
+from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL
+
+
+def _candidate_before_tasks(rows, origin, trial_rows):
+    """Candidate-source ``before`` side: source-time execution (a row the run closed out is a valid completion there,
+    finishing at its confirmed finish) and the closed-out members without a trial row."""
+    execution = origin.source_execution
+    tasks, actual_refs = defaultdict(list), set()
+    for row in rows:
+        op_ref = row["operation_ref"]
+        snap = execution[op_ref]
+        if is_valid_completed_execution(snap):
+            actual_refs.add(op_ref)
+            finish = datetime.fromisoformat(snap["confirmed_finish"])
+        else:
+            finish = trial_rows[op_ref].original.span[1]
+        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+    for op_ref, member in origin.unarranged.items():
+        if op_ref in origin.source_closed_out_refs:
+            finish = datetime.fromisoformat(execution[op_ref]["confirmed_finish"])
+            tasks[member["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+    return tasks, actual_refs
+
+
+def _official_before_tasks(rows, trial_rows):
+    """Official-plan ``before`` side: keep the source version's T0 schedule and the seeds it already froze (an
+    original side the version arranged as completed actuals, ``COMPLETED_ACTUAL``, finishes at the end it froze)."""
+    tasks, actual_refs = defaultdict(list), set()
+    for row in rows:
+        original = trial_rows[row["operation_ref"]].original
+        if original.role == COMPLETED_ACTUAL:
+            actual_refs.add(row["operation_ref"])
+        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(row["operation_ref"], original.span[1]))
+    return tasks, actual_refs
+
+
+def _current_tasks(
+    active_rows,
+    origin,
+    live_execution: Mapping[str, Mapping[str, Any]],
+    *,
+    trial_rows,
+    closed_out_unarranged_refs: AbstractSet[str],
+):
+    """The current side's (``after``) arranged work at this timepoint: only the rows this check left live
+    (``TrialEvaluation.active_rows``; a frozen row that left is a missing member of its batch), each finishing at
+    its settled actual finish (``TrialRowFacts.confirmed_finish``) while it stands on a completed anchor or its
+    admitted closeout, else at the end of its current arrangement; and the effective closed-out members without a
+    trial row (``closed_out_unarranged_refs``) at this timepoint's ``live_execution``."""
+    tasks, actual_refs = defaultdict(list), set()
+    closed_out_refs = set(closed_out_unarranged_refs)
+    for row in active_rows:
+        op_ref = row["operation_ref"]
+        settled = trial_rows[op_ref]
+        is_closed = op_ref in origin.closed_out_refs
+        if (is_closed or settled.current.role == COMPLETED_ACTUAL) and settled.confirmed_finish is not None:
+            if is_closed:
+                closed_out_refs.add(op_ref)
+            actual_refs.add(op_ref)
+            finish = settled.confirmed_finish
+        else:
+            finish = settled.current.span[1]
+        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+    for op_ref in closed_out_unarranged_refs:
+        finish = datetime.fromisoformat(live_execution[op_ref]["confirmed_finish"])
+        tasks[origin.unarranged[op_ref]["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+    return tasks, actual_refs, closed_out_refs
+
+
+def _delivery_side(
+    origin,
+    tasks,
+    actual_refs: AbstractSet[str],
+    deferred_refs: AbstractSet[str],
+    blocked_batches=(),
+    *,
+    batch_refs: AbstractSet[str],
+    members: Mapping[str, FrozenSet[str]],
+    closed_out_refs: AbstractSet[str],
+):
+    """One side's delivery of the selected source batches (``batch_refs``), each counted over its source members by
+    permanent ref (``members``, by batch ref: the whole batch is the denominator) against the head the batch shows
+    (``TrialOrigin.delivery_batches``) and its due parsed once (``TrialOrigin.delivery_dues``), the same head on both
+    sides; ``tasks`` are that side's arranged work by batch id and ``actual_refs`` the ones finishing at actuals."""
+    result = {}
+    for ref, batch in origin.batches.items():
+        if ref not in batch_refs:
+            continue
+        key = batch["batch_id"]
+        op_refs = members[ref]
+        side_closed = op_refs & closed_out_refs
+        blocked = ("trial_constraints_blocked",) if None in blocked_batches or key in blocked_batches else ()
+        item = DeliveryBatch(
+            origin.delivery_batches[ref],
+            origin.delivery_dues[ref],
+            ref,
+            op_refs,
+            tuple(tasks[key]),
+            False,
+            blocked,
+            closed_out_operation_refs=side_closed,
+            actual_operation_refs=side_closed | (op_refs & actual_refs),
+        )
+        result[ref] = project_delivery_batch(item, deferred_operation_refs=deferred_refs)
+    return result
+
+
+def _stops_delivery(item) -> bool:
+    """Whether a validation issue stops its batches' delivery."""
+    # 原批次交期无效不算阻断交付的约束问题；可开工日期无效照常阻断所在批次（问题恒带 field）。
+    return (
+        item["severity"] == "blocker"
+        and not (item["code"] == "trial_base_date_invalid" and item["field"] == "due_date")
+    )
+
+
+def _blocked_delivery_batches(checked, rows, whole_actual):
+    """The batches the blockers stop delivering, ``None`` for every batch; rows are indexed only when one names a task.
+
+    A batch the current side delivers wholly by completed actuals that still stand at their admitted finish
+    (``whole_actual``, ``CurrentDelivery.whole_actual_batch_ids``) keeps that finish when a row's completed anchor no
+    longer matches its reports (``scenario_execution_anchor_outdated``: the same finish on other resources or split
+    otherwise): its delivery is history, not the anchored arrangement. Every other blocker still stops it."""
+    if checked["constraints_status"] != "blocked":
+        return set()
+    blockers = [item for item in checked["issues"] if _stops_delivery(item)]
+    keys = ("task_ref", "related_task_ref")
+    batch_of = ({row["task_ref"]: row["original"]["batch"]["batch_id"] for row in rows}
+                if any(key in item for item in blockers for key in keys) else {})
+    blocked = set()
+    for item in blockers:
+        named = [batch_of[item[key]] for key in keys if item.get(key) in batch_of] or [item.get("batch_id")]
+        if item["code"] == "scenario_execution_anchor_outdated":
+            named = [batch_id for batch_id in named if batch_id not in whole_actual]
+        blocked.update(named)
+    return blocked
+
+
+def delivery_sides(
+    rows,
+    origin,
+    *,
+    evaluation,
+    live_execution: Mapping[str, Mapping[str, Any]],
+    closed_out_unarranged_refs: AbstractSet[str],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """The ``(before, after)`` delivery by batch ref (``_delivery_side``), each batch over all its source members:
+    ``before`` covers every source batch as the source delivers ``rows``; ``after`` only the batches with a member
+    still effective at this check (``TrialEvaluation.effective_refs``; a batch that left whole has no current
+    delivery), arranging only the rows that check left live (``_current_tasks``), so a frozen row that left counts as
+    an ordinary unscheduled member, and waiting for material only on an effective source-deferred member not closed
+    out since; unknown for every batch blockers stop or whose delivery live work no longer vouches for
+    (``TrialLiveWork.current_delivery``). ``rows`` locate the tasks blockers name."""
+    trial_rows = evaluation.trial_intervals.rows
+    if isinstance(origin.source, CandidateTrialSource):
+        before_tasks, before_actual = _candidate_before_tasks(rows, origin, trial_rows)
+    else:
+        before_tasks, before_actual = _official_before_tasks(rows, trial_rows)
+    # 每批的来源成员两侧共用：按永久编号建一次，整批为分母。
+    members = {
+        ref: frozenset(origin.refs_by_op_id[op["id"]] for op in origin.operations[batch["batch_id"]])
+        for ref, batch in origin.batches.items()
+    }
+    before = _delivery_side(
+        origin,
+        before_tasks,
+        before_actual,
+        origin.source_deferred,
+        batch_refs=origin.batches.keys(),
+        members=members,
+        closed_out_refs=origin.source_closed_out_refs,
+    )
+    after_tasks, after_actual, after_closed_out_refs = _current_tasks(
+        evaluation.active_rows,
+        origin,
+        live_execution,
+        trial_rows=trial_rows,
+        closed_out_unarranged_refs=closed_out_unarranged_refs,
+    )
+    effective = evaluation.effective_refs
+    verdict = evaluation.live_work.current_delivery
+    blocked = (
+        _blocked_delivery_batches(evaluation.validation, rows, verdict.whole_actual_batch_ids) | verdict.stale_batch_ids
+    )
+    after = _delivery_side(
+        origin,
+        after_tasks,
+        after_actual,
+        (origin.source_deferred & effective) - closed_out_unarranged_refs,
+        blocked,
+        batch_refs={ref for ref, refs in members.items() if refs & effective},
+        members=members,
+        closed_out_refs=after_closed_out_refs,
+    )
+    return before, after
+
+
+def current_delivery(after_deliveries: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The comparison's current delivery totals over the current-side effective delivery rows."""
+    summary = delivery_summary(list(after_deliveries))
+    return {"late_count": summary["overdue_count"], "total_delay_hours": summary["total_tardiness_hours"],
+            "delivery_summary": summary}

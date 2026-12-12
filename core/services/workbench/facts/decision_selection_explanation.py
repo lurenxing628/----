@@ -1,6 +1,7 @@
 """Describe the recorded business-objective selection without rerunning it."""
 
 from core.models.objective import metric_label_for, metric_unit_for, objective_choice_labels
+from core.models.workbench_terms import STRATEGY_ROLE_LABELS
 
 
 def _entry(key, label, text, *, state="complete", unit=None, selected=None,
@@ -9,7 +10,77 @@ def _entry(key, label, text, *, state="complete", unit=None, selected=None,
             "selected_value": selected, "source": source, "scope": scope}
 
 
-def selection_explanation(basis):
+_WINNER_UNAVAILABLE_TEXT = {
+    "partial_scopes_incomparable": "该方向候选方案完成的工序或批次集合不同，无法直接比较，未单独指定最优方案。",
+    "score_components_unavailable": "该方向所选范围缺少完整评分依据，未单独指定最优方案。",
+}
+
+
+def objective_winner_reason_text(reason_code):
+    """Map one saved objective-winner unavailable reason code to plain Chinese, or None when available."""
+    return None if reason_code is None else _WINNER_UNAVAILABLE_TEXT[reason_code]
+
+
+def _strategy_card_explanation(basis, candidates_by_ref):
+    cards = basis["strategy_cards"]
+    primary = basis["primary_objective"]
+    primary_label = objective_choice_labels()[primary]
+    scope = basis["scoring_scope"]
+    known = scope["components_known"]
+    count_label = {1: "一套", 2: "两套", 3: "三套"}[len(candidates_by_ref)]
+    selected_row = candidates_by_ref[basis["selected_candidate_ref"]]
+    selected_role = selected_row["strategy_role"]
+    selected_label = STRATEGY_ROLE_LABELS[selected_role]
+    if selected_role == "rush_minimal_shift":
+        headline = f"按{count_label}方案默认推荐“{selected_label}”，优先保障急单按期并尽量减少老计划顺延。"
+    elif selected_role == "global_reoptimize":
+        headline = f"急单最小顺延方案未通过，已回退推荐“{selected_label}”。"
+    else:
+        headline = f"其余候选方案未通过，已回退推荐“{selected_label}”。"
+    winner_ref = cards["objective_winner_candidate_ref"]
+    if winner_ref is None:
+        winner_reason = basis["objective_winner_reasons"][primary]
+        winner_text = objective_winner_reason_text(winner_reason)
+    elif winner_ref == basis["selected_candidate_ref"]:
+        winner_reason = None
+        winner_text = "与默认推荐方案一致。"
+    else:
+        winner_reason = None
+        winner_text = "另有候选方案在主目标评分上更优，可按需切换查看。"
+    entries = [
+        _entry(
+            "strategy_card_selection",
+            "默认方案推荐",
+            f"存在在用正式计划，本轮生成{count_label}候选方案并默认推荐“{selected_label}”。",
+            state="complete",
+            source="saved_selection",
+            scope="fixed_algorithm_selection",
+        ),
+        _entry(
+            "primary_objective_winner",
+            f"主目标（{primary_label}）最优",
+            winner_text,
+            state="complete" if winner_ref is not None else "unavailable",
+            source="saved_selection",
+            scope="shared_search",
+        ),
+    ]
+    fields = basis["objective_field_order"][primary]
+    for field, value in zip(fields, basis["selected_score"]):
+        entries.append(_entry("score_" + field, metric_label_for(field), "按计算时保存的完整指标顺序记录。",
+            state="complete" if value is not None else "unavailable", unit=metric_unit_for(field), selected=value,
+            scope="saved_scoring_scope"))
+    issues = (
+        []
+        if known and winner_reason != "score_components_unavailable"
+        else [{"code": "score_components_unavailable", "message": "所选范围缺少完整评分分量。"}]
+    )
+    return {"headline": headline, "entries": entries, "issues": issues}
+
+
+def selection_explanation(basis, candidates_by_ref):
+    if basis["strategy_cards"] is not None:
+        return _strategy_card_explanation(basis, candidates_by_ref)
     primary = basis["primary_objective"]
     scope = basis["scoring_scope"]
     known = scope["components_known"]

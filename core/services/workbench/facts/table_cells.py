@@ -7,6 +7,7 @@ from decimal import Decimal
 from core.models.enums import RESOURCE_STATUS_RANKS
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_status import table_status_label
+from core.models.workbench_terms import EMPTY_RELATION_LABEL
 from core.shared.strict_json import canonical_json
 from core.shared.strict_parse import is_exact_finite_number
 from core.shared.text_keys import text_key
@@ -84,9 +85,9 @@ def key_label(key: str, *, missing: str) -> str:
     return _number_label(cell["value"], cell["unit"])
 
 
-def relation_cell(labels):
+def relation_cell(labels, *, missing=EMPTY_RELATION_LABEL):
     values = sorted(text_key(label) for label in labels)
-    return TableCell(canonical_json({"type": "relations", "value": values}), "、".join(values) or "未选", (1, tuple(values)))
+    return TableCell(canonical_json({"type": "relations", "value": values}), "、".join(values) or missing, (1, tuple(values)))
 
 
 def status_cell(kind, status):

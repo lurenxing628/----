@@ -1,6 +1,6 @@
 """Trial occupancy from its saved origin's calendar and permanent resource IDs."""
 
-from typing import AbstractSet, Any, Dict, FrozenSet, List, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple
 
 from core.services.capacity.plan_calendar_windows import public_archived_calendar
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar
@@ -9,103 +9,132 @@ from core.services.workbench.facts.resource_intervals import OccupancyKey
 from core.services.workbench.facts.resource_projection import (
     RESOURCE_METRIC_VERSION,
     ResourceTaskIndex,
-    resource_cohort,
     resource_summary,
 )
+from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL
+
+from .constraints import display_bounds
+from .occupancy import UnarrangedActuals
 
 
 def _resource(ref):
-    """An occupancy row's resource identity: occupancy reads only its ref (``resource_cohort``)."""
+    """An occupancy row's resource identity: occupancy reads only its ref (``ResourceTaskIndex``)."""
     return {"ref": ref} if ref is not None else None
 
 
-def capacity_tasks(
-    rows,
-    field,
-    *,
-    intervals_by_row,
-    occupancy_by_row,
-    actual_rows: AbstractSet[str],
-) -> Tuple[List[Dict[str, Any]], Dict[OccupancyKey, Any], FrozenSet[OccupancyKey]]:
-    """One side's resource occupancy rows (``resource_intervals``), their intervals, and the rows carrying actual
-    occupancy.
-
-    An actual-occupancy row yields one occupancy row per real report segment (0-based ``segment_index``); every
-    planned reservation occupies as a whole (``segment_index`` None).
-    """
-    tasks, intervals, actual_refs = [], {}, set()
-    for row in rows:
-        original = row["original"]
-        current = row["current"] if field == "current" else original["arrangement"]
-        orig_row_ref = row["row_ref"]
-        common = {"task_ref": row["task_ref"], "operation_ref": row["operation_ref"], "source": original["operation"]["source"]}
-        if orig_row_ref in actual_rows:
-            for index, (start, end, machine_ref, operator_ref) in enumerate(occupancy_by_row[orig_row_ref]):
-                tasks.append({"row_ref": orig_row_ref, "segment_index": index, **common, "start": start.isoformat(),
-                              "end": end.isoformat(), "machine": _resource(machine_ref), "operator": _resource(operator_ref)})
-                intervals[orig_row_ref, index] = start, end
-                actual_refs.add((orig_row_ref, index))
-            continue
-        task = {"row_ref": orig_row_ref, "segment_index": None, **common, "start": current["start"], "end": current["end"],
-                **{kind: _resource(current[kind + "_ref"]) for kind in ("machine", "operator")}}
-        tasks.append(task)
-        intervals[orig_row_ref, None] = intervals_by_row[orig_row_ref]
-    return tasks, intervals, frozenset(actual_refs)
+#: A closed-out member without a trial row has no saved row: its occupancy rows are keyed by this prefix and its
+#: operation ref, a key no 48-character row ref takes, used only inside the capacity index.
+_UNARRANGED_ROW = "unarranged:"
 
 
-def active_trial_rows(rows, validation_issues):
-    """The trial rows whose source operation is still the live one: a row reported as deleted or replaced since
-    (``operation_identity_changed``) left the live constraints (``TrialEvaluation.active_rows``), so
-    its stale arrangement claims no resource either. ``validation_issues`` name the rows by the same task refs: a
-    draft's own check, or a saved scenario's validation under the scenario's refs."""
-    retired = {item.get("task_ref") for item in validation_issues if item["code"] == "operation_identity_changed"}
-    return [row for row in rows if row["task_ref"] not in retired]
+def _collect_resources(resources: Set[Tuple[str, str]], machine_ref: Optional[str], operator_ref: Optional[str]) -> None:
+    """Add a segment's machine and operator, those it names, to ``resources`` as ``(kind, ref)``."""
+    if machine_ref is not None:
+        resources.add(("machine", machine_ref))
+    if operator_ref is not None:
+        resources.add(("operator", operator_ref))
 
 
-def trial_capacity(rows, calendar_tables, *, source_ref, trial_intervals, active_rows):
-    """The trial's resource occupancy: the current side counts only ``active_rows`` (``active_trial_rows``), the
-    rows its live constraints checked; the original side and the window keep every row. The window is the rows'
-    ``trial_intervals["current_bounds"]``, a point event's instant included."""
-    tasks, current_intervals, current_actual_refs = capacity_tasks(
-        active_rows,
-        "current",
-        intervals_by_row=trial_intervals["current_by_row"],
-        occupancy_by_row=trial_intervals["current_occupancy_by_row"],
-        actual_rows=trial_intervals["current_actual_rows"],
+def _occupancy_rows(tasks, intervals, resources, row_key, operation_ref, segments, *, actual):
+    """One occupancy row per segment the current side occupies (``TrialSide.segments``, only internal work has any,
+    every one positive): a reservation's whole span (``segment_index`` None), or each real report segment of an
+    ``actual`` (0-based ``segment_index``, carrying actual occupancy); each segment's resources join ``resources``."""
+    for index, (start, end, machine_ref, operator_ref) in enumerate(segments):
+        segment_index = index if actual else None
+        tasks.append({"row_ref": row_key, "segment_index": segment_index, "operation_ref": operation_ref,
+                      "source": "internal", "machine": _resource(machine_ref), "operator": _resource(operator_ref)})
+        intervals[row_key, segment_index] = start, end
+        _collect_resources(resources, machine_ref, operator_ref)
+
+
+class TrialResources(NamedTuple):
+    """The trial's resource occupancy (``resource_sides``): the resources either side occupies and the current side
+    the trial's resource metrics are read on."""
+
+    #: Every machine and operator the original or the current side occupies, in ``(kind, ref)`` order, each as an
+    #: occupancy reader reads it (``{"ref", "kind"}``, as ``resource_intervals.resource_cohort`` gives it).
+    cohort: List[Dict[str, Any]]
+    #: The current side's occupancy rows, their intervals, and the rows carrying actual occupancy.
+    tasks: List[Dict[str, Any]]
+    intervals: Dict[OccupancyKey, Any]
+    actual_refs: FrozenSet[OccupancyKey]
+
+
+def resource_sides(trial_intervals, *, active_rows, closed_out: Tuple[UnarrangedActuals, ...]) -> TrialResources:
+    """The trial's resource occupancy (``TrialResources``) from the rows' settled facts (``build_trial_intervals``).
+
+    The original side only names resources across every row's ``original.history_segments`` and ``original.segments``.
+    The current side occupies and names them for each of ``active_rows``: non-anchored rows contribute their
+    ``history_segments`` (partial reports, paused truncated positive segments, and unanchored full reports) as actual
+    occupancy alongside their positive reservation ``segments``; ``COMPLETED_ACTUAL`` rows occupy per real report
+    segment; external work and point events occupy nothing. Closed-out unarranged members (``closed_out``) stay actual
+    occupancy under ``_UNARRANGED_ROW``."""
+    resources: Set[Tuple[str, str]] = set()
+    for facts in trial_intervals.rows.values():
+        for _start, _end, machine_ref, operator_ref in facts.original.history_segments:
+            _collect_resources(resources, machine_ref, operator_ref)
+        for _start, _end, machine_ref, operator_ref in facts.original.segments:
+            _collect_resources(resources, machine_ref, operator_ref)
+    tasks: List[Dict[str, Any]] = []
+    intervals: Dict[OccupancyKey, Any] = {}
+    for row in active_rows:
+        side = trial_intervals.rows[row["operation_ref"]].current
+        if side.history_segments:
+            _occupancy_rows(tasks, intervals, resources, row["row_ref"], row["operation_ref"], side.history_segments,
+                            actual=True)
+        _occupancy_rows(tasks, intervals, resources, row["row_ref"], row["operation_ref"], side.segments,
+                        actual=side.role == COMPLETED_ACTUAL)
+    for member in closed_out:
+        _occupancy_rows(tasks, intervals, resources, _UNARRANGED_ROW + member.operation_ref, member.operation_ref,
+                        member.segments, actual=True)
+    return TrialResources(
+        [{"ref": ref, "kind": kind} for kind, ref in sorted(resources)],
+        tasks,
+        intervals,
+        # 带段索引的实际占用：涵盖有槽历史实绩段（部分报工与无完工锚报齐）、完工锚实绩与无槽结案实绩。
+        frozenset(key for key in intervals if key[1] is not None),
     )
-    original, original_intervals, _original_actual_refs = capacity_tasks(
-        rows,
-        "original",
-        intervals_by_row=trial_intervals["original_by_row"],
-        occupancy_by_row=trial_intervals["original_occupancy_by_row"],
-        actual_rows=trial_intervals["original_actual_rows"],
-    )
-    start, end = trial_intervals["current_bounds"]
+
+
+def trial_capacity(calendar_tables, *, source_ref, trial_intervals, active_rows, closed_out):
+    """The trial's resource occupancy over its two sides (``resource_sides``). The capacity window is the union of
+    every row's current span (point events and external rows included) and every current-side occupied interval
+    produced by ``resource_sides`` (including closed-out unarranged actuals)."""
+    occupancy = resource_sides(trial_intervals, active_rows=active_rows, closed_out=closed_out)
+    cohort = occupancy.cohort
+    start, end = display_bounds(trial_intervals.current_bounds, occupancy.intervals.values())
     scope = {"start": start.isoformat(), "end": end.isoformat(), "basis": "selected_trial_only",
              "source": "archived_resource_calendar",
              "metric_version": RESOURCE_METRIC_VERSION, "time_basis": "factory_local"}
     factory = ArchivedCalendar(calendar_tables, source_ref=source_ref)
-    cohort = resource_cohort([original, tasks], task_intervals=[original_intervals, current_intervals])
     specs = [dict(row, saved_id=factory.bindings.get((row["kind"], row["ref"]))) for row in cohort]
     index = ResourceTaskIndex(
-        tasks,
+        occupancy.tasks,
         start,
         end,
-        task_intervals=current_intervals,
-        actual_occupancy_refs=current_actual_refs,
+        task_intervals=occupancy.intervals,
+        actual_occupancy_refs=occupancy.actual_refs,
     )
     output = []
+    windows = []
     for resource, (_, calendar) in zip(cohort, factory.iter_resources(specs, start, end)):
         value = index.window(resource, ResourceCalendar(calendar["days"]))
+        segs = index.segments(resource)
+        index.release(resource)
+        windows.append(value)
         # Established aliases keep wall-clock span and concurrent-span meanings.
         output.append({"resource_type": resource["kind"], "resource_ref": resource["ref"],
                        "state": calendar["state"], "calendar": public_archived_calendar(calendar), "window_metrics": value,
                        "arranged_hours": value["span_summed_hours"], "occupied_hours": value["span_occupied_hours"],
                        "overlap_hours": value["overlap_span_hours"], "available_hours": value["available_hours"],
                        "available_occupied_hours": value["occupied_hours"], "outside_available_hours": value["outside_calendar_hours"],
-                       "utilization": value["utilization_ratio"], "segments": index.segments(resource)})
+                       "utilization": value["utilization_ratio"], "segments": segs})
     common = {**scope, "cohort_basis": "trial_original_and_current", "cohort": cohort,
-              **{kind: resource_summary([row["window_metrics"] for row in output], kind=kind,
-                                        identity_issues=index.identity_issues) for kind in ("machine", "operator")}}
-    state = "available" if all(row["window_metrics"]["state"] == "complete" for row in output) else "partial"
+              **{kind: resource_summary(windows, kind=kind, identity_issues=index.identity_issues)
+                 for kind in ("machine", "operator")}}
+    state = (
+        "partial"
+        if any(common[kind]["state"] in ("partial", "unavailable") for kind in ("machine", "operator"))
+        else "available"
+    )
     return {**scope, "state": state, "resources": output, "resource_common": common}

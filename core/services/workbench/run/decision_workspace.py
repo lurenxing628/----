@@ -1,10 +1,11 @@
 """Read the admission's original official timeline for comparison drill-down."""
 
+from core.models.enums import DeferredOperationReason
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.candidate_tasks import operation_labels, operation_sequence_order, task_span
-from core.services.workbench.facts.decision_delivery import project_decision_delivery
+from core.services.workbench.facts.decision_delivery import project_official_delivery
 from core.services.workbench.facts.delivery_projection import delivery_summary
-from core.services.workbench.facts.gantt_graph import candidate_gantt_graph
+from core.services.workbench.facts.gantt_graph import official_gantt_graph
 
 from .candidate_metrics import scoped_rows
 from .decision_session import decision_read
@@ -22,38 +23,54 @@ def read_reference_workspace(
     with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
         if source.baseline["state"] != "available":
             reject("entity_not_found", "这次排产受理时没有正式计划，所选候选仍可查看。", 404)
+        full_view = source.resource_view == "full_candidate"
+        if batch_ref is not None:
+            if batch_ref not in source.batch_refs and (not full_view or batch_ref not in source.facts.baseline_batch_refs):
+                reject("entity_not_found", "该批次不在这次排产的归档范围，请重新选择。", 404)
+        elif not full_view:
+            source.preload_official()
         snapshot = bind_snapshot({"kind": "run-decision-reference", **source.scope, "batch_ref": batch_ref}, source.state())
         return _reference_workspace(source, batch_ref), snapshot
 
 
+#: 原正式版本按版本归档记的延后原因说明它保留的待料工序。
+_DEFERRED_MESSAGES = {
+    DeferredOperationReason.MATERIAL_NOT_READY.value: "原正式来源因物料未齐套，将这道工序保留为待料暂缓。",
+    DeferredOperationReason.MATERIAL_AFTER_WINDOW.value: "原正式来源因物料到齐晚于排产范围，将这道工序保留为待料暂缓。",
+}
+
+
+def _unplanned(labels, status, code, message):
+    return {**labels, "row_ref": None, "status": status, "reason": {"code": code, "message": message},
+            "occupied_machine_refs": [], "occupied_operator_refs": [], "occupied_segments": []}
+
+
 def _reference_workspace(source, batch_ref):
+    """The admission official plan as its version published it. ``full_candidate`` shows that version whole: every
+    batch head, arranged task and deferred operation of it, plus the admitted operations it did not cover;
+    ``selected_batches`` only this run's admitted batches and operations. A deferred operation reads the version's own
+    archive (labels, reason and work standard), an operation the version did not cover this run's admission."""
+    facts = source.facts
     full_view = source.resource_view == "full_candidate"
-    all_tasks = source.official_details["tasks"] if full_view else source.before_tasks
-    batch_refs = sorted(set(source.batch_refs) | {row["batch_ref"] for row in all_tasks}) if full_view else source.batch_refs
-    if batch_ref is not None and batch_ref not in batch_refs:
-        reject("entity_not_found", "该批次不在这次排产的归档范围，请重新选择。", 404)
+    deferred = facts.baseline_archive.deferred
+    if full_view:
+        all_tasks = source.official_details["tasks"]
+        batch_refs = sorted(set(source.batch_refs) | facts.baseline_batch_refs)
+        operation_refs = set(source.admitted_operation_refs) | set(deferred)
+    else:
+        all_tasks = source.before_tasks
+        batch_refs = source.batch_refs
+        operation_refs = set(source.admitted_operation_refs)
     arranged = {row["operation_ref"] for row in all_tasks}
-    closed_out = source.closed_out_operation_refs
     unplanned = []
-    for ref in source.admitted_operation_refs:
-        if ref in arranged or ref in closed_out:
-            continue
-        labels, _ = operation_labels(source.facts, ref)
-        deferred = source.facts.operations[ref] in source.reference_deferred_ids
-        unplanned.append(
-            {
-                **labels,
-                "row_ref": None,
-                "status": "skipped" if deferred else "unscheduled",
-                "reason": {
-                    "code": "material_deferred" if deferred else "official_operation_unscheduled",
-                    "message": "原正式来源将这道工序保留为待料暂缓。" if deferred else "受理时的正式安排尚未覆盖这道工序。",
-                },
-                "occupied_machine_refs": [],
-                "occupied_operator_refs": [],
-                "occupied_segments": [],
-            }
-        )
+    for ref in operation_refs - arranged - source.closed_out_operation_refs:
+        row = deferred.get(ref)
+        if row is not None:
+            unplanned.append(_unplanned(facts.baseline_operation_labels(row), "skipped", "material_deferred",
+                                        _DEFERRED_MESSAGES[row["reason"]]))
+        else:
+            unplanned.append(_unplanned(operation_labels(facts, ref)[0], "unscheduled", "official_operation_unscheduled",
+                                        "受理时的正式安排尚未覆盖这道工序。"))
     batches = {batch_ref} if batch_ref is not None else set(batch_refs)
     tasks = scoped_rows(
         all_tasks,
@@ -66,39 +83,29 @@ def _reference_workspace(source, batch_ref):
     unplanned.sort(key=operation_sequence_order)
     tasks = [dict(row, operation_effort=source.preparation.compact("reference", row["operation_ref"])) for row in tasks]
     unplanned = [dict(row, operation_effort=source.preparation.compact("reference", row["operation_ref"])) for row in unplanned]
-    if full_view:
-        actual_ids = {
-            source.facts.operations[t["operation_ref"]]
-            for t in all_tasks
-            if t["basis_kind"] == "execution_seed"
-        }
-        deliveries = project_decision_delivery(
+    if batch_ref is not None:
+        if batch_ref in source.batch_refs:
+            deliveries = [source.side_deliveries("reference", (batch_ref,))[batch_ref]]
+        else:
+            deliveries = project_official_delivery(
+                source.facts,
+                all_tasks,
+                (batch_ref,),
+                admitted_batch_refs=frozenset(),
+                intervals=source.task_intervals("reference"),
+            )
+    elif full_view:
+        deliveries = project_official_delivery(
             source.facts,
             all_tasks,
             batch_refs,
-            deferred_ids=source.reference_deferred_ids,
+            admitted_batch_refs=frozenset(source.batch_refs),
             intervals=source.task_intervals("reference"),
-            actual_ids=actual_ids,
         )
     else:
         deliveries = source.completion.delivery("reference")
-    deliveries = [row for row in deliveries if batch_ref is None or row["batch_ref"] == batch_ref]
     summary = delivery_summary(deliveries)
-    resource_keys = {
-        row["row_ref"]: (
-            None if row["machine"] is None else row["machine"]["ref"],
-            None if row["operator"] is None else row["operator"]["ref"],
-        )
-        for row in all_tasks
-    }
-    graph = candidate_gantt_graph(
-        all_tasks,
-        source.facts,
-        resource_keys,
-        scope="admission_official",
-        unavailable_reason="正式归档未保存完整的工艺前后关系，暂时无法显示关联线和关键链。",
-        task_intervals=source.task_intervals("reference"),
-    )
+    graph = official_gantt_graph(all_tasks, source.facts, task_intervals=source.task_intervals("reference"))
     gaps = [gap for row in tasks for gap in row["data_gaps"]]
     candidate = {"candidate_ref": source.selected_ref, "run_ref": source.run["run_ref"], "label": source.baseline["label"],
                  "kind": "admission_official", "status": "completed" if summary["incomplete_batch_count"] == 0 else "partial",
@@ -106,7 +113,7 @@ def _reference_workspace(source, batch_ref):
                  "metrics": {}, "data_gaps": gaps}
     return {"candidate": candidate, "reference": source.baseline, "plan_ref": source.baseline["plan_ref"], "scope": source.scope,
             "workspace_scope": {"resource_view": source.resource_view, "batch_refs": batch_refs,
-                                "operation_refs": sorted({row["operation_ref"] for row in all_tasks} | set(source.admitted_operation_refs))},
+                                "operation_refs": sorted(arranged | operation_refs)},
             "generation": {"run_ref": source.run["run_ref"], "accepted_at": source.run["accepted_at"], "finished_at": source.run["finished_at"],
                            "input": source.capture["input"].settings, "baseline": source.baseline, "algorithm": None,
                            "metadata_basis": "captured_at_run_admission", "execution_basis": "captured_at_run_admission", "data_gaps": gaps},

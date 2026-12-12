@@ -29,35 +29,44 @@ def verified_external_contexts(checks, batches, operations) -> Dict[int, Mapping
     return verified
 
 
-def _merged_groups(context_verdicts, part_nos, operations):
-    groups = {}
-    for op_id, source, batch_id, piece_id, seq in operations:
-        if source != "external":
-            continue
-        context, _problem = context_verdicts.verdict(op_id, part_no=part_nos[batch_id], sequence=seq)
-        if context is None:
-            continue
-        identity = merged_group_identity(
-            batch_id, piece_id, merge_mode=context["merge_mode"], group_id=context["group_ref"]
-        )
-        if identity is not None:
-            groups[op_id] = identity
-    return groups
-
-
-def execution_groups(facts, batches, operations):
-    """这些工序的外协组身份（按工序编号），取这份快照里每道工序只核对一次的周期记录结论
-    （``PreflightFacts.context_verdicts``）；记录不成立的工序不进组。"""
-    key = tuple(sorted(op.id for op in operations))
+def _merged_groups(facts, op_ids, members):
+    """工序编号为 ``op_ids`` 的这组工序里外协工序的外协组身份（按工序编号）。同一组工序在这份快照里只分组一次
+    （``PreflightFacts.external_groups``，按排好的工序编号查），未分组时才展开 ``members``：这组工序各自的
+    ``(工序编号, 来源, 批次号, 分件, 工序号)``。分组取这份快照里每道工序只核对一次的周期记录结论
+    （``PreflightFacts.context_verdicts``），零件号只给外协工序从捕获的批次索引取；记录不成立的工序不进组。"""
+    key = tuple(sorted(op_ids))
     groups = facts.external_groups.get(key)
     if groups is None:
-        part_nos = {batch_id: batch.part_no for batch_id, batch in batches.items()}
-        groups = facts.external_groups[key] = _merged_groups(
-            facts.context_verdicts,
-            part_nos,
-            ((op.id, op.source, op.batch_id, op.piece_id, op.seq) for op in operations),
-        )
+        batches = facts.capture.index("Batches", "batch_id")
+        groups = {}
+        for op_id, source, batch_id, piece_id, seq in members:
+            if source != "external":
+                continue
+            context, _problem = facts.context_verdicts.verdict(
+                op_id, part_no=batches[batch_id]["part_no"], sequence=seq
+            )
+            if context is None:
+                continue
+            identity = merged_group_identity(
+                batch_id, piece_id, merge_mode=context["merge_mode"], group_id=context["group_ref"]
+            )
+            if identity is not None:
+                groups[op_id] = identity
+        facts.external_groups[key] = groups
     return groups
+
+
+def execution_groups(facts, operations):
+    """工序模型 ``operations`` 的外协组身份（``_merged_groups``）。"""
+    return _merged_groups(facts, (op.id for op in operations),
+                          ((op.id, op.source, op.batch_id, op.piece_id, op.seq) for op in operations))
+
+
+def execution_row_groups(facts, operations):
+    """BatchOperations 行 ``operations`` 的外协组身份（``_merged_groups``）：预检推导合并外协周期与试调结案锚取组周期
+    共用。"""
+    return _merged_groups(facts, (op["id"] for op in operations),
+                          ((op["id"], op["source"], op["batch_id"], op["piece_id"], op["seq"]) for op in operations))
 
 
 def cycle_wire(span):
@@ -76,10 +85,10 @@ def external_execution_cycles(groups, actual_group_intervals, actual_ids):
 
 
 def preflight_external_cycles(
-    facts, batches, operations, *, version, closed_out_batch_ids, split_batch_ids
+    facts, operations, *, version, closed_out_batch_ids, split_batch_ids, evaluated_at
 ):
     """Return the frozen cycle ``(start, end)`` derived for each unreported peer of an active, non-split merged
-    external group.
+    external group. ``closed_out_batch_ids`` and ``split_batch_ids`` are sets of batch ids.
 
     ``version`` is the current official plan the preflight read; the preflight has already projected its closeout
     closure, which holds every operation that plan schedules.
@@ -96,26 +105,18 @@ def preflight_external_cycles(
         for op in operations
     ):
         return {}
-    key = tuple(sorted(op["id"] for op in operations))
-    groups = facts.external_groups.get(key)
-    if groups is None:
-        part_nos = {batch["batch_id"]: batch["part_no"] for batch in batches}
-        groups = facts.external_groups[key] = _merged_groups(
-            facts.context_verdicts,
-            part_nos,
-            ((op["id"], op["source"], op["batch_id"], op["piece_id"], op["seq"]) for op in operations),
-        )
-    excluded_batches = set(closed_out_batch_ids) | set(split_batch_ids)
-    group_models = [
-        stored_batch_operation(op)
+    groups = execution_row_groups(facts, operations)
+    excluded_batches = closed_out_batch_ids | split_batch_ids
+    # 只核对未结案且未分裂的合并外协组成员，不把无关批次或已结案批次送进连续性守卫：一份成员表同时交出模型与守卫编号。
+    members = {
+        op["id"]: stored_batch_operation(op)
         for op in operations
         if op["id"] in groups and op["batch_id"] not in excluded_batches
-    ]
-    if not group_models:
+    }
+    if not members:
         return {}
-    # 只核对未结案且未分裂的合并外协组成员，不把无关批次或已结案批次送进连续性守卫。
-    _, completed, seeds, _ = build_execution_guardrails_from_projections(
-        group_models, prev_version=version, execution_projections=facts.admitted_execution(), facts=facts,
-        guarded_op_ids={op.id for op in group_models})
-    periods = merged_actual_group_intervals(groups, seeds)
-    return _cycle_spans(groups, periods, completed)
+    guardrail = build_execution_guardrails_from_projections(
+        members.values(), prev_version=version, execution_projections=facts.admitted_execution(), facts=facts,
+        guarded_op_ids=members.keys(), evaluated_at=evaluated_at)
+    periods = merged_actual_group_intervals(groups, guardrail.execution_seed_results)
+    return _cycle_spans(groups, periods, guardrail.completed_op_ids)

@@ -5,19 +5,21 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime
 from functools import cached_property, partial
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from core.infrastructure.connection_guards import query_only
-from core.models.content import read_stored_json
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.services.common.plan_catalog import PlanCatalog, PlanIdentityBindings
 from core.services.common.plan_query import SchedulePlanQueryService
-from core.services.workbench.facts.history_documents import HistoryDocuments
+from core.services.workbench.facts.history_documents import FrozenSegment, HistoryDocuments
 from core.services.workbench.facts.source_revisions import PLAN_SOURCE_KEYS, read_source_revisions
 from core.shared.local_datetime import LocalWindow, us_to_iso
+from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 
 from .calendar_context import SelectedPlanContext
+from .occupancy import VersionOccupancy, build_version_occupancy
+from .projection import is_paused_remainder_row
 
 
 def overlaps_us(row: Dict[str, Any], bounds_us: Tuple[int, int]) -> bool:
@@ -43,7 +45,9 @@ class PlanReadContext:
         self._entity_by_ref: Dict[str, Any] = {}
         self._calendar_selections: Dict[Tuple[str, Optional[LocalWindow]], SelectedPlanContext] = {}
         self._history_documents: Dict[int, HistoryDocuments] = {}
-        self._gantt_graphs: Dict[int, Dict[str, Any]] = {}
+        self._frozen_window_ops: Dict[Tuple[int, LocalWindow], FrozenSet[str]] = {}
+        self.archive = ScheduleVersionArchiveRepository(conn, logger=logger)
+        self._version_batches: Dict[int, Dict[str, Dict[str, Any]]] = {}
 
     @property
     def bindings(self) -> PlanIdentityBindings:
@@ -107,67 +111,101 @@ class PlanReadContext:
 
     def history(self, version: int) -> Optional[Dict[str, Any]]:
         """这一版的计划头行；仓储按版本缓存，同一读作用域每个版本只查一次。"""
-        return self.repo.get_history_row(int(version))
+        return self.repo.get_history_row(version)
 
     def history_documents(self, version: int) -> HistoryDocuments:
         """已选中版本的 History 文档：同一读作用域每个版本一份，按需仅查所读单列，每份文档最多解码一次。"""
-        normalized = int(version)
-        if normalized not in self._history_documents:
-            self._history_documents[normalized] = HistoryDocuments.lazy(
-                partial(self.repo.get_history_document_column, normalized)
+        if version not in self._history_documents:
+            self._history_documents[version] = HistoryDocuments.lazy(
+                partial(self.repo.get_history_document_column, version)
             )
-        return self._history_documents[normalized]
+        return self._history_documents[version]
+
+    def version_batches(self, version: int) -> Dict[str, Dict[str, Any]]:
+        """这一版自有的批次头（按版本内批次号）：回看已发布版本的交期、数量、图号与零件名只读它，不反查活表。"""
+        if version not in self._version_batches:
+            self._version_batches[version] = self.archive.list_batches(version)
+        return self._version_batches[version]
 
     @property
     def plan_query(self) -> SchedulePlanQueryService:
         return self.catalog.plan_query
 
-    def gantt_graph(self, version: int) -> Dict[str, Any]:
-        """工序图不在计划头行里（体积大，单独读），同样按版本解码一次。"""
-        normalized = int(version)
-        if normalized not in self._gantt_graphs:
-            self._gantt_graphs[normalized] = read_stored_json(self.repo.get_gantt_graph_json(normalized), dict)
-        return self._gantt_graphs[normalized]
-
     def schedule_rows(self, version: int) -> List[Dict[str, Any]]:
-        normalized = int(version)
-        if normalized not in self._version_rows:
-            self._version_rows[normalized] = self.repo.list_schedule_rows(version=normalized)
-        return self._version_rows[normalized]
+        if version not in self._version_rows:
+            self._version_rows[version] = self.repo.list_schedule_rows(version=version)
+        return self._version_rows[version]
 
-    def cached_schedule_rows(self, version: int) -> Optional[List[Dict[str, Any]]]:
-        """若本读作用域已整版读出该版本排程行则直接复用，否则返回 None。"""
-        return self._version_rows.get(int(version))
+    def frozen_window_ops(self, version: int, window: Optional[LocalWindow]) -> FrozenSet[str]:
+        """版本 ``version`` 中至少有一条冻结历史段与 ``window`` 相交的工序永久编号集合（同读快照按版本与窗口复用）。"""
+        if window is None:
+            return frozenset()
+        key = (version, window)
+        if key not in self._frozen_window_ops:
+            self._frozen_window_ops[key] = self.history_documents(version).frozen_segment_window_ops(
+                window.start, window.end
+            )
+        return self._frozen_window_ops[key]
+
+    def version_occupancy(self, version: int, rows: Sequence[Mapping[str, Any]]) -> VersionOccupancy:
+        """一版正式计划的冻结历史实占段与资源身份（同读快照按版本共享已缓存的甘特文档）。"""
+        return build_version_occupancy(
+            self.history_documents(version).parsed_frozen_segments,
+            rows,
+            self.identities_by_refs,
+        )
+
+    def paused_remainder_efforts(
+        self,
+        version: int,
+        rows: Sequence[Mapping[str, Any]],
+        occupancy: Optional[VersionOccupancy],
+    ) -> Optional[Mapping[str, Mapping[str, Any]]]:
+        """仅当当前页/切片存在暂停余段行时按需解码该版工时账；普通计划完全不触碰 operation_effort_json。"""
+        if not any(is_paused_remainder_row(row, occupancy) for row in rows):
+            return None
+        return self.history_documents(version).operation_effort
 
     def scoped_rows(self, entry, scope) -> List[Dict[str, Any]]:
-        """The plan rows overlapping the scope's range, read once per read scope: pushed into SQL, or filtered
-        with the same overlap when the whole version is already in memory."""
+        """The plan rows whose own span or frozen history segments overlap the scope's range, read once per
+        read scope."""
         version = entry.version
         window = scope.window
         key = (version, window)
         if key not in self._scoped:
             if window is None:
                 self._scoped[key] = self.schedule_rows(version)
-            elif version in self._version_rows:
-                self._scoped[key] = [row for row in self._version_rows[version] if overlaps_us(row, window.bounds_us)]
             else:
-                self._scoped[key] = self.repo.list_schedule_rows(version=version, window=window)
+                extra_ops = self.frozen_window_ops(version, window)
+                if version in self._version_rows:
+                    self._scoped[key] = [
+                        row
+                        for row in self._version_rows[version]
+                        if overlaps_us(row, window.bounds_us) or row["operation_ref"] in extra_ops
+                    ]
+                else:
+                    self._scoped[key] = self.repo.list_schedule_rows(
+                        version=version, window=window, extra_operation_refs=extra_ops
+                    )
         return self._scoped[key]
 
     def scoped_window_seed_rows(self, entry, scope) -> List[Dict[str, Any]]:
-        """窗口内用于计数、起止跨度、续页游标与整窗执行种子扫描的窄行。"""
+        """窗口内用于计数、起止跨度与续页游标的窄行（含因冻结历史段命中的工序）。"""
+        extra_ops = self.frozen_window_ops(entry.version, scope.window)
         return self.repo.list_schedule_window_seed_rows(
-            version=entry.version, window=scope.window
+            version=entry.version, window=scope.window, extra_operation_refs=extra_ops
         )
 
     def scoped_page_rows(
         self, entry, scope, *, from_key: Tuple[int, int], limit: int
     ) -> List[Dict[str, Any]]:
         """窗口内从 ``from_key=(start_us, id)`` 索引游标起跳的单页宽行联查。"""
+        extra_ops = self.frozen_window_ops(entry.version, scope.window)
         return self.repo.list_schedule_rows(
             version=entry.version,
             window=scope.window,
             page=(from_key, limit),
+            extra_operation_refs=extra_ops,
         )
 
     def active_map(self, kind, keys):
@@ -178,6 +216,19 @@ class PlanReadContext:
             found = self.entities.active_map(kind, missing)
             cache.update((key, found.get(key)) for key in missing)
         return {key: cache[key] for key in keys if cache[key] is not None}
+
+    def identities_by_refs(self, refs: Iterable[str]) -> Dict[str, Any]:
+        """按永久编号批量读取实体身份（含已失效历史身份）并缓存，同一读快照只查一次。"""
+        unique = list(dict.fromkeys(refs))
+        missing = [ref for ref in unique if ref not in self._entity_by_ref]
+        if missing:
+            found = self.entities.map_by_refs(missing)
+            for ref in missing:
+                identity = found.get(ref)
+                self._entity_by_ref[ref] = identity
+                if identity is not None and identity.active:
+                    self._entities.setdefault(identity.kind, {})[identity.entity_key] = identity
+        return {ref: self._entity_by_ref[ref] for ref in unique if self._entity_by_ref[ref] is not None}
 
     def entity_by_ref(self, ref: str):
         """The identity a permanent ref names, in any state, or None; an active one also answers ``active_map``
@@ -196,12 +247,33 @@ class PlanReadContext:
         }
 
     @staticmethod
-    def rows_span(rows) -> Optional[Dict[str, str]]:
+    def rows_span(
+        rows: Sequence[Mapping[str, Any]],
+        frozen_by_op: Mapping[str, Tuple[FrozenSegment, ...]],
+    ) -> Optional[Dict[str, str]]:
+        """全窗命中工序行与全窗冻结历史段的完整起止跨度，与分页切片彻底解耦。"""
         if not rows:
             return None
+        min_start_us = rows[0]["start_us"]
+        max_end_us = rows[0]["end_us"]
+        min_frozen: Optional[str] = None
+        max_frozen: Optional[str] = None
+        for row in rows:
+            if row["start_us"] < min_start_us:
+                min_start_us = row["start_us"]
+            if row["end_us"] > max_end_us:
+                max_end_us = row["end_us"]
+            if frozen_by_op and row["source"] == "internal":
+                for seg in frozen_by_op.get(row["operation_ref"], ()):
+                    if min_frozen is None or seg.start_iso < min_frozen:
+                        min_frozen = seg.start_iso
+                    if max_frozen is None or seg.end_iso > max_frozen:
+                        max_frozen = seg.end_iso
+        start_iso = us_to_iso(min_start_us)
+        end_iso = us_to_iso(max_end_us)
         return {
-            "start": us_to_iso(min(row["start_us"] for row in rows)),
-            "end": us_to_iso(max(row["end_us"] for row in rows)),
+            "start": min_frozen if min_frozen is not None and min_frozen < start_iso else start_iso,
+            "end": max_frozen if max_frozen is not None and max_frozen > end_iso else end_iso,
         }
 
     def calendar_selection(self, entry, scope) -> SelectedPlanContext:

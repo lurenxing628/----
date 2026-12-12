@@ -1,34 +1,34 @@
 """Saved condition facts with separate trial work and environment provenance."""
 
+from datetime import datetime
 from functools import cached_property
-from typing import Any, Callable, Dict, List, Union
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
+from core.algorithm_contracts.changeover_events import ChangeoverPhysicalKey, segment_key
+from core.algorithm_contracts.schedule_point_evidence import is_point_work
 from core.models.workbench_preflight import AdmittedRunInput
+from core.services.execution.projection import execution_report_timeline
 from core.services.workbench.facts.archived_calendar import CALENDAR_TABLES, ArchivedCalendar
-from core.services.workbench.facts.candidate_facts import entity_ref_rows
-from core.services.workbench.facts.trial_origin import CandidateTrialSource, TrialSource
+from core.services.workbench.facts.decision_metrics import admission_operation_refs
+from core.services.workbench.facts.run_input_codec import restore_execution_projection
+from core.services.workbench.facts.trial_origin import TrialSource
+from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 
 from .packets import EmptyComparisonPacket, RunPacket, TrialPacket
-
-# Where each kind of source saved its facts, for the paths a projection reports.
-_ORIGINS = {
-    "run": {
-        "environment": "capture.facts",
-        "original": "capture.facts",
-        "input": "capture.input",
-        "execution": "capture.execution",
-        "tasks": "raw_tasks",
-    },
-    "trial": {
-        "environment": "head.admission.facts",
-        "input": "head.admission.input",
-        "original": "head.admission.source.capture.facts",
-        "execution": "head.admission.execution",
-        "tasks": "rows",
-        "saved": "saved",
-    },
-    "empty": {},
-}
 
 
 def _table_paths(rows, key, prefix):
@@ -39,11 +39,124 @@ def _join_path(prefix, path):
     return prefix + (("" if path.startswith("[") else ".") + path if path else "")
 
 
+class OutsideReport(NamedTuple):
+    """One report of an operation outside the source's work as one actual fact (``ConditionSource.outside_reports``):
+    its compared fields and their saved paths, the end of what it occupies (None while open) and the physical key of
+    its positive occupied segment, the one an actual changeover scan consults (None for an open or zero-length report,
+    which holds no machine time)."""
+
+    operation_ref: str
+    report_ref: str
+    values: Dict[str, Any]
+    paths: Dict[str, str]
+    end: Optional[datetime]
+    key: Optional[ChangeoverPhysicalKey]
+
+
+def _occupancy(ref, parsed, segment, *, open_ref, point) -> Optional[Tuple[Optional[datetime], Optional[ChangeoverPhysicalKey]]]:
+    """One parsed report's occupied end and physical key (``OutsideReport``): its positive occupied ``segment``'s, or
+    for the open report while not paused (``open_ref``) and each other closed one, its own end without a key; None for
+    a ``point`` operation's zero-hour completion, which is no actual fact."""
+    if segment is not None:
+        return segment.end, segment_key(segment.actual_machine_ref, ref, segment.start, segment.end)
+    report = parsed.report
+    if report.report_ref == open_ref or parsed.end is not None and not (
+        point and parsed.is_point and report.effective_processing_hours == 0
+    ):
+        return parsed.end, None
+    return None
+
+
+def _outside_reports(ref: str, row: Mapping[str, Any], operation: Mapping[str, Any], path: str) -> Iterator[OutsideReport]:
+    """``ref``'s report facts from its one report timeline: each positive occupied segment (a closed report, or the
+    paused open one truncated at its pause, its end then the pause's), the open report while not paused, and each
+    other closed report (zero-length, or without a recorded start) but a point operation's zero-hour completion."""
+    timeline = execution_report_timeline(restore_execution_projection(row))
+    history = {segment.report_ref: segment for segment in timeline.history_segments}
+    open_ref = (
+        timeline.open_segment.report.report_ref
+        if timeline.open_segment is not None and timeline.paused_at is None else None
+    )
+    point = is_point_work(operation["source"], operation["setup_hours"], operation["unit_hours"], row["target_quantity"])
+    positions = {report["report_ref"]: index for index, report in enumerate(row["reports"])}
+    for parsed in timeline.segments:
+        report_ref = parsed.report.report_ref
+        segment = history.get(report_ref)
+        occupancy = _occupancy(ref, parsed, segment, open_ref=open_ref, point=point)
+        if occupancy is None:
+            continue
+        end, key = occupancy
+        index = positions[report_ref]
+        report, report_path = row["reports"][index], path + ".reports[" + str(index) + "]"
+        values = {field: report[field] for field in ("actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref")}
+        paths = {field: report_path + "." + field for field in values}
+        if segment is not None and report["actual_end"] is None:
+            values["actual_end"], paths["actual_end"] = row["open_pause"]["paused_at"], path + ".open_pause.paused_at"
+        yield OutsideReport(ref, report_ref, values, paths, end, key)
+
+
+def _protects(report: OutsideReport, resource_refs: AbstractSet[str], since: datetime) -> bool:
+    """Whether ``report`` holds a selected resource past ``since``, the source's run start: still open, or ending
+    after it."""
+    values = report.values
+    return (values["actual_machine_ref"] in resource_refs or values["actual_operator_ref"] in resource_refs) and (
+        report.end is None or report.end > since
+    )
+
+
+def outside_execution_facts(
+    source: "ConditionSource",
+    resource_refs: AbstractSet[str],
+    *,
+    consulted_actual_keys: AbstractSet[ChangeoverPhysicalKey],
+) -> Iterator[OutsideReport]:
+    """The outside report facts one side compares, each report once: the protecting ones (``_protects``: an open
+    report not paused and a zero-length one included) and the positive segments the comparison's actual changeover
+    scans of the compared window consulted (both sides' ``ChangeoverScan.consulted_keys``), wherever they end."""
+    since = source.input.dates.start
+    return (
+        report for report in source.outside_reports
+        if report.key in consulted_actual_keys or _protects(report, resource_refs, since)
+    )
+
+
+def outside_consulted_keys(
+    source: "ConditionSource", consulted_keys: FrozenSet[ChangeoverPhysicalKey]
+) -> FrozenSet[ChangeoverPhysicalKey]:
+    """The part of ``consulted_keys`` ``outside_execution_facts`` reads from ``source``, all its outside facts depend
+    on: the keys of its outside positive segments; none on an empty side, which saved no archive."""
+    if not source.available:
+        return frozenset()
+    return consulted_keys.intersection(report.key for report in source.outside_reports)
+
+
+def window_dependent_outside(source: "ConditionSource", resource_refs: AbstractSet[str]) -> bool:
+    """Whether a changeover scan can add outside facts to the protecting ones: some outside positive segment protects
+    nothing, and only a scan of the compared window says whether it is consulted."""
+    since = source.input.dates.start
+    return any(
+        report.key is not None and not _protects(report, resource_refs, since) for report in source.outside_reports
+    )
+
+
 class ConditionSource:
     """Normalize one verified packet without reading current production facts.
 
-    ``operations`` and ``batches`` are permanent-reference indexes. ``execution``
+    ``operations`` and ``batches`` are permanent-reference indexes of the source's work: a run's archived operations
+    and batches, a trial's source members (its draft rows and unarranged members) and their batches. A batch deleted
+    and rebuilt under the same number is another batch, so work is matched to its batch by ref, never by batch number.
+    ``scope_batch_refs`` and ``scope_operation_refs`` are the work this source answers for: a run's admitted batches
+    and their operations (``admission_operation_refs``), a trial's work (``TrialOrigin.work_batch_refs`` /
+    ``work_refs``: members that left it when its draft was created are read-only background). Every scope batch is
+    one of ``batches``: a run's admitted batch kept its active ref and row in the archive, and a trial's work batch has
+    at least one member, a draft row or an unarranged one. ``source`` locates an original ``operations.<ref>`` or
+    ``batches.<ref>`` path only for these indexed refs.
+    ``execution_operations`` are the operations whose execution the source saved, by ref: for a trial also the ones
+    its admission read live beyond its members (outside the trial, read only for their actual occupancy). ``execution``
     is the saved operation-reference index; empty collections retain real zero.
+    ``operation_refs_by_id`` gives every operation of the environment tables its permanent ref by that table's id: a
+    run's archived identities, a trial admission's (``TrialOrigin.admission_refs_by_op_id``). A material stage keeps its
+    operation's identity through it whether or not the operation is in scope.
     Trial environment tables always belong to the draft admission. Its business work stays
     in ``rows.original`` or the source capture for saved unplanned operations. The empty
     comparison side keeps only its issue; every field it reports has the empty side's location.
@@ -59,14 +172,17 @@ class ConditionSource:
         self.execution: Dict[str, Any]
         self.baseline: Dict[str, Any]
         self.saved: Dict[str, Any]  # trial sources only: the saved draft or scenario snapshot
+        self.operation_refs_by_id: Dict[int, str]
         self.artifact = self.raw_tasks = self.trial_rows = None
         self.origin = self.trial_contexts = None
         self.operations, self.batches, self.entity_refs = {}, {}, {}
+        self.execution_operations: Dict[str, Dict[str, Any]] = self.operations
+        self.scope_batch_refs: Sequence[str] = ()
+        self.scope_operation_refs: FrozenSet[str] = frozenset()
         self.original_entity_refs = {}
-        # Where an available source saved its input's settings; a key it did not save is reported under ``_ORIGINS``.
-        self._input_prefix: str
-        self._operation_paths, self._batch_paths = {}, {}
-        self._origins = dict(_ORIGINS[self.kind])
+        self._operation_paths: Dict[str, Tuple[str, Optional[str], str]] = {}
+        self._batch_paths: Dict[str, Tuple[str, Optional[str], str]] = {}
+        self._origins: Dict[str, Tuple[str, Optional[str], str]] = {}
         # Every available source binds, once, where its tables are read: its environment tables, and the tables its
         # original work relations were saved in (the same ones except for a trial based on a run candidate).
         self._environment_tables: Callable[[str], List[Dict[str, Any]]]
@@ -80,91 +196,162 @@ class ConditionSource:
     def _run(self, packet: RunPacket):
         facts, capture = packet.facts, packet.capture
         candidate = packet.candidate
-        self.input, self._input_prefix = capture["input"], self._origins["input"]
+        self._origins = {
+            "environment": ("run", self.ref, "capture.facts"),
+            "original": ("run", self.ref, "capture.facts"),
+            "input": ("run", self.ref, "capture.input"),
+            "execution": ("run", self.ref, "capture.execution"),
+            "tasks": ("run", self.ref, "raw_tasks"),
+        }
+        self.input = capture["input"]
         self.execution, self.baseline = facts.execution, facts.baseline
         self.artifact = candidate["artifact"] if candidate is not None else None
         self.raw_tasks = packet.raw_tasks
         self.entity_refs = self.original_entity_refs = facts.entity_refs
+        self.operation_refs_by_id = facts.operation_refs
         self._environment_tables = self._original_tables = facts.table
         self._work_indexes(
             facts.tables["BatchOperations"],
             facts.tables["Batches"],
             facts.operations,
-            self._origins["original"],
+            "capture.facts",
         )
+        settings = self.input.settings
+        self.scope_batch_refs = settings["batch_refs"]
+        self.scope_operation_refs = frozenset(admission_operation_refs(facts, settings))
 
     def _work_indexes(self, operations, batches, operation_refs, prefix):
         op_paths = _table_paths(operations.values(), "id", prefix + ".tables.BatchOperations")
         batch_paths = _table_paths(batches.values(), "batch_id", prefix + ".tables.Batches")
         for ref, key in operation_refs.items():
-            self.operations[ref], self._operation_paths[ref] = operations[key], op_paths[key]
+            self.operations[ref] = operations[key]
+            self._operation_paths[ref] = ("run", self.ref, op_paths[key])
         for (kind, key), ref in self.entity_refs.items():
             if kind == "batch":
-                self.batches[ref], self._batch_paths[ref] = batches[key], batch_paths[key]
+                self.batches[ref] = batches[key]
+                self._batch_paths[ref] = ("run", self.ref, batch_paths[key])
 
     def _trial(self, packet: TrialPacket):
         self.saved, self.trial_rows = packet.saved, packet.rows
+        self._origins = {
+            "environment": ("trial", self.ref, "head.admission.facts"),
+            "execution": ("trial", self.ref, "head.admission.execution"),
+            "tasks": ("trial", self.ref, "rows"),
+            "saved": ("trial", self.ref, "saved"),
+        }
         admission = packet.head["admission"]
         self.execution, self.baseline = admission["execution"], admission["baseline"]
         self._environment_tables = packet.origin.tables.__getitem__
-        self.entity_refs = entity_ref_rows(self.table("WorkbenchEntityRefs"))
+        self.entity_refs = packet.origin.admission_entity_refs
+        self.operation_refs_by_id = packet.origin.admission_refs_by_op_id
         for index, row in enumerate(self.trial_rows):
             original, ref = row["original"], row["operation_ref"]
             self.operations[ref] = original["operation"]
-            self._operation_paths[ref] = f"rows[{index}].original.operation"
+            self._operation_paths[ref] = ("trial", self.ref, f"rows[{index}].original.operation")
             batch_ref = original["batch_ref"]
             if batch_ref not in self.batches:
                 self.batches[batch_ref] = original["batch"]
-                self._batch_paths[batch_ref] = f"rows[{index}].original.batch"
+                self._batch_paths[batch_ref] = ("trial", self.ref, f"rows[{index}].original.batch")
         self._trial_unplanned(packet.origin)
-        self._trial_input(packet.origin.source)
 
     def _trial_unplanned(self, origin):
         source = origin.source
+        self.input = source
         if isinstance(source, CandidateTrialSource):
             facts = source.facts
             op_rows = facts.tables["BatchOperations"].values()
             batch_rows = facts.tables["Batches"].values()
             entity_refs = facts.entity_refs
-            prefix = "head.admission.source.capture.facts"
+            origin_kind, origin_ref, prefix = "run", source.run_ref, "capture.facts"
+            self._origins["input"] = ("run", source.run_ref, "capture.input")
             self._original_tables = facts.table
+            located = {}
         else:
             op_rows, batch_rows = self.table("BatchOperations"), self.table("Batches")
             entity_refs = self.entity_refs
-            prefix = self._origins["environment"]
+            origin_kind, origin_ref, prefix = "trial", self.ref, "head.admission.facts"
+            self._origins["input"] = ("trial", self.ref, "head.admission.source.material_policy")
             self._original_tables = self._environment_tables
+            # 正式计划来源里建稿前已删除或被替换的待料工序没有现场原样，工序与批次取来源记下的（retired_deferred）。
+            located = {}
+            for index, item in enumerate(source.document["retired_deferred"]):
+                path = f"head.admission.source.retired_deferred[{index}]"
+                located[item["operation_ref"]] = (
+                    ("trial", self.ref, path + ".operation"),
+                    ("trial", self.ref, path + ".batch"),
+                )
         self.origin = origin
+        self.scope_batch_refs = origin.work_batch_refs
+        self.scope_operation_refs = origin.work_refs
         self.original_entity_refs = entity_refs
-        self._origins["original"] = prefix
-        op_paths = _table_paths(op_rows, "id", prefix + ".tables.BatchOperations")
-        batch_paths = _table_paths(batch_rows, "batch_id", prefix + ".tables.Batches")
+        self._origins["original"] = (origin_kind, origin_ref, prefix)
         self.trial_contexts = origin.contexts(self.trial_rows)
+        # 其余未排成员的工序与批次按来源表里的行定位；只在有这样的成员时才给来源表建位置索引。
+        live = {ref: member for ref, member in origin.unarranged.items() if ref not in located}
+        if live:
+            op_paths = _table_paths(op_rows, "id", prefix + ".tables.BatchOperations")
+            batch_paths = _table_paths(batch_rows, "batch_id", prefix + ".tables.Batches")
+            located.update(
+                (
+                    ref,
+                    (
+                        (origin_kind, origin_ref, op_paths[member["operation"]["id"]]),
+                        (origin_kind, origin_ref, batch_paths[member["batch"]["batch_id"]]),
+                    ),
+                )
+                for ref, member in live.items()
+            )
         for ref, member in origin.unarranged.items():
             operation, batch_ref, batch = member["operation"], member["batch_ref"], member["batch"]
-            self.operations[ref], self._operation_paths[ref] = operation, op_paths[operation["id"]]
+            op_path, batch_path = located[ref]
+            self.operations[ref], self._operation_paths[ref] = operation, op_path
             if batch_ref not in self.batches:
-                self.batches[batch_ref], self._batch_paths[batch_ref] = batch, batch_paths[batch["batch_id"]]
-        env_op_paths = (
-            op_paths
-            if not isinstance(source, CandidateTrialSource)
-            else _table_paths(
-                self.table("BatchOperations"),
-                "id",
-                self._origins["environment"] + ".tables.BatchOperations",
-            )
-        )
-        for op_id, ref in origin.admission_refs_by_op_id.items():
-            if ref not in self.operations:
-                self.operations[ref] = origin.admission_operations[op_id]
-                self._operation_paths[ref] = env_op_paths[op_id]
+                self.batches[batch_ref], self._batch_paths[batch_ref] = batch, batch_path
+        # 建稿时现场读到的其余工序（之后同步替换进来源批次的新工序、在用底盘与范围外报工的工序）不是这次试调的工作，
+        # 只供范围外实占读它的工艺。
+        self.execution_operations = {
+            **{ref: origin.admission_operations[op_id] for op_id, ref in origin.admission_refs_by_op_id.items()},
+            **self.operations,
+        }
 
-    def _trial_input(self, source):
-        # The trial's own input names only its base and view scope; its run settings are the source's.
-        self.input, self._input_prefix = source, "head.admission.source." + source.settings_path
+    @cached_property
+    def execution_paths(self) -> Dict[str, str]:
+        """Each saved execution's path under the ``execution`` origin: a run's by position, a trial's by its ref."""
+        if self.kind == "run":
+            return {ref: "[" + str(index) + "]" for index, ref in enumerate(self.execution)}
+        return {ref: ref for ref in self.execution}
+
+    @cached_property
+    def outside_reports(self) -> Tuple[OutsideReport, ...]:
+        """The report facts of every reported internal operation whose execution this source saved outside its work
+        (``_outside_reports``), located once per archive with their physical keys."""
+        return tuple(
+            report
+            for ref, row in self.execution.items()
+            if ref not in self.scope_operation_refs and row["reports"]
+            and self.execution_operations[ref]["source"] != "external"
+            for report in _outside_reports(ref, row, self.execution_operations[ref], self.execution_paths[ref])
+        )
 
     @cached_property
     def calendar(self):
         return ArchivedCalendar({name: self.table(name) for name in CALENDAR_TABLES}, source_ref=self.ref)
+
+    @cached_property
+    def schedule_config(self) -> Dict[str, Tuple[Any, str]]:
+        """Saved ``ScheduleConfig`` rows indexed once by ``config_key`` to ``(config_value, table_path)``."""
+        return {
+            row["config_key"]: (row["config_value"], f"tables.ScheduleConfig[{index}].config_value")
+            for index, row in enumerate(self.table("ScheduleConfig"))
+        }
+
+    @cached_property
+    def batch_pinned(self) -> Dict[str, Tuple[bool, str]]:
+        """Admitted ``Batches.pinned`` indexed by permanent batch ref with its ``tables.Batches[i].pinned`` path."""
+        return {
+            self.entity_refs[("batch", row["batch_id"])]: (bool(row["pinned"]), f"tables.Batches[{index}].pinned")
+            for index, row in enumerate(self.table("Batches"))
+        }
 
     def table(self, name):
         """One admitted archive table, decoded once."""
@@ -182,20 +369,20 @@ class ConditionSource:
         cached = self._source_cache.get(key)
         if cached is not None:
             return cached
-        if origin == "input" and path in self.input.settings:
-            saved_path = self._input_prefix + "." + path
+        if path is None:
+            kind, ref, saved_path = self.kind, self.ref, None
         elif origin == "original" and path.startswith(("operations.", "batches.")):
-            kind, ref, *tail = path.split(".")
-            paths = self._operation_paths if kind == "operations" else self._batch_paths
-            saved_path = paths.get(ref)
-            if saved_path is None:
-                saved_path = _join_path(self._origins["original"], path)
-            elif tail:
+            entry_kind, entry_ref, *tail = path.split(".")
+            kind, ref, saved_path = (
+                self._operation_paths if entry_kind == "operations" else self._batch_paths
+            )[entry_ref]
+            if tail:
                 saved_path += "." + ".".join(tail)
         elif path.startswith(("capture.", "candidate.", "receipt.", "head.", "rows[", "saved.")):
-            saved_path = path
+            kind, ref, saved_path = self.kind, self.ref, path
         else:
-            saved_path = _join_path(self._origins[origin], path)
-        result = {"kind": self.kind, "ref": self.ref, "path": saved_path}
+            kind, ref, prefix = self._origins[origin]
+            saved_path = _join_path(prefix, path)
+        result = {"kind": kind, "ref": ref, "path": saved_path}
         self._source_cache[key] = result
         return result

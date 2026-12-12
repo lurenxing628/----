@@ -2,13 +2,13 @@
 
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
-from core.services.workbench.facts.preparation_projection import preparation_summary, public_preparation_metrics
+from core.services.workbench.facts.preparation_projection import preparation_metrics, public_preparation_metrics
 from core.shared.pagination import page_dict
 
 from .decision_completion import compact_completion
-from .decision_recommendation import detail_drill
 from .decision_session import decision_read, decision_snapshot_scope
 from .decision_source import AdmittedDecisionQuery
+from .decision_tradeoffs import detail_drill
 
 COMPLETION_FILTERS = {
     "all": None,
@@ -36,16 +36,17 @@ def _remaining_drill(source, key, has_remaining: bool, *, batch_ref=None):
     return detail_drill(source, key, "preparation", query)
 
 
-def _batch_row(source, key, item):
-    remaining = source.completion.remaining_batches(key).get(item["batch_ref"])
+def _batch_row(source, key, item, remaining, empty_metrics):
+    """One listed batch: ``remaining`` is its entry among the scope's remaining batches, None for a batch with nothing
+    left to arrange, whose public metrics are the page's one empty summary (``empty_metrics``)."""
     if remaining is None:
         count = unplanned_count = deferred_count = 0
-        metrics = preparation_summary([])["metrics"]
+        metrics = empty_metrics
     else:
         count = remaining["operation_count"]
         unplanned_count = len(remaining["unplanned_operation_refs"])
         deferred_count = len(remaining["deferred_operation_refs"])
-        metrics = remaining["metrics"]
+        metrics = public_preparation_metrics(remaining["metrics"])
     return {"batch_ref": item["batch_ref"], "batch_label": item["batch_id"],
             "part_no": item["part_no"], "part_label": item["part_label"], "quantity": item["quantity"],
             "completion_state": item["completion_state"],
@@ -54,8 +55,7 @@ def _batch_row(source, key, item):
             "scheduled_operation_count": item["scheduled_operation_count"],
             "unplanned_operation_count": unplanned_count,
             "deferred_operation_count": deferred_count,
-            "remaining_work": {"operation_count": count,
-                               "metrics": public_preparation_metrics(metrics)},
+            "remaining_work": {"operation_count": count, "metrics": metrics},
             "issues": item["issues"],
             "remaining_drill": _remaining_drill(source, key, count > 0, batch_ref=item["batch_ref"])}
 
@@ -75,11 +75,15 @@ def completion_batches(source, filters, *, page: int = 1, size: int = 20):
         limit=size,
     )
     has_remaining = bool(scope["unplanned_operation_refs"] or scope["deferred_operation_refs"])
+    remaining = source.completion.remaining_batches(key)
+    # 页内没有剩余工序的批次（已排齐、已结案退出）共用同一份空汇总，每页只算一次。
+    empty_metrics = public_preparation_metrics(preparation_metrics([]))
+    items = [_batch_row(source, key, item, remaining.get(item["batch_ref"]), empty_metrics) for item in selected]
     return {"run_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
             "candidate": {"candidate_ref": key, "label": candidate["label"]},
             "source": {"role": "completion_anchor", "grain": "full_admission_per_candidate_batch",
                        "candidate_ref": key, "available": True, "reason": None},
-            "filters": filters, "items": [_batch_row(source, key, item) for item in selected],
+            "filters": filters, "items": items,
             "page": page_dict(page, size, total, has_more=offset + size < total),
             "summary": compact_completion(scope, _remaining_drill(source, key, has_remaining)),
             "metric_version": METRIC_VERSION}

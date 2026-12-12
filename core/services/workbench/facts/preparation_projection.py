@@ -1,6 +1,6 @@
 """The saved standard requirement, its actual allocation and coverage summaries."""
 
-from typing import Any, Dict
+from typing import Any, Dict, Mapping, Optional
 
 from core.models.enums import OperationQuantityBasis, OperationRequirementRole, OperationSetupState, SourceType
 from core.models.hours import public_hours, sum_hours
@@ -24,6 +24,7 @@ _GROUPS = {"pending": ("new_schedule", "unplanned", "deferred", "unknown"), "sch
            "unplanned": ("unplanned",), "deferred": ("deferred",)}
 _ROLES = (OperationRequirementRole.RETAINED.value, OperationRequirementRole.EXECUTION.value, OperationRequirementRole.COMPLETED.value)
 _RUNTIME_ALLOCATIONS = (OperationRequirementRole.NEW_SCHEDULE.value,) + _ROLES
+_NON_STANDARD_STATES = ("not_applicable", "retained_continuation")
 
 
 def operation_allocation(runtime, *, arranged, source, deferred, available, closed_out=False):
@@ -49,12 +50,20 @@ def operation_allocation(runtime, *, arranged, source, deferred, available, clos
     return role if role in _RUNTIME_ALLOCATIONS else "unknown"
 
 
-def project_operation_effort(runtime, standard, *, allocation_state, source, execution, evidence_source,
-                             source_available=True) -> Dict[str, Any]:
+def _execution_fields(execution) -> Dict[str, Any]:
+    if execution is None:
+        return {"execution_quantity_basis": None, "execution_target_quantity": None, "remaining_quantity": None}
+    return {"execution_quantity_basis": execution["target_basis"], "execution_target_quantity": execution["target_quantity"],
+            "remaining_quantity": execution["remaining_quantity"]}
+
+
+def project_operation_effort(runtime, standard, *, allocation_state, source, execution: Optional[Mapping[str, Any]],
+                             evidence_source, source_available=True) -> Dict[str, Any]:
     """The old standard remains visible without inventing a runtime split.
 
-    execution is the operation's captured execution projection; every caller's execution
-    snapshot covers its whole operation scope, so a missing projection is a broken contract.
+    execution is the operation's captured execution projection; every caller's execution snapshot covers its whole
+    operation scope. Only an official plan's operation deleted before the run was admitted has none (``None``): the
+    plan still names it, its execution at admission is unknown.
     """
     standard = standard or {"basis": "archived_operation_standard", "setup_standard_hours": None, "unit_standard_hours": None,
                             "target_quantity": None, "remaining_quantity": None, "standard_total_hours": None, "state": "unavailable",
@@ -63,13 +72,11 @@ def project_operation_effort(runtime, standard, *, allocation_state, source, exe
     if runtime is None:
         result = {field: None for field in _FIELDS}
         external = source_available and source == SourceType.EXTERNAL.value
-        completed = source_available and execution["execution_state"] == "complete"
+        completed = source_available and execution is not None and execution["execution_state"] == "complete"
         result.update(
             source=source,
             quantity_basis=OperationQuantityBasis.UNKNOWN.value,
-            execution_quantity_basis=execution["target_basis"],
-            execution_target_quantity=execution["target_quantity"],
-            remaining_quantity=execution["remaining_quantity"],
+            **_execution_fields(execution),
             setup_state=(OperationSetupState.EXTERNAL.value if external else
                          OperationSetupState.ALREADY_COMPLETED.value if completed else OperationSetupState.UNKNOWN.value),
             requirement_role=OperationRequirementRole.COMPLETED.value if completed else "unknown",
@@ -86,12 +93,23 @@ def project_operation_effort(runtime, standard, *, allocation_state, source, exe
         )
     else:
         result = {field: runtime.get(field) for field in _FIELDS}
-        result.update(execution_quantity_basis=execution["target_basis"],
-                      execution_target_quantity=execution["target_quantity"], remaining_quantity=execution["remaining_quantity"])
+        result.update(_execution_fields(execution))
         result["data_gaps"] = runtime["data_gaps"]
         unknown = sum(result[field] is None for field in ("setup_standard_hours", "processing_standard_hours", "required_standard_hours"))
-        result["state"] = ("not_applicable" if result["source"] == SourceType.EXTERNAL.value else
-                           "unavailable" if unknown == 3 else "partial" if unknown else "complete")
+        retained_continuation = (
+            result["source"] != SourceType.EXTERNAL.value
+            and unknown == 3
+            and result["requirement_role"] == OperationRequirementRole.RETAINED.value
+            and result["setup_state"] == OperationSetupState.RETAINED_IN_EXECUTION.value
+            and not result["data_gaps"]
+        )
+        result["state"] = (
+            "not_applicable" if result["source"] == SourceType.EXTERNAL.value
+            else "retained_continuation" if retained_continuation
+            else "unavailable" if unknown == 3
+            else "partial" if unknown
+            else "complete"
+        )
     if runtime is None and result["requirement_role"] == OperationRequirementRole.COMPLETED.value and allocation_state == "unknown":
         allocation_state = OperationRequirementRole.COMPLETED.value
     result.update(
@@ -103,28 +121,50 @@ def project_operation_effort(runtime, standard, *, allocation_state, source, exe
 
 
 def metric_summary(rows, field, *, available=True):
-    """Exact standard hours of ``field`` over ``rows``; a row whose hours are None counts as unknown."""
-    hours = sum_hours(row[field] for row in rows)
-    total, unknown = len(rows), hours.unknown
+    """Exact standard hours of ``field`` over applicable ``rows``; rows in ``_NON_STANDARD_STATES`` do not enter
+    the standard-hours denominator, and any remaining row whose hours are None counts as unknown."""
+    applicable = [row for row in rows if row["state"] not in _NON_STANDARD_STATES]
+    hours = sum_hours(row[field] for row in applicable)
+    total, unknown = len(applicable), hours.unknown
     subtotal = 0 if hours.known is None else public_hours(hours.known)
     state = ("unavailable" if not available or unknown == total and unknown else
-             "partial" if unknown else "not_applicable" if not rows else "complete")
+             "partial" if unknown else "not_applicable" if not applicable else "complete")
     reason = ({"code": "reference_required", "message": "此比较没有可用的基准需求。"} if not available else
               {"code": "runtime_requirement_missing", "message": "部分工序未分别保存准备和加工所需的标准工时；已保存的工时与原工时定额分别列出。"} if unknown else None)
     return {"value": None if unknown or not available else subtotal,
             "known_subtotal": subtotal if available else None, "state": state,
             "known_count": total - unknown if available else 0, "unknown_count": unknown if available else total, "total_count": total,
             "scope": "full_admission", "metric_version": PREPARATION_METRIC_VERSION, "member_unit": "operation", "reason": reason,
-            "covered_operation_refs": sorted(row["operation_ref"] for row in rows if row[field] is not None) if available else []}
+            "covered_operation_refs": sorted(row["operation_ref"] for row in applicable if row[field] is not None) if available else []}
 
 
-def preparation_summary(rows, *, available=True):
-    """Each internal permanent operation belongs to one actual allocation group."""
-    internal = [row for row in rows if row["source"] != SourceType.EXTERNAL.value]
-    by_allocation = {name: [row for row in internal if row["allocation_state"] == name] for name in ALLOCATIONS}
+def _internal(rows):
+    return [row for row in rows if row["source"] != SourceType.EXTERNAL.value]
+
+
+def _pending(internal):
+    """The ``internal`` operations whose work went pending (``_GROUPS["pending"]``: newly scheduled, unplanned,
+    deferred or of unknown allocation), in row order: the one member list of the pending standard hours and the
+    demand."""
+    return [row for row in internal if row["allocation_state"] in _GROUPS["pending"]]
+
+
+def _demand(pending, *, available):
+    return metric_summary(pending, "required_standard_hours", available=available)
+
+
+def _by_allocation(internal):
+    return {name: [row for row in internal if row["allocation_state"] == name] for name in ALLOCATIONS}
+
+
+def _metrics(internal, pending, by_allocation, *, available):
+    """The preparation metrics (``PREPARATION_METRICS``) over the ``internal`` operations, their ``pending`` ones and
+    their rows by allocation (``by_allocation``)."""
     selected_by_group = {}
     for group, allocations in _GROUPS.items():
-        if not available and group in ("scheduled", "unplanned"):
+        if group == "pending":
+            selected_by_group[group] = pending
+        elif not available and group in ("scheduled", "unplanned"):
             selected_by_group[group] = [row for row in internal if row["requirement_role"] in ("new_schedule", "unknown")]
         else:
             selected = [row for name in allocations for row in by_allocation[name]]
@@ -137,6 +177,21 @@ def preparation_summary(rows, *, available=True):
     for key, _label, field, group, _common in PREPARATION_METRICS:
         values[key] = metric_summary(selected_by_group[group], field, available=available)
         values[key]["coverage_groups"] = list(_GROUPS[group])
+    return values
+
+
+def preparation_metrics(rows, *, available=True):
+    """The preparation metrics over ``rows`` alone, as ``preparation_summary`` reports them under ``metrics``, for a
+    reader that takes none of its role totals, coverage or demand."""
+    internal = _internal(rows)
+    return _metrics(internal, _pending(internal), _by_allocation(internal), available=available)
+
+
+def preparation_summary(rows, *, available=True):
+    """Each internal permanent operation belongs to one actual allocation group."""
+    internal = _internal(rows)
+    pending = _pending(internal)
+    by_allocation = _by_allocation(internal)
     roles = {}
     for role in _ROLES:
         selected = [row for row in rows if row["requirement_role"] == role]
@@ -144,17 +199,22 @@ def preparation_summary(rows, *, available=True):
         roles[role] = {"count": len(selected), **{field: metric_summary(standard_rows, field, available=available)
                       for field in ("setup_standard_hours", "processing_standard_hours", "required_standard_hours")}}
     coverage = {name: [row["operation_ref"] for row in by_allocation[name]] for name in ALLOCATIONS}
-    pending_in_order = [row for row in internal if row["allocation_state"] in _GROUPS["pending"]]
-    demand = metric_summary(pending_in_order, "required_standard_hours", available=available)
-    return {"metrics": values, "role_totals": roles, "coverage": coverage, "demand": demand}
+    return {"metrics": _metrics(internal, pending, by_allocation, available=available), "role_totals": roles,
+            "coverage": coverage, "demand": _demand(pending, available=available)}
+
+
+def preparation_demand(rows, *, available=True):
+    """The work still to arrange over ``rows``: the required standard hours of their pending internal operations
+    (``_pending``), as ``preparation_summary`` reports it."""
+    return _demand(_pending(_internal(rows)), available=available)
 
 
 def preparation_delta(selected, previous):
     """Work demand over a different set of counted operations is a neutral change that keeps its actual difference;
     the same set with a zero difference is equal."""
-    value, reference = selected.get("value"), previous.get("value")
-    same = (selected.get("total_count") == previous.get("total_count")
-            and selected.get("covered_operation_refs") == previous.get("covered_operation_refs"))
+    value, reference = selected["value"], previous["value"]
+    same = (selected["total_count"] == previous["total_count"]
+            and selected["covered_operation_refs"] == previous["covered_operation_refs"])
     state = "unavailable" if value is None or reference is None else "comparable" if same else "different_coverage"
     difference = value - reference if value is not None and reference is not None else None
     result = {"value": difference, "state": state, "direction": "equal" if difference == 0 and same else "neutral",

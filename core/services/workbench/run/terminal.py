@@ -66,11 +66,11 @@ def record_terminal_without_results(
     now: str,
     *,
     entry_digests: Tuple[Dict[str, Any], Optional[str], Optional[str]],
-) -> None:
+) -> Dict[str, Any]:
     """A failed or interrupted run: its read model's header, then the receipt, terminal state and entry."""
     run_ref = row["run_ref"]
     WorkbenchRunRepository(conn).finish_failed_decision_read_model(run_ref, failure_header(result))
-    record_run_terminal(
+    return record_run_terminal(
         conn,
         run_ref,
         encode_result(result.document()),

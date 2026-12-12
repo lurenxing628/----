@@ -1,10 +1,9 @@
 """Remember the exact scheduling input without admitting or executing a run."""
 
-from typing import Any, Dict, NoReturn, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.infrastructure.operation_logging import OperationLogger
-from core.models.content import StoredJsonCorrupt, read_stored_json
-from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_command import WorkbenchCommandOutcome
 from core.models.workbench_preflight import (
     SCHEDULING_PREFERENCES_ACTION,
     SCHEDULING_PREFERENCES_KEY,
@@ -12,12 +11,13 @@ from core.models.workbench_preflight import (
     normalize_preflight_input,
 )
 from core.services.workbench.commands import WorkbenchCommandService
+from core.services.workbench.facts.scheduling_preferences import (
+    active_chassis_batch_refs,
+    decode_stored_preferences,
+    without_batches,
+)
 from core.shared.strict_json import canonical_json
 from data.repositories.system_config_repo import SystemConfigRepository
-
-
-def _invalid_preferences() -> NoReturn:
-    raise WorkbenchCommandRejected("scheduling_preferences_invalid", "保存的排产范围或条件无法读取，请联系维护人员核对。", 409)
 
 
 class SchedulingPreferencesService:
@@ -25,42 +25,39 @@ class SchedulingPreferencesService:
         self.conn, self.logger = conn, logger
         self.repo = SystemConfigRepository(conn, logger)
 
-    def snapshot(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def _snapshot_parts(self) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], List[str]]:
         stored = self.repo.get_value(SCHEDULING_PREFERENCES_KEY)
         present = stored is not None
         state = {"present": present, "stored": stored}
         if not present:
-            return {"input": None}, state
-        try:
-            value = read_stored_json(stored, dict)
-        except StoredJsonCorrupt:
-            # 偏好读不出来时给可操作的 409 提示，不按整页 500 报；其他存储失败照常上抛。
-            _invalid_preferences()
-        if set(value) != {"version", "input"} or type(value["version"]) is not int or value["version"] != 1:
-            _invalid_preferences()
-        try:
-            normalized = normalize_preflight_input(value["input"])
-        except (TypeError, ValueError) as exc:
-            raise WorkbenchCommandRejected("scheduling_preferences_invalid", "保存的排产范围或条件无法读取，请联系维护人员核对。", 409) from exc
-        return {"input": normalized}, state
+            return None, state, active_chassis_batch_refs(self.conn)
+        raw_input = decode_stored_preferences(stored)
+        return raw_input, state, active_chassis_batch_refs(self.conn)
+
+    def snapshot(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        raw_input, state, chassis_batch_refs = self._snapshot_parts()
+        public_input = None if raw_input is None else without_batches(raw_input, chassis_batch_refs)
+        return {"input": public_input, "chassis_batch_refs": chassis_batch_refs}, state
 
     def save(self, value, *, request_key, admit_context):
         normalized = normalize_preflight_input(value)
 
         def guard(ticket):
-            before, state = self.snapshot()
+            raw_input, state, chassis_batch_refs = self._snapshot_parts()
             ticket.confirm(state)
-            return before
+            return raw_input, chassis_batch_refs
 
         def mutate(before):
-            if before["input"] == normalized:
-                return WorkbenchCommandOutcome("unchanged", {"input": normalized, "audit_persisted": False})
-            self.repo.set(SCHEDULING_PREFERENCES_KEY, canonical_json({"version": 1, "input": normalized}))
+            raw_before, chassis_batch_refs = before
+            target = without_batches(normalized, chassis_batch_refs)
+            if raw_before == target:
+                return WorkbenchCommandOutcome("unchanged", {"input": target, "audit_persisted": False})
+            self.repo.set(SCHEDULING_PREFERENCES_KEY, canonical_json({"version": 1, "input": target}))
             OperationLogger(self.conn, self.logger).info(
                 module="scheduling", action="workbench_scheduling_preferences_save", target_type="system_config",
                 target_id=SCHEDULING_PREFERENCES_KEY,
-                detail={"before": before["input"], "after": normalized}, raise_on_fail=True)
-            return WorkbenchCommandOutcome("committed", {"input": normalized, "audit_persisted": True})
+                detail={"before": raw_before, "after": target}, raise_on_fail=True)
+            return WorkbenchCommandOutcome("committed", {"input": target, "audit_persisted": True})
 
         return WorkbenchCommandService(self.conn, self.logger).execute(
             request_key=request_key,

@@ -7,7 +7,6 @@ filled from a current resource/calendar directory.
 """
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
 
@@ -25,7 +24,7 @@ from core.shared.local_datetime import row_interval
 
 from .calendar_inputs import calendar_inputs_from_archive_tables
 from .production_capture import table_rows
-from .resource_calendar import natural_days
+from .resource_calendar import ResourceCalendar, natural_days
 
 CALENDAR_TABLES = ("SchemaVersion", "WorkbenchEntityRefs", "Machines", "Operators", "MachineDowntimes", "WorkCalendar",
                    "OperatorCalendar", "WorkbenchOperatorProfiles", "WorkbenchShiftProfiles", "WorkbenchShiftPatternDays",
@@ -66,6 +65,34 @@ class DowntimeIndex:
     def between(self, low, high):
         """The union's windows intersecting ``[low, high)``."""
         return self.intervals[bisect_right(self.ends, low):bisect_left(self.starts, high)]
+
+
+class DowntimeIndexes:
+    """One read source's ``MachineDowntimes`` rows grouped by machine once; each machine's ``DowntimeIndex`` is built
+    on its first query and shared by every later one (``O(D + Σ dₘ log dₘ)`` for ``D`` rows, ``dₘ`` per machine)."""
+
+    def __init__(self, rows):
+        self.rows_by_machine = {}
+        for row in rows:
+            # 停机的设备号是 NOT NULL 外键，按库里原值分组。
+            self.rows_by_machine.setdefault(row["machine_id"], []).append(row)
+        self._indexes = {}
+
+    def __call__(self, machine_id) -> DowntimeIndex:
+        if machine_id not in self._indexes:
+            self._indexes[machine_id] = DowntimeIndex(self.rows_by_machine.get(machine_id, ()))
+        return self._indexes[machine_id]
+
+
+def planned_machine_span(
+    source: str, machine_id: Optional[str], start: datetime, end: datetime, *, completed: bool
+) -> Optional[Tuple[str, datetime, datetime]]:
+    """The machine span ``(machine_id, start, end)`` an arrangement plans and every check proves against downtime, or
+    None: only a positive-length internal arrangement on a machine that is not a completed actual (history, not a
+    plan) has one; external work and point events occupy no machine time, a point still checks its shift."""
+    if completed or source != "internal" or machine_id is None or start >= end:
+        return None
+    return machine_id, start, end
 
 
 def _aggregate(days, basis, source):
@@ -112,10 +139,8 @@ class ArchivedCalendar:
         self.bindings = {(row["kind"], row["ref"]): row["entity_key"] for row in tables["WorkbenchEntityRefs"]}
         self.records = {kind: {row[kind + "_id"]: row for row in tables[name]}
                         for kind, name in (("machine", "Machines"), ("operator", "Operators"))}
-        self.downtimes = defaultdict(list)
-        for row in tables["MachineDowntimes"]:
-            self.downtimes[row["machine_id"]].append(row)
-        self._downtime_indexes = {}
+        # 设备停机按设备分组一次，资源逐日投影与任务停机核对共用（``DowntimeIndexes``）。
+        self.downtime_index = DowntimeIndexes(tables["MachineDowntimes"])
         # 坏日期等日历内容错误由引擎留到读取那天再报，逐日投影为 calendar_invalid。归档准入
         # （production_capture.validate_production_archive）负责结构、列集、行宽与修订，班次轮换日偏移等字段值域由表 CHECK
         # 约束在写侧保证、原值在读快照捕获；决策读模型存的日历是自派生副本，坏了照原样报错。
@@ -182,11 +207,31 @@ class ArchivedCalendar:
         days = [self._policy_day(first, last) for first, last in natural_days(low, high)]
         return _aggregate(days, "global_calendar", self.source)
 
-    def downtime_index(self, machine_id):
-        """The machine's parsed downtime, shared by resource days and task feasibility checks."""
-        if machine_id not in self._downtime_indexes:
-            self._downtime_indexes[machine_id] = DowntimeIndex(self.downtimes[machine_id])
-        return self._downtime_indexes[machine_id]
+    def resource_coverage_and_windows(self, resource, start: datetime, end: datetime):
+        """在归档冻结班表上按自然日查询单资源在 [start, end) 内的已知覆盖区间与可排工作窗口，供跨窗边界预约判定。"""
+        last = (end - timedelta(microseconds=1)).date()
+        if (last - start.date()).days + 1 > MAX_CALENDAR_DATES:
+            return [], []
+        known_spans = []
+        windows = []
+        for first, last_dt in natural_days(start, end):
+            day = self._resource_day(resource, first, last_dt)
+            if day["state"] == "available":
+                known_spans.append((day["start"], day["end"]))
+                for window in day["windows"]:
+                    if window["allow_normal"] or window["allow_urgent"]:
+                        windows.append((window["start"], window["end"]))
+        if resource["kind"] == "operator":
+            self.engine.discard_operator_policy(resource["saved_id"])
+        return union(known_spans), union(windows)
+
+    def iter_resource_calendars(self, resources, start, end):
+        """Stream ``(resource_ref, ResourceCalendar)`` with archived cross-window lookup bound to each resource."""
+        for resource, (ref, calendar) in zip(resources, self.iter_resources(resources, start, end)):
+            yield ref, ResourceCalendar(
+                calendar["days"],
+                extra_calendar=lambda lo, hi, target=resource: self.resource_coverage_and_windows(target, lo, hi),
+            )
 
     def iter_resources(self, resources, start, end):
         """Stream complete resources; callers may consume summaries and discard days."""

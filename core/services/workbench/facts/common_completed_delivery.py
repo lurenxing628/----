@@ -1,9 +1,13 @@
 """Pair delivery differences over the exact shared completed batch set."""
 
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict, Iterable, List, Mapping
 
+from core.services.workbench.facts.decision_metrics import (
+    METRIC_DEFINITIONS_BY_KEY,
+    delivery_metric_values,
+    metric_delta,
+)
 from core.services.workbench.facts.delivery_projection import (
-    delivery_pair_comparable,
     delivery_summary,
     known_delivery_batch_refs,
 )
@@ -22,59 +26,70 @@ def _common_completed_refs(
     )
 
 
-def _delta_overrides(
-    refs: List[str], before: Mapping[str, Any], after: Mapping[str, Any],
-) -> Dict[str, Any]:
-    """交付差值在共同排齐集合上的共同原因，按此顺序判：空集合的两侧汇总也是“不适用”，所以空集合先判。
-    值班台与推荐两条比较链都把它盖到 ``metric_delta`` 的结果上；没有共同原因时不改，保留原值、方向与原因。"""
+def _cohort_reason(refs, old_summary, new_summary):
+    """共同排齐集合自身决定的差值原因；None 时照 ``metric_delta`` 原样（缺值、交付依据不同等）。空集合没有可对照的
+    批次；两侧都未填交期是不适用。排产受理拒收非空的非法交期文本（``run_input_rows``），集合里交期无效的批次只会是
+    交期已清空，原因码 ``common_due_invalid``。"""
     if not refs:
-        return {"state": "unavailable", "value": None, "direction": "neutral",
-                "reason": {"code": "common_completed_set_empty", "message": "没有两份安排都已排齐工序的批次。"}}
-    if before["state"] == after["state"] == "not_applicable":
-        return {"state": "not_applicable", "direction": "neutral",
-                "reason": {"code": "common_due_unspecified", "message": "两份安排都已排齐工序的批次均未填写交期。"}}
-    if before["invalid_due_count"] or after["invalid_due_count"]:
-        return {"reason": {"code": "common_due_invalid",
-                           "message": "两份安排都已排齐工序的批次里有交期格式有误的，无法比较交期。"}}
-    return {}
+        return {"code": "common_completed_set_empty", "message": "没有两份安排都已排齐工序的批次。"}
+    if old_summary["state"] == new_summary["state"] == "not_applicable":
+        return {"code": "common_due_unspecified", "message": "两份安排都已排齐工序的批次均未填写交期。"}
+    if old_summary["invalid_due_count"] or new_summary["invalid_due_count"]:
+        return {"code": "common_due_invalid", "message": "两份安排都已排齐工序的批次里有未记录交期的，无法比较交期。"}
+    return None
 
 
-def _summarize_common_completed(
-    old: Mapping[str, Mapping[str, Any]],
-    after: Mapping[str, Mapping[str, Any]],
+def common_completed_delivery_from_summaries(
     refs: List[str],
+    old_summary: Dict[str, Any],
+    new_summary: Dict[str, Any],
+    *,
+    old_covered_refs: Iterable[str],
+    new_covered_refs: Iterable[str],
     comparable: bool,
 ) -> Dict[str, Any]:
-    old_rows = [old[ref] for ref in refs]
-    new_rows = [after[ref] for ref in refs]
-    old_summary, new_summary = delivery_summary(old_rows), delivery_summary(new_rows)
-    previous, selected = old_summary["total_tardiness_hours"], new_summary["total_tardiness_hours"]
-    old_overdue, new_overdue = old_summary["overdue_count"], new_summary["overdue_count"]
-    # ``delta_overrides`` 留在顶层：``common_delivery`` 会原样交给批次接口，内部的差值改写不进公开摘要。
+    """共同排齐集合 ``refs`` 上的交付结果，一次定型交出：集合本身、两条交付差值 ``metric_deltas`` 与公开摘要
+    ``common_delivery``（批次明细与推荐比较共用）。空集合没有可对照的批次，两侧汇总定型为“缺少资料”（不是本范围
+    未指定交期），``metric_delta`` 随之给出缺值差值；两侧都未填交期时它给出不适用差值。差值只换上集合自身的原因
+    （``_cohort_reason``），状态、数值与方向照 ``metric_delta`` 原样。"""
+    if not refs:
+        old_summary = {**old_summary, "state": "unavailable"}
+        new_summary = {**new_summary, "state": "unavailable"}
+    old_values = delivery_metric_values(old_summary, covered_refs=old_covered_refs)
+    new_values = delivery_metric_values(new_summary, covered_refs=new_covered_refs)
+    cohort_reason = _cohort_reason(refs, old_summary, new_summary)
+    metric_deltas = {}
+    for key in ("overdue_count", "total_tardiness_hours"):
+        delta = metric_delta(METRIC_DEFINITIONS_BY_KEY[key], new_values[key], old_values[key],
+                             delivery_comparable=comparable)
+        if cohort_reason is not None:
+            delta["reason"] = cohort_reason
+        metric_deltas[key] = delta
+    common_state = new_summary["state"] if old_summary["state"] == new_summary["state"] else "partial"
+    # ``metric_delta`` 只在缺值、不适用与可归因的范围不同时给出原因，可比较的差值没有原因键。
+    common_reason = metric_deltas["total_tardiness_hours"].get("reason")
     return {
         "common_completed_batch_refs": refs,
-        "comparable": comparable,
-        "delta_overrides": _delta_overrides(refs, old_summary, new_summary),
-        "covered_batch_refs": {
-            "before": known_delivery_batch_refs(old_rows),
-            "after": known_delivery_batch_refs(new_rows),
-        },
+        "metric_deltas": metric_deltas,
         "common_delivery": {
+            "scope": "common_completed_batches",
+            "state": common_state,
+            "batch_count": len(refs),
             "before": old_summary,
             "after": new_summary,
-            "delay_delta_hours": None if not comparable or previous is None or selected is None else selected - previous,
-            "overdue_delta_count": None if not comparable or old_overdue is None or new_overdue is None else new_overdue - old_overdue,
+            "delay_delta_hours": metric_deltas["total_tardiness_hours"]["value"],
+            "overdue_delta_count": metric_deltas["overdue_count"]["value"],
+            "reason": common_reason,
         },
     }
 
 
-def common_completed_delivery_from_maps(
-    old: Mapping[str, Mapping[str, Any]], after: Mapping[str, Mapping[str, Any]],
-) -> Dict[str, Any]:
-    """Use selected minus reference from pre-indexed batch maps, without substituting partial batch finishes."""
-    refs = _common_completed_refs(old, after)
-    comparable = all(delivery_pair_comparable(old[ref], after[ref]) for ref in refs)
-    return _summarize_common_completed(old, after, refs, comparable)
+def empty_common_completed_delivery() -> Dict[str, Any]:
+    """The common-completed delivery result when no batch is completed on both sides."""
+    empty = delivery_summary([])
+    return common_completed_delivery_from_summaries(
+        [], empty, empty, old_covered_refs=(), new_covered_refs=(), comparable=True
+    )
 
 
 def common_completed_delivery_with_comparability(
@@ -84,5 +99,13 @@ def common_completed_delivery_with_comparability(
 ) -> Dict[str, Any]:
     """Use selected minus reference from pre-indexed batch maps and precomputed per-batch comparability."""
     refs = _common_completed_refs(old, after)
-    comparable = all(comparable_by_ref[ref] for ref in refs)
-    return _summarize_common_completed(old, after, refs, comparable)
+    old_rows = [old[ref] for ref in refs]
+    new_rows = [after[ref] for ref in refs]
+    return common_completed_delivery_from_summaries(
+        refs,
+        delivery_summary(old_rows),
+        delivery_summary(new_rows),
+        old_covered_refs=known_delivery_batch_refs(old_rows),
+        new_covered_refs=known_delivery_batch_refs(new_rows),
+        comparable=all(comparable_by_ref[ref] for ref in refs),
+    )

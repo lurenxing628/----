@@ -2,15 +2,12 @@
 
 from core.models.workbench_trial import reference, reject
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+from core.services.workbench.facts.trial_scenario_archive import load_scenario_scalar_header
 from core.shared.pagination import page_dict
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from data.repositories.workbench_trial_adoption_history import TrialAdoptionHistoryRepository
 
-from .adoption_history_evidence import (
-    audit_fields,
-    read_scenario_metadata,
-    scenario_history_header,
-)
+from .adoption_history_evidence import read_scenario_lineage
 
 MAX_DIRECTORY_BYTES = 8 * 1024 * 1024
 
@@ -35,7 +32,7 @@ class WorkbenchTrialAdoptionHistoryService:
 
     def _read(self, scope, page, *, bind_snapshot):
         repo = TrialAdoptionHistoryRepository(self.conn)
-        header = scenario_history_header(self.conn, scope["scenario_ref"])
+        _, header = load_scenario_scalar_header(self.conn, scope["scenario_ref"])
         entry = repo.adoption_entry(scope["scenario_ref"])
         item = None
         adoptions = []
@@ -55,7 +52,9 @@ class WorkbenchTrialAdoptionHistoryService:
                     "row_count": entry["op_count"],
                 },
                 "current_state": state,
-                "adoption": audit_fields(history=entry),
+                "adoption": {
+                    key: entry[key] for key in ("reason", "declared_operator", "application_operator", "adopted_at")
+                },
             }
             adoptions.append(
                 {
@@ -70,29 +69,25 @@ class WorkbenchTrialAdoptionHistoryService:
             "scenario_ref": header["scenario_ref"],
             "draft_ref": header["draft_ref"],
             "scenario_revision": header["revision"],
-            "draft_revision": header["draft_revision"],
             "save_request_key": header["request_key"],
             "adoptions": adoptions,
         }
         snapshot = bind_snapshot(scope, content)
         if page > 1:
             reject("invalid_input", "翻页位置已失效，请回到第 1 页重新查询。", 400)
-        saved = read_scenario_metadata(repo, scope["scenario_ref"], header=header)
         items = (
             [item]
             if item is not None and (scope["status"] == "all" or item["current_state"] == scope["status"])
             else []
         )
         source = {
-            "base": saved["base"],
-            "base_identity": saved["base_identity"],
-            "baseline": saved["baseline"],
-            "name": saved["name"],
+            **read_scenario_lineage(repo, scope["scenario_ref"]),
+            "name": header["name"],
             "saved_at": header["saved_at"],
             "saved_by": header["local_operator"],
             "save_request_key": header["request_key"],
-            "draft_ref": saved["draft_ref"],
-            "scenario_ref": saved["scenario_ref"],
+            "draft_ref": header["draft_ref"],
+            "scenario_ref": header["scenario_ref"],
         }
         total = len(items)
         return (

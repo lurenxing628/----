@@ -1,9 +1,17 @@
 """Daily pressure over an explicit local range, reusing calendar interval algebra."""
 
+from fractions import Fraction
+from typing import Optional
+
 DEFAULT_PRESSURE_THRESHOLD = 0.9
 
 
-def pressure_signal(ratio, unknown, threshold):
+def pressure_threshold(threshold: float) -> Fraction:
+    """Convert an admitted threshold float to an exact rational (e.g. ``0.8`` -> ``Fraction(4, 5)``)."""
+    return Fraction(str(threshold))
+
+
+def pressure_signal(ratio: Optional[Fraction], unknown: bool, threshold: Fraction) -> Optional[bool]:
     """唯一的高负荷判定：可计算的占用比达到关注线为 True；有未测量的潜在工作时为 None；否则为 False。"""
     return True if ratio is not None and ratio >= threshold else None if unknown else False
 

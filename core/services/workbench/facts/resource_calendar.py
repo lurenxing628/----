@@ -55,7 +55,7 @@ class ResourceCalendar:
     carries the ``policy_date`` whose shift it belongs to, so a night shift keeps its own date past midnight.
     """
 
-    def __init__(self, day_rows):
+    def __init__(self, day_rows, *, extra_calendar=None):
         self.days = []
         for row in day_rows:
             available = row["state"] == "available"
@@ -69,6 +69,7 @@ class ResourceCalendar:
         self.known_days = [day for day in self.days if day.available]
         self.windows = union(value for day in self.known_days for value in day.windows)
         self.known_coverage = union((day.low, day.high) for day in self.known_days)
+        self.extra_calendar = extra_calendar
 
     def days_in(self, low, high):
         """Days overlapping [low, high], clipped to it; a point keeps the days it touches."""

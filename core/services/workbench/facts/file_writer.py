@@ -44,8 +44,11 @@ def check_capacity(count, fmt):
 def export_cell_value(value, field, row, fmt, kind=None):
     if kind is not None and field in READONLY[kind]:
         # 只读参考列组行时已写成页面同一格的写法（resource/file_projection.file_resource），导入时不读值，不做回导编码；
-        # 例外是人员“技能已声明”这一列的格子是否为空会参与解释（resource/file_input._declares_empty_skills）。
+        # 人员“技能已声明（只读）”在“技能工种编号”填“清除”且该列存在时参与解释（resource/file_input.ResourceFileInput._field_changed）。
         return _checked_text(value, field, row, fmt) if type(value) is str else value
+    if kind == "operator" and field == "skill_codes" and value is None:
+        # 未声明技能的人员导出为真正空格子（不写成 \N，也不写成“清除”），原样回导与删后重建均保持未声明。
+        return None
     if value is None:
         return r"\N"
     if field in MULTI_CODES:
@@ -100,7 +103,7 @@ def _checked_text(value, field, row, fmt):
 
 
 def write_resource_file(kind, rows, fmt, *, template=False, category=None):
-    descriptor = table_descriptor(kind)
+    descriptor = table_descriptor(kind, category=category)
     # 下载文件名按界面上的叫法写，不用内部代号；工种还要分自制与外协。
     filename = ((OP_TYPE_CATEGORY_LABELS[category] if category else "") + descriptor["file_stem"]
                 + ("导入模板" if template else "清单"))

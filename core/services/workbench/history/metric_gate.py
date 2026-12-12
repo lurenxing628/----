@@ -1,6 +1,7 @@
 """Comparison gate between two saved history metrics of the same definition."""
 
 from core.services.workbench.facts.decision_metrics import COVERAGE_MEMBER_FIELDS as COVERAGE_FIELDS
+from core.services.workbench.facts.decision_metrics import metric_difference
 
 
 def metric_reason(code, message):
@@ -54,7 +55,7 @@ def gate_history_metric(definition, before_metric, after_metric, *, production_s
             state, reason = "different_coverage", metric_reason("history_metric_coverage_changed", "两侧指标覆盖的实际成员不同。")
         else:
             state, reason = "comparable", None
-            difference = selected - previous
+            difference = metric_difference(definition, after_metric, before_metric)
             improvement = definition["improvement"]
             result["value"] = difference
             result["direction"] = "equal" if difference == 0 else "neutral" if improvement == "neutral" else (

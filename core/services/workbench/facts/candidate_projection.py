@@ -5,8 +5,9 @@ or built in this run from the same key table, so its keys are indexed directly a
 """
 
 from dataclasses import dataclass
-from typing import AbstractSet, Any, Callable, Dict, List, Sequence
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NoReturn, Sequence
 
+from core.models.scheduler_public_errors import summarize_unscheduled_reasons
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_candidate import reference
 from core.models.workbench_run_receipt import PersistedReceipt
@@ -28,10 +29,12 @@ def business_candidate_fields(artifact, *, include_evaluations: bool = True):
 
 @dataclass(frozen=True)
 class AdmittedDispositions:
-    """One-shot structural admission of a run's saved disposition rows, indexed by ``operation_ref``."""
+    """One-shot structural admission of saved disposition rows (``admit_disposition_rows``): the rows as saved, each
+    indexed by its unique ``operation_ref`` and by its unique positive integer ``op_id``."""
 
     rows: List[Dict[str, Any]]
     by_ref: Dict[str, Dict[str, Any]]
+    by_id: Dict[int, Dict[str, Any]]
 
 
 def index_dispositions(rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -39,9 +42,27 @@ def index_dispositions(rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, An
     return {row["operation_ref"]: row for row in rows}
 
 
-def admit_disposition_rows(value, *, on_invalid: Callable[[], Any] = corrupt) -> Dict[str, Dict[str, Any]]:
-    """Admit the shared structure of saved or admitted disposition rows and index them by ``operation_ref``."""
-    result, ids = {}, set()
+def _admitted_issue(item) -> bool:
+    """One saved issue is a ``{code, message}`` with a non-empty code and a non-blank message."""
+    if type(item) is not dict:
+        return False
+    code, message = item.get("code"), item.get("message")
+    return type(code) is str and bool(code) and type(message) is str and bool(message.strip())
+
+
+def _admitted_issues(issues, *, skipped: bool) -> bool:
+    """A saved row's issues are a list of admitted issues (``_admitted_issue``), at least one for a skipped row."""
+    return type(issues) is list and not (skipped and not issues) and all(_admitted_issue(item) for item in issues)
+
+
+def admit_disposition_rows(value, *, on_invalid: Callable[[], NoReturn] = corrupt) -> AdmittedDispositions:
+    """Admit the shared structure of saved or admitted disposition rows once: ``op_id`` type and multiplicity are
+    proven only here, and the rows are handed on indexed by ``operation_ref`` and by ``op_id``.
+
+    Every admitted issue has a non-empty ``code`` and a non-blank ``message``, and a skipped row names at least one
+    issue, so readers join the messages as they are (``candidate_tasks.unplanned_reason``)."""
+    by_ref: Dict[str, Dict[str, Any]] = {}
+    by_id: Dict[int, Dict[str, Any]] = {}
     for row in value:
         if type(row) is not dict:
             on_invalid()
@@ -50,19 +71,16 @@ def admit_disposition_rows(value, *, on_invalid: Callable[[], Any] = corrupt) ->
         except WorkbenchCommandRejected:
             on_invalid()
         op = row.get("op_id")
-        if ref in result or type(op) is not int or op <= 0 or op in ids:
+        if ref in by_ref or type(op) is not int or op <= 0 or op in by_id:
             on_invalid()
-        if row.get("status") not in _DISPOSITION_STATUSES:
+        status = row.get("status")
+        if status not in _DISPOSITION_STATUSES:
             on_invalid()
-        issues = row.get("issues")
-        if type(issues) is not list or any(
-            type(item) is not dict or type(item.get("code")) is not str or not item["code"]
-            for item in issues
-        ):
+        if not _admitted_issues(row.get("issues"), skipped=status == "skipped"):
             on_invalid()
-        result[ref] = row
-        ids.add(op)
-    return result
+        by_ref[ref] = row
+        by_id[op] = row
+    return AdmittedDispositions(rows=value, by_ref=by_ref, by_id=by_id)
 
 
 def check_disposition_scope(indexed: Dict[str, Dict[str, Any]], *, expected_refs) -> Dict[str, Dict[str, Any]]:
@@ -77,7 +95,7 @@ def completed_dispositions(value, *, expected_refs) -> Dict[str, Dict[str, Any]]
 
     They cover exactly the run's admitted operations ``expected_refs``; any other scope is a corrupt archive.
     """
-    return check_disposition_scope(admit_disposition_rows(value), expected_refs=expected_refs)
+    return check_disposition_scope(admit_disposition_rows(value).by_ref, expected_refs=expected_refs)
 
 
 def validate_manifest(rows, receipt):
@@ -148,11 +166,41 @@ def candidate_state_fields(row, disposition, *, scheduled_op_ids, closed_out_ids
     return {"status": "partial" if completeness == "partial" else "completed", "completeness": completeness}
 
 
-def candidate_summary(row, disposition, *, scheduled_op_ids, closed_out_ids: AbstractSet[int]):
-    """The catalog card."""
+def unplanned_reason_summary(
+    artifact: Mapping[str, Any],
+    disposition: Mapping[str, Mapping[str, Any]],
+    *,
+    missing_resource_policy: str,
+    scheduled_op_ids: AbstractSet[int],
+    closed_out_op_ids: AbstractSet[int],
+    hard_reason_by_op: Mapping[int, str],
+    group_by_op_id: Mapping[int, Any],
+) -> Dict[str, Any]:
+    """按当前候选已证实的失败明细与跳过处置汇总未排原因，供 partial 方案横幅与快捷调期按钮消费。"""
+    return summarize_unscheduled_reasons(
+        artifact["summary"]["failure_details"],
+        disposition.values(),
+        missing_resource_policy=missing_resource_policy,
+        scheduled_op_ids=scheduled_op_ids,
+        closed_out_op_ids=closed_out_op_ids,
+        hard_reason_by_op=hard_reason_by_op,
+        group_by_op_id=group_by_op_id,
+    )
+
+
+def candidate_summary(
+    row,
+    disposition,
+    *,
+    scheduled_op_ids,
+    closed_out_ids: AbstractSet[int],
+    unplanned_summary: Dict[str, Any],
+):
+    """The catalog card written once into the candidate read model."""
     artifact = row["artifact"]
     return {"candidate_ref": row["candidate_ref"], "run_ref": row["run_ref"], "label": artifact["label"],
-            "task_count": row["task_count"], "metrics": metrics(artifact),
+            "strategy_role": row["strategy_role"], "task_count": row["task_count"], "metrics": metrics(artifact),
+            "unplanned_reason_summary": unplanned_summary,
             **candidate_state_fields(row, disposition, scheduled_op_ids=scheduled_op_ids, closed_out_ids=closed_out_ids),
             **business_candidate_fields(artifact)}
 

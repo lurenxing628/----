@@ -27,7 +27,7 @@ from core.services.workbench.facts.process_file_xml import preserve_carriage_ret
 HEADERS = (
     "计划编号", "来源版本", "计划类型", "计划名称", "是否当前正式", "数据版本", "读取时间",
     "范围起点（含）", "范围终点", "时间计算方式", "任务编号", "工序编号", "批次编号", "工序号", "工序名称",
-    "设备编号", "设备名称", "人员编号", "人员名称", "外协商编号", "外协商名称", "安排开始", "安排结束",
+    "设备编号", "设备名称", "人员编号", "人员名称", "外协供应商编号", "外协供应商名称", "安排开始", "安排结束",
     "交付风险", "预计完工", "已排部分预计结束", "交期", "交期截止（不含）", "超期小时", "超期天数", "工序安排",
 )
 
@@ -36,11 +36,15 @@ def _export_row_count(data):
     return sum(max(1, len(task["occupied_segments"])) for task in data["tasks"])
 
 
-def _resource_pair(resources, ref):
+def _resource_pair(resources, ref, label):
+    """业务码按资源目录取；名称取这一段或这道任务自己冻结的名称：同一资源在历史段与新槽上可以各有名称。"""
     if ref is None:
         return [None, None]
-    resource = resources[ref]
-    return [resource["business_code"], resource["label"]]
+    return [resources[ref]["business_code"], label]
+
+
+def _segment_pair(resources, resource):
+    return [None, None] if resource is None else _resource_pair(resources, resource["ref"], resource["label"])
 
 
 def export_rows(data, snapshot):
@@ -68,17 +72,17 @@ def export_rows(data, snapshot):
             for seg in segments:
                 yield (
                     prefix
-                    + _resource_pair(resources, seg["machine"]["ref"])
-                    + _resource_pair(resources, seg["operator"]["ref"])
+                    + _segment_pair(resources, seg["machine"])
+                    + _segment_pair(resources, seg["operator"])
                     + [None, None, local_time_text(seg["start"]), local_time_text(seg["end"])]
                     + suffix
                 )
         else:
             yield (
                 prefix
-                + _resource_pair(resources, task["machine_ref"])
-                + _resource_pair(resources, task["operator_ref"])
-                + _resource_pair(resources, task["supplier_ref"])
+                + _resource_pair(resources, task["machine_ref"], task["machine_label"])
+                + _resource_pair(resources, task["operator_ref"], task["operator_label"])
+                + _resource_pair(resources, task["supplier_ref"], task["supplier_label"])
                 + [local_time_text(task["start"]), local_time_text(task["end"])]
                 + suffix
             )

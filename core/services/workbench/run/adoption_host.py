@@ -3,7 +3,7 @@
 import getpass
 import threading
 from datetime import datetime
-from typing import Any, Callable, Dict, Protocol, Type
+from typing import Any, Callable, Dict, Protocol, Sequence, Type
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
@@ -37,10 +37,11 @@ class AdoptionCommandHost:
     _outer_message: str
     _busy_message: str
 
-    def __init__(self, conn, *, integration_enabled=False, context_factory, context_admitter,
+    def __init__(self, conn, *, integration_enabled, context_factory, context_admitter,
                  clock: Callable[[], datetime]):
         self.conn = conn
         self.clock = clock
+        # 只有配置明确开通（``True``）才接通采用；路由原样交来配置值，未配置或其他值都按未开通。
         self.integration_enabled = integration_enabled is True
         self.context_factory = context_factory
         self.context_admitter = context_admitter
@@ -56,13 +57,18 @@ class AdoptionCommandHost:
 
     def _prepare_preview(self, context_ref, validate):
         self._enabled()
-        return validate(self.conn, context_ref)
+        return validate(self.conn, context_ref, evaluated_at=self.clock())
 
-    def _preview_result(self, context_ref, evidence: AdoptionEvidence):
-        return {"baseline": {"plan_ref": evidence.baseline["plan_ref"], "version": evidence.baseline["version"]},
-                "task_count": len(evidence.outcome.validated_payload.schedule_rows),
-                "validation": {"status": "valid", "can_adopt": True, "issues": []},
-                "write_context": self.context_factory(context_ref, [self._action], evidence.snapshot)}
+    def _preview_result(
+        self, context_ref, evidence: AdoptionEvidence, *, warnings: Sequence[Dict[str, Any]]
+    ):
+        issues = list(warnings)
+        return {
+            "baseline": {"plan_ref": evidence.baseline["plan_ref"], "version": evidence.baseline["version"]},
+            "task_count": len(evidence.outcome.validated_payload.schedule_rows),
+            "validation": {"status": "warning" if issues else "valid", "can_adopt": True, "issues": issues},
+            "write_context": self.context_factory(context_ref, [self._action], evidence.snapshot),
+        }
 
     def _execute_adoption(self, context_ref, write_token, request_key, intent, *, validate, persist):
         prepared_intent = admit_command_intent(
@@ -86,27 +92,28 @@ class AdoptionCommandHost:
 
         def guard(ticket):
             ticket.confirm_live()
-            evidence = validate(self.conn, context_ref)
-            ticket.confirm_snapshot(evidence.snapshot)
-            return evidence
+            adopted_at = self.clock()
+            evidence = validate(self.conn, context_ref, ticket.confirm_snapshot, evaluated_at=adopted_at)
+            return evidence, adopted_at
 
-        def mutate(evidence):
-            # The adoption time is read once here; the plan head, its log and the history entry all record it.
+        def mutate(guarded):
+            evidence, adopted_at = guarded
+            # The adoption time is read once here; validation, the plan head, its log and the history entry all share it.
             return persist(self.conn, evidence, intent, request_key, application_operator=getpass.getuser(),
-                           adopted_at=self.clock())
+                           adopted_at=adopted_at)
 
         # Short adoption requests share one mutex; never wait behind a long run.
-        # BEGIN IMMEDIATE still serializes writers on independent connections.
+        # BEGIN IMMEDIATE still serializes writers on independent connections, and the commit looks the receipt up
+        # again under it before guarding.
         with _ADOPTION_LOCK:
-            acquired = RUN_SCHEDULE_LOCK.acquire(blocking=False)
-            try:
-                # A concurrent request with the same request_key may have committed while waiting on
-                # _ADOPTION_LOCK or just before a worker took RUN_SCHEDULE_LOCK; check once for both paths.
+            if not RUN_SCHEDULE_LOCK.acquire(blocking=False):
+                # A concurrent request with the same request_key may have committed just before a worker took
+                # RUN_SCHEDULE_LOCK: it replays rather than reporting the scheduler busy.
                 replayed = self.commands.replay_prepared(request_key=request_key, intent=prepared_intent)
                 if replayed is not None:
                     return replayed
-                if not acquired:
-                    raise WorkbenchCommandRejected("scheduling_busy", self._busy_message)
+                raise WorkbenchCommandRejected("scheduling_busy", self._busy_message)
+            try:
                 return self.commands.execute_prepared(
                     request_key=request_key,
                     intent=prepared_intent,
@@ -115,5 +122,4 @@ class AdoptionCommandHost:
                     mutate=mutate,
                 )
             finally:
-                if acquired:
-                    RUN_SCHEDULE_LOCK.release()
+                RUN_SCHEDULE_LOCK.release()

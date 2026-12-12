@@ -6,7 +6,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterable, NoReturn, Optional, Sequence
+from typing import Any, Dict, Iterable, List, NoReturn, Optional, Sequence
 
 from core.infrastructure.safe_files import (
     create_fixed_file_exclusive,
@@ -14,7 +14,13 @@ from core.infrastructure.safe_files import (
     remove_fixed_file,
 )
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_system import JOB_STATES, TERMINAL_STATES, is_maintenance_job_ref
+from core.models.workbench_system import (
+    BACKUP_NOTE_MAX_LENGTH,
+    JOB_STATES,
+    TERMINAL_STATES,
+    MaintenanceAdmissionRejected,
+    is_maintenance_job_ref,
+)
 from core.shared.strict_json import canonical_json, load_strict_json
 
 # Readable restore results: verified, restore_failed_rolled_back, before_restore_backup_failed
@@ -60,9 +66,15 @@ def _record_content(row):
             or not isinstance(row.get("audit_persisted"), bool)
             or any(name not in row or not _recorded_file(row[name]) for name in ("target", "protection"))
             or not isinstance(row.get("source_verification"), dict)
-            or not all(isinstance(row["source_verification"].get(name), str)
-                       for name in ("target", "protection", "sqlite_integrity"))):
+            or not _recorded_verification(row["action"], row["source_verification"])
+            or ("database_origin" in row and not _recorded_origin(row["database_origin"]))):
         raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
+    # 历史 v2 维护记录不含 note 键，在读边界统一归一为 ""；存在时须满足字符串、无空字节与长度上限。
+    raw_note = row.get("note", "")
+    if type(raw_note) is not str or "\x00" in raw_note or len(raw_note) > BACKUP_NOTE_MAX_LENGTH:
+        raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
+    if "note" not in row:
+        row["note"] = ""
     return row
 
 
@@ -95,6 +107,20 @@ def _recorded_step(step):
             and isinstance(step.get("time"), str) and bool(step["time"]))
 
 
+def _recorded_verification(action: str, verification: Dict[str, Any]) -> bool:
+    """持久化读边界核验 source_verification 的合法状态枚举，下游投影直接按字典索引。"""
+    target_states = _CREATE_FILE_STATES if action == "create" else _FILE_STATES
+    return (
+        type(verification.get("target")) is str and verification["target"] in target_states
+        and type(verification.get("protection")) is str and verification["protection"] in _FILE_STATES
+        and type(verification.get("sqlite_integrity")) is str and verification["sqlite_integrity"] in _SQLITE_STATES
+    )
+
+
+def _recorded_origin(value: object) -> bool:
+    return type(value) is str and value in ORIGIN_LABELS
+
+
 def _discard_unpublished(temporary):
     """Remove a record that was never published; a failed removal is logged and never replaces the write's error."""
     try:
@@ -122,21 +148,89 @@ def system_journal_directory(database_path):
     return os.path.realpath(database_path) + ".system-journal"
 
 
+# 维护各阶段、数据库来源与核对事实的唯一事实源：冷恢复页、热恢复面板、冷热诊断 JSON 与维护事件列表共用。
+STATE_LABELS = {
+    "accepted": "已接收",
+    "checking": "检查中",
+    "protecting": "生成保护副本",
+    "restoring": "恢复中",
+    "rolling_back": "还原中",
+    "succeeded": "已完成",
+    "failed": "操作失败",
+    "rolled_back": "恢复失败，已还原",
+    "rollback_failed": "还原失败，需人工核对",
+    "recovery_required": "结果不确定，需人工核对",
+}
+ORIGIN_LABELS = {
+    "selected_backup": "来自所选备份",
+    "protection_backup": "已还原到恢复前的保护副本",
+    "unchanged": "原数据库未被替换",
+    "unconfirmed": "维护记录尚未确认数据库来源",
+}
+_FILE_STATES = {
+    "captured": "已记录文件信息",
+    "verified": "文件信息未变",
+    "not_checked": "尚未核对",
+}
+_CREATE_FILE_STATES = {
+    "verified": "已生成并核对文件信息",
+    "not_checked": "尚未生成或未核对",
+}
+_SQLITE_STATES = {
+    "passed": "完整性检查通过",
+    "not_checked": "尚未检查",
+}
+_CREATE_SQLITE_STATES = {
+    "passed": "完整性检查通过（尚未做恢复演练）",
+    "not_checked": "尚未检查",
+}
+
+
+def operation_origin_label(action: str, database_origin: str) -> str:
+    if action == "create":
+        return "不适用（新增备份不改动当前数据库）"
+    if action == "delete":
+        return "不适用（删除备份不改动当前数据库）"
+    return ORIGIN_LABELS[database_origin]
+
+
+def operation_source_facts(
+    action: str, filename: Optional[str], source_verification: Dict[str, Any]
+) -> List[Dict[str, str]]:
+    if action == "create":
+        return [
+            {"label": "新增备份文件", "value": _CREATE_FILE_STATES[source_verification["target"]]},
+            {"label": "备份完整性检查", "value": _CREATE_SQLITE_STATES[source_verification["sqlite_integrity"]]},
+        ]
+    if action == "delete":
+        return [
+            {"label": "目标备份文件", "value": "已记录目标备份文件" if filename else "尚未记录目标文件"},
+            {"label": "检查范围", "value": "仅删除所选备份文件，不涉及保护副本和数据库完整性检查"},
+        ]
+    return [
+        {"label": "所选备份文件", "value": _FILE_STATES[source_verification["target"]]},
+        {"label": "保护副本文件", "value": _FILE_STATES[source_verification["protection"]]},
+        {"label": "数据库完整性检查", "value": _SQLITE_STATES[source_verification["sqlite_integrity"]]},
+    ]
+
+
 @dataclass(frozen=True)
 class MaintenanceReadiness:
     """What one complete pass over the admitted maintenance records says about new maintenance.
 
     ``database_scope`` is the journal's original database scope, the same one ``database_scope_of`` names;
-    ``unfinished`` is the first record without a final result.
+    ``unfinished`` is the first record without a final result; ``matched_job`` carries the record matching
+    an optional ``job_ref`` observed during the same pass.
     """
 
     database_scope: str
     unfinished: Optional[Dict[str, Any]]
+    matched_job: Optional[Dict[str, Any]] = None
 
     def assert_ready(self) -> None:
         """An unfinished record blocks new maintenance."""
         if self.unfinished is not None:
-            raise WorkbenchCommandRejected("maintenance_active", MAINTENANCE_UNFINISHED, 503)
+            raise MaintenanceAdmissionRejected("maintenance_active", MAINTENANCE_UNFINISHED)
 
 
 class SystemMaintenanceJournal:
@@ -214,24 +308,28 @@ class SystemMaintenanceJournal:
             return None, paths
         return [self._read(path) for path in paths], None
 
-    def readiness(self) -> MaintenanceReadiness:
+    def readiness(self, *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
         """Every record in one directory pass, keeping only the readiness; the list's capacity does not apply."""
-        return self.readiness_in_paths(self._json_paths())
+        return self.readiness_in_paths(self._json_paths(), job_ref=job_ref)
 
-    def readiness_in_paths(self, paths) -> MaintenanceReadiness:
+    def readiness_in_paths(self, paths, *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
         """Read every path of one directory enumeration, holding no record list."""
-        return self.readiness_of(map(self._read, paths))
+        return self.readiness_of(map(self._read, paths), job_ref=job_ref)
 
-    def readiness_of(self, records: Iterable[Dict[str, Any]]) -> MaintenanceReadiness:
+    def readiness_of(
+        self, records: Iterable[Dict[str, Any]], *, job_ref: Optional[str] = None
+    ) -> MaintenanceReadiness:
         """Consume every admitted record, also after the first unfinished one: a later unreadable record is damage
         (``maintenance_unconfirmed``), never readiness."""
-        first = unfinished = None
+        first = unfinished = matched = None
         for row in records:
             if first is None:
                 first = row
             if unfinished is None and row["state"] not in TERMINAL_STATES:
                 unfinished = row
-        return MaintenanceReadiness(self._saved_scope(first), unfinished)
+            if job_ref is not None and row["job_ref"] == job_ref:
+                matched = row
+        return MaintenanceReadiness(self._saved_scope(first), unfinished, matched)
 
     def database_scope_of(self, records: Sequence[Dict[str, Any]]) -> str:
         """The original database scope of ``records``, one complete name-ordered list already read."""
@@ -242,21 +340,35 @@ class SystemMaintenanceJournal:
         (no first record) derives it from the current path."""
         return self._path_scope if first is None else first["database_scope"]
 
+    def admit_readiness(self, *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
+        """Capture readiness (and optional matching job_ref) in one pass before guards; caller owns the window."""
+        try:
+            readiness = self.readiness(job_ref=job_ref)
+        except (OSError, RuntimeError) as exc:
+            raise MaintenanceAdmissionRejected("maintenance_unconfirmed", JOURNAL_UNREADABLE_ADMISSION) from exc
+        readiness.assert_ready()
+        return readiness
+
     def admission(self) -> str:
         """Capture readiness before guards; the caller owns the maintenance window."""
-        try:
-            readiness = self.readiness()
-        except (OSError, RuntimeError) as exc:
-            raise WorkbenchCommandRejected("maintenance_unconfirmed", JOURNAL_UNREADABLE_ADMISSION, 503) from exc
-        readiness.assert_ready()
-        return readiness.database_scope
+        return self.admit_readiness().database_scope
 
-    def begin(self, action, *, database_scope: str, now: datetime, publish_with=None):
+    def begin(
+        self,
+        action,
+        *,
+        database_scope: str,
+        now: datetime,
+        publish_with=None,
+        job_ref: Optional[str] = None,
+        note: str = "",
+    ):
         """Write the accepted external crash-protection record under the caller's maintenance window."""
+        resolved_ref = uuid.uuid4().hex if job_ref is None else job_ref
         row = {"version": 2, "database_scope": database_scope, "database_path": self._path_scope,
-               "job_ref": uuid.uuid4().hex, "action": action, "state": "accepted",
+               "job_ref": resolved_ref, "action": action, "state": "accepted",
                "code": "accepted", "message": "维护已接收，还没有完成。", "history": [],
-               "target": None, "protection": None, "audit_persisted": False,
+               "target": None, "protection": None, "audit_persisted": False, "note": note,
                "source_verification": {"basis": "file_signature_and_sqlite", "target": "not_checked",
                                        "protection": "not_checked", "sqlite_integrity": "not_checked"}}
         return self.record(row, "accepted", now=now, publish_with=publish_with)
@@ -321,18 +433,34 @@ class SystemMaintenanceJournal:
 
     @staticmethod
     def public(row):
-        return {"job_ref": row["job_ref"], "action": row["action"],
-                "state": row["state"], "terminal": row["state"] in TERMINAL_STATES, "code": row["code"],
-                "message": row["message"], "updated_at": row["updated_at"],
-                "protection_filename": row["protection"]["filename"] if row["protection"] else None,
-                "filename": row["target"]["filename"] if row["target"] else None,
-                "audit_persisted": row["audit_persisted"], "history": row["history"],
-                "result_source": "external_maintenance_journal",
-                "source_verification": row["source_verification"],
-                "database_origin": row.get("database_origin", "unconfirmed"),
-                "restart_required": row.get("restart_required", False),
-                "restart_scope": "restoring_process" if row["action"] == "restore" else None,
-                "references_require_reload": row["action"] == "restore"}
+        action = row["action"]
+        filename = row["target"]["filename"] if row["target"] else None
+        database_origin = row.get("database_origin", "unconfirmed")
+        source_verification = row["source_verification"]
+        history = [{**step, "label": STATE_LABELS[step["state"]]} for step in row["history"]]
+        return {
+            "job_ref": row["job_ref"],
+            "action": action,
+            "state": row["state"],
+            "state_label": STATE_LABELS[row["state"]],
+            "terminal": row["state"] in TERMINAL_STATES,
+            "code": row["code"],
+            "message": row["message"],
+            "updated_at": row["updated_at"],
+            "protection_filename": row["protection"]["filename"] if row["protection"] else None,
+            "filename": filename,
+            "note": row["note"],
+            "audit_persisted": row["audit_persisted"],
+            "history": history,
+            "result_source": "external_maintenance_journal",
+            "source_verification": source_verification,
+            "database_origin": database_origin,
+            "action_origin": operation_origin_label(action, database_origin),
+            "source_facts": operation_source_facts(action, filename, source_verification),
+            "restart_required": row.get("restart_required", False),
+            "restart_scope": "restoring_process" if action == "restore" else None,
+            "references_require_reload": action == "restore",
+        }
 
 
 def assert_system_maintenance_ready(database_path, journal_dir) -> None:

@@ -1,19 +1,19 @@
 """Request-local completed cohorts and remaining demand from archived facts."""
 
-from core.services.workbench.facts.common_completed_delivery import common_completed_delivery_from_maps
+from core.services.workbench.facts.common_completed_delivery import (
+    common_completed_delivery_from_summaries,
+    common_completed_delivery_with_comparability,
+    empty_common_completed_delivery,
+)
 from core.services.workbench.facts.completion_scope import attach_remaining_operations, completion_groups
 from core.services.workbench.facts.decision_preparation import preparation_work_items
-from core.services.workbench.facts.delivery_projection import delivery_pair_comparable
 from core.services.workbench.facts.preparation_projection import public_preparation_metrics
 
 
 class DecisionCompletion:
     def __init__(self, source):
         self.source, self._delivery, self._scopes, self._remaining = source, {}, {}, {}
-        self._work = {}
-        self._delivery_by_batch = {}
         self._common = {}
-        self._delivery_comparable = {}
 
     def delivery(self, key):
         key = self.source.computation_key(key)
@@ -21,27 +21,38 @@ class DecisionCompletion:
             self._delivery[key] = self.source.delivery(key)
         return self._delivery[key]
 
-    def delivery_by_batch(self, key):
-        key = self.source.computation_key(key)
-        if key not in self._delivery_by_batch:
-            self._delivery_by_batch[key] = {row["batch_ref"]: row for row in self.delivery(key)}
-        return self._delivery_by_batch[key]
-
     def scope(self, key, *, details=False):
+        """``key``'s saved completion summary, or with ``details`` the same summary whose remaining batches each list
+        their pending operations (``attach_remaining_operations``). The work rows are read only when a batch remains;
+        without one the details are the summary itself."""
         key = self.source.computation_key(key)
         cache_key = key, details
         if cache_key not in self._scopes:
-            self._scopes[cache_key] = (attach_remaining_operations(self.scope(key), self.work_items(key)) if details
-                                       else self.source.saved_projection(key, "completion"))
+            if not details:
+                self._scopes[cache_key] = self.source.saved_projection(key, "completion")
+            else:
+                summary = self.scope(key)
+                if summary["remaining_batches"]:
+                    remaining_batch_refs = {batch["batch_ref"] for batch in summary["remaining_batches"]}
+                    self._scopes[cache_key] = attach_remaining_operations(
+                        summary, self.work_items(key, batch_refs=remaining_batch_refs)
+                    )
+                else:
+                    self._scopes[cache_key] = summary
         return self._scopes[cache_key]
 
-    def work_items(self, key):
-        if key not in self._work:
-            source = self.source
-            available = source.arrangement_available(key)
-            self._work[key] = preparation_work_items(source.facts, source.preparation.rows(key), source.disposition,
-                available=available, labels=source.preparation.labels if available else None)
-        return self._work[key]
+    def work_items(self, key, *, batch_refs):
+        """``key``'s unarranged preparation rows joined to their labels and dispositions (``preparation_work_items``),
+        read for the one details scope that expands them."""
+        source = self.source
+        available = source.arrangement_available(key)
+        return preparation_work_items(
+            source.facts,
+            source.preparation.rows(key),
+            source.disposition,
+            available=available,
+            batch_refs=batch_refs,
+        )
 
     def groups(self, candidates):
         rows = [{"candidate_ref": row["candidate_ref"], "completion_scope": self.scope(row["candidate_ref"])} for row in candidates]
@@ -55,25 +66,38 @@ class DecisionCompletion:
     def common(self, key):
         key = self.source.computation_key(key)
         if key not in self._common:
-            self._common[key] = common_completed_delivery_from_maps(
-                self.delivery_by_batch("reference"), self.delivery_by_batch(key)
-            )
+            if self.source.baseline["state"] != "available":
+                self._common[key] = empty_common_completed_delivery()
+            else:
+                ref_complete = self.scope("reference")["complete_batch_refs"]
+                sel_complete = self.scope(key)["complete_batch_refs"]
+                common_refs = sorted(set(ref_complete) & set(sel_complete))
+                if not common_refs:
+                    self._common[key] = empty_common_completed_delivery()
+                elif len(common_refs) == len(self.source.batch_refs):
+                    before_summary = self.source.side_delivery_summary("reference")
+                    after_summary = self.source.side_delivery_summary(key)
+                    pair_agg = self.source.pair_impact_aggregate(key)
+                    self._common[key] = common_completed_delivery_from_summaries(
+                        common_refs,
+                        before_summary,
+                        after_summary,
+                        old_covered_refs=self.source.delivery_covered_batch_refs("reference"),
+                        new_covered_refs=self.source.delivery_covered_batch_refs(key),
+                        comparable=pair_agg["all_comparable"],
+                    )
+                else:
+                    old_map = self.source.side_delivery_rows("reference", common_refs)
+                    new_map = self.source.side_delivery_rows(key, common_refs)
+                    comparable_by_ref = self.source.pair_comparable_by_refs(key, common_refs)
+                    self._common[key] = common_completed_delivery_with_comparability(
+                        old_map, new_map, comparable_by_ref
+                    )
         return self._common[key]
 
     def delivery_comparable(self, key) -> bool:
-        if self.source.baseline["state"] != "available":
-            return True
-        key = self.source.computation_key(key)
-        if key not in self._delivery_comparable:
-            if key == self.source.computation_key("reference"):
-                self._delivery_comparable[key] = True
-            else:
-                old, new = self.delivery_by_batch("reference"), self.delivery_by_batch(key)
-                self._delivery_comparable[key] = all(
-                    ref in old and ref in new and delivery_pair_comparable(old[ref], new[ref])
-                    for ref in set(old) | set(new)
-                )
-        return self._delivery_comparable[key]
+        pair_agg = self.source.pair_impact_aggregate(self.source.computation_key(key))
+        return True if pair_agg is None else pair_agg["all_comparable"]
 
 
 def compact_completion(value, drill):
@@ -91,11 +115,3 @@ def compact_completion(value, drill):
                 "operation_count": unplanned + deferred,
                 "unplanned_operation_count": unplanned,
                 "deferred_operation_count": deferred}, "drill": drill}
-
-
-def compact_common(value):
-    refs, pair = value["common_completed_batch_refs"], value["common_delivery"]
-    state = "unavailable" if not refs else pair["after"]["state"] if pair["before"]["state"] == pair["after"]["state"] else "partial"
-    return {"scope": "common_completed_batches", "state": state, "batch_count": len(refs),
-            "before": pair["before"], "after": pair["after"],
-            "delay_delta_hours": pair["delay_delta_hours"], "overdue_delta_count": pair["overdue_delta_count"]}

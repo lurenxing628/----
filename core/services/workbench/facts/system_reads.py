@@ -37,7 +37,7 @@ def backup_records(directory):
         except OSError:
             issues.append({"code": "file_unreadable", "message": "有备份文件读不到（可能不是真正的备份文件），没有列进可以操作的备份。请让维护人员检查备份目录。"})
             continue
-        kind = next((suffix for suffix in ("before_restore", "manual", "auto") if "_" + suffix in name), "unknown")
+        kind = next((suffix for suffix in ("before_restore", "manual", "auto", "exit") if "_" + suffix in name), "unknown")
         rows.append({"key": canonical_json(["backup_file", name, signature]), "filename": name,
                      "time": datetime.fromtimestamp(signature["mtime_ns"] / 1e9).strftime("%Y-%m-%dT%H:%M:%S"),
                      "size_bytes": signature["size"], "type": kind, "status": "unverified",

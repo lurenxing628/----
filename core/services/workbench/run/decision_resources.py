@@ -2,10 +2,12 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 from core.models.workbench_plan_scope import request_window
 from core.models.workbench_run_candidate import reference, reject
+from core.services.workbench.facts.decision_metrics import METRIC_DEFINITIONS_BY_KEY, metric_delta
+from core.services.workbench.facts.decision_read_models import DELTA_FIELDS, compared_resources
 from core.services.workbench.facts.resource_calendar import resource_period_bounds
 from core.services.workbench.facts.resource_pressure import DEFAULT_PRESSURE_THRESHOLD
 from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION
@@ -14,12 +16,20 @@ from core.shared.pagination import page_dict
 from core.shared.strict_parse import finite_float
 
 from .decision_queries import parse_page
-from .decision_resource_engine import DELTA_FIELDS, KINDS, resource_deltas
+from .decision_resource_engine import KINDS
 from .decision_session import decision_read, decision_snapshot_scope
 from .decision_source import AdmittedDecisionQuery
 
 SORTS = ("after_utilization", "utilization_delta", "after_peak_utilization", "after_demand_hours", "after_available_hours", "label")
-PRESSURE_FILTERS = ("all", "high_pressure", "demand_overload", "zero_capacity", "conflicts", "unknown")
+PRESSURE_FILTERS = (
+    "all",
+    "high_pressure",
+    "demand_overload",
+    "off_shift_actual_work",
+    "zero_capacity_reservation",
+    "conflicts",
+    "unknown",
+)
 GRAINS = ("hour", "day", "shift", "week")
 _PERIOD_MESSAGE = "资源时段需要完整且有效的起点和终点。"
 
@@ -99,13 +109,27 @@ def admit_resource_filters(
     )
 
 
-def _resource_matches(row, filters):
-    field = {"high_pressure": "high_pressure", "demand_overload": "demand_overload", "zero_capacity": "zero_capacity_task", "conflicts": "conflict"}.get(filters["pressure_filter"])
+def _matched_filter_sides(row, filters, *, reference_window=None) -> Optional[List[str]]:
+    """返回资源命中当前压力快筛的比较侧（``["before"]`` / ``["after"]`` / 两者）；未命中返回 None，全量不筛返回空列表。"""
+    pressure_filter = filters["pressure_filter"]
+    if pressure_filter == "all":
+        return []
+    if pressure_filter == "zero_capacity_reservation":
+        sides: List[str] = []
+        if reference_window is not None and reference_window["zero_capacity_reservation"] is True:
+            sides.append("before")
+        if row["filter_summary"]["zero_capacity_reservation"] is True:
+            sides.append("after")
+        return sides or None
+    field = {
+        "high_pressure": "high_pressure",
+        "demand_overload": "demand_overload",
+        "off_shift_actual_work": "off_shift_actual_work",
+        "conflicts": "conflict",
+    }.get(pressure_filter)
     if field is not None:
-        return row["filter_summary"][field] is True
-    if filters["pressure_filter"] == "unknown":
-        return row["filter_summary"]["state"] in ("partial", "unavailable")
-    return True
+        return ["after"] if row["filter_summary"][field] is True else None
+    return ["after"] if row["filter_summary"]["state"] in ("partial", "unavailable") else None
 
 
 def _sort_value(row, sort):
@@ -230,52 +254,77 @@ def _identities(source, filters):
             "candidate": {"candidate_ref": source.selected_ref, "label": source.selected["label"]}, "filters": filters}
 
 
-def _filtered_resource(source, filters):
-    """The resource ``filters`` name, rejected unless it is in the comparison's resource catalog; None without one."""
+def admit_resource_target(
+    source,
+    admitted_filters: AdmittedResourceFilters,
+    *,
+    preload_full_official: bool,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[Any, ...]]]:
+    """Admit the requested resource (and single bucket bounds, when present) against the run archive once.
+
+    When ``preload_full_official`` is True and comparing against ``admission_official``, loads full ``official_json``
+    at most once via conditional SQL (zero full decode on 404). Preserves resource-404 precedence over bucket-422."""
+    filters = admitted_filters.filters
     ref = filters["resource_ref"]
-    return source.resources.resource(ref, filters["resource_kind"]) if ref is not None else None
-
-
-def _bucket_period(engine, resource, filters, bucket_window: LocalWindow, *, include_drill):
-    """The one resource period ``bucket_window`` selects, with its arrangements."""
-    grain = filters["grain"]
-    selected_bounds = engine.period_bounds(
-        resource, grain=grain, start=bucket_window.start, end=bucket_window.end
+    if ref is None:
+        if preload_full_official:
+            source.preload_official()
+        return None, None
+    kind = filters["resource_kind"]
+    if preload_full_official:
+        if not source.preload_official_for_resource(source.resource_view, "resources", ref, (kind,)):
+            reject("entity_not_found", "该资源不在当前共同归档资源集合，请重新选择。", 404)
+    resource = source.resources.resource(ref, kind)
+    bucket_window = admitted_filters.bucket_window
+    if bucket_window is None:
+        return resource, None
+    selected_bounds = source.resources.period_bounds(
+        resource, grain=filters["grain"], start=bucket_window.start, end=bucket_window.end
     )
     if len(selected_bounds) != 1 or (selected_bounds[0][0], selected_bounds[0][1]) != (
         bucket_window.start,
         bucket_window.end,
     ):
         reject("invalid_input", "请选择一个完整资源时段后查看安排。", 422)
-    return engine.periods(
-        resource,
-        threshold=filters["pressure_threshold"],
-        grain=grain,
-        period_bounds=selected_bounds,
-        details=True,
-        include_drill=include_drill,
-    )
+    return resource, selected_bounds
 
 
 def _pressure_rows(source, filters, resource, pressure_start, pressure_end):
-    """``resource``, the one ``filters`` name (``_filtered_resource``), else every resource of its kind: both sides'
+    """``resource``, the one ``filters`` name (``admit_resource_target``), else every resource of its kind: both sides'
     windows and the filter summary over the pressure window, kept when the pressure filter holds and in the requested
     order."""
     engine, kind, grain = source.resources, filters["resource_kind"], filters["grain"]
     threshold = filters["pressure_threshold"]
     measured = [row for row in engine.resources if row["kind"] == kind] if resource is None else [resource]
     rows = []
+    same_side = source.computation_key("reference") == source.computation_key(source.selected_ref)
     for item, row in zip(measured, engine.rows(measured, threshold)):
-        if grain == "hour":
-            calendar = engine.resource_calendar(item)
-            pressure_window = engine.index(source.selected_ref).window(item, calendar, threshold=threshold,
-                                                                        start=pressure_start, end=pressure_end)
-            daily_peak = pressure_window["daily_peak_utilization"]
+        window = (
+            engine.index(source.selected_ref).window(
+                item, engine.resource_calendar(item), threshold=threshold, start=pressure_start, end=pressure_end
+            )
+            if grain == "hour"
+            else row["after"]
+        )
+        if filters["pressure_filter"] == "zero_capacity_reservation":
+            if grain == "hour":
+                reference_window = (
+                    window
+                    if same_side
+                    else engine.index("reference").window(
+                        item, engine.resource_calendar(item), threshold=threshold, start=pressure_start, end=pressure_end
+                    )
+                )
+            else:
+                reference_window = row["before"]
         else:
-            daily_peak = row["after"]["daily_peak_utilization"]
-        row["filter_summary"] = engine.filter_summary(item, threshold=threshold, grain=grain, start=pressure_start, end=pressure_end,
-                                                      daily_peak=daily_peak)
-        if _resource_matches(row, filters):
+            reference_window = None
+        row["filter_summary"] = engine.filter_summary(
+            item, threshold=threshold, grain=grain, start=pressure_start, end=pressure_end, window=window
+        )
+        matched_sides = _matched_filter_sides(row, filters, reference_window=reference_window)
+        if matched_sides is not None:
+            row["filter_summary"]["matched_sides"] = matched_sides
             rows.append(row)
     return _ordered(rows, filters["sort"], filters["order"])
 
@@ -289,15 +338,15 @@ def resource_details(
     filters,
     view,
     *,
+    selected_resource: Optional[Dict[str, Any]],
+    selected_bounds=None,
     page: int = 1,
     size: int = 20,
-    bucket_window: Optional[LocalWindow] = None,
 ):
     """Measure one resolved resource view's page; filters and view come from ``resource_view``."""
     section, kind = filters["section"], filters["resource_kind"]
     engine = source.resources
     threshold = filters["pressure_threshold"]
-    selected_resource: Any = _filtered_resource(source, filters)
     offset = (page - 1) * size
     start, end = source.scope["range_start"], source.scope["range_end"]
     window_bounds = source.window_bounds
@@ -307,14 +356,21 @@ def resource_details(
               "coverage": {"before": engine.coverage("reference", details=True), "after": engine.coverage(source.selected_ref, details=True)},
               "metric_version": RESOURCE_METRIC_VERSION}
     if section == "resource-days":
-        resource = selected_resource
-        if bucket_window is not None:
+        resource = cast(Dict[str, Any], selected_resource)
+        if selected_bounds is not None:
             # 单桶详情的摘要就是这一桶自己的两侧数值，不另算全窗。
-            items = _bucket_period(engine, resource, filters, bucket_window, include_drill=True)
-            summary = {key: items[0][key] for key in ("before", "after", "deltas")}
+            items = engine.periods(
+                resource,
+                threshold=threshold,
+                grain=grain,
+                period_bounds=selected_bounds,
+                details=True,
+                include_drill=True,
+            )
+            summary = {key: items[0][key] for key in ("before", "after", "deltas", "metric_deltas")}
             total = 1
         else:
-            row = engine.pair(resource, threshold)
+            summary = engine.pair(resource, threshold)
             all_bounds = engine.period_bounds(resource, grain=grain)
             total = len(all_bounds)
             selected_bounds = all_bounds[offset:offset + size]
@@ -329,11 +385,11 @@ def resource_details(
                 if selected_bounds
                 else []
             )
-            summary = {key: row[key] for key in ("before", "after", "deltas")}
         return {**common, "resource": {key: resource[key] for key in ("ref", "label", "kind")},
                 "items": items, "summary": summary, "window_scope": _interval_scope(start, end, "full_resource_window"),
                 "display_scope": _interval_scope(items[0]["start"], items[-1]["end"], "selected_resource_periods") if items else None,
-                "page": page_dict(page, size, total, has_more=offset + size < total)}
+                "page": page_dict(page, size, total, has_more=offset + size < total),
+                "resource_business_codes": source.resource_business_codes((resource["ref"],))}
     focus_start, focus_end = view["focus"] or (start, end)
     shown_buckets = view["shown"]
     shown_start_dt, shown_end_dt = view["shown_bounds"]
@@ -352,49 +408,47 @@ def resource_details(
             resource = engine.resource(row["resource_ref"], kind)
             row["drill"] = {"selected": engine.resource_drill(source.selected_ref, resource, window_bounds=window_bounds),
                             "reference": engine.resource_drill("reference", resource, window_bounds=window_bounds)}
-    if source.is_default_window and threshold == DEFAULT_PRESSURE_THRESHOLD and grain == "day":
-        default_cells = engine.default_day_heatmap_cells(
-            [row["resource_ref"] for row in visible],
-            [bucket["key"] for bucket in shown_buckets],
+    shown_keys = {bucket["key"] for bucket in shown_buckets}
+    heatmap_rows = []
+    for row in visible:
+        resource = engine.resource(row["resource_ref"], kind)
+        shift_bounds = (
+            engine.period_bounds(resource, grain="shift", start=pressure_start_dt, end=pressure_end_dt)
+            if grain == "shift"
+            else None
         )
-        heatmap_rows = [
-            {
-                "resource_ref": row["resource_ref"],
-                "resource_kind": kind,
-                "label": row["label"],
-                "cells": default_cells[row["resource_ref"]],
-                "continuations": [],
-            }
-            for row in visible
-        ]
-    else:
-        shown_keys = {bucket["key"] for bucket in shown_buckets}
-        heatmap_rows = []
-        for row in visible:
-            resource = engine.resource(row["resource_ref"], kind)
-            shift_bounds = (
-                engine.period_bounds(resource, grain="shift", start=pressure_start_dt, end=pressure_end_dt)
-                if grain == "shift"
-                else None
-            )
-            heatmap_rows.append({
-                "resource_ref": row["resource_ref"], "resource_kind": kind, "label": row["label"],
-                "cells": engine.periods(
-                    resource,
-                    threshold=threshold,
-                    grain=grain,
-                    start=pressure_start_dt,
-                    end=pressure_end_dt,
-                    group_keys=shown_keys,
-                    period_bounds=shift_bounds,
-                ),
-                "continuations": _continuations(shift_bounds, shown_buckets) if shift_bounds is not None else [],
-            })
+        heatmap_rows.append({
+            "resource_ref": row["resource_ref"], "resource_kind": kind, "label": row["label"],
+            "cells": engine.periods(
+                resource,
+                threshold=threshold,
+                grain=grain,
+                start=pressure_start_dt,
+                end=pressure_end_dt,
+                group_keys=shown_keys,
+                period_bounds=shift_bounds,
+            ),
+            "continuations": _continuations(shift_bounds, shown_buckets) if shift_bounds is not None else [],
+        })
     previous, selected = engine.summary("reference", kind, threshold), engine.summary(source.selected_ref, kind, threshold)
-    summary_fields = DELTA_FIELDS + ("high_pressure_count", "zero_capacity_task_count", "conflict_resource_count", "unknown_day_resource_count", "balance_cv", "used_resource_count")
+    summary_fields = DELTA_FIELDS + (
+        "high_pressure_count",
+        "off_shift_actual_work_count",
+        "zero_capacity_reservation_count",
+        "conflict_resource_count",
+        "unknown_day_resource_count",
+        "used_resource_count",
+    )
+    # 比例与占用分布差异带状态比较（两侧不适用、缺值、可比较）；占用分布差异与决策总览同一份差值。
+    cv_key = kind + "_balance_cv"
+    cv_keys = frozenset((cv_key,))
+    cv_delta = metric_delta(METRIC_DEFINITIONS_BY_KEY[cv_key],
+                            engine.metrics(source.selected_ref, keys=cv_keys, threshold=threshold)[cv_key],
+                            engine.metrics("reference", keys=cv_keys, threshold=threshold)[cv_key])
+    filter_resources = [{key: row[key] for key in ("ref", "label", "kind")} for row in engine.resources if row["kind"] == kind]
     return {**common, "items": visible, "page": page_dict(page, size, len(rows), has_more=offset + size < len(rows)),
-            "filter_options": {"resources": [{key: row[key] for key in ("ref", "label", "kind")} for row in engine.resources if row["kind"] == kind]},
-            "summary": {"before": previous, "after": selected, "deltas": resource_deltas(previous, selected, summary_fields)},
+            "filter_options": {"resources": filter_resources},
+            "summary": compared_resources(previous, selected, summary_fields, extra_metric_deltas={"balance_cv": cv_delta}),
             "rankings": rankings,
             "pressure_scope": _pressure_scope(pressure_start, pressure_end, grain),
             "heatmap": {"grain": grain, "buckets": shown_buckets,
@@ -402,15 +456,17 @@ def resource_details(
                         "focus_scope": _interval_scope(focus_start, focus_end, "hour_focus" if grain == "hour" else "full_resource_window"),
                         "display_scope": _interval_scope(display_start, display_end, "displayed_periods"),
                         "page": view["page"],
-                        "items": heatmap_rows}}
+                        "items": heatmap_rows},
+            "resource_business_codes": source.resource_business_codes(row["ref"] for row in filter_resources)}
 
 
 def resource_export_document(
     source,
     filters: Dict[str, Any],
     *,
+    selected_resource: Optional[Dict[str, Any]] = None,
+    selected_bounds=None,
     display_window: Optional[LocalWindow] = None,
-    bucket_window: Optional[LocalWindow] = None,
 ):
     """Every resource (``resources``) or resource period (``resource-days``) in ``filters`` as the detail pages
     measure them, with what each exported row repeats, the resource the filter names (``resource``, None without one)
@@ -420,21 +476,21 @@ def resource_export_document(
     start, end = source.scope["range_start"], source.scope["range_end"]
     win_start, win_end = source.window_bounds
     # A daily read always names its resource (``admit_resource_filters``).
-    resource = _filtered_resource(source, filters)
+    resource = selected_resource
     common = {**_identities(source, filters), "metric_version": RESOURCE_METRIC_VERSION,
               "resource": None if resource is None else {key: resource[key] for key in ("ref", "label", "kind")}}
     if filters["section"] == "resource-days":
-        items = (
-            _bucket_period(engine, resource, filters, bucket_window, include_drill=False)
-            if bucket_window is not None
-            else engine.periods(
-                resource,
-                threshold=filters["pressure_threshold"],
-                grain=grain,
-                period_bounds=engine.period_bounds(resource, grain=grain),
-                details=True,
-                include_drill=False,
-            )
+        items = engine.periods(
+            resource,
+            threshold=filters["pressure_threshold"],
+            grain=grain,
+            period_bounds=(
+                selected_bounds
+                if selected_bounds is not None
+                else engine.period_bounds(resource, grain=grain)
+            ),
+            details=True,
+            include_drill=False,
         )
         bounds = (items[0]["start"], items[-1]["end"]) if items else (start, end)
         return {**common, "items": items, "filter_scope": {"start": bounds[0], "end": bounds[1]}}
@@ -473,15 +529,19 @@ def read_resource_details(
         filters, view = resource_view(
             admitted_filters.filters, resolved_focus, heatmap_page=heatmap_page, heatmap_size=heatmap_size
         )
+        selected_resource, selected_bounds = admit_resource_target(
+            source, admitted_filters, preload_full_official=True
+        )
         snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
         return (
             resource_details(
                 source,
                 filters,
                 view,
+                selected_resource=selected_resource,
+                selected_bounds=selected_bounds,
                 page=page,
                 size=size,
-                bucket_window=admitted_filters.bucket_window,
             ),
             snapshot,
         )

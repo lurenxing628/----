@@ -14,160 +14,149 @@ personnel coverage. Missing capacity stays null; known arrangement and overlap
 hours remain visible. DB/schema errors propagate. Caller owns the read snapshot.
 """
 
+from __future__ import annotations
+
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Sequence, Tuple
 
-from core.models.workbench_load_limits import MAX_WINDOW_REPORTS
 from core.services.capacity.plan_calendar_intervals import hours, union, wire
-from core.services.capacity.plan_calendar_io import ProjectionLimit
 from core.services.capacity.plan_calendar_issues import issue
 from core.services.capacity.plan_calendar_windows import available_intervals
 from core.services.capacity.resource_utilization_metrics import ResourceUtilizationMetrics
-from core.services.execution.projection import ordered_positive_segments
+from core.services.workbench.facts.arrangement_segments import (
+    ArrangementSegment,
+    HistorySegment,
+    arrangement_segments,
+    occupied_segment_dtos,
+)
+from core.services.workbench.facts.history_documents import FrozenSegment
 from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION
 from core.shared.local_datetime import row_interval
-from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 
 from .calendar_context import public_resource
 from .occupancy_constraints import TaskConstraints
 
 
+def _row_in_window(row: Mapping[str, Any], row_start: datetime, row_end: datetime, start: datetime, end: datetime) -> bool:
+    if row["is_point_event"]:
+        return start <= row_start < end
+    return row_start < end and row_end > start
+
+
 @dataclass(frozen=True)
-class ExecutionSeedSegments:
-    """同读快照内已完工执行种子（内部工序）按真实有效报工展开的占用分段及新增资源身份。
+class VersionOccupancy:
+    """一版正式计划的冻结历史实占段及所涉资源身份与冻结名称（任何版本只读自身冻结段，不回查活表报工）。
 
-    ``by_operation`` 每道工序的分段是 ``(开始, 结束, 设备业务键, 人员业务键)``，取法与排序是
-    ``execution.projection.ordered_positive_segments``（正时长报工段，按开始、结束、报工次序）。"""
+    占用口径：
+    - ``basis_kind == 'execution_seed'``：冻结段（实占）；
+    - 有冻结历史段的计划行（在制续占、暂停余段）：冻结段（实占）+ 行区间（计划）；
+    - 其余行：行区间（计划）。
+    """
 
-    by_operation: Dict[str, Tuple[Tuple[datetime, datetime, str, str], ...]]
+    frozen_by_op: Mapping[str, Tuple[FrozenSegment, ...]]
+    ref_to_key: Dict[Tuple[str, str], str]
     identities: Dict[str, Dict[str, Any]]
     labels: Dict[Tuple[str, str], str]
 
-    def task_segments(self, operation_ref: str) -> List[Dict[str, Any]]:
-        identities, labels = self.identities, self.labels
-        return [
-            {
-                "start": start.isoformat(),
-                "end": end.isoformat(),
-                "machine": {"ref": identities["machine"][machine_key].ref, "label": labels["machine", machine_key]},
-                "operator": {"ref": identities["operator"][operator_key].ref, "label": labels["operator", operator_key]},
-            }
-            for start, end, machine_key, operator_key in self.by_operation[operation_ref]
-        ]
+    def actual_segments(self, row: Mapping[str, Any]) -> Tuple[FrozenSegment, ...]:
+        if row["source"] != "internal":
+            return ()
+        return self.frozen_by_op.get(row["operation_ref"], ())
+
+    def resource_key(self, kind: str, ref: str) -> str:
+        return self.ref_to_key[kind, ref]
+
+    def row_segments(self, row: Mapping[str, Any]) -> Tuple[ArrangementSegment, ...]:
+        """Expand one official ``Schedule`` row through the shared ``arrangement_segments`` primitive."""
+        history = tuple(
+            HistorySegment(
+                start=seg.start,
+                end=seg.end,
+                machine={"ref": seg.machine_ref, "label": seg.machine_label},
+                operator={"ref": seg.operator_ref, "label": seg.operator_label},
+                report_ref=seg.report_ref,
+            )
+            for seg in self.actual_segments(row)
+        )
+        return arrangement_segments(
+            source=row["source"],
+            retention_reason=row["retention_reason"],
+            interval=row_interval(row),
+            machine=(
+                None
+                if row["machine_ref"] is None
+                else {"ref": row["machine_ref"], "label": row["machine_label"]}
+            ),
+            operator=(
+                None
+                if row["operator_ref"] is None
+                else {"ref": row["operator_ref"], "label": row["operator_label"]}
+            ),
+            history=history,
+        )
+
+    def task_segments(self, row: Mapping[str, Any]) -> List[Dict[str, Any]]:
+        if not self.actual_segments(row):
+            return []
+        return occupied_segment_dtos(self.row_segments(row))
 
 
-EMPTY_SEED_SEGMENTS = ExecutionSeedSegments({}, {"machine": {}, "operator": {}}, {})
+EMPTY_VERSION_OCCUPANCY = VersionOccupancy({}, {}, {"machine": {}, "operator": {}}, {})
 
 
-def load_execution_seed_segments(
-    conn,
+def build_version_occupancy(
+    frozen_by_op: Mapping[str, Tuple[FrozenSegment, ...]],
     rows: Sequence[Mapping[str, Any]],
-    *,
-    active_reports_by_op: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
-) -> ExecutionSeedSegments:
-    """当所选计划行含内部 ``execution_seed`` 工序时，从同事务有效非作废报工读取真实占用分段与资源身份。
-
-    报工超预算时抛 ``ProjectionLimit("execution_report_limit")``，种子报工缺失/残缺或实际设备人员缺失、失效无法证实时抛
-    ``ProjectionLimit("execution_seed_unavailable")``，绝不静默回退到首段物理包络；
-    合法零时长完工报工（``actual_end == actual_start``）记为空分段 ``()``（占 0 小时）。"""
-    seed_refs = list(dict.fromkeys(
-        row["operation_ref"]
-        for row in rows
-        if row["source"] == "internal" and row["basis_kind"] == "execution_seed"
-    ))
-    if not seed_refs:
-        return EMPTY_SEED_SEGMENTS
-    exec_repo = WorkbenchExecutionRepository(conn)
-    if active_reports_by_op is not None:
-        active_by_op = active_reports_by_op
-        if sum(len(active_by_op.get(op_ref, ())) for op_ref in seed_refs) > MAX_WINDOW_REPORTS:
-            raise ProjectionLimit("execution_report_limit")
-    else:
-        active_by_op, count = exec_repo.active_reports(seed_refs, MAX_WINDOW_REPORTS)
-        if count > MAX_WINDOW_REPORTS:
-            raise ProjectionLimit("execution_report_limit")
-    occupied_by_op = {}
-    resource_refs = set()
-    for op_ref in seed_refs:
-        op_reports = active_by_op.get(op_ref)
-        if not op_reports:
-            raise ProjectionLimit("execution_seed_unavailable")
-        reported = []
-        for report in op_reports:
-            raw_start, raw_end = report["actual_start"], report["actual_end"]
-            if raw_start is None or raw_end is None:
-                raise ProjectionLimit("execution_seed_unavailable")
-            seg_start, seg_end = datetime.fromisoformat(raw_start), datetime.fromisoformat(raw_end)
-            if seg_end < seg_start:
-                raise ProjectionLimit("execution_seed_unavailable")
-            reported.append((seg_start, seg_end, report))
-        occupied = ordered_positive_segments(reported)
-        for _, _, report in occupied:
-            machine_ref, operator_ref = report["actual_machine_ref"], report["actual_operator_ref"]
-            if machine_ref is None or operator_ref is None:
-                raise ProjectionLimit("execution_seed_unavailable")
-            resource_refs.add(machine_ref)
-            resource_refs.add(operator_ref)
-        occupied_by_op[op_ref] = occupied
-    resolved_resources = (
-        exec_repo.resource_identities_with_labels(resource_refs)
-        if resource_refs
-        else {}
+    resolve_identities: Callable[[Iterable[str]], Mapping[str, Any]],
+) -> VersionOccupancy:
+    """按给定版本冻结历史段与目标排程行构造唯一占用视图，批量解析所涉永久资源身份一次。"""
+    if not frozen_by_op:
+        return EMPTY_VERSION_OCCUPANCY
+    used_segments: List[FrozenSegment] = []
+    for row in rows:
+        if row["source"] != "internal":
+            continue
+        segs = frozen_by_op.get(row["operation_ref"])
+        if segs:
+            used_segments.extend(segs)
+    if not used_segments:
+        return EMPTY_VERSION_OCCUPANCY
+    refs = list(
+        dict.fromkeys(
+            ref
+            for seg in used_segments
+            for ref in (seg.machine_ref, seg.operator_ref)
+        )
     )
-    by_operation: Dict[str, Tuple[Tuple[datetime, datetime, str, str], ...]] = {}
-    extra_identities: Dict[str, Dict[str, Any]] = {"machine": {}, "operator": {}}
+    resolved = resolve_identities(refs)
+    ref_to_key: Dict[Tuple[str, str], str] = {}
+    identities: Dict[str, Dict[str, Any]] = {"machine": {}, "operator": {}}
     labels: Dict[Tuple[str, str], str] = {}
-    for op_ref in seed_refs:
-        segments: List[Tuple[datetime, datetime, str, str]] = []
-        for seg_start, seg_end, report in occupied_by_op[op_ref]:
-            resolved_keys: List[str] = []
-            for kind in ("machine", "operator"):
-                found = resolved_resources.get(report["actual_" + kind + "_ref"])
-                if found is None or not found[0].active or found[0].kind != kind:
-                    raise ProjectionLimit("execution_seed_unavailable")
-                ident, label = found
-                key = ident.entity_key
-                extra_identities[kind][key] = ident
-                labels[kind, key] = label
-                resolved_keys.append(key)
-            segments.append((seg_start, seg_end, resolved_keys[0], resolved_keys[1]))
-        by_operation[op_ref] = tuple(segments)
-    return ExecutionSeedSegments(by_operation, extra_identities, labels)
+    for seg in used_segments:
+        for kind, ref, label in (
+            ("machine", seg.machine_ref, seg.machine_label),
+            ("operator", seg.operator_ref, seg.operator_label),
+        ):
+            if (kind, ref) in ref_to_key:
+                continue
+            identity = resolved[ref]
+            # 活跃资源按当前业务键接入班表与占用；事后删除或同号删建失效的旧身份以永久编号隔离，避免冒领同名新资源班表。
+            key = identity.entity_key if identity.active else ref
+            ref_to_key[kind, ref] = key
+            identities[kind][key] = identity
+            labels[kind, key] = label
+    return VersionOccupancy(frozen_by_op, ref_to_key, identities, labels)
 
 
-@dataclass(frozen=True)
-class SeedSegmentsRead:
-    """One plan read's execution-seed segments, or the ``ProjectionLimit`` code they could not be read under.
-
-    Without segments (``segments`` None) the read's calendars and occupancy are unavailable under ``reason`` and every
-    task occupies its own arranged row (``occupied_segments`` ``[]``)."""
-
-    segments: Optional[ExecutionSeedSegments]
-    reason: Optional[str]
-
-
-def read_execution_seed_segments(
-    conn,
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    active_reports_by_op: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
-) -> SeedSegmentsRead:
-    """The rows' execution-seed segments for one plan read: the one place a read decides they are unavailable."""
-    try:
-        return SeedSegmentsRead(load_execution_seed_segments(conn, rows, active_reports_by_op=active_reports_by_op), None)
-    except ProjectionLimit as exc:
-        return SeedSegmentsRead(None, str(exc))
-
-
-def merge_seed_resources(resources, seed_segments: ExecutionSeedSegments):
-    if not seed_segments.identities["machine"] and not seed_segments.identities["operator"]:
+def merge_occupancy_resources(resources, occupancy: VersionOccupancy):
+    if not occupancy.identities["machine"] and not occupancy.identities["operator"]:
         return resources
     return {
         **resources,
         **{
-            kind: {**resources[kind], **seed_segments.identities[kind]}
+            kind: {**resources[kind], **occupancy.identities[kind]}
             for kind in ("machine", "operator")
         },
     }
@@ -177,63 +166,74 @@ def occupancy_resource_ids(
     rows: Sequence[Mapping[str, Any]],
     start: datetime,
     end: datetime,
-    seed_segments: ExecutionSeedSegments,
+    occupancy: VersionOccupancy,
 ) -> Dict[str, List[str]]:
-    """按实际占用（含多段完工实绩展开后的窗口内分段）收集所涉设备与人员业务键。"""
+    """按窗口内真实占用（冻结历史段 + 非执行种子行的计划段）收集所涉设备与人员查找键。"""
     machines, operators = set(), set()
-    by_operation = seed_segments.by_operation
     for row in rows:
         if row["source"] != "internal":
             continue
-        if row["basis_kind"] == "execution_seed":
-            for seg_start, seg_end, machine_id, operator_id in by_operation[row["operation_ref"]]:
-                if max(start, seg_start) < min(end, seg_end):
-                    machines.add(machine_id)
-                    operators.add(operator_id)
-        else:
-            if row["machine_id"] is not None:
-                machines.add(row["machine_id"])
-            if row["operator_id"] is not None:
-                operators.add(row["operator_id"])
+        for seg in occupancy.actual_segments(row):
+            if max(start, seg.start) < min(end, seg.end):
+                machines.add(occupancy.resource_key("machine", seg.machine_ref))
+                operators.add(occupancy.resource_key("operator", seg.operator_ref))
+        if row["basis_kind"] != "execution_seed":
+            row_start, row_end = row_interval(row)
+            if _row_in_window(row, row_start, row_end, start, end):
+                if row["machine_id"] is not None:
+                    machines.add(row["machine_id"])
+                if row["operator_id"] is not None:
+                    operators.add(row["operator_id"])
     return {"machine": sorted(machines), "operator": sorted(operators)}
 
 
-def _occupancy_groups(rows, start, end, constraints, seed_segments: ExecutionSeedSegments):
+def _record_task_order(
+    order_map: Dict[str, Tuple[datetime, int]],
+    task_ref: str,
+    order_key: Tuple[datetime, int],
+) -> None:
+    existing = order_map.get(task_ref)
+    if existing is None or order_key < existing:
+        order_map[task_ref] = order_key
+
+
+def _occupancy_groups(rows, start, end, constraints, occupancy: VersionOccupancy):
     planned_groups = defaultdict(lambda: defaultdict(list))
     actual_groups = defaultdict(lambda: defaultdict(list))
     task_ref_order: Dict[Tuple[str, str], Dict[str, Tuple[datetime, int]]] = defaultdict(dict)
-    op_task_refs: Dict[int, str] = {}
-    op_order: Dict[int, int] = {}
+    op_task_refs: Dict[str, str] = {}
+    op_order: Dict[str, int] = {}
     keys = set()
     for index, row in enumerate(rows):
         if row["source"] == "external":
             continue
         row_start, row_end = row_interval(row)
+        in_window = _row_in_window(row, row_start, row_end, start, end)
         low, high = max(start, row_start), min(end, row_end)
-        constraints.check(row, low, high, row_start=row_start, row_end=row_end)
-        op_id = row["op_id"]
+        if in_window:
+            constraints.check(row, low, high, row_start=row_start, row_end=row_end)
+        op_ref = row["operation_ref"]
         task_ref = row["task_ref"]
-        op_task_refs[op_id] = task_ref
-        op_order[op_id] = index
-        if row["basis_kind"] == "execution_seed":
-            for seg_start, seg_end, machine_id, operator_id in seed_segments.by_operation[row["operation_ref"]]:
-                seg_low, seg_high = max(start, seg_start), min(end, seg_end)
-                if seg_low >= seg_high:
-                    continue
-                order_key = (seg_low, index)
-                for kind, key in (("machine", machine_id), ("operator", operator_id)):
-                    resource_key = (kind, key)
-                    actual_groups[resource_key][op_id].append((seg_low, seg_high))
-                    task_ref_order[resource_key].setdefault(task_ref, order_key)
-                    keys.add(resource_key)
-        else:
+        op_task_refs[op_ref] = task_ref
+        op_order[op_ref] = index
+        for seg in occupancy.actual_segments(row):
+            seg_low, seg_high = max(start, seg.start), min(end, seg.end)
+            if seg_low >= seg_high:
+                continue
+            order_key = (seg_low, index)
+            for kind, ref in (("machine", seg.machine_ref), ("operator", seg.operator_ref)):
+                resource_key = (kind, occupancy.resource_key(kind, ref))
+                actual_groups[resource_key][op_ref].append((seg_low, seg_high))
+                _record_task_order(task_ref_order[resource_key], task_ref, order_key)
+                keys.add(resource_key)
+        if row["basis_kind"] != "execution_seed" and in_window:
             order_key = (low, index)
             for kind in ("machine", "operator"):
                 key = row[kind + "_id"]
                 if key is not None:
                     resource_key = (kind, key)
-                    planned_groups[resource_key][op_id].append((low, high))
-                    task_ref_order[resource_key][task_ref] = order_key
+                    planned_groups[resource_key][op_ref].append((low, high))
+                    _record_task_order(task_ref_order[resource_key], task_ref, order_key)
                     keys.add(resource_key)
     ordered_task_refs = {
         k: [ref for ref, _ in sorted(refs.items(), key=lambda item: item[1])]
@@ -256,8 +256,8 @@ def _resource_occupancy(
     *,
     include_segments: bool,
 ):
-    planned_by_op = {op_id: union(fragments) for op_id, fragments in planned_ops.items()}
-    actual_by_op = {op_id: union(fragments) for op_id, fragments in actual_ops.items()}
+    planned_by_op = {op_ref: union(fragments) for op_ref, fragments in planned_ops.items()}
+    actual_by_op = {op_ref: union(fragments) for op_ref, fragments in actual_ops.items()}
     planned_intervals = [interval for segs in planned_by_op.values() for interval in segs]
     actual_per_op = [interval for segs in actual_by_op.values() for interval in segs]
     all_intervals = planned_intervals + actual_per_op
@@ -269,12 +269,15 @@ def _resource_occupancy(
         else all_intervals
     )
     ordered_op_intervals = [
-        (op_task_refs[op_id], planned_by_op[op_id] if op_id in planned_by_op else actual_by_op[op_id])
-        for op_id in sorted(set(planned_ops) | set(actual_ops), key=op_order.__getitem__)
+        (
+            op_task_refs[op_ref],
+            union(planned_by_op.get(op_ref, []) + actual_by_op.get(op_ref, [])),
+        )
+        for op_ref in sorted(set(planned_ops) | set(actual_ops), key=op_order.__getitem__)
     ]
     operation_count = len(ordered_op_intervals)
     row = public_resource(kind, key, resources, None)
-    row["label"] = calendar["label"] if calendar is not None else label
+    row["label"] = label
     available = available_intervals(calendar) if calendar is not None else None
     metrics = _bounding_window_metrics(
         all_intervals,
@@ -398,31 +401,21 @@ def project_plan_occupancy(*, scope, calendar_facts, selected, include_segments:
     """calendar_facts is the private result of project_plan_calendar over the same selection."""
     rows, time_scope = selected.rows, selected.time_scope
     start, end = selected.window.start, selected.window.end
-    seed_segments = calendar_facts["execution_segments"]
-    if seed_segments is None:
-        return {
-            "state": "unavailable",
-            "plan_ref": scope.plan_ref,
-            "time_scope": time_scope,
-            "basis": "selected_plan_only",
-            "resources": [],
-            "issues": [issue(calendar_facts["reason"])],
-            "segments_complete": False,
-        }
+    occupancy: VersionOccupancy = calendar_facts["version_occupancy"]
     effective_resources = calendar_facts["merged_resources"]
     constraints = TaskConstraints(calendar_facts)
     planned_groups, actual_groups, task_refs, op_task_refs, op_order, keys = _occupancy_groups(
-        rows, start, end, constraints, seed_segments
+        rows, start, end, constraints, occupancy
     )
     calendars = calendar_facts["resources"]
     labels = {
         **{
-            (kind, row[kind + "_id"]): row[kind + "_name"]
+            (kind, row[kind + "_id"]): row[kind + "_label"]
             for row in rows
             for kind in ("machine", "operator")
             if row[kind + "_id"] is not None
         },
-        **seed_segments.labels,
+        **occupancy.labels,
     }
     public = []
     segments_complete = True

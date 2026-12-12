@@ -1,10 +1,8 @@
 """History values from the saved sources and the existing decision projections."""
 
-from typing import Optional, Union
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Union
 
 from core.services.capacity.plan_calendar_intervals import hours
-from core.services.workbench.facts.candidate_values import number
-from core.services.workbench.facts.completion_scope import project_completion_summary
 from core.services.workbench.facts.decision_metrics import (
     METRIC_DEFINITIONS_BY_KEY,
     READONLY_METRIC_DEFINITIONS,
@@ -13,17 +11,14 @@ from core.services.workbench.facts.decision_metrics import (
     metric_value,
 )
 from core.services.workbench.facts.decision_read_models import Memberships, build_changeover_metrics, decode_model
-from core.services.workbench.facts.delivery_projection import known_delivery_batch_refs
+from core.services.workbench.facts.delivery_projection import delivery_summary, known_delivery_batch_refs
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.preparation_projection import (
     PREPARATION_METRICS,
+    preparation_demand,
     preparation_summary,
 )
-from core.services.workbench.facts.preparation_projection import (
-    metric_summary as effort_metric,
-)
-from core.services.workbench.facts.resource_projection import resource_cohort
-from core.services.workbench.facts.trial_origin import CandidateTrialSource, invalid_trial_snapshot
+from core.services.workbench.facts.trial_origin import invalid_trial_snapshot
 from core.services.workbench.history_entries.metric_window import resolve_history_window
 from core.services.workbench.history_entries.packets import (
     HistoryPacket,
@@ -32,14 +27,11 @@ from core.services.workbench.history_entries.packets import (
     TrialPacket,
 )
 from core.services.workbench.run.decision_resource_engine import ResourceWindowInput, ResourceWindowMetrics
-from core.services.workbench.trial.arrangements import same_arrangement
-from core.services.workbench.trial.capacity import capacity_tasks as trial_resource_tasks
-from core.services.workbench.trial.constraints import build_archived_trial_intervals
-from core.services.workbench.trial.preparation import (
-    DraftLabels,
-    after_preparation_rows,
-    current_window_changeovers,
-)
+from core.services.workbench.trial.arrangements import trial_row_change
+from core.services.workbench.trial.capacity import resource_sides
+from core.services.workbench.trial.impacts import load_trial_impacts, trial_baseline_label
+from core.services.workbench.trial.occupancy import closed_out_actuals
+from core.services.workbench.trial.preparation import after_preparation_rows
 from core.shared.local_datetime import LocalWindow
 
 from .metric_gate import COVERAGE_FIELDS, metric_reason
@@ -47,6 +39,38 @@ from .metric_gate import COVERAGE_FIELDS, metric_reason
 _VALUE_FIELDS = ("value", "state", "known_subtotal", "known_count", "unknown_count", "total_count",
                  "scope", "metric_version", "member_unit", "reason")
 _RESOURCE_FIELDS = ("numerator_hours", "denominator_hours", "unknown_workload_count")
+_CHANGEOVER_KEYS = frozenset(("type_changeover_count", "changed_machine_count"))
+#: The trial metrics read from its persisted plan impacts (``load_trial_impacts``).
+_CURRENT_DELIVERY_KEYS = frozenset(("overdue_count", "total_tardiness_hours"))
+#: The trial's operation counts, all over the operations taking part in the trial (``_trial_counts``).
+_TRIAL_CHANGE_KEYS = frozenset(("changed_operation_count", "machine_change_count"))
+_TRIAL_COUNT_KEYS = frozenset((
+    "scheduled_operation_count", "expected_operation_count", "unplanned_operation_count", "deferred_operation_count",
+)) | _TRIAL_CHANGE_KEYS
+_RESOURCE_KEYS = frozenset(
+    definition["key"] for definition in METRIC_DEFINITIONS_BY_KEY.values()
+    if definition["source"] == "archived_resource_calendar"
+)
+#: Where a saved scenario keeps each of its operation counts: its rows (``WorkbenchTrialScenarioRows``) or its draft's
+#: admission members.
+_TRIAL_COUNT_PATHS = {
+    "scheduled_operation_count": "WorkbenchTrialScenarioRows.operation_ref",
+    "expected_operation_count": "head.admission", "unplanned_operation_count": "head.admission",
+    "deferred_operation_count": "head.admission",
+    "changed_operation_count": "WorkbenchTrialScenarioRows", "machine_change_count": "WorkbenchTrialScenarioRows",
+}
+
+
+class HistoryMetricEvidence(NamedTuple):
+    """One metric value with the saved field the branch that took it read (``path``, None when no saved field holds
+    the value): the detail, the trend and the entry files all show this one source."""
+
+    value: Mapping[str, Any]
+    path: Optional[str]
+
+
+def _evidence(values, path) -> Dict[str, HistoryMetricEvidence]:
+    return {key: HistoryMetricEvidence(item, path) for key, item in values.items()}
 
 
 def _public_reason(value):
@@ -68,55 +92,31 @@ def _metric(item, definition, packet, path):
     return value
 
 
-def _missing(definition, packet, reason, *, path=None):
+def _missing(definition, packet, reason):
     item = metric_value(None, unknown=1, scope=definition["scope"], metric_version=definition["metric_version"],
                         reason=reason or metric_reason("history_metric_not_recorded", "保存来源未记录此指标。"),
                         member_unit="record")
-    return _metric(item, definition, packet, path)
-
-
-def _numeric(raw) -> Optional[Union[int, float]]:
-    value = number(raw, "history_metric", [])
-    return value if type(value) is int or type(value) is float else None
+    return _metric(item, definition, packet, None)
 
 
 def _quantity(packet, refs, batches):
-    definition = {"unit": "件"}
-    if refs is None:
-        item = metric_value(None, unknown=1, scope="selected_batches", member_unit="batch",
-                            reason=metric_reason("batch_quantity_missing", "保存来源缺少所选批次的数量与真实成员。"))
-    else:
-        measured = {ref: _numeric(batches[ref]["quantity"]) for ref in refs}
-        known = {ref: value for ref, value in measured.items() if value is not None}
-        unknown = len(refs) - len(known)
-        subtotal = sum(known.values()) if known or not refs else None
-        item = metric_value(None if unknown else subtotal, total=len(refs), unknown=unknown, subtotal=subtotal,
-                            scope="selected_batches", covered_refs=known, member_unit="batch",
-                            reason=metric_reason("batch_quantity_missing", "部分所选批次未保存可确认的数量，显示已知小计。") if unknown else None)
-    return _metric(item, definition, packet, "Batches.quantity")
+    """The recorded batches' quantity: every saved batch row keeps its positive whole quantity, so the sum is exact."""
+    subtotal = sum(batches[ref]["quantity"] for ref in refs)
+    item = metric_value(subtotal, total=len(refs), scope="selected_batches", covered_refs=refs, member_unit="batch")
+    return _metric(item, {"unit": "件"}, packet, "Batches.quantity")
 
 
-def _scope(packet, batch_refs=None, operation_refs=None, *, batches=None, demand=None, reason=None):
-    available = batch_refs is not None and operation_refs is not None
-    return {"state": "complete" if available and reason is None else "partial" if available else "unavailable",
-            "batch_refs": sorted(batch_refs) if batch_refs is not None else None,
-            "operation_refs": sorted(operation_refs) if operation_refs is not None else None,
-            "batch_count": len(batch_refs) if batch_refs is not None else None,
-            "operation_count": len(operation_refs) if operation_refs is not None else None,
-            "demand_hours": demand, "batch_quantity": _quantity(packet, batch_refs, batches),
-            "reason": reason if reason else None if available else metric_reason(
-                "history_scope_not_recorded", "保存来源缺少可核对的批次与工序成员。")}
+def _scope(packet, batch_refs, operation_refs, *, batches, demand=None):
+    """The event's recorded members: every saved source keeps its batch and operation members, so the scope is
+    complete; only the demand can be unknown (a run event without saved arrangements has none)."""
+    return {"state": "complete", "batch_refs": sorted(batch_refs), "operation_refs": sorted(operation_refs),
+            "batch_count": len(batch_refs), "operation_count": len(operation_refs),
+            "demand_hours": demand, "batch_quantity": _quantity(packet, batch_refs, batches), "reason": None}
 
 
 def _saved_batches(facts):
     """The archive's batch rows by permanent ref: every batch ref an archive keeps has its row (``GenerationFacts.related``)."""
     return {ref: facts.related("Batches", key) for (kind, key), ref in facts.entity_refs.items() if kind == "batch"}
-
-
-def _demand(rows):
-    pending = [row for row in rows if row["source"] != "external"
-               and row["allocation_state"] in ("new_schedule", "unplanned", "deferred", "unknown")]
-    return effort_metric(pending, "required_standard_hours")["value"]
 
 
 def _admission_count_values(operation_refs, expected_refs, deferred_refs):
@@ -130,243 +130,287 @@ def _admission_count_values(operation_refs, expected_refs, deferred_refs):
     return result
 
 
-def _run(reader, packet: Union[RunPacket, LightRunPacket], window, bounds: Optional[LocalWindow], *, metric_keys):
+def _unscheduled_run(reader, packet: RunPacket, window, wanted):
+    """A run event without saved arrangements: its admission's expected and pending counts from its decision read
+    model's context; its resource set and occupancy are unknown."""
+    facts, settings = packet.facts, packet.capture["input"].settings
+    raw_model = reader.run_repo.decision_read_model(packet.ref, ("context", "memberships"))
+    model = decode_model(raw_model, ("context", "memberships"))
+    members = Memberships(model["memberships"])
+    context = model["context"]
+    operation_refs = members.refs(context["admission_operation_refs"], "operation")
+    window.update(state="unavailable", reason=metric_reason("history_result_missing", "此事件尚未保存任务安排，资源集合与占用未知。"))
+    values = {}
+    if {"expected_operation_count", "deferred_operation_count"} & wanted:
+        expected_refs = members.refs(context["expected_operation_refs"], "operation")
+        deferred_refs = members.refs(context["deferred_operation_refs"], "operation")
+        active_refs = set(expected_refs) | set(deferred_refs)
+        values = _evidence(_admission_count_values(active_refs, expected_refs, deferred_refs),
+                           "decision_read_model.context")
+    return values, _scope(packet, settings["batch_refs"], operation_refs, batches=_saved_batches(facts)), "unavailable"
+
+
+def _covers_admission(definition) -> bool:
+    """A full-admission metric covering the admission's active operations; delivery and runtime effort cover their
+    own members."""
+    return definition["scope"] == "full_admission" and definition["source"] not in (
+        "archived_delivery", "runtime_operation_effort")
+
+
+def _candidate_coverage(source, ref, definitions):
+    """Each requested candidate metric's covered members, each member set read once and only when a metric asks:
+    the admission's active operations, the candidate's scheduled operations, or its saved schedule's resources."""
+    scopes = {definition["scope"] for definition in definitions}
+    active = sorted(source.active_operation_refs) if any(_covers_admission(item) for item in definitions) else None
+    scheduled = sorted(source.scheduled_refs(ref)) if "full_candidate" in scopes else None
+    cohort = source.full_candidate_resources(ref) if "saved_schedule_resources" in scopes else ()
+    resources = {kind: [item["ref"] for item in cohort if item["kind"] == kind] for kind in ("machine", "operator")}
+    coverage = {}
+    for definition in definitions:
+        key = definition["key"]
+        if _covers_admission(definition):
+            coverage[key] = {"covered_operation_refs": active}
+        elif definition["scope"] == "full_candidate":
+            coverage[key] = {"covered_operation_refs": scheduled}
+        elif definition["scope"] == "saved_schedule_resources":
+            coverage[key] = {"covered_resource_refs": resources["machine" if key.startswith("machine_") else "operator"]}
+        else:
+            coverage[key] = {}
+    return coverage
+
+
+def _candidate_window(source, ref, data, window):
+    """The candidate's resource window: its cohort, partial while a kind's archived evidence is."""
+    window["cohort"] = {kind + "_refs": data["resource_cohort"][kind + "_refs"] for kind in ("machine", "operator")}
+    if any(source.resources.summary(ref, kind)["state"] in ("partial", "unavailable") for kind in ("machine", "operator")):
+        window.update(state="partial", reason=metric_reason("resource_evidence_incomplete", "部分归档班表或安排资料缺项。"))
+
+
+def _run(reader, packet: Union[RunPacket, LightRunPacket], window, bounds: LocalWindow, *, metric_keys):
     wanted = set(metric_keys)
     # Only a full run packet names no candidate; a lightweight one names the candidate it was built for.
     if isinstance(packet, RunPacket) and packet.candidate is None:
-        facts, settings = packet.facts, packet.capture["input"].settings
-        raw_model = reader.run_repo.decision_read_model(packet.ref, ("context", "memberships"))
-        model = decode_model(raw_model, ("context", "memberships"))
-        members = Memberships(model["memberships"])
-        context = model["context"]
-        operation_refs = members.refs(context["admission_operation_refs"], "operation")
-        batches = _saved_batches(facts)
-        window.update(state="unavailable", reason=metric_reason("history_result_missing", "此事件尚未保存任务安排，资源集合与占用未知。"))
-        if {"expected_operation_count", "deferred_operation_count"} & wanted:
-            expected_refs = members.refs(context["expected_operation_refs"], "operation")
-            deferred_refs = members.refs(context["deferred_operation_refs"], "operation")
-            active_refs = set(expected_refs) | set(deferred_refs)
-            values = _admission_count_values(active_refs, expected_refs, deferred_refs)
-        else:
-            values = {}
-        return values, _scope(packet, settings["batch_refs"], operation_refs, batches=batches), "unavailable"
+        return _unscheduled_run(reader, packet, window, wanted)
     ref = packet.candidate_ref
     source = reader.run_source(packet.ref, ref, window=bounds)
     data = reader.decision(packet.ref, bounds, candidate_ref=ref, metric_keys=metric_keys)
     # The decision read projects exactly the requested saved candidate (decision_history_candidate).
     [selected] = data["candidates"]
     values = {key: item for key, item in selected["metrics"].items() if key in wanted}
-    definitions = [
-        definition for definition in READONLY_METRIC_DEFINITIONS
-        if definition["key"] in wanted and definition["key"] in values
-    ]
-    scheduled_refs = (
-        sorted(source.scheduled_refs(ref))
-        if any(definition["scope"] == "full_candidate" for definition in definitions)
-        else None
-    )
-    if any(definition["scope"] == "saved_schedule_resources" for definition in definitions):
-        cohort = source.full_candidate_resources(ref)
-        covered_resources = {
-            kind: [item["ref"] for item in cohort if item["kind"] == kind]
-            for kind in ("machine", "operator")
-        }
-    else:
-        covered_resources = {}
-    active_operation_refs = sorted(source.active_operation_refs)
+    definitions = [definition for definition in READONLY_METRIC_DEFINITIONS if definition["key"] in values]
+    coverage = _candidate_coverage(source, ref, definitions)
+    evidence = {}
     for definition in definitions:
         key = definition["key"]
         # The rewrite point: ``values`` shares the request's decision read (architecture-invariants「可变容器所有权」).
-        item = dict(values[key])
-        if definition["scope"] == "full_admission" and definition["source"] not in (
-                "archived_delivery", "runtime_operation_effort"):
-            item["covered_operation_refs"] = active_operation_refs
-        elif definition["scope"] == "full_candidate":
-            item["covered_operation_refs"] = scheduled_refs
-        elif definition["scope"] == "saved_schedule_resources":
-            kind = "machine" if key.startswith("machine_") else "operator"
-            item["covered_resource_refs"] = covered_resources[kind]
-        if definition["scope"] == "fixed_resource_window" and key.endswith(("utilization_ratio", "balance_cv")):
-            kind = key.split("_", 1)[0]
-            summary = source.resources.summary(ref, kind)
+        item = dict(values[key], **coverage[key])
+        if definition["scope"] == "fixed_resource_window" and key.endswith("balance_cv"):
+            summary = source.resources.summary(ref, key.split("_", 1)[0])
             item.update(numerator_hours=summary["numerator_hours"], denominator_hours=summary["denominator_hours"])
         if key in ("changed_operation_count", "machine_change_count"):
             item["comparison_baseline"] = "candidate:" + source.reference_ref
-        values[key] = item
-    window["cohort"] = {kind + "_refs": data["resource_cohort"][kind + "_refs"] for kind in ("machine", "operator")}
-    if any(source.resources.summary(ref, kind)["state"] in ("partial", "unavailable") for kind in ("machine", "operator")):
-        window.update(state="partial", reason=metric_reason("resource_evidence_incomplete", "部分归档班表或安排资料缺项。"))
+        evidence[key] = HistoryMetricEvidence(item, _candidate_path(source, definition))
+    _candidate_window(source, ref, data, window)
     batches = _saved_batches(packet.facts) if isinstance(packet, RunPacket) else packet.admitted_batches
     scope = _scope(packet, source.batch_refs, source.admitted_operation_refs, batches=batches,
                    demand=source.preparation.demand_hours(ref))
-    return values, scope, "available"
+    return evidence, scope, "available"
 
 
-def _trial_preparation(saved, head, *, contexts):
-    return after_preparation_rows(head["admission"],
-        saved_operation_efforts(saved["operation_effort"], on_corrupt=invalid_trial_snapshot),
-        current_evidence={"kind": "scenario", "scenario_ref": saved["scenario_ref"]}, contexts=contexts)
+def _candidate_path(source, definition):
+    """Where a saved candidate's metric (``decision_history_candidate``) reads its value.
+
+    For ``candidate_comparison`` metrics, the public path ``"WorkbenchRunSideOperations"`` identifies the
+    underlying per-operation arrangement archive fact table from which candidate stability metrics are
+    generated (history reads the aggregate counts archived from it in ``WorkbenchPlanImpacts``)."""
+    key, origin = definition["key"], definition["source"]
+    if origin == "saved_algorithm":
+        # 计算用时属于本轮共同优化，单张候选没有自己的值（not_applicable）。
+        return None if key == "elapsed_seconds" else "candidate.artifact.metrics." + key
+    if origin in ("admission", "candidate_tasks", "archived_delivery"):
+        return "summary_json.metrics." + key
+    if origin == "archived_changeover_events":
+        # 每个窗口都切同一份保存的换型序列（含这次运行候选没有排程行的有效历史实绩）。
+        return "occupancy_json.changeovers"
+    if origin == "archived_resource_calendar":
+        return "summary_json.default_resource_cohorts" if source.is_default_window else "decision_read_model.calendar"
+    return {"candidate_comparison": "WorkbenchRunSideOperations",
+            "runtime_operation_effort": "receipt.operation_effort.by_candidate"}[origin]
 
 
-def _trial_resources(packet: TrialPacket, projected, window, bounds: LocalWindow, calendar, *, trial_intervals):
-    original, original_intervals, original_actual_refs = trial_resource_tasks(
-        projected, "original", intervals_by_row=trial_intervals["original_by_row"],
-        occupancy_by_row=trial_intervals["original_occupancy_by_row"],
-        actual_rows=trial_intervals["original_actual_rows"])
-    tasks, current_intervals, current_actual_refs = trial_resource_tasks(
-        projected, "current", intervals_by_row=trial_intervals["current_by_row"],
-        occupancy_by_row=trial_intervals["current_occupancy_by_row"],
-        actual_rows=trial_intervals["current_actual_rows"])
-    intervals = {"reference": original_intervals, packet.ref: current_intervals}
-    actual_refs = {"reference": original_actual_refs, packet.ref: current_actual_refs}
-    cohort = resource_cohort([original, tasks], task_intervals=[intervals["reference"], intervals[packet.ref]])
+def _trial_preparation(saved, *, current_execution, contexts, effective_refs):
+    return after_preparation_rows(
+        saved_operation_efforts(
+            saved["operation_effort"],
+            identities={ref: context["operation"]["id"] for ref, context in contexts.items()},
+            on_corrupt=invalid_trial_snapshot,
+        ),
+        current_execution=current_execution,
+        current_evidence={"kind": "scenario", "scenario_ref": saved["scenario_ref"]},
+        contexts=contexts,
+        effective_refs=effective_refs,
+    )
+
+
+def _trial_resources(packet: TrialPacket, active_rows, window, bounds: LocalWindow, calendar, *,
+                    trial_intervals, closed_out, wanted):
+    """The trial's resource metrics (``trial.capacity.resource_sides``, the scenario read's same split): the resource
+    cohort is what the reference side over every row or the trial's side occupies; the metrics are the trial's side,
+    over ``active_rows``, the rows still effective when the scenario was saved, and the completed actuals of the
+    closed-out members without a trial row (``closed_out``). The window's resource cohort and both kinds' summaries
+    settle the public reading context (``window``) whichever metrics are asked for; the metrics themselves are built
+    only when ``wanted`` asks for one."""
+    occupancy = resource_sides(trial_intervals, active_rows=active_rows, closed_out=closed_out)
+    cohort = occupancy.cohort
+    # 历史只读试调这一侧（``packet.ref``）的资源指标，窗口里没有别的一侧要建索引。
     engine = ResourceWindowMetrics(ResourceWindowInput(
         bounds.start, bounds.end, calendar,
         [{**item, "saved_id": calendar.bindings.get((item["kind"], item["ref"]))} for item in cohort],
         reference_available=True,
-        side_tasks=lambda key: original if key == "reference" else tasks,
-        task_intervals=intervals.__getitem__,
-        actual_occupancy_refs=actual_refs.__getitem__,
+        side_tasks=lambda _key: occupancy.tasks,
+        task_intervals=lambda _key: occupancy.intervals,
+        actual_occupancy_refs=lambda _key: occupancy.actual_refs,
         computation_key=lambda key: key))
-    values = engine.metrics(packet.ref)
     summaries = {kind: engine.summary(packet.ref, kind) for kind in ("machine", "operator")}
-    for kind, summary in summaries.items():
-        for field in ("utilization_ratio", "balance_cv"):
-            values[kind + "_" + field].update(numerator_hours=summary["numerator_hours"], denominator_hours=summary["denominator_hours"])
-    window["cohort"] = {kind + "_refs": sorted(row["ref"] for row in cohort if row["kind"] == kind) for kind in ("machine", "operator")}
+    # 名单已按 ``(kind, ref)`` 排好，按种类筛出的编号保持这个顺序。
+    window["cohort"] = {kind + "_refs": [row["ref"] for row in cohort if row["kind"] == kind] for kind in ("machine", "operator")}
     if any(summary["state"] in ("partial", "unavailable") for summary in summaries.values()):
         window.update(state="partial", reason=metric_reason("resource_evidence_incomplete", "部分归档班表或安排资料缺项。"))
+    requested = _RESOURCE_KEYS & wanted
+    if not requested:
+        return {}
+    values = engine.metrics(packet.ref, keys=requested)
+    # 占用率的分子分母公共生成器已按同一份摘要写好（``build_resource_metrics_from_summaries``），只给本次请求的均衡度补上。
+    for kind, summary in summaries.items():
+        cv_key = kind + "_balance_cv"
+        if cv_key in values:
+            values[cv_key].update(numerator_hours=summary["numerator_hours"], denominator_hours=summary["denominator_hours"])
     return values
 
 
-def _trial_changeovers(projected, condition, bounds: LocalWindow, trial_intervals, *, trial_ops, wanted):
-    """The trial's changeover metrics in the resource window, from the saved current arrangements, as a decision
-    side's (``build_changeover_metrics``)."""
-    after = current_window_changeovers(
-        projected,
-        DraftLabels(condition.origin),
-        start=bounds.start,
-        end=bounds.end,
-        next_operation_refs=trial_ops,
-        trial_intervals=trial_intervals,
-    )
-    return {key: item for key, item in build_changeover_metrics(after).items() if key in wanted}
+def _trial_changeovers(packet: TrialPacket, bounds: LocalWindow, *, reader, wanted):
+    """The trial's changeover metrics in the resource window, from its current side's one actual scan
+    (``HistoryReader.changeover_scan``), as a decision side's (``build_changeover_metrics``), with where they read:
+    the draft admission's execution once the scan consulted valid historical work the current rows hold no row of
+    (completed, WIP, or paused truncated positive segments), whatever else it read; else the scenario rows' saved
+    execution once it consulted a row's report segment; otherwise the scenario rows' current arrangements."""
+    scan = reader.changeover_scan(packet, bounds)
+    values = {key: item for key, item in build_changeover_metrics(scan.summary()).items() if key in wanted}
+    if scan.consulted_background:
+        return _evidence(values, "head.admission.execution")
+    if scan.consulted_row_actuals:
+        return _evidence(values, "WorkbenchTrialScenarioRows.payload_json.execution")
+    return _evidence(values, "WorkbenchTrialScenarioRows.current_json")
 
 
-def _trial(packet: TrialPacket, window, bounds: Optional[LocalWindow], *, reader, metric_keys):
+def _trial(packet: TrialPacket, window, bounds: LocalWindow, *, reader, metric_keys):
     # Drafts and saved scenarios are permanent, so a trial source always carries both.
     wanted = set(metric_keys)
     saved, head, projected = packet.saved, packet.head, packet.rows
-    comparison = saved["comparison"]
     condition = reader.condition_source(packet)
-    after_batches = [row["after"] for row in comparison["batches"]]
-    values = (
-        delivery_metric_values(
-            comparison["delivery_summary"],
+    origin = condition.origin
+    # 保存时仍有效的行与成员（与方案读取 trial.service.scenario 同一份恢复）：交付、准备工时、资源与换型的当前侧只算
+    # 它们，整批结案的按实绩照常算；退出试调的批次在持久账单中 details.after 为 None，不计入当前侧交付。
+    side = reader.trial_side(packet)
+    values = {}
+    if _CURRENT_DELIVERY_KEYS & wanted:
+        after_batches = [
+            row["details"]["after"]
+            for row in load_trial_impacts(reader.conn, head["admission"], scenario_ref=saved["scenario_ref"])
+            if row["details"]["after"] is not None
+        ]
+        values.update(_evidence(delivery_metric_values(
+            delivery_summary(after_batches),
             covered_refs=known_delivery_batch_refs(after_batches),
             closed_out_refs=closed_out_delivery_batch_refs(after_batches),
-        )
-        if {"overdue_count", "total_tardiness_hours"} & wanted
-        else {}
+        ), "plan_impacts"))
+    efforts = _trial_preparation(
+        saved, current_execution=side.execution, contexts=condition.trial_contexts, effective_refs=side.effective_refs
     )
-    efforts = _trial_preparation(saved, head, contexts=condition.trial_contexts)
     if any(key in wanted for key, *_ in PREPARATION_METRICS):
-        values.update(preparation_summary(efforts)["metrics"])
-    scheduled = {row["operation_ref"] for row in projected}
-    trial_ops = scheduled | set(condition.origin.unarranged)
-    batches = set(condition.batches)
-    closed_out_refs = {condition.origin.refs_by_op_id[op_id] for op_id in condition.origin.closed_out_op_ids}
-    active_trial_ops = trial_ops - closed_out_refs
-    # 6 项工序计数指标与候选排产（_run / decision_metrics）同口径：均以活跃试调工序（排除整批结案退出）为分母和覆盖集合。
-    active_covered = sorted(active_trial_ops)
-    counts = {"scheduled_operation_count": len(scheduled - closed_out_refs)}
-    if {"expected_operation_count", "unplanned_operation_count", "deferred_operation_count"} & wanted:
-        effort_by_ref = {row["operation_ref"]: row for row in efforts}
-        missing = [
-            {
-                **effort_by_ref[ref],
-                "operation_ref": ref,
-                "sequence": member["operation"]["seq"],
-                "batch_ref": member["batch_ref"],
-                "arranged": False,
-                "source": member["operation"]["source"],
-                "allocation_state": "completed" if ref in closed_out_refs else ("deferred" if member["deferred"] else "unplanned"),
-            }
-            for ref, member in sorted(condition.origin.unarranged.items())
-        ]
-        completion = project_completion_summary(after_batches, missing)
-        deferred = set(completion["deferred_operation_refs"])
-        expected = active_trial_ops - deferred
-        counts.update(
-            expected_operation_count=len(expected),
-            unplanned_operation_count=len(completion["unplanned_operation_refs"]),
-            deferred_operation_count=len(deferred),
-        )
-    trial_baseline = (
-        "candidate:" + condition.origin.source.document["candidate_ref"]
-        if isinstance(condition.origin.source, CandidateTrialSource)
-        else "plan:" + condition.origin.source.document["identity"]["plan_ref"]
-    )
-    if {"changed_operation_count", "machine_change_count"} & wanted:
-        active_rows = [row for row in projected if row["operation_ref"] in active_trial_ops]
-        counts.update(
-            changed_operation_count=sum(not same_arrangement(row["current"], row["original"]["arrangement"]) for row in active_rows),
-            machine_change_count=sum(row["current"]["machine_ref"] != row["original"]["arrangement"]["machine_ref"] for row in active_rows),
-        )
-    for key, value in counts.items():
-        if key not in wanted:
-            continue
-        item = metric_value(value, total=len(active_trial_ops), state="complete", scope="full_admission", member_unit="operation")
-        item["covered_operation_refs"] = active_covered
-        if key in ("changed_operation_count", "machine_change_count"):
-            item["comparison_baseline"] = trial_baseline
-        values[key] = item
-    need_makespan = "makespan_hours" in wanted
-    # 换型与资源都只在有资源窗口时算：没有窗口也不要跨度时不读归档区间。
-    if bounds is None:
-        window.update(state="unavailable", reason=metric_reason("history_resource_archive_missing", "资源窗口缺项，归档容量未知。"))
-    if need_makespan or bounds is not None:
-        trial_intervals = build_archived_trial_intervals(
-            projected,
-            execution={row["operation_ref"]: task["execution"] for task, row in zip(saved["tasks"], projected)},
-        )
-        if need_makespan:
-            makespan = hours([trial_intervals["current_bounds"]])
-            values["makespan_hours"] = metric_value(makespan, total=len(projected), scope="full_candidate", member_unit="record")
-            values["makespan_hours"]["covered_operation_refs"] = sorted({row["operation_ref"] for row in projected})
-        if bounds is not None:
-            if {"type_changeover_count", "changed_machine_count"} & wanted:
-                values.update(_trial_changeovers(projected, condition, bounds, trial_intervals, trial_ops=trial_ops,
-                                                 wanted=wanted))
-            resource_values = _trial_resources(packet, projected, window, bounds, condition.calendar, trial_intervals=trial_intervals)
-            values.update({key: item for key, item in resource_values.items() if key in wanted})
-    scope = _scope(packet, batches, trial_ops, batches=condition.batches, demand=_demand(efforts))
+        prep = preparation_summary(efforts)
+        values.update(_evidence(prep["metrics"], "saved.operation_effort"))
+        demand = prep["demand"]["value"]
+    else:
+        demand = preparation_demand(efforts)["value"]
+    if _TRIAL_COUNT_KEYS & wanted:
+        values.update((key, HistoryMetricEvidence(item, _TRIAL_COUNT_PATHS[key]))
+                      for key, item in _trial_counts(projected, origin, side.effective_refs, wanted=wanted).items())
+    if "makespan_hours" in wanted:
+        values["makespan_hours"] = HistoryMetricEvidence(
+            _trial_makespan(side.active_rows, origin, side.intervals.rows), "WorkbenchTrialScenarioRows.current_json")
+    if _CHANGEOVER_KEYS & wanted:
+        values.update(_trial_changeovers(packet, bounds, reader=reader, wanted=wanted))
+    values.update(_evidence(_trial_resources(packet, side.active_rows, window, bounds, condition.calendar,
+                                             trial_intervals=side.intervals, closed_out=closed_out_actuals(origin),
+                                             wanted=wanted), "head.admission.facts"))
+    # 范围是这次试调的工作：建稿时没退出的成员（参与的与整批结案的）与它们的批次，批次量读来源的原工作。
+    scope = _scope(packet, origin.work_batch_refs, origin.work_refs, batches=condition.batches, demand=demand)
     return values, scope, "available"
 
 
-def _path(packet: HistoryPacket, definition):
-    key, origin = definition["key"], definition["source"]
-    if packet.kind == "trial":
-        if key == "scheduled_operation_count" or origin == "archived_changeover_events":
-            return "saved.tasks"
-        if key in ("expected_operation_count", "deferred_operation_count", "unplanned_operation_count"):
-            return "head.admission"
-        if key in ("makespan_hours", "changed_operation_count", "machine_change_count"):
-            return "draft_rows.current"
-        if origin == "archived_resource_calendar":
-            return "head.admission.facts"
-        if origin == "runtime_operation_effort":
-            return "saved.operation_effort"
-        return "saved.comparison"
-    if isinstance(packet, RunPacket) and packet.candidate is None and key in (
-        "expected_operation_count",
-        "deferred_operation_count",
-    ):
-        return "decision_read_model.context"
-    if origin == "saved_algorithm":
-        return "candidate.artifact." + ("elapsed_seconds" if key == "elapsed_seconds" else "metrics." + key)
-    return {"runtime_operation_effort": "receipt.operation_effort", "admission": "capture.input",
-            "archived_resource_calendar": "capture.facts", "archived_delivery": "capture.facts"}.get(origin, "raw_tasks")
+def _trial_counts(projected, origin, effective_refs, *, wanted):
+    """The trial's 6 operation counts asked for (``_TRIAL_COUNT_KEYS``), as a candidate's (``_run`` /
+    ``decision_metrics``): each over the operations taking part in the trial, its denominator and covered set; the
+    members closed out whole, withdrawn or deleted when the draft was created (outside ``TrialOrigin.participating_refs``)
+    never count. The completion counts split the unarranged effective members that did not close out (every effective
+    unarranged member belongs to a worked batch of the trial's current delivery): the ones waiting for material are
+    deferred, the rest unplanned; the change counts only the rows still effective when the scenario was saved, as the
+    scenario read (``trial.projection``) does."""
+    participating = origin.participating_refs
+    counts, baselines = {}, {}
+    if "scheduled_operation_count" in wanted:
+        counts["scheduled_operation_count"] = len({row["operation_ref"] for row in projected} & participating)
+    if {"expected_operation_count", "unplanned_operation_count", "deferred_operation_count"} & wanted:
+        pending = {
+            ref: member for ref, member in origin.unarranged.items()
+            if ref in effective_refs and not member["closed_out"]
+        }
+        deferred = {ref for ref, member in pending.items() if member["source_deferred"]}
+        counts.update(
+            expected_operation_count=len(participating - deferred),
+            unplanned_operation_count=len(pending) - len(deferred),
+            deferred_operation_count=len(deferred),
+        )
+    if _TRIAL_CHANGE_KEYS & wanted:
+        changing = participating & effective_refs
+        changed_count = 0
+        machine_change_count = 0
+        for row in projected:
+            is_changed, is_machine_changed = trial_row_change(row, changing)
+            changed_count += is_changed
+            machine_change_count += is_machine_changed
+        counts.update(
+            changed_operation_count=changed_count,
+            machine_change_count=machine_change_count,
+        )
+        # 两种改动计数对照同一基准，只在请求其一时生成一次。
+        baselines = dict.fromkeys(_TRIAL_CHANGE_KEYS, trial_baseline_label(origin.admission))
+    covered = sorted(participating)
+    values = {}
+    for key, value in counts.items():
+        if key not in wanted:
+            continue
+        item = metric_value(value, total=len(participating), state="complete", scope="full_admission",
+                            member_unit="operation")
+        item["covered_operation_refs"] = covered
+        if key in baselines:
+            item["comparison_baseline"] = baselines[key]
+        values[key] = item
+    return values
+
+
+def _trial_makespan(active_rows, origin, trial_rows):
+    """The trial's makespan as a candidate's (``full_candidate``, hours to 4 places): from the earliest start to the
+    latest end of the saved arrangements of the members taking part (``TrialOrigin.participating_refs``) among the
+    rows still effective when the scenario was saved; execution seeds, external work and point events of those batches
+    count, closed-out ones do not. None arranged, or one instant, spans 0."""
+    rows = [row for row in active_rows if row["operation_ref"] in origin.participating_refs]
+    spans = [trial_rows[row["operation_ref"]].current.span for row in rows]
+    makespan = round(hours([(min(start for start, _ in spans), max(end for _, end in spans))]), 4) if spans else 0.0
+    item = metric_value(makespan, total=1, scope="full_candidate", member_unit="record")
+    item["covered_operation_refs"] = sorted(row["operation_ref"] for row in rows)
+    return item
 
 
 def project_history_metrics(reader, descriptor, query):
@@ -391,8 +435,14 @@ def project_history_metrics(reader, descriptor, query):
             else _run(reader, packet, window, bounds, metric_keys=keys)
         )
         source_reason = metric_reason("history_result_missing", "此事件未保存可用的结果来源。") if state == "unavailable" else None
-        metrics = {key: _metric(values[key], definitions[key], packet, _path(packet, definitions[key])) if key in values
-                   else _missing(definitions[key], packet, source_reason, path=_path(packet, definitions[key])) for key in keys}
+        metrics = {
+            key: (
+                _metric(values[key].value, definitions[key], packet, values[key].path)
+                if key in values
+                else _missing(definitions[key], packet, source_reason)
+            )
+            for key in keys
+        }
         reader.history_metrics_cache[cache_key] = {"metrics": metrics, "scope": scope,
             "source": {"kind": packet.kind, "ref": packet.ref, "state": state, "reason": source_reason},
             "reading_context": {"resource_window": window, "metric_basis": "archived_shared_projection"}}

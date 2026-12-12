@@ -1,10 +1,13 @@
 """Permanent-identity batch and operation impacts from one decision source."""
 
+from core.models.enums import PLAN_IMPACT_COLOR_TIER_VALUES
+
 BATCH_CHANGES = ("all", "changed", "earlier", "later", "new_overdue", "relieved_overdue", "completion_improved", "completion_worsened", "operation_changed", "unchanged", "unknown")
 OPERATION_CHANGES = ("all", "changed", "added", "removed", "moved", "machine_changed", "operator_changed", "supplier_changed", "source_changed", "status_changed", "unchanged", "unknown")
 BATCH_SORTS = ("current_priority", "worsened", "improved", "after_delay_hours", "delay_delta_hours", "finish_delta_hours", "batch_id")
 OPERATION_SORTS = ("sequence", "start_delta_hours", "end_delta_hours", "batch_id", "change_kind")
 DELIVERY_FILTERS = ("all", "attention", "overdue", "deferred", "unplanned", "on_time")
+COLOR_TIER_FILTERS = ("all",) + PLAN_IMPACT_COLOR_TIER_VALUES
 
 
 def drill_target(source, *, batch_ref, operation_ref=None, before=False,

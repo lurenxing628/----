@@ -22,6 +22,7 @@ from core.models.workbench_terms import (
     METRIC_GROUP_LABELS,
     METRIC_SCOPE_LABELS,
     METRIC_SOURCE_LABELS,
+    PLAN_IMPACT_COLOR_TIER_LABELS,
     RESOURCE_VIEW_LABELS,
     SORT_DIRECTION_LABELS,
 )
@@ -42,6 +43,7 @@ _SORT_LABELS = {"batches": DECISION_BATCH_SORT_LABELS, "operations": DECISION_OP
                 "resources": DECISION_RESOURCE_SORT_LABELS, "preparation": DECISION_PREPARATION_SORT_LABELS,
                 "changeovers": DECISION_CHANGEOVER_SORT_LABELS}
 _VALUE_LABELS = {"change_kind": DECISION_CHANGE_KIND_LABELS, "delivery_filter": DECISION_DELIVERY_FILTER_LABELS,
+                 "color_tier": PLAN_IMPACT_COLOR_TIER_LABELS,
                  "order": SORT_DIRECTION_LABELS, "resource_kind": DISPLAY_NAMES, "grain": DECISION_GRAIN_LABELS,
                  "pressure_filter": DECISION_PRESSURE_FILTER_LABELS, "work_scope": DECISION_WORK_SCOPE_LABELS,
                  "allocation_state": DECISION_ALLOCATION_FILTER_LABELS, "event_side": DECISION_EVENT_SIDE_FILTER_LABELS,
@@ -106,9 +108,10 @@ def scope_rows(data, snapshot):
                ("工序数", scope["operation_count"]), ("差值方向", "候选减查看基准"),
                ("资源视角", RESOURCE_VIEW_LABELS[scope["resource_view"]]),
                ("共同设备数", len(scope["resource_refs"]["machine"])), ("共同人员数", len(scope["resource_refs"]["operator"])),
-               ("资源占用计算方式", "保存安排区间与归档可排窗口的交集；休息时段的保留跨度单列"),
+               ("资源占用计算方式", "保存安排区间与归档可排窗口的交集；安排跨度跨非工作时段（含计划保留与已保存班外实绩）单列"),
                ("资源冲突计算方式", "归档可排窗口内同时占用同一资源的不同永久工序"),
-               ("零容量工作证据", "安排跨度不证明实际工作；未保存工作片段的零容量时段留空，班表完整状态单列"),
+               ("非工作时段实绩", "仅核对已保存的现场报工实绩段：已知班表内有实绩落在非工作时段记为是；无安排来源，或实绩落入未知班表日且无已知班外命中留空；正常跨午休、跨夜、跨周末的计划预约一律记为否"),
+               ("零容量时段预约", "针对非实绩的正时长自制计划预约，先按整道预约完整区间核对归档冻结班表：整道完全落在已知班表内且与可排时段交集为 0 记为是；无安排来源，或存在未知班表日且无已知可排交集留空；与可排时段有正交集一律记为否，再按显示时段归入相交日格与时段格"),
                ("周占用比例计算方式", "所选周内班表内占用工时之和除以可排工时之和；日峰值和高负荷日保留"),
                ("小时筛选范围", "当前显示小时区间；完整比较窗口单列"),
                ("筛选页签", None if section is None else filter_title(section, filters)),

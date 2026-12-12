@@ -1,18 +1,27 @@
 """Filtering and stable SQL pagination over the decision's complete frozen impacts."""
 
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Set
+
 from core.models.content import read_stored_json
+from core.models.enums import PlanImpactTargetKind
+from core.models.scheduler_public_errors import failure_reasons_by_op_id
 from core.models.workbench_run_candidate import reference, reject
+from core.services.workbench.facts.arrangement_segments import arrangement_resource_refs
 from core.services.workbench.facts.candidate_tasks import unplanned_reason
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
 from core.services.workbench.facts.decision_read_models import us_bounds
-from core.services.workbench.facts.delivery_projection import delivery_summary
+from core.services.workbench.facts.plan_impacts import projected_machine_change_count
 from core.shared.pagination import page_dict
 from core.shared.strict_parse import JS_SAFE_INT_MAX, parse_bounded_positive_int
+from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 
 from .decision import operation_change_metrics_from_sql
 from .decision_impact import (
     BATCH_CHANGES,
     BATCH_SORTS,
+    COLOR_TIER_FILTERS,
     DELIVERY_FILTERS,
     OPERATION_CHANGES,
     OPERATION_SORTS,
@@ -22,8 +31,14 @@ from .decision_session import decision_read, decision_snapshot_scope
 from .decision_source import AdmittedDecisionQuery
 
 
+def snapshot_detail_filters(filters: Mapping[str, Any]) -> Dict[str, Any]:
+    """The filter fields bound into a detail snapshot token: reading anchor ``selected_batch_ref`` is excluded
+    so paging and export under the same list filters share one token."""
+    return {key: value for key, value in filters.items() if key != "selected_batch_ref"}
+
+
 def normalize_filters(section, *, batch_ref=None, resource_ref=None, change_kind="all", sort=None, order=None,
-                      delivery_filter="all", selected_batch_ref=None):
+                      delivery_filter="all", color_tier=None, selected_batch_ref=None):
     if section not in ("batches", "operations"):
         reject("invalid_input", "请选择批次交付或工序变化明细。", 422)
     changes = BATCH_CHANGES if section == "batches" else OPERATION_CHANGES
@@ -34,11 +49,18 @@ def normalize_filters(section, *, batch_ref=None, resource_ref=None, change_kind
         reject("invalid_input", "明细的变化类型或排序条件无效，请重新选择。", 422)
     if delivery_filter not in DELIVERY_FILTERS:
         reject("invalid_input", "请选择需要查看的交付问题。", 422)
+    if color_tier is None or color_tier == "all":
+        normalized_color = None
+    elif section == "batches" and color_tier in COLOR_TIER_FILTERS:
+        normalized_color = color_tier
+    else:
+        reject("invalid_input", "请选择有效的影响档位筛选。", 422)
     for ref in (batch_ref, resource_ref, selected_batch_ref):
         if ref is not None:
             reference(ref)
     return {"section": section, "batch_ref": batch_ref, "resource_ref": resource_ref, "change_kind": change_kind,
-            "sort": sort, "order": order, "delivery_filter": delivery_filter, "selected_batch_ref": selected_batch_ref}
+            "sort": sort, "order": order, "delivery_filter": delivery_filter, "color_tier": normalized_color,
+            "selected_batch_ref": selected_batch_ref}
 
 
 def parse_page(value, *, size=False):
@@ -52,35 +74,63 @@ def saved_batch_options(source):
     return [{"ref": batch_ref, "label": batch_label} for batch_ref, batch_label in source.batch_labels.items()]
 
 
-def _checked_filters(source, section, filters, *, need_resources=True):
-    """Reject a detail filter naming a batch outside the archive or a resource no saved arrangement occupies; returns
-    the arranged resources the operation filter chooses from (none for the batch section or unvalidated exports)."""
+@dataclass(frozen=True)
+class AdmittedDetailFilters:
+    """Detail filters verified once against the run archive, carrying any resolved resource anchor."""
+
+    section: str
+    filters: Mapping[str, Any]
+    resource: Optional[Dict[str, Any]]
+    arranged_resources: Optional[Dict[str, Dict[str, Any]]] = None
+
+
+def admit_detail_filters(
+    source, section, filters, *, preload_full_official: bool = False
+) -> AdmittedDetailFilters:
+    """Validate detail filters against the run archive once and hand out the resolved resource anchor."""
     for batch in (filters["batch_ref"], filters["selected_batch_ref"]):
         if batch is not None and batch not in source.batch_refs:
             reject("entity_not_found", "所选批次不在这次排产的归档范围。", 404)
-    if section == "operations" and (need_resources or filters["resource_ref"] is not None):
-        resources = source.arranged_resources("selected_batches", ("machine", "operator"))
+    resource_ref = filters["resource_ref"]
+    arranged_resources: Optional[Dict[str, Dict[str, Any]]] = None
+    if resource_ref is None:
+        if preload_full_official:
+            source.preload_official()
+        resource = None
     else:
-        resources = {}
-    if filters["resource_ref"] is not None and filters["resource_ref"] not in resources:
-        reject("entity_not_found", "所选资源不在这次排产的归档安排。", 404)
-    return resources
+        if section != "operations":
+            reject("entity_not_found", "所选资源不在这次排产的归档安排。", 404)
+        if preload_full_official:
+            if not source.preload_official_for_resource(
+                "selected_batches", "arranged_resources", resource_ref, ("machine", "operator")
+            ):
+                reject("entity_not_found", "所选资源不在这次排产的归档安排。", 404)
+        resources = source.arranged_resources("selected_batches", ("machine", "operator"))
+        if resource_ref not in resources:
+            reject("entity_not_found", "所选资源不在这次排产的归档安排。", 404)
+        resource = resources[resource_ref]
+        arranged_resources = resources
+    return AdmittedDetailFilters(
+        section=section,
+        filters=MappingProxyType(dict(filters)),
+        resource=resource,
+        arranged_resources=arranged_resources,
+    )
 
 
 def _saved_batch_summary(source):
-    before = source.completion.delivery("reference")
-    after = source.completion.delivery(source.selected_ref)
-    common = source.completion.common(source.selected_ref)
+    before_summary = source.side_delivery_summary("reference")
+    after_summary = source.side_delivery_summary(source.selected_ref)
+    common_delivery = source.completion.common(source.selected_ref)["common_delivery"]
     changes = operation_change_metrics_from_sql(source, source.selected_ref)
     summary = {
-        "before": delivery_summary(before),
-        "after": delivery_summary(after),
-        "common_completed_batch_count": len(common["common_completed_batch_refs"]),
-        "common_delivery": common["common_delivery"],
+        "before": before_summary,
+        "after": after_summary,
+        "common_completed_batch_count": common_delivery["batch_count"],
+        "common_delivery": common_delivery,
         "operation_changes": changes,
     }
-    batches = [{"ref": row["batch_ref"], "label": row["batch_id"]} for row in after]
-    return summary, batches
+    return summary, saved_batch_options(source)
 
 
 def _sides(source):
@@ -88,40 +138,45 @@ def _sides(source):
     return source.side_key("reference"), source.selected_ref, source.arrangement_available("reference")
 
 
-def _materialize_batch_row(source, row, window_bounds, sides, *, include_drill=True):
-    ref_side, sel_side, ref_avail = sides
-    b_det = source.batch_detail(ref_side, row["batch_ref"], row["b_detail_json"])
-    a_det = source.batch_detail(sel_side, row["batch_ref"], row["a_detail_json"])
-    previous, current = b_det["delivery"], a_det["delivery"]
+def _materialize_batch_row(source, impact, before_by_ref, after_by_ref, window_bounds, *, include_drill=True):
+    batch_ref = impact["batch_ref"]
+    details = impact["details"]
+    previous, current = before_by_ref[batch_ref], after_by_ref[batch_ref]
     labels = {k: current[k] for k in ("batch_ref", "batch_id", "part_no", "part_label",
                                       "priority", "quantity", "due_date", "due_state", "due_issue")}
-    attention = (["overdue"] if current["is_overdue"] is True else []) + (
-        ["deferred"] if (current["deferred_operation_count"] or 0) > 0 else []) + (
-        ["unplanned"] if (current["ordinary_unscheduled_operation_count"] or 0) > 0 else [])
-    op_total, op_changed = row["op_total"], row["op_changed"]
-    op_unknown = 0 if ref_avail else op_total
-    closed_out_batch = (
-        current["delivery_source"] == "closed_out_actual"
-        or previous["delivery_source"] == "closed_out_actual"
-    )
-    if not ref_avail or (op_total == 0 and not closed_out_batch):
-        op_state = "unavailable"
-    else:
-        op_state = "complete"
     result = {
-        **labels, "before": previous, "after": current,
-        "finish_delta_hours": row["finish_delta_hours"], "delay_delta_hours": row["delay_delta_hours"],
-        "change_kinds": row["change_kinds_csv"].split(","), "attention_kinds": attention,
-        "operation_change_count": op_changed, "operation_unknown_count": op_unknown,
-        "operation_changes_state": op_state,
+        **labels,
+        "plan_code": impact["plan_code"],
+        "before": previous,
+        "after": current,
+        "finish_delta_hours": impact["shift_hours"],
+        "delay_delta_hours": details["delay_delta_hours"],
+        "delivery_comparable": details["comparable"],
+        "change_kinds": details["change_kinds"],
+        "attention_kinds": details["attention_kinds"],
+        "operation_change_count": details["op_changed"],
+        "operation_unknown_count": details["op_unknown"],
+        "operation_changes_state": details["op_changes_state"],
+        "color_tier": impact["color_tier"],
+        "old_finish_at": impact["old_finish_at"],
+        "new_finish_at": impact["new_finish_at"],
+        "shift_hours": impact["shift_hours"],
+        "slack_hours": impact["slack_hours"],
+        "machine_change_count": projected_machine_change_count(impact),
+        "is_pinned": bool(impact["is_pinned"]),
+        "still_overdue": details["still_overdue"],
+        "due_date_changed": details["due_date_changed"],
+        "attribution_kind": impact["attribution_kind"],
+        "reason_code": impact["reason_code"],
+        "membership_state": details["membership_state"],
     }
     if include_drill:
         result["drill"] = {
-            "selected": drill_target(source, batch_ref=row["batch_ref"], window_bounds=window_bounds,
-                                     task_bounds=us_bounds(a_det["task_bounds_us"])),
-            "reference": drill_target(source, batch_ref=row["batch_ref"], before=True,
+            "selected": drill_target(source, batch_ref=batch_ref, window_bounds=window_bounds,
+                                     task_bounds=us_bounds(details["target_task_bounds_us"])),
+            "reference": drill_target(source, batch_ref=batch_ref, before=True,
                                       window_bounds=window_bounds,
-                                      task_bounds=us_bounds(b_det["task_bounds_us"])),
+                                      task_bounds=us_bounds(details["reference_task_bounds_us"])),
         }
     return result
 
@@ -138,14 +193,17 @@ _PAIR_CHANGES = (("machine_changed", "m_chg"), ("operator_changed", "o_chg"), ("
                  ("source_changed", "src_chg"))
 
 
-def _side_state(status, disposition=None):
+_NON_ORDINARY_UNPLANNED_STATUSES = ("arranged", "unavailable", "closed_out")
+
+
+def _side_state(status, disposition=None, *, failure_reason=None):
     """``status`` is the comparison's side status (``WorkbenchRunRepository`` operation comparison)."""
     if status == "arranged":
         return {"status": status, "reason": None}
     if status in _SIDE_REASONS:
         return {"status": status, "reason": _SIDE_REASONS[status]}
     deferred = status == "deferred"
-    reason = unplanned_reason(disposition) if disposition is not None else {
+    reason = unplanned_reason(disposition, failure_reason=failure_reason) if disposition is not None else {
         "code": "material_deferred" if deferred else "operation_unscheduled",
         "message": "排产时因缺料保留为待料未排。" if deferred else "这份归档没有给该工序安排时间。",
     }
@@ -156,8 +214,16 @@ def _flag(value):
     return None if value is None else value == 1
 
 
-def _materialize_operation_row(source, row, window_bounds, *, include_drill=True):
-    cat = read_stored_json(row["label_json"], dict)
+def _materialize_operation_row(
+    source,
+    row,
+    cat,
+    window_bounds,
+    *,
+    before_failure: Optional[Dict[str, str]],
+    after_failure: Optional[Dict[str, str]],
+    include_drill=True,
+):
     b_arr = read_stored_json(row["b_arr_json"], dict) if row["b_arr_json"] is not None else None
     a_arr = read_stored_json(row["a_arr_json"], dict) if row["a_arr_json"] is not None else None
     before = b_arr["segment"] if b_arr is not None else None
@@ -172,10 +238,8 @@ def _materialize_operation_row(source, row, window_bounds, *, include_drill=True
     }
     constraints = {
         "protected_at_admission": disp["status"] == "protected",
-        "selected_locked": after["locked"] if after else None,
-        "reference_locked": before["locked"] if before else None,
-        "lock_basis": "saved_arrangement_marker",
-        "protection_basis": "admission_execution_and_dispositions",
+        "selected_retention_reason": after["retention_reason"] if after else None,
+        "reference_retention_reason": before["retention_reason"] if before else None,
         **cat["execution_constraints"],
         "reasons": disp["issues"],
     }
@@ -183,8 +247,12 @@ def _materialize_operation_row(source, row, window_bounds, *, include_drill=True
         **{k: cat[k] for k in ("operation_ref", "batch_ref", "batch_label", "part_label",
                                "sequence", "process_label", "piece_id", "quantity")},
         "batch_id": cat["batch_label"], "before": before, "after": after,
-        "before_state": _side_state(row["b_status"], disp if source.comparison_mode == "candidates" else None),
-        "after_state": _side_state(row["a_status"], disp), **delta,
+        "before_state": _side_state(
+            row["b_status"],
+            disp if source.comparison_mode == "candidates" else None,
+            failure_reason=before_failure,
+        ),
+        "after_state": _side_state(row["a_status"], disp, failure_reason=after_failure), **delta,
         "effort": cat["effort"],
         "runtime_effort": {"before": read_stored_json(row["b_prep_json"], dict), "after": read_stored_json(row["a_prep_json"], dict)},
         "constraints": constraints, "data_gaps": cat["data_gaps"],
@@ -201,56 +269,158 @@ def _materialize_operation_row(source, row, window_bounds, *, include_drill=True
     return result
 
 
-def _selected_batch(source, items, batch_ref, window_bounds, sides):
-    """The batch the batch page keeps in view: its row on this page when there is one, else that batch's row read alone."""
-    if batch_ref is None:
-        return None
-    for item in items:
-        if item["batch_ref"] == batch_ref:
-            return item
-    ref_side, sel_side, ref_avail = sides
-    row = source.repo.side_batch_comparison(source.run["run_ref"], ref_side, sel_side, ref_avail=ref_avail, batch_ref=batch_ref)
-    return _materialize_batch_row(source, row, window_bounds, sides)
+def _materialize_operation_rows(source, rows, window_bounds, *, include_drill: bool) -> List[Dict[str, Any]]:
+    """解码比较行并一次归集需补查未排主因的唯一候选 ref 与工序 ref：自比读 1 次、全已排 0 次，分页与导出共用。"""
+    candidates_mode = source.comparison_mode == "candidates" and source.reference_ref is not None
+    decoded = []
+    needed_op_refs: Set[str] = set()
+    needed_candidate_refs: Set[str] = set()
+    for row in rows:
+        cat = read_stored_json(row["label_json"], dict)
+        not_skipped = cat["disposition"]["status"] != "skipped"
+        need_before = not_skipped and candidates_mode and row["b_status"] not in _NON_ORDINARY_UNPLANNED_STATUSES
+        need_after = not_skipped and row["a_status"] not in _NON_ORDINARY_UNPLANNED_STATUSES
+        if need_before or need_after:
+            needed_op_refs.add(cat["operation_ref"])
+            if need_before:
+                needed_candidate_refs.add(source.reference_ref)
+            if need_after:
+                needed_candidate_refs.add(source.selected_ref)
+        decoded.append((row, cat, need_before, need_after))
+    if needed_op_refs:
+        op_id_by_ref = WorkbenchPlanIdentityRepository(source.store.conn).operation_ids_by_refs(sorted(needed_op_refs))
+        raw_by_cand = source.repo.candidate_failure_details_json(source.run["run_ref"], sorted(needed_candidate_refs))
+        reasons_by_cand = {
+            cand_ref: failure_reasons_by_op_id(read_stored_json(raw_details, list))
+            for cand_ref, raw_details in raw_by_cand.items()
+        }
+    else:
+        op_id_by_ref, reasons_by_cand = {}, {}
+    return [
+        _materialize_operation_row(
+            source,
+            row,
+            cat,
+            window_bounds,
+            before_failure=(
+                reasons_by_cand[source.reference_ref].get(op_id_by_ref[cat["operation_ref"]])
+                if need_before and cat["operation_ref"] in op_id_by_ref
+                else None
+            ),
+            after_failure=(
+                reasons_by_cand[source.selected_ref].get(op_id_by_ref[cat["operation_ref"]])
+                if need_after and cat["operation_ref"] in op_id_by_ref
+                else None
+            ),
+            include_drill=include_drill,
+        )
+        for row, cat, need_before, need_after in decoded
+    ]
 
 
-def decision_details(source, section, filters, *, page: int = 1, size: int = 20):
-    resources = _checked_filters(source, section, filters)
+def decision_details(source, admitted: AdmittedDetailFilters, *, page: int = 1, size: int = 20):
+    section, filters = admitted.section, admitted.filters
+    resources = (
+        admitted.arranged_resources
+        if admitted.arranged_resources is not None
+        else source.arranged_resources("selected_batches", ("machine", "operator"))
+        if section == "operations"
+        else {}
+    )
     offset = (page - 1) * size
-    run_ref, sides, window_bounds = source.run["run_ref"], _sides(source), source.window_bounds
-    ref_side, sel_side, ref_avail = sides
+    run_ref, window_bounds = source.run["run_ref"], source.window_bounds
     summary, batches = _saved_batch_summary(source)
     options = {"batches": batches,
                "resources": sorted(resources.values(), key=lambda item: (item["kind"], item["label"], item["ref"]))}
+    referenced_resources: Set[str] = set()
     if section == "batches":
-        rows, total = source.repo.page_side_batches(run_ref, ref_side, sel_side, ref_avail=ref_avail, filters=filters,
-                                                    offset=offset, limit=size)
-        items = [_materialize_batch_row(source, row, window_bounds, sides) for row in rows]
+        ref_kind, ref_ref = source.impact_reference()
+        rows, total, impact_summary = source.impacts_repo.page_impacts(
+            target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+            target_ref=source.selected_ref,
+            reference_kind=ref_kind,
+            reference_ref=ref_ref,
+            filters=filters,
+            offset=offset,
+            limit=size,
+            exclude_reference_only=True,
+        )
+        page_refs = [row["batch_ref"] for row in rows]
+        anchor_ref = filters["selected_batch_ref"]
+        anchor_impact = None
+        needed_refs = list(page_refs)
+        if anchor_ref is not None and anchor_ref not in page_refs:
+            anchor_impact = source.impacts_repo.get_impact(
+                target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+                target_ref=source.selected_ref,
+                reference_kind=ref_kind,
+                reference_ref=ref_ref,
+                batch_ref=anchor_ref,
+            )
+            if anchor_impact is not None:
+                needed_refs.append(anchor_ref)
+        before_by_ref = source.side_deliveries("reference", needed_refs)
+        after_by_ref = source.side_deliveries(source.selected_ref, needed_refs)
+        items = [_materialize_batch_row(source, row, before_by_ref, after_by_ref, window_bounds) for row in rows]
+        if anchor_ref is None:
+            selected_batch = None
+        else:
+            selected_batch = next((item for item in items if item["batch_ref"] == anchor_ref), None)
+            if selected_batch is None and anchor_impact is not None:
+                selected_batch = _materialize_batch_row(
+                    source, anchor_impact, before_by_ref, after_by_ref, window_bounds
+                )
     else:
+        ref_side, sel_side, ref_avail = _sides(source)
         rows, total = source.repo.page_side_operations(run_ref, ref_side, sel_side, ref_avail=ref_avail, filters=filters,
                                                        offset=offset, limit=size)
-        items = [_materialize_operation_row(source, row, window_bounds) for row in rows]
+        items = _materialize_operation_rows(source, rows, window_bounds, include_drill=True)
+        for row in options["resources"]:
+            referenced_resources.add(row["ref"])
+        for item in items:
+            for side in (item["before"], item["after"]):
+                if side is not None:
+                    referenced_resources.update(arrangement_resource_refs(side))
+                    if side["supplier"] is not None:
+                        referenced_resources.add(side["supplier"]["ref"])
+        selected_batch = None
     result = {"run_ref": run_ref, "scope": source.scope, "baseline": source.baseline,
               "candidate": {"candidate_ref": source.selected_ref, "label": source.selected["label"]},
-              "filters": filters, "filter_options": options, "items": items,
+              "filters": dict(filters), "filter_options": options, "items": items,
               "page": page_dict(page, size, total, has_more=offset + size < total),
-              "summary": {**summary, "scope": "full_admission"}, "metric_version": METRIC_VERSION}
+              "summary": {**summary, "scope": "full_admission"}, "metric_version": METRIC_VERSION,
+              "resource_business_codes": source.resource_business_codes(referenced_resources)}
     if section == "batches":
-        result["selected_batch"] = _selected_batch(source, items, filters["selected_batch_ref"], window_bounds, sides)
+        result["selected_batch"] = selected_batch
+        result["impact_summary"] = impact_summary
     return result
 
 
-def decision_export_items(source, section, filters):
-    """Every ``section`` comparison row in ``filters``, in their order, for CSV/XLSX export, and the arranged resource
-    the operation filter names (None without one): reads no count, page, summary, filter options or UI drill targets."""
-    resources = _checked_filters(source, section, filters, need_resources=False)
-    resource = None if filters["resource_ref"] is None else resources[filters["resource_ref"]]
-    run_ref, sides, window_bounds = source.run["run_ref"], _sides(source), source.window_bounds
-    ref_side, sel_side, ref_avail = sides
+def decision_export_items(source, admitted: AdmittedDetailFilters) -> List[Dict[str, Any]]:
+    """Every ``admitted.section`` comparison row in ``admitted.filters``, in their order, for CSV/XLSX export: reads no
+    count, page, summary, filter options or UI drill targets, and relies on ``admit_detail_filters``."""
+    section, filters = admitted.section, admitted.filters
+    run_ref, window_bounds = source.run["run_ref"], source.window_bounds
     if section == "batches":
-        rows = source.repo.side_batch_rows(run_ref, ref_side, sel_side, ref_avail=ref_avail, filters=filters)
-        return [_materialize_batch_row(source, row, window_bounds, sides, include_drill=False) for row in rows], resource
+        ref_kind, ref_ref = source.impact_reference()
+        rows = source.impacts_repo.list_impacts(
+            target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+            target_ref=source.selected_ref,
+            reference_kind=ref_kind,
+            reference_ref=ref_ref,
+            filters=filters,
+            exclude_reference_only=True,
+        )
+        matched_refs = [row["batch_ref"] for row in rows]
+        before_by_ref = source.side_deliveries("reference", matched_refs)
+        after_by_ref = source.side_deliveries(source.selected_ref, matched_refs)
+        return [
+            _materialize_batch_row(source, row, before_by_ref, after_by_ref, window_bounds, include_drill=False)
+            for row in rows
+        ]
+    ref_side, sel_side, ref_avail = _sides(source)
     rows = source.repo.side_operation_rows(run_ref, ref_side, sel_side, ref_avail=ref_avail, filters=filters)
-    return [_materialize_operation_row(source, row, window_bounds, include_drill=False) for row in rows], resource
+    return _materialize_operation_rows(source, rows, window_bounds, include_drill=False)
 
 
 def read_decision_details(
@@ -265,5 +435,8 @@ def read_decision_details(
     size: int = 20,
 ):
     with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
-        snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
-        return decision_details(source, section, filters, page=page, size=size), snapshot
+        admitted = admit_detail_filters(source, section, filters)
+        snapshot = bind_snapshot(
+            decision_snapshot_scope(source, filters=snapshot_detail_filters(admitted.filters)), source.state()
+        )
+        return decision_details(source, admitted, page=page, size=size), snapshot

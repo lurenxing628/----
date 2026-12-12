@@ -2,15 +2,22 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
+from core.models.enums import DEFERRED_OPERATION_REASON_VALUES
+from core.models.scheduler_public_errors import failure_reasons_by_op_id
 from core.models.workbench_load_limits import MAX_RUN_RECORD_TASKS
 from core.shared.local_datetime import row_interval
 
-from .candidate_facts import RESOURCE_TABLES, OccupiedSegmentTuple
+from .arrangement_segments import (
+    arrangement_overlaps_window,
+    arrangement_segments,
+    occupied_resource_refs,
+    occupied_segment_dtos,
+)
 from .candidate_projection import scheduled_ids
 from .candidate_values import bounded_size, corrupt
-from .zero_duration import overlaps, point_event_dto
+from .zero_duration import point_event_dto
 
 
 def decode_candidate_task_row(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -24,53 +31,8 @@ def decode_candidate_task_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         "operator_id": row["operator_id"],
         "start_time": start,
         "end_time": end,
-        "locked": row["locked"] == 1,
+        "retention_reason": row["retention_reason"],
     }
-
-
-def frozen_occupied_segment_details(
-    segs: Sequence[Mapping[str, Any]],
-) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
-    machines = list(dict.fromkeys(cast(str, seg["machine_ref"]) for seg in segs))
-    operators = list(dict.fromkeys(cast(str, seg["operator_ref"]) for seg in segs))
-    occupied_segments = [
-        {
-            "start": seg["start"],
-            "end": seg["end"],
-            "machine": {"ref": seg["machine_ref"], "label": seg["machine_label"]},
-            "operator": {"ref": seg["operator_ref"], "label": seg["operator_label"]},
-        }
-        for seg in segs
-    ]
-    return machines, operators, occupied_segments
-
-
-def occupied_segment_details(
-    segs: Tuple[OccupiedSegmentTuple, ...],
-) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
-    machines = list(dict.fromkeys(cast(str, machine["ref"]) for _, _, machine, _ in segs))
-    operators = list(dict.fromkeys(cast(str, operator["ref"]) for _, _, _, operator in segs))
-    occupied_segments = [
-        {
-            "start": seg_start.isoformat(),
-            "end": seg_end.isoformat(),
-            "machine": machine,
-            "operator": operator,
-        }
-        for seg_start, seg_end, machine, operator in segs
-    ]
-    return machines, operators, occupied_segments
-
-
-def _occupied_details_from_tuples(
-    item: Mapping[str, Any],
-    segs: Optional[Tuple[OccupiedSegmentTuple, ...]],
-) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
-    if segs is not None:
-        return occupied_segment_details(segs)
-    machines = [] if item["machine"] is None else [item["machine"]["ref"]]
-    operators = [] if item["operator"] is None else [item["operator"]["ref"]]
-    return machines, operators, []
 
 
 def occupied_resource_details(
@@ -81,17 +43,17 @@ def occupied_resource_details(
     *,
     operation_ref: str,
 ) -> Tuple[List[str], List[str], List[Dict[str, Any]]]:
-    if start == end or item["source"] != "internal":
-        return [], [], []
-    return _occupied_details_from_tuples(item, facts.execution_occupied_tuples(operation_ref))
-
-
-def task_resource(facts, kind, key):
-    """The archived resource a task assigns, by its permanent ref and archived name (``name`` is ``NOT NULL`` and
-    every write entry rejects a blank one)."""
-    if key is None or key == "":
-        return None
-    return {"ref": facts.entity_ref(kind, key), "label": facts.related(RESOURCE_TABLES[kind], key)["name"]}
+    history = facts.execution_history_segments(operation_ref) if item["source"] == "internal" else ()
+    segments = arrangement_segments(
+        source=item["source"],
+        retention_reason=item["retention_reason"],
+        interval=(start, end),
+        machine=item["machine"],
+        operator=item["operator"],
+        history=history,
+    )
+    machines, operators = occupied_resource_refs(segments)
+    return machines, operators, occupied_segment_dtos(segments)
 
 
 def operation_labels(facts, ref, op_id=None, *, operation=None):
@@ -102,7 +64,9 @@ def operation_labels(facts, ref, op_id=None, *, operation=None):
 
 
 def _task_dto_base(row, facts, start, end, *, operation):
-    labels, operation = operation_labels(facts, row["operation_ref"], row["op_id"], operation=operation)
+    """A saved task over its operation's shared labels (the operation's supplier included): the row adds its own
+    interval, source, retention reason and the machine and operator it is arranged on."""
+    labels, _ = operation_labels(facts, row["operation_ref"], row["op_id"], operation=operation)
     is_point = start == end
     start_iso = start.isoformat()
     task = {
@@ -111,13 +75,12 @@ def _task_dto_base(row, facts, start, end, *, operation):
         "start": start_iso,
         "end": start_iso if is_point else end.isoformat(),
         "source": row["source"],
-        "locked": row["locked"],
+        "retention_reason": row["retention_reason"],
     }
     if is_point:
         task.update(point_event_dto())
     for kind in ("machine", "operator"):
-        task[kind] = task_resource(facts, kind, row[kind + "_id"])
-    task["supplier"] = task_resource(facts, "supplier", operation["supplier_id"])
+        task[kind] = facts.assigned_resource(kind, row[kind + "_id"])
     return task
 
 
@@ -179,37 +142,55 @@ def project_candidate_bundle_tasks(rows, facts, intervals, occupied_details_by_o
     for row in rows:
         start, end = intervals[row["row_ref"]]
         task = _task_dto_base(row, facts, start, end, operation=None)
-        if start == end or task["source"] != "internal":
-            occupied_machines, occupied_operators, occupied_segments = [], [], []
-        else:
-            details = occupied_details_by_op.get(row["operation_ref"])
-            if details is not None:
-                occupied_machines, occupied_operators, occupied_segments = details
-            else:
-                occupied_machines = [] if task["machine"] is None else [task["machine"]["ref"]]
-                occupied_operators = [] if task["operator"] is None else [task["operator"]["ref"]]
-                occupied_segments = []
+        op_ref = row["operation_ref"]
+        history = (
+            facts.execution_history_segments(op_ref)
+            if task["source"] == "internal" and op_ref in occupied_details_by_op
+            else ()
+        )
+        segments = arrangement_segments(
+            source=task["source"],
+            retention_reason=task["retention_reason"],
+            interval=(start, end),
+            machine=task["machine"],
+            operator=task["operator"],
+            history=history,
+        )
+        occupied_machines, occupied_operators = occupied_resource_refs(segments)
         task["occupied_machine_refs"] = occupied_machines
         task["occupied_operator_refs"] = occupied_operators
-        task["occupied_segments"] = occupied_segments
+        task["occupied_segments"] = occupied_segment_dtos(segments)
         result.append(task)
     return result
 
 
-def unplanned_reason(row: Mapping[str, Any]) -> Dict[str, Any]:
-    skipped = row["status"] == "skipped"
-    message = "这个候选方案没有给这道工序排时间。"
-    if skipped:
-        issues = row["issues"]
-        material_wait = any(issue["code"] in ("material_not_ready", "material_after_window") for issue in issues)
-        explanations = [issue["message"] for issue in issues if type(issue.get("message")) is str and issue["message"].strip()]
-        message = ("缺料未安排：" if material_wait else "排产时未安排：") + (
-            "；".join(explanations) if explanations else "具体原因未记录。")
-    return {"code": "input_operation_skipped" if skipped else "candidate_operation_unscheduled",
-            "message": message}
+def unplanned_reason(
+    row: Mapping[str, Any],
+    *,
+    failure_reason: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """An admitted disposition row's unplanned reason: a skipped row joins its issues' messages, which the
+    admission boundary proved present and non-blank (``candidate_projection.admit_disposition_rows``);
+    a solver/pre-excluded unscheduled row uses its prioritized structured failure reason when recorded."""
+    if row["status"] != "skipped":
+        if failure_reason is not None:
+            return {"code": failure_reason["code"], "message": failure_reason["message"]}
+        return {"code": "candidate_operation_unscheduled", "message": "这个候选方案没有给这道工序排时间。"}
+    issues = row["issues"]
+    material_wait = any(issue["code"] in DEFERRED_OPERATION_REASON_VALUES for issue in issues)
+    return {"code": "input_operation_skipped",
+            "message": ("缺料未安排：" if material_wait else "排产时未安排：") + "；".join(
+                issue["message"] for issue in issues)}
 
 
-def unplanned_projection(disposition, facts, *, closed_out_ids, scheduled_op_ids):
+def unplanned_projection(
+    disposition,
+    facts,
+    *,
+    closed_out_ids,
+    scheduled_op_ids,
+    failure_reasons: Mapping[int, Mapping[str, str]],
+):
     result = []
     for ref, row in disposition.items():
         op_id = row["op_id"]
@@ -221,7 +202,7 @@ def unplanned_projection(disposition, facts, *, closed_out_ids, scheduled_op_ids
                 **labels,
                 "row_ref": None,
                 "status": "skipped" if row["status"] == "skipped" else "unscheduled",
-                "reason": unplanned_reason(row),
+                "reason": unplanned_reason(row, failure_reason=failure_reasons.get(op_id)),
                 "occupied_machine_refs": [],
                 "occupied_operator_refs": [],
                 "occupied_segments": [],
@@ -240,8 +221,12 @@ def scope_workspace_tasks(source, scope):
         raw_tasks = [
             row
             for row in raw_tasks
-            for low, high in (source.task_intervals[row["row_ref"]],)
-            if overlaps(low, high, start, end)
+            if arrangement_overlaps_window(
+                source.task_intervals[row["row_ref"]],
+                facts.execution_history_segments(row["operation_ref"]) if row["source"] == "internal" else (),
+                start,
+                end,
+            )
         ]
     tasks = (
         source.tasks
@@ -279,17 +264,39 @@ def scope_export_tasks(store, saved, candidate, scope, *, scheduled_op_ids, clos
         batch_op_ids = facts.operation_ids_by_batch[batch_id]
         batch_op_refs = [facts.operation_refs[op_id] for op_id in batch_op_ids]
         target_disposition = {ref: disposition[ref] for ref in batch_op_refs}
+        extra_ops = (
+            sorted(
+                ref
+                for ref in batch_op_refs
+                if facts.operation(ref)["source"] == "internal"
+                and any(
+                    seg.start < scope.window.end and seg.end > scope.window.start
+                    for seg in facts.execution_history_segments(ref)
+                )
+            )
+            if scope.window is not None
+            else ()
+        )
         raw_rows = list(
             store.repo.task_rows_for_operations(
-                candidate_ref, batch_op_refs, window=scope.window
+                candidate_ref,
+                batch_op_refs,
+                window=scope.window,
+                extra_operation_refs=extra_ops,
             )
         )
         if scope.window is None and len(raw_rows) != len(batch_op_ids & scheduled_op_ids):
             corrupt()
     else:
         assert scope.window is not None
+        history_window_ops = facts.execution_window_operation_refs(scope.window.start, scope.window.end)
         raw_rows = []
-        for row in store.repo.task_rows_in_window(candidate_ref, scope.window, MAX_RUN_RECORD_TASKS + 1):
+        for row in store.repo.task_rows_in_window(
+            candidate_ref,
+            scope.window,
+            MAX_RUN_RECORD_TASKS + 1,
+            extra_operation_refs=sorted(history_window_ops),
+        ):
             bounded_size(len(raw_rows) + 1, MAX_RUN_RECORD_TASKS)
             raw_rows.append(row)
         target_disposition = disposition
@@ -317,6 +324,7 @@ def scope_export_tasks(store, saved, candidate, scope, *, scheduled_op_ids, clos
         facts,
         closed_out_ids=closed_out_ids,
         scheduled_op_ids=scheduled_op_ids,
+        failure_reasons=failure_reasons_by_op_id(candidate["artifact"]["summary"]["failure_details"]),
     )
     return _sort_scoped_tasks_and_unplanned(tasks, unplanned, scope)
 
@@ -326,15 +334,33 @@ def operation_sequence_order(row):
     return row["sequence"], row["operation_ref"]
 
 
-def interval_span(intervals):
+def candidate_interval_span(raw_tasks, intervals, facts):
+    """Full span of a candidate's arranged tasks, including frozen historical actual segments."""
     if not intervals:
         return None
-    values = intervals.values()
+    starts = [start for start, _ in intervals.values()]
+    ends = [end for _, end in intervals.values()]
+    for row in raw_tasks:
+        if row["source"] != "internal":
+            continue
+        for seg in facts.execution_history_segments(row["operation_ref"]):
+            starts.append(seg.start)
+            ends.append(seg.end)
     return {
-        "start": min(start for start, _ in values).isoformat(),
-        "end": max(end for _, end in values).isoformat(),
+        "start": min(starts).isoformat(),
+        "end": max(ends).isoformat(),
     }
 
 
 def task_span(tasks):
-    return {"start": min(row["start"] for row in tasks), "end": max(row["end"] for row in tasks)} if tasks else None
+    if not tasks:
+        return None
+    starts = []
+    ends = []
+    for row in tasks:
+        starts.append(row["start"])
+        ends.append(row["end"])
+        for seg in row["occupied_segments"]:
+            starts.append(seg["start"])
+            ends.append(seg["end"])
+    return {"start": min(starts), "end": max(ends)}

@@ -1,23 +1,23 @@
 """Self-contained permanent candidate catalog and full-scope workspace service."""
 
 from core.models.workbench_run_candidate import blocked_reasons, reference, reject
-from core.services.scheduler.run.schedule_candidate_plan import BUSINESS_FIELDS
 from core.services.workbench.facts.candidate_delivery import candidate_delivery_risks
 from core.services.workbench.facts.candidate_projection import (
     algorithm_facts,
     baseline_capture,
+    business_candidate_fields,
     candidate_state_fields,
-    candidate_summary,
     scheduled_ids,
 )
 from core.services.workbench.facts.candidate_read_source import (
     CandidateReadSource,
     candidate_snapshot_identity,
     load_saved_candidate,
+    saved_candidate_catalog,
 )
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import (
-    interval_span,
+    candidate_interval_span,
     scope_export_tasks,
     scope_workspace_tasks,
     task_span,
@@ -27,6 +27,20 @@ from core.services.workbench.facts.run_history_projection import scope_input_val
 from core.shared.pagination import page_dict
 
 from .decision_source import DecisionSource
+
+
+def load_scoped_candidate(store, scope, *, bind_snapshot, continuation: bool):
+    """候选按范围读一族（工作区、详情、导出、基准对照）的共同读序。续读先按归属标量核票（范围全由请求给定，事实是候选与它的
+    运行，受理后不可改），另一读法或另一候选的票不再解码候选工件、回执与运行归档；首读直接读完整候选行，按它记下的运行签票。
+    两种读法都经 ``load_saved_candidate`` 准入真实回执。"""
+    read_scope, ref = scope.scope(), scope.candidate_ref
+    if continuation:
+        snapshot = bind_snapshot(read_scope, candidate_snapshot_identity(store.candidate_run(ref), ref))
+        saved, candidate = load_saved_candidate(store, ref)
+    else:
+        saved, candidate = load_saved_candidate(store, ref)
+        snapshot = bind_snapshot(read_scope, candidate_snapshot_identity(candidate["run_ref"], ref))
+    return saved, candidate, snapshot
 
 
 class WorkbenchRunCandidateQueryService:
@@ -60,23 +74,23 @@ class WorkbenchRunCandidateQueryService:
                     "candidate_count": len(rows), "catalog_complete": source.finished}
             return data, snapshot
 
-    def identity(self, candidate_ref, *, bind_snapshot):
+    def identity(self, candidate_ref, *, bind_snapshot, require_scope, continuation: bool):
+        """续读先按归属标量核范围，另一读法的票不再校验已保存摘要；首读直接读身份小头。"""
         reference(candidate_ref)
+        read_scope = {"kind": "run-candidate-identity", "candidate_ref": candidate_ref}
         with self.store.snapshot():
+            if continuation:
+                self.store.candidate_run(candidate_ref)
+                require_scope(read_scope)
             data = self.store.candidate_identity(candidate_ref)
-            return data, bind_snapshot({"kind": "run-candidate-identity", "candidate_ref": candidate_ref},
-                                       {"read_contract_version": 1, **data})
+            return data, bind_snapshot(read_scope, {"read_contract_version": 1, **data})
 
     def _load_scoped_candidate(self, scope, *, bind_snapshot, continuation: bool):
-        run_ref = self.store.candidate_run(scope.candidate_ref)
-        read_scope = scope.scope()
-        identity = candidate_snapshot_identity(run_ref, scope.candidate_ref)
-        snapshot = bind_snapshot(read_scope, identity) if continuation else None
-        saved, candidate = load_saved_candidate(self.store, scope.candidate_ref, run_ref=run_ref)
+        saved, candidate, snapshot = load_scoped_candidate(
+            self.store, scope, bind_snapshot=bind_snapshot, continuation=continuation
+        )
         if scope.batch_ref is not None and scope.batch_ref not in saved.capture["input"].settings["batch_refs"]:
             reject("entity_not_found", "该批次不在候选方案中，请重新选择。", 404)
-        if snapshot is None:
-            snapshot = bind_snapshot(read_scope, identity)
         return saved, candidate, snapshot
 
     def workspace(self, scope, *, bind_snapshot, continuation: bool):
@@ -137,30 +151,26 @@ class WorkbenchRunCandidateQueryService:
             }
             return data, snapshot
 
-    @staticmethod
-    def _workspace(source, scope):
+    def _workspace(self, source, scope):
         tasks, unplanned = scope_workspace_tasks(source, scope)
         if tasks or unplanned:
             effort = source.operation_effort_projection
             tasks = [dict(row, operation_effort=effort[row["operation_ref"]]) for row in tasks]
             unplanned = [dict(row, operation_effort=effort[row["operation_ref"]]) for row in unplanned]
-        delivery = candidate_delivery_risks(source.candidate, source.facts, source.tasks, source.disposition, scope,
+        delivery = candidate_delivery_risks(source.candidate, source.facts, source.tasks, scope,
                                             source.capture["input"].settings, tasks, unplanned,
                                             intervals=source.task_intervals,
-                                            closed_out_ids=source.closed_out_op_ids)
-        candidate_dto = candidate_summary(
-            source.candidate,
-            source.disposition,
-            scheduled_op_ids=source.scheduled_op_ids,
-            closed_out_ids=source.closed_out_op_ids,
-        )
-        business_fields = {key: candidate_dto[key] for key in BUSINESS_FIELDS}
+                                            closed_out_ids=source.closed_out_op_ids,
+                                            deferred_reasons=source.material_deferred_reasons)
+        candidate_dto = saved_candidate_catalog(self.store, source.candidate)
+        business_fields = business_candidate_fields(source.candidate["artifact"])
         return {"candidate": candidate_dto,
                 "generation": _generation(source, business_fields=business_fields),
                 "tasks": tasks, "task_count": len(tasks),
                 "gantt_graph": source.gantt_graph,
                 "tasks_complete": True, "candidate_task_count": source.candidate["task_count"],
-                "candidate_span": interval_span(source.task_intervals), "task_span": task_span(tasks),
+                "candidate_span": candidate_interval_span(source.raw_tasks, source.task_intervals, source.facts),
+                "task_span": task_span(tasks),
                 "unplanned_operations": unplanned,
                 "unplanned_operation_count": len(unplanned),
                 "time_scope": {"range_start": scope.range_start, "range_end": scope.range_end,

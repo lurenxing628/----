@@ -5,14 +5,12 @@ from shutil import copyfileobj
 from tempfile import SpooledTemporaryFile
 from xml.etree import ElementTree
 
-from core.models.workbench_process_file import file_error
-
 _NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _COORDINATE = re.compile(r"([A-Z]{1,3})([1-9][0-9]*)\Z")
 
 
-def check_sheet_order(stream, *, error=file_error):
-    """Reject duplicate/out-of-order physical records before read-only iteration."""
+def _sheet_cells(stream, error):
+    """Yield (row number, 1-based column, cell element) in physical order, rejecting duplicate/out-of-order records."""
     from openpyxl.utils import column_index_from_string
 
     previous, data = 0, None
@@ -36,9 +34,34 @@ def check_sheet_order(stream, *, error=file_error):
             if int(match[2]) != number or not column < current <= 16384:
                 raise error("这个 XLSX 有重复、倒序或错位的单元格。请用 Excel 另存一份后重新上传。", number)
             column = current
+            yield number, current, cell
         node.clear()
         if data is not None:
             data.clear()
+
+
+def check_sheet_order(stream, *, error):
+    """Reject duplicate/out-of-order physical records before read-only iteration."""
+    for _cell in _sheet_cells(stream, error):
+        pass
+
+
+def lacks_saved_result(cell):
+    """公式格没保存计算结果：没有 <v>，或 <v> 是空的而结果不是文字（t="str" 的空 <v> 是公式算出的空文字）。
+
+    各导入表认“没缓存结果的公式格”只用这一个判定：``uncached_formula_cells`` 逐格调用它，自己逐格读表的
+    读者（报工文件的 ``field_report_files_xml``）在那一遍里直接调用它。"""
+    if cell.find(_NS + "f") is None:
+        return False
+    value = cell.find(_NS + "v")
+    return value is None or (not value.text and cell.get("t") != "str")
+
+
+def uncached_formula_cells(stream, *, error):
+    """导入的那张表：做与 check_sheet_order 相同的结构检查，同一遍交出没保存计算结果的公式格 {(行号, 从 0 起的列序)}。
+
+    openpyxl 按保存的结果读公式格，没保存结果的读出来和空格子一样，只能在这里按坐标认出来。"""
+    return {(number, column - 1) for number, column, cell in _sheet_cells(stream, error) if lacks_saved_result(cell)}
 
 
 def preserve_carriage_returns(ws):

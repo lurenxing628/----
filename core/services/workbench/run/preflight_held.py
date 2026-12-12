@@ -1,398 +1,321 @@
-"""排产检查核对排产会原样保留的原安排：落在本次不重排时段里的（含同批次一起保留的前道）。
-
-排产计算把这些安排原样留下，候选采用时却按现在的资料逐条复核（与 candidate_adoption_constraints 同一口径）；
-两边对不上，排出的方案都采用不了。这里在开始前用排产计算同一套保留规则先找出这些安排，
-指出是哪道工序、该去哪里改：改资料，或在排产检查把不重排时段改短或不设。
-正式计划里的锁定标记不再起作用（见 input_runtime.held_arrangements），这里也不再按它核对。
-"""
+"""排产检查保留安排与在制续占冲突入口：从存活底盘先选保留集合、复核现场兑现，并统一核对历史段、续占尾段与停机冲突。"""
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from datetime import datetime
+from heapq import heappop, heappush
+from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from core.errors import BusinessError
-from core.models.operation_execution_scope import parse_operation_event_time
-from core.models.target_quantity import target_quantity
 from core.models.workbench_preflight import issue, window_label
-from core.models.workbench_run_compute import CandidateRunInputError
-from core.services.scheduler.run.freeze_window import DISABLED_BY_CONFIG, NOT_HELD
-from core.services.scheduler.run.schedule_input_builder import algo_operation
-from core.services.scheduler.run.schedule_payload_contract import arrangement_row
-from core.services.workbench.facts.stored_algo_inputs import stored_batch, stored_batch_operation
-from core.services.workbench.facts.table_cells import number_text
-from core.services.workbench.facts.zero_duration import PointEventError, estimate_point_event
+from core.services.scheduler.run.baseline_retention_seeds import BATCH_PINNED_SEED_SOURCE
+from core.services.scheduler.run.freeze_window import DISABLED_BY_CONFIG
+from core.services.workbench.facts.archived_calendar import planned_machine_span
+from core.services.workbench.facts.stored_algo_inputs import stored_batch_operation
 
-from .input_execution import proven_actual_resource_timelines
-from .input_runtime import downtime_overlap, held_arrangements, held_machine_downtimes
-from .schedule_occupancy_constraints import find_held_occupancy_conflicts
-from .schedule_row_constraints import (
-    ArrangementProblem,
-    arrangement_problem,
-    calendar_duration_conflict,
-    external_holds_resources,
+from .input_runtime import RetainedArrangements, retained_arrangements, runtime_resource_inputs
+from .retained_seed_validation import (
+    KEEP_MESSAGE,
+    HeldSeedLabel,
+    format_held_time,
+    validate_retained_seeds,
 )
-
-if TYPE_CHECKING:
-    from core.services.workbench.facts.preflight_checks import PreflightChecks
-
-_KEEP = "排产会原样保留这个安排，排出的方案都不能采用。"
-# 设备人员资格问题逐项说清楚；工种、自制外协、供应商等工序资料问题合成一句。
-_RESOURCE_REASONS = {
-    "machine_missing": "设备已停用或不再做这个工种",
-    "operator_missing": "人员已停用或不在岗",
-    "operator_skill_missing": "人员没有这个工种的资格",
-    "machine_authorization_missing": "人员没有这台设备的操作授权",
-}
-
-
-def _time(value):
-    return value.isoformat(sep=" ")
-
-
-def _name(value):
-    return value if value is not None else "（未填）"
-
-
-_SHORTEN = "到排产检查把不重排时段改短或不设"
-
-
-class _Held:
-    """一条保留安排在提示里的说法和出路。"""
-
-    def __init__(self, seed, window):
-        self.seed = seed
-        span = f"{_time(seed['start_time'])} 至 {_time(seed['end_time'])}"
-        self.text = f"这道工序在正式计划里排在 {span}，因不重排时段（{window_label(window)}）保持原安排"
-
-    @staticmethod
-    def action(fix):
-        return f"请{fix}，或{_SHORTEN}。"
-
-    def calendar_unproven(self):
-        """按现在的日历算不出这条保留安排的完工时间（班次里找不到可排时间或超出工时范围）。"""
-        return issue("locked_calendar_unproven", f"{self.text}，但按现在的工作日历或外协周期算不出这道工序的完工时间。"
-                     + _KEEP + self.action("核对相关的工作日历、个人日历、班次或外协周期"))
-
-
-class _Context:
-    def __init__(self, checks: PreflightChecks, calendar, downtimes, settings, batches, finished):
-        self.checks, self.calendar, self.downtimes, self.settings = checks, calendar, downtimes, settings
-        self.finished = finished
-        self.batches = {row["batch_id"]: row for row in batches}
-
-
-def _resource_problem(held: _Held, gaps):
-    found = [item["code"] for item in gaps]
-    reasons = [_RESOURCE_REASONS[code] for code in found if code in _RESOURCE_REASONS]
-    if len(reasons) < len(found):
-        reasons.append("这道工序的工种、自制外协或供应商资料和原安排对不上")
-    seed = held.seed
-    return issue("locked_resource_invalid",
-        f"{held.text}，用的是设备 {_name(seed['machine_id'])}、人员 {_name(seed['operator_id'])}，但"
-        + "、".join(reasons) + "。" + _KEEP + held.action("到资料总览核对设备、人员和工种"))
-
-
-def _release_problem(held: _Held, batch, problem: ArrangementProblem):
-    if problem.code == "before_ready_date":
-        return issue("locked_before_ready_date", f"{held.text}，但这批的齐套日期是 {batch['ready_date']}，比原安排晚。"
-                     + _KEEP + held.action("到批次管理核对齐套日期"))
-    day = problem.material_day
-    late = f"本序物料要到 {day} 才到齐" if day else "本序物料还没到齐"
-    return issue("locked_material_late", f"{held.text}，但{late}。" + _KEEP + held.action("到批次管理核对物料到料"))
-
-
-def _timing_problem(context: _Context, held: _Held, op, batch):
-    seed = held.seed
-    overlap = downtime_overlap(seed, context.downtimes)
-    if overlap is not None:
-        return issue("locked_downtime_conflict",
-            f"{held.text}（设备 {seed['machine_id']}），但这台设备在 {_time(overlap[0])} 至 {_time(overlap[1])} 有停机。"
-            "保留的安排排产时原样保留、不会避开停机，排出的方案都不能采用。" + held.action("到工作日历核对这条停机"))
-    if seed["start_time"] == seed["end_time"]:
-        return _point_problem(context, held, op, batch)
-    try:
-        conflict = _duration_conflict(context, seed, op, batch)
-    except BusinessError:
-        return held.calendar_unproven()
-    if conflict:
-        return issue("locked_calendar_conflict",
-            f"{held.text}（设备 {seed['machine_id']}、人员 {seed['operator_id']}），但按现在的工作日历、个人日历和效率重算，"
-            "这道工序的开工、完工时间和这段安排对不上（例如其间改成了休息或请假，或工时、效率改过）。" + _KEEP + held.action("到工作日历或这个人的个人日历核对这几天"))
-    return None
-
-
-def _duration_conflict(context: _Context, seed, op, batch):
-    downtimes = context.downtimes.get(seed["machine_id"], ())
-    return calendar_duration_conflict(context.calendar, arrangement_row(seed),
-                                      algo_operation(stored_batch_operation(op), None), stored_batch(batch), downtimes)
-
-
-def _point_problem(context: _Context, held: _Held, op, batch):
-    """零工时安排与采用同口径：按现在的工时、班次和效率，这个时刻本身要成立。"""
-    seed = held.seed
-    try:
-        start, _end = estimate_point_event(context.calendar, setup_hours=op["setup_hours"], unit_hours=op["unit_hours"],
-            quantity=target_quantity(op["piece_id"], batch["quantity"])[1], machine_id=seed["machine_id"],
-            operator_id=seed["operator_id"], priority=batch["priority"], start=seed["start_time"])
-    except PointEventError as exc:
-        reason = "这道工序现在有工时，不再是零工时工序。" if exc.code == "point_duration_nonzero" else str(exc)
-    except BusinessError:
-        return held.calendar_unproven()
-    else:
-        if start == seed["start_time"]:
-            return None
-        reason = f"按现在的工作日历，这一刻不能开工，最早要到 {_time(start)}。"
-    return issue("locked_point_conflict", f"{held.text}，原安排是开工即完工的零工时安排，但{reason}"
-                 + _KEEP + held.action("到批次管理核对这道工序的工时，或到工作日历核对这一天"))
-
-
-def _external_problem(context: _Context, held: _Held, op):
-    seed = held.seed
-    if external_holds_resources(arrangement_row(seed)):
-        return issue("locked_external_resource_conflict",
-            f"{held.text}，原安排占着设备 {_name(seed['machine_id'])}、人员 {_name(seed['operator_id'])}，"
-            "但这道工序现在是外协，外协安排不能占本厂设备人员。" + _KEEP + held.action("到批次管理核对这道工序的自制外协设置"))
-    days = context.checks.external_days(op)
-    expected = context.calendar.add_calendar_days(seed["start_time"], days)
-    if expected == seed["end_time"]:
-        return None
-    return issue("locked_external_cycle_conflict",
-        f"{held.text}，但这道外协工序现在的周期是 {number_text(days)} 天，按工作日历应在 {_time(expected)} 回厂，"
-        "和原安排的回厂时间对不上（例如改过外协周期或合并分组）。" + _KEEP + held.action("到批次管理核对这道工序的外协周期"))
-
-
-def _build_seq_prefix(items):
-    if not items:
-        return (), ()
-    by_seq = {}
-    for seq, finish in items:
-        prev = by_seq.get(seq)
-        if prev is None or finish > prev:
-            by_seq[seq] = finish
-    seqs = []
-    max_finishes = []
-    running_max = None
-    for seq in sorted(by_seq):
-        finish = by_seq[seq]
-        if running_max is None or finish > running_max:
-            running_max = finish
-        seqs.append(seq)
-        max_finishes.append(running_max)
-    return tuple(seqs), tuple(max_finishes)
-
-
-def _prefix_max_before(prefix, seq):
-    seqs, max_finishes = prefix
-    idx = bisect_left(seqs, seq) - 1
-    return max_finishes[idx] if idx >= 0 else None
-
-
-def _completed(facts, operations):
-    """{批次: 已完工前缀索引与明细}：排产计算以实际完工为准，同批后道的保留安排不能早于它开工。"""
-    raw = defaultdict(list)
-    for op in operations:
-        ref = facts.operation_refs.get(op["id"])
-        if ref is None:
-            continue
-        projection = facts.execution_projections[ref]
-        if projection.execution_state != "complete":
-            continue
-        raw[op["batch_id"]].append((op, parse_operation_event_time(projection.confirmed_finish)))
-    result = {}
-    for batch_id, entries in raw.items():
-        all_items = [(op["seq"], finish) for op, finish in entries]
-        shared_items = [(op["seq"], finish) for op, finish in entries if op["piece_id"] is None]
-        by_piece_items = defaultdict(list)
-        for op, finish in entries:
-            if op["piece_id"] is not None:
-                by_piece_items[op["piece_id"]].append((op["seq"], finish))
-        result[batch_id] = {
-            "entries": tuple(entries),
-            "all": _build_seq_prefix(all_items),
-            "shared": _build_seq_prefix(shared_items),
-            "by_piece": {piece_id: _build_seq_prefix(items) for piece_id, items in by_piece_items.items()},
-        }
-    return result
-
-
-def _finish_problem(context: _Context, held: _Held, op):
-    """与排产计算同口径（分件只比同一件和共同工序）：保留的安排早于同批已完工前道的实际完工，整次排产会被拦下。"""
-    batch_finished = context.finished.get(op["batch_id"])
-    if not batch_finished:
-        return None
-    start_time = held.seed["start_time"]
-    seq = op["seq"]
-    piece_id = op["piece_id"]
-    if piece_id is None:
-        max_finish = _prefix_max_before(batch_finished["all"], seq)
-        if max_finish is None or start_time >= max_finish:
-            return None
-    else:
-        shared_max = _prefix_max_before(batch_finished["shared"], seq)
-        piece_prefix = batch_finished["by_piece"].get(piece_id)
-        piece_max = _prefix_max_before(piece_prefix, seq) if piece_prefix is not None else None
-        if (shared_max is None or start_time >= shared_max) and (piece_max is None or start_time >= piece_max):
-            return None
-    for done, finish in batch_finished["entries"]:
-        related = done["piece_id"] is None or piece_id is None or done["piece_id"] == piece_id
-        if related and done["seq"] < seq and start_time < finish:
-            return issue("locked_predecessor_finish_conflict",
-                f"{held.text}，但同批前道第 {done['seq']} 道（{done['op_type_name']}）实际 {_time(finish)} 才完工，"
-                "晚于这个安排的开工，排产会被拦下。" + held.action("到现场记录核对前道的实际完工时间"))
-    return None
-
-
-def _seed_problem(context: _Context, held: _Held, op):
-    """与候选采用逐行复核同一顺序：先资料和资格、物料和齐套日期，再按自制外协核对占用和时长。"""
-    finish = _finish_problem(context, held, op)
-    if finish is not None:
-        return finish
-    seed = held.seed
-    batch = context.batches[op["batch_id"]]
-    raw = dict(op, machine_id=seed["machine_id"], operator_id=seed["operator_id"])
-    problem = arrangement_problem(context.checks, batch, raw, seed["start_time"], context.settings)
-    if problem is not None:
-        return (_resource_problem(held, problem.gaps) if problem.code == "resource_invalid"
-                else _release_problem(held, batch, problem))
-    if seed["source"] == "internal":
-        return _timing_problem(context, held, op, batch)
-    return _external_problem(context, held, op)
-
-
-def _cycle_problem(held: _Held, cycle):
-    """合并外协组已有实际周期 ``cycle``（开始, 结束）时，同组未报工成员的保留安排必须与它一致，否则排产会拒绝整次计算。"""
-    seed = held.seed
-    if (seed["start_time"], seed["end_time"]) == cycle:
-        return None
-    start, end = cycle
-    head = f"合并外协组已按报工确认实际周期 {_time(start)} 至 {_time(end)}，但同组"
-    return issue("external_cycle_locked_conflict", head + held.text + "，排产会原样保留它，和实际周期对不上，排产会被拦下。"
-                 f"请到现场记录核对同组报工的实际时间；报工无误时，请{_SHORTEN}。")
+from .schedule_occupancy_constraints import ResourceOverlapConflict
 
 
 def _skipped_freeze(held, batches):
     if not held.skipped_batch_ids:
         return []
     refs = {row["batch_id"]: row["ref"] for row in batches}
-    message = (f"这批后面工序的原安排在不重排时段（{window_label(held.hold_window)}）内，但前面还有没报工的工序原安排"
-               "排在排产起日之前，或者还没排过，整批前后顺序保不住，这次这批不保留原安排，会和其它工序一起重排。"
-               "如前道其实已经开工或做完，请先到现场记录登记报工再排产，就能保留后道的原安排。")
-    return [issue("freeze_window_skipped", message, batch_ref=refs[batch_id], batch_id=batch_id)
-            for batch_id in sorted(held.skipped_batch_ids)]
+    message = (
+        f"这批后面工序的原安排在不重排时段（{window_label(held.hold_window)}）内，但前面还有没报工的工序原安排"
+        "排在排产起日之前，或者还没排过，整批前后顺序保不住，这次这批不保留原安排，会和其它工序一起重排。"
+        "如前道其实已经开工或做完，请先到现场记录登记报工再排产，就能保留后道的原安排。"
+    )
+    return [
+        issue("freeze_window_skipped", message, batch_ref=refs[batch_id], batch_id=batch_id)
+        for batch_id in sorted(held.skipped_batch_ids)
+    ]
 
 
-def _held(facts, version, operations, held_ids, *, start, hold_window_bounds):
-    return held_arrangements(
-        prev_version=version, facts=facts, start_dt=start,
-        reschedulable_operations=[stored_batch_operation(op) for op in operations if op["id"] in held_ids],
-        hold_window=hold_window_bounds)
+def _marks(seeds, cycles):
+    """{工序: 保留标记}：排产检查结果里每道工序 held 字段的来源，与候选任务行的保留原因同一口径（``facts/retention``）。
+
+    合并外协组按实际周期派生的成员（``cycles``）由组推导保留、不算钉死或不重排时段保留，不标 held；
+    它们照常参与周期冲突核对。"""
+    return {
+        seed["op_id"]: {
+            "basis": "batch_pinned" if seed["seed_source"] == BATCH_PINNED_SEED_SOURCE else "hold_window",
+            "start": seed["start_time"].isoformat(),
+            "end": seed["end_time"].isoformat(),
+        }
+        for seed in seeds
+        if seed["op_id"] not in cycles
+    }
 
 
-def _marks(seeds):
-    """{工序: 保留标记}：排产检查结果里每道工序 held 字段的来源。"""
-    return {seed["op_id"]: {"basis": "hold_window",
-                            "start": seed["start_time"].isoformat(), "end": seed["end_time"].isoformat()} for seed in seeds}
-
-
-def held_arrangement_reasons(facts, checks, settings, version, batches, operations, held_ids, cycles,
-                             *, start, hold_window_bounds):
+def held_arrangement_reasons(
+    facts,
+    checks,
+    settings,
+    version,
+    batches,
+    operations,
+    rows,
+    cycles,
+    *,
+    start,
+    hold_window_bounds,
+    execution_projections,
+    closed_out_op_ids,
+    pinned_batch_ids,
+    ledger_changes_by_op,
+):
     """返回 (阻断原因, 提醒, {工序: 保留标记}, 保留安排结果)。
 
-    held_ids 是这次要重排的工序（资料有效、自动分配待补）加上合并外协组派生保留的成员，与排产计算查不重排时段的范围一致；
-    cycles 是这些成员的实际周期（开始, 结束）；其余外协按现在的外协周期、零工时按现在的班次、分件按每件数量复核，与采用同口径；
-    已完工前道的实际完工按 facts.execution_projections 核对；start 是这次排产输入准入时定型的排产起日 00:00（``AdmittedRunInput.dates.start``）。
+    先从存活底盘原排程行扣减已结案与已报工（由执行处置接管）工序，选出钉死批次与不重排时段必须保留的原预约集合，
+    再逐一复核齐套、物料、停机、资源资格、点事件与前后道；纯底盘无冲突全落入不重排时段合法放行。
     """
-    # 没有可重排工序时未求值；不重排时段未启用时直接返回配置停用结果。
-    if not held_ids:
-        return [], [], {}, NOT_HELD
-    if hold_window_bounds is None:
-        return [], [], {}, DISABLED_BY_CONFIG
+    if not pinned_batch_ids and hold_window_bounds is None:
+        return [], [], {}, RetainedArrangements(freeze=DISABLED_BY_CONFIG)
     by_id = {op["id"]: op for op in operations}
-    try:
-        held_obj = _held(facts, version, operations, held_ids, start=start, hold_window_bounds=hold_window_bounds)
-        seeds = held_obj.seed_results
-        if not seeds:
-            return [], _skipped_freeze(held_obj, batches), {}, held_obj
-        held_operators = (
-            {seed["operator_id"] for seed in seeds if seed["operator_id"] is not None}
-            | {op["operator_id"] for op in operations if op["operator_id"] is not None}
-        )
-        context = _Context(
-            checks,
-            facts.calendar(held_operators),
-            held_machine_downtimes(seeds, facts=facts),
-            settings,
-            batches,
-            _completed(facts, operations),
-        )
-        blockers = _seed_blockers(facts, context, seeds, by_id, held_obj.hold_window, cycles)
-    except CandidateRunInputError as exc:
-        return [facts.public_issue(item, by_id[item["op_id"]]) if item.get("op_id") in by_id else item for item in exc.issues], [], {}, None
-    # 合并外协组成员只在不在保留安排里时才由排产按实际周期派生、排产照常出结果；全都在保留安排里排产会直接停下。
-    if held_ids <= held_obj.frozen_op_ids:
-        blockers.append(_all_held())
-    return blockers, _skipped_freeze(held_obj, batches), _marks(seeds), held_obj
-
-
-def _seed_blockers(facts, context: _Context, seeds, by_id, window, cycles):
-    blockers = []
+    retained = retained_arrangements(
+        facts=facts,
+        prev_version=version,
+        start_dt=start,
+        operations=[stored_batch_operation(op) for op in operations],
+        execution_projections=execution_projections,
+        closed_out_op_ids=closed_out_op_ids,
+        pinned_batch_ids=pinned_batch_ids,
+        hold_window=hold_window_bounds,
+    )
+    seeds = retained.seed_results
+    if not seeds:
+        return [], _skipped_freeze(retained.freeze, batches), {}, retained
+    seed_issues = validate_retained_seeds(
+        facts,
+        checks,
+        settings,
+        batches,
+        operations,
+        seeds,
+        start=start,
+        hold_window_bounds=retained.freeze.hold_window,
+        cycles=cycles,
+        ledger_changes_by_op=ledger_changes_by_op,
+    )
+    blocked_op_ids = {item.op_id for item in seed_issues}
+    blockers = [facts.public_issue(item.issue, by_id[item.op_id]) for item in seed_issues]
+    rows_by_op = {row["op_id"]: row for row in rows}
     for seed in seeds:
-        held = _Held(seed, window)
-        op = by_id[seed["op_id"]]
-        problem = _cycle_problem(held, cycles[op["id"]]) if op["id"] in cycles else _seed_problem(context, held, op)
-        if problem is not None:
-            blockers.append(facts.public_issue(problem, op))
+        op_id = seed["op_id"]
+        if op_id in cycles:
+            continue
+        if rows_by_op[op_id]["status"] == "skipped" and op_id not in blocked_op_ids:
+            held = HeldSeedLabel(seed, retained.freeze.hold_window)
+            problem = issue(
+                "locked_operation_excluded",
+                f"{held.text}，但这道工序按当前齐套、资源或前道条件本次被跳过，无法保留原安排。"
+                + KEEP_MESSAGE
+                + held.action("核对该批次齐套、资源设置和前道状态"),
+            )
+            blockers.append(facts.public_issue(problem, by_id[op_id]))
+    return blockers, _skipped_freeze(retained.freeze, batches), _marks(seeds, cycles), retained
+
+
+def _continuation_downtime_blockers(facts, by_id, continuations):
+    """续占只按正时长尾段核停机（``planned_machine_span``）：尾段为零的续占不读停机。"""
+    downtimes = runtime_resource_inputs(facts)
+    blockers = []
+    for op_id, changes in continuations:
+        tail = planned_machine_span(by_id[op_id]["source"], changes["actual_machine_id"],
+                                    changes["continuation_tail_start"], changes["continuation_eta"], completed=False)
+        if tail is None:
+            continue
+        machine_id, tail_start, eta = tail
+        overlap = downtimes.downtime_index(machine_id).between(tail_start, eta)
+        if not overlap:
+            continue
+        span = f"{format_held_time(tail_start)} 至 {format_held_time(eta)}"
+        dt_span = f"{format_held_time(overlap[0][0])} 至 {format_held_time(overlap[0][1])}"
+        problem = issue(
+            "locked_downtime_conflict",
+            f"这道工序正在连续占机（{span}，设备 {machine_id}），但这台设备在 {dt_span} 有停机。"
+            "请到工作日历核对这条停机，或到现场记录调整预计完工时间或登记暂停。",
+        )
+        op = by_id[op_id]
+        blockers.append(facts.public_issue(problem, op, disposition_op=op))
     return blockers
+
+
+def _build_preflight_resource_timelines(
+    active_seeds,
+    continuations,
+    ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
+    outside_occupancies,
+) -> Dict[Tuple[str, str], Tuple[Tuple[datetime, datetime, int, bool], ...]]:
+    """构建预检共用资源时间轴：本工序历史段入历史轴一次，续占尾段与保留预约入计划轴一次，绝不重复塞入自撞。"""
+    timelines: Dict[Tuple[str, str], List[Tuple[datetime, datetime, int, bool]]] = defaultdict(list)
+    for op_id, changes in sorted(ledger_changes_by_op.items()):
+        for seg_start, seg_end, machine_id, operator_id, _ in changes["execution_frozen_segments"]:
+            timelines["machine_id", machine_id].append((seg_start, seg_end, op_id, True))
+            timelines["operator_id", operator_id].append((seg_start, seg_end, op_id, True))
+    for occupancy in outside_occupancies:
+        span = (occupancy.start_time, occupancy.end_time, occupancy.op_id, True)
+        timelines["machine_id", occupancy.machine_id].append(span)
+        timelines["operator_id", occupancy.operator_id].append(span)
+    for op_id, changes in continuations:
+        tail_start, eta = changes["continuation_tail_start"], changes["continuation_eta"]
+        machine_id, operator_id = changes["actual_machine_id"], changes["actual_operator_id"]
+        timelines["machine_id", machine_id].append((tail_start, eta, op_id, False))
+        timelines["operator_id", operator_id].append((tail_start, eta, op_id, False))
+    for seed in active_seeds:
+        if seed["source"] != "internal" or seed["start_time"] >= seed["end_time"]:
+            continue
+        op_id, s_start, s_end = seed["op_id"], seed["start_time"], seed["end_time"]
+        if seed["machine_id"] is not None:
+            timelines["machine_id", seed["machine_id"]].append((s_start, s_end, op_id, False))
+        if seed["operator_id"] is not None:
+            timelines["operator_id", seed["operator_id"]].append((s_start, s_end, op_id, False))
+    return {key: tuple(sorted(intervals)) for key, intervals in timelines.items()}
+
+
+def _overlap_blocker(conflict, *, held_by_op, cont_by_op, window):
+    resource_label = (
+        f"设备 {conflict.resource_id}"
+        if conflict.resource_kind == "machine_id"
+        else f"人员 {conflict.resource_id}"
+    )
+    blamed_op = conflict.op_id
+    other_op = conflict.other_op_id
+    other_start, other_end = conflict.other_start, conflict.other_end
+    if not conflict.other_is_history and conflict.other_op_id in held_by_op and conflict.op_id in cont_by_op:
+        blamed_op, other_op = conflict.other_op_id, conflict.op_id
+        other_changes = cont_by_op[other_op]
+        other_start, other_end = other_changes["continuation_tail_start"], other_changes["continuation_eta"]
+    other_span = f"{format_held_time(other_start)} 至 {format_held_time(other_end)}"
+    if blamed_op in held_by_op:
+        held = HeldSeedLabel(held_by_op[blamed_op], window)
+        cause = "实际生产占用" if conflict.other_is_history else "在制续占占用"
+        disposition_op_id = None if conflict.other_is_history or other_op not in cont_by_op else other_op
+        return blamed_op, disposition_op_id, issue(
+            "locked_execution_resource_overlap",
+            f"{held.text}，但{resource_label}在 {other_span} 已有{cause}。"
+            + KEEP_MESSAGE
+            + held.action("核对现场记录"),
+        )
+    changes = cont_by_op[blamed_op]
+    own_span = f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
+    if conflict.other_is_history:
+        message = (
+            f"这道工序正在连续占机（{own_span}），但{resource_label}在 {other_span} 已有实际生产占用。"
+            "请到现场记录核对报工时间，或调整预计完工时间或登记暂停。"
+        )
+    else:
+        message = (
+            f"这道工序正在连续占机（{own_span}），但{resource_label}在 {other_span} 已有另一道在制工序连续占机。"
+            "请到现场记录核对预计完工时间或登记暂停。"
+        )
+    return blamed_op, blamed_op, issue("locked_execution_resource_overlap", message)
+
+
+def _first_preflight_overlap_conflicts(
+    resource_segments: Mapping[Tuple[str, str], Sequence[Tuple[datetime, datetime, int, bool]]],
+    *,
+    held_op_ids: AbstractSet[int],
+) -> List[ResourceOverlapConflict]:
+    """按预检归责工序各取首条冲突证据（保留安排优先于续占归责），已取证预约在结束前仍留作后续工序对照。"""
+    conflicts: List[ResourceOverlapConflict] = []
+    blamed: Set[int] = set()
+    for kind, resource_id in sorted(resource_segments):
+        history_latest: Optional[Tuple[datetime, datetime, int]] = None
+        active_planned: Dict[int, Tuple[datetime, datetime, int]] = {}
+        active_cont: Dict[int, Tuple[datetime, datetime, int]] = {}
+        unblamed_planned: Dict[int, int] = {}
+        unblamed_held: Dict[int, Tuple[datetime, datetime, int]] = {}
+        planned_expiry: List[Tuple[datetime, int]] = []
+        for idx, (start, end, op_id, is_history) in enumerate(resource_segments[kind, resource_id]):
+            while planned_expiry and planned_expiry[0][0] <= start:
+                expired = heappop(planned_expiry)[1]
+                active_planned.pop(expired, None)
+                active_cont.pop(expired, None)
+                unblamed_planned.pop(expired, None)
+                unblamed_held.pop(expired, None)
+            if is_history:
+                for p_idx, p_op_id in list(unblamed_planned.items()):
+                    conflicts.append(ResourceOverlapConflict(p_op_id, kind, resource_id, start, end, op_id, True))
+                    blamed.add(p_op_id)
+                    unblamed_planned.pop(p_idx, None)
+                    unblamed_held.pop(p_idx, None)
+                if history_latest is None or end > history_latest[0]:
+                    history_latest = (end, start, op_id)
+                continue
+            is_held = op_id in held_op_ids
+            if not is_held and held_op_ids:
+                for p_idx, (p_start, p_end, p_op_id) in list(unblamed_held.items()):
+                    conflicts.append(ResourceOverlapConflict(op_id, kind, resource_id, p_start, p_end, p_op_id, False))
+                    blamed.add(p_op_id)
+                    unblamed_held.pop(p_idx, None)
+                    unblamed_planned.pop(p_idx, None)
+                if op_id not in blamed and active_cont:
+                    p_start, p_end, p_op_id = next(iter(active_cont.values()))
+                    conflicts.append(ResourceOverlapConflict(op_id, kind, resource_id, p_start, p_end, p_op_id, False))
+                    blamed.add(op_id)
+            elif op_id not in blamed and active_planned:
+                p_start, p_end, p_op_id = next(iter(active_planned.values()))
+                conflicts.append(ResourceOverlapConflict(op_id, kind, resource_id, p_start, p_end, p_op_id, False))
+                blamed.add(op_id)
+            if op_id not in blamed and history_latest is not None and history_latest[0] > start:
+                conflicts.append(
+                    ResourceOverlapConflict(op_id, kind, resource_id, history_latest[1], history_latest[0], history_latest[2], True)
+                )
+                blamed.add(op_id)
+            active_planned[idx] = (start, end, op_id)
+            if not is_held:
+                active_cont[idx] = (start, end, op_id)
+            if op_id not in blamed:
+                unblamed_planned[idx] = op_id
+                if is_held:
+                    unblamed_held[idx] = (start, end, op_id)
+            heappush(planned_expiry, (end, idx))
+    return conflicts
 
 
 def held_execution_overlap_reasons(
     facts,
     operations,
-    held_obj,
+    active_seeds,
     outside_occupancies,
-    closed_selected,
     *,
-    active_held_op_ids,
+    hold_window,
+    ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
 ):
-    """不重排保留安排撞上所选执行种子或范围外已知实占时，在排产检查阶段即精准指出冲突工序与时段。"""
-    if held_obj is None:
-        return []
-    active_seeds = [seed for seed in held_obj.seed_results if seed["op_id"] in active_held_op_ids]
-    if not active_seeds:
-        return []
-    actual_timelines = proven_actual_resource_timelines(
-        facts, operations, closed_selected, outside_occupancies
-    )
-    conflicts = find_held_occupancy_conflicts(active_seeds, actual_timelines)
-    if not conflicts:
+    """统一核对预检侧在制续占尾段停机冲突，以及续占尾段、保留安排与历史实占的资源重叠。"""
+    continuations = [
+        (op_id, changes)
+        for op_id, changes in sorted(ledger_changes_by_op.items())
+        if changes["disposition_kind"] == "continuation"
+    ]
+    if not active_seeds and not continuations:
         return []
     by_id = {op["id"]: op for op in operations}
-    window = held_obj.hold_window
-    blockers = []
-    for seed in active_seeds:
-        conflict = conflicts.get(seed["op_id"])
-        if conflict is None:
-            continue
-        held = _Held(seed, window)
-        resource_label = (
-            f"设备 {conflict.resource_id}"
-            if conflict.resource_kind == "machine_id"
-            else f"人员 {conflict.resource_id}"
+    blockers = _continuation_downtime_blockers(facts, by_id, continuations)
+    timelines = _build_preflight_resource_timelines(
+        active_seeds, continuations, ledger_changes_by_op, outside_occupancies
+    )
+    held_by_op = {seed["op_id"]: seed for seed in active_seeds}
+    conflicts = _first_preflight_overlap_conflicts(timelines, held_op_ids=held_by_op.keys())
+    if not conflicts:
+        return blockers
+    cont_by_op = dict(continuations)
+    return blockers + [
+        facts.public_issue(
+            problem,
+            by_id[blamed_op],
+            disposition_op=None if disposition_op_id is None else by_id[disposition_op_id],
         )
-        actual_span = f"{_time(conflict.other_start)} 至 {_time(conflict.other_end)}"
-        problem = issue(
-            "locked_execution_resource_overlap",
-            f"{held.text}，但{resource_label}在 {actual_span} 已有实际生产占用。"
-            + _KEEP
-            + held.action("核对现场记录"),
+        for conflict in conflicts
+        for blamed_op, disposition_op_id, problem in (
+            _overlap_blocker(conflict, held_by_op=held_by_op, cont_by_op=cont_by_op, window=hold_window),
         )
-        blockers.append(facts.public_issue(problem, by_id[seed["op_id"]]))
-    return blockers
-
-
-def _all_held():
-    """要重排的工序全都原样保留时，排产计算没有可排的工序会直接停下；排产检查先说清楚。"""
-    return issue("all_tasks_held", "选中批次里要排的工序都落在不重排时段里，排产会原样保留它们，这次没有可以重新排的工序，"
-                 f"排产会直接停下。请多勾选要排的批次，或{_SHORTEN}。")
+    ]

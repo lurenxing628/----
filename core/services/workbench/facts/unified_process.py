@@ -5,8 +5,9 @@ from core.services.scheduler.run.optimizer.shared_process import UNIFIED_PROCESS
 
 from .candidate_artifact import scoring_scope_record
 from .candidate_values import corrupt
+from .decision_selection_explanation import objective_winner_reason_text
 
-PROCESS_CANDIDATE_FIELDS = ("candidate_ref", "label", "status", "representative_objectives", "origin",
+PROCESS_CANDIDATE_FIELDS = ("candidate_ref", "label", "strategy_role", "status", "representative_objectives", "origin",
                      "first_found_elapsed_ms", "search_evidence_ref")
 _ACTION_COUNTERS = ("evaluation_count", "verified_evaluation_count", "new_decisions", "reused_decisions")
 
@@ -36,8 +37,8 @@ def _stages(actions, phase_seconds):
             for phase, rows in grouped.items()]
 
 
-def prepare_unified_process(process):
-    """Build shared objective descriptors, scope records, event index and per-objective actions once."""
+def prepare_unified_process(process, *, strategy_winner_reasons=None):
+    """Build shared objective descriptors, scope records, event index, winner reasons and per-objective actions once."""
     objectives = [_objective(name) for name in process["target_objectives"]]
     scopes = {scope_ref: scoring_scope_record(scope, scheduled=scope["scheduled_operation_refs"],
                                               complete=scope["complete_batch_refs"])
@@ -49,6 +50,11 @@ def prepare_unified_process(process):
     actions_by_objective = {name: [] for name in process["target_objectives"]}
     for action in process["actions"]:
         actions_by_objective.setdefault(action["search_objective"], []).append(action)
+    winner_reasons = {
+        name: (code, objective_winner_reason_text(code))
+        for name in process["target_objectives"]
+        for code in (None if strategy_winner_reasons is None else strategy_winner_reasons[name],)
+    }
     return {
         "objectives": objectives,
         "by_objective": {row["name"]: row for row in objectives},
@@ -56,6 +62,7 @@ def prepare_unified_process(process):
         "events": events,
         "actions_by_objective": actions_by_objective,
         "first_complete_elapsed_ms": min(first_complete) if first_complete else None,
+        "winner_reasons": winner_reasons,
     }
 
 
@@ -76,6 +83,7 @@ def project_objective_process(process, *, objective, shared):
         points.append({**point, "phase": source["phase"], "verified": source["verified"],
                        "primary_value": point["score"][field_order.index(key)]})
     actions = shared["actions_by_objective"].get(objective, [])
+    winner_reason_code, winner_reason_text = shared["winner_reasons"][objective]
     return {
         "summary": {
             "elapsed_ms": process["elapsed_ms"],
@@ -85,7 +93,12 @@ def project_objective_process(process, *, objective, shared):
         },
         "budget": process["budget"],
         "selected_objective": descriptor,
-        "progress": {"points": points, "sampling": target["sampling"]},
+        "progress": {
+            "points": points,
+            "sampling": target["sampling"],
+            "winner_reason_code": winner_reason_code,
+            "winner_reason_text": winner_reason_text,
+        },
         "actions": actions,
         "stages": _stages(actions, process["budget"]["objectives"][objective]["phase_elapsed_seconds"]),
     }

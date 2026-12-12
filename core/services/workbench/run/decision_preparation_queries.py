@@ -1,8 +1,11 @@
 """Paged preparation requirements and actual type events under one archive."""
 
+from typing import Any, Dict, Optional
+
 from core.algorithm_contracts.changeover_events import CHANGEOVER_METRIC_VERSION
 from core.models.content import read_stored_json
 from core.models.workbench_run_candidate import reference, reject
+from core.services.workbench.facts.arrangement_segments import arrangement_resource_refs
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
 from core.services.workbench.facts.decision_read_models import us_bounds
 from core.services.workbench.facts.preparation_projection import preparation_delta
@@ -99,15 +102,30 @@ def _materialize_prep_row(source, row, window_bounds, *, include_drill: bool):
     return result
 
 
-def _selected_machine(source, filters):
+def admit_preparation_filters(
+    source, filters, *, preload_full_official: bool = False
+) -> Optional[Dict[str, Any]]:
     """Reject a filter naming a batch outside the archive or a machine no saved arrangement or requirement names;
-    returns that machine (None without a machine filter)."""
+    returns that machine (None without a machine filter). When ``preload_full_official`` is True and comparing
+    against ``admission_official``, loads full ``official_json`` at most once (zero full decode on 404)."""
     if filters["section"] == "preparation" and filters["batch_ref"] is not None and filters["batch_ref"] not in source.batch_refs:
         reject("entity_not_found", "所选批次不在这次排产归档的受理范围。", 404)
-    if filters["machine_ref"] is None:
+    machine_ref = filters["machine_ref"]
+    if machine_ref is None:
+        if preload_full_official:
+            source.preload_official()
         return None
+    if preload_full_official:
+        if not source.preload_official_for_resource(
+            "full_candidate",
+            "arranged_resources",
+            machine_ref,
+            ("machine",),
+            include_catalog_machines=True,
+        ):
+            reject("entity_not_found", "所选设备不在这次排产归档的安排与需求范围。", 404)
     # A changeover filter may also name a catalog machine nothing ran on: it simply has no events.
-    machine = source.archive_machines.get(filters["machine_ref"])
+    machine = source.archive_machines.get(machine_ref)
     if machine is None:
         reject("entity_not_found", "所选设备不在这次排产归档的安排与需求范围。", 404)
     return machine
@@ -117,9 +135,37 @@ def _prep_items(source, rows, *, include_drill: bool):
     return [_materialize_prep_row(source, row, source.window_bounds, include_drill=include_drill) for row in rows]
 
 
-def preparation_details(source, filters, *, page: int = 1, size: int = 20):
+def _collect_preparation_resource_refs(section, options, selected_machine, items, summary):
+    refs = {row["ref"] for row in options["machines"]}
+    if selected_machine is not None:
+        refs.add(selected_machine["ref"])
+    if section == "preparation":
+        for item in items:
+            for side in (item["before"], item["after"]):
+                arrangement = side["arrangement"]
+                if arrangement is not None:
+                    refs.update(arrangement_resource_refs(arrangement))
+                elif side["machine"] is not None:
+                    refs.add(side["machine"]["ref"])
+    else:
+        for item in items:
+            refs.add(item["machine_ref"])
+        for side_key in ("before", "after"):
+            for issue in summary[side_key]["issues"]:
+                if issue["code"] == "arrangement_conflict":
+                    refs.add(issue["machine_ref"])
+    return refs
+
+
+def preparation_details(
+    source,
+    filters,
+    *,
+    selected_machine: Optional[Dict[str, Any]],
+    page: int = 1,
+    size: int = 20,
+):
     section = filters["section"]
-    selected_machine = _selected_machine(source, filters)
     options = preparation_options(source, section)
     offset = (page - 1) * size
     if section == "preparation":
@@ -132,22 +178,24 @@ def preparation_details(source, filters, *, page: int = 1, size: int = 20):
     else:
         projection = source.changeovers
         items, total = projection.paged_impacts(filters, offset=offset, size=size)
+    summary = projection.public_summary()
+    resource_refs = _collect_preparation_resource_refs(section, options, selected_machine, items, summary)
     return {"run_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
             "candidate": {"candidate_ref": source.selected_ref, "label": source.selected["label"]},
             "filters": filters, "filter_options": options, "selected_machine": selected_machine, "items": items,
             "page": page_dict(page, size, total, has_more=offset + size < total),
-            "summary": projection.public_summary(),
-            "metric_version": METRIC_VERSION if section == "preparation" else CHANGEOVER_METRIC_VERSION}
+            "summary": summary,
+            "metric_version": METRIC_VERSION if section == "preparation" else CHANGEOVER_METRIC_VERSION,
+            "resource_business_codes": source.resource_business_codes(resource_refs)}
 
 
 def preparation_export_items(source, filters):
-    """Every preparation requirement or type event in ``filters``, in their order, for CSV/XLSX export, and the
-    machine the filter names (None without one): reads no count, page, summary, filter options or UI drill targets."""
-    machine = _selected_machine(source, filters)
+    """Every preparation requirement or type event (plus overlap diagnostics) in already-admitted ``filters``, in
+    their order, for CSV/XLSX export: reads no count, page, summary, filter options or UI drill targets."""
     if filters["section"] == "changeovers":
-        return source.changeovers.impacts(filters), machine
+        return source.changeovers.export_items(filters)
     return _prep_items(source, source.repo.preparation_operation_rows(
-        source.run["run_ref"], source.side_key("reference"), source.selected_ref, filters=filters), include_drill=False), machine
+        source.run["run_ref"], source.side_key("reference"), source.selected_ref, filters=filters), include_drill=False)
 
 
 def read_preparation_details(
@@ -161,5 +209,10 @@ def read_preparation_details(
     size: int = 20,
 ):
     with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
+        selected_machine = admit_preparation_filters(
+            source, filters, preload_full_official=filters["section"] == "preparation"
+        )
         snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
-        return preparation_details(source, filters, page=page, size=size), snapshot
+        return preparation_details(
+            source, filters, selected_machine=selected_machine, page=page, size=size
+        ), snapshot

@@ -24,6 +24,8 @@ _HOLD_FAILURES = {
                                "请重新做排产检查，按检查结果处理后再排产。",
     "execution_completed_downstream_before_actual_finish": "要原样保留的安排排在同批已完工前道的实际完工之前，这次排产没有完成。"
                      "请重新做排产检查，按检查结果把不重排时段改短或不设，或到现场记录核对前道的实际完工时间。",
+    "execution_continuation_downstream_before_eta": "后续工序的开工早于同批在制续占前道的预计完工时间，这次排产没有完成。"
+                     "请重新做排产检查，到现场记录核对前道预计完工时间或报工后再排产。",
 }
 _CHINESE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -90,5 +92,6 @@ def scope_input_values(settings):
 
 
 def scope_summary(settings):
+    """受理时有效排产范围摘要（含自动带入的在用计划底盘批次与手选增补批次），供排产记录列表与详情共用。"""
     return {**scope_input_values(settings), "batch_count": len(settings["batch_refs"]),
             "selection": "explicit_batches", "basis": "captured_at_run_admission"}

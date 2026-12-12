@@ -1,15 +1,17 @@
 """Project one candidate's saved requirement onto its workspace operations."""
 
 from .operation_effort_evidence import archived_standard_effort, saved_operation_efforts
-from .preflight_dependencies import material_deferred_ids
 from .preparation_projection import operation_allocation, project_operation_effort
 
 
 def candidate_operation_effort_projection(source):
     facts = source.facts
-    runtime = saved_operation_efforts(source.receipt.operation_effort, identities=facts.operations)
+    runtime = saved_operation_efforts(
+        source.receipt.operation_effort_for(source.candidate["candidate_ref"]),
+        identities=facts.operations,
+    )
     arranged = {row["operation_ref"]: row for row in source.raw_tasks}
-    deferred = material_deferred_ids(source.disposition.values(), source.capture["input"].settings)
+    deferred = source.material_deferred_reasons
     result = {}
     for ref in sorted(set(arranged) | set(source.disposition)):
         operation, execution = facts.operation(ref), facts.execution[ref]

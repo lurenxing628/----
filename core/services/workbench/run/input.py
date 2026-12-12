@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from functools import cached_property
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
@@ -18,14 +19,13 @@ from typing import (
     Sequence,
     Set,
     Tuple,
-    cast,
 )
 
 from core.algorithm_contracts.operation_effort import OperationEffort
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.models.batch import Batch
 from core.models.batch_operation import BatchOperation
-from core.models.enums import OperationRequirementRole, ScheduleBasisKind, SourceType
+from core.models.enums import ScheduleBasisKind, SourceType
 from core.models.schedule_config_runtime_snapshot import ScheduleConfigSnapshot
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
@@ -33,6 +33,13 @@ from core.models.workbench_preflight import AdmittedRunInput, HoldWindowSpec, ho
 from core.models.workbench_run_compute import CandidateRunInputError
 from core.services.execution.ledger_reader import AdmittedExecutionProjections
 from core.services.scheduler.execution.execution_ledger_adapter import operation_ledger_revision
+from core.services.scheduler.run.fixed_topology import (
+    RetentionFixedBounds,
+    RetentionTopology,
+    apply_fixed_windows,
+    build_retention_fixed_bounds,
+    build_retention_topology,
+)
 from core.services.scheduler.run.schedule_input_builder import build_algo_operations
 from core.services.scheduler.run.schedule_input_contracts import (
     ExecutionGuardState,
@@ -48,7 +55,6 @@ from core.services.workbench.facts.plan_closeout import (
     format_split_merged_cycle_message,
     official_scope,
 )
-from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.run_input_rows import (
     admitted_classification,
     batch_model,
@@ -61,9 +67,9 @@ from core.services.workbench.facts.run_input_rows import (
 
 from .input_config import candidate_config
 from .input_effort import prepare_operation_efforts
-from .input_execution import execution_guards
+from .input_execution import execution_guards, machine_changeover_background
 from .input_external import execution_groups, external_execution_cycles, verified_external_contexts
-from .input_runtime import prepare_seed_preparation
+from .input_runtime import RetainedArrangements, prepare_seed_preparation, resolve_retained_arrangements
 
 if TYPE_CHECKING:
     from core.models.workbench_piece_adoption import PieceAdoptionScope
@@ -96,7 +102,7 @@ def selected_rows(facts: PreflightFacts, batch_refs) -> Tuple[List[Dict[str, Any
     return raw_batches, [row for row in facts.capture.business_table("BatchOperations") if row["batch_id"] in batch_ids]
 
 
-def selection_piece_scope(raw_batches, operations) -> Optional[PieceAdoptionScope]:
+def _selection_piece_scope(raw_batches, operations) -> Optional[PieceAdoptionScope]:
     """所选范围的分件前后关系，建不出来即拒绝这次排产；所选工序都没有分件号时为 None。"""
     if not any(row["piece_id"] is not None for row in operations):
         return None
@@ -112,7 +118,7 @@ def selection_piece_scope(raw_batches, operations) -> Optional[PieceAdoptionScop
 def select_scope(facts: PreflightFacts, batch_refs) -> SelectedScope:
     """不经排产检查的入口（后台计算、候选与试调采用核对）筛出这次排产的范围。"""
     raw_batches, operations = selected_rows(facts, batch_refs)
-    return SelectedScope(raw_batches, operations, selection_piece_scope(raw_batches, operations))
+    return SelectedScope(raw_batches, operations, _selection_piece_scope(raw_batches, operations))
 
 
 @dataclass(frozen=True)
@@ -132,15 +138,16 @@ class PreparedBusinessInput:
     seeds: SeedPreparation
     piece_scope: Optional[PieceAdoptionScope]
     has_piece_algo_ops: bool
-    predecessors: Mapping[int, Sequence[int]]
     dispositions: List[Dict[str, Any]]
+    #: ``dispositions`` 连成的真实工艺关系（普通链或分件图）：固定时窗、分件前道与底盘保留复核共用这一份。
+    topology: RetentionTopology
     baseline_version: int
-    #: 所选与上一版正式计划所涉批次中，在结案判定起点（候选是这次排产起日 00:00，试调采用是来源排产的起日 00:00）
+    #: 所选与上一版正式计划在用底盘批次中，在结案判定起点（候选是这次排产起日 00:00，试调采用是来源排产的起日 00:00）
     #: 已整批结案或已退出当前正式计划的批次；采用时退出新正式计划。
     closed_out_batch_ids: FrozenSet[str]
     #: ``operations`` 中属于 ``closed_out_batch_ids`` 的工序编号集合，供准入读模型与分件采用复核直接消费。
     closed_out_op_ids: FrozenSet[int]
-    #: 上一版正式计划自身工序剔除已结案批次后的活跃正式范围；采用必须覆盖它。
+    #: 上一版正式计划在用底盘的工序剔除已结案批次后的活跃正式范围；采用必须覆盖它。
     active_official_op_ids: FrozenSet[int]
     allowed_op_ids: Set[int]
     missing_internal_resource_op_ids: Set[int]
@@ -153,11 +160,21 @@ class PreparedBusinessInput:
     # complete; only build_result_summary subtracts from it, on the same clock. Not the search budget clock.
     t0: float
 
+    @cached_property
+    def fixed_bounds(self) -> RetentionFixedBounds:
+        """当前种子集合一次求出的固定边界（最晚前道完工 + 最早异组固定后道身份），供复核、求解与诊断复用。"""
+        return build_retention_fixed_bounds(
+            self.topology,
+            operations=self.operations,
+            seed_results=self.seeds.seed_results,
+            execution_facts=self.execution_guard.execution_facts,
+        )
+
 
 def _stamped_solver_seeds(business: PreparedBusinessInput) -> SeedPreparation:
-    """只为最终进入求解的实绩种子按需生成一次稳定修订指纹，不在预检/试调/未入选工序上提前哈希。"""
+    """只为最终进入求解的实绩/续占种子按需生成一次稳定修订指纹，不在预检/试调/未入选工序上提前哈希。"""
     raw_seeds = business.seeds.seed_results
-    if not any(seed["seed_source"] == "execution_fact" for seed in raw_seeds):
+    if not any(seed["seed_source"] in ("execution_fact", "wip_continuation") for seed in raw_seeds):
         return business.seeds
     execution_facts = business.execution_guard.execution_facts
     operation_refs = business.facts.operation_refs
@@ -170,59 +187,77 @@ def _stamped_solver_seeds(business: PreparedBusinessInput) -> SeedPreparation:
                 execution_facts[seed["op_id"]],
             ),
         }
-        if seed["seed_source"] == "execution_fact"
+        if seed["seed_source"] in ("execution_fact", "wip_continuation")
         else seed
         for seed in raw_seeds
     ]
     return replace(business.seeds, seed_results=stamped)
 
 
-def prepare_solver_input(business: PreparedBusinessInput) -> SolverInput:
-    solver_op_ids = {op.id for op in business.algo_ops}
-    active_predecessors = (
-        {
-            op_id: tuple(pred for pred in preds if pred in solver_op_ids)
-            for op_id, preds in business.predecessors.items()
-            if op_id in solver_op_ids
-        }
-        if business.has_piece_algo_ops
-        else {}
-    )
-    seeds = _stamped_solver_seeds(business)
+def prepare_solver_input(
+    business: PreparedBusinessInput,
+    *,
+    base_solver_input: Optional[SolverInput] = None,
+) -> SolverInput:
+    if base_solver_input is None:
+        solver_op_ids = {op.id for op in business.algo_ops}
+        predecessors = business.topology.predecessor_ids_by_op_id
+        active_predecessors = (
+            {op_id: tuple(p for p in predecessors[op_id] if p in solver_op_ids) for op_id in sorted(solver_op_ids)}
+            if business.has_piece_algo_ops
+            else {}
+        )
+        seeds = _stamped_solver_seeds(business)
+        batches = {bid: b for bid, b in business.batches.items() if bid not in business.closed_out_batch_ids}
+        background = machine_changeover_background(business.facts, business.execution_projections)
+    else:
+        # 策略卡基于已打过实绩修订指纹的硬底派生：直接复用硬底的活跃前序、在排批次、换型背景与已盖章实绩种子。
+        active_predecessors = base_solver_input.predecessors
+        seeds = business.seeds
+        batches = base_solver_input.batches
+        background = base_solver_input.changeover_background
+    algo_ops = business.algo_ops
+    if seeds.to_schedule:
+        algo_ops, to_schedule = apply_fixed_windows(
+            topology=business.topology,
+            algo_ops=algo_ops,
+            to_schedule=seeds.to_schedule,
+            fixed_bounds=business.fixed_bounds,
+        )
+        if to_schedule is not seeds.to_schedule:
+            seeds = replace(seeds, to_schedule=to_schedule)
+    effort_by_op = {effort.op_id: effort for effort in business.operation_efforts}
+    seed_by_op = {seed["op_id"]: seed for seed in seeds.seed_results}
+    required_hours_by_op_id: Dict[int, float] = {}
+    for op in algo_ops:
+        if op.source != SourceType.INTERNAL.value:
+            continue
+        effort = effort_by_op[op.id]
+        if effort.required_standard_hours is not None:
+            required_hours_by_op_id[op.id] = float(effort.required_standard_hours)
+        else:
+            seed = seed_by_op[op.id]
+            required_hours_by_op_id[op.id] = max(0.0, (seed["end_time"] - seed["start_time"]).total_seconds() / 3600.0)
     return SolverInput(
-        batches={
-            batch_id: batch
-            for batch_id, batch in business.batches.items()
-            if batch_id not in business.closed_out_batch_ids
-        },
-        algo_ops=business.algo_ops,
-        to_schedule=seeds.to_schedule,
-        config=business.config,
-        start=business.start,
-        end_date=business.end_date,
+        batches=batches,
+        algo_ops=algo_ops, to_schedule=seeds.to_schedule, config=business.config,
+        start=business.start, end_date=business.end_date,
         readiness_gate_enabled=business.readiness_gate_enabled,
-        seeds=seeds,
-        # A new-schedule internal requirement is internal_operation_effort's, so its hours are always set.
-        required_hours_by_op_id={
-            effort.op_id: cast(float, effort.required_standard_hours)
-            for effort in business.operation_efforts
-            if effort.requirement_role == OperationRequirementRole.NEW_SCHEDULE.value
-            and effort.source == SourceType.INTERNAL.value
-        },
-        predecessors=active_predecessors,
+        seeds=seeds, required_hours_by_op_id=required_hours_by_op_id, predecessors=active_predecessors,
+        changeover_background=background,
     )
 
 
 def prepare_business_input(
-    conn,
     run_input: AdmittedRunInput,
     execution_projections: AdmittedExecutionProjections,
     *,
     facts: PreflightFacts,
     selection: SelectedScope,
+    evaluated_at: datetime,
     config_snapshot: Optional[ScheduleConfigSnapshot] = None,
     baseline: Optional[Mapping[str, Any]] = None,
-    held: Any = None,
+    held: Optional[RetainedArrangements] = None,
     preflight: Optional[PreparedPreflight] = None,
     admitted_dispositions: Any = _CLASSIFY_CURRENT,
     include_efforts: bool = True,
@@ -246,38 +281,37 @@ def prepare_business_input(
     ``readiness_end_for`` is a trial adoption's day each operation's readiness is judged by, by operation ref
     (``trial.materials.trial_readiness_end``); a run without it classifies by its own settings.
     ``include_outside_occupancies`` skips candidate-level outside occupancy loading when trial adoption already
-    validated occupancies through ``TrialValidator.evaluate_saved``.
+    validated occupancies through ``TrialValidator.evaluate``.
     """
     settings, dates = run_input.settings, run_input.dates
     if preflight is None:
         preflight_rows, resolved_ready_dates = None, ready_dates
     else:
         preflight_rows, resolved_ready_dates = preflight.evaluation_rows, preflight.ready_dates_by_batch
-    with candidate_read_snapshot(conn):
-        batches, operations, predecessors, base_config, cfg, prev_version = (
+    with facts.read_snapshot():
+        batches, operations, base_config, cfg, prev_version = (
             _prepare_scope_and_config(
                 facts, settings, selection, config_snapshot, baseline, ready_dates=resolved_ready_dates
             )
         )
         projections = execution_projections.by_ref
+        chassis = facts.active_chassis_scope(prev_version)
         if admitted_official_scope is not None:
             scope = admitted_official_scope
         elif preflight is not None:
             scope = preflight.official_scope
         else:
-            plan_rows = facts.latest_plan_rows(prev_version)
             resolved_closeout = (
                 closeout_by_batch
                 if closeout_by_batch is not None
-                else closeout_scope(facts.tables["BatchOperations"], batches, plan_rows)
+                else closeout_scope(facts.tables["BatchOperations"], batches, chassis.batch_ids)
             )
             scope = official_scope(
                 facts.tables["BatchOperations"],
                 facts.operation_refs,
-                plan_rows,
+                chassis,
                 projections,
                 dates.start,
-                prev_version=prev_version,
                 context_verdicts=facts.context_verdicts,
                 batches_by_id=facts.capture.index("Batches", "batch_id"),
                 closeout_by_batch=resolved_closeout,
@@ -303,11 +337,17 @@ def prepare_business_input(
                         batch_id=batch_id,
                     )
         closed_out_op_ids = frozenset(op.id for op in operations if op.batch_id in closed_out)
-        guard, cycles, dispositions, mutable, guarded_ids, algo_ops, has_piece_algo_ops, seeds = (
+        pinned_batch_ids = frozenset(
+            batch_id for batch_id, batch in batches.items() if batch.pinned and batch_id in chassis.batch_ids
+        )
+        allow_all_seeded = bool(chassis.batch_ids) and readiness_end_for is None
+        guard, cycles, ext_groups, dispositions, mutable, guarded_ids, algo_ops, has_piece_algo_ops, seeds = (
             _prepare_execution_and_seeds(
                 facts=facts, settings=settings, hold_spec=run_input.hold_spec, selection=selection, batches=batches,
                 operations=operations, execution_projections=execution_projections, prev_version=prev_version,
-                active_official=active_official, closed_out_op_ids=closed_out_op_ids, start=dates.start,
+                active_official=active_official, closed_out_op_ids=closed_out_op_ids,
+                pinned_batch_ids=pinned_batch_ids, allow_all_seeded=allow_all_seeded,
+                start=dates.start, evaluated_at=evaluated_at,
                 include_outside_occupancies=include_outside_occupancies,
                 base_config=base_config, held=held, preflight_rows=preflight_rows,
                 admitted_dispositions=admitted_dispositions, readiness_end_for=readiness_end_for,
@@ -331,8 +371,9 @@ def prepare_business_input(
             end_date=dates.end_date,
             readiness_gate_enabled=settings["ready_check"],
             execution_guard=guard, execution_projections=projections, seeds=seeds, piece_scope=selection.piece_scope,
-            has_piece_algo_ops=has_piece_algo_ops, predecessors=predecessors,
-            dispositions=dispositions, baseline_version=prev_version,
+            has_piece_algo_ops=has_piece_algo_ops, dispositions=dispositions,
+            topology=build_retention_topology(dispositions, groups=ext_groups),
+            baseline_version=prev_version,
             closed_out_batch_ids=closed_out, closed_out_op_ids=closed_out_op_ids,
             active_official_op_ids=active_official,
             allowed_op_ids={op.id for op in mutable} | guarded_ids,
@@ -353,7 +394,6 @@ def _prepare_scope_and_config(
     *,
     ready_dates: Optional[Mapping[str, Tuple[Optional[str], bool]]],
 ):
-    piece_scope = selection.piece_scope
     batches = {
         row["batch_id"]: batch_model(
             row,
@@ -362,11 +402,6 @@ def _prepare_scope_and_config(
         for row in selection.raw_batches
     }
     operations = [operation_model(row) for row in selection.operations]
-    predecessors = (
-        {work.op_id: tuple(work.predecessor_op_ids) for work in piece_scope.operations}
-        if piece_scope is not None
-        else {}
-    )
     base_config = facts.configuration() if config_snapshot is None else config_snapshot
     cfg = candidate_config(settings, snapshot=base_config)
     prev_version = (
@@ -374,7 +409,7 @@ def _prepare_scope_and_config(
         if baseline is None
         else baseline["version"] or 0
     )
-    return batches, operations, predecessors, base_config, cfg, prev_version
+    return batches, operations, base_config, cfg, prev_version
 
 
 def _prepare_execution_and_seeds(
@@ -389,75 +424,85 @@ def _prepare_execution_and_seeds(
     prev_version: int,
     active_official: FrozenSet[int],
     closed_out_op_ids: FrozenSet[int],
+    pinned_batch_ids: FrozenSet[str],
+    allow_all_seeded: bool,
     start: datetime,
+    evaluated_at: datetime,
     include_outside_occupancies: bool,
     base_config: Optional[ScheduleConfigSnapshot],
-    held: Any,
+    held: Optional[RetainedArrangements],
     preflight_rows: Optional[Sequence[Mapping[str, Any]]],
     admitted_dispositions: Any,
     readiness_end_for: Optional[Callable[[str], str]],
 ) -> Tuple[
-    ExecutionGuardState, Mapping[int, Dict[str, Any]], List[Dict[str, Any]], List[BatchOperation], Set[int],
-    List[OpForScheduleAlgo], bool, SeedPreparation,
+    ExecutionGuardState, Mapping[int, Dict[str, Any]], Mapping[int, Any], List[Dict[str, Any]], List[BatchOperation],
+    Set[int], List[OpForScheduleAlgo], bool, SeedPreparation,
 ]:
     piece_scope = selection.piece_scope
     projections = execution_projections.by_ref
+    retained = resolve_retained_arrangements(
+        held, facts=facts, prev_version=prev_version, start_dt=start, operations=operations,
+        execution_projections=projections, closed_out_op_ids=closed_out_op_ids,
+        pinned_batch_ids=pinned_batch_ids,
+        hold_window=hold_window(hold_spec, start=start, snapshot=base_config)[0] if held is None else None,
+    )
     execution_guard = execution_guards(
         facts, operations, batches, execution_projections, prev_version,
-        active_official_op_ids=active_official, start=start,
-        include_outside_occupancies=include_outside_occupancies, piece_scope=piece_scope,
+        active_official_op_ids=active_official, start=start, evaluated_at=evaluated_at,
+        include_outside_occupancies=include_outside_occupancies,
+        retained_seeds=retained.seed_results, piece_scope=piece_scope,
     )
     completed = execution_guard.execution_completed_op_ids
-    completed_protected = set(completed) | closed_out_op_ids
+    continuations = execution_guard.execution_continuation_op_ids
+    paused = execution_guard.execution_paused_op_ids
+    execution_protected = set(completed) | set(continuations) | closed_out_op_ids
     execution_seeds = execution_guard.execution_seed_results
-    ext_groups = execution_groups(facts, batches, operations)
+    ext_groups = execution_groups(facts, operations)
     actual_group_intervals = merged_actual_group_intervals(ext_groups, execution_seeds)
     cycles = (
         {
             row["op_id"]: row["external_execution_cycle"]
             for row in preflight_rows
-            if "external_execution_cycle" in row and row["op_id"] not in completed_protected
+            if "external_execution_cycle" in row and row["op_id"] not in execution_protected
         }
         if preflight_rows is not None
-        else external_execution_cycles(ext_groups, actual_group_intervals, completed_protected)
+        else external_execution_cycles(ext_groups, actual_group_intervals, execution_protected)
     )
-    guarded_ids = set(completed) | set(cycles)
+    guarded_ids = set(completed) | set(continuations) | set(cycles)
     protected_ids = guarded_ids | closed_out_op_ids
-    dispositions, mutable, releases = _resolve_dispositions(
+    dispositions, mutable, releases, execution_releases = _resolve_dispositions(
         facts,
         settings,
         selection,
         batches,
         operations,
         projections,
-        completed_protected,
+        execution_protected,
         protected_ids,
         cycles,
+        continuation_ids=continuations,
+        paused_ids=paused,
+        execution_facts=execution_guard.execution_facts,
+        closed_out_op_ids=closed_out_op_ids,
+        allow_all_seeded=allow_all_seeded,
         preflight_rows=preflight_rows,
         admitted_dispositions=admitted_dispositions,
         readiness_end_for=readiness_end_for,
     )
-    algo_ops, runtime_mutable = _algorithm_scope(
-        facts, batches, operations, mutable, guarded_ids, cycles, releases
+    algo_ops = _algorithm_scope(
+        facts, batches, operations, mutable, guarded_ids, releases, execution_releases
     )
     has_piece_algo_ops = piece_scope is not None and any(op.piece_id is not None for op in algo_ops)
     seeds = prepare_seed_preparation(
-        facts=facts,
-        prev_version=prev_version,
-        start_dt=start,
-        operations=operations,
-        mutable=runtime_mutable,
-        algo_ops=algo_ops,
-        completed_ids=completed,
-        execution_seeds=execution_seeds,
+        facts=facts, operations=operations, algo_ops=algo_ops,
+        completed_ids=completed, continuation_ids=continuations,
+        execution_seeds=execution_seeds, execution_facts=execution_guard.execution_facts,
         execution_resource_segments=execution_guard.execution_resource_segments,
         actual_group_intervals=actual_group_intervals,
-        outside_occupancies=execution_guard.outside_occupancies,
-        hold_window=hold_window(hold_spec, start=start, snapshot=base_config)[0] if held is None else None,
-        piece_scope=piece_scope,
-        held=held,
+        historical_occupancies=execution_guard.historical_occupancies,
+        allow_all_seeded=allow_all_seeded, piece_scope=piece_scope, retained=retained,
     )
-    return execution_guard, cycles, dispositions, mutable, guarded_ids, algo_ops, has_piece_algo_ops, seeds
+    return execution_guard, cycles, ext_groups, dispositions, mutable, guarded_ids, algo_ops, has_piece_algo_ops, seeds
 
 
 def _resolve_dispositions(
@@ -467,10 +512,15 @@ def _resolve_dispositions(
     batches: Mapping[str, Batch],
     operations: List[BatchOperation],
     projections: Mapping[str, ExecutionProjection],
-    completed_protected: AbstractSet[int],
+    execution_protected: AbstractSet[int],
     protected_ids: Set[int],
     cycles: Mapping[int, Dict[str, Any]],
     *,
+    continuation_ids: AbstractSet[int],
+    paused_ids: AbstractSet[int],
+    execution_facts: Mapping[int, Any],
+    closed_out_op_ids: AbstractSet[int],
+    allow_all_seeded: bool,
     preflight_rows: Optional[Sequence[Mapping[str, Any]]],
     admitted_dispositions: Any,
     readiness_end_for: Optional[Callable[[str], str]],
@@ -481,9 +531,14 @@ def _resolve_dispositions(
         return preflight_classification(
             operations,
             projections,
-            completed_protected,
+            execution_protected,
             preflight_rows,
             external_cycles=cycles,
+            continuation_ids=continuation_ids,
+            paused_ids=paused_ids,
+            execution_facts=execution_facts,
+            closed_out_op_ids=closed_out_op_ids,
+            allow_all_seeded=allow_all_seeded,
         )
     return classify_rows(
         facts,
@@ -492,13 +547,20 @@ def _resolve_dispositions(
         batches,
         operations,
         projections,
-        completed_protected,
+        execution_protected,
         external_cycles=cycles,
+        continuation_ids=continuation_ids,
+        paused_ids=paused_ids,
+        execution_facts=execution_facts,
+        closed_out_op_ids=closed_out_op_ids,
+        allow_all_seeded=allow_all_seeded,
         readiness_end_for=readiness_end_for,
     )
 
 
-def _algorithm_scope(facts, batches, operations, mutable, guarded_ids, cycles, releases):
+def _algorithm_scope(
+    facts, batches, operations, mutable, guarded_ids, releases, execution_releases
+):
     guarded = [op for op in operations if op.id in guarded_ids]
     external_contexts = verified_external_contexts(facts.checks(), batches, mutable + guarded)
     algo_ops = build_algo_operations(mutable + guarded, external_contexts=external_contexts)
@@ -507,10 +569,9 @@ def _algorithm_scope(facts, batches, operations, mutable, guarded_ids, cycles, r
             # Release days are canonical ISO dates (stage_availability.arrival_day); parse them once here.
             release = releases[op.id]
             op.material_ready_date = None if release is None else datetime.fromisoformat(release)
-    # Derived peers are fixed for calculation, but must still take part in the
-    # original lock/freeze lookup so their inherited locks cannot be overwritten.
-    runtime_mutable = mutable + [op for op in guarded if op.id in cycles]
-    return algo_ops, runtime_mutable
+            exec_release = execution_releases[op.id]
+            op.execution_release_at = None if exec_release is None else datetime.fromisoformat(exec_release)
+    return algo_ops
 
 
 def _basis_kinds(operations, completed, cycles) -> Dict[int, str]:
@@ -535,5 +596,4 @@ __all__ = [
     "prepare_solver_input",
     "select_scope",
     "selected_rows",
-    "selection_piece_scope",
 ]

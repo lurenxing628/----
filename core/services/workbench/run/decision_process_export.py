@@ -197,7 +197,7 @@ _UNIFIED_TABLE_FIELDS = (
         "目标方向目录", "查看过程候选编号", "查看过程候选名称", "查看过程来源事件编号", "共同候选来源目录", "共同执行类型计数", "共同预算")
         + tuple(label for _, label in _UNIFIED_COUNT_FIELDS)),
     ("目标预算", ("record_kind",) + _UNIFIED_DIRECTION_FIELDS + tuple(label for _, label in _UNIFIED_GOAL_FIELDS)
-        + ("首次真实评分改善（毫秒）", "最后真实评分改善（毫秒）", "进步采样记录")),
+        + ("首次真实评分改善（毫秒）", "最后真实评分改善（毫秒）", "进步采样记录", "方向无赢家原因码", "方向无赢家原因")),
     ("进步事件", ("record_kind",) + _UNIFIED_DIRECTION_FIELDS + ("累计共同耗时（毫秒）", "档案条目编号", "来源事件编号", "实际搜索方向", "实际来源",
         "阶段", "已验证", "评价范围编号", "连续段", "进步标记", "业务主值") + _SCORE_FIELDS + _SCORE_UNITS + _UNIFIED_SCORE_KEYS),
     ("搜索动作", ("record_kind",) + _UNIFIED_DIRECTION_FIELDS + tuple(label for _, label in _UNIFIED_ACTION_FIELDS) + ("动作改善方向",)),
@@ -270,7 +270,9 @@ def _unified_records(saved):
             **_values(projected["budget"]["objectives"][name], _UNIFIED_GOAL_FIELDS, _GOAL_CELLS),
             "首次真实评分改善（毫秒）": projected["summary"]["first_improvement_elapsed_ms"],
             "最后真实评分改善（毫秒）": projected["summary"]["last_improvement_elapsed_ms"],
-            "进步采样记录": _sampling(projected["progress"]["sampling"])})
+            "进步采样记录": _sampling(projected["progress"]["sampling"]),
+            "方向无赢家原因码": projected["progress"]["winner_reason_code"],
+            "方向无赢家原因": projected["progress"]["winner_reason_text"]})
         records["进步事件"].extend(_unified_point(point, direction, score_fields) for point in projected["progress"]["points"])
         records["搜索动作"].extend({"record_kind": "search_action", **direction, **_values(action, _UNIFIED_ACTION_FIELDS, _ACTION_CELLS),
             "动作改善方向": _list_text(_direction_name(target) for target in action["improved_objectives"])}

@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from core.services.workbench.facts.zero_duration import point_event_dto
 from core.shared.local_datetime import us_to_iso
 from core.shared.strict_parse import wire_int
 
-from .occupancy import ExecutionSeedSegments
+from .occupancy import VersionOccupancy
 
 ADOPTED_PLAN_LABEL = "正式采用方案"
-
-
-class TaskSegmentSource(Protocol):
-    def task_segments(self, operation_ref: str) -> List[Dict[str, Any]]: ...
 
 
 def project_official_plan(plan_ref: str, version: int, *, is_current_official: bool) -> Dict[str, Any]:
@@ -35,13 +31,6 @@ def project_plan(entry, plan_ref):
         entry.version,
         is_current_official=entry.is_current_official,
     )
-
-
-def resource_ref(row, kind, identities):
-    key = row[kind + "_id"]
-    if key is None:
-        return None
-    return identities[kind][key].ref
 
 
 def build_plan_provenance(
@@ -66,26 +55,20 @@ def build_plan_provenance(
     }
 
 
-def row_resource_entries(rows, resources):
-    """Directory entries of current-plan rows: machines and operators under their live names (``NOT NULL``, every
-    resource and file input rejecting a blank one), suppliers under the label frozen in the row."""
+def row_resource_entries(rows):
+    """Directory entries of plan rows under the permanent refs, business codes and labels frozen in the version."""
     entries = []
     for row in rows:
-        for kind in ("machine", "operator"):
-            key = row[kind + "_id"]
-            if key is None:
+        for kind in ("machine", "operator", "supplier"):
+            ref = row[kind + "_ref"]
+            if ref is None:
                 continue
-            identity = resources[kind][key]
-            entries.append(
-                {"kind": kind, "ref": identity.ref, "business_code": identity.entity_key, "label": row[kind + "_name"]}
-            )
-        if row["supplier_ref"] is not None:
             entries.append(
                 {
-                    "kind": "supplier",
-                    "ref": row["supplier_ref"],
-                    "business_code": row["supplier_id"],
-                    "label": row["supplier_label"],
+                    "kind": kind,
+                    "ref": ref,
+                    "business_code": row[kind + "_id"],
+                    "label": row[kind + "_label"],
                 }
             )
     return entries
@@ -115,18 +98,23 @@ def row_frozen_resource_entries(rows, seen: Set[Tuple[str, str]]):
     return entries
 
 
-def seed_resource_entries(seed_segments: Optional[ExecutionSeedSegments]):
-    """Directory entries of the machines and operators the execution seeds' occupied segments ran on, under their
-    live names (``plan.occupancy.ExecutionSeedSegments``); none when the segments could not be read."""
-    if seed_segments is None:
-        return []
-    return [{"kind": kind, "ref": identity.ref, "business_code": key, "label": seed_segments.labels[kind, key]}
-            for kind in ("machine", "operator") for key, identity in seed_segments.identities[kind].items()]
+def occupancy_resource_entries(occupancy: VersionOccupancy):
+    """Directory entries of the machines and operators frozen history segments ran on, under their archived names."""
+    return [
+        {
+            "kind": kind,
+            "ref": identity.ref,
+            "business_code": identity.entity_key,
+            "label": occupancy.labels[kind, key],
+        }
+        for kind in ("machine", "operator")
+        for key, identity in occupancy.identities[kind].items()
+    ]
 
 
 def resource_directory(entries):
     """One entry per resource, ordered by kind and ref. The first entry wins, following the workspace's four-tier
-    precedence (in-scope current rows, execution-seed segments, out-of-scope current rows, then pre-deduped
+    precedence (in-scope current rows, frozen history segments, out-of-scope current rows, then pre-deduped
     baseline-only frozen entries)."""
     directory = {}
     for entry in entries:
@@ -134,26 +122,40 @@ def resource_directory(entries):
     return [directory[key] for key in sorted(directory)]
 
 
-def _occupied_segments(row: Mapping[str, Any], seed_segments: Optional[TaskSegmentSource]) -> List[Dict[str, Any]]:
-    """An internal execution seed's occupied segments, the same DTO the candidate side gives
-    (``facts.candidate_tasks.occupied_resource_details``); ``[]`` for every other row and when the projection carries
-    no segments (``seed_segments`` None: they could not be read, or the rows are planned-basis rows arranged as the
-    original plan)."""
-    if seed_segments is None or row["source"] != "internal" or row["basis_kind"] != "execution_seed":
+def _occupied_segments(
+    row: Mapping[str, Any],
+    occupancy: Optional[VersionOccupancy],
+) -> List[Dict[str, Any]]:
+    if occupancy is None:
         return []
-    return seed_segments.task_segments(row["operation_ref"])
+    return occupancy.task_segments(row)
+
+
+def is_paused_remainder_row(row: Mapping[str, Any], occupancy: Optional[VersionOccupancy]) -> bool:
+    """判定该正式计划行是否为暂停余段：非执行种子、非在制续占，且带冻结历史实占段或剩余件数小于目标件数。"""
+    if row["basis_kind"] != "planned" or row["retention_reason"] == "wip_continuation":
+        return False
+    if occupancy is not None and bool(occupancy.actual_segments(row)):
+        return True
+    remaining = row["remaining_quantity"]
+    quantity = row["quantity"]
+    return remaining is not None and quantity is not None and remaining < quantity
 
 
 def _build_task_dto(
     plan_ref: str,
     row: Mapping[str, Any],
     *,
-    machine_ref: Optional[str],
-    operator_ref: Optional[str],
-    seed_segments: Optional[TaskSegmentSource],
+    occupancy: Optional[VersionOccupancy],
+    efforts: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     is_point = bool(row["is_point_event"])
     start_iso = us_to_iso(row["start_us"])
+    effort = (
+        efforts.get(row["operation_ref"])
+        if efforts is not None and is_paused_remainder_row(row, occupancy)
+        else None
+    )
     task = {
         "task_ref": row["task_ref"],
         "operation_ref": row["operation_ref"],
@@ -161,52 +163,46 @@ def _build_task_dto(
         "batch_id": row["batch_id"],
         "sequence": row["seq"],
         "process_label": row["op_type_name"],
+        "source": row["source"],
         "piece_id": row["piece_id"],
         "quantity": row["quantity"],
+        "remaining_quantity": row["remaining_quantity"],
         "batch_quantity": row["batch_quantity"],
         "quantity_basis": row["quantity_basis"],
         "quantity_reason": row["quantity_reason"],
-        "machine_ref": machine_ref,
-        "operator_ref": operator_ref,
+        "retention_reason": row["retention_reason"],
+        "slot_quantity": None if effort is None else effort.get("slot_quantity"),
+        "required_standard_hours": None if effort is None else effort.get("required_standard_hours"),
+        # 槽位与外协供应商名称取本行冻结的名称（试调采用的保留安排为建稿名、新槽为保存名）；同一资源在别的段上可以另有名称。
+        "machine_ref": row["machine_ref"],
+        "machine_label": row["machine_label"],
+        "operator_ref": row["operator_ref"],
+        "operator_label": row["operator_label"],
         "supplier_ref": row["supplier_ref"],
+        "supplier_label": row["supplier_label"],
         "start": start_iso,
         "end": start_iso if is_point else us_to_iso(row["end_us"]),
-        "occupied_segments": _occupied_segments(row, seed_segments),
+        "occupied_segments": _occupied_segments(row, occupancy),
     }
     if is_point:
         task.update(point_event_dto())
     return task
 
 
-def project_tasks(plan_ref, rows, resources, seed_segments: Optional[TaskSegmentSource]):
-    """Current-plan task DTOs; ``seed_segments`` is the read's ``SeedSegmentsRead.segments`` or frozen graph
-    segments covering ``rows``, None for planned-basis rows (``_occupied_segments``)."""
+def project_tasks(
+    plan_ref,
+    rows,
+    occupancy: Optional[VersionOccupancy],
+    *,
+    efforts: Optional[Mapping[str, Mapping[str, Any]]] = None,
+):
+    """Plan task DTOs under the version's frozen resources and ``occupancy`` (None for planned-basis or single-item reads)."""
     return [
         _build_task_dto(
             plan_ref,
             row,
-            machine_ref=resource_ref(row, "machine", resources),
-            operator_ref=resource_ref(row, "operator", resources),
-            seed_segments=seed_segments,
+            occupancy=occupancy,
+            efforts=efforts,
         )
-        for row in rows
-    ]
-
-
-def project_frozen_tasks(plan_ref, rows, seed_segments: Optional[TaskSegmentSource]):
-    """A baseline version's task DTOs under the resources and segments it froze."""
-    return [
-        {
-            **_build_task_dto(
-                plan_ref,
-                row,
-                machine_ref=row["machine_ref"],
-                operator_ref=row["operator_ref"],
-                seed_segments=seed_segments,
-            ),
-            "machine_label": row["machine_label"],
-            "operator_label": row["operator_label"],
-            "supplier_label": row["supplier_label"],
-        }
         for row in rows
     ]

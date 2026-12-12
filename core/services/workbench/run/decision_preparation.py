@@ -5,16 +5,12 @@ from __future__ import annotations
 from functools import cached_property
 from typing import TYPE_CHECKING
 
-from core.services.workbench.facts.candidate_tasks import operation_labels
+from core.services.workbench.facts.decision_metrics import METRIC_DEFINITIONS_BY_KEY, metric_delta
 from core.services.workbench.facts.decision_preparation import (
     admission_operation_standards,
     project_decision_preparation_row,
 )
-from core.services.workbench.facts.preparation_projection import (
-    preparation_delta,
-    public_preparation_metrics,
-    public_preparation_roles,
-)
+from core.services.workbench.facts.preparation_projection import public_preparation_metrics, public_preparation_roles
 
 if TYPE_CHECKING:
     from .decision_source import DecisionSource
@@ -23,64 +19,31 @@ if TYPE_CHECKING:
 class DecisionPreparation:
     def __init__(self, source: DecisionSource):
         self.source = source
-        self._rows, self._rows_by_ref, self._summaries, self._labels_by_ref = {}, {}, {}, {}
-
-    def label_for(self, ref):
-        if ref not in self._labels_by_ref:
-            self._labels_by_ref[ref] = operation_labels(self.source.facts, ref)[0]
-        return self._labels_by_ref[ref]
-
-    @cached_property
-    def labels(self):
-        return {ref: self.label_for(ref) for ref in self.source.admitted_operation_refs}
+        self._rows, self._rows_by_ref, self._summaries = {}, {}, {}
 
     @cached_property
     def current_standards(self):
         return admission_operation_standards(self.source.facts, self.source.admitted_operation_refs, self.source.run["run_ref"])
 
-    @cached_property
-    def reference_deferred(self):
-        if self.source.comparison_mode == "candidates":
-            return self.source.deferred_refs
-        return {ref for ref in self.source.admitted_operation_refs if self.source.facts.operations[ref] in self.source.reference_deferred_ids}
-
     def rows(self, key):
+        """This side's row of every admitted operation (the full-admission scope its saved summary covers)."""
         key = self.source.computation_key(key)
         if key not in self._rows:
-            source = self.source
-            formal = key == "reference" and source.comparison_mode == "admission_official"
-            available = source.arrangement_available(key)
-            arrangements = source.operation_arrangements(key)
-            efforts = {} if formal else source.operation_efforts
-            deferred = set(self.reference_deferred if key == "reference" else source.deferred_refs)
-            official = source.official_details if formal else None
-            standards = None if formal else self.current_standards
-            closed_out = set(source.closed_out_operation_refs)
-            rows = [
-                project_decision_preparation_row(
-                    source.facts,
-                    ref,
-                    arrangements.get(ref),
-                    efforts,
-                    run_ref=source.run["run_ref"],
-                    available=available,
-                    deferred_refs=deferred,
-                    official=official,
-                    standards=standards,
-                    closed_out=ref in closed_out,
-                )
-                for ref in source.admitted_operation_refs
-            ]
+            arrangements = self.source.operation_arrangements(key)
+            rows = [self._row(key, ref, arrangements.get(ref)) for ref in self.source.admitted_operation_refs]
             self._rows[key] = rows
             self._rows_by_ref[key] = {row["operation_ref"]: row for row in rows}
         return self._rows[key]
 
     def _row(self, key, ref, task):
+        """``ref``'s row on side ``key``: on the admission official plan's side it reads that plan's own evidence and
+        every operation its version deferred (``reference_deferred_refs``), on a candidate's side that candidate's."""
         source = self.source
         formal = key == "reference" and source.comparison_mode == "admission_official"
-        return project_decision_preparation_row(source.facts, ref, task, {} if formal else source.operation_efforts,
+        efforts = {} if key == "reference" else source.operation_efforts(key)
+        return project_decision_preparation_row(source.facts, ref, task, efforts,
             run_ref=source.run["run_ref"], available=source.arrangement_available(key),
-            deferred_refs=self.reference_deferred if key == "reference" else source.deferred_refs,
+            deferred_refs=source.reference_deferred_refs if key == "reference" else source.deferred_refs,
             official=source.official_details if formal else None, standards=None if formal else self.current_standards,
             closed_out=ref in source.closed_out_operation_refs)
 
@@ -105,10 +68,13 @@ class DecisionPreparation:
                 if field not in ("operation_ref", "arranged")}
 
     def public_summary(self):
+        """The eight preparation differences are the overview's own (``metric_delta``): each keeps the reason of the
+        side missing its value, as the candidates' ``deltas`` and the recommendation's differences do."""
         before, after = (self.summary(key) for key in ("reference", self.source.selected_ref))
         return {"scope": "full_admission", "before": public_preparation_metrics(before["metrics"]),
                 "after": public_preparation_metrics(after["metrics"]),
-                "deltas": {key: preparation_delta(value, before["metrics"][key]) for key, value in after["metrics"].items()},
+                "deltas": {key: metric_delta(METRIC_DEFINITIONS_BY_KEY[key], value, before["metrics"][key])
+                           for key, value in after["metrics"].items()},
                 "role_totals": {"before": public_preparation_roles(before["role_totals"]), "after": public_preparation_roles(after["role_totals"])}}
 
     def public_coverage(self, key):

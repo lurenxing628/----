@@ -2,18 +2,24 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple, cast
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 
 from core.errors import AppError, ValidationError
-from core.models.workbench_load_limits import MAX_SOLVE_OPERATIONS
+from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_load_limits import MAX_SOLVE_OPERATIONS, MAX_WINDOW_BATCHES, too_many_batches
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.models.workbench_preflight import AdmittedRunInput, admit_preflight_input, hold_window, issue, reject
+from core.models.workbench_run_adoption import adoption_business_rejection
 from core.models.workbench_run_compute import CandidateRunInputError
 from core.services.execution.ledger_reader import AdmittedExecutionProjections
 from core.services.execution.projection import projection_resource_refs
-from core.services.scheduler.execution.execution_ledger_guard import cached_ledger_fact_changes
-from core.services.scheduler.run.schedule_execution_guardrails import build_execution_guardrails_from_projections
-from core.services.workbench.facts.piece_scope import build_piece_operation_work, piece_adoption_scope
+from core.services.scheduler.execution.execution_ledger_guard import (
+    cached_ledger_fact_changes,
+    protection_blocker_code,
+    protection_blocker_message,
+)
+from core.services.workbench.facts.piece_scope import batch_piece_work, piece_adoption_scope
 from core.services.workbench.facts.plan_closeout import (
     EXITED_BATCH_CODE,
     EXITED_BATCH_MESSAGE,
@@ -23,27 +29,50 @@ from core.services.workbench.facts.plan_closeout import (
     format_split_merged_cycle_message,
     official_scope,
 )
-from core.services.workbench.facts.preflight_dependencies import exclude_predecessors, link_chain
-from core.services.workbench.facts.production_capture import official_baseline, resolve_active_scope
+from core.services.workbench.facts.preflight_dependencies import (
+    exclude_predecessors,
+    fixed_execution_precedence_reasons,
+    link_chain,
+    propagate_blocked_predecessors,
+)
+from core.services.workbench.facts.production_capture import official_baseline, scope_at_version
 from core.services.workbench.facts.run_input_rows import (
     assignable_resource_ids,
     batch_ready_date,
-    is_protected_operation,
+    continuation_preserved_issue,
     mutable_classification,
 )
+from core.shared.local_datetime import us_to_datetime
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 
 from .input import SelectedScope, selected_rows
 from .input_config import run_options
-from .input_execution import UNPROVEN_RESOURCE_MESSAGE, ProvenAutoPairChecker, cached_outside_execution
-from .input_external import cycle_wire, preflight_external_cycles
-from .jobs_facts import closure_projections, run_execution_projections
+from .input_execution import (
+    AUTO_ASSIGN_MISSING_MACHINE_POOL,
+    AUTO_ASSIGN_NO_OPERATOR_COMBINATION,
+    OUTSIDE_OCCUPANCY_EXHAUSTED,
+    UNPROVEN_RESOURCE_MESSAGE,
+    ProvenAutoPairChecker,
+    cached_outside_execution,
+)
+from .input_external import cycle_wire, execution_row_groups, preflight_external_cycles
+from .input_runtime import RetainedArrangements
+from .jobs_facts import (
+    closure_projections,
+    internal_reservation_starts,
+    occupancy_since,
+    run_execution_projections,
+)
+from .preflight_capacity import preflight_capacity_overview
 from .preflight_facts import PreflightFacts
 from .preflight_held import held_arrangement_reasons, held_execution_overlap_reasons
 from .preflight_result import summarize
 
 if TYPE_CHECKING:
     from core.models.schedule_config_runtime_snapshot import ScheduleConfigSnapshot
+
+#: 续用排产检查票时现场已和签票时不同（正式版本、在用底盘、所选批次或处置语义），预览与受理同一句拒绝。
+PREFLIGHT_CHANGED = "排产检查之后批次范围或现场记录有变化，这次排产没有开始。请重新点「开始排产检查」。"
 
 
 @dataclass(frozen=True)
@@ -67,9 +96,11 @@ class PreparedPreflight:
     selection: SelectedScope
     #: 本次预检已按批次解析过的 (ready_day, ready_date_invalid)，同次受理构造 Batch 模型时直接复用。
     ready_dates_by_batch: Mapping[str, Tuple[Optional[str], bool]]
+    #: 本次预检与同次受理共用的墙钟时刻，用于判断在制工序预计完工是否过期。
+    evaluated_at: datetime
+    held_arrangements: RetainedArrangements
     config_error: Optional[ValidationError] = None
     run_options: Any = None
-    held_arrangements: Any = None
 
 
 def task_row(operation_ref, batch, op, projection):
@@ -101,19 +132,6 @@ def task_row(operation_ref, batch, op, projection):
     }
 
 
-def operation_gaps(checks, batch, op, *, ready_date_invalid: bool):
-    gaps = checks.fields(batch, op)
-    if ready_date_invalid:
-        gaps.append(issue("ready_date_invalid", "批次的齐套日期格式不对。请到批次管理改正。"))
-    return gaps
-
-
-def _classification_gaps(checks, batch, op, external_cycle, *, ready_date_invalid: bool):
-    if external_cycle is None:
-        return operation_gaps(checks, batch, op, ready_date_invalid=ready_date_invalid)
-    return checks.protected_resources(op)
-
-
 def classify(
     checks,
     batch,
@@ -123,18 +141,25 @@ def classify(
     ready_reasons,
     *,
     external_cycle,
+    ledger_changes: Optional[Mapping[str, Any]],
     ready_day: Optional[str],
     ready_date_invalid: bool,
 ):
     # 已有报工的工序与按实际周期推导的合并外协组成员不在这里核对外协周期记录：其中活跃批次的外协工序由受理准入
     # （input_external.verified_external_contexts，runs/preview 同样经过）按同一份 PreflightChecks.external_context 结论把关。
-    if is_protected_operation(projection):
+    is_paused = ledger_changes is not None and ledger_changes["disposition_kind"] == "paused"
+    if projection.reports and not is_paused:
+        if ledger_changes is not None and ledger_changes["disposition_kind"] == "continuation":
+            return "protected", [continuation_preserved_issue(ledger_changes["continuation_eta"])]
         reasons = [issue("actuals_preserved", "这道工序已有报工记录，原记录保留，整道工序不重排。")]
         reasons.extend(projection.data_gaps)
-        if projection.execution_state != "complete":
-            reasons.append(issue("remaining_execution_unresolved", "这道工序已经开工；剩下的数量要先在现场记录里确认，暂时不能重排。"))
         return "protected", reasons
-    gaps = _classification_gaps(checks, batch, op, external_cycle, ready_date_invalid=ready_date_invalid)
+    if external_cycle is None:
+        gaps = checks.fields(batch, op)
+        if ready_date_invalid:
+            gaps.append(issue("ready_date_invalid", "批次的齐套日期格式不对。请到批次管理改正。"))
+    else:
+        gaps = checks.protected_resources(op)
     if gaps:
         return "blocked", gaps + checks.resources(op)
     if external_cycle is not None:
@@ -146,13 +171,13 @@ def batch_dependencies(batch, operations, rows, *, piece_selection):
     """链接这批工序的前后关系，返回 (阻断原因, 这批在整份分件前后关系里的工序)。
 
     ``piece_selection`` 表示所选范围里有分件工序：受理按整份范围的分件前后关系排（``SelectedScope.piece_scope``），
-    非空批次统一经 ``build_piece_operation_work`` 按阶段序建出前后关系并链接，整份范围再经 ``piece_adoption_scope``
+    非空批次统一经 ``batch_piece_work`` 按阶段序建出前后关系并链接，整份范围再经 ``piece_adoption_scope``
     按 ``op_id`` 排序一次。"""
     if not piece_selection or not operations:
         link_chain(rows)
         return [], ()
     try:
-        works = build_piece_operation_work(operations, {batch["batch_id"]: batch["quantity"]})
+        works = batch_piece_work(batch["batch_id"], operations, batch["quantity"])
     except PieceAdoptionBlocked as exc:
         problem = issue(exc.code, str(exc), batch_ref=batch["ref"])
         for row in rows:
@@ -170,10 +195,12 @@ class PreflightService:
     def __init__(self, conn):
         self.conn = conn
 
-    def evaluate_input(self, value, *, material_day) -> PreparedPreflight:
+    def evaluate_input(self, value, *, material_day, evaluated_at: datetime) -> PreparedPreflight:
         run_input = admit_preflight_input(value)
         with PreflightFacts.open(self.conn) as facts:
-            return self.evaluate_prepared(run_input, facts=facts, material_day=material_day)
+            return self.evaluate_prepared(
+                run_input, facts=facts, material_day=material_day, evaluated_at=evaluated_at
+            )
 
     def evaluate_prepared(
         self,
@@ -181,20 +208,39 @@ class PreflightService:
         *,
         facts: PreflightFacts,
         material_day: str,
-        fingerprint: Optional[str] = None,
+        evaluated_at: datetime,
+        expected_scope: Optional[Tuple[Optional[int], Tuple[str, ...]]] = None,
     ) -> PreparedPreflight:
         """material_day is the day whose arrivals decide a reviewed batch's batch-level readiness.
 
         The shared capture reads the growing tables only in the active closure of the selected batches and the
         newest official plan; the operations reported outside it are read through the ledger."""
         settings, dates = run_input.settings, run_input.dates
-        # 排产检查和开始排产都经过这里：在读配置、正式计划与非批次身份前先按 batch_refs 计数，超限立即短路拒绝。
-        selected_op_count = WorkbenchActiveScopeRepository(self.conn).selected_operation_count(settings["batch_refs"])
+        # 排产检查和开始排产都经过这里：一处求出有效范围（手选 ∪ 最新正式版在用底盘批次），按有效范围把关批次与工序上限，
+        # 在绑定闭包与签发指纹/令牌之前写回 settings["batch_refs"]，后续全链只消费这一份。续用检查票传签票时的 expected_scope
+        # （正式版本、在用底盘；首检为 None）：版本不同在版本点查后即拒，相同再比底盘，不再数工序、取指纹、读配置或整轮准备。
+        scope_repo = WorkbenchActiveScopeRepository(self.conn)
+        latest_version = scope_repo.latest_version()
+        if expected_scope is not None and expected_scope[0] != latest_version:
+            raise WorkbenchCommandRejected("snapshot_stale", PREFLIGHT_CHANGED)
+        chassis_batch_refs = scope_repo.active_chassis_batch_refs(latest_version)
+        if expected_scope is not None and expected_scope[1] != chassis_batch_refs:
+            raise WorkbenchCommandRejected("snapshot_stale", PREFLIGHT_CHANGED)
+        selected_batch_refs = sorted(set(settings["batch_refs"]) - set(chassis_batch_refs))
+        effective_batch_refs = sorted(set(settings["batch_refs"]) | set(chassis_batch_refs))
+        if len(effective_batch_refs) > MAX_WINDOW_BATCHES:
+            reject(too_many_batches(MAX_WINDOW_BATCHES), fields=("batch_refs",))
+        selected_op_count = scope_repo.selected_operation_count(effective_batch_refs)
         if selected_op_count > MAX_SOLVE_OPERATIONS:
-            reject(f"选中的批次展开后共 {selected_op_count} 道工序，超过单次自动排产上限 {MAX_SOLVE_OPERATIONS} 道，"
-                   "排产没有继续。请减少勾选的批次后重新检查。", fields=("batch_refs",))
-        facts.capture.bind_scope(resolve_active_scope(self.conn, batch_refs=settings["batch_refs"]))
-        effective_fingerprint = facts.fingerprint() if fingerprint is None else fingerprint
+            reject(
+                f"本次排产（含自动带入的在用计划批次）共 {selected_op_count} 道工序，超过单次自动排产上限 {MAX_SOLVE_OPERATIONS} 道，"
+                "排产没有继续。请减少勾选的批次后重新检查。",
+                fields=("batch_refs",),
+            )
+        if effective_batch_refs != settings["batch_refs"]:
+            settings = {**settings, "batch_refs": effective_batch_refs}
+            run_input = replace(run_input, settings=settings)
+        facts.capture.bind_scope(scope_at_version(self.conn, latest_version, batch_refs=settings["batch_refs"]))
         config, config_error = None, None
         try:
             config = facts.configuration()
@@ -208,17 +254,16 @@ class PreflightService:
         selected_ids = {row["batch_id"] for row in batches}
         baseline = official_baseline(facts.capture)
         version = baseline["version"] or 0
-        latest_plan_rows = facts.latest_plan_rows(version)
-        closeout_by_batch = closeout_scope(facts.tables["BatchOperations"], selected_ids, latest_plan_rows)
-        # 闭包含所选批次的全部工序：这里一次读出它们与上一版正式计划所涉批次的执行投影。
+        chassis = facts.active_chassis_scope(version)
+        closeout_by_batch = closeout_scope(facts.tables["BatchOperations"], selected_ids, chassis.batch_ids)
+        # 闭包含所选批次与上一版正式计划在用底盘批次的全部工序：这里一次读出它们的执行投影。
         closure = closure_projections(facts, closeout_by_batch)
         scope = official_scope(
             facts.tables["BatchOperations"],
             facts.operation_refs,
-            latest_plan_rows,
+            chassis,
             closure.by_ref,
             dates.start,
-            prev_version=version,
             context_verdicts=facts.context_verdicts,
             batches_by_id=facts.capture.index("Batches", "batch_id"),
             closeout_by_batch=closeout_by_batch,
@@ -238,11 +283,14 @@ class PreflightService:
         split_batch_ids = frozenset(split.batch_id for split in scope.split_merged_cycles)
         cycles, arrangement_reasons = self._external_cycles(
             facts,
-            batches,
             operations,
             version=version,
             closed_out_batch_ids=closed_selected,
             split_batch_ids=split_batch_ids,
+            evaluated_at=evaluated_at,
+        )
+        ledger_changes_by_op = self._reported_dispositions(
+            facts, operations, closure.by_ref, closed_selected, chassis.plan_rows, evaluated_at=evaluated_at
         )
         checks = facts.checks()
         # 已结案退出的批次再勾进排产：整批阻断，它的工序都已完工，照常按保护列出。
@@ -285,6 +333,9 @@ class PreflightService:
                 else:
                     op_ready, release_day = checks.operation_readiness(batch, op, settings)
                 row["material_ready_date"] = release_day if release_day != "1900-01-01" else None
+                changes = ledger_changes_by_op.get(op["id"])
+                is_paused = changes is not None and changes["disposition_kind"] == "paused"
+                is_protected = bool(projection.reports) and not is_paused
                 row["status"], row["issues"] = classify(
                     checks,
                     batch,
@@ -293,10 +344,18 @@ class PreflightService:
                     settings,
                     op_ready,
                     external_cycle=external_cycle,
+                    ledger_changes=changes,
                     ready_day=ready_day,
                     ready_date_invalid=ready_date_invalid,
                 )
-                if stage_blocked and not is_protected_operation(projection):
+                if changes is not None:
+                    if changes["disposition_kind"] == "continuation":
+                        row["execution_disposition"] = "continuation"
+                    elif is_paused:
+                        row["execution_disposition"] = "paused"
+                        row["execution_release_at"] = changes["pause_release_at"].isoformat()
+                        row["slot_quantity"] = changes["slot_quantity"]
+                if stage_blocked and not is_protected:
                     if row["status"] != "skipped":
                         row["issues"].extend(stage_issues)
                     row["status"] = "blocked"
@@ -318,115 +377,191 @@ class PreflightService:
             if config_error is not None
             else hold_window(run_input.hold_spec, start=dates.start, snapshot=config)
         )
-        held, notes, marks, held_obj = self._arrangement_reasons(
-            facts, settings, version, batches, operations, rows,
-            checks, cycles, start=dates.start, hold_window_bounds=hold[0],
+        closed_out_op_ids = frozenset(op["id"] for op in operations if op["batch_id"] in closed_selected)
+        pinned_batch_ids = frozenset(
+            batch["batch_id"] for batch in batches if batch["pinned"] and batch["batch_id"] in chassis.batch_ids
         )
-        admitted = run_execution_projections(dates.start, closure, facts=facts)
-        outside_reasons, outside_occupancies = self._outside_resource_reasons(
-            facts, operations, rows, closed_selected, start=dates.start, held_obj=held_obj, marks=marks,
+        held, notes, marks, held_obj = held_arrangement_reasons(
+            facts, checks, settings, version, batches, operations, rows, cycles,
+            start=dates.start, hold_window_bounds=hold[0],
+            execution_projections=closure.by_ref, closed_out_op_ids=closed_out_op_ids,
+            pinned_batch_ids=pinned_batch_ids, ledger_changes_by_op=ledger_changes_by_op,
         )
+        since = occupancy_since(
+            dates.start,
+            internal_reservation_starts(
+                held_seeds=held_obj.seed_results,
+                continuation_starts=(
+                    changes["continuation_tail_start"]
+                    for changes in ledger_changes_by_op.values()
+                    if changes["disposition_kind"] == "continuation"
+                ),
+            ),
+        )
+        admitted = run_execution_projections(since, closure, facts=facts)
+        facts.bind_execution_projections(admitted)
+        outside_reasons, outside_occupancies, pair_checker, unproven_machines, unproven_operators = (
+            self._resource_admission_reasons(
+                facts, checks, operations, rows, closed_selected,
+                since=since, held_obj=held_obj, marks=marks, ledger_changes_by_op=ledger_changes_by_op,
+                include_capacity_types=expected_scope is None,
+            )
+        )
+        active_held_seeds = tuple(seed for seed in held_obj.seed_results if seed["op_id"] in marks)
         held_overlap_reasons = held_execution_overlap_reasons(
-            facts,
-            operations,
-            held_obj,
-            outside_occupancies,
-            closed_selected,
-            active_held_op_ids=marks.keys(),
+            facts, operations, active_held_seeds, outside_occupancies,
+            hold_window=held_obj.freeze.hold_window,
+            ledger_changes_by_op=ledger_changes_by_op,
         )
-        outside_official_reasons = self._active_official_execution_reasons(
-            facts, version, operations, scope=scope,
+        active_seed_reasons = self._active_seed_reasons(facts, operations, rows, ledger_changes_by_op)
+        ext_groups = (
+            execution_row_groups(facts, operations)
+            if any(row["source"] == "external" for row in rows)
+            else {}
         )
-        active_seed_reasons = self._active_seed_reasons(facts, version, operations, rows, closed_selected)
+        precedence_reasons, precedence_warnings, fixed_finish_by_ref, fixed_successor_by_ref = (
+            fixed_execution_precedence_reasons(
+                rows,
+                operations=operations,
+                batches=batches,
+                checks=checks,
+                settings=settings,
+                window_start=dates.start,
+                ready_dates_by_batch=ready_dates_by_batch,
+                ledger_changes_by_op=ledger_changes_by_op,
+                cycles=cycles,
+                held_seeds=active_held_seeds,
+                groups=ext_groups,
+            )
+        )
         for row in rows:
             row["held"] = marks.get(row["op_id"])
+        # 只读排产检查计算有界名义产能概览；受理续检（expected_scope is not None，位于写锁内）绝不重算。
+        if expected_scope is None:
+            capacity_overview, capacity_warnings = preflight_capacity_overview(
+                facts=facts,
+                dates=dates,
+                batches=batches,
+                operations=operations,
+                rows=rows,
+                checks=checks,
+                marks=marks,
+                ready_dates_by_batch=ready_dates_by_batch,
+                settings=settings,
+                pair_checker=pair_checker,
+                unproven_machines=unproven_machines,
+                unproven_operators=unproven_operators,
+                fixed_finish_by_ref=fixed_finish_by_ref,
+                fixed_successor_by_ref=fixed_successor_by_ref,
+                groups=ext_groups,
+            )
+        else:
+            capacity_overview, capacity_warnings = None, []
         data = summarize(settings, batches, rows, no_route, unready,
-                         closeout_reasons + split_reasons + stage_reasons + dependency_reasons
-                         + arrangement_reasons + held + held_overlap_reasons + active_seed_reasons + outside_reasons
-                         + outside_official_reasons,
-                         notes, hold=hold, dates=dates)
+                         closeout_reasons + split_reasons + stage_reasons + dependency_reasons + arrangement_reasons
+                         + held + held_overlap_reasons + active_seed_reasons + precedence_reasons + outside_reasons,
+                         notes + precedence_warnings + capacity_warnings, hold=hold, dates=dates,
+                         active_official_op_ids=scope.active_official_op_ids,
+                         selected_batch_refs=selected_batch_refs, chassis_batch_refs=chassis_batch_refs,
+                         capacity_overview=capacity_overview)
         data["run_options"] = options
         return PreparedPreflight(
-            data, effective_fingerprint, run_input, facts.capture, facts,
-            config, admitted, tuple(rows),
-            baseline=baseline,
-            official_scope=scope,
-            selection=selection,
-            ready_dates_by_batch=ready_dates_by_batch,
-            config_error=config_error, run_options=options,
-            held_arrangements=held_obj,
+            data, facts.fingerprint(), run_input, facts.capture, facts, config, admitted, tuple(rows),
+            baseline=baseline, official_scope=scope, selection=selection, ready_dates_by_batch=ready_dates_by_batch,
+            evaluated_at=evaluated_at, config_error=config_error, run_options=options, held_arrangements=held_obj,
         )
 
     @staticmethod
-    def _active_seed_reasons(facts: PreflightFacts, version, operations, rows, closed_selected):
-        """窗口内未结案的已完工保护工序必须能按 execution_ledger_guard 形成合法排程种子，预检与受理同源阻断。"""
-        candidates = [
-            row
-            for row in rows
-            if row["status"] == "protected"
-            and not row.get("external_execution_cycle")
-            and row["batch_id"] not in closed_selected
-            and row["execution"]["execution_state"] == "complete"
-            and row["execution"]["data_quality"] != "invalid"
+    def _reported_dispositions(
+        facts: PreflightFacts,
+        operations,
+        projections,
+        closed_selected,
+        plan_rows,
+        *,
+        evaluated_at: datetime,
+    ) -> Dict[int, Dict[str, Any]]:
+        """所选未结案且已有报工的工序按唯一处置入口归约一次，预检分类、阻断与同次受理共享结果。"""
+        reported_ops = [
+            op
+            for op in operations
+            if op["batch_id"] not in closed_selected and projections[facts.operation_refs[op["id"]]].reports
         ]
-        if not candidates:
-            return []
-        cached_entry = facts.resource_execution.get(version)
-        cached_facts = cached_entry[0] if cached_entry is not None else {}
-        uncached = [row for row in candidates if row["op_id"] not in cached_facts]
-        by_id = {op["id"]: op for op in operations} if uncached else {}
+        if not reported_ops:
+            return {}
         resource_refs = {
             ref
-            for row in uncached
-            for ref in projection_resource_refs(facts.execution_projections[row["operation_ref"]])
+            for op in reported_ops
+            for ref in projection_resource_refs(projections[facts.operation_refs[op["id"]]])
         }
         resources = (
             {item["ref"]: item for item in facts.ledger.reader.resources(facts.ledger, resource_refs)}
             if resource_refs
             else {}
         )
-        message = (
-            "已完工工序的报工起止时间相同、时段不连续或实际资源不可用，无法作为本次窗口内的排程种子；"
-            "请到现场记录核对报工起止时间，或将排产开始日期调到该批次完工之后。"
-        )
+        result: Dict[int, Dict[str, Any]] = {}
+        for op in reported_ops:
+            plan_row = plan_rows.get(op["id"])
+            changes = cached_ledger_fact_changes(
+                facts.ledger,
+                projections[facts.operation_refs[op["id"]]],
+                resources,
+                source=op["source"],
+                setup_hours=op["setup_hours"],
+                unit_hours=op["unit_hours"],
+                planned_end=None if plan_row is None else us_to_datetime(plan_row["end_us"]),
+                evaluated_at=evaluated_at,
+            )
+            if changes is not None:
+                result[op["id"]] = changes
+        return result
+
+    @staticmethod
+    def _active_seed_reasons(
+        facts: PreflightFacts, operations, rows, ledger_changes_by_op: Mapping[int, Mapping[str, Any]]
+    ):
+        """窗口内未结案的已报工受保护工序必须能按 execution_ledger_guard 形成合法处置，预检与受理同源阻断。"""
+        by_id = {op["id"]: op for op in operations}
         blockers = []
-        for row in candidates:
-            cached = cached_facts.get(row["op_id"])
-            if cached is not None:
-                has_reasons = bool(cached.execution_protection_reasons)
-            else:
-                op = by_id[row["op_id"]]
-                projection = facts.execution_projections[row["operation_ref"]]
-                changes = cast(
-                    dict,
-                    cached_ledger_fact_changes(
-                        facts.ledger,
-                        projection,
-                        resources,
-                        source=op["source"],
-                        setup_hours=op["setup_hours"],
-                        unit_hours=op["unit_hours"],
-                    ),
-                )
-                has_reasons = bool(changes["execution_protection_reasons"])
-            if has_reasons:
-                row["issues"].append(issue("execution_review_required", message))
-                blockers.append(
-                    issue(
-                        "execution_review_required",
-                        message,
-                        operation_ref=row["operation_ref"],
-                        operation_code=row["operation_code"],
-                        batch_ref=row["batch_ref"],
-                    )
-                )
+        for row in rows:
+            if (
+                row["status"] != "protected"
+                or row.get("external_execution_cycle")
+                or row["execution"]["data_quality"] == "invalid"
+            ):
+                continue
+            changes = ledger_changes_by_op.get(row["op_id"])
+            if changes is None:
+                continue
+            reasons = changes["execution_protection_reasons"]
+            if not reasons:
+                continue
+            code = protection_blocker_code(reasons)
+            message = protection_blocker_message(row["execution"]["execution_state"], reasons)
+            blocker = facts.public_issue(issue(code, message), by_id[row["op_id"]])
+            row["issues"].append(issue(code, message, disposition_target=blocker["disposition_target"]))
+            blockers.append(blocker)
         return blockers
 
     @staticmethod
-    def _outside_resource_reasons(facts: PreflightFacts, operations, rows, closed_selected, *, start, held_obj, marks):
-        """范围外已完工非点事件零时长报工仅阻断用到其设备/人员的工序，与受理、求解、采用、试调保持同一口径。
+    def _resource_admission_reasons(
+        facts: PreflightFacts,
+        checks,
+        operations,
+        rows,
+        closed_selected,
+        *,
+        since,
+        held_obj,
+        marks,
+        ledger_changes_by_op,
+        include_capacity_types: bool,
+    ):
+        """统一核对范围外未确认占用与自动分配静态人机池，与求解准备及产能概览共用 ProvenAutoPairChecker。
 
-        受理的执行范围（整批结案闭包与范围外报工）已装入 ``facts.execution_projections``。"""
+        仅对需派工的自制待排与暂停余段核对资源池（已完工、在制续占、held_obj 固定集按各自规则豁免）；
+        任一不可跳过工序在静态无可用人机对或被范围外占用耗尽时直接标红并向同批后序传播。
+        只读排产检查（``include_capacity_types=True``）一次覆盖产能概览所需全部自制工种，避免二次建池。"""
         seeded_refs = {
             op_ref
             for op in operations
@@ -436,28 +571,60 @@ class PreflightService:
         }
         try:
             outside_occupancies, unproven_machines, unproven_operators = cached_outside_execution(
-                facts, facts.execution_projections, seeded_refs, start
+                facts, facts.execution_projections, seeded_refs, since
             )
         except CandidateRunInputError as exc:
-            return list(exc.issues), ()
-        if not unproven_machines and not unproven_operators:
-            return [], outside_occupancies
+            return list(exc.issues), (), None, frozenset(), frozenset()
         by_id = {op["id"]: op for op in operations}
-        held_by_op = {seed["op_id"]: seed for seed in (held_obj.seed_results if held_obj is not None else ())}
-        pair_checker: Optional[ProvenAutoPairChecker] = None
+        held_by_op = {seed["op_id"]: seed for seed in held_obj.seed_results}
+        required_op_type_ids = frozenset(
+            by_id[item["op_id"]]["op_type_id"]
+            for item in rows
+            if item["source"] == "internal"
+            and item["op_id"] not in held_by_op
+            and (
+                item["status"] not in ("protected", "blocked")
+                if include_capacity_types
+                else item["status"] == "auto_assign_required"
+            )
+        )
+        if not unproven_machines and not unproven_operators and not required_op_type_ids:
+            return [], outside_occupancies, None, unproven_machines, unproven_operators
+        pair_checker: Optional[ProvenAutoPairChecker] = (
+            ProvenAutoPairChecker(facts.capture.resource_facts(), required_op_type_ids=required_op_type_ids)
+            if required_op_type_ids
+            else None
+        )
         blockers = []
         newly_blocked_refs = set()
         affected_batches = set()
         for row in rows:
-            if row["source"] != "internal" or row["status"] not in ("eligible", "auto_assign_required"):
+            if row["source"] != "internal":
+                continue
+            if row["status"] == "protected":
+                changes = ledger_changes_by_op.get(row["op_id"])
+                if (
+                    changes is not None and changes["disposition_kind"] == "continuation"
+                    and (changes["actual_machine_id"] in unproven_machines or changes["actual_operator_id"] in unproven_operators)
+                ):
+                    row["issues"].append(issue("execution_resource_interval_unknown", UNPROVEN_RESOURCE_MESSAGE))
+                    blockers.append(issue(
+                        "execution_resource_interval_unknown", UNPROVEN_RESOURCE_MESSAGE,
+                        operation_ref=row["operation_ref"], operation_code=row["operation_code"],
+                        batch_ref=row["batch_ref"], batch_id=row["batch_id"],
+                    ))
+                continue
+            if row["status"] not in ("eligible", "auto_assign_required"):
                 continue
             op = by_id[row["op_id"]]
             held_seed = held_by_op.get(op["id"])
+            blocker_code: Optional[str] = None
+            blocker_message: Optional[str] = None
+            blocker_extra: Dict[str, Any] = {}
             if held_seed is not None:
-                blocked_by_outside = (
-                    held_seed["machine_id"] in unproven_machines
-                    or held_seed["operator_id"] in unproven_operators
-                )
+                if held_seed["machine_id"] in unproven_machines or held_seed["operator_id"] in unproven_operators:
+                    blocker_code = "execution_resource_interval_unknown"
+                    blocker_message = UNPROVEN_RESOURCE_MESSAGE
             else:
                 eff_machine, eff_operator = assignable_resource_ids(
                     op["machine_id"], op["operator_id"], {item["code"] for item in row["issues"]}
@@ -466,142 +633,77 @@ class PreflightService:
                     (eff_machine is not None and eff_machine in unproven_machines)
                     or (eff_operator is not None and eff_operator in unproven_operators)
                 )
-                if not fixed_unproven and row["status"] == "auto_assign_required":
-                    if pair_checker is None:
-                        required_op_type_ids = frozenset(
-                            by_id[item["op_id"]]["op_type_id"]
-                            for item in rows
-                            if item["source"] == "internal" and item["status"] == "auto_assign_required"
-                        )
-                        pair_checker = ProvenAutoPairChecker(
-                            facts.capture.resource_facts(), required_op_type_ids=required_op_type_ids
-                        )
-                    auto_exhausted = (
-                        not pair_checker.has_pair(
-                            op["op_type_id"],
-                            machine_id=eff_machine,
-                            operator_id=eff_operator,
-                            excluded_machines=unproven_machines,
-                            excluded_operators=unproven_operators,
-                        )
-                        and pair_checker.has_pair(
-                            op["op_type_id"],
-                            machine_id=eff_machine,
-                            operator_id=eff_operator,
-                        )
+                if fixed_unproven:
+                    blocker_code = "execution_resource_interval_unknown"
+                    blocker_message = UNPROVEN_RESOURCE_MESSAGE
+                elif row["status"] == "auto_assign_required":
+                    assert pair_checker is not None
+                    diag = pair_checker.diagnose(
+                        op["op_type_id"],
+                        machine_id=eff_machine,
+                        operator_id=eff_operator,
+                        excluded_machines=unproven_machines,
+                        excluded_operators=unproven_operators,
                     )
-                else:
-                    auto_exhausted = False
-                blocked_by_outside = fixed_unproven or auto_exhausted
-            if blocked_by_outside:
-                problem = issue("execution_resource_interval_unknown", UNPROVEN_RESOURCE_MESSAGE)
+                    if diag == OUTSIDE_OCCUPANCY_EXHAUSTED:
+                        blocker_code = "execution_resource_interval_unknown"
+                        blocker_message = UNPROVEN_RESOURCE_MESSAGE
+                    elif diag in (AUTO_ASSIGN_MISSING_MACHINE_POOL, AUTO_ASSIGN_NO_OPERATOR_COMBINATION):
+                        ot = checks.catalogs["op_type"][op["op_type_id"]]
+                        ot_code = ot["op_type_id"]
+                        ot_name = ot["name"]
+                        if diag == AUTO_ASSIGN_MISSING_MACHINE_POOL:
+                            blocker_code = AUTO_ASSIGN_MISSING_MACHINE_POOL
+                            blocker_message = (
+                                f"工种「{ot_name}」在系统中没有已启用的可用设备，自动分配无法排入。请到基础资料 → 设备维护。"
+                            )
+                            target_kind = "machine"
+                        else:
+                            blocker_code = AUTO_ASSIGN_NO_OPERATOR_COMBINATION
+                            blocker_message = (
+                                f"工种「{ot_name}」没有具备资格且获授权的在岗设备人员组合，自动分配无法排入。请到基础资料 → 人员维护。"
+                            )
+                            target_kind = "operator"
+                        blocker_extra = {
+                            "op_type_code": ot_code,
+                            "op_type_name": ot_name,
+                            "maintenance_target": {"view": "process", "source": "production", "kind": target_kind},
+                        }
+            if blocker_code is not None and blocker_message is not None:
+                problem = issue(blocker_code, blocker_message, **blocker_extra)
                 row["status"] = "blocked"
                 row["issues"].append(problem)
                 marks.pop(row["op_id"], None)
                 newly_blocked_refs.add(row["operation_ref"])
                 affected_batches.add(row["batch_id"])
-                blockers.append(
-                    issue(
-                        "execution_resource_interval_unknown",
-                        UNPROVEN_RESOURCE_MESSAGE,
-                        operation_ref=row["operation_ref"],
-                        operation_code=row["operation_code"],
-                        batch_ref=row["batch_ref"],
-                        batch_id=row["batch_id"],
-                    )
-                )
+                blockers.append(issue(
+                    blocker_code, blocker_message,
+                    operation_ref=row["operation_ref"], operation_code=row["operation_code"],
+                    batch_ref=row["batch_ref"], batch_id=row["batch_id"],
+                    **blocker_extra,
+                ))
         if newly_blocked_refs:
-            by_ref = {
-                row["operation_ref"]: row
-                for row in rows
-                if row["batch_id"] in affected_batches
-            }
-            unsatisfied = set(newly_blocked_refs)
-            for row in sorted(by_ref.values(), key=lambda item: (item["sequence"], item["op_id"])):
-                if row["status"] == "protected":
-                    continue
-                triggered = [by_ref[pred_ref] for pred_ref in row["predecessor_refs"] if pred_ref in unsatisfied]
-                if not triggered:
-                    continue
-                if row["status"] == "blocked":
-                    unsatisfied.add(row["operation_ref"])
-                    continue
-                was_active = row["status"] in ("eligible", "auto_assign_required")
-                row["status"] = "skipped"
-                for previous in triggered:
-                    row["issues"].append(
-                        issue(
-                            "predecessor_excluded",
-                            "前道工序没有进这次排产，也没有可信的完工记录，后道工序不能跳过它单独排。",
-                            related_operation_ref=previous["operation_ref"],
-                            predecessor_sequence=previous["sequence"],
-                        )
-                    )
-                if was_active:
-                    unsatisfied.add(row["operation_ref"])
-                    marks.pop(row["op_id"], None)
-        return blockers, outside_occupancies
-
-    @staticmethod
-    def _guard_error_issue(facts: PreflightFacts, exc: AppError):
-        details = cast(dict, exc.details)
-        problem = issue(details["reason"], exc.message)
-        op_id = details.get("op_id")
-        if op_id is not None:
-            op = facts.capture.index("BatchOperations", "id").get(op_id)
-            if op is not None:
-                return facts.public_issue(problem, op)
-        return problem
-
-    @staticmethod
-    def _active_official_execution_reasons(
-        facts: PreflightFacts, version, operations, *, scope: OfficialScopeResult
-    ):
-        """未勾选但仍留在上一版正式计划活跃未结案范围内的工序，按与受理同源的台账守卫预先阻断。
-
-        活跃正式范围取自上一版正式计划自身的行；没有正式计划时它是空的。"""
-        outside_official_op_ids = scope.active_official_op_ids - {op["id"] for op in operations}
-        if not outside_official_op_ids:
-            return []
-        try:
-            build_execution_guardrails_from_projections(
-                [],
-                prev_version=version,
-                execution_projections=facts.admitted_execution(),
-                facts=facts,
-                guarded_op_ids=outside_official_op_ids,
-            )
-        except AppError as exc:
-            return [PreflightService._guard_error_issue(facts, exc)]
-        return []
+            propagate_blocked_predecessors(rows, newly_blocked_refs, affected_batches, marks)
+        return blockers, outside_occupancies, pair_checker, unproven_machines, unproven_operators
 
     @staticmethod
     def _external_cycles(
-        facts: PreflightFacts, batches, operations, *, version, closed_out_batch_ids, split_batch_ids
+        facts: PreflightFacts, operations, *, version, closed_out_batch_ids, split_batch_ids, evaluated_at: datetime,
     ):
         try:
             return (
                 preflight_external_cycles(
-                    facts,
-                    batches,
-                    operations,
-                    version=version,
-                    closed_out_batch_ids=closed_out_batch_ids,
-                    split_batch_ids=split_batch_ids,
+                    facts, operations, version=version, closed_out_batch_ids=closed_out_batch_ids,
+                    split_batch_ids=split_batch_ids, evaluated_at=evaluated_at,
                 ),
                 [],
             )
         except AppError as exc:
-            # 周期核对不了是这次排产的阻断，不是报工台账没开通。
-            return {}, [PreflightService._guard_error_issue(facts, exc)]
-
-    @staticmethod
-    def _arrangement_reasons(facts: PreflightFacts, settings, version, batches, operations, rows, checks,
-                             cycles, *, start, hold_window_bounds):
-        """不重排时段保留的原安排按现在的资料已不成立时在开始前给出阻断或提醒。返回 (阻断原因, 提醒, {工序: 保留标记}, 保留安排结果)。"""
-        # 与排产计算查不重排时段的范围一致：这次要重排的工序，加上合并外协组按实际周期派生保留的成员。
-        held_ids = {row["op_id"] for row in rows if row["status"] in ("eligible", "auto_assign_required")} | set(cycles)
-        return held_arrangement_reasons(
-            facts, checks, settings, version, batches, operations,
-            held_ids, cycles, start=start, hold_window_bounds=hold_window_bounds,
-        )
+            # 周期或报工台账核对不了（带业务原因的拒绝）是这次排产的阻断；查询失败等存储与系统错误照常上抛。
+            details = exc.details
+            if not (adoption_business_rejection(exc) and details is not None and "reason" in details):
+                raise
+            problem = issue(details["reason"], exc.message)
+            op_id = details.get("op_id")
+            op = facts.capture.index("BatchOperations", "id").get(op_id) if op_id is not None else None
+            return {}, [problem if op is None else facts.public_issue(problem, op)]

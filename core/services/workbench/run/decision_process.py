@@ -25,11 +25,18 @@ def normalize_process_filters(*, process_candidate_ref=None, objective=None, rec
             "record_kind": record_kind, "sort": sort, "order": order}
 
 
-def _shared_projection(source, anchor, objective, *, shared=None):
+def _prepare_source_process(source, process):
+    strategy_winner_reasons = (
+        None if source.basis["strategy_cards"] is None else source.basis["objective_winner_reasons"]
+    )
+    return prepare_unified_process(process, strategy_winner_reasons=strategy_winner_reasons)
+
+
+def _shared_projection(source, process, anchor, objective, *, shared):
     candidates = [source.saved_candidate_catalog(row["candidate_ref"], fields=PROCESS_CANDIDATE_FIELDS) for row in source.rows]
     candidate = next(row for row in candidates if row["candidate_ref"] == anchor)
     return project_unified_process(
-        source.saved_process, objective=objective, candidate=candidate, candidates=candidates, shared=shared
+        process, objective=objective, candidate=candidate, candidates=candidates, shared=shared
     )
 
 
@@ -52,7 +59,7 @@ def resolve_process_filters(source, filters):
     anchor = explicit or source.selected_ref
     if anchor is None:
         reject("entity_not_found", "这次排产还没有保存候选计算记录。", 404)
-    options = source.scope["run_options"]
+    options = source.context["run_options"]
     objective = options["primary_objective"] if filters["objective"] is None else filters["objective"]
     if objective not in options["target_objectives"]:
         reject("invalid_input", "请选择本次排产的优化方向。", 422)
@@ -62,7 +69,9 @@ def resolve_process_filters(source, filters):
 def process_details(source, filters, *, page: int = 1, size: int = 20):
     """One page of the resolved view's records projected from the saved process."""
     offset = (page - 1) * size
-    saved = _shared_projection(source, filters["process_candidate_ref"], filters["objective"])
+    process = source.saved_process
+    shared = _prepare_source_process(source, process)
+    saved = _shared_projection(source, process, filters["process_candidate_ref"], filters["objective"], shared=shared)
     rows = _shared_ordered(saved["actions"] if filters["record_kind"] == "attempts" else saved["progress"]["points"], filters)
     screen = {key: value for key, value in saved.items() if key != "actions"}
     return {"run_ref": source.run["run_ref"], "capture_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
@@ -76,8 +85,8 @@ def process_export_records(source, filters, *, include_all_objectives):
     filters are the exported process view's resolved filters.
     """
     process = source.saved_process
-    shared = prepare_unified_process(process)
-    saved = _shared_projection(source, filters["process_candidate_ref"], filters["objective"], shared=shared)
+    shared = _prepare_source_process(source, process)
+    saved = _shared_projection(source, process, filters["process_candidate_ref"], filters["objective"], shared=shared)
     actions_filters = filters if filters["record_kind"] == "attempts" else {**filters, "record_kind": "attempts", "sort": "rank"}
     progress_filters = filters if filters["record_kind"] == "progress" else {**filters, "record_kind": "progress", "sort": "elapsed_ms"}
     selected = {**saved,

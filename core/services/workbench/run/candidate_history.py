@@ -23,33 +23,31 @@ def _entry(row, candidate_ref, run_ref):
     }
 
 
-def read_candidate_history(conn, candidate_ref, *, bind_snapshot):
+def read_candidate_history(conn, candidate_ref, *, bind_snapshot, require_scope):
+    """续读先按归属标量核范围（``require_scope``），另一读法的票不再联表读采用分录。"""
     reference(candidate_ref)
+    read_scope = {"kind": "run-candidate-adoption-history", "candidate_ref": candidate_ref}
     store = CandidateStore(conn)
-    repo = WorkbenchRunCandidateRepository(conn)
     with store.snapshot():
-        return _read_candidate_history(candidate_ref, store, repo, bind_snapshot)
-
-
-def _read_candidate_history(candidate_ref, store, repo, bind_snapshot):
-    run_ref = store.candidate_run(candidate_ref)
-    entry = repo.adoption_entry(candidate_ref)
-    items = [] if entry is None else [_entry(entry, candidate_ref, run_ref)]
-    snapshot = bind_snapshot(
-        {"kind": "run-candidate-adoption-history", "candidate_ref": candidate_ref},
-        {
-            "read_contract_version": 1,
+        run_ref = store.candidate_run(candidate_ref)
+        require_scope(read_scope)
+        entry = WorkbenchRunCandidateRepository(conn).adoption_entry(candidate_ref)
+        items = [] if entry is None else [_entry(entry, candidate_ref, run_ref)]
+        snapshot = bind_snapshot(
+            read_scope,
+            {
+                "read_contract_version": 1,
+                "candidate_ref": candidate_ref,
+                "run_ref": run_ref,
+                "receipts": [{"receipt_ref": item["receipt_ref"]} for item in items],
+            },
+        )
+        data = {
             "candidate_ref": candidate_ref,
             "run_ref": run_ref,
-            "receipts": [{"receipt_ref": item["receipt_ref"]} for item in items],
-        },
-    )
-    data = {
-        "candidate_ref": candidate_ref,
-        "run_ref": run_ref,
-        "items": items,
-        "total": len(items),
-        "state": "available" if items else "empty",
-        "basis": "original_candidate_receipts_and_official_adoption_audits",
-    }
-    return data, snapshot
+            "items": items,
+            "total": len(items),
+            "state": "available" if items else "empty",
+            "basis": "original_candidate_receipts_and_official_adoption_audits",
+        }
+        return data, snapshot

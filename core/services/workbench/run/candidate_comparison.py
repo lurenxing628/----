@@ -1,49 +1,38 @@
 """Read-only dashboard comparisons from one immutable decision source."""
 
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Optional
 
-from core.algorithm_contracts.value_domains import OPERATION_SOURCES
-from core.models.workbench_run_analysis import is_closed_out_comparison_row, operation_change
+from core.models.enums import PlanImpactTargetKind
+from core.models.workbench_run_analysis import operation_change
 from core.models.workbench_run_baseline import RunBaselineComparison, baseline_reason
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.facts.changeovers import changeover_projection
 from core.services.workbench.facts.decision_metrics import metric_value, unavailable_operation_change_metrics
-from core.services.workbench.facts.decision_read_models import build_changeover_metrics
-from core.services.workbench.facts.delivery_projection import delivery_batch_comparison, delivery_summary
+from core.services.workbench.facts.decision_read_models import task_bounds
+from core.services.workbench.facts.delivery_projection import delivery_summary
+from core.services.workbench.facts.plan_impacts import projected_machine_change_count
 from core.shared.local_datetime import LocalWindow
 
-from .candidate_baseline import candidate_interval, comparison_row_in_time
+from .candidate_baseline import COMPARISON_TIME_POLICY, candidate_interval, pair_in_time
 from .candidate_metrics import resource_comparison
 from .candidate_tradeoffs import candidate_tradeoffs
 from .decision_source import AdmittedDecisionQuery, DecisionSource
 
 
-def _common_batches(settings, batch_ref):
-    refs = set(settings["batch_refs"])
-    if batch_ref is not None:
-        if batch_ref not in refs:
-            reject("entity_not_found", "所选批次不在本次排产范围。", 404)
-        refs = {batch_ref}
-    return sorted(refs)
-
-
 def analysis_source(
-    store,
-    candidate_ref,
-    *,
-    window: Optional[LocalWindow] = None,
-    run_ref: Optional[str] = None,
-):
+    store: CandidateStore, run_ref: str, candidate_ref: str, *, window: Optional[LocalWindow] = None,
+) -> DecisionSource:
+    """``candidate_ref`` against its admission official plan over ``window`` (its run's default when None).
+    ``run_ref`` is the candidate's own run (``CandidateStore.candidate_run``), read by the caller in this snapshot
+    before it checked the request's known scope."""
     admitted = AdmittedDecisionQuery(
         comparison_mode="admission_official",
         reference_candidate_ref=None,
         selected_candidate_ref=candidate_ref,
         window=window,
-        resource_view="full_candidate",
+        resource_view="selected_batches",
     )
-    resolved_run = store.candidate_run(candidate_ref) if run_ref is None else run_ref
-    return DecisionSource(store, resolved_run, admitted_query=admitted)
+    return DecisionSource(store, run_ref, admitted_query=admitted)
 
 
 def comparison_rows(source, *, batch_refs=None):
@@ -96,7 +85,16 @@ def comparison_metadata(source, rows, scope=None):
         visible = [
             row
             for row in visible
-            if comparison_row_in_time(row, start, end, task_intervals=new_intervals, baseline_intervals=old_intervals)
+            if pair_in_time(
+                new_intervals[row["candidate"]["row_ref"]] if row["candidate"] is not None else None,
+                old_intervals[row["baseline_segment"]["row_ref"]] if row["baseline_segment"] is not None else None,
+                start,
+                end,
+                candidate_segments=row["candidate"]["occupied_segments"] if row["candidate"] is not None else (),
+                baseline_segments=(
+                    row["baseline_segment"]["occupied_segments"] if row["baseline_segment"] is not None else ()
+                ),
+            )
         ]
     available = any(row["comparison_available"] for row in visible)
     reason = None if available else baseline_reason("no_comparable_operations" if captured else "no_admission_baseline")
@@ -113,69 +111,106 @@ def comparison_metadata(source, rows, scope=None):
 
 def analysis_state(source):
     return {"read_contract_version": 1, "run_ref": source.run["run_ref"],
-            "candidate_ref": source.selected_ref, "official_sources": source.official["source_states"]}
+            "candidate_ref": source.selected_ref, "official_sources": source.official_summary["source_states"]}
 
 
-def delivery_rows(before, after, refs):
+def delivery_rows(source, before, after, refs):
+    """Each selected batch's delivery pair backed by persisted ``WorkbenchPlanImpacts``."""
     old, new = ({row["batch_ref"]: row for row in rows} for rows in (before, after))
     if not set(refs) <= set(old) or not set(refs) <= set(new):
         reject("candidate_comparison_incomplete", "缺少排产时的批次数据，暂时无法比较。", 500)
+    ref_kind, ref_ref = source.impact_reference()
+    impacts = source.impacts_repo.impacts_by_batch_refs(
+        target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+        target_ref=source.selected_ref,
+        reference_kind=ref_kind,
+        reference_ref=ref_ref,
+        batch_refs=refs,
+    )
+    if not set(refs) <= set(impacts):
+        reject("candidate_comparison_incomplete", "缺少排产时的批次影响记录，暂时无法比较。", 500)
     result, comparable_by_ref = [], {}
     for ref in refs:
         previous, current = old[ref], new[ref]
-        if previous["batch_id"] != current["batch_id"] or previous["due_date"] != current["due_date"]:
+        if previous["batch_id"] != current["batch_id"]:
             reject("candidate_comparison_inconsistent", "候选方案与对比基准的批次资料不一致，请重新排产。", 500)
-        comparable, delta = delivery_batch_comparison(previous, current)
-        comparable_by_ref[ref] = comparable
-        result.append({"batch_ref": ref, "batch_id": current["batch_id"], "part_label": current["part_label"],
-                       "before": previous, "after": current, **delta})
+        impact = impacts[ref]
+        details = impact["details"]
+        comparable_by_ref[ref] = details["comparable"]
+        result.append({
+            "batch_ref": ref,
+            "batch_id": current["batch_id"],
+            "part_label": current["part_label"],
+            "before": previous,
+            "after": current,
+            "finish_delta_hours": impact["shift_hours"],
+            "delay_delta_hours": details["delay_delta_hours"],
+            "delivery_comparable": details["comparable"],
+            "change_kinds": details["change_kinds"],
+            "color_tier": impact["color_tier"],
+            "shift_hours": impact["shift_hours"],
+            "slack_hours": impact["slack_hours"],
+            "machine_change_count": projected_machine_change_count(impact),
+            "is_pinned": bool(impact["is_pinned"]),
+            "still_overdue": details["still_overdue"],
+            "due_date_changed": details["due_date_changed"],
+            "attribution_kind": impact["attribution_kind"],
+            "reason_code": impact["reason_code"],
+            "membership_state": details["membership_state"],
+        })
     return result, old, new, comparable_by_ref
 
 
-def _machine_changes(source, rows, refs):
-    """The selected batches' machine changes over their operations still in the plan: the summary and the reference's
-    and candidate's machine-change metrics, the one pair both the summary and its tradeoff read. Without a captured
-    official plan both sides are the decision matrix's unknown metric (``unavailable_operation_change_metrics``)."""
-    batches = set(refs)
-    scope = {ref for ref in source.active_operation_refs if source.operation_batch_ref(ref) in batches}
-    if not source.arrangement_available("reference"):
-        unknown = unavailable_operation_change_metrics(scope)["machine_change_count"]
-        changed, before, after = [], unknown, unknown
+def _machine_changes(source, rows, *, batch_ref):
+    """The machine changes over the queried operations still in the plan: the viewed batch's (``batch_ref``), else
+    every admitted batch's. The summary and the reference's and candidate's machine-change metrics, the one pair both
+    the summary and its tradeoff read, carry these members' scope: ``selected_batch`` for one viewed batch, else
+    ``full_admission`` as the whole-run decision counts it. Without a captured official plan both sides are the
+    decision matrix's unknown metric (``unavailable_operation_change_metrics``) over the same members. The first
+    three changed operations go to the tradeoff evidence with their gantt location: ``(operation_ref, batch_ref,
+    candidate row_ref, task bounds)``."""
+    if batch_ref is None:
+        members, scope = source.active_operation_refs, "full_admission"
     else:
-        changed = [row["operation_ref"] for row in rows
-                   if row["batch_ref"] in batches and not is_closed_out_comparison_row(row) and operation_change(row)[1]]
-        before = metric_value(0, total=len(scope), member_unit="operation")
-        after = metric_value(len(changed), total=len(scope), member_unit="operation")
+        members = {ref for ref in source.active_operation_refs if source.operation_batch_ref(ref) == batch_ref}
+        scope = "selected_batch"
+    if not source.arrangement_available("reference"):
+        unknown = unavailable_operation_change_metrics(members, scope=scope)["machine_change_count"]
+        changed, before, after, evidence = [], unknown, unknown, []
+    else:
+        changed = [row for row in rows if row["operation_ref"] in members and operation_change(row)[1]]
+        before = metric_value(0, total=len(members), scope=scope, member_unit="operation")
+        after = metric_value(len(changed), total=len(members), scope=scope, member_unit="operation")
+        intervals = source.task_intervals(source.selected_ref)
+        evidence = [(row["operation_ref"], row["batch_ref"], row["candidate"]["row_ref"],
+                     task_bounds([row["candidate"]], intervals)) for row in changed[:3]]
     summary = {"count": after["value"], "known_count": after["known_count"], "unknown_count": after["unknown_count"],
-               "operation_refs": changed, "basis": "matched_operation_permanent_identity"}
-    return summary, (before, after)
+               "operation_refs": [row["operation_ref"] for row in changed], "basis": "matched_operation_permanent_identity"}
+    return summary, (before, after), evidence
 
 
 def _changeovers(source, key, refs):
-    """One side's changeovers over its whole arrangement (``changeover_projection``): the window counts the selected
-    batches' work."""
-    occupancy, intervals, _ = source.occupancy(key)
-    start, end = source.window_bounds
-    return changeover_projection(
-        occupancy, start=start, end=end,
-        work_available=source.arrangement_available(key), task_intervals=intervals,
-        next_operation_refs=[row["operation_ref"] for row in source.analysis_tasks(key) if row["batch_ref"] in refs])
+    """One side's changeover scan (``DecisionSource.changeover_scan``): the window counts the selected batches'
+    admitted operations, as the decision page's ``selected_batches`` view does. The summary reads its counts; the type
+    changeover difference also reads its events when the two sides' counts differ (``candidate_tradeoffs``)."""
+    return source.changeover_scan(key, batch_refs=frozenset(refs))
 
 
-def _changeover_cost(projected):
+def _changeover_cost(scan):
     """The summary's same-range changeover count, with why it is unknown."""
-    reason = "；".join(item["message"] for item in projected["issues"]) if projected["count"] is None else None
-    return {"value": projected["count"], "reason": reason}
+    return {"value": scan.count, "reason": scan.reason}
 
 
-def _projection(source, scope):
-    refs = _common_batches(source.input, scope.batch_ref)
+def _projection(source, scope, refs):
     if scope.batch_ref is None:
         before_delivery, after_delivery = source.delivery("reference"), source.delivery_detail(source.selected_ref)
     else:
-        before_delivery = [row for row in source.delivery("reference") if row["batch_ref"] == scope.batch_ref]
-        after_delivery = source.batch_delivery_detail(source.selected_ref, scope.batch_ref)
-    batches, before_by_ref, after_by_ref, comparable_by_ref = delivery_rows(before_delivery, after_delivery, refs)
+        before_by_ref = source.side_deliveries("reference", refs)
+        before_delivery = [before_by_ref[ref] for ref in refs if ref in before_by_ref]
+        # 候选侧每个受理批次都存了一行逐批详情。
+        after_by_ref = source.side_delivery_details(source.selected_ref, refs)
+        after_delivery = [after_by_ref[ref] for ref in refs]
+    batches, before_by_ref, after_by_ref, comparable_by_ref = delivery_rows(source, before_delivery, after_delivery, refs)
     rows = comparison_rows(source, batch_refs=None if scope.batch_ref is None else refs)
     generation, baseline = comparison_metadata(source, rows, scope)
     start, end = source.window_bounds
@@ -183,18 +218,17 @@ def _projection(source, scope):
     old_cost, new_cost = _changeover_cost(old_changeovers), _changeover_cost(new_changeovers)
     before_occ, before_occ_intervals, before_actual_refs = source.resource_occupancy("reference", batch_refs=refs)
     after_occ, after_occ_intervals, after_actual_refs = source.resource_occupancy(source.selected_ref, batch_refs=refs)
-    resources, resource_common = resource_comparison(
+    resources, resource_common, resource_metrics, resource_windows = resource_comparison(
         before_occ, after_occ, start, end, baseline["available"],
         source.resource_catalog, calendar_archive=source.calendar_archive,
         task_intervals=after_occ_intervals, reference_task_intervals=before_occ_intervals,
         actual_occupancy_refs=after_actual_refs, reference_actual_occupancy_refs=before_actual_refs,
     )
-    resource_common.update(cohort=source.resource_cohort["resources"], batch_refs=refs, resource_view="selected_batches",
+    resource_common.update(cohort=source.resource_cohort["resources"], batch_refs=refs, resource_view=source.resource_view,
                            run_ref=source.run["run_ref"])
-    machine_changes, machine_change_metrics = _machine_changes(source, rows, refs)
-    missing_resources = sum(row["source"] not in OPERATION_SOURCES or
-                            row["source"] == "internal" and row["machine"] is None
-                            for row in before_occ + after_occ)
+    machine_changes, machine_change_metrics, machine_change_evidence = _machine_changes(
+        source, rows, batch_ref=scope.batch_ref)
+    missing_resources = sum(source.unplaced_occupancy_count(key, frozenset(refs)) for key in ("reference", source.selected_ref))
     result = {"candidate": source.saved_candidate_catalog(source.selected_ref), "generation": generation,
             "baseline": baseline, "time_scope": _time_scope(source), "batch_ref": scope.batch_ref, "batch_refs": refs,
             "batches": batches, "resources": resources, "resource_common": resource_common,
@@ -206,41 +240,37 @@ def _projection(source, scope):
                       "delivery": "complete_captured_batch_operations", "resources": "same_range_daily_peak_available_occupancy",
                       "changeovers": "same_range_scheduled_operation_type_changes"}}
     result["tradeoffs"] = candidate_tradeoffs(
-        result, before_by_ref, after_by_ref, comparable_by_ref, machine_change_metrics=machine_change_metrics,
-        changeover_metrics=tuple(build_changeover_metrics(projected)["type_changeover_count"]
-                                 for projected in (old_changeovers, new_changeovers)),
+        source, batches, before_by_ref, after_by_ref, comparable_by_ref, machine_change_metrics=machine_change_metrics,
+        machine_change_evidence=machine_change_evidence, resource_metrics=resource_metrics, resource_windows=resource_windows,
+        changeovers=(old_changeovers, new_changeovers),
     )
     return result
 
 
 def _time_scope(source):
-    return {"range_start": source.scope["range_start"], "range_end": source.scope["range_end"],
-            "interval": "half_open_overlap", "membership": "either_side_overlap",
-            "counterpart_policy": "retain_complete_counterpart", "time_basis": "factory_local",
-            "unplanned_policy": "included_without_time_interval",
-            "unknown_or_zero_interval_policy": "included_without_time_interval"}
+    return {"range_start": source.range_start, "range_end": source.range_end, **COMPARISON_TIME_POLICY}
 
 
-def read_candidate_comparison(
-    conn,
-    scope,
-    *,
-    check_scope: Optional[Callable[[Mapping[str, Any]], None]] = None,
-    rebind: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Any]] = None,
-):
-    """The candidate's comparison against its admission official plan. A continuation's ``check_scope`` (its read
-    binding's ``require_scope_fields``) rejects another read's token once the candidate is found and before any archive
-    loads; ``rebind`` then binds the complete scope, with the window the archive resolves, and the facts."""
+def read_candidate_comparison(conn, scope, *, require_scope, bind_snapshot):
+    """The candidate's comparison against its admission official plan. Once the candidate is found, ``require_scope``
+    rejects another read's token by the batch and any window the request names, before any archive loads; a window the
+    request leaves to its run's default is bound with the facts (``bind_snapshot``) once the archive resolves it."""
     store = CandidateStore(conn)
     with store.snapshot():
         run_ref = store.candidate_run(scope.candidate_ref)
         requested = {"kind": "dashboard-candidate-comparison", "candidate_ref": scope.candidate_ref,
-                     "batch_ref": scope.batch_ref}
-        if check_scope is not None:
-            check_scope(requested if scope.window is None
-                        else {**requested, "range_start": scope.range_start, "range_end": scope.range_end})
-        source = analysis_source(store, scope.candidate_ref, window=scope.window, run_ref=run_ref)
-        read_scope = {**requested, **_time_scope(source)}
-        state = analysis_state(source)
-        snapshot = rebind(read_scope, state) if rebind is not None else None
-        return _projection(source, scope), read_scope, state, snapshot
+                     "batch_ref": scope.batch_ref, **COMPARISON_TIME_POLICY}
+        if scope.window is None:
+            require_scope(requested, allowed_extra=("range_start", "range_end"))
+        else:
+            require_scope({**requested, "range_start": scope.range_start, "range_end": scope.range_end})
+        source = analysis_source(store, run_ref, scope.candidate_ref, window=scope.window)
+        if scope.batch_ref is None:
+            refs = source.batch_refs
+            source.preload_official()
+        else:
+            if scope.batch_ref not in source.batch_refs:
+                reject("entity_not_found", "所选批次不在本次排产范围。", 404)
+            refs = [scope.batch_ref]
+        snapshot = bind_snapshot({**requested, **_time_scope(source)}, analysis_state(source))
+        return _projection(source, scope, refs), snapshot

@@ -1,7 +1,7 @@
 """整批结案：批次的全部有效工序都按台账完工，且最晚确认完工不晚于排产窗口起点，就退出后续正式计划。
 
 这是结案的唯一规则：排产准备、预检、候选与试调采用、正式落库、候选对比读模型都从这里判定。正式范围只认
-最新正式版本自身的排程行（``ProductionFactsCapture.latest_plan_rows``），退出过的批次不再回到后续范围。
+最新正式版本的在用底盘（``ProductionFactsCapture.active_chassis_scope``），退出过的批次不再回到后续范围。
 """
 
 from collections import defaultdict
@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, cast
 
 from core.models.workbench_execution import ExecutionProjection
+from core.services.workbench.facts.version_archive import ActiveChassis
 
 from .export_cells import local_time_text
 from .preflight_checks import ExternalContextVerdicts
@@ -174,12 +175,13 @@ def is_batch_closed_out_at(batch_projections: Sequence[ExecutionProjection], win
 
 
 def closeout_scope(
-    operations: Iterable[Mapping], selected_batch_ids: Iterable[str], latest_plan_rows: Mapping[int, Mapping]
+    operations: Iterable[Mapping], selected_batch_ids: Iterable[str], chassis_batch_ids: AbstractSet[str]
 ) -> Dict[str, List[int]]:
-    """按整批判定结案的工序范围，按批次分组：所选批次与上一版正式计划自身所涉批次的全部工序编号；``operations``
-    是 ``BatchOperations`` 行。准入投影执行（``run_execution_projections``）、结案判定（``official_scope``）和
-    候选对照基准核对存档投影范围都按它扫一次。"""
-    batch_ids = frozenset(selected_batch_ids) | {row["batch_id"] for row in latest_plan_rows.values()}
+    """按整批判定结案的工序范围，按批次分组：所选批次与上一版正式计划在用底盘批次（``ActiveChassis.batch_ids``，
+    运行归档上是 ``GenerationFacts.baseline_chassis_batch_ids``）的全部工序编号；``operations`` 是 ``BatchOperations``
+    行。准入投影执行（``run_execution_projections``）、结案判定（``official_scope``）和候选对照基准核对存档投影范围都
+    按它扫一次。"""
+    batch_ids = frozenset(selected_batch_ids) | chassis_batch_ids
     scope: Dict[str, List[int]] = defaultdict(list)
     for row in operations:
         if row["batch_id"] in batch_ids:
@@ -202,17 +204,15 @@ def closeout_operation_refs(
 def exited_plan_batch_ids(
     projections_by_batch: Mapping[str, Sequence[ExecutionProjection]],
     *,
-    prev_version: int,
-    latest_plan_rows: Mapping[int, Mapping],
+    chassis: ActiveChassis,
 ) -> FrozenSet[str]:
-    """已在先前正式版本合法结案退出当前正式计划 ``prev_version`` 的批次。"""
-    if prev_version <= 0:
+    """已在先前正式版本合法结案退出当前正式计划（``chassis`` 所属版本）的批次。"""
+    if chassis.version <= 0:
         return frozenset()
-    current_plan_batches = {row["batch_id"] for row in latest_plan_rows.values()}
     return frozenset(
         batch_id
         for batch_id, projections in projections_by_batch.items()
-        if batch_id not in current_plan_batches and batch_execution_complete(projections)
+        if batch_id not in chassis.batch_ids and batch_execution_complete(projections)
     )
 
 
@@ -278,20 +278,17 @@ def closed_out_disposition_ids(
     return closed_batches, closed_ops
 
 
-def active_official_op_ids(
-    latest_plan_rows: Mapping[int, Mapping], closed_out: AbstractSet[str]
-) -> FrozenSet[int]:
-    """上一版正式计划里仍然活跃的工序：剔除整批已结案批次的工序。"""
-    return frozenset(op_id for op_id, row in latest_plan_rows.items() if row["batch_id"] not in closed_out)
+def active_official_op_ids(chassis: ActiveChassis, closed_out: AbstractSet[str]) -> FrozenSet[int]:
+    """上一版正式计划在用底盘里仍然活跃的工序：剔除整批已结案批次的工序。"""
+    return frozenset(op_id for op_id, row in chassis.plan_rows.items() if row["batch_id"] not in closed_out)
 
 
 def closeout_exited_and_splits(
     operations: Iterable[Mapping],
     operation_refs: Mapping[int, str],
-    latest_plan_rows: Mapping[int, Mapping],
+    chassis: ActiveChassis,
     projections: Mapping[str, ExecutionProjection],
     *,
-    prev_version: int,
     context_verdicts: ExternalContextVerdicts,
     batches_by_id: Mapping[str, Mapping[str, Any]],
     closeout_by_batch: Mapping[str, Sequence[int]],
@@ -315,9 +312,7 @@ def closeout_exited_and_splits(
                 )
             batch_projections.append(projection)
         projections_by_batch[batch_id] = batch_projections
-    already_exited = exited_plan_batch_ids(
-        projections_by_batch, prev_version=prev_version, latest_plan_rows=latest_plan_rows
-    )
+    already_exited = exited_plan_batch_ids(projections_by_batch, chassis=chassis)
     candidate_batch_ids = set(closeout_by_batch) - already_exited
     splits = (
         split_merged_external_cycles(
@@ -337,27 +332,26 @@ def closeout_exited_and_splits(
 def official_scope(
     operations: Iterable[Mapping],
     operation_refs: Mapping[int, str],
-    latest_plan_rows: Mapping[int, Mapping],
+    chassis: ActiveChassis,
     projections: Mapping[str, ExecutionProjection],
     window_start: datetime,
     *,
-    prev_version: int,
     context_verdicts: ExternalContextVerdicts,
     batches_by_id: Mapping[str, Mapping[str, Any]],
     closeout_by_batch: Mapping[str, Sequence[int]],
 ) -> OfficialScopeResult:
     """按整批台账在 ``window_start`` 判定结案、合并外协周期分裂与上一版正式计划活跃范围。
 
-    ``closeout_by_batch`` 由调用方经 ``closeout_scope(operations, selected_batch_ids, latest_plan_rows)``
+    ``chassis`` 是上一版正式计划的在用底盘（``active_chassis_scope``），``closeout_by_batch`` 由调用方经
+    ``closeout_scope(operations, selected_batch_ids, chassis.batch_ids)``
     一次性算出传入，``projections`` 必须覆盖其全部工序；``context_verdicts`` 是调用方事实快照的外协记录结论
     （``PreflightFacts.context_verdicts`` / ``GenerationFacts.context_verdicts``）。
     """
     projections_by_batch, already_exited, candidate_batch_ids, splits = closeout_exited_and_splits(
         operations,
         operation_refs,
-        latest_plan_rows,
+        chassis,
         projections,
-        prev_version=prev_version,
         context_verdicts=context_verdicts,
         batches_by_id=batches_by_id,
         closeout_by_batch=closeout_by_batch,
@@ -371,7 +365,7 @@ def official_scope(
     )
     return OfficialScopeResult(
         closed_out_batch_ids=closed_out,
-        active_official_op_ids=active_official_op_ids(latest_plan_rows, closed_out),
+        active_official_op_ids=active_official_op_ids(chassis, closed_out),
         split_merged_cycles=splits,
         already_exited_batch_ids=already_exited,
     )

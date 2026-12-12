@@ -32,23 +32,25 @@ def _closed_out_task_context():
 _NOTHING_TO_SUPPLEMENT = {
     "code": "nothing_to_supplement",
     "action": "supplement",
-    "message": "这条已结案报工的有效工时和备注都已填写，无需补齐；如需修改请点「更正」",
+    "message": "这条已结案报工没有可补齐的空项；如需修改请点「更正」",
 }
 
 
 def attach_context(projection: ExecutionProjection, factory: ExecutionContextFactory, snapshot, *, task_ref,
-                   histories, voids, closed_out: bool) -> Dict[str, Any]:
+                   histories, voids, closed_out: bool, writable: bool) -> Dict[str, Any]:
     """The public execution of ``task_ref``'s detail, one of the tasks of ``projection``'s operation: its
     ``history_view`` over the operation's ``histories`` and ``voids``, with the write contexts recording uses.
 
-    Its reports can be supplemented, corrected or withdrawn whenever the operation is writable. Only the
-    operation's current official task records a new report: a task of an older plan gets a blocked create context
-    and no create token is issued for it.
+    ``writable`` is whether recording may act on the operation now, judged by the caller on the live operation
+    whichever version ``projection`` measures: a current version's projection by its own ``data_quality``, an older
+    one's by ``quality.recordable``. Its reports can be supplemented, corrected or withdrawn whenever it is writable. Only the operation's current official task records a new report: a task of an older plan gets a
+    blocked create context and no create token is issued for it.
 
     ``closed_out`` is True when the operation's batch has been closed out of the current official plan
     (``ExecutionLedgerReader.closed_out_operation_refs``). A closed-out operation is always complete with
-    complete reports, so effective hours are already filled: only an empty remark can be supplemented, and
-    hours or remark changes go through correction; nothing new is recorded and nothing is withdrawn."""
+    complete reports, so every required item is already filled (an external operation's reports carry no
+    effective hours at all): only an empty remark can be supplemented, and other changes go through correction;
+    nothing new is recorded and nothing is withdrawn."""
     public = history_view(projection, histories, voids)
     if closed_out:
         issue_context = factory.for_snapshot(snapshot)
@@ -66,7 +68,6 @@ def attach_context(projection: ExecutionProjection, factory: ExecutionContextFac
         public["closed_out_maintenance"] = True
         return public
     current = projection.current_task_ref == task_ref
-    writable = projection.current_task_ref is not None and projection.data_quality != "invalid"
     if not writable:
         for report in public["reports"]:
             report["write_context"] = closed_write_context()

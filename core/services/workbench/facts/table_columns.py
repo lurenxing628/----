@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from core.models.workbench_resource_table_query import SqlOrder, table_sorts
+from core.models.workbench_terms import DEFAULT_SHIFT_PROFILE_LABEL, EMPTY_FIELD_LABEL
 
 from .table_cells import TableCell, count_cell, number_cell, relation_cell, status_cell, text_cell
 
@@ -34,8 +35,13 @@ def _status(kind):
     return TableColumn("status", lambda row: status_cell(kind, row.status), _STATUS_ORDER)
 
 
-def _relation(name):
-    return TableColumn(name, lambda row: relation_cell(row.relation_names(name)))
+def _relation(name, *, missing=None):
+    return TableColumn(
+        name,
+        lambda row: relation_cell(row.relation_names(name))
+        if missing is None
+        else relation_cell(row.relation_names(name), missing=missing),
+    )
 
 
 def _resource(kind, key, *columns):
@@ -49,7 +55,7 @@ _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
         TableColumn("status", lambda row: status_cell("material", row.raw["status"]), _STATUS_ORDER),
     ),
     "machine": _resource("machine", "machine_id", _relation("op_type_ref"), _relation("group_ref")),
-    "operator": _resource("operator", "operator_id", _relation("skill_refs"), _relation("shift_profile_ref")),
+    "operator": _resource("operator", "operator_id", _relation("skill_refs"), _relation("shift_profile_ref", missing=DEFAULT_SHIFT_PROFILE_LABEL)),
     "supplier": _resource("supplier", "supplier_id", _relation("op_type_refs"), TableColumn(
         "default_days", lambda row: number_cell(row.raw["default_days"], "天"), SqlOrder("default_days", "number"))),
     "machine_group": _resource("machine_group", "group_id"),
@@ -60,7 +66,7 @@ _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
         TableColumn("status", lambda row: text_cell(None), _STATUS_ORDER),
         TableColumn("available_machines", lambda row: count_cell(row.availability("machines"), "台")),
         TableColumn("available_operators", lambda row: count_cell(row.availability("operators"), "人")),
-        TableColumn("default_merge_mode", lambda row: text_cell(row.merge_mode_label(), missing="未设置")),
+        TableColumn("default_merge_mode", lambda row: text_cell(row.merge_mode_label(), missing=EMPTY_FIELD_LABEL)),
     ),
 }
 _BY_NAME = {kind: {column.name: column for column in columns} for kind, columns in _COLUMNS.items()}

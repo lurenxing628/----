@@ -18,24 +18,30 @@ def admission_operation_standards(facts, operation_refs, run_ref):
 def project_decision_preparation_row(facts, operation_ref, task, operation_efforts, *, run_ref,
                                      available, deferred_refs, official, standards: Any, closed_out: bool = False):
     """Project one operation's actual allocation from its one arranged task (or None), keeping official and admission
-    evidence distinct. The official plan recorded a runtime requirement only for the operations it arranged with one."""
+    evidence distinct. The official plan recorded a runtime requirement only for the operations it arranged with one,
+    and froze a work standard for every operation it arranged or deferred (``read_decision_baseline``), whose source
+    is the operation's there; an operation it names that was deleted before the admission has no execution at
+    admission."""
     if official is not None:
         original = official["operation_efforts"].get(operation_ref)
         runtime, evidence_source = (original["effort"], original["evidence_source"]) if original is not None else (None, None)
         saved_standard = official["operation_standards"].get(operation_ref)
         standard = ({**archived_standard_effort(saved_standard["operation"], saved_standard["execution"]),
                      "evidence_source": saved_standard["evidence_source"]} if saved_standard is not None else None)
-        original_source = runtime["source"] if runtime is not None else task["source"] if task is not None else None
+        original_source = (runtime["source"] if runtime is not None else
+                           saved_standard["operation"]["source"] if saved_standard is not None else None)
+        execution = facts.execution.get(operation_ref)
     else:
         runtime = operation_efforts.get(operation_ref)
         standard = standards[operation_ref]
         evidence_source = {"kind": "run", "run_ref": run_ref}
         original_source = runtime["source"] if runtime is not None else facts.operation(operation_ref)["source"]
+        execution = facts.execution[operation_ref]
     row = project_operation_effort(runtime, standard,
         allocation_state=operation_allocation(runtime, arranged=task is not None, source=original_source,
                                               deferred=operation_ref in deferred_refs, available=available,
                                               closed_out=closed_out),
-        source_available=available, source=original_source, execution=facts.execution[operation_ref],
+        source_available=available, source=original_source, execution=execution,
         evidence_source=evidence_source)
     row.update(operation_ref=operation_ref, arranged=task is not None)
     return row
@@ -54,8 +60,8 @@ def project_decision_preparation(facts, operation_refs, operation_efforts, arran
     return {"rows": rows, "summary": preparation_summary(rows, available=available)}
 
 
-def preparation_work_items(facts, rows, disposition, *, available=True, labels=None):
-    """Join only unarranged preparation rows to their archived batch labels and reasons."""
+def preparation_summary_work_items(facts, rows, disposition, *, available=True):
+    """Join unarranged preparation rows to only the summary fields (batch, sequence, disposition) without building labels."""
     if not available:
         return []
     result = []
@@ -63,6 +69,28 @@ def preparation_work_items(facts, rows, disposition, *, available=True, labels=N
         if row["arranged"]:
             continue
         ref = row["operation_ref"]
-        identity = labels[ref] if labels is not None else operation_labels(facts, ref)[0]
+        op = facts.operation(ref)
+        result.append({
+            **row,
+            "batch_ref": facts.entity_ref("batch", op["batch_id"]),
+            "sequence": op["seq"],
+            "disposition": disposition[ref],
+        })
+    return result
+
+
+def preparation_work_items(facts, rows, disposition, *, available=True, batch_refs):
+    """Join pending unarranged rows in ``batch_refs`` to their full archived labels and reasons."""
+    if not available:
+        return []
+    result = []
+    for row in rows:
+        if row["arranged"] or row["allocation_state"] == "completed":
+            continue
+        ref = row["operation_ref"]
+        op = facts.operation(ref)
+        if facts.entity_ref("batch", op["batch_id"]) not in batch_refs:
+            continue
+        identity = operation_labels(facts, ref, operation=op)[0]
         result.append({**identity, **row, "disposition": disposition[ref]})
     return result

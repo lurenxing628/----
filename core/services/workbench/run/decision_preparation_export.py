@@ -49,11 +49,19 @@ PREPARATION_HEADERS = (
     "所需标准工时变化", "所需标准工时变化状态", "所需标准工时变化方向", "缺少资料",
 )
 CHANGEOVER_HEADERS = (
-    "排产编号", "查看基准永久编号", "所选方案编号", "事件编号", "事件侧", "设备永久编号", "设备名称", "设备序列位置",
+    "排产编号", "查看基准永久编号", "所选方案编号", "记录类型", "事件编号", "事件侧", "设备永久编号", "设备名称", "设备序列位置",
     "前序工序永久编号", "前序安排永久编号", "前序批次永久编号", "前序批次编号", "前序工序名称", "前序工种永久编号", "前序工种名称", "前序开始", "前序结束",
     "后序工序永久编号", "后序安排永久编号", "后序批次永久编号", "后序批次编号", "后序工序名称", "后序工种永久编号", "后序工种名称", "后序开始", "后序结束",
     "前序位于窗口之前", "前后安排重叠", "设备安排冲突", "事件状态", "事件缺项", "计算方式", "事件指标版本",
 )
+_CHANGEOVER_RECORD_KIND_LABELS = {
+    "changeover": "工种切换",
+    "arrangement_conflict": "安排重叠诊断",
+}
+_CHANGEOVER_CALCULATION_RULES = {
+    "changeover": "同一设备上相邻两段实占的工种不同，后一段实占开始时间在所选范围内（含开始、不含结束）",
+    "arrangement_conflict": "同一设备上不同工序的两段非零实占时间重叠，工种切换统计附冲突状态",
+}
 
 
 def _resource_text(resource):
@@ -64,16 +72,22 @@ def _resource_text(resource):
 
 
 def _arrangement_text(arrangement):
-    """One side's saved arrangement as one entry, then one entry per actual occupied segment in order, each naming
-    its own machine and operator; none written “无”."""
+    """One side's saved arrangement as one entry, then one entry per occupied segment in order, distinguishing
+    historical actual segments from planned reservation segments; none written “无”."""
     if arrangement is None:
         return detail_text(())
     entries = [(("安排永久编号", arrangement["row_ref"]), ("开始", local_time_text(arrangement["start"])),
                 ("结束", local_time_text(arrangement["end"])), ("设备", _resource_text(arrangement["machine"])),
                 ("人员", _resource_text(arrangement["operator"])), ("来源", SOURCE_TYPE_LABELS[arrangement["source"]]))]
-    entries += [(("实占开始", local_time_text(segment["start"])), ("实占结束", local_time_text(segment["end"])),
-                 ("设备", _resource_text(segment["machine"])), ("人员", _resource_text(segment["operator"])))
-                for segment in arrangement["occupied_segments"]]
+    entries += [
+        (
+            ("计划段开始" if segment.get("role") == "planned" else "实占开始", local_time_text(segment["start"])),
+            ("计划段结束" if segment.get("role") == "planned" else "实占结束", local_time_text(segment["end"])),
+            ("设备", _resource_text(segment["machine"])),
+            ("人员", _resource_text(segment["operator"])),
+        )
+        for segment in arrangement["occupied_segments"]
+    ]
     return detail_text(entries)
 
 
@@ -128,12 +142,16 @@ def preparation_rows(data):
 def changeover_rows(data):
     common = [data["run_ref"], baseline_ref(data["baseline"]), data["candidate"]["candidate_ref"]]
     for row in data["items"]:
+        kind = row["record_kind"]
         identities = []
         for prefix in ("previous", "next"):
             item = row[prefix]
             identities += [row[prefix + "_operation_ref"], row[prefix + "_row_ref"], item["batch_ref"], item["batch_label"], item["process_label"],
                            item["type_ref"], item["type_label"], local_time_text(row[prefix + "_start"]), local_time_text(row[prefix + "_end"])]
-        yield common + [row["event_ref"], CHANGEOVER_SIDE_LABELS[row["event_side"]], row["machine_ref"], row["machine_label"], row["sequence"]] + identities + [
+        yield common + [
+            _CHANGEOVER_RECORD_KIND_LABELS[kind], row["event_ref"], CHANGEOVER_SIDE_LABELS[row["event_side"]],
+            row["machine_ref"], row["machine_label"], row["sequence"],
+        ] + identities + [
             boolean_text(row["predecessor_outside_window"]), boolean_text(row["overlap"]), boolean_text(row["conflict"]), STATE_LABELS[row["state"]],
             issue_text(row["data_gaps"]),
-            "同一设备上相邻两段实占的工种不同，后一段实占开始时间在所选范围内（含开始、不含结束）", CHANGEOVER_METRIC_VERSION]
+            _CHANGEOVER_CALCULATION_RULES[kind], CHANGEOVER_METRIC_VERSION]

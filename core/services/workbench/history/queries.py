@@ -34,7 +34,7 @@ def _anchor_descriptor(anchors, reference):
     return value
 
 
-def _read(conn, values, *, all_rows, section=None, bind_snapshot):
+def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snapshot):
     query, common_window = admit_history_query(values, strict_json=False)
     by_metric = METRIC_DEFINITIONS_BY_KEY
     if set(query["metric_keys"]) - set(by_metric):
@@ -118,12 +118,19 @@ def _read(conn, values, *, all_rows, section=None, bind_snapshot):
                             "reason": reason("history_pair_required", "比较指标需要实际历史条目和明确基准运行。"),
                         }
             elif section == "conditions":
-                # A section export reads only its own partition.
-                conditions = condition_pair(reader, reference_descriptor, selected_descriptor, query, pairs, all_rows=all_rows)
+                # A section export reads only its own partition; single-sided CSV outputs only an explanation row.
+                conditions = (
+                    None
+                    if not has_pair and export_format == "csv"
+                    else condition_pair(reader, reference_descriptor, selected_descriptor, query, pairs, all_rows=all_rows)
+                )
                 configurations = objective = None
             else:
                 conditions = None
-                configurations, objective = configuration_pair(reader, reference_descriptor, selected_descriptor)
+                if not has_pair and export_format == "csv":
+                    configurations = objective = None
+                else:
+                    configurations, objective = configuration_pair(reader, reference_descriptor, selected_descriptor)
             pair = {"conditions": conditions, "configurations": configurations, "objective": objective}
             conclusion = (
                 comparison_conclusion(query["comparison"], pair, deltas, has_pair)
@@ -245,5 +252,5 @@ def read_decision_history(conn, query, *, bind_snapshot):
     return data, snapshot
 
 
-def read_history_all(conn, query, *, section=None, bind_snapshot):
-    return _read(conn, query, all_rows=True, section=section, bind_snapshot=bind_snapshot)
+def read_history_all(conn, query, *, section=None, export_format=None, bind_snapshot):
+    return _read(conn, query, all_rows=True, section=section, export_format=export_format, bind_snapshot=bind_snapshot)

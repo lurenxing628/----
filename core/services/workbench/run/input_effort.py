@@ -17,7 +17,14 @@ def _missing(message):
 
 def saved_seed_efforts(facts, seed_results, execution_facts, *, closed_out_op_ids):
     """Read original run/trial work once per actual official version, without math."""
-    op_ids = list(dict.fromkeys([*(seed["op_id"] for seed in seed_results), *sorted(closed_out_op_ids)]))
+    op_ids = list(
+        dict.fromkeys(
+            [
+                *(seed["op_id"] for seed in seed_results if seed["seed_source"] != "wip_continuation"),
+                *sorted(closed_out_op_ids),
+            ]
+        )
+    )
     if not op_ids:
         return {}
     result, sources = {}, {}
@@ -43,14 +50,20 @@ def saved_seed_efforts(facts, seed_results, execution_facts, *, closed_out_op_id
 def prepare_operation_efforts(
     *, facts, operations, batches, algo_ops, seeds, execution_facts, projections, closed_out_op_ids,
 ):
+    slot_quantities = {
+        op_id: fact.slot_quantity
+        for op_id, fact in execution_facts.items()
+        if fact.disposition_kind == "paused" and fact.slot_quantity is not None
+    }
     return build_operation_efforts(
         operations=operations,
         batches=batches,
         algo_operations=algo_ops,
         operations_to_schedule=seeds.to_schedule,
-        retained_op_ids=seeds.frozen_op_ids,
+        retention_source_by_op_id=seeds.retention_source_by_op_id,
         execution_projections={op.id: projections[facts.operation_refs[op.id]] for op in operations},
         saved_efforts=saved_seed_efforts(
             facts, seeds.seed_results, execution_facts, closed_out_op_ids=closed_out_op_ids
         ),
+        slot_quantities=slot_quantities,
     )

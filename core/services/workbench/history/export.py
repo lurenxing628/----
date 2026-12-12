@@ -155,14 +155,19 @@ def _side_values(side):
 
 def detail_rows(data, snapshot, section):
     common, comparison = _pair_common(data, snapshot), data["comparison"]
-    group = comparison[section]
-    categories = {category["key"]: category["label"] for category in group["categories"]}
     pair = data["selection"]
     if pair["entry"] is None or pair["reference"] is None:
         conclusion = comparison["conclusion"]
+        explanation = (
+            conclusion["reason"]["message"]
+            if conclusion["reason"] is not None
+            else "查看生产条件和算法配置的逐字段对照，请选择一条历史记录，并指定一个基准运行。"
+        )
         yield common + ["explanation", None, None, None, None, None, conclusion["state"]] \
-            + [None] * (len(SIDE_HEADERS) * 2) + [_at(conclusion, "reason.message") or conclusion["message"]]
+            + [None] * (len(SIDE_HEADERS) * 2) + [explanation]
         return
+    group = comparison[section]
+    categories = {category["key"]: category["label"] for category in group["categories"]}
     for row in group["rows"]:
         yield common + ["field", row["category"], categories[row["category"]], row["entity"]["key"], row["entity"]["label"],
                         row["field"], row["state"]] + _side_values(row["before"]) + _side_values(row["after"]) + [None]
@@ -235,12 +240,11 @@ def issue_rows(data, snapshot, sections):
             source = entry["source"]
             for reason in entry["issues"]:
                 yield common + [ref, "entry", None, source["state"], reason["code"], reason["message"], source["kind"], source["ref"], None]
-            quantity = entry["scope"]["batch_quantity"]
-            for field, value, origin in (("scope", entry["scope"], source), ("batch_quantity", quantity, quantity["source"]),
-                                         ("resource_window", entry["reading_context"]["resource_window"], source)):
-                reason = value["reason"]
-                if reason is not None:
-                    yield common + [ref, field, None, value["state"], reason["code"], reason["message"], origin["kind"], origin["ref"], origin.get("path")]
+            # 范围与批次总量恒完整、没有缺项原因（metrics._scope）；条目层面会缺项的只有资源窗口，它的来源就是条目来源。
+            window = entry["reading_context"]["resource_window"]
+            if window["reason"] is not None:
+                yield common + [ref, "resource_window", None, window["state"], window["reason"]["code"], window["reason"]["message"],
+                                source["kind"], source["ref"], None]
             for key in data["filters"]["metric_keys"]:
                 metric = entry["metrics"][key]
                 if metric["reason"] is not None or metric["state"] in ("partial", "unavailable"):

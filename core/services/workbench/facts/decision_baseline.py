@@ -2,12 +2,10 @@
 
 from typing import Any, Dict, cast
 
-from core.models.enums import AdoptionSourceKind, LockStatus
+from core.models.enums import AdoptionSourceKind
 from core.models.workbench_run_candidate import reference
 
 from .candidate_baseline import AdmissionBaseline
-from .candidate_tasks import operation_labels
-from .history_documents import HistoryDocuments
 
 
 def _official_source(admission, version):
@@ -39,7 +37,7 @@ def _official_source(admission, version):
 
 
 def _task(admission, row, plan_ref):
-    labels, _ = operation_labels(admission.facts, row["operation_ref"])
+    labels = admission.facts.baseline_operation_labels(row)
     segment = admission.segment(row)
     execution = labels["execution_at_generation"]
     if execution is not None:
@@ -62,10 +60,8 @@ def _task(admission, row, plan_ref):
         **labels,
         **segment,
         "execution_at_generation": execution,
-        # lock_status 值域由表 CHECK 约束在写侧保证、原值在读快照捕获；validate_production_archive 负责归档结构、列集、行宽与修订。
-        "locked": row["lock_status"] == LockStatus.LOCKED.value,
-        "process_type_ref": row["op_type_ref"],
-        "process_type_label": row["op_type_label"],
+        # retention_reason 值域由表 CHECK 约束在写侧保证、原值在读快照捕获；validate_production_archive 负责归档结构、列集、行宽与修订。
+        "retention_reason": row["retention_reason"],
         "plan_ref": plan_ref,
         "task_ref": row["task_ref"],
         "official_version": row["version"],
@@ -99,22 +95,20 @@ def _official_identity(admission):
     }
 
 
-def _row_operation_standard(row):
+def _operation_standard(row, evidence_source, **execution):
+    """The work standard the baseline version froze for one operation it answers for, from its ``Schedule`` or
+    ``ScheduleDeferredOperations`` row: its source, standard hours and target quantity, with ``execution``'s further
+    frozen counts. A deferred operation was never arranged, so it froze no remaining quantity."""
     return {
-        "operation": {
-            "source": row["source"],
-            "setup_hours": row["setup_hours"],
-            "unit_hours": row["unit_hours"],
-        },
-        "execution": {
-            "target_quantity": row["quantity"],
-            "remaining_quantity": row["remaining_quantity"],
-        },
+        "operation": {"source": row["source"], "setup_hours": row["setup_hours"], "unit_hours": row["unit_hours"]},
+        "execution": {"target_quantity": row["quantity"], **execution},
+        "evidence_source": evidence_source,
     }
 
 
 def read_decision_baseline(capture, facts, disposition):
-    """Project a verified admission directly from self-contained ScheduleHistory and Schedule."""
+    """Project a verified admission directly from the baseline version's own archive: its ScheduleHistory, Schedule,
+    ScheduleVersionBatches and ScheduleDeferredOperations."""
     admission = AdmissionBaseline(capture, facts, disposition)
     version = admission.baseline["version"]
     identity = _official_identity(admission)
@@ -124,22 +118,26 @@ def read_decision_baseline(capture, facts, disposition):
             "tasks": [],
             "task_intervals": {},
             "source_states": [],
-            "deferred_operation_ids": [],
+            "deferred_operation_refs": [],
             "operation_efforts": {},
             "operation_standards": {},
         }
-    # 基线版本自身的排程行已由 ArchivedAdmissionPlan 按工序绑好身份（admission.by_operation）。
+    # 基线版本自身的排程行已由 AdmissionBaseline 按工序永久编号绑好（admission.by_operation）；待料工序是这一版自有的
+    # ScheduleDeferredOperations（版本归档，按工序永久编号）。两条采用写入口都只把准入放行的工序写成排程行、把等料跳过的
+    # 工序写成待料工序，两者互斥。
     source = _official_source(admission, version)
-    documents = HistoryDocuments(source["history_record"])
-    efforts = documents.operation_effort
+    deferred = admission.facts.baseline_archive.deferred
+    efforts = admission.facts.history_documents(source["history_record"]).operation_effort
     effort_source = _effort_source(source)
     effort_by_ref, standards_by_ref, tasks = {}, {}, []
     for ref, row in admission.by_operation.items():
         effort = None if efforts is None else efforts.get(ref)
         if effort is not None:
             effort_by_ref[ref] = {"effort": effort, "evidence_source": effort_source}
-        standards_by_ref[ref] = {**_row_operation_standard(row), "evidence_source": effort_source}
+        standards_by_ref[ref] = _operation_standard(row, effort_source, remaining_quantity=row["remaining_quantity"])
         tasks.append(_task(admission, row, source["plan_ref"]))
+    for ref, row in deferred.items():
+        standards_by_ref[ref] = _operation_standard(row, effort_source)
     tasks.sort(key=lambda row: (row["operation_ref"], row["row_ref"]))
     identity.update(
         {
@@ -161,9 +159,7 @@ def read_decision_baseline(capture, facts, disposition):
         "tasks": tasks,
         "task_intervals": admission.segment_intervals,
         "source_states": [source_state],
-        "deferred_operation_ids": sorted(
-            documents.deferred_operation_ids - {row["op_id"] for row in admission.by_operation.values()}
-        ),
+        "deferred_operation_refs": sorted(deferred),
         "operation_efforts": effort_by_ref,
         "operation_standards": standards_by_ref,
     }

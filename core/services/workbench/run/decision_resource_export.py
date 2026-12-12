@@ -9,7 +9,6 @@ from core.models.workbench_terms import (
     RESOURCE_STATE_LABELS,
     RESOURCE_VIEW_LABELS,
 )
-from core.services.workbench.facts.candidate_tasks import operation_labels
 from core.services.workbench.facts.export_cells import boolean_text, local_time_text
 from core.services.workbench.facts.table_cells import percent_number
 
@@ -34,13 +33,14 @@ _COMMON = ("排产编号", "查看基准永久编号", "所选方案编号", "�
 _MEASURES = tuple(prefix + label for _field, label, _ratio in RESOURCE_MEASURES for prefix in ("基准", "所选", "变化"))
 _WINDOW_MEASURES = tuple(prefix + ("日峰占用比例（%）" if field == "peak_utilization" else label)
                          for field, label, _ratio in RESOURCE_MEASURES for prefix in ("基准", "所选", "变化"))
-_STATE = ("基准覆盖状态", "所选覆盖状态", "基准高负荷", "所选高负荷", "基准零容量工作证据", "所选零容量工作证据",
+_STATE = ("基准覆盖状态", "所选覆盖状态", "基准高负荷", "所选高负荷",
+          "基准非工作时段实绩", "所选非工作时段实绩", "基准零容量时段预约", "所选零容量时段预约",
           "基准存在冲突", "所选存在冲突", "基准班表未知天数", "所选班表未知天数", "基准零容量天数", "所选零容量天数",
           "基准安排段数", "所选安排段数", "基准安排工序数", "所选安排工序数", "基准已知可排时长（小时）", "所选已知可排时长（小时）",
           "基准已知班内占用（小时）", "所选已知班内占用（小时）", "基准已知班内工序累加时长（小时）", "所选已知班内工序累加时长（小时）", "基准缺项", "所选缺项",
           "基准高负荷时段数", "所选高负荷时段数",
           "基准需求超载时段数", "所选需求超载时段数", "基准班表完整状态", "所选班表完整状态", "基准实际工作片段状态", "所选实际工作片段状态",
-          "基准零容量证据原因", "所选零容量证据原因", "班表外跨度计算方式", "冲突计算方式")
+          "班表外跨度计算方式", "冲突计算方式")
 _COVERAGE = ("正式归档工序数", "所选覆盖正式工序数", "所选完整覆盖正式范围", "所选缺失正式工序数", "所选其他未安排工序数", "所选缺料未安排工序数")
 RESOURCE_HEADERS = _COMMON + _WINDOW_MEASURES + _STATE + _COVERAGE + ("筛选时段峰占用比例（%）", "筛选时段日峰占用比例（%）",
     "筛选时段高负荷数", "筛选时段需求超载数", "筛选时段班表内冲突数", "筛选时段高负荷区间")
@@ -74,7 +74,7 @@ def _measure_values(before, after, deltas):
 
 def _state_values(before, after):
     values: List[Any] = [RESOURCE_STATE_LABELS[side["state"]] for side in (before, after)]
-    for field in ("high_pressure", "zero_capacity_task", "conflict"):
+    for field in ("high_pressure", "off_shift_actual_work", "zero_capacity_reservation", "conflict"):
         values.extend(boolean_text(side[field]) for side in (before, after))
     for field in ("unknown_days", "zero_capacity_days", "task_count", "operation_count", "known_available_hours", "known_occupied_hours", "known_summed_load_hours"):
         values.extend(side[field] for side in (before, after))
@@ -83,8 +83,7 @@ def _state_values(before, after):
         values.extend(side[field] for side in (before, after))
     values += [STATE_LABELS[side["calendar_state"]] for side in (before, after)]
     values += [ACTUAL_WORK_STATE_LABELS[side["actual_work_state"]] for side in (before, after)]
-    values += [issue_text(side["zero_capacity_reason"]) for side in (before, after)]
-    return values + ["保留安排跨度与非工作窗口的交集", "归档可排窗口内存在排程冲突的不同永久工序重叠（不含现场合法历史并行）"]
+    return values + ["安排跨度与非工作时段的交集（含计划保留与已保存班外实绩）", "归档可排窗口内存在排程冲突的不同永久工序重叠（不含现场合法历史并行）"]
 
 
 def resource_rows(documents):
@@ -111,18 +110,22 @@ def coverage_operation_rows(source, coverage):
     """Keep every saved coverage identity in its own Excel row.
 
     Unplanned and deferred operations are this run's admitted ones, named by its operation catalog. A missing formal
-    one may lie outside this run's selection (its plan held other batches); the admission indexed every formal member
-    in the run's archive (``decision_read_model._admission_decision``), so the archive names it."""
+    one outside the catalog lies outside this run's selection (its plan held other batches): it is one of the baseline
+    version's arranged rows, named as that version published it (``baseline_operation_labels``), the same labels the
+    candidate baseline comparison gives it."""
     baseline = source.baseline
     common = [source.run["run_ref"], baseline_ref(baseline), source.selected_ref]
     sides = (("before", "基准"), ("after", "所选")) if baseline["state"] == "available" else (("after", "所选"),)
     wanted_refs = {ref for side, _ in sides for field, _ in _COVERAGE_KINDS for ref in coverage[side][field]}
     labels_by_ref = source.repo.operation_catalog_labels(source.run["run_ref"], wanted_refs) if wanted_refs else {}
+    formal_only = wanted_refs - labels_by_ref.keys()
+    if formal_only:
+        facts = source.facts
+        rows = {row["operation_ref"]: row for row in facts.baseline_archive.rows}
+        labels_by_ref.update((ref, facts.baseline_operation_labels(rows[ref])) for ref in formal_only)
     for side, side_label in sides:
         for field, category in _COVERAGE_KINDS:
             for ref in coverage[side][field]:
-                if ref not in labels_by_ref:
-                    labels_by_ref[ref] = operation_labels(source.facts, ref)[0]
                 labels = labels_by_ref[ref]
                 yield common + [side_label, category, ref, labels["batch_ref"], labels["batch_label"],
                                 labels["sequence"], labels["process_label"]]

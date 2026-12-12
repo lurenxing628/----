@@ -2,21 +2,28 @@
 
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, overload
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, overload
 
+from core.algorithm_contracts.changeover_events import ARRANGEMENTS_UNAVAILABLE_MESSAGE
 from core.models.content import read_stored_json
 from core.models.enums import RUN_RESULT_STATE_VALUES, RUN_TERMINAL_STATES
-from core.models.workbench_run_baseline import resource_identity_token
 from core.models.workbench_run_candidate import MAX_COLLECTION_BYTES, local_time, reference
-from core.shared.local_datetime import datetime_to_us, us_to_datetime
-from core.shared.local_datetime import parse_local_datetime as parse_dt
+from core.services.capacity.plan_calendar_intervals import HOUR_MICROSECONDS, hours_microseconds
+from core.shared.local_datetime import us_to_datetime
 
-from .candidate_tasks import operation_labels
+from .arrangement_segments import (
+    ArrangementSegment,
+    HistorySegment,
+    arrangement_segments,
+    occupied_resource_refs,
+    occupied_segment_dtos,
+)
+from .candidate_facts import OccupiedSegmentTuple
 from .candidate_values import bounded_size, corrupt
-from .decision_metrics import RESOURCE_METRICS, metric_value
-from .operation_effort_evidence import archived_standard_effort
+from .decision_metrics import RESOURCE_METRICS, metric_value, ratio_difference
 from .resource_intervals import KINDS, OccupancyKey, occupancy_key
 from .resource_projection import RESOURCE_METRIC_VERSION
+from .resource_summary import HOUR_FIELDS, resource_metric_known
 from .run_history_projection import failure_reason, job_clocks
 
 OPERATION_MEMBERS = frozenset(("operation_refs", "admission_operation_refs", "expected_operation_refs",
@@ -27,49 +34,69 @@ _PREPARATION_ALLOCATION_MEMBERS = frozenset(("new_schedule", "retained", "execut
                                           "unplanned", "deferred", "unknown"))
 ARRANGEMENT_COLUMNS = (
     "row_ref", "operation_ref", "batch_ref", "batch_label", "process_label", "process_type_ref", "process_type_label",
-    "start", "end", "machine_resource_index", "operator_resource_index", "supplier_resource_index", "source", "locked",
-    "event_kind", "occupies_resources", "data_gaps",
+    "start", "end", "machine_resource_index", "operator_resource_index", "supplier_resource_index", "source",
+    "retention_reason", "event_kind", "occupies_resources", "data_gaps",
 )
-_RESOURCE_FLAGS = {
-    "high_pressure_count": "high_pressure",
-    "zero_capacity_task_count": "zero_capacity_task",
-    "conflict_resource_count": "conflict",
-}
-_DISPLAY_SEGMENT_FIELDS = (
-    "row_ref", "start", "end", "machine", "operator", "supplier",
-    "source", "locked", "data_gaps", "occupied_segments",
-)
-_IDENTITY_KINDS = ("machine", "operator", "supplier")
+ZERO_AVAILABLE_CAPACITY_REASON = {"code": "zero_available_capacity", "message": "共同资源窗口内没有正容量，占用率不适用。"}
+DELTA_FIELDS = ("available_hours", "occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours",
+                "utilization_ratio", "demand_ratio", "peak_utilization", "span_occupied_hours", "span_summed_hours",
+                "span_overlap_hours", "overlap_span_hours")
+_RATIO_NUMERATORS = {"utilization_ratio": "occupied_hours", "demand_ratio": "summed_load_hours"}
 
 
-def resource_metric_known(row: Dict[str, Any], field: str) -> bool:
-    if field in _RESOURCE_FLAGS:
-        return row[_RESOURCE_FLAGS[field]] is not None
-    if field == "unknown_day_resource_count":
-        return row["unknown_days"] is not None
-    if field == "used_resource_count":
-        return row["operation_count"] is not None
-    if field == "utilization_ratio":
-        return row["available_hours"] is not None and row["occupied_hours"] is not None
-    if field == "balance_cv":
-        return row["available_hours"] is not None and (row["available_hours"] == 0 or row["occupied_hours"] is not None)
-    return row[field] is not None
+def resource_ratio_deltas(before: Mapping[str, Any], after: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Each ratio's exact difference between two sides of one resource window, period or kind summary."""
+    idle = all(side["state"] == "not_applicable" or side["state"] == "complete" and side["available_hours"] == 0
+               for side in (before, after))
+    result = {}
+    for field in ("utilization_ratio", "demand_ratio", "peak_utilization"):
+        reference, selected = before[field], after[field]
+        state = "not_applicable" if idle else "unavailable" if reference is None or selected is None else "comparable"
+        num = _RATIO_NUMERATORS.get(field)
+        value = (None if state != "comparable" else
+                 ratio_difference(after[num], after["available_hours"], before[num], before["available_hours"])
+                 if num is not None else selected - reference)
+        result[field] = {"value": value, "state": state, "direction": "equal" if value == 0 else "neutral",
+                         "reference_value": reference, "selected_value": selected,
+                         "reason": ZERO_AVAILABLE_CAPACITY_REASON if idle else None}
+    return result
 
 
-def build_resource_metrics_from_summaries(summaries, window_rows_by_ref, resources, work_available: bool) -> Dict[str, Any]:
+def compared_resources(before: Mapping[str, Any], after: Mapping[str, Any], fields: Sequence[str] = DELTA_FIELDS,
+                       *, extra_metric_deltas: Optional[Mapping[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Both sides of one resource window, period or kind summary, sharing one exact ratio-difference calculation."""
+    metric_deltas = resource_ratio_deltas(before, after)
+    deltas = {key: metric_deltas[key]["value"] if key in metric_deltas else None if before[key] is None or after[key] is None
+              else (hours_microseconds(after[key]) - hours_microseconds(before[key])) / HOUR_MICROSECONDS
+              if key in HOUR_FIELDS else after[key] - before[key] for key in fields}
+    if extra_metric_deltas:
+        metric_deltas.update(extra_metric_deltas)
+        deltas.update({key: item["value"] for key, item in extra_metric_deltas.items()})
+    return {"before": before, "after": after, "deltas": deltas, "metric_deltas": metric_deltas}
+
+
+ALL_RESOURCE_METRIC_KEYS: FrozenSet[str] = frozenset(
+    kind + "_" + field for kind in ("machine", "operator") for field, *_ in RESOURCE_METRICS)
+
+
+def build_resource_metrics_from_summaries(
+    summaries, window_rows_by_ref, resources, work_available: bool, *, keys: AbstractSet[str]
+) -> Dict[str, Any]:
     result = {}
     for kind in ("machine", "operator"):
+        prefix = kind + "_"
+        wanted_fields = [field for field, *_ in RESOURCE_METRICS if prefix + field in keys]
+        if not wanted_fields:
+            continue
         summary = summaries[kind]
         total = summary["resource_count"]
         kind_resources = [row for row in resources if row["kind"] == kind]
-        for field, _label, _unit, _precision, _improvement, _common in RESOURCE_METRICS:
+        for field in wanted_fields:
             value = summary[field]
             missing_work = summary["unknown_workload_count"] > 0 or not work_available
-            empty = (
-                total == 0 and not missing_work
-                or field == "balance_cv" and summary["balance_state"] == "not_applicable"
-                or field == "utilization_ratio" and summary["available_hours"] == 0 and not missing_work
-            )
+            empty = (total == 0 and not missing_work
+                     or field == "balance_cv" and summary["balance_state"] == "not_applicable"
+                     or field == "utilization_ratio" and summary["available_hours"] == 0 and not missing_work)
             known_refs = [row["ref"] for row in kind_resources if resource_metric_known(window_rows_by_ref[row["ref"]], field)]
             unknown = total - len(known_refs)
             state = "not_applicable" if empty else "complete" if value is not None else "partial" if known_refs else "unavailable"
@@ -79,20 +106,15 @@ def build_resource_metrics_from_summaries(summaries, window_rows_by_ref, resourc
                 summary["balance_reason"] if field == "balance_cv" else
                 {"code": "resource_evidence_incomplete", "message": "归档班表、任务时间或资源身份缺项，显示可核对的已知小计。"}
                 if value is None and not empty else
-                {"code": "zero_available_capacity", "message": "共同资源窗口内没有正容量，占用率不适用。"}
-                if field == "utilization_ratio" and empty else None
+                ZERO_AVAILABLE_CAPACITY_REASON if field == "utilization_ratio" and empty else None
             )
-            if field == "zero_capacity_task_count" and value is None and any(
-                window_rows_by_ref[row["ref"]]["zero_capacity_reason"] is not None for row in kind_resources
-            ):
-                reason = {"code": "actual_work_fragments_not_recorded", "message": "零容量时段的安排跨度未提供实际工作片段，工作证据未知。"}
             item = metric_value(value, total=total, unknown=unknown, subtotal=summary["known_" + field], state=state,
                                 scope="fixed_resource_window", reason=reason, metric_version=RESOURCE_METRIC_VERSION, member_unit=kind)
             item.update(covered_resource_refs=known_refs, issues=summary["issues"],
                         unknown_workload_count=summary["unknown_workload_count"])
             if field == "utilization_ratio":
                 item.update(numerator_hours=summary["numerator_hours"], denominator_hours=summary["denominator_hours"])
-            result[kind + "_" + field] = item
+            result[prefix + field] = item
     return result
 
 
@@ -113,23 +135,23 @@ def resource_catalog(pools, saved_resources) -> List[Dict[str, Any]]:
             for kind, ref in sorted(labels)]
 
 
-def build_changeover_metrics(projected) -> Dict[str, Any]:
-    """Both changeover metrics of one side's projection (``project_changeover_events``), counted in its window's
-    members (``covered_operation_refs``) and its unknown work; a side without saved arrangements is one unknown."""
-    reason = (
-        {"code": "changeover_sequence_incomplete", "message": "部分实际设备序列缺少工种身份、时间或存在重叠，切换统计保留已知小计。"}
-        if projected["state"] != "complete" else None
-    )
-    covered = projected["covered_operation_refs"]
-    unknown = projected["unknown_count"]
+def build_changeover_metrics(summary: Mapping[str, Any]) -> Dict[str, Any]:
+    """Both changeover metrics of one side's counts (``ChangeoverScan.summary``), counted in its window's members
+    (``covered_operation_refs``) and its unknown work; a side without saved arrangements (no known count) is one
+    unknown with that reason, a known sequence with gaps or overlaps another."""
+    reason = (None if summary["state"] == "complete" else
+              {"code": "arrangements_unavailable", "message": ARRANGEMENTS_UNAVAILABLE_MESSAGE} if summary["known_count"] is None
+              else {"code": "changeover_sequence_incomplete", "message": "部分实际设备序列缺少工种身份、时间或存在重叠，切换统计保留已知小计。"})
+    covered = summary["covered_operation_refs"]
+    unknown = summary["unknown_count"]
     values = {}
     for name, value, subtotal in (
-        ("type_changeover_count", projected["count"], projected["known_count"]),
-        ("changed_machine_count", projected["changed_machine_count"], projected["known_changed_machine_count"]),
+        ("type_changeover_count", summary["count"], summary["known_count"]),
+        ("changed_machine_count", summary["changed_machine_count"], summary["known_changed_machine_count"]),
     ):
         item = metric_value(value, total=max(len(covered), unknown), unknown=unknown, subtotal=subtotal,
-                            state=projected["state"], scope="fixed_changeover_window", reason=reason,
-                            metric_version=projected["metric_version"], member_unit="operation")
+                            state=summary["state"], scope="fixed_changeover_window", reason=reason,
+                            metric_version=summary["metric_version"], member_unit="operation")
         item["covered_operation_refs"] = covered
         values[name] = item
     return values
@@ -137,7 +159,7 @@ def build_changeover_metrics(projected) -> Dict[str, Any]:
 
 def by_operation(tasks):
     """Each operation's one arranged task: candidate tasks hold ``UNIQUE(candidate_ref, operation_ref)`` and the
-    official plan one Schedule row per operation (``idx_schedule_version_op_unique``)."""
+    official plan one Schedule row per operation (``idx_schedule_version_op_ref_unique``)."""
     return {task["operation_ref"]: task for task in tasks}
 
 
@@ -150,7 +172,10 @@ def span_bounds(spans):
 
 
 def task_bounds(tasks, intervals):
-    return span_bounds([intervals[row["row_ref"]] for row in tasks])
+    spans = [intervals[row["row_ref"]] for row in tasks]
+    spans.extend((datetime.fromisoformat(seg["start"]), datetime.fromisoformat(seg["end"]))
+                 for row in tasks for seg in row["occupied_segments"])
+    return span_bounds(spans)
 
 
 def us_bounds(pair: Optional[Sequence[int]]) -> Optional[Tuple[datetime, datetime]]:
@@ -170,153 +195,12 @@ def group_internal_resource_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Li
 
 
 def window_overlap_bounds(
-    rows: Sequence[Dict[str, Any]],
-    intervals: Mapping[OccupancyKey, Tuple[datetime, datetime]],
+    rows: Sequence[Dict[str, Any]], intervals: Mapping[OccupancyKey, Tuple[datetime, datetime]],
     window_bounds: Tuple[datetime, datetime],
 ) -> Optional[Tuple[datetime, datetime]]:
     low, high = window_bounds
-    spans = [
-        span
-        for span in (intervals[occupancy_key(row)] for row in rows)
-        if span[0] < high and span[1] > low
-    ]
+    spans = [span for span in (intervals[occupancy_key(row)] for row in rows) if span[0] < high and span[1] > low]
     return span_bounds(spans) if spans else None
-
-
-def resource_drill_bounds(
-    rows: Sequence[Dict[str, Any]],
-    intervals: Mapping[OccupancyKey, Tuple[datetime, datetime]],
-    *,
-    window_bounds: Tuple[datetime, datetime],
-) -> Dict[str, Tuple[datetime, datetime]]:
-    result: Dict[str, Tuple[datetime, datetime]] = {}
-    for ref, ref_rows in group_internal_resource_rows(rows).items():
-        bounds = window_overlap_bounds(ref_rows, intervals, window_bounds)
-        if bounds is not None:
-            result[ref] = bounds
-    return result
-
-
-def _task_bounds_us(tasks, intervals):
-    low, high = task_bounds(tasks, intervals)
-    return [datetime_to_us(low), datetime_to_us(high)]
-
-
-def build_operation_catalog_rows(facts, refs, disposition) -> List[Dict[str, Any]]:
-    rows = []
-    for ref in sorted(refs):
-        labels, operation = operation_labels(facts, ref)
-        saved_id = operation["machine_id"]
-        saved_ref = facts.entity_ref("machine", saved_id) if saved_id is not None else None
-        saved_machine = (
-            {"ref": saved_ref, "label": facts.related("Machines", saved_id)["name"]}
-            if saved_id is not None else None
-        )
-        execution = facts.execution[ref]
-        disp = disposition[ref]
-        label_dict = {
-            "operation_ref": ref,
-            "batch_ref": labels["batch_ref"],
-            "batch_label": labels["batch_label"],
-            "part_label": labels["part_label"],
-            "sequence": labels["sequence"],
-            "process_label": labels["process_label"],
-            "piece_id": labels["piece_id"],
-            "quantity": labels["quantity"],
-            "data_gaps": labels["data_gaps"],
-            "saved_machine": saved_machine,
-            "effort": archived_standard_effort(operation, execution),
-            "disposition": {"status": disp["status"], "issues": disp["issues"]},
-            "execution_constraints": {
-                key: execution[key]
-                for key in ("execution_state", "known_completed_quantity", "remaining_quantity",
-                            "data_quality", "first_actual_start", "confirmed_finish")
-            },
-        }
-        rows.append({
-            "operation_ref": ref,
-            "batch_ref": labels["batch_ref"],
-            "batch_label": labels["batch_label"],
-            "sequence": labels["sequence"],
-            "saved_machine_ref": saved_ref,
-            "label": label_dict,
-        })
-    return rows
-
-
-def build_side_batch_rows(side_key: str, batch_refs, scope_op_refs, delivery_items, tasks, intervals) -> List[Dict[str, Any]]:
-    delivery_by_ref = {row["batch_ref"]: row for row in delivery_items}
-    tasks_by_batch = defaultdict(list)
-    for task in tasks:
-        if task["operation_ref"] in scope_op_refs:
-            tasks_by_batch[task["batch_ref"]].append(task)
-    rows = []
-    for ref in batch_refs:
-        item = delivery_by_ref[ref]
-        batch_tasks = tasks_by_batch[ref]
-        finish_time = item["planned_finish"]
-        finish_dt = parse_dt(finish_time) if finish_time is not None else None
-        finish_us = datetime_to_us(finish_dt) if finish_dt is not None else None
-        is_overdue = None if item["is_overdue"] is None else (1 if item["is_overdue"] else 0)
-        rows.append({
-            "side_key": side_key,
-            "batch_ref": ref,
-            "batch_label": item["batch_id"],
-            "is_overdue": is_overdue,
-            "delay_hours": item["delay_hours"],
-            "finish_us": finish_us,
-            "status": item["completion_state"],
-            "deferred_count": item["deferred_operation_count"] or 0,
-            "unplanned_count": item["ordinary_unscheduled_operation_count"] or 0,
-            "detail": {
-                "delivery": item,
-                "task_bounds_us": _task_bounds_us(batch_tasks, intervals) if batch_tasks else None,
-            },
-        })
-    return rows
-
-
-def build_side_operation_rows(side_key: str, refs, arrangements, intervals, prep_rows,
-                              deferred_refs, remaining_refs) -> List[Dict[str, Any]]:
-    """``arrangements`` maps each operation to its one arranged task (``by_operation``). An arranged row keeps its
-    comparison keys as columns (``resource_identity_token`` and the source) and every machine and operator it
-    occupies, the row's own and its occupied segments'."""
-    prep_by_ref = {row["operation_ref"]: row for row in prep_rows}
-    rows = []
-    for ref in sorted(refs):
-        task = arrangements.get(ref)
-        prep = prep_by_ref[ref]
-        if task is not None:
-            seg = {**{k: task[k] for k in _DISPLAY_SEGMENT_FIELDS},
-                   **{k: task[k] for k in ("event_kind", "occupies_resources") if k in task}}
-            span = intervals[seg["row_ref"]]
-            start_us, end_us = datetime_to_us(span[0]), datetime_to_us(span[1])
-            comparison = {**{kind + "_identity": resource_identity_token(seg, kind) for kind in _IDENTITY_KINDS},
-                          "source": seg["source"]}
-            res_refs = sorted({seg[kind]["ref"] for kind in ("machine", "operator") if seg[kind] is not None}
-                              | {segment[kind]["ref"] for segment in seg["occupied_segments"] for kind in ("machine", "operator")})
-            arrangement = {"segment": seg, "bounds_us": [start_us, end_us + (1 if start_us == end_us else 0)]}
-        else:
-            start_us = end_us = arrangement = None
-            comparison = dict.fromkeys([kind + "_identity" for kind in _IDENTITY_KINDS] + ["source"])
-            res_refs = []
-        rows.append({
-            "side_key": side_key,
-            "operation_ref": ref,
-            "arranged": 1 if task is not None else 0,
-            "deferred": 1 if ref in deferred_refs else 0,
-            "allocation_state": prep["allocation_state"],
-            "is_remaining": 1 if ref in remaining_refs else 0,
-            "start_us": start_us,
-            "end_us": end_us,
-            **comparison,
-            "resource_refs": res_refs,
-            "setup_hours": prep["setup_standard_hours"],
-            "required_hours": prep["required_standard_hours"],
-            "arrangement": arrangement,
-            "preparation": {k: v for k, v in prep.items() if k not in ("operation_ref", "arranged")},
-        })
-    return rows
 
 
 class Memberships:
@@ -383,22 +267,40 @@ class Memberships:
         return result
 
 
-def _resolve_resource(index: Any, kind: str, resources: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if index is None:
-        return None
+def _resolve_resource(index: Any, kind: str, resources: List[Dict[str, Any]]) -> Dict[str, str]:
     if type(index) is not int or not 0 <= index < len(resources) or resources[index]["kind"] != kind:
         corrupt()
     item = resources[index]
     return {"ref": item["ref"], "label": item["label"]}
 
 
-def analysis_arrangements(value, *, known_intervals=None):
-    """Restore the fixed compact analysis rows, their saved resource labels, each row's interval and actual occupancies.
+def _row_segments(
+    row: Mapping[str, Any], interval: Tuple[datetime, datetime], actual: Optional[Tuple[OccupiedSegmentTuple, ...]],
+) -> Tuple[ArrangementSegment, ...]:
+    """One task row's ordered ``ArrangementSegment`` tuple over its ``interval`` and its ``actual`` occupancies."""
+    history = () if not actual else tuple(HistorySegment(s, e, m, o) for s, e, m, o in actual)
+    return arrangement_segments(
+        source=row["source"],
+        retention_reason=row["retention_reason"],
+        interval=interval,
+        machine=row["machine"],
+        operator=row["operator"],
+        history=history,
+    )
 
-    The rows are a projection of admitted tasks (candidate store rows or the admission's Schedule copy), so
-    their saved instants convert directly, once per read. Each row gets its ``occupied_segments`` as the task it
-    projects carries them (``candidate_tasks.occupied_resource_details``).
-    """
+
+def build_segments_by_row(
+    tasks: Sequence[Mapping[str, Any]],
+    intervals: Mapping[str, Tuple[datetime, datetime]],
+    actual_occupancies: Mapping[str, Tuple[OccupiedSegmentTuple, ...]],
+) -> Dict[str, Tuple[ArrangementSegment, ...]]:
+    """Expand each task row once into ordered ``ArrangementSegment`` tuples keyed by ``row_ref``."""
+    return {row["row_ref"]: _row_segments(row, intervals[row["row_ref"]], actual_occupancies.get(row["row_ref"]))
+            for row in tasks}
+
+
+def analysis_arrangements(value):
+    """Restore compact analysis rows with their resource labels and occupied segments, and their intervals."""
     if (type(value) is not dict or set(value) != {"columns", "rows", "resource_values", "actual_occupancies"} or
             type(value["columns"]) is not list or type(value["rows"]) is not list or
             type(value["resource_values"]) is not list or type(value["actual_occupancies"]) is not dict):
@@ -422,24 +324,20 @@ def analysis_arrangements(value, *, known_intervals=None):
             if row[field] is None:
                 del row[field]
         for kind in ("machine", "operator", "supplier"):
-            row[kind] = _resolve_resource(row.pop(kind + "_resource_index"), kind, resources)
-        row["occupied_segments"] = []
+            # A row assigning no resource of this kind saved none.
+            index = row.pop(kind + "_resource_index")
+            row[kind] = None if index is None else _resolve_resource(index, kind, resources)
         result.append(row)
         row_ref = row["row_ref"]
         rows_by_ref[row_ref] = row
-        intervals[row_ref] = (
-            known_intervals[row_ref]
-            if known_intervals is not None and row_ref in known_intervals
-            else (local_time(row["start"]), local_time(row["end"]))
-        )
-    actual_occupancies: Dict[
-        str, Tuple[Tuple[datetime, datetime, Optional[Dict[str, Any]], Optional[Dict[str, Any]]], ...]
-    ] = {}
+        start_dt, end_dt = local_time(row["start"]), local_time(row["end"])
+        intervals[row_ref] = (start_dt, end_dt)
+        row["duration_seconds"] = (end_dt - start_dt).total_seconds()
+    actual_occupancies: Dict[str, Tuple[OccupiedSegmentTuple, ...]] = {}
     for row_ref, raw_segments in value["actual_occupancies"].items():
         if row_ref not in rows_by_ref or type(raw_segments) is not list:
             corrupt()
         decoded = []
-        occupied = rows_by_ref[row_ref]["occupied_segments"]
         for seg in raw_segments:
             if type(seg) is not list or len(seg) != 4:
                 corrupt()
@@ -452,66 +350,54 @@ def analysis_arrangements(value, *, known_intervals=None):
                 corrupt()
             if seg_start >= seg_end:
                 corrupt()
+            # Every actual segment names the machine and operator its report ran on.
             machine = _resolve_resource(m_idx, "machine", resources)
             operator = _resolve_resource(o_idx, "operator", resources)
             decoded.append((seg_start, seg_end, machine, operator))
-            # A capacity placeholder (no actual resource) only counts capacity; the row's segments are real reports.
-            if machine is not None or operator is not None:
-                occupied.append({"start": raw_start, "end": raw_end, "machine": machine, "operator": operator})
         actual_occupancies[row_ref] = tuple(decoded)
-    return result, intervals, actual_occupancies
+    for row in result:
+        row_ref = row["row_ref"]
+        segments = _row_segments(row, intervals[row_ref], actual_occupancies.get(row_ref))
+        row["occupied_machine_refs"], row["occupied_operator_refs"] = occupied_resource_refs(segments)
+        row["occupied_segments"] = occupied_segment_dtos(segments)
+    return result, intervals
 
 
 def expand_resource_tasks(
     tasks: Sequence[Dict[str, Any]],
-    intervals: Mapping[str, Tuple[datetime, datetime]],
-    actual_occupancies: Mapping[
-        str, Tuple[Tuple[datetime, datetime, Optional[Dict[str, Any]], Optional[Dict[str, Any]]], ...]
-    ],
+    segments_by_row: Mapping[str, Sequence[ArrangementSegment]],
 ) -> Tuple[List[Dict[str, Any]], Dict[OccupancyKey, Tuple[datetime, datetime]], FrozenSet[OccupancyKey]]:
-    """The arrangements' resource occupancy rows (``resource_intervals``), their intervals and the rows carrying
-    actual occupancy.
+    """Expand arrangements into resource occupancy rows from pre-resolved ``ArrangementSegment`` tuples.
 
-    An actual execution-seed task with real positive-duration report segments yields one row per segment
-    (0-based ``segment_index``); an unattributed capacity placeholder (no actual resource) and every planned
-    reservation occupy as a whole (``segment_index`` None).
+    ``segment_index`` preserves the load/event-ref occupancy key (0..N-1 for actual segments, None for planned
+    segments). ``display_segment_index`` carries the chronological ``occupied_segments`` navigation index (0..N for
+    segmented rows including planned tails with history; None for a single ordinary planned segment).
     """
     expanded: List[Dict[str, Any]] = []
     expanded_intervals: Dict[OccupancyKey, Tuple[datetime, datetime]] = {}
     actual_refs: Set[OccupancyKey] = set()
     for task in tasks:
         row_ref = task["row_ref"]
-        if row_ref not in actual_occupancies:
-            expanded.append({**task, "segment_index": None})
-            expanded_intervals[row_ref, None] = intervals[row_ref]
-            continue
-        segs = actual_occupancies[row_ref]
-        if not segs:
-            continue
-        if len(segs) == 1 and segs[0][2] is None and segs[0][3] is None:
-            seg_start, seg_end, machine, operator = segs[0]
+        segments = segments_by_row[row_ref]
+        has_display_segments = not (len(segments) == 1 and segments[0].role == "planned")
+        actual_idx = 0
+        for seg in segments:
+            if seg.role == "actual":
+                seg_index: Optional[int] = actual_idx
+                actual_refs.add((row_ref, actual_idx))
+                actual_idx += 1
+            else:
+                seg_index = None
             expanded.append({
                 **task,
-                "segment_index": None,
-                "start": seg_start.isoformat(),
-                "end": seg_end.isoformat(),
-                "machine": machine,
-                "operator": operator,
+                "segment_index": seg_index,
+                "display_segment_index": seg.index if has_display_segments else None,
+                "start": seg.start.isoformat(),
+                "end": seg.end.isoformat(),
+                "machine": seg.machine,
+                "operator": seg.operator,
             })
-            expanded_intervals[row_ref, None] = (seg_start, seg_end)
-            actual_refs.add((row_ref, None))
-            continue
-        for idx, (seg_start, seg_end, machine, operator) in enumerate(segs):
-            expanded.append({
-                **task,
-                "segment_index": idx,
-                "start": seg_start.isoformat(),
-                "end": seg_end.isoformat(),
-                "machine": machine,
-                "operator": operator,
-            })
-            expanded_intervals[row_ref, idx] = (seg_start, seg_end)
-            actual_refs.add((row_ref, idx))
+            expanded_intervals[row_ref, seg_index] = (seg.start, seg.end)
     return expanded, expanded_intervals, frozenset(actual_refs)
 
 

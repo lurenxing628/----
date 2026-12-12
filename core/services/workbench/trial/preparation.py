@@ -1,47 +1,96 @@
 """Trial projections read the same saved requirement and changeover facts."""
 
 from datetime import datetime
+from itertools import chain
+from typing import AbstractSet, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from core.algorithm_contracts.changeover_events import (
     CHANGEOVER_METRIC_VERSION,
     ChangeoverArrangement,
-    project_changeover_events,
+    ChangeoverScan,
+    scan_changeovers,
 )
+from core.models.enums import OperationRequirementRole
+from core.services.workbench.facts.candidate_facts import operation_type_ref
+from core.services.workbench.facts.changeovers import (
+    internal_actual_occupancies,
+    unarranged_actual_arrangements,
+    valid_reported_operation_refs,
+)
+from core.services.workbench.facts.decision_metrics import METRIC_DEFINITIONS_BY_KEY, metric_delta
 from core.services.workbench.facts.operation_effort_evidence import archived_standard_effort
+from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
 from core.services.workbench.facts.preparation_projection import (
     PREPARATION_METRIC_VERSION,
     operation_allocation,
-    preparation_delta,
     preparation_summary,
     project_operation_effort,
     public_preparation_metrics,
     public_preparation_roles,
 )
-from core.services.workbench.facts.trial_origin import invalid_trial_snapshot
+from core.services.workbench.facts.trial_origin import BATCH_WITHDRAWN, IDENTITY_CHANGED, TrialSource
 from core.services.workbench.facts.trial_policy import public_source_identity
+from core.services.workbench.facts.trial_source_official import OfficialTrialSource
+from core.services.workbench.plan.official_persistence import AdoptedResource
+from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL
 
-from .effort import retained_role
+from .arrangements import TrialLabels, held_type, is_new_slot
+from .effort import member_execution
+from .occupancy import UnarrangedActuals
+
+_FROZEN_MESSAGES = {
+    BATCH_WITHDRAWN: "所在批次已撤出，当前侧显示建草稿时冻结记录，不计入当前汇总。",
+    IDENTITY_CHANGED: "工序已删除或被替换，当前侧显示建草稿时冻结记录，不计入当前汇总。",
+}
 
 
-def _side_effort(name, ref, context, records, evidence, admission, *, standard=None):
+def saved_scenario_execution(
+    saved: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
+) -> Dict[str, Dict[str, Any]]:
+    """Reconstruct save-time execution map from arranged ``saved["tasks"]`` plus ``saved["unplanned_execution"]``."""
+    result = {row["operation_ref"]: task["execution"] for task, row in zip(saved["tasks"], rows)}
+    result.update(saved["unplanned_execution"])
+    return result
+
+
+def effective_closed_out_unarranged_refs(
+    contexts: Mapping[str, Mapping[str, Any]],
+    effective_refs: AbstractSet[str],
+    current_execution: Mapping[str, Mapping[str, Any]],
+) -> FrozenSet[str]:
+    """Effective closed-out unarranged members whose execution at this timepoint is still a valid completion."""
+    return frozenset(
+        ref
+        for ref, context in contexts.items()
+        if not context["arranged"]
+        and context["closed_out"]
+        and ref in effective_refs
+        and is_valid_completed_execution(current_execution[ref])
+    )
+
+
+def _side_effort(
+    name,
+    ref,
+    context,
+    records,
+    evidence,
+    *,
+    exec_for_project: Mapping[str, Any],
+    standard=None,
+):
     op, execution = context["operation"], context["execution"]
     standard = archived_standard_effort(op, execution) if standard is None else standard
-    current_execution = admission["execution"][ref]
     runtime = records.get(ref)
-    if runtime is not None and runtime["op_id"] != op["id"]:
-        invalid_trial_snapshot()
     is_before = name == "before"
-    deferred = context["source_deferred"] if is_before else context["deferred"]
-    exec_for_project = execution if is_before else current_execution
-    closed_out = False if is_before else context["closed_out"]
-    unarranged_closed_out = not context["arranged"] and closed_out
+    after_completed = not is_before and exec_for_project["execution_state"] == "complete"
     allocation_state = operation_allocation(
         runtime,
         arranged=context["arranged"],
         source=op["source"],
-        deferred=deferred,
+        deferred=context["source_deferred"],
         available=True,
-        closed_out=closed_out,
+        closed_out=after_completed,
     )
     value = project_operation_effort(
         runtime,
@@ -51,7 +100,7 @@ def _side_effort(name, ref, context, records, evidence, admission, *, standard=N
         execution=exec_for_project,
         evidence_source=evidence,
     )
-    if unarranged_closed_out and runtime is None and op["source"] != "external":
+    if not context["arranged"] and after_completed and runtime is None and op["source"] != "external":
         value.update(
             state="complete",
             data_gaps=[],
@@ -60,127 +109,191 @@ def _side_effort(name, ref, context, records, evidence, admission, *, standard=N
             required_standard_hours=0.0,
         )
     elif not is_before and runtime is None and context["arranged"]:
-        # 当前侧没有需求记录的已安排行都保留原安排（执行锚或未改动）：挪到新槽位的行都带着自己的需求（new_slot）。
-        role = retained_role(current_execution["execution_state"])
+        # 仅在来源无需求账本且当前非续占/非暂停余段时按执行态兜底角色（续占与暂停余段已由 operation_effort_ledger 建账）。
+        state_name = exec_for_project["execution_state"]
+        role = (
+            OperationRequirementRole.COMPLETED.value if state_name == "complete"
+            else OperationRequirementRole.RETAINED.value if state_name == "unreported"
+            else OperationRequirementRole.EXECUTION.value
+        )
         value.update(requirement_role=role, allocation_state="external" if op["source"] == "external" else role)
     return value
 
 
-def after_preparation_rows(admission, after, *, current_evidence, contexts):
-    """The current side's rows from ``after``, the current requirement ledger already admitted by operation."""
-    return [dict(_side_effort("after", ref, context, after, current_evidence, admission),
-                 operation_ref=ref, arranged=context["arranged"])
-            for ref, context in contexts.items()]
+def after_preparation_rows(
+    after,
+    *,
+    current_execution: Mapping[str, Mapping[str, Any]],
+    current_evidence,
+    contexts,
+    effective_refs,
+) -> List[Dict[str, Any]]:
+    """The current side's rows from ``after``, the current requirement ledger already admitted by operation, for the
+    members still effective (``effective_refs``, ``TrialOrigin.effective_refs``)."""
+    rows = []
+    for ref, context in contexts.items():
+        if ref not in effective_refs:
+            continue
+        row = _side_effort(
+            "after",
+            ref,
+            context,
+            after,
+            current_evidence,
+            exec_for_project=current_execution[ref],
+        )
+        row["operation_ref"] = ref
+        row["arranged"] = context["arranged"]
+        rows.append(row)
+    return rows
 
 
-def preparation_projection(admission, before, after, *, current_evidence, contexts):
+def preparation_projection(
+    admission,
+    before,
+    after,
+    *,
+    current_execution: Mapping[str, Mapping[str, Any]],
+    current_evidence,
+    contexts,
+    effective_refs,
+    exit_reasons: Mapping[str, str],
+    closed_out_unarranged_refs: AbstractSet[str],
+    trial_rows,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
     """The immutable source and the explicit current ledger remain distinct: ``before`` is the source's requirement
-    ledger and ``after`` the current one, each already admitted by operation."""
-    pairs, summary_rows = {}, {"before": [], "after": []}
+    ledger and ``after`` the current one, each already admitted with member ``op_id`` checks. Every member has both
+    sides plus ``counted_in_after`` / ``frozen_reason``; the source total counts all members while the current total
+    counts only ``effective_refs``. A row's current side reads the execution its check settled it over
+    (``TrialRowFacts.execution`` in ``trial_rows``), a member without a row its own (``member_execution``). Effective
+    closed-out unarranged members still complete at this timepoint (omitted from both ``tasks`` and
+    ``unplanned_operations``) are returned under ``closed_out_operations``. The summary's ``deltas`` are the decision
+    overview's preparation differences (``metric_delta``), each keeping the reason of the side missing its value."""
+    pairs, summary_rows, closed_out_operations = {}, {"before": [], "after": []}, []
     origin = public_source_identity(admission["source"])
     for ref, context in contexts.items():
         op, execution = context["operation"], context["execution"]
         standard = archived_standard_effort(op, execution)
-        pair = {}
-        for name, records, evidence in (("before", before, origin), ("after", after, current_evidence)):
-            value = _side_effort(name, ref, context, records, evidence, admission, standard=standard)
+        is_effective = ref in effective_refs
+        after_execution = trial_rows[ref].execution if context["arranged"] else member_execution(
+            ref,
+            effective_refs=effective_refs,
+            live_execution=current_execution,
+            admission_execution=admission["execution"],
+        )
+        if is_effective:
+            frozen_reason = None
+        else:
+            exit_code = exit_reasons.get(ref, IDENTITY_CHANGED)
+            frozen_reason = {"code": exit_code, "message": _FROZEN_MESSAGES[exit_code]}
+        pair: Dict[str, Any] = {"counted_in_after": is_effective, "frozen_reason": frozen_reason}
+        for name, records, evidence, exec_for_project in (
+            ("before", before, origin, execution),
+            ("after", after, current_evidence, after_execution),
+        ):
+            value = _side_effort(
+                name, ref, context, records, evidence, exec_for_project=exec_for_project, standard=standard
+            )
             pair[name] = value
-            summary_rows[name].append(dict(value, operation_ref=ref, arranged=context["arranged"]))
+            if name == "before" or is_effective:
+                summary_rows[name].append(dict(value, operation_ref=ref, arranged=context["arranged"]))
         pairs[ref] = pair
+        if ref in closed_out_unarranged_refs:
+            closed_out_operations.append({
+                "operation_ref": ref, "batch_ref": context["batch_ref"], "piece_id": op["piece_id"],
+                "sequence": op["seq"], "batch_id": context["batch"]["batch_id"],
+                "process_label": op["op_type_name"], "operation_effort": pair,
+            })
     summaries = {name: preparation_summary(values) for name, values in summary_rows.items()}
     return pairs, {"metric_version": PREPARATION_METRIC_VERSION, "scope": "full_admission",
         "before": public_preparation_metrics(summaries["before"]["metrics"]),
         "after": public_preparation_metrics(summaries["after"]["metrics"]),
-        "deltas": {key: preparation_delta(summaries["after"]["metrics"][key], value)
+        "deltas": {key: metric_delta(METRIC_DEFINITIONS_BY_KEY[key], summaries["after"]["metrics"][key], value)
                    for key, value in summaries["before"]["metrics"].items()},
         "role_totals": {name: public_preparation_roles(summary["role_totals"]) for name, summary in summaries.items()},
-        "coverage": {name: summary["coverage"] for name, summary in summaries.items()}}
+        "coverage": {name: summary["coverage"] for name, summary in summaries.items()},
+        "closed_out_operations": closed_out_operations}
 
 
-def new_slot(row):
-    """Whether the trial moved this row to a new slot: only such a row carries that slot's own requirement
-    (``TrialValidator.adjusted``), so its current arrangement holds the operation's own type."""
-    return "operation_effort" in row["current"]
-
-
-class DraftLabels:
-    """The labels a draft's arrangements show, all from its source: the type each side holds (a new slot holds its
-    operation's own type, ``TrialSource.slot_operation_types``; every other arrangement the type the source recorded)
-    and the source's machine names keyed by permanent machine ref. The origin's tables hold active refs only: the
-    bound live capture while the draft is created, its scoped archive afterwards."""
+class _TypeIdentities:
+    """A current-side reading that names nothing and builds no name index: each arrangement's type and resource
+    identity alone. History window metrics count changeovers by type and machine identity
+    (``current_window_changeovers``)."""
 
     def __init__(self, origin):
-        source = origin.source
-        self._recorded = source.document["operation_types"]
-        self._slot_types = source.slot_operation_types
-        machine_refs = {
-            row["entity_key"]: row["ref"]
-            for row in origin.tables["WorkbenchEntityRefs"]
-            if row["kind"] == "machine"
-        }
-        self._machines = {
-            machine_refs[item["machine_id"]]: item["name"]
-            for item in origin.tables["Machines"]
-        }
+        self.origin = origin
 
-    def operation_type(self, row, *, current):
-        """The ``(ref, label)`` of the type one side of ``row`` holds."""
-        if current and new_slot(row):
-            kind = self._slot_types[row["operation_ref"]]
-            return kind["ref"], self._slot_type_label(kind)
-        kind = self._recorded[row["operation_ref"]]
-        return kind["ref"], kind["label"]
+    def slot_type(self, row, *, new_slot):
+        return held_type(self.origin.source, row, new_slot=new_slot)["ref"], None
 
-    def machine_label(self, row, machine_ref, *, current):
-        """The name of the machine one side of ``row`` occupies; None without a machine or a name."""
-        if machine_ref is None:
-            return None
-        if current and new_slot(row):
-            return self._slot_machine_label(machine_ref)
-        return self._machines.get(machine_ref)
+    def admission_work_type(self, operation):
+        return operation_type_ref(self.origin.admission_entity_refs, operation["op_type_id"]), None
 
-    def _slot_type_label(self, kind):
-        return kind["label"]
-
-    def _slot_machine_label(self, machine_ref):
-        return self._machines.get(machine_ref)
+    def current_resource(self, _kind, ref, *, new_slot):
+        return AdoptedResource(ref, None)
 
 
-class ScenarioLabels(DraftLabels):
-    """A saved scenario's labels: a new slot shows the labels saved with the scenario (``scenario_resources_snapshot``),
-    and none for a machine or type that snapshot does not hold; every other arrangement shows its draft's."""
-
-    def __init__(self, origin, resources):
-        super().__init__(origin)
-        self._saved_machines = {item["ref"]: item["label"] for item in resources["machines"]}
-        self._saved_types = {item["ref"]: item["name"] for item in resources["op_types"]}
-
-    def _slot_type_label(self, kind):
-        return self._saved_types.get(kind["ref"])
-
-    def _slot_machine_label(self, machine_ref):
-        return self._saved_machines.get(machine_ref)
+#: A reading's names (``TrialLabels``), or on the current side its identities alone (``_TypeIdentities``).
+_Labels = Union[TrialLabels, _TypeIdentities]
+#: A segment's machine name by ``(row, machine_ref, actual_index, new_slot)``, as its side names it.
+_MachineName = Callable[[Mapping[str, Any], Optional[str], Optional[int], bool], Optional[str]]
 
 
-def _side_changeover_arrangements(rows, labels: DraftLabels, *, current: bool, occupancy_by_row, actual_rows):
+def _current_machine(labels: _Labels) -> _MachineName:
+    """The current side names a segment's machine by who holds the segment (``TrialLabels.current_resource``)."""
+    return lambda _row, machine_ref, _actual_index, new_slot: labels.current_resource(
+        "machine", machine_ref, new_slot=new_slot
+    ).label
+
+
+def _original_machine(labels: TrialLabels) -> _MachineName:
+    """The original side names a segment's machine as its source published it (``TrialLabels.original_resource``)."""
+    return lambda row, machine_ref, actual_index, _new_slot: labels.original_resource(
+        row, "machine", machine_ref, actual_index=actual_index
+    ).label
+
+
+def _side_changeover_arrangements(rows, labels: _Labels, machine_name: _MachineName, *, current: bool, trial_intervals):
+    """One side's arrangements of ``rows``: each internal row's historical segments (``TrialSide.history_segments``)
+    plus its settled occupancy (``TrialSide.segments``), one per report segment of a completed actual or WIP history
+    segment and its reservation/tail otherwise, typed by ``labels`` and each machine named by its side's rule
+    (``machine_name``). On the current side only a new slot's reservation or tail is named by the reading's resources;
+    its history and every other segment by the admission."""
     arrangements = []
     for row in rows:
         source = row["original"]["operation"]["source"]
         if source == "external":
             continue
-        row_ref = row["row_ref"]
-        segments = occupancy_by_row[row_ref]
-        if not segments:
+        side = trial_intervals.rows[row["operation_ref"]].side(current)
+        if not side.segments and not side.history_segments:
             continue
-        type_ref, type_label = labels.operation_type(row, current=current)
-        base_row_ref = row_ref if current else row["source_row_ref"]
-        is_actual = row_ref in actual_rows
-        for idx, (seg_start, seg_end, seg_machine_ref, _operator_ref) in enumerate(segments):
+        slot = current and is_new_slot(row["current"])
+        type_ref, type_label = labels.slot_type(row, new_slot=slot)
+        base_row_ref = row["row_ref"] if current else row["source_row_ref"]
+        is_actual = side.role == COMPLETED_ACTUAL
+        new_slot = slot and not is_actual
+        for idx, (seg_start, seg_end, seg_machine_ref, _operator_ref) in enumerate(side.history_segments):
+            arrangements.append(
+                ChangeoverArrangement(
+                    machine_ref=seg_machine_ref,
+                    machine_label=machine_name(row, seg_machine_ref, idx, False),
+                    operation_ref=row["operation_ref"],
+                    row_ref=base_row_ref,
+                    segment_index=idx,
+                    type_ref=type_ref,
+                    type_label=type_label,
+                    start=seg_start,
+                    end=seg_end,
+                    source=source,
+                    sort_key=(row["operation_ref"], base_row_ref, idx),
+                )
+            )
+        for idx, (seg_start, seg_end, seg_machine_ref, _operator_ref) in enumerate(side.segments):
             segment_index = idx if is_actual else None
             arrangements.append(
                 ChangeoverArrangement(
                     machine_ref=seg_machine_ref,
-                    machine_label=labels.machine_label(row, seg_machine_ref, current=current),
+                    machine_label=machine_name(row, seg_machine_ref, segment_index, new_slot),
                     operation_ref=row["operation_ref"],
                     row_ref=base_row_ref,
                     segment_index=segment_index,
@@ -195,66 +308,130 @@ def _side_changeover_arrangements(rows, labels: DraftLabels, *, current: bool, o
     return arrangements
 
 
+def _unarranged_changeover_arrangements(actuals: Tuple[UnarrangedActuals, ...], labels: _Labels):
+    """The current side's background arrangements of valid historical work it holds no row of (``actuals``,
+    ``occupancy.admission_actuals``): each positive historical segment (completed, WIP, or paused truncated) on its
+    own machine. No saved row holds them, so each names none (``row_ref`` None) and sorts by its operation and
+    segment; each is typed and its machine named as the admission holds them (``TrialLabels.admission_work_type`` /
+    ``current_resource``)."""
+    arrangements = []
+    for actual in actuals:
+        type_ref, type_label = labels.admission_work_type(actual.operation)
+        for idx, (seg_start, seg_end, seg_machine_ref, _operator_ref) in enumerate(actual.segments):
+            arrangements.append(
+                ChangeoverArrangement(
+                    machine_ref=seg_machine_ref,
+                    machine_label=labels.current_resource("machine", seg_machine_ref, new_slot=False).label,
+                    operation_ref=actual.operation_ref,
+                    row_ref=None,
+                    segment_index=idx,
+                    type_ref=type_ref,
+                    type_label=type_label,
+                    start=seg_start,
+                    end=seg_end,
+                    source="internal",
+                    sort_key=(actual.operation_ref, "", idx),
+                )
+            )
+    return arrangements
+
+
+def _source_unarranged_arrangements(source: TrialSource, arranged_refs: AbstractSet[str]):
+    """The original side's arrangements of valid historical work its rows (``arranged_refs``) do not hold, as the
+    decision page counts each side (the run's saved valid historical work, ``DecisionSource.changeover_scan``): a
+    candidate source's every valid reported internal actual of its run archive (``unarranged_actual_arrangements``,
+    including paused truncated segments), typed and named as the archive holds them; an official plan answers for its
+    own arrangement alone."""
+    if isinstance(source, OfficialTrialSource):
+        return []
+    facts = source.facts
+    return unarranged_actual_arrangements(
+        facts, internal_actual_occupancies(facts, valid_reported_operation_refs(facts) - arranged_refs)
+    )
+
+
+def _current_changeover_arrangements(active_rows, labels: _Labels, *, trial_intervals, actuals):
+    """The current side's arrangements: every arrangement of ``active_rows`` (the rows the same check left live) and
+    the valid historical work (completed, WIP, or paused truncated positive segments) it holds no row of (``actuals``,
+    ``occupancy.admission_actuals`` of the same rows)."""
+    return chain(
+        _side_changeover_arrangements(
+            active_rows, labels, _current_machine(labels), current=True, trial_intervals=trial_intervals
+        ),
+        _unarranged_changeover_arrangements(actuals, labels),
+    )
+
+
 def current_window_changeovers(
     active_rows,
-    labels: DraftLabels,
+    origin,
     *,
+    active_refs: AbstractSet[str],
     start: datetime,
     end: datetime,
-    next_operation_refs,
     trial_intervals,
-):
-    """The current side's changeover events in ``[start, end)`` for history window metrics."""
-    arrangements = _side_changeover_arrangements(
-        active_rows,
-        labels,
-        current=True,
-        occupancy_by_row=trial_intervals["current_occupancy_by_row"],
-        actual_rows=trial_intervals["current_actual_rows"],
-    )
-    return project_changeover_events(
-        arrangements,
+    actuals: Tuple[UnarrangedActuals, ...],
+) -> ChangeoverScan:
+    """The current side's changeover scan in ``[start, end)`` for history window metrics: the members are the
+    operations of ``active_rows`` (``active_refs``); the valid historical work (completed, WIP, or paused truncated
+    positive segments) they hold no row of (``actuals``) only precedes. The metrics only count, so the arrangements
+    carry their type and machine identities and no name (``_TypeIdentities``)."""
+    return scan_changeovers(
+        _current_changeover_arrangements(
+            active_rows, _TypeIdentities(origin), trial_intervals=trial_intervals, actuals=actuals
+        ),
         start=start,
         end=end,
-        next_operation_refs=next_operation_refs,
+        next_operation_refs=active_refs,
     )
 
 
-def trial_changeovers(rows, labels: DraftLabels, *, trial_intervals, active_rows):
-    """The original side counts every row of ``rows``; the current side only ``active_rows`` (the rows the same
-    check left live), so a row whose operation was deleted or replaced since never claims a machine there."""
-    before = project_changeover_events(
-        _side_changeover_arrangements(
-            rows,
-            labels,
-            current=False,
-            occupancy_by_row=trial_intervals["original_occupancy_by_row"],
-            actual_rows=trial_intervals["original_actual_rows"],
-        )
+def trial_changeovers(
+    rows,
+    labels: TrialLabels,
+    *,
+    arranged_refs: AbstractSet[str],
+    trial_intervals,
+    active_rows,
+    active_refs: AbstractSet[str],
+    actuals: Tuple[UnarrangedActuals, ...],
+) -> Tuple[ChangeoverScan, ChangeoverScan]:
+    """Each side's changeover scan over its whole sequence, its members the operations of its rows: the original side counts
+    every row of ``rows`` (their operation refs ``arranged_refs``, ``TrialOrigin.arranged_refs``) after the valid
+    historical work its source holds no row of (``_source_unarranged_arrangements``); the current side only
+    ``active_rows`` (the rows the same check left live, their operation refs ``active_refs``), so a row whose
+    operation was deleted or replaced since never claims a machine there, after the valid historical work (completed,
+    WIP, or paused truncated positive segments) they hold no row of (``actuals``, ``occupancy.admission_actuals``). A
+    switch between two works no row holds never counts."""
+    before = scan_changeovers(
+        chain(
+            _side_changeover_arrangements(
+                rows, labels, _original_machine(labels), current=False, trial_intervals=trial_intervals
+            ),
+            _source_unarranged_arrangements(labels.source, arranged_refs),
+        ),
+        next_operation_refs=arranged_refs,
     )
-    after = project_changeover_events(
-        _side_changeover_arrangements(
-            active_rows,
-            labels,
-            current=True,
-            occupancy_by_row=trial_intervals["current_occupancy_by_row"],
-            actual_rows=trial_intervals["current_actual_rows"],
-        )
+    after = scan_changeovers(
+        _current_changeover_arrangements(active_rows, labels, trial_intervals=trial_intervals, actuals=actuals),
+        next_operation_refs=active_refs,
     )
-    return {
-        "scope": "complete_trial",
-        "metric_version": CHANGEOVER_METRIC_VERSION,
-        "before": before,
-        "after": after,
-    }
+    return before, after
 
 
 def apply_preparation(tasks, unplanned, pairs):
-    for task in tasks + unplanned:
+    for task in chain(tasks, unplanned):
         task["operation_effort"] = pairs[task["operation_ref"]]
 
 
-def apply_changeovers(comparison, common):
-    comparison["changeover_common"] = common
-    comparison["changeovers"] = common["after"]["count"]
-    comparison["changeover_reason"] = "；".join(item["message"] for item in common["after"]["issues"]) or None
+def apply_changeovers(comparison, scans: Tuple[ChangeoverScan, ChangeoverScan]):
+    """Both sides' changeover details (``trial_changeovers``) and the current count with its unknown reason."""
+    before, after = scans
+    comparison["changeover_common"] = {
+        "scope": "complete_trial",
+        "metric_version": CHANGEOVER_METRIC_VERSION,
+        "before": before.details(),
+        "after": after.details(),
+    }
+    comparison["changeovers"] = after.count
+    comparison["changeover_reason"] = after.reason

@@ -1,20 +1,21 @@
-"""Verify saved scenario lineage; source draft supplies only immutable raw work."""
+"""Load saved scenarios with their draft admission head and source."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Tuple
 
-from core.models.workbench_trial import reference, reject
-from core.models.workbench_trial_adoption import TrialAdoptionBlocked
+from core.models.workbench_trial import reference
+from core.models.workbench_trial_codec import load_object
+from core.models.workbench_trial_scenario_archive import validate_scenario_resources
 from core.services.scheduler.run.schedule_payload_contract import ValidatedScheduleRow
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
-from .trial_origin import TrialOrigin
+from .trial_origin import IDENTITY_CHANGED, TrialOrigin
 from .trial_policy import (
-    admit_draft_header,
     load_draft_admission_head,
-    load_draft_rows,
+    load_draft_source,
     load_scenario_with_resources,
-    require_scenario_header,
+    load_scenario_without_resources,
+    require_scenario_header_without_resources,
     require_scenario_scalar_header,
 )
 
@@ -38,124 +39,110 @@ def load_scenario_scalar_header(conn, scenario_ref) -> Tuple[WorkbenchTrialRepos
     return repo, require_scenario_scalar_header(repo, scenario_ref)
 
 
-def load_scenario_header(conn, scenario_ref) -> Tuple[WorkbenchTrialRepository, dict]:
-    """(repository, head row) of one saved scenario: one point read, its JSON columns undecoded."""
-    reference(scenario_ref)
-    repo = WorkbenchTrialRepository(conn)
-    return repo, require_scenario_header(repo, scenario_ref)
-
-
-def load_verified_scenario(conn, scenario_ref):
-    """A saved scenario bound to its draft; one that does not cover the draft's whole scope cannot be adopted."""
-    scenario = bind_verified_scenario(*load_scenario_header(conn, scenario_ref))
-    if not saved_scenario_scope_complete(scenario):
-        raise TrialAdoptionBlocked("scenario_scope_incomplete", "试调方案没有覆盖原来的全部范围，不能正式采用。")
-    return scenario
-
-
-def bind_verified_scenario(repo, header, *, draft_header=None):
-    """The scenario ``header`` names, its draft head admitted and its own rows bound back to the draft's."""
-    head = (
-        load_draft_admission_head(repo, header["draft_ref"])
-        if draft_header is None
-        else admit_draft_header(draft_header)
-    )
-    _, saved, resources = load_scenario_with_resources(repo, header["scenario_ref"], header=header)
-    originals, source = load_draft_rows(repo, head)
+def _bind_scenario(repo, header, *, include_resources: bool) -> SavedTrialScenario:
+    head = load_draft_admission_head(repo, header["draft_ref"])
+    if include_resources:
+        saved, rows, resources = load_scenario_with_resources(repo, header["scenario_ref"])
+    else:
+        saved, rows = load_scenario_without_resources(repo, header["scenario_ref"], header=header)
+        resources = {}
+    source = load_draft_source(repo.conn, head)
     scenario_head = dict(head, scenario_revision=header["revision"])
-    _require_head(saved, header, head)
-    rows = bind_scenario_rows(saved, originals)
     origin = TrialOrigin.saved(scenario_head["admission"], rows, source)
     return SavedTrialScenario(saved, scenario_head, rows, resources, origin)
 
 
-def _require_head(saved, header, head):
-    if (
-        saved["scenario_ref"] != header["scenario_ref"]
-        or saved["draft_ref"] != head["draft_ref"]
-        or saved["status"] != "saved"
-        or head["status"] != "saved"
-        or saved["name"] != header["name"]
-        or saved["saved_at"] != header["saved_at"]
-        or type(header["revision"]) is not int
-        or head["revision"] != header["revision"] + 1
-    ):
-        reject("trial_snapshot_invalid", "试调方案和它的草稿编号或版本对不上。请刷新后重试。")
+def load_verified_scenario(conn, scenario_ref) -> SavedTrialScenario:
+    """A saved scenario bound to its draft (reads SQL-measured ``resources_bytes``, skipping ``resources_json``)."""
+    reference(scenario_ref)
+    repo = WorkbenchTrialRepository(conn)
+    header = require_scenario_header_without_resources(repo, scenario_ref)
+    return _bind_scenario(repo, header, include_resources=False)
 
 
-def saved_scenario_scope_complete(scenario) -> bool:
-    saved = scenario.saved
-    full = saved["scope_complete"] is True and not saved["unplanned_operations"]
-    return full or _material_stage_scope(scenario)
+def bind_verified_scenario(repo, header) -> SavedTrialScenario:
+    """The scenario ``header`` names, with its draft admission head, source, save-time resources and its own rows."""
+    return _bind_scenario(repo, header, include_resources=True)
 
 
-def _material_stage_scope(scenario):
-    """Only the source's pending stage work stays unplanned; the scenario arranges every other active member."""
-    unarranged = {ref: member for ref, member in scenario.origin.unarranged.items() if not member["closed_out"]}
-    pending = {ref for ref, member in unarranged.items() if member["deferred"]}
-    unplanned = scenario.saved["unplanned_operations"]
-    return bool(pending) and (
-        scenario.saved["scope_complete"] is False
-        and len(unplanned) == len(pending)
-        and {row["operation_ref"] for row in unplanned} == pending
-        and len(unarranged) == len(pending)
-    )
+def bind_scenario_without_resources(repo, header) -> SavedTrialScenario:
+    """The scenario ``header`` names, bound to its draft without fetching or decoding ``resources_json``."""
+    return _bind_scenario(repo, header, include_resources=False)
 
 
-def bind_scenario_rows(saved, originals):
-    """Every saved task on its own source draft row, as one trial row of the scenario.
-
-    The only binding of a scenario back to its draft, for reading it and for adopting it. The source is the row
-    the permanent ``source_row_ref`` column names, and it must be a row of this draft. That row, closed when the
-    scenario was saved, holds the task's operation, arrangement and original work once; the bound row keeps them
-    and its own ``source_row_ref``/``source_task_ref`` (the base the draft row came from), and names the draft row
-    it came from as ``draft_row_ref``/``draft_task_ref``. The columns are unique per scenario, so equal counts make
-    the binding one-to-one. Only then are the saved frozen members (shape admitted by ``scenario_snapshot``) checked
-    to be operations of the bound rows.
-    """
-    sources = {row["row_ref"]: row for row in originals}
-    rows = []
-    for task in saved["tasks"]:
-        source = sources.get(task["source_row_ref"])
-        if source is None:
-            reject("trial_snapshot_invalid", "试调方案与草稿工序不一致，请刷新后重试。")
-        rows.append(_saved_row(task, source))
-    if len(rows) != len(originals):
-        reject("trial_snapshot_invalid", "保存的试调工序与原草稿范围不一致，请核对保存记录。")
-    if not set(saved["frozen_operation_refs"]) <= {row["operation_ref"] for row in rows}:
-        reject("trial_snapshot_invalid", "试调方案记下的不重排工序不在本方案的工序里。请刷新后重试。")
-    return rows
+def bind_scenario_resources(conn, scenario: SavedTrialScenario) -> SavedTrialScenario:
+    """Load and validate save-time ``resources_json`` of an admitted scenario after adoption gates pass."""
+    raw = WorkbenchTrialRepository(conn).scenario_resources_json(scenario.saved["scenario_ref"])
+    return replace(scenario, resources=validate_scenario_resources(load_object(raw)))
 
 
-def _saved_row(task, source):
-    for key in ("row_ref", "task_ref"):
-        if task[key] == source[key]:
-            reject("trial_snapshot_invalid", "试调方案里的工序编号不能和草稿里的编号相同。请刷新后重试。")
-    # 安排就是来源草稿行的 current，起止和草稿行一样只在试调行的唯一读边界（trial.constraints.admitted_times）准入。
-    return {**source, "row_ref": task["row_ref"], "task_ref": task["task_ref"],
-            "draft_row_ref": source["row_ref"], "draft_task_ref": source["task_ref"]}
-
-
-def scenario_issue_refs(issues, mapping):
-    """Issue rows with their draft task refs renamed to the scenario's (``mapping``: draft ``task_ref`` to scenario
-    ``task_ref``); a ref outside the mapping stays. Issue rows are shared with the draft admission and per-task
-    lists, so renaming builds new rows."""
-    return [
-        dict(row, **{key: mapping[row[key]] for key in ("task_ref", "related_task_ref") if row.get(key) in mapping})
-        for row in issues
+def saved_effective_members(saved, rows, origin):
+    """(rows, their operation refs, effective operation refs) still effective when the scenario ``saved`` was saved,
+    restored from what the save recorded, the same ones that check had (``TrialEvaluation.active_rows`` /
+    ``active_refs`` / ``effective_refs``): every scenario row ``rows`` but those out of the trial since its draft was
+    created (``TrialOrigin.exit_reasons``) and those whose operation was deleted or replaced since (the saved
+    validation's ``operation_identity_changed`` naming the scenario's task), and the unarranged work members but those
+    the saved unplanned list says were deleted or replaced since."""
+    changed_tasks = {
+        item["task_ref"] for item in saved["validation"]["issues"] if item["code"] == IDENTITY_CHANGED and "task_ref" in item
+    }
+    active_rows = [
+        row for row in rows if row["operation_ref"] not in origin.exited_refs and row["task_ref"] not in changed_tasks
     ]
+    active_refs = frozenset(row["operation_ref"] for row in active_rows)
+    changed_unarranged = {
+        item["operation_ref"] for item in saved["unplanned_operations"] if item["reason"]["code"] == IDENTITY_CHANGED
+    }
+    return active_rows, active_refs, origin.effective_refs(active_refs, changed_unarranged)
 
 
-def schedule_rows(rows, intervals_by_row):
-    """归档场景的安排，按候选采用同一种排程行交给写库前守卫。"""
+_TASK_KEYS = ("task_ref", "related_task_ref")
+
+
+def _names_task(issues) -> bool:
+    """Whether some issue row names a task: only then is the trial rows' ref mapping built."""
+    return any(key in item for item in issues for key in _TASK_KEYS)
+
+
+def _renamed_task_refs(item, mapping):
+    """The task refs of one issue row that ``mapping`` renames (a ref outside the mapping stays)."""
+    return {key: mapping[item[key]] for key in _TASK_KEYS if item.get(key) in mapping}
+
+
+def scenario_issue_refs(issues, rows, *, from_key: str, to_key: str):
+    """Issue rows with their task refs renamed from each row's ``from_key`` to its ``to_key`` (``draft_task_ref`` to
+    the scenario ``task_ref``, or back); ``issues`` themselves when none names a task. Issue rows are shared with the
+    draft admission and per-task lists, so a row whose refs change is rebuilt; the others stay the same rows."""
+    if not _names_task(issues):
+        return issues
+    mapping = {row[from_key]: row[to_key] for row in rows}
+    result = []
+    for item in issues:
+        renamed = _renamed_task_refs(item, mapping)
+        result.append(dict(item, **renamed) if renamed else item)
+    return result
+
+
+def rename_issue_task_refs(issues, rows, *, from_key: str, to_key: str) -> None:
+    """Rename, in place, the task refs of issue rows the caller owns (a rejection's own public rows), the same rule as
+    ``scenario_issue_refs``."""
+    if _names_task(issues):
+        mapping = {row[from_key]: row[to_key] for row in rows}
+        for item in issues:
+            item.update(_renamed_task_refs(item, mapping))
+
+
+def schedule_rows(rows, trial_rows):
+    """归档场景的安排，按候选采用同一种排程行交给写库前守卫：起止取各行当前侧准入后的展示安排（``trial_rows``，按工序
+    永久编号的逐行事实）。"""
     return [
         ValidatedScheduleRow(
             op_id=row["original"]["operation"]["id"],
             source=row["original"]["operation"]["source"],
             machine_id=row["current"]["machine_id"],
             operator_id=row["current"]["operator_id"],
-            start_time=intervals_by_row[row["row_ref"]][0],
-            end_time=intervals_by_row[row["row_ref"]][1],
+            start_time=trial_rows[row["operation_ref"]].current.span[0],
+            end_time=trial_rows[row["operation_ref"]].current.span[1],
         )
         for row in rows
     ]

@@ -29,6 +29,7 @@ from data.repositories.workbench_run_repo import WorkbenchRunRepository, encode_
 from .input_admission import PreparedAdmission, prepare_candidate_admission
 from .preflight import PreparedPreflight
 from .preflight_facts import PreflightFacts
+from .preflight_result import present_reason
 
 
 @dataclass(frozen=True)
@@ -89,16 +90,21 @@ class WorkbenchRunService:
 
     def _resolve(self, admitted_input: AdmittedPreflightInput, now: datetime) -> PreparedAdmission:
         with PreflightFacts.open(self.conn) as facts:
-            prepared = self.input_resolver(self.conn, admitted_input, facts=facts, material_day=now.date().isoformat())
+            prepared = self.input_resolver(
+                self.conn, admitted_input, facts=facts, material_day=now.date().isoformat(), evaluated_at=now
+            )
             if not prepared.data["blockers"]:
-                admission = prepare_candidate_admission(self.conn, prepared=prepared)
+                admission = prepare_candidate_admission(prepared=prepared)
             else:
                 admission = PreparedAdmission(preflight=prepared, business_input=None, issues=())
             return admission
 
-    @staticmethod
-    def _used_input_reason():
-        return {"code": "input_already_used", "message": "这份检查结果已经开始过排产，请重新检查后再开始下一次。"}
+    def _require_unused_input(self, input_ref: str) -> None:
+        """永久消费事实先于现场重查：同一张已开始过排产的检查结果，预览与提交都在这里按同一原因拒绝。"""
+        if self.repo.input_admitted(input_ref):
+            raise WorkbenchCommandRejected(
+                "input_already_used", "这份检查结果已经开始过排产，请重新检查后再开始下一次。"
+            )
 
     def _prepare_admission(self, admission, input_ref, request_key, now: datetime):
         prepared = admission.preflight
@@ -155,9 +161,15 @@ class WorkbenchRunService:
         )
 
     def _reasons(self, admission):
-        reasons = [*admission.preflight.data["blockers"], *admission.issues]
+        reasons = [
+            *admission.preflight.data["blockers"],
+            *(present_reason(item) for item in admission.issues),
+        ]
         if not self.integration_enabled:
-            reasons.append({"code": "run_worker_not_connected", "message": "排产功能尚未开通，这次排产不能开始。请联系维护人员。"})
+            reasons.append(present_reason({
+                "code": "run_worker_not_connected",
+                "message": "排产功能尚未开通，这次排产不能开始。请联系维护人员。",
+            }))
         return reasons
 
     def preview(self, admitted_input: AdmittedPreflightInput, *, now: datetime):
@@ -165,13 +177,11 @@ class WorkbenchRunService:
         authorizes writes. ``admitted_input`` is the already-admitted preflight token."""
         input_ref = admitted_input.input_ref
         with TransactionManager(self.conn).transaction():
-            used = self.repo.input_admitted(input_ref)
+            self._require_unused_input(input_ref)
             admission = self._resolve(admitted_input, now)
             prepared = admission.preflight
             settings, data = prepared.run_input.settings, prepared.data
             reasons = self._reasons(admission)
-            if used:
-                reasons.append(self._used_input_reason())
             context = {"write_token": None, "expires_at": None,
                        "capabilities": {"scheduling.run": False}, "blocked_reasons": reasons}
             if not reasons:
@@ -201,27 +211,28 @@ class WorkbenchRunService:
             return self._prepare_admission(admission, input_ref, request_key, now)
 
         def admit_ticket():
+            # 查过永久回执之后、核写票与现场重查之前，检查票先纯内存准入：过期即 409 snapshot_stale。
+            admitted_input = self.input_admitter(input_ref)
             ticket = self.context_admitter(write_token, input_ref, "scheduling.run")
             if not self.integration_enabled:
                 raise WorkbenchCommandRejected("run_worker_not_connected", "排产功能尚未开通，这次排产没有开始。请联系维护人员。", 503)
-            return ticket
+            return admitted_input, ticket
 
-        def prefetch(_ticket):
-            """锁外在读快照里做完受理检查与全部准备（含各列编码）并记下库版本。"""
+        def prefetch(admitted):
+            """锁外在读快照里做完受理检查与全部准备（含各列编码）并记下库版本；``admitted`` 是 Step 0 准入的检查票与写票。"""
+            admitted_input, _ticket = admitted
             with TransactionManager(self.conn).transaction():
-                if self.repo.input_admitted(input_ref):
-                    reason = self._used_input_reason()
-                    raise WorkbenchCommandRejected(reason["code"], reason["message"])
-                admitted_input = self.input_admitter(input_ref)
+                self._require_unused_input(input_ref)
                 return prepare_from_input(admitted_input), write_stamp(self.conn)
 
-        def guard(prefetched, ticket):
-            # 库自锁外读快照起未变时，prefetch 刚确认过的 input_admitted(input_ref)==False 仍成立；
+        def guard(prefetched, admitted):
+            # 库自锁外读快照起未变时，prefetch 刚过的 _require_unused_input 仍成立；
             # 若库已变（含并发请求先用掉同一 input_ref），层 ② 永久禁令必须先于层 ③ 核票拒绝 input_already_used。
+            _prefetched_input, ticket = admitted
             unchanged = write_stamp(self.conn) == prefetched.stamp
-            if not unchanged and self.repo.input_admitted(input_ref):
-                reason = self._used_input_reason()
-                raise WorkbenchCommandRejected(reason["code"], reason["message"])
+            if not unchanged:
+                self._require_unused_input(input_ref)
+            # 锁内重新准入检查票：等锁期间到期即 409 snapshot_stale。
             admitted_input = self.input_admitter(input_ref)
             ticket.confirm_live()
             if unchanged:

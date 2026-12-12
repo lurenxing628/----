@@ -15,8 +15,17 @@ _HOURS = ("setup_standard_hours", "processing_standard_hours", "required_standar
 _QUANTITIES = ("target_quantity", "remaining_quantity", "execution_target_quantity")
 
 
-def saved_operation_efforts(record, *, identities=None, on_corrupt: Callable[[], NoReturn] = corrupt):
-    """A missing historical ledger stays missing; malformed identities reject it."""
+def saved_operation_efforts(
+    record,
+    *,
+    identities=None,
+    known_identities=None,
+    on_corrupt: Callable[[], NoReturn] = corrupt,
+):
+    """A missing historical ledger stays missing; malformed identities reject it.
+
+    ``identities`` enforces strict membership plus ``op_id`` match (every saved item must belong to it);
+    ``known_identities`` checks ``op_id`` only for refs present in it, allowing wider source ledgers."""
     if record is None:
         return {}
     if type(record) is not dict or record.get("effort_basis") != RUNTIME_REQUIREMENT_BASIS or type(record.get("items")) is not list:
@@ -45,7 +54,8 @@ def saved_operation_efforts(record, *, identities=None, on_corrupt: Callable[[],
                 or item.get("effort_basis") != RUNTIME_REQUIREMENT_BASIS or item.get("requirement_role") not in roles
                 or item.get("setup_state") not in states or item.get("quantity_basis") not in bases
                 or item.get("execution_quantity_basis", OperationQuantityBasis.UNKNOWN.value) not in bases
-                or identities is not None and identities.get(ref) != op_id):
+                or (identities is not None and identities.get(ref) != op_id)
+                or (known_identities is not None and ref in known_identities and known_identities[ref] != op_id)):
             on_corrupt()
         for field in _HOURS:
             # Derived (quantity × unit hours + setup): finite and non-negative, not one entry's upper bound.

@@ -27,7 +27,8 @@ from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_facts
 
 from .calendar_context import public_resource
-from .occupancy import SeedSegmentsRead, merge_seed_resources, occupancy_resource_ids
+from .occupancy import VersionOccupancy, merge_occupancy_resources, occupancy_resource_ids
+from .occupancy_constraints import recorded_op_type_refs
 
 
 def _resource_projections(engine, facts, ids, bounds, global_calendar, resources):
@@ -42,7 +43,7 @@ def _resource_projections(engine, facts, ids, bounds, global_calendar, resources
     return public, private
 
 
-def _unavailable_result(scope, time_scope, code, *, execution_segments, merged_resources):
+def _unavailable_result(scope, time_scope, code, *, version_occupancy: VersionOccupancy, merged_resources):
     global_cal = unavailable("global_calendar", code)
     dto = {"state": "unavailable", "plan_ref": scope.plan_ref, "time_scope": time_scope,
            "global": global_cal, "resources": None,
@@ -52,7 +53,7 @@ def _unavailable_result(scope, time_scope, code, *, execution_segments, merged_r
         "sources": None,
         "resources": None,
         "engine": None,
-        "execution_segments": execution_segments,
+        "version_occupancy": version_occupancy,
         "merged_resources": merged_resources,
     }
 
@@ -63,40 +64,34 @@ def project_plan_calendar(
     scope,
     resources,
     selected,
-    seed_read: SeedSegmentsRead,
+    occupancy: VersionOccupancy,
     include_windows: bool,
 ):
-    """selected/resources must already belong to the plan, selected in this transaction; ``seed_read`` is this read's
-    execution-seed segments of ``selected.rows`` (``read_execution_seed_segments``)."""
+    """selected/resources must already belong to the plan, selected in this transaction; ``occupancy`` is this version's
+    frozen occupancy segments of ``selected.rows`` (``PlanReadContext.version_occupancy``)."""
     rows, time_scope = selected.rows, selected.time_scope
     start, end = selected.window.start, selected.window.end
     first, last, dates = selected.calendar_days
-    seed_segments = seed_read.segments
-    if seed_segments is None:
-        return _unavailable_result(
-            scope, time_scope, seed_read.reason,
-            execution_segments=None, merged_resources=resources,
-        )
-    merged_resources = merge_seed_resources(resources, seed_segments)
-    ids = occupancy_resource_ids(rows, start, end, seed_segments)
+    merged_resources = merge_occupancy_resources(resources, occupancy)
+    ids = occupancy_resource_ids(rows, start, end, occupancy)
     if dates > MAX_CALENDAR_DATES:
         return _unavailable_result(
             scope, time_scope, "calendar_range_limit",
-            execution_segments=seed_segments, merged_resources=merged_resources,
+            version_occupancy=occupancy, merged_resources=merged_resources,
         )
     if dates * (1 + sum(len(value) for value in ids.values())) > MAX_POLICY_CELLS:
         return _unavailable_result(
             scope, time_scope, "calendar_cell_limit",
-            execution_segments=seed_segments, merged_resources=merged_resources,
+            version_occupancy=occupancy, merged_resources=merged_resources,
         )
     reader = CalendarFacts(conn)
     try:
         reader.calendar(first.isoformat(), last.isoformat(), ids["operator"])
-        reader.resources(ids["machine"], ids["operator"], [row["op_id"] for row in rows], start, end)
+        reader.resources(ids["machine"], ids["operator"], recorded_op_type_refs(rows), start, end)
     except ProjectionLimit as exc:
         return _unavailable_result(
             scope, time_scope, str(exc),
-            execution_segments=seed_segments, merged_resources=merged_resources,
+            version_occupancy=occupancy, merged_resources=merged_resources,
         )
     engine = CalendarEngine(calendar_inputs_from_facts(reader.rows))
     global_calendar = policy_projection(engine, first, last, start, end)
@@ -124,7 +119,7 @@ def project_plan_calendar(
         "sources": reader.rows,
         "resources": private,
         "engine": engine,
-        "execution_segments": seed_segments,
+        "version_occupancy": occupancy,
         "merged_resources": merged_resources,
     }
     return dto, facts

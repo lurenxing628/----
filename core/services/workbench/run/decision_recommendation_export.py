@@ -67,14 +67,18 @@ def _scalars(value, path):
 
 
 def _metric_values(entry):
-    """A difference's metric cells; percentages are written in percentage points, as on the page."""
+    """A difference's metric cells; percentages are written in percentage points, as on the page. The note is the
+    entry's sentence; a reason the sentence does not already state (it is not ``指标名：原因``: different coverage, a
+    common due-date reason) follows it in parentheses, where the page sets it apart (``说明 N`` / the line below)."""
     percent = entry["unit"] == "%"
+    reason, text = entry["reason"], entry["text"]
+    note = text if reason is None or text == entry["label"] + "：" + reason["message"] else text + "（" + reason["message"] + "）"
     return {"指标标识": entry["metric_key"], "名称": entry["label"], "范围": METRIC_SCOPE_LABELS[entry["scope"]],
             "来源": METRIC_SOURCE_LABELS[entry["source"]], "指标版本": entry["metric_version"], "单位": entry["unit"],
             "状态": RECOMMENDATION_STATE_LABELS[entry["state"]], "变化方向": delta_direction_text(entry),
             **{label: percent_number(entry[key]) if percent and entry[key] is not None else entry[key]
                for label, key in (("基准值", "reference_value"), ("比较对象值", "selected_value"), ("差值", "value"))},
-            "说明": entry["text"]}
+            "说明": note}
 
 
 def _explanations(data):

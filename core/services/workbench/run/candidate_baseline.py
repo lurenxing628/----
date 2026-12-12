@@ -2,35 +2,34 @@
 
 from collections import Counter
 
+from core.models.enums import RetentionReason
 from core.models.workbench_run_baseline import RunBaselineComparison, baseline_reason
 from core.models.workbench_run_candidate import reject
-from core.models.workbench_run_receipt import PersistedReceipt
+from core.services.workbench.facts.arrangement_segments import (
+    arrangement_overlaps_window,
+    frozen_history_segments,
+    occupied_segments_overlap_window,
+)
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline, invalid_baseline
-from core.services.workbench.facts.candidate_projection import (
-    baseline_capture,
-    candidate_summary,
-    validate_single_candidate_receipt,
-)
-from core.services.workbench.facts.candidate_read_source import (
-    CandidateReadSource,
-    SavedRun,
-    candidate_snapshot_identity,
-)
+from core.services.workbench.facts.candidate_projection import baseline_capture
+from core.services.workbench.facts.candidate_read_source import CandidateReadSource, saved_candidate_catalog
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import (
     operation_labels,
     operation_sequence_order,
     validate_candidate_tasks,
 )
-from core.services.workbench.facts.candidate_values import corrupt
-from core.services.workbench.facts.zero_duration import overlaps, point_event_dto
+from core.services.workbench.facts.zero_duration import point_event_dto
+from core.shared.local_datetime import row_interval
+
+from .candidates import load_scoped_candidate
 
 
 def candidate_interval(task, interval):
     """One arranged task as a comparison side (``RunBaselineComparison``), whichever side it is on."""
     fields = (
         "row_ref", "start", "end", "source", "machine", "operator", "supplier",
-        "locked", "data_gaps", "occupied_segments",
+        "retention_reason", "data_gaps", "occupied_segments",
     )
     hours = (interval[1] - interval[0]).total_seconds() / 3600
     result = {
@@ -43,54 +42,54 @@ def candidate_interval(task, interval):
     return result
 
 
-def _check_raw_task_window(raw_tasks, admission, disposition, *, task_intervals):
+def _check_raw_task_window(raw_tasks, admission, *, task_intervals):
+    """Every task the run arranged anew lies in its window. A task kept as it was may lie outside: each carries its
+    retention reason, a protected operation's included (an execution seed is ``report_protected``, a merged external
+    group's member ``group_derived``)."""
     dates = admission.run_input.dates
     start, end = dates.start, dates.end_exclusive
     for row in raw_tasks:
-        protected = disposition[row["operation_ref"]]["status"] == "protected" or row["locked"]
-        if not protected:
+        if row["retention_reason"] == RetentionReason.NONE.value:
             task_start, task_end = task_intervals[row["row_ref"]]
             if task_start < start or task_end > end:
                 invalid_baseline()
 
 
-def _pair_in_time(row_ref, segment, start, end, *, task_intervals, baseline_intervals):
-    cand_start, cand_end = task_intervals[row_ref]
-    if overlaps(cand_start, cand_end, start, end):
-        return True
-    if segment is None:
-        return False
-    first, last = baseline_intervals[segment["row_ref"]]
-    return overlaps(first, last, start, end)
+#: How a comparison pair belongs to the requested time range (``pair_in_time``), as both comparison reads report it.
+COMPARISON_TIME_POLICY = {
+    "interval": "half_open_overlap",
+    "membership": "either_side_overlap",
+    "counterpart_policy": "retain_complete_counterpart",
+    "time_basis": "factory_local",
+    "unplanned_policy": "included_without_time_interval",
+    "unknown_or_zero_interval_policy": "arranged_side_decides_point_at_instant",
+}
 
 
-def comparison_row_in_time(row, start, end, *, task_intervals, baseline_intervals):
-    cand = row["candidate"]
-    if cand is None:
+def pair_in_time(candidate, baseline, start, end, *, candidate_segments, baseline_segments):
+    """Whether a comparison pair belongs to the half-open range ``[start, end)`` (``COMPARISON_TIME_POLICY``).
+
+    ``candidate`` and ``baseline`` are the two sides' intervals, ``None`` for a side without an arrangement: either side
+    overlapping the range (by its own interval/point or any frozen historical segment) keeps the pair, so a side
+    without one leaves it to the other; only a pair neither side arranged has no interval and always stays."""
+    if candidate is None and baseline is None:
         return True
-    return _pair_in_time(
-        cand["row_ref"],
-        row["baseline_segment"],
-        start,
-        end,
-        task_intervals=task_intervals,
-        baseline_intervals=baseline_intervals,
+    return any(
+        side is not None and occupied_segments_overlap_window(side, segs, start, end)
+        for side, segs in ((candidate, candidate_segments), (baseline, baseline_segments))
     )
 
 
-def _raw_in_time(raw_task, baseline_row, start, end, start_us, end_us, *, task_intervals):
-    if raw_task is None:
-        return True
-    cand_start, cand_end = task_intervals[raw_task["row_ref"]]
-    if overlaps(cand_start, cand_end, start, end):
-        return True
-    if baseline_row is None:
-        return False
-    return overlaps(baseline_row["start_us"], baseline_row["end_us"], start_us, end_us)
-
-
-def _comparison_labels(facts, ref):
-    labels, _ = operation_labels(facts, ref)
+def _comparison_labels(admission, ref):
+    """An admitted operation's labels as the run archived it; an operation only the official plan arranged reads that
+    plan's own row and batch head (``baseline_operation_labels``), and has no execution at admission once deleted."""
+    facts = admission.facts
+    if ref in admission.selected:
+        labels, _ = operation_labels(facts, ref)
+    else:
+        labels = facts.baseline_operation_labels(admission.by_operation[ref])
+    if labels["execution_at_generation"] is None:
+        return labels
     execution = facts.execution[ref]
     return {
         **labels,
@@ -113,7 +112,7 @@ def _comparison_labels(facts, ref):
 
 
 def _comparison_row(ref, task, segment, admission, disposition, *, task_intervals, closed_out_ids):
-    labels = _comparison_labels(admission.facts, ref)
+    labels = _comparison_labels(admission, ref)
     cand_span = task_intervals[task["row_ref"]] if task is not None else None
     base_span = admission.segment_intervals[segment["row_ref"]] if segment is not None else None
     if task:
@@ -148,28 +147,14 @@ class WorkbenchRunCandidateBaselineQueryService:
     def __init__(self, conn):
         self.store = CandidateStore(conn)
 
-    def baseline(self, scope, *, bind_snapshot):
+    def baseline(self, scope, *, bind_snapshot, continuation: bool):
+        """与候选工作区同一读序（``load_scoped_candidate``）：续读先按归属标量核票，错范围或另一候选的票不再读回执与运行
+        归档；首读直接读完整候选行后签票。对照的基线是运行受理时归档的正式计划，受理后不可改，票据只绑候选与它的运行。"""
         store = self.store
         with store.snapshot():
-            run_ref = store.candidate_run(scope.candidate_ref)
-            run = store.run(run_ref)
-            receipt = store.receipt(run)
-            if not isinstance(receipt, PersistedReceipt) or scope.candidate_ref not in receipt.candidates_by_ref:
-                corrupt()
-            capture = store.capture(run_ref)
-            saved = SavedRun(run, receipt, capture, store.generation_facts(capture), store)
-            baseline = saved.facts.baseline
-            source_state = {
-                "plan_ref": baseline["plan_ref"],
-                "version": baseline["version"],
-                "available": baseline["version"] is not None,
-            }
-            snapshot = bind_snapshot(
-                scope.scope(),
-                {**candidate_snapshot_identity(run_ref, scope.candidate_ref), "baseline_source": source_state},
+            saved, candidate, snapshot = load_scoped_candidate(
+                store, scope, bind_snapshot=bind_snapshot, continuation=continuation
             )
-            candidate = store.candidate(scope.candidate_ref)
-            validate_single_candidate_receipt(candidate, receipt)
             source = CandidateReadSource.of(saved, candidate, validate_candidate_tasks(store, candidate, saved.facts))
             admission, refs, raw_by_ref = self._source(source)
             return self._baseline(source, admission, refs, raw_by_ref, scope), snapshot
@@ -182,32 +167,43 @@ class WorkbenchRunCandidateBaselineQueryService:
         refs = sorted(admission.selected | set(admission.by_operation))
         if not set(raw_by_ref) <= admission.selected:
             invalid_baseline()
-        _check_raw_task_window(source.raw_tasks, admission, source.disposition, task_intervals=source.task_intervals)
+        _check_raw_task_window(source.raw_tasks, admission, task_intervals=source.task_intervals)
         return admission, refs, raw_by_ref
 
     def _baseline(self, source, admission, refs, raw_by_ref, scope):
         target_refs = refs
         if scope.batch_ref is not None:
-            known_batches = {admission.facts.operation_batch_ref(ref) for ref in refs}
-            if scope.batch_ref not in known_batches:
+            # 对照范围的批次：本次受理的批次与基线版本的全部批次头；原版整批待料、本次没选的批次没有可对照的工序。
+            batch_of = {ref: admission.facts.member_batch_ref(ref) for ref in refs}
+            if scope.batch_ref not in set(batch_of.values()) | admission.facts.baseline_batch_refs:
                 reject("entity_not_found", "该批次不在排产时的对照范围内，请重新选择。", 404)
-            target_refs = [ref for ref in target_refs if admission.facts.operation_batch_ref(ref) == scope.batch_ref]
+            target_refs = [ref for ref in target_refs if batch_of[ref] == scope.batch_ref]
         if scope.window is not None:
             start, end = scope.window.start, scope.window.end
-            start_us, end_us = scope.window.bounds_us
-            target_refs = [
-                ref
-                for ref in target_refs
-                if _raw_in_time(
-                    raw_by_ref.get(ref),
-                    admission.by_operation.get(ref),
+            facts = source.facts
+            task_intervals, baseline_rows = source.task_intervals, admission.by_operation
+            frozen_by_op = admission.baseline["frozen_segments"]
+
+            def _ref_in_window(ref: str) -> bool:
+                cand_row = raw_by_ref.get(ref)
+                base_row = baseline_rows.get(ref)
+                if cand_row is None and base_row is None:
+                    return True
+                if cand_row is not None and arrangement_overlaps_window(
+                    task_intervals[cand_row["row_ref"]],
+                    facts.execution_history_segments(ref) if cand_row["source"] == "internal" else (),
                     start,
                     end,
-                    start_us,
-                    end_us,
-                    task_intervals=source.task_intervals,
+                ):
+                    return True
+                return base_row is not None and arrangement_overlaps_window(
+                    row_interval(base_row),
+                    frozen_history_segments(frozen_by_op.get(ref)) if base_row["source"] == "internal" else (),
+                    start,
+                    end,
                 )
-            ]
+
+            target_refs = [ref for ref in target_refs if _ref_in_window(ref)]
         segment_by_ref = {ref: admission.operation_segment(ref) for ref in target_refs}
         target_raw_tasks = [raw_by_ref[ref] for ref in target_refs if ref in raw_by_ref]
         task_by_ref = {task["operation_ref"]: task for task in source.project_tasks(target_raw_tasks)}
@@ -234,12 +230,7 @@ class WorkbenchRunCandidateBaselineQueryService:
         rows = sorted(rows, key=key, reverse=scope.order == "desc")
         return self._dto(
             source.run,
-            candidate_summary(
-                source.candidate,
-                source.disposition,
-                scheduled_op_ids=source.scheduled_op_ids,
-                closed_out_ids=closed_out_ids,
-            ),
+            saved_candidate_catalog(self.store, source.candidate),
             admission,
             rows,
             len(refs),
@@ -272,16 +263,7 @@ class WorkbenchRunCandidateBaselineQueryService:
             "full_operation_count": count,
             "counts": dict(Counter(row["status"] for row in rows)),
             "execution_affected_count": sum(row["execution_affected"] for row in rows),
-            "time_scope": {
-                "range_start": scope.range_start,
-                "range_end": scope.range_end,
-                "interval": "half_open_overlap",
-                "membership": "either_side_overlap",
-                "counterpart_policy": "retain_complete_counterpart",
-                "time_basis": "factory_local",
-                "unplanned_policy": "included_without_time_interval",
-                "unknown_or_zero_interval_policy": "included_without_time_interval",
-            },
+            "time_scope": {"range_start": scope.range_start, "range_end": scope.range_end, **COMPARISON_TIME_POLICY},
             "batch_ref": scope.batch_ref,
             "delta_basis": "candidate_minus_admission_baseline",
             "duration_basis": "elapsed_wall_clock_hours_not_effective_processing",

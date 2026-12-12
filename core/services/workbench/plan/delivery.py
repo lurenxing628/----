@@ -1,12 +1,17 @@
-"""Planned batch delivery: one admission of the batches a plan scope selects, read in the caller's transaction."""
+"""Planned batch delivery of one published version, admitted from the version's own archive in the caller's read.
+
+A version's delivery reads only its own ``Schedule`` rows, batch heads (``ScheduleVersionBatches``) and deferred
+operations (``ScheduleDeferredOperations``): each batch's denominator is the operations the version arranged or
+deferred, so deleting, changing or recreating a batch afterwards never changes a published version's delivery.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
-from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.batch import parse_stored_due_date
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.facts.delivery_projection import (
     DeliveryBatch,
@@ -22,41 +27,60 @@ from .read_context import PlanReadContext
 
 @dataclass(frozen=True)
 class PlanDeliveryAdmission:
-    """The selected batches' delivery input, and what of the selection could not be admitted.
+    """The selected batches of one published version, in batch order, and their deferred operations.
 
-    ``batches`` are the selected batches with a stored row and an active permanent ref, in batch order;
-    ``scope_issues`` concern the whole selection (a deferred operation whose batch is unknown). The official plan
-    view rejects a selection with anything missing; the dashboard keeps evaluating the admitted batches.
+    ``rows`` are the version's full plan rows of these batches (completion always counts the full plan, not the
+    selected range), ordered by ``(start_us, id)``.
     """
 
     batches: Tuple[DeliveryBatch, ...]
-    deferred_operation_ids: FrozenSet[int]
-    scope_issues: Tuple[str, ...]
-    missing_batch_ids: Tuple[str, ...]
+    deferred_operation_refs: FrozenSet[str]
+    rows: Sequence[Mapping[str, Any]]
 
-    def items(self, *, scope_issues: Tuple[str, ...]) -> List[Dict[str, Any]]:
-        return [project_delivery_batch(item, deferred_operation_ids=self.deferred_operation_ids,
-                                       scope_issues=scope_issues) for item in self.batches]
-
-    def require_items(self) -> List[Dict[str, Any]]:
-        """正式计划工作区与导出共用的全员准入取项：缺批次时按统一口径拒绝。"""
-        if self.missing_batch_ids:
-            raise WorkbenchCommandRejected("plan_unavailable", "计划涉及的批次已不存在，请到批次管理核对。")
-        return self.items(scope_issues=self.scope_issues)
+    def items(self) -> List[Dict[str, Any]]:
+        return [project_delivery_batch(item, deferred_operation_refs=self.deferred_operation_refs)
+                for item in self.batches]
 
 
-def plan_delivery_batch(batch, batch_ref, rows, operation_ids: FrozenSet[int]) -> DeliveryBatch:
-    """One batch's delivery input from its stored plan rows; each row's own ``end_us`` is its finish."""
-    actual_ids = frozenset(row["op_id"] for row in rows if row["basis_kind"] == "execution_seed")
-    return DeliveryBatch(
-        batch,
-        batch_ref,
-        operation_ids,
-        tuple(DeliveryTask(row["op_id"], us_to_datetime(row["end_us"])) for row in rows),
-        False,
-        (),
-        actual_operation_ids=actual_ids,
+def _admit(
+    context: PlanReadContext,
+    version: int,
+    heads: Collection[Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]],
+) -> PlanDeliveryAdmission:
+    """``heads`` are batch heads of ``version`` in batch order, ``rows`` the version's full plan rows of these batches
+    in ``(start_us, id)`` order; their deferred operation refs are read by the version's ``(version, batch_ref)``
+    index. Each batch's operations are the ones the version arranged or deferred, its tasks the version's rows of it,
+    its actual operations its execution-seed rows."""
+    deferred = context.archive.batch_deferred_refs(version, [head["batch_ref"] for head in heads])
+    rows_by_batch: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+    for row in rows:
+        rows_by_batch[row["batch_id"]].append(row)
+    batches = []
+    for head in heads:
+        batch_rows = rows_by_batch[head["batch_id"]]
+        batches.append(DeliveryBatch(
+            head,
+            parse_stored_due_date(head["due_date"]),
+            head["batch_ref"],
+            frozenset(row["operation_ref"] for row in batch_rows) | deferred[head["batch_ref"]],
+            tuple(DeliveryTask(row["operation_ref"], us_to_datetime(row["end_us"])) for row in batch_rows),
+            False,
+            (),
+            actual_operation_refs=frozenset(
+                row["operation_ref"] for row in batch_rows if row["basis_kind"] == "execution_seed"
+            ),
+        ))
+    return PlanDeliveryAdmission(tuple(batches), frozenset().union(*deferred.values()), rows)
+
+
+def _admit_batches(context: PlanReadContext, version: int, heads: Sequence[Mapping[str, Any]]) -> PlanDeliveryAdmission:
+    """``heads`` are some batch heads of ``version`` in batch order, admitted over the version's full plan rows of them
+    by its ``(version, batch_id)`` index, nothing else of the version."""
+    rows = WorkbenchPlanDeliveryRepository(context.conn, logger=context.logger).list_batch_rows(
+        version, [head["batch_id"] for head in heads]
     )
+    return _admit(context, version, heads, rows)
 
 
 def admit_plan_delivery(
@@ -64,57 +88,28 @@ def admit_plan_delivery(
     entry,
     scope: PlanReadScope,
     *,
-    scoped_rows: Sequence[Dict[str, Any]],
-    active_batches: Optional[Mapping[str, Tuple[Mapping[str, Any], str]]] = None,
-    logger=None,
+    scoped_rows: Sequence[Mapping[str, Any]],
 ) -> PlanDeliveryAdmission:
-    """Select the batches with a task in ``scoped_rows`` (a whole-plan scope adds the deferred operations'
-    batches), then admit each against its stored row and active ref; completion always counts the FULL plan rows."""
-    repo = WorkbenchPlanDeliveryRepository(context.conn, logger=logger)
+    """The batches ``scope`` selects in ``entry``'s version. A whole-plan scope takes every batch of the version, its
+    ``scoped_rows`` already being the version's whole plan; a time range takes the batches with a task in
+    ``scoped_rows`` (the range's rows), each counted over the version's full plan of it; a range without a task takes
+    no batch and reads nothing more."""
     version = entry.version
-    deferred = context.history_documents(version).deferred_operation_ids
-    keys = {row["batch_id"] for row in scoped_rows}
-    scope_issues: Tuple[str, ...] = ()
-    if scope.range_start is None and deferred:
-        found = repo.list_operation_batch_ids(deferred)
-        keys |= {row["batch_id"] for row in found}
-        if {row["op_id"] for row in found} != deferred:
-            scope_issues = ("deferred_operation_source_missing",)
-    selected = sorted(keys)
-    batches_by_id: Mapping[str, Tuple[Mapping[str, Any], str]] = (
-        {row["batch_id"]: (row, row["batch_ref"]) for row in repo.list_batches_by_ids(selected)}
-        if active_batches is None
-        else active_batches
-    )
-    admitted = [key for key in selected if key in batches_by_id]
-    tasks: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    operations: Dict[str, List[int]] = defaultdict(list)
-    if admitted:
-        cached = context.cached_schedule_rows(version)
-        if cached is not None:
-            admitted_set = set(admitted)
-            for row in cached:
-                if row["batch_id"] in admitted_set:
-                    tasks[row["batch_id"]].append(row)
-            for row in repo.list_batch_operations_by_ids(admitted):
-                operations[row["batch_id"]].append(row["op_id"])
-        else:
-            operations, schedule_rows = repo.list_delivery_operations_and_tasks(version, admitted)
-            for row in schedule_rows:
-                tasks[row["batch_id"]].append(row)
-    return PlanDeliveryAdmission(
-        tuple(
-            plan_delivery_batch(
-                batches_by_id[key][0],
-                batches_by_id[key][1],
-                tasks[key],
-                frozenset(operations[key]),
-            )
-            for key in admitted
-        ),
-        deferred, scope_issues,
-        tuple(key for key in selected if key not in batches_by_id),
-    )
+    if scope.window is not None:
+        if not scoped_rows:
+            return PlanDeliveryAdmission((), frozenset(), ())
+        batch_ids = {row["batch_id"] for row in scoped_rows}
+        return _admit_batches(context, version, context.archive.list_batches_by_id(version, batch_ids))
+    return _admit(context, version, context.version_batches(version).values(), scoped_rows)
+
+
+def admit_plan_delivery_batch(context: PlanReadContext, version: int, batch_ref: str) -> Optional[PlanDeliveryAdmission]:
+    """One batch of ``version`` by its permanent ref, or None when the version neither arranges nor defers it: its head
+    by primary key, then the same per-batch reads as a time range."""
+    head = context.archive.get_batch(version, batch_ref)
+    if head is None:
+        return None
+    return _admit_batches(context, version, [head])
 
 
 def read_plan_delivery(
@@ -122,12 +117,11 @@ def read_plan_delivery(
     entry,
     scope: PlanReadScope,
     context: PlanReadContext,
-    scoped_rows: Sequence[Dict[str, Any]],
-    logger=None,
+    scoped_rows: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Any]:
-    """The official plan's delivery view; every selected batch must be admitted."""
-    admission = admit_plan_delivery(context, entry, scope, scoped_rows=scoped_rows, logger=logger)
-    return plan_delivery_view(scope, admission.require_items())
+    """The official plan's delivery view of ``scope``."""
+    admission = admit_plan_delivery(context, entry, scope, scoped_rows=scoped_rows)
+    return plan_delivery_view(scope, admission.items())
 
 
 def plan_delivery_view(scope: PlanReadScope, items) -> Dict[str, Any]:
@@ -150,7 +144,7 @@ def plan_delivery_view(scope: PlanReadScope, items) -> Dict[str, Any]:
             "kind": "planned_delivery",
             "time_basis": "factory_local",
             "completion_scope": "full_selected_plan",
-            "operation_scope": "current_batch_operations",
+            "operation_scope": "published_version_operations",
             "due_boundary": "next_day_exclusive",
             "actual_completion": actual_basis,
             "actual_delivery": actual_basis,

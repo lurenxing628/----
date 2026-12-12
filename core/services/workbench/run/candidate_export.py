@@ -6,7 +6,7 @@ from core.models.enums import SOURCE_TYPE_LABELS
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_run_baseline import occupied_resource_text
 from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES
-from core.models.workbench_terms import CANDIDATE_STATUS_LABELS
+from core.models.workbench_terms import CANDIDATE_STATUS_LABELS, RETENTION_REASON_LABELS
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
 from core.services.common.excel_templates import mark_xlsx_text_cell
 from core.services.workbench.facts.bounded_export_stream import (
@@ -15,17 +15,20 @@ from core.services.workbench.facts.bounded_export_stream import (
     write_utf8_csv_rows,
 )
 from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
-from core.services.workbench.facts.export_cells import boolean_text, local_time_text, messages_text
+from core.services.workbench.facts.export_cells import local_time_text, messages_text
 from core.services.workbench.facts.file_writer import export_row_values
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
 HEADERS = ("记录类型", "排产编号", "候选方案编号", "候选方案名称", "候选方案状态", "候选方案完整性", "排产时间",
            "数据版本编号", "读取时间", "范围起点（含）", "范围终点（不含）", "行编号", "工序编号", "批次编号",
            "批次名称", "零件名称", "工序顺序", "工序名称", "数量", "交期", "安排开始", "安排结束",
-           "任务来源", "排产时保持原安排", "设备名称", "人员名称", "供应商名称", "排产时报工状态", "未安排原因", "数据缺项")
+           "任务来源", "保留原因", "设备名称", "人员名称", "供应商名称", "排产时报工状态", "未安排原因", "数据缺项")
 # 存的是英文代号，写进导出格子时换成用户看得懂的说法；代号本身留在接口里不动。
 RECORD_KINDS = {"task": "工序安排", "unplanned_operation": "未安排工序", "candidate": "空范围"}
 COMPLETENESS = {"complete": "完整", "partial": "不完整"}
+# 每种记录写哪几类资源名称：安排写它占用的全部设备、人员与供应商（含实报段）；未安排工序只写它已指定的供应商，
+# 设备与人员留空；空范围都不写。
+RESOURCE_KINDS = {"task": ("machine", "operator", "supplier"), "unplanned_operation": ("supplier",), "candidate": ()}
 
 
 def _text(texts, value):
@@ -49,9 +52,9 @@ def export_rows(data, snapshot):
             "part_label", "sequence", "process_label", "quantity", "due_date")]
         values.extend(local_time_text(row.get(key)) for key in ("start", "end"))
         values.append(_text(SOURCE_TYPE_LABELS, row.get("source")))
-        values.append(boolean_text(row.get("locked")))
-        # An arranged task names every resource it occupied in order, its actual report segments' included.
-        values.extend(occupied_resource_text(row, key, "label") if kind == "task" else None
+        # 每条安排都记着保留原因（列由 CHECK 约束取值）；未安排工序与空范围没有这一格。
+        values.append(RETENTION_REASON_LABELS[row["retention_reason"]] if kind == "task" else None)
+        values.extend(occupied_resource_text(row, key, "label") if key in RESOURCE_KINDS[kind] else None
                       for key in ("machine", "operator", "supplier"))
         # 数据缺项写页面上显示的中文原因（每条缺项的 message），没有缺项写“无”。
         values.extend([_text(EXECUTION_STATE_TEXT, (row.get("execution_at_generation") or {}).get("execution_state")),

@@ -1,12 +1,12 @@
 """Exact internal point events; no payload, persistence or adoption bypass."""
 
 from datetime import datetime
+from itertools import chain
 
 from core.algorithm_contracts.schedule_point_evidence import SchedulePointEvidence, is_point_work
 from core.algorithm_runtime.internal_slot import estimate_point_slot
 from core.models.enums import SourceType
 from core.models.target_quantity import target_quantity
-from core.shared.local_datetime import us_to_datetime
 
 
 class PointEventError(ValueError):
@@ -20,12 +20,13 @@ def point_work_quantity(piece_id, batch_quantity, execution):
     the enclosing batch quantity).
 
     Every caller hands over admitted identities: ``piece_id`` is an archived or admitted operation's, of a batch of
-    ``batch_quantity``, and ``execution`` the record of that operation's permanent ref, written with it from one
-    source (a disposition's own ``execution``, or a draft row's saved point work). What this proves across sources is
-    that the record's target and counting basis are the operation's; whether the work is internal is the caller's
-    own point judgment. ``batch_quantity`` is a positive count wherever the batch comes from: ``Batches.quantity`` by
-    CHECK, an admitted draft or run archive by the same domain, the official plan's ``Schedule.batch_quantity`` as
-    written from it."""
+    ``batch_quantity``, and ``execution`` the record of that operation's permanent ref: written with it from one
+    source (a disposition's own ``execution``, or a draft row's saved point work), or, for a trial row's current
+    completed point, the record its check reads of the work its draft admitted (``TrialOrigin.admitted_work``). What
+    this proves across sources is that the record's target and counting basis are the operation's; whether the work
+    is internal is the caller's own point judgment. ``batch_quantity`` is a positive count wherever the batch comes
+    from: ``Batches.quantity`` by CHECK, an admitted draft or run archive by the same domain, the official plan's
+    ``Schedule.batch_quantity`` as written from it."""
     basis, quantity = target_quantity(piece_id, batch_quantity)
     target = execution["target_quantity"]
     if type(target) is not int or target != quantity or execution["target_basis"] != basis:
@@ -38,11 +39,18 @@ def _require_naive_datetime(at):
         raise PointEventError("point_time_invalid", "零工时工序的时间必须是完整时刻。")
 
 
-def _require_point_time(start, end):
-    if not isinstance(start, datetime) or not isinstance(end, datetime):
-        raise PointEventError("point_time_invalid", "零工时工序的开始和结束时间必须是完整时刻。")
-    if start.tzinfo is not None or end.tzinfo is not None or start != end:
-        raise PointEventError("point_time_invalid", "零工时工序的开始和结束时间必须相同。")
+def completed_point_evidence(op_id, setup_hours, unit_hours, quantity, *, at, machine_id, operator_id):
+    """The point witness of internal work completed at the one instant ``at``: zero setup and zero unit hours over its
+    target ``quantity`` (proven by ``point_work_quantity``), on the machine and operator it was done on. Raises
+    PointEventError when the work has hours.
+
+    Each caller hands over a zero-length completion it already admitted, and judges whether the work is internal and
+    still this completion: a candidate's row its payload admitted with equal start and end
+    (``schedule_payload_contract``), matched to the operation's guarded execution fact; a trial's current side at its
+    admitted zero-length span, holding its draft's still standing completed anchor."""
+    if not is_point_work(SourceType.INTERNAL.value, setup_hours, unit_hours, quantity):
+        raise PointEventError("point_duration_nonzero", "这道工序有实际工时，不是零工时工序。")
+    return SchedulePointEvidence(op_id, machine_id, operator_id, at, setup_hours, unit_hours, quantity)
 
 
 def point_event_dto():
@@ -52,21 +60,6 @@ def point_event_dto():
 
 def overlaps(start, end, low, high):
     return low <= start < high if start == end else start < high and end > low
-
-
-def schedule_row_point_evidence(row):
-    """Construct a point-work witness directly from a stored Schedule row."""
-    if row["is_point_event"] != 1:
-        return None
-    return SchedulePointEvidence(
-        op_id=row["op_id"],
-        machine_id=row["machine_id"],
-        operator_id=row["operator_id"],
-        at=us_to_datetime(row["start_us"]),
-        setup_hours=row["setup_hours"],
-        unit_hours=row["unit_hours"],
-        quantity=row["quantity"],
-    )
 
 
 def estimate_point_event(calendar, *, setup_hours, unit_hours, quantity, machine_id, operator_id, priority, start):
@@ -84,28 +77,26 @@ def estimate_point_event(calendar, *, setup_hours, unit_hours, quantity, machine
                                operator_id=operator_id, start=start)
 
 
-def candidate_point_validator(schedule_input, *, proven_points=None):
+def candidate_point_validator(schedule_input):
     """Build one index for all rows in this exact prepared input."""
     operations = {op.id: op for op in schedule_input.operations}
     dispositions = {item["op_id"]: item for item in schedule_input.dispositions}
     base_operators = frozenset(
-        item
-        for item in (
-            *(seed["operator_id"] for seed in schedule_input.seeds.seed_results),
-            *(op.operator_id for op in schedule_input.operations),
+        operator_id
+        for operator_id in chain(
+            (seed["operator_id"] for seed in schedule_input.seeds.seed_results),
+            (op.operator_id for op in schedule_input.operations),
         )
-        if item is not None
+        if operator_id is not None
     )
 
     def validate(row):
-        return _candidate_point_evidence(
-            schedule_input, row, operations, dispositions, base_operators, proven_points=proven_points
-        )
+        return _candidate_point_evidence(schedule_input, row, operations, dispositions, base_operators)
 
     return validate
 
 
-def _candidate_point_evidence(schedule_input, row, operations, dispositions, base_operators, *, proven_points):
+def _candidate_point_evidence(schedule_input, row, operations, dispositions, base_operators):
     op = operations[row.op_id]
     # 排产输入为每道工序恰好分类一行处置（classify_rows），找得到工序就找得到处置。
     disposition = dispositions[row.op_id]
@@ -114,22 +105,17 @@ def _candidate_point_evidence(schedule_input, row, operations, dispositions, bas
         raise PointEventError("point_source_unproven", "只有自制工序才能是零工时工序。")
     quantity = point_work_quantity(op.piece_id, batch.quantity, disposition["execution"])
     if row.op_id in schedule_input.execution_guard.execution_completed_op_ids:
-        if not is_point_work(op.source, op.setup_hours, op.unit_hours, quantity):
-            raise PointEventError("point_duration_nonzero", "这道工序有实际工时，不是零工时工序。")
-        _require_point_time(row.start_time, row.end_time)
+        evidence = completed_point_evidence(row.op_id, op.setup_hours, op.unit_hours, quantity, at=row.start_time,
+                                            machine_id=row.machine_id, operator_id=row.operator_id)
         fact = schedule_input.execution_guard.execution_facts[row.op_id]
         if (
             (row.start_time, row.end_time) == (fact.actual_start_time, fact.actual_end_time)
             and (row.machine_id, row.operator_id) == (fact.actual_machine_id, fact.actual_operator_id)
         ):
-            return SchedulePointEvidence(row.op_id, row.machine_id, row.operator_id, row.start_time,
-                                         op.setup_hours, op.unit_hours, quantity)
-    if proven_points is not None and row.op_id in proven_points and proven_points[row.op_id].matches(row):
-        return proven_points[row.op_id]
+            return evidence
+    # 载荷准入在点校验之前已拒绝缺设备或人员的自制行（``schedule_payload_contract``），外协在上面已退出。
     calendar = schedule_input.facts.calendar(
-        base_operators
-        if row.operator_id is None or row.operator_id in base_operators
-        else (base_operators | {row.operator_id})
+        base_operators if row.operator_id in base_operators else base_operators | {row.operator_id}
     )
     start, end = estimate_point_event(calendar, setup_hours=op.setup_hours,
         unit_hours=op.unit_hours, quantity=quantity, machine_id=row.machine_id,

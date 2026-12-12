@@ -9,9 +9,18 @@ the set of rows carrying actual occupancy.
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, List, Optional, Tuple
+from itertools import tee
+from typing import AbstractSet, Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from core.services.capacity.plan_calendar_intervals import segments, union
+from core.services.capacity.plan_calendar_intervals import (
+    HOUR_MICROSECONDS,
+    IntervalIndex,
+    intersection,
+    interval_microseconds,
+    segments,
+    union,
+    union_sorted,
+)
 
 KINDS = ("machine", "operator")
 
@@ -91,6 +100,30 @@ def _row_order(row):
     return row[0], row[1], task["row_ref"], -1 if segment_index is None else segment_index
 
 
+def _subtract(
+    left: List[Tuple[datetime, datetime]],
+    right: List[Tuple[datetime, datetime]],
+) -> List[Tuple[datetime, datetime]]:
+    """Sorted disjoint intervals in ``left`` outside ``right`` (both sorted, disjoint, positive)."""
+    result: List[Tuple[datetime, datetime]] = []
+    j, count = 0, len(right)
+    for start, end in left:
+        cursor = start
+        while j < count and right[j][1] <= cursor:
+            j += 1
+        while j < count and right[j][0] < end:
+            if right[j][0] > cursor:
+                result.append((cursor, right[j][0]))
+            if right[j][1] >= end:
+                cursor = end
+                break
+            cursor = right[j][1]
+            j += 1
+        if cursor < end:
+            result.append((cursor, end))
+    return result
+
+
 class ResourceIntervals:
     """One resource's occupancy rows and independent operation demand segments."""
 
@@ -99,26 +132,56 @@ class ResourceIntervals:
         rows: List[Tuple[datetime, datetime, Dict[str, Any]]],
         *,
         actual_row_refs: AbstractSet[OccupancyKey] = frozenset(),
+        planned_full_spans: Sequence[Tuple[datetime, datetime]] = (),
     ):
         self.rows = sorted(rows, key=_row_order)
         self.starts = [row[0] for row in self.rows]
         self.ends = sorted(row[1] for row in self.rows)
         self.actual_row_refs = actual_row_refs
         grouped = defaultdict(list)
-        actual_ops = set()
-        for start, end, task in rows:
+        actual_grouped = defaultdict(list)
+        actual_spans: List[Tuple[datetime, datetime]] = []
+        has_planned = False
+        for start, end, task in self.rows:
             op_ref = task["operation_ref"]
-            grouped[op_ref].append((start, end))
-            if actual_row_refs and occupancy_key(task) in actual_row_refs:
-                actual_ops.add(op_ref)
-        self.operations = {ref: union(values) for ref, values in grouped.items()}
+            key = occupancy_key(task)
+            span = (start, end)
+            grouped[op_ref].append(span)
+            if actual_row_refs and key in actual_row_refs:
+                actual_grouped[op_ref].append(span)
+                actual_spans.append(span)
+            else:
+                has_planned = True
+        self.operations = {ref: union_sorted(values) for ref, values in grouped.items()}
         self.intervals = [item for values in self.operations.values() for item in values]
-        if len(actual_ops) > 1:
-            planned_intervals = [
-                item for ref, values in self.operations.items() if ref not in actual_ops for item in values
-            ]
-            actual_envelope = union(span for ref in actual_ops for span in self.operations[ref])
-            self.conflict_intervals = planned_intervals + actual_envelope
+        # 工作证据分别保留：已保存的现场实绩段（归并），以及归并前的整道计划预约完整未裁剪区间（供先判定后裁窗）。
+        self.actual_intervals = union_sorted(actual_spans)
+        self.planned_spans = tuple(planned_full_spans)
+        if len(actual_grouped) > 1:
+            # 同工序去重、跨工序逐段判冲突：任意时刻并发层数 = 活跃预约工序数 + (存在仅实绩活跃工序 ? 1 : 0)，
+            # 纯实绩段彼此重叠归并成单层实占包络不计冲突，但同一工序自身的预约段始终按预约独立参与冲突汇总。
+            if not has_planned:
+                self.conflict_intervals = self.actual_intervals
+            else:
+                mixed_refs = {ref for ref, spans in actual_grouped.items() if len(spans) < len(grouped[ref])}
+                planned_grouped: Dict[Any, List[Tuple[datetime, datetime]]] = defaultdict(list)
+                if mixed_refs:
+                    for start, end, task in self.rows:
+                        op_ref = task["operation_ref"]
+                        if op_ref in mixed_refs and occupancy_key(task) not in actual_row_refs:
+                            planned_grouped[op_ref].append((start, end))
+                planned_intervals: List[Tuple[datetime, datetime]] = []
+                actual_only_spans: List[Tuple[datetime, datetime]] = []
+                for ref, op_spans in self.operations.items():
+                    if ref not in actual_grouped:
+                        planned_intervals.extend(op_spans)
+                    elif ref not in planned_grouped:
+                        actual_only_spans.extend(op_spans)
+                    else:
+                        planned_spans = union_sorted(planned_grouped[ref])
+                        planned_intervals.extend(planned_spans)
+                        actual_only_spans.extend(_subtract(union_sorted(actual_grouped[ref]), planned_spans))
+                self.conflict_intervals = planned_intervals + union(actual_only_spans)
         else:
             self.conflict_intervals = self.intervals
         self._tree = None
@@ -151,29 +214,159 @@ class ResourceIntervals:
         return result
 
 
+class PeriodWorkEvidence(NamedTuple):
+    """One period's dual-signal work evidence hours:
+    - ``known_span_hours``: arrangement span on known calendar days;
+    - ``actual_hours``: saved actual fragments;
+    - ``actual_outside_hours``: saved actual fragments on known calendar days outside work windows (Signal A True);
+    - ``actual_unknown_hours``: saved actual fragments on unknown calendar days (Signal A None);
+    - ``zero_cap_true_hours``: whole planned reservations proven 0 work-window overlap inside known coverage (Signal B True);
+    - ``zero_cap_unknown_hours``: whole planned reservations with 0 known work-window overlap and incomplete coverage (Signal B None)."""
+    known_span_hours: float
+    actual_hours: float
+    actual_outside_hours: float
+    actual_unknown_hours: float
+    zero_cap_true_hours: float
+    zero_cap_unknown_hours: float
+
+
+def _clip_to_window(start: datetime, end: datetime, low: datetime, high: datetime) -> Tuple[datetime, datetime]:
+    return max(start, low), min(end, high)
+
+
+def _whole_reservation_zero_capacity_spans(
+    planned_spans: Tuple[Tuple[datetime, datetime], ...],
+    *,
+    low: datetime,
+    high: datetime,
+    known_coverage: List[Tuple[datetime, datetime]],
+    windows: List[Tuple[datetime, datetime]],
+    extra_calendar: Optional[
+        Callable[[datetime, datetime], Tuple[List[Tuple[datetime, datetime]], List[Tuple[datetime, datetime]]]]
+    ] = None,
+) -> Tuple[List[Tuple[datetime, datetime]], List[Tuple[datetime, datetime]]]:
+    """先按相交计划预约的完整未裁剪区间核对归档冻结班表，再裁剪至请求显示窗 [low, high] 投影至日/周/小时格。"""
+    if not planned_spans:
+        return [], []
+    known_cov_idx = IntervalIndex.from_normalized(known_coverage)
+    windows_idx = IntervalIndex.from_normalized(windows)
+    points = sorted({pt for start, end in planned_spans for pt in (start, end)})
+    win_prefix = dict(zip(points, windows_idx.prefix_values_at_sorted(points)))
+    cov_prefix = dict(zip(points, known_cov_idx.prefix_values_at_sorted(points)))
+    confirmed: List[Tuple[datetime, datetime]] = []
+    unknown: List[Tuple[datetime, datetime]] = []
+    need_extra: List[Tuple[datetime, datetime]] = []
+    for start, end in planned_spans:
+        if win_prefix[end] - win_prefix[start] > 0:
+            continue
+        span_us = interval_microseconds(start, end)
+        cov_us = cov_prefix[end] - cov_prefix[start]
+        if cov_us == span_us:
+            confirmed.append(_clip_to_window(start, end, low, high))
+        elif start < low or end > high:
+            need_extra.append((start, end))
+        else:
+            unknown.append(_clip_to_window(start, end, low, high))
+    if need_extra:
+        if extra_calendar is None:
+            for start, end in need_extra:
+                unknown.append(_clip_to_window(start, end, low, high))
+        else:
+            left_min = min((s for s, _ in need_extra if s < low), default=None)
+            right_max = max((e for _, e in need_extra if e > high), default=None)
+            ext_cov: List[Tuple[datetime, datetime]] = list(known_coverage)
+            ext_win: List[Tuple[datetime, datetime]] = list(windows)
+            if left_min is not None:
+                l_cov, l_win = extra_calendar(left_min, low)
+                ext_cov.extend(l_cov)
+                ext_win.extend(l_win)
+            if right_max is not None:
+                r_cov, r_win = extra_calendar(high, right_max)
+                ext_cov.extend(r_cov)
+                ext_win.extend(r_win)
+            full_cov_idx = IntervalIndex(ext_cov)
+            full_win_idx = IntervalIndex(ext_win)
+            ext_points = sorted({pt for start, end in need_extra for pt in (start, end)})
+            ext_win_prefix = dict(zip(ext_points, full_win_idx.prefix_values_at_sorted(ext_points)))
+            ext_cov_prefix = dict(zip(ext_points, full_cov_idx.prefix_values_at_sorted(ext_points)))
+            for start, end in need_extra:
+                if ext_win_prefix[end] - ext_win_prefix[start] > 0:
+                    continue
+                span_us = interval_microseconds(start, end)
+                if ext_cov_prefix[end] - ext_cov_prefix[start] == span_us:
+                    confirmed.append(_clip_to_window(start, end, low, high))
+                else:
+                    unknown.append(_clip_to_window(start, end, low, high))
+    return union(confirmed), union(unknown)
+
+
+class WorkEvidence:
+    """One resource's dual-signal arrangement & actual evidence against its calendar's known days and work windows,
+    indexed once in O(W + N log W) so any period reads its ``PeriodWorkEvidence``."""
+
+    def __init__(self, span, intervals: ResourceIntervals, known_coverage, windows, *, low: datetime, high: datetime,
+                 extra_calendar=None):
+        zero_cap_true, zero_cap_unknown = _whole_reservation_zero_capacity_spans(
+            intervals.planned_spans,
+            low=low,
+            high=high,
+            known_coverage=known_coverage,
+            windows=windows,
+            extra_calendar=extra_calendar,
+        )
+        self._indexes = tuple(IntervalIndex.from_normalized(values) for values in (
+            intersection(span, known_coverage),
+            intervals.actual_intervals,
+            _subtract(intersection(intervals.actual_intervals, known_coverage), windows),
+            _subtract(intervals.actual_intervals, known_coverage),
+            zero_cap_true,
+            zero_cap_unknown,
+        ))
+
+    def between(self, low, high) -> PeriodWorkEvidence:
+        return PeriodWorkEvidence(*(index.hours_between(low, high) for index in self._indexes))
+
+    def at_boundaries(self, boundaries):
+        """Each adjacent pair of the ordered ``boundaries``' evidence, from the same cumulative indexes as ``between``."""
+        points = tee(boundaries, len(self._indexes))
+        prefixes = zip(*(index.prefix_values_at_sorted(ordered) for index, ordered in zip(self._indexes, points)))
+        previous = next(prefixes)
+        for current in prefixes:
+            yield PeriodWorkEvidence(*((right - left) / HOUR_MICROSECONDS for left, right in zip(previous, current)))
+            previous = current
+
+
 def sweep_conflict_spans(rows, start, end, *, actual_row_refs: AbstractSet[OccupancyKey]):
     """Sweep active rows on native datetimes, merging contiguous identical conflict spans before DTO formatting."""
+    if len(rows) < 2:
+        return []
+    if actual_row_refs and all(occupancy_key(task) in actual_row_refs for _, _, task in rows):
+        return []
     events = defaultdict(list)
     for index, (low, high, task) in enumerate(rows):
-        events[max(start, low)].append((True, index, task))
-        events[min(end, high)].append((False, index, task))
-    active, previous, spans = {}, None, []
+        is_planned = not actual_row_refs or occupancy_key(task) not in actual_row_refs
+        events[max(start, low)].append((True, index, task, is_planned))
+        events[min(end, high)].append((False, index, task, is_planned))
+    active, planned_count, previous, spans = {}, 0, None, []
     for at in sorted(events):
-        operations = sorted({task["operation_ref"] for task in active.values()})
-        has_planned = not actual_row_refs or any(
-            occupancy_key(task) not in actual_row_refs for task in active.values()
-        )
-        if previous is not None and previous < at and len(operations) > 1 and has_planned:
-            row_refs = sorted({task["row_ref"] for task in active.values()})
-            if spans and spans[-1][1] == previous and spans[-1][2] == operations and spans[-1][3] == row_refs:
-                spans[-1] = (spans[-1][0], at, operations, row_refs)
-            else:
-                spans.append((previous, at, operations, row_refs))
-        for adding, index, task in events[at]:
+        if previous is not None and previous < at and planned_count > 0 and len(active) > 1:
+            operation_set = {task["operation_ref"] for task in active.values()}
+            if len(operation_set) > 1:
+                operations = sorted(operation_set)
+                row_refs = sorted({task["row_ref"] for task in active.values()})
+                if spans and spans[-1][1] == previous and spans[-1][2] == operations and spans[-1][3] == row_refs:
+                    spans[-1] = (spans[-1][0], at, operations, row_refs)
+                else:
+                    spans.append((previous, at, operations, row_refs))
+        for adding, index, task, is_planned in events[at]:
             if adding:
                 active[index] = task
+                if is_planned:
+                    planned_count += 1
             else:
-                active.pop(index, None)
+                active.pop(index)
+                if is_planned:
+                    planned_count -= 1
         previous = at
     return spans
 

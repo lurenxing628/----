@@ -77,6 +77,7 @@ def read_resource_workspace(
     stale stays an independent error beside the summary.
     """
     with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
+        source.preload_official()
         effective, effective_display, effective_token, dropped_token = normalize_saved_resource_view(
             saved_view,
             source,
@@ -120,8 +121,18 @@ def read_resource_workspace(
         result = None
         if load_resource:
             try:
+                selected_resource = (
+                    source.resources.resource(working_filters["resource_ref"], working_filters["resource_kind"])
+                    if working_filters["resource_ref"] is not None
+                    else None
+                )
                 result = resource_details(
-                    source, working_filters, view, page=effective["page"], size=effective["size"]
+                    source,
+                    working_filters,
+                    view,
+                    selected_resource=selected_resource,
+                    page=effective["page"],
+                    size=effective["size"],
                 )
             except WorkbenchCommandRejected as exc:
                 error = exc

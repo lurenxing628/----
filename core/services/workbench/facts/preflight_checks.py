@@ -7,7 +7,8 @@ row widths and revisions (``production_capture.validate_production_archive`` / `
 """
 
 from collections import defaultdict
-from typing import Any, Dict, Mapping, Tuple, Union
+from functools import cached_property
+from typing import Any, Dict, List, Mapping, Tuple, Union
 
 from core.models.resource_capabilities import (
     has_work_type_qualification,
@@ -73,8 +74,6 @@ class ExternalContextVerdicts:
                 or row["supplier_id"] is not None and row["supplier_id"] != op["supplier_id"]
             ):
                 check["problem"] = SUPPLIER_CONFLICT
-            if op["source"] != "external":
-                check["problem"] = "合并外协段包含已改为自制的工序，请先核对整个批次。"
         for key, check in groups.items():
             if key in invalid:
                 check["problem"] = "合并外协段有成员的周期记录不完整，请先核对整个批次。"
@@ -100,7 +99,8 @@ class PreflightChecks:
             ("machine", "Machines", "machine_id"), ("operator", "Operators", "operator_id"),
             ("supplier", "Suppliers", "supplier_id"), ("op_type", "OpTypes", "op_type_id"))}
         self.machine_types = machine_type_index(tables["Machines"], tables["MachineOpTypes"])
-        self.links = {(row["operator_id"], row["machine_id"]) for row in tables["OperatorMachine"]}
+        self._operator_machines = tables["OperatorMachine"]
+        self.links = {(row["operator_id"], row["machine_id"]) for row in self._operator_machines}
         profiles = {row["operator_id"]: row["skills_declared"] for row in tables["WorkbenchOperatorProfiles"]}
         self.qualifications = OperatorQualificationService.project_facts(
             [{"operator_id": oid, "skills_declared": profiles.get(oid)} for oid in self.catalogs["operator"]],
@@ -199,20 +199,71 @@ class PreflightChecks:
             )
         return verdict
 
+    def machine_fits(self, op_type_id, machine_id) -> bool:
+        """Whether ``machine_id`` is registered, active and capable of ``op_type_id``."""
+        machine = self.catalogs["machine"].get(machine_id)
+        return (
+            machine is not None
+            and machine["status"] == "active"
+            and op_type_id in self.machine_types[machine_id]
+        )
+
+    @cached_property
+    def _eligible_machines_by_op_type(self) -> Dict[str, Tuple[str, ...]]:
+        """Active machine IDs by the work type they can do, in ``Machines`` table order: only a trial's resource
+        options read it (``eligible_machines``), built on their first read."""
+        eligible_by_op_type: Dict[str, List[str]] = defaultdict(list)
+        for machine_id, machine in self.catalogs["machine"].items():
+            if machine["status"] == "active":
+                for op_type_id in self.machine_types[machine_id]:
+                    eligible_by_op_type[op_type_id].append(machine_id)
+        return {op_type_id: tuple(machine_ids) for op_type_id, machine_ids in eligible_by_op_type.items()}
+
+    @cached_property
+    def _authorized_ops_by_machine(self) -> Dict[str, Tuple[str, ...]]:
+        """Operator IDs authorized on each machine, in ``Operators`` table order: only a trial's resource options read
+        it (``authorized_operators_for_machine``), built on their first read."""
+        machines_by_operator: Dict[str, List[str]] = defaultdict(list)
+        for row in self._operator_machines:
+            machines_by_operator[row["operator_id"]].append(row["machine_id"])
+        authorized_by_machine: Dict[str, List[str]] = defaultdict(list)
+        for operator_id in self.catalogs["operator"]:
+            for machine_id in machines_by_operator.get(operator_id, ()):
+                authorized_by_machine[machine_id].append(operator_id)
+        return {machine_id: tuple(op_ids) for machine_id, op_ids in authorized_by_machine.items()}
+
+    def eligible_machines(self, op_type_id: str) -> Tuple[str, ...]:
+        """Return active machine IDs capable of ``op_type_id``, in ``Machines`` table order."""
+        return self._eligible_machines_by_op_type.get(op_type_id, ())
+
+    def authorized_operators_for_machine(self, machine_id: str) -> Tuple[str, ...]:
+        """Return operator IDs authorized on ``machine_id``, in ``Operators`` table order."""
+        return self._authorized_ops_by_machine.get(machine_id, ())
+
+    def operator_fits_authorized_machine(self, op_type_id: str, operator_id: str) -> bool:
+        """Whether cataloged ``operator_id`` (already authorized on the machine) is active and qualified for ``op_type_id``."""
+        return (
+            self.catalogs["operator"][operator_id]["status"] == "active"
+            and has_work_type_qualification(self.qualifications[operator_id], op_type_id)
+        )
+
     def resources(self, op):
         if op["source"] != "internal":
             return []
         missing = []
-        machine = self.catalogs["machine"].get(op["machine_id"])
-        operator = self.catalogs["operator"].get(op["operator_id"])
-        if not machine or machine["status"] != "active" or op["op_type_id"] not in self.machine_types[op["machine_id"]]:
+        op_type_id, machine_id, operator_id = op["op_type_id"], op["machine_id"], op["operator_id"]
+        machine_ok = self.machine_fits(op_type_id, machine_id)
+        if not machine_ok:
             missing.append(issue("machine_missing", "设备没填、已停用，或者工种对不上。请改派设备，或到资料总览核对。"))
-        if not operator or operator["status"] != "active":
+        operator = self.catalogs["operator"].get(operator_id)
+        if operator is None or operator["status"] != "active":
             missing.append(issue("operator_missing", "人员没填或不在岗。请改派人员，或到资料总览核对。"))
-        if operator and not has_work_type_qualification(self.qualifications[op["operator_id"]], op["op_type_id"]):
-            missing.append(issue("operator_skill_missing", "这个人员没有该工种的资格。请改派人员，或到资料总览补资格。"))
-        if machine and operator and not has_machine_authorization(self.links, op["operator_id"], op["machine_id"]):
-            missing.append(issue("machine_authorization_missing", "这个人员没有该设备的操作授权。请改派人员，或到资料总览补授权。"))
+        else:
+            cataloged_id: str = operator["operator_id"]
+            if not has_work_type_qualification(self.qualifications[cataloged_id], op_type_id):
+                missing.append(issue("operator_skill_missing", "这个人员没有该工种的资格。请改派人员，或到资料总览补资格。"))
+            if machine_ok and not has_machine_authorization(self.links, cataloged_id, machine_id):
+                missing.append(issue("machine_authorization_missing", "这个人员没有该设备的操作授权。请改派人员，或到资料总览补授权。"))
         return missing
 
     def protected_resources(self, op):
