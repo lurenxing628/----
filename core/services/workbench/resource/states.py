@@ -5,7 +5,6 @@ from typing import Optional
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
-from data.repositories.workbench_resource_dependencies import counted_references
 
 from .file_input import check_selected_record
 from .file_projection import resource_export_state
@@ -30,7 +29,6 @@ class ResourceChangePreparation:
         self._states = {}
         self._names = names
         self._name_reader = name_reader
-        self._references = {}
 
     def identity(self, kind, ref):
         identity = self.find_by_ref(kind, ref)
@@ -60,22 +58,16 @@ class ResourceChangePreparation:
         current = self._states.setdefault(kind, {})
         pending = sorted(set(codes) - set(current))
         if pending:
-            # 这次命令已读出引用证据就按它数，与证据同一份；否则查一次引用计数。
-            references = self._references.get(kind)
-            counts = None if references is None else {code: counted_references(kind, references[code]) for code in pending}
+            # 引用计数按这次命令要核的整批资源一次取数：写状态与删除阻断都只认这份计数。
             if kind == "op_type":
-                dependencies = self.facts.repo.assigned_counts(kind, pending) if counts is None else counts
+                dependencies = self.facts.repo.assigned_counts(kind, pending)
                 profiles = self.facts.raw_lookup("policies", "op_type_id")
                 current.update({code: {"identity": asdict(self.identity_by_code(kind, code)),
                     "record": self.facts.raw_record(kind, code), "profile": profiles.get(code),
                     "dependencies": dependencies[code]} for code in pending})
             else:
-                current.update(resource_table_states(self.facts, kind, pending, dependencies=counts))
+                current.update(resource_table_states(self.facts, kind, pending))
         return {code: current[code] for code in codes}
-
-    def capture_references(self, repo, kind, codes):
-        self._references[kind] = repo.references_many(kind, codes)
-        return self._references[kind]
 
     def state(self, kind, code):
         return self.states(kind, [code])[code]

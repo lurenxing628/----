@@ -8,7 +8,8 @@ from typing import Any, Dict, Optional, Tuple, overload
 from core.models.content import content_text
 from core.models.hours import HourTotals, public_hours, stored_exact_hours, sum_hours
 from core.models.target_quantity import target_quantity
-from core.models.workbench_calibration import CalibrationLineage, issue
+from core.models.workbench_calibration import MAX_SAMPLES, CalibrationLineage, issue
+from core.models.workbench_execution_input import processing_hours_apply
 from core.services.execution import projection as execution_projection
 from core.services.scheduler.template_lineage_query import lineage_problems
 
@@ -64,11 +65,14 @@ def _processing_metrics(
     total_hours: Optional[Decimal],
     known_completed_quantity: int,
     unknown_record_count: int,
+    operation_source: str,
 ):
+    hours_applicable = processing_hours_apply(operation_source)
     reasons = []
     if not has_reports:
         reasons.append(issue("production_reports_missing", "尚无逐次报工记录，暂不能计算单件工时。"))
-    elif total_hours is None:
+    elif total_hours is None and hours_applicable:
+        # 外协报工不填有效工时，不算“未填写”；外协样本另按加工依据未确认剔除（``_lineage_reasons``）。
         reasons.append(issue("processing_hours_unknown", "部分报工未填写有效加工工时。"))
     if unknown_record_count:
         reasons.append(issue("quantity_unknown", "至少有一次报工的数量暂无数据。"))
@@ -84,6 +88,7 @@ def _processing_metrics(
         "unknown_record_count": unknown_record_count,
         "effective_processing_hours": public_hours(total_hours),
         "unit_hours": float(ratio) if ratio is not None else None,
+        "processing_hours_applicable": hours_applicable,
     }
     return values, reasons, exact_ratio
 
@@ -95,6 +100,7 @@ def _execution_reasons(
     data_quality: str,
     confirmed_finish: Optional[str],
     as_of: datetime,
+    has_effective_pause: bool,
 ):
     reasons = []
     if execution_state != "complete":
@@ -104,9 +110,11 @@ def _execution_reasons(
     if data_quality != "complete":
         reasons.append(issue("execution_data_incomplete", "报工记录有缺口或前后冲突，请核对现场记录。"))
     if confirmed_finish is None:
-        reasons.append(issue("completion_time_unknown", "完工时间暂无数据，排不进最近 20 条完工记录。"))
+        reasons.append(issue("completion_time_unknown", f"完工时间暂无数据，排不进最近 {MAX_SAMPLES} 条完工记录。"))
     elif datetime.fromisoformat(confirmed_finish) > as_of:
         reasons.append(issue("outside_as_of", "完工时间晚于这次读取的时间。"))
+    if has_effective_pause:
+        reasons.append(issue("operation_paused", "这道工序发生过暂停让机，不计入单件工时校准。"))
     return reasons
 
 
@@ -124,12 +132,14 @@ def _evaluate_metrics(
     problems: list,
     template,
     as_of: datetime,
+    has_effective_pause: bool,
 ):
     values, reasons, exact_ratio = _processing_metrics(
         has_reports=has_reports,
         total_hours=total_hours,
         known_completed_quantity=known_completed_quantity,
         unknown_record_count=unknown_record_count,
+        operation_source=operation_source,
     )
     reasons.extend(
         _lineage_reasons(
@@ -147,6 +157,7 @@ def _evaluate_metrics(
                 data_quality=data_quality,
                 confirmed_finish=confirmed_finish,
                 as_of=as_of,
+                has_effective_pause=has_effective_pause,
             )
         )
     reasons.extend(problems)
@@ -183,10 +194,12 @@ def ensure_sample_reports(sample, *, report_histories):
     """Materialize a freshly projected sample's reports with already-validated correction histories."""
     reports = sample["reports"]
     if reports:
-        histories = report_histories[sample["execution_operation_ref"]]
+        histories = report_histories[sample["sample_ref"]]
+        hours_applicable = sample["processing_hours_applicable"]
         sample["reports"] = [
             {
                 **report.to_dict(),
+                "processing_hours_applicable": hours_applicable,
                 "correction_history": execution_projection.validated_correction_history(
                     histories[report.report_ref]
                 ),
@@ -224,7 +237,9 @@ def project_instance_lineage(row) -> Tuple[Optional[CalibrationLineage], list]:
     return lineage, problems
 
 
-def review_state_sample(row, *, by_ref, as_of: datetime) -> Tuple[Dict[str, Any], Optional[Fraction]]:
+def review_state_sample(
+    row, *, by_ref, as_of: datetime, has_effective_pause: bool
+) -> Tuple[Dict[str, Any], Optional[Fraction]]:
     """Evaluate one candidate instance from OperationExecutionStates without loading report rows."""
     ref = row["operation_ref"]
     source = row["source"]
@@ -264,10 +279,10 @@ def review_state_sample(row, *, by_ref, as_of: datetime) -> Tuple[Dict[str, Any]
         problems=problems,
         template=template,
         as_of=as_of,
+        has_effective_pause=has_effective_pause,
     )
     sample = {
         "sample_ref": ref,
-        "execution_operation_ref": ref,
         "batch_code": row["batch_id"],
         "operation_code": row["op_code"],
         "operation_source": source,
@@ -323,7 +338,9 @@ def populate_selected_revisions(rows, samples_by_ref, revision_refs_by_sample, *
     return hydrated
 
 
-def review_sample(candidate, *, template, as_of: datetime, problems) -> Tuple[Dict[str, Any], Optional[Fraction]]:
+def review_sample(
+    candidate, *, template, as_of: datetime, problems, has_effective_pause: bool
+) -> Tuple[Dict[str, Any], Optional[Fraction]]:
     projection = candidate.execution
     lineage = candidate.lineage
     has_reports = bool(projection.reports)
@@ -341,6 +358,7 @@ def review_sample(candidate, *, template, as_of: datetime, problems) -> Tuple[Di
         problems=problems,
         template=template,
         as_of=as_of,
+        has_effective_pause=has_effective_pause,
     )
     revision_refs = [row.revision_ref for row in projection.reports]
     state = sample_revision_state(
@@ -354,7 +372,6 @@ def review_sample(candidate, *, template, as_of: datetime, problems) -> Tuple[Di
     )
     sample = {
         "sample_ref": projection.operation_ref,
-        "execution_operation_ref": projection.operation_ref,
         "batch_code": candidate.batch_code,
         "operation_code": candidate.operation_code,
         "template_operation_ref": lineage.template_operation_ref if lineage else None,

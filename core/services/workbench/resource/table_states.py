@@ -11,14 +11,13 @@ if TYPE_CHECKING:
     from .table_facts import ResourceTableFacts
 
 
-def resource_table_states(facts: ResourceTableFacts, kind, codes, *, dependencies=None, revisions=None):
-    """``dependencies`` 是写命令已读出引用证据数好的完整计数；``revisions`` 是列表页所在读快照的资源修订，
-    其中逐台停机、逐人日历的条数直接复用。两者都没给就当次取数。"""
+def resource_table_states(facts: ResourceTableFacts, kind, codes, *, revisions=None):
+    """``revisions`` 是列表页所在读快照的资源修订，其中逐台停机、逐人日历的条数直接复用；写命令不给，当次取数。"""
     if kind in ("machine_group", "shift_profile"):
         return _catalog_states(facts, kind, codes)
     if kind not in ("machine", "operator", "supplier"):
         raise ValueError("Unsupported resource batch state")
-    counts = facts.repo.assigned_counts(kind, codes, revisions=revisions) if dependencies is None else dependencies
+    counts = facts.repo.assigned_counts(kind, codes, revisions=revisions)
     if kind == "supplier":
         return {code: _supplier_state(facts, code, counts[code]) for code in codes}
     patterns = {}

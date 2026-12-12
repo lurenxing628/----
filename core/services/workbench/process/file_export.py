@@ -31,9 +31,9 @@ def select_export_parts(scope, selection, refs, request):
         facts = scope.raw_facts()
         return sorted(facts.parts, key=lambda row: (text_cell(row["part_no"]).order, row["ref"])), facts
     elif refs is None:
-        matched = scope.table(request).matching_rows(request)
+        matched = scope.matching_part_identities(request)
         refs = [row["ref"] for row in matched]
-        facts = scope.closure_facts([row["business_code"] for row in matched])
+        facts = scope.closure_facts([row["part_no"] for row in matched])
     else:
         identities = scope.reader.identities.map_by_refs(refs)
         codes = []

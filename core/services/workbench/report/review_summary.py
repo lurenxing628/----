@@ -33,9 +33,29 @@ def _deviation_summary(operations):
             "finish_sample": len(deviations), "tolerance_minutes": 10}
 
 
+INSIGHT_FIELDS = (
+    "finish_late",
+    "unclosed_due",
+    "production_reports",
+    "processing_hours_applicable",
+    "effective_processing_hours",
+    "known_effective_processing_hours",
+    "unknown_hour_events",
+)
+
+
+def _operation_hours(operations, reports):
+    hour_operations = {row["operation_ref"] for row in operations if row["processing_hours_applicable"]}
+    return {
+        "processing_hours_applicable": None if not operations else bool(hour_operations),
+        **hour_fields(report for report in reports if report["operation_ref"] in hour_operations),
+    }
+
+
 def summary(operations, reports):
-    """``reports`` 是这些工序的全部有效报工（原报工，或每笔恰产一行、工时原样的逐次报工展示行）：逐次报工数与工时合计
-    （未知工时、已知小计）都按它算。资源分组行排除外协、可见页只是一段，都不能代替它。"""
+    """``reports`` 是这些工序的全部有效报工（原报工，或每笔恰产一行、工时原样的逐次报工展示行）：逐次报工数按它数，
+    工时合计（未知工时、已知小计）只按其中适用有效工时的工序报工算（外协不计有效工时，``processing_hours_apply``）。
+    资源分组行排除外协、可见页只是一段，都不能代替它。"""
     return {"operations": len(operations),
             "production_reports": len(reports),
             **_completion_summary(operations), **_deviation_summary(operations),
@@ -43,23 +63,22 @@ def summary(operations, reports):
             "late_open": sum(row["late_open"] for row in operations), "finish_late": sum(row["finish_late"] for row in operations),
             "unreported": sum(row["execution_state"] == "unreported" for row in operations),
             "reported_operations": sum(row["production_report_count"] > 0 for row in operations),
-            **hour_fields(reports)}
+            **_operation_hours(operations, reports)}
 
 
-def resource_rows(records, kind):
-    groups = {}
-    events_by_key = {}
-    # 外协不占本厂设备和人员：资源工时只统计自制工序的记录，外协不混进「未填写」行。
-    for event in (row for row in records if row["operation_source"] != "external"):
-        key = event[kind + "_ref"]
-        group = groups.setdefault(key, {"resource_ref": key, "resource_label": event[kind + "_label"],
-            "operations": set(), "batches": set(), "production_reports": 0})
-        group["operations"].add(event["operation_ref"])
-        group["batches"].add(event["batch_ref"])
-        group["production_reports"] += 1
-        events_by_key.setdefault(key, []).append(event)
-    return [{**group, "operations": len(group["operations"]), "batches": len(group["batches"]),
-             **hour_fields(events_by_key[key])} for key, group in groups.items()]
+def insights(operations, reports):
+    """图表「记录要点」卡片的整道工序 cohort 摘要（与趋势/偏差图及点击钻取工序明细同源）。"""
+    return {
+        "finish_late": sum(row["finish_late"] for row in operations),
+        "unclosed_due": sum(row["unclosed"] for row in operations),
+        "production_reports": len(reports),
+        **_operation_hours(operations, reports),
+    }
+
+
+def insights_from_summary(summary_data):
+    """顶层摘要本身已是整道工序 cohort 时直接投影，避免重复遍历。"""
+    return {field: summary_data[field] for field in INSIGHT_FIELDS}
 
 
 def _trend(operations, as_of: datetime):
@@ -74,7 +93,7 @@ def _trend(operations, as_of: datetime):
     return result
 
 
-def charts(operations, as_of: datetime):
+def charts(operations, as_of: datetime, chart_insights):
     completed = [row for row in operations if row["finish_deviation_minutes"] is not None]
     finish = [{"label": label, "count": sum(test(row["finish_deviation_minutes"]) for row in completed)} for label, test in (
         ("提前超过 10 分钟", lambda value: value < -10), ("按时（偏差不超过 10 分钟）", lambda value: -10 <= value <= 10),
@@ -83,4 +102,4 @@ def charts(operations, as_of: datetime):
     aging = [{"label": label, "count": sum(test(elapsed) for elapsed in unclosed_elapsed)} for label, test in (
         ("到期 10 分钟内", lambda value: value <= 10), ("超过 10 分钟到 1 小时", lambda value: 10 < value <= 60),
         ("超过 1 小时到 1 天", lambda value: 60 < value <= 1440), ("超过 1 天", lambda value: value > 1440))]
-    return {"finish": finish, "aging": aging, "trend": _trend(operations, as_of)}
+    return {"finish": finish, "aging": aging, "trend": _trend(operations, as_of), "insights": chart_insights}

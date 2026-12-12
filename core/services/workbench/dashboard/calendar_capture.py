@@ -7,7 +7,7 @@ only interval indexes, states and compact pressure metrics survive each streamed
 
 from datetime import datetime
 from itertools import repeat
-from typing import FrozenSet, cast
+from typing import AbstractSet, FrozenSet, cast
 
 from core.services.capacity.plan_calendar_io import CalendarFacts, ProjectionLimit
 from core.services.capacity.plan_calendar_issues import issue
@@ -18,8 +18,8 @@ from core.services.workbench.facts.resource_intervals import OccupancyKey, resou
 from core.services.workbench.facts.resource_pressure import pressure_from_index
 from core.services.workbench.facts.resource_projection import ResourceTaskIndex, resource_cohort
 from core.services.workbench.plan.calendar_context import public_resource
-from core.services.workbench.plan.occupancy import SeedSegmentsRead, merge_seed_resources, occupancy_resource_ids
-from core.services.workbench.plan.occupancy_constraints import TaskConstraints
+from core.services.workbench.plan.occupancy import VersionOccupancy, merge_occupancy_resources, occupancy_resource_ids
+from core.services.workbench.plan.occupancy_constraints import TaskConstraints, recorded_op_type_refs
 from core.shared.local_datetime import datetime_to_us, row_interval
 
 
@@ -51,17 +51,17 @@ def _named(values, resource):
                 days=[dict(day, label=label) for day in values["days"]])
 
 
-def _capture(conn, ids, rows, first, last, start, end, machines, downtimes):
+def _capture(conn, ids, checked_rows, first, last, start, end, machines, downtimes):
     """The calendar sources of the window's resources: the snapshot's own machine and downtime rows, the rest read.
 
-    Downtimes are the selected machines' active rows overlapping [start, end), the condition the
-    calendar repository reads them under.
+    Work types are those the ``checked_rows`` task feasibility checks recorded. Downtimes are the selected machines'
+    active rows overlapping [start, end), the condition the calendar repository reads them under.
     """
     reader = CalendarFacts(conn)
     reader.calendar(first.isoformat(), last.isoformat(), ids["operator"])
     selected = set(ids["machine"])
     reader.captured("machines", [row for row in machines if row["machine_id"] in selected])
-    reader.assignments(ids["machine"], ids["operator"], [row["op_id"] for row in rows])
+    reader.assignments(ids["machine"], ids["operator"], recorded_op_type_refs(checked_rows))
     start_us, end_us = datetime_to_us(start), datetime_to_us(end)
     reader.captured("downtimes", [row for row in downtimes if row["machine_id"] in selected
                                   and row["start_us"] < end_us and row["end_us"] > start_us])
@@ -76,59 +76,42 @@ class ResourcePressureMetrics:
     resources capture could not stream, plus the daily rows of one requested resource.
     """
 
-    def __init__(self, plan_tasks, start: datetime, end: datetime, factory, *, seed_segments, resources,
+    def __init__(self, plan_tasks, start: datetime, end: datetime, factory, *, occupancy: VersionOccupancy,
                  calendar_reason):
         # Projected official tasks paired one-to-one with their stored rows.
         self._plan_tasks = plan_tasks
         self.start, self.end = start, end
         self.factory = factory
-        self._seed_segments = seed_segments
-        self._resources = resources
+        self._occupancy = occupancy
         self._calendar_reason = calendar_reason
         self.summaries = {}
         self._tasks = self._intervals = self._cohort = self._index = None
         self._actual_refs: FrozenSet[OccupancyKey] = frozenset()
 
-    @property
-    def work_available(self) -> bool:
-        return self._seed_segments is not None
-
     def _normalized(self):
         if self._tasks is None:
-            if self._seed_segments is None:
-                self._tasks, self._intervals, self._actual_refs = [], {}, frozenset()
-                return self._tasks, self._intervals, self._actual_refs
             tasks, rows = self._plan_tasks
             normalized = []
             intervals = {}
             actual_refs = set()
-            by_op = self._seed_segments.by_operation
-            seg_labels = self._seed_segments.labels
             for task, raw in zip(tasks, rows):
                 row_ref = task["task_ref"]
-                if raw["source"] == "internal" and raw["basis_kind"] == "execution_seed":
-                    for index, (seg_start, seg_end, machine_id, operator_id) in enumerate(by_op[raw["operation_ref"]]):
-                        seg_resources = {
-                            kind: {
-                                "ref": self._resources[kind][key].ref,
-                                "label": seg_labels[kind, key],
-                            }
-                            for kind, key in (("machine", machine_id), ("operator", operator_id))
-                        }
-                        normalized.append(
-                            dict(
-                                task,
-                                row_ref=row_ref,
-                                segment_index=index,
-                                source=raw["source"],
-                                start=seg_start.isoformat(),
-                                end=seg_end.isoformat(),
-                                **seg_resources,
-                            )
+                for index, seg in enumerate(self._occupancy.actual_segments(raw)):
+                    normalized.append(
+                        dict(
+                            task,
+                            row_ref=row_ref,
+                            segment_index=index,
+                            source=raw["source"],
+                            start=seg.start_iso,
+                            end=seg.end_iso,
+                            machine={"ref": seg.machine_ref, "label": seg.machine_label},
+                            operator={"ref": seg.operator_ref, "label": seg.operator_label},
                         )
-                        intervals[row_ref, index] = (seg_start, seg_end)
-                        actual_refs.add((row_ref, index))
-                else:
+                    )
+                    intervals[row_ref, index] = (seg.start, seg.end)
+                    actual_refs.add((row_ref, index))
+                if raw["source"] == "external" or raw["basis_kind"] != "execution_seed":
                     normalized.append(
                         dict(
                             task,
@@ -136,7 +119,7 @@ class ResourcePressureMetrics:
                             segment_index=None,
                             source=raw["source"],
                             **{
-                                kind: {"ref": task[kind + "_ref"], "label": raw[kind + "_name"]}
+                                kind: {"ref": task[kind + "_ref"], "label": raw[kind + "_label"]}
                                 if task[kind + "_ref"] is not None
                                 else None
                                 for kind in ("machine", "operator")
@@ -166,9 +149,8 @@ class ResourcePressureMetrics:
                 tasks,
                 self.start,
                 self.end,
-                work_available=self._seed_segments is not None,
+                work_available=True,
                 source="current_transaction_snapshot",
-                retain_statistics_values=False,
                 task_intervals=intervals,
                 actual_occupancy_refs=actual_refs,
             )
@@ -225,11 +207,11 @@ class ResourcePressureMetrics:
 
 
 def _constraint_projection(
-    calendar, ids, resources, identities, rows, start, end, schema_version, plan_ref, plan_tasks,
-    *, seed_segments,
+    calendar, ids, resources, identities, checked_rows, start, end, schema_version, plan_ref, plan_tasks,
+    *, occupancy: VersionOccupancy,
 ):
-    """Task constraints, each resource's window state and the global calendar's window state; with the calendar
-    unread the resource states are empty and the global state is None."""
+    """Task constraints of ``checked_rows``, each resource's window state and the global calendar's window state;
+    with the calendar unread the resource states are empty and the global state is None."""
     factory = calendar_from_sources(calendar["sources"], schema_version=schema_version, identities=identities,
                                     plan_ref=plan_ref, start=start, end=end)
     metrics = ResourcePressureMetrics(
@@ -237,13 +219,12 @@ def _constraint_projection(
         start,
         end,
         factory,
-        seed_segments=seed_segments,
-        resources=resources,
+        occupancy=occupancy,
         calendar_reason=calendar.get("reason"),
     )
     if factory is None:
         constraints = TaskConstraints(calendar)
-        _check_tasks(rows, start, end, constraints)
+        _check_tasks(checked_rows, start, end, constraints)
         return constraints, [], None, metrics
     specs = {(kind, key): {"kind": kind, "saved_id": key,
                           "ref": public_resource(kind, key, resources, None)["resource_ref"]}
@@ -264,7 +245,7 @@ def _constraint_projection(
         downtime_lookup=factory.downtime_index,
         point_calendar=factory.engine,
     )
-    _check_tasks(rows, start, end, constraints)
+    _check_tasks(checked_rows, start, end, constraints)
     remaining = [(key, spec) for key, spec in specs.items() if key not in states]
     for (key, spec), (_, projected) in zip(remaining, factory.iter_resources(
             [spec for _, spec in remaining], start, end)):
@@ -274,40 +255,38 @@ def _constraint_projection(
     return constraints, list(states.values()), factory.global_summary(start, end)["state"], metrics
 
 
-def capture_resource_pressure(conn, *, selected, scope, resources,
-                              machines, downtimes, schema_version, plan_tasks, seed_read: SeedSegmentsRead):
+def capture_resource_pressure(conn, *, selected, scope, resources, machines, downtimes, schema_version, plan_tasks,
+                              occupancy: VersionOccupancy, exited_task_refs: AbstractSet[str]):
     """``machines``/``downtimes``/``schema_version`` are the rows this dashboard snapshot already read and
-    ``seed_read`` the execution-seed segments its tasks were projected under."""
+    ``occupancy`` this version's frozen history segments.
+
+    Occupancy and pressure cover every row of the window, the plan's archive; the current personnel and machine
+    feasibility issues only check the plan's in-use tasks, not those that ``exited_task_refs`` names."""
     rows, time_scope = selected.rows, selected.time_scope
+    checked_rows = [row for row in rows if row["task_ref"] not in exited_task_refs] if exited_task_refs else rows
     start, end = selected.window.start, selected.window.end
     first, last, dates = selected.calendar_days
     calendar = {"state": "unavailable", "sources": None, "resources": None}
-    seed_segments = seed_read.segments
-    effective_resources = resources
-    ids = {"machine": [], "operator": []}
-    if seed_segments is None:
-        calendar["reason"] = seed_read.reason
-    else:
-        effective_resources = merge_seed_resources(resources, seed_segments)
-        ids = occupancy_resource_ids(rows, start, end, seed_segments)
-        try:
-            if dates > MAX_CALENDAR_DATES:
-                raise ProjectionLimit("calendar_range_limit")
-            calendar["sources"] = _capture(conn, ids, rows, first, last, start, end, machines, downtimes).rows
-        except ProjectionLimit as exc:
-            calendar["reason"] = str(exc)
+    effective_resources = merge_occupancy_resources(resources, occupancy)
+    ids = occupancy_resource_ids(rows, start, end, occupancy)
+    try:
+        if dates > MAX_CALENDAR_DATES:
+            raise ProjectionLimit("calendar_range_limit")
+        calendar["sources"] = _capture(conn, ids, checked_rows, first, last, start, end, machines, downtimes).rows
+    except ProjectionLimit as exc:
+        calendar["reason"] = str(exc)
     effective_identities = (
         {
             kind: [(key, value.ref) for key, value in sorted(effective_resources[kind].items())]
             for kind in ("machine", "operator")
         }
-        if seed_segments is not None and "reason" not in calendar
+        if "reason" not in calendar
         else {"machine": [], "operator": []}
     )
     constraints, states, global_state, metrics = _constraint_projection(
-        calendar, ids, effective_resources, effective_identities, rows, start, end,
+        calendar, ids, effective_resources, effective_identities, checked_rows, start, end,
         schema_version, scope.plan_ref, plan_tasks,
-        seed_segments=seed_segments,
+        occupancy=occupancy,
     )
     if global_state is not None:
         calendar["state"] = _state([global_state] + states)

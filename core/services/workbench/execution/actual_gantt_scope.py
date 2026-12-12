@@ -1,8 +1,9 @@
 """Exact actual-Gantt cohort and independent local-view export filters."""
 
 from dataclasses import dataclass, field
-from typing import NoReturn, Optional, Tuple
+from typing import Dict, NoReturn, Optional, Tuple
 
+from core.models.resource_identity import resource_search_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES, too_many_batches
 from core.models.workbench_plan_scope import plan_reference, request_window
@@ -11,8 +12,9 @@ from core.shared.local_datetime import LocalWindow, plan_finish_bounds_us
 
 COHORT_KEYS = ("plan_ref", "source", "range_start", "range_end", "plan_finish_date_from",
                "plan_finish_date_to", "resource_type", "resource_ref", "batch_ids", "task_ref")
-VIEW_KEYS = ("local_query", "late_filter", "selected_task_ref")
+VIEW_KEYS = ("local_query", "late_filter", "feedback_filter", "selected_task_ref")
 LATE_FILTERS = ("all", "finishLate", "unclosed")
+FEEDBACK_FILTERS = ("all", "reported", "unreported")
 _LATE_KEYS = {"finishLate": "finish_late", "unclosed": "unclosed"}
 
 
@@ -96,13 +98,28 @@ class ActualGanttScope:
         return cls(**args)
 
 
+def resource_search_names(resources) -> Dict[str, str]:
+    """基于 data['resources'] 构造 ref -> 资源搜索文本映射，与前端 ActualGanttModel 保持同一搜索口径。"""
+    return {row["ref"]: resource_search_text(row["business_code"], row["label"]) for row in resources}
+
+
+def _search_name(names, ref):
+    """资源搜索词：没有引用为空；有引用就按本次资源目录取（计划与报工引用到的资源都已进目录）。"""
+    return "" if ref is None else names[ref]
+
+
 def search_text(item, names):
+    """与前端 ActualGanttModel 同一组搜索词。计划执行主体按这一版冻结的工序来源取（ArrangementExecutor.searchWords）：
+    外协只取冻结的供应商名（没记供应商不出词），自制取计划设备、人员；报工取报工单号与实际设备、人员。"""
     task, execution = item["task"], item["execution"]
-    terms = [task["batch_id"], str(task["sequence"]), task["process_label"], task["piece_id"] or "",
-             names.get(task["machine_ref"], ""), names.get(task["operator_ref"], "")]
+    if task["source"] == "external":
+        executor = [task["supplier_label"] or ""]
+    else:
+        executor = [_search_name(names, task["machine_ref"]), _search_name(names, task["operator_ref"])]
+    terms = [task["batch_id"], str(task["sequence"]), task["process_label"], task["piece_id"] or "", *executor]
     for report in execution["reports"]:
-        terms.extend([report["report_no"], names.get(report["actual_machine_ref"], ""),
-                      names.get(report["actual_operator_ref"], "")])
+        terms.extend([report["report_no"], _search_name(names, report["actual_machine_ref"]),
+                      _search_name(names, report["actual_operator_ref"])])
     return " ".join(terms).lower()
 
 
@@ -112,24 +129,42 @@ class AdmittedActualGanttView:
     query: str
     late: str
     selected_task_ref: Optional[str]
+    feedback: str = "all"
 
 
 def admit_actual_gantt_view(values) -> AdmittedActualGanttView:
     query = values.get("local_query", "")
     late = values.get("late_filter", "all")
+    feedback = values.get("feedback_filter", "all")
     selected = values.get("selected_task_ref")
-    if type(query) is not str or len(query) > 200 or late not in LATE_FILTERS:
-        invalid("本地搜索或晚期筛选无效。")
+    if type(query) is not str or len(query) > 200 or late not in LATE_FILTERS or feedback not in FEEDBACK_FILTERS:
+        invalid("本地搜索、报工状态或晚期筛选无效。")
     if selected is not None:
         plan_reference(selected)
-    return AdmittedActualGanttView(query=query.strip(), late=late, selected_task_ref=selected)
+    return AdmittedActualGanttView(query=query.strip(), late=late, selected_task_ref=selected, feedback=feedback)
 
 
-def view_items(data, view: AdmittedActualGanttView, *, names):
+def view_items(data, view: AdmittedActualGanttView):
     selected = view.selected_task_ref
-    if selected is not None and not any(item["task"]["task_ref"] == selected for item in data["items"]):
-        invalid("所选工序不在当前范围，请刷新后重选。")
-    query, late = view.query.lower(), view.late
-    return [item for item in data["items"] if (not query or query in search_text(item, names))
-            and (late == "all" or item["deviation"][_LATE_KEYS[late]])
-            and (selected is None or item["task"]["task_ref"] == selected)]
+    if selected is not None:
+        matched = next((item for item in data["items"] if item["task"]["task_ref"] == selected), None)
+        if matched is None:
+            invalid("所选工序不在当前范围，请刷新后重选。")
+        candidates = [matched]
+    else:
+        candidates = data["items"]
+    query, late, feedback = view.query.lower(), view.late, view.feedback
+    search_names = resource_search_names(data["resources"]) if query else None
+    return [
+        item for item in candidates
+        if (late == "all" or item["deviation"][_LATE_KEYS[late]])
+        and (
+            feedback == "all"
+            or (
+                item["execution"]["execution_state"] != "unreported"
+                if feedback == "reported"
+                else item["execution"]["execution_state"] == "unreported"
+            )
+        )
+        and (not query or query in search_text(item, search_names))
+    ]

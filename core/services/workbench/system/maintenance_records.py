@@ -20,11 +20,14 @@ _JOBS = {"auto_backup_cleanup": ("cleanup", "备份清理"),
          "auto_log_cleanup": ("logs_cleanup", "操作日志清理")}
 
 
-def _event(kind, source, identity, time, status, summary, detail):
+def _event(kind, source, identity, time, status, summary, detail, *, note: str = ""):
     body = public_system_text(json.dumps(detail, ensure_ascii=False, sort_keys=True, allow_nan=False), 32768)
-    return {"key": canonical_json([source, str(identity)]),
-            "record_kind": kind + "_event", "type": kind, "time": time, "status": status,
-            "summary": summary, "body": body, "event_ref": str(identity), "event_source": source}
+    row = {"key": canonical_json([source, str(identity)]),
+           "record_kind": kind + "_event", "type": kind, "time": time, "status": status,
+           "summary": summary, "body": body, "event_ref": str(identity), "event_source": source}
+    if note:
+        row["note"] = note
+    return row
 
 
 _JOURNAL_ACTIONS = {
@@ -32,6 +35,18 @@ _JOURNAL_ACTIONS = {
     "create": ("backup_create", "新增备份 · "),
     "delete": ("backup_delete", "删除备份 · "),
 }
+
+
+def _backup_notes_by_filename(records):
+    """Map backup filename -> note from external maintenance journal create records."""
+    notes = {}
+    for record in sorted(records, key=lambda item: (item["updated_at"], item["job_ref"])):
+        if record["action"] != "create":
+            continue
+        target = record["target"]
+        if target is not None and record["note"]:
+            notes[target["filename"]] = record["note"]
+    return notes
 
 
 def _journal_records(journal, records):
@@ -43,7 +58,7 @@ def _journal_records(journal, records):
         event = journal.public(record)
         filename = event["filename"] or "文件名未读取"
         rows.append(_event(kind, "external_maintenance_journal", event["job_ref"],
-                           event["updated_at"], event["state"], prefix + filename, event))
+                           event["updated_at"], event["state"], prefix + filename, event, note=event["note"]))
     return rows
 
 
@@ -114,16 +129,26 @@ def _latest_cleanup(conn, audited_actions):
     return rows, issues
 
 
-def maintenance_records(conn, backup_dir, journal, *, journal_records):
+def maintenance_records(conn, backup_dir, journal, *, journal_records, record_kind: str = ""):
     """Caller owns the database read snapshot. Journal validation failures propagate."""
-    files, issues = backup_records(backup_dir)
-    rows = [{**row, "record_kind": "backup_file"} for row in files]
-    rows.extend(_journal_records(journal, journal_records))
-    audits, present, truncated = _cleanup_audits(conn)
-    latest, latest_issues = _latest_cleanup(conn, present)
-    rows.extend(audits)
-    rows.extend(latest)
-    sources = issues + latest_issues
+    rows = []
+    sources = []
+    if record_kind != "maintenance_event":
+        files, file_issues = backup_records(backup_dir)
+        notes_by_filename = _backup_notes_by_filename(journal_records)
+        rows.extend(
+            {**row, "record_kind": "backup_file", "note": notes_by_filename.get(row["filename"], "")}
+            for row in files
+        )
+        sources.extend(file_issues)
+    truncated = False
+    if record_kind != "backup_file":
+        rows.extend(_journal_records(journal, journal_records))
+        audits, present, truncated = _cleanup_audits(conn)
+        latest, latest_issues = _latest_cleanup(conn, present)
+        rows.extend(audits)
+        rows.extend(latest)
+        sources.extend(latest_issues)
     sources.append({"code": "maintenance_sources", "message":
                     f"这里分三部分列出：备份文件的基本信息、已核对的维护操作记录、最近 {_AUDIT_LIMIT} 条清理记录；记录里的文件现在不一定还在。"})
     if truncated:

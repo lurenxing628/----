@@ -243,11 +243,14 @@ def capture_change_facts(
         for kind, values in wanted.items()
     }
     data.update(_change_relations(repo, roots, machine_authorizations))
-    authorized_machines = {row["machine_id"] for row in data["authorizations"] if row["operator_id"] in roots["operator"]}
-    additional_machines = authorized_machines - wanted["machine"]
-    if additional_machines:
-        data["machine"].extend(repo.raw_rows("machine", additional_machines))
-        wanted["machine"].update(additional_machines)
+    # 授权两端互为关联资料：人员的已授权设备、设备（读了它的授权时）的已授权人员都一并读进来。
+    authorized = {"machine": {row["machine_id"] for row in data["authorizations"] if row["operator_id"] in roots["operator"]},
+                  "operator": {row["operator_id"] for row in data["authorizations"] if row["machine_id"] in roots["machine"]}}
+    for kind, values in authorized.items():
+        additional = values - wanted[kind]
+        if additional:
+            data[kind].extend(repo.raw_rows(kind, additional))
+            wanted[kind].update(additional)
     related = _related_change_codes(data, roots)
     for kind, values in related.items():
         missing = values - wanted[kind]

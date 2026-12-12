@@ -7,6 +7,7 @@
 """
 
 from datetime import date
+from operator import attrgetter
 from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 from core.errors import ValidationError
@@ -21,6 +22,7 @@ from core.models.workbench_calendar_file import (
     CODE_FIELDS,
     DATE_FIELDS,
     ENUMS,
+    NULL_ONLY_FOR_REMARK,
     NULLABLE,
     NUMERIC,
     READONLY,
@@ -40,6 +42,7 @@ from core.models.workbench_resource_input import (
 )
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
+from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
 from core.services.scheduler.calendar.admin import CalendarAdmin, CalendarNormalizationContext
 from core.services.scheduler.calendar.engine import CalendarEngine
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
@@ -58,6 +61,7 @@ from .files import (
     materialize_prepared_row,
     prepare_static_calendar_rows,
     row_blocked,
+    schedulable_hours,
     zero_hour_workday_note,
 )
 
@@ -94,10 +98,13 @@ class WorkbenchOperatorCalendarFileService:
         prepared_rows = prepare_static_calendar_rows(
             self.kind, source, self._value, duplicate_subject="同一个人的同一个日期"
         )
-        return PreparedImportSource.build(request, prepared_rows, notices)
+        return PreparedImportSource.build(request, prepared_rows, notices, row_number=attrgetter("row"))
 
     def preview_import(self, content, *, file_format, mode):
-        prepared = self._prepare_source(content, file_format=file_format, mode=mode)
+        return self.preview_source(self._prepare_source(content, file_format=file_format, mode=mode))
+
+    def preview_source(self, prepared: PreparedImportSource):
+        """按保留源重跑导入预检：文件不再读一遍，库里的现状在这次读事务里重新核对（剔错重检走这里）。"""
         with self.tx.transaction():
             return self._preview_import(prepared)[0]
 
@@ -124,8 +131,7 @@ class WorkbenchOperatorCalendarFileService:
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
             if key not in NULLABLE[self.kind]:
-                raise ValidationError("这一项不能清除，留空表示保持原样。要取消这一天的安排请到人员详情里按日期范围清除。",
-                                      field=key)
+                raise ValidationError(NULL_ONLY_FOR_REMARK + "。要取消这一天的安排请到人员详情里按日期范围清除。", field=key)
             return None
         if key in CODE_FIELDS[self.kind]:
             return self._code(raw, key)
@@ -170,7 +176,7 @@ class WorkbenchOperatorCalendarFileService:
                 message = (
                     "工号不能有首尾空格，请修正后重新导入。"
                     if has_surrounding_py_space(code)
-                    else "系统里找不到这个工号，这一行没有导入。请先在人员资料里维护好再导入。"
+                    else "系统里找不到这个工号，这一行没有导入。请先在「" + MAINTENANCE_ENTRY_PATHS["operator"] + "」维护好再导入。"
                 )
                 reject_action_row(row, message, field="operator_code")
                 continue
@@ -264,7 +270,6 @@ class WorkbenchOperatorCalendarFileService:
             row["changes"] = {key: {"before": row["before"][key], "after": row["after"][key]}
                               for key in writable if row["before"][key] != row["after"][key]}
             row["result"] = "update" if row["changes"] else "unchanged"
-        row["reference_count"] = 1 if before["row"] is not None else 0
         self._add_notes(row, after)
 
     def _add_notes(self, row, after) -> None:
@@ -275,8 +280,7 @@ class WorkbenchOperatorCalendarFileService:
         row["notes"].append("这一天这个人整天按这里的安排排产，不再套用他的班次轮换，也不看全局工作日历。")
         # 工作时段数填 0 又把类型填成工作日，会存成 0 工时的工作日；与全局日历文件同样在预检里说清楚。
         periods = self._engine.period_entry_for_json(after["periods_json"]).periods
-        zero_hours = zero_hour_workday_note(after, periods, "这个人",
-                                            "要上班请填班次起止或工作时段；要休息请把类型填成「假期」。")
+        zero_hours = zero_hour_workday_note(after, periods, "这个人")
         if zero_hours is not None:
             row["notes"].append(zero_hours)
         row["requires_confirmation"] = True
@@ -290,7 +294,7 @@ class WorkbenchOperatorCalendarFileService:
                 "day_type": DAY_TYPE_TEXT[row["day_type"]],
                 "efficiency": percent_text(row["efficiency"]),
                 "allow_normal": YES_NO_TEXT[row["allow_normal"]], "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
-                "remark": row["remark"], "operator_label": label, "shift_hours": number_text(facts.hours),
+                "remark": row["remark"], "operator_label": label, "shift_hours": number_text(schedulable_hours(row, facts)),
                 **export_period_columns(facts.periods)}
 
     def confirm_import(self, preview):

@@ -34,6 +34,7 @@ from core.models.workbench_process_file import (
     file_error,
 )
 from core.models.workbench_table_descriptor import extra_sheet_notice
+from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import FileReadMessages, has_extra_columns, source_rows
 
 from .file_values import decode_value
@@ -41,33 +42,24 @@ from .file_writer import write_csv, write_xlsx
 
 __all__ = ["decode_process_file", "encode_process_file"]
 
-_CSV_ERROR = "CSV 必须是 UTF-8 编码，系统不猜编码，也不替你补引号。请另存为 UTF-8 后重新上传。"
+_CSV_ERROR = "这个 CSV 的文字编码认不出来，或者引号不成对，系统不替你补引号。请用 Excel 另存为 CSV 后重新上传。"
 _READ_MESSAGES = FileReadMessages(
     csv_encoding=_CSV_ERROR,
     csv_format=_CSV_ERROR,
     xlsx_empty="这个 XLSX 里没有工作表。请用 Excel 另存为 xlsx 后重新上传。",
     xlsx_read="这个 XLSX 读不出来。请确认文件完整、单元格格式正常后重新上传。",
-    xlsx_cell="不接受公式或 Excel 错误单元格，请填写实际值。",
+    xlsx_error="不接受显示为 Excel 错误值的单元格，请填写实际值。",
 )
 
 
-def _headers(kind, values):
+def _header_fields(kind):
+    """工艺文件认的表头：模板中文列名、英文字段名，路线表另认“工艺路线字符串”；同义的两列一起出现算重复列。"""
     columns = file_columns(kind)
     names = {LABELS[field]: field for field in columns}
     if kind == "route":
         names["工艺路线字符串"] = "route_raw"
     names.update({field: field for field in columns})
-    fields = []
-    for value in values:
-        if type(value) is not str or value not in names:
-            raise file_error("表头有认不出的列或空列，只能用模板里的列。请下载模板对照后重新导入。", field="headers")
-        fields.append(names[value])
-    if len(set(fields)) != len(fields):
-        raise file_error("表头有重复的列，中文和英文同义列也算重复。请删掉多余的列后重新导入。", field="headers")
-    for field in REQUIRED[kind]:
-        if field not in fields:
-            raise file_error("表头缺少" + LABELS[field] + "列。请下载模板对照后重新导入。", field="headers")
-    return fields
+    return names
 
 
 def _issue(row, field, message, code="invalid_input"):
@@ -122,7 +114,8 @@ def decode_process_file(kind, content, fmt):
         header = next(source, None)
         if header is None or header[2]:
             raise file_error("文件没有有效表头。请下载模板对照后重新导入。", field="headers")
-        fields = _headers(kind, header[1])
+        fields = match_headers(header[1], _header_fields(kind), {field: LABELS[field] for field in REQUIRED[kind]},
+                               error=file_error)
         rows = []
         for number, values, errors in source:
             if not errors and all(value is None or value == "" for value in values):

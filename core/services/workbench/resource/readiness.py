@@ -14,7 +14,7 @@ _PROCESS_COUNTS = _STAGES + (
     "source_confirmed",
     "hours_confirmed",
 )
-_PROCESS_BASIS = "零件工艺确认进度。"
+_PROCESS_BASIS = "零件工艺资料齐备进度。"
 
 
 def process_readiness(conn, total, logger=None):
@@ -35,7 +35,7 @@ def process_readiness(conn, total, logger=None):
             "status": "unavailable",
             "counts": counts,
             "basis": _PROCESS_BASIS,
-            "issues": [{"code": "process_workflow_unavailable", "message": "工艺确认记录读取失败，请联系维护人员核对。"}],
+            "issues": [{"code": "process_workflow_unavailable", "message": "工艺状态读取失败，请联系维护人员核对。"}],
         }
     return {
         "status": "zero" if total == 0 else "ready" if hours_confirmed == total else "pending",

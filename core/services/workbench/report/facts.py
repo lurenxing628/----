@@ -7,7 +7,7 @@ from typing import Optional
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS, MAX_WINDOW_REPORTS
-from core.services.execution.ledger_reader import ReportEventLimit
+from core.services.execution.ledger_reader import ReportEventLimit, unvoided_report_count
 from core.services.report.date_range_limits import ensure_report_date_range_within_limit
 from core.services.report.report_engine import ReportEngine
 from core.services.workbench.execution.ledger import ExecutionLedgerService, LedgerWindow
@@ -19,7 +19,7 @@ from core.shared.local_datetime import plan_finish_bounds_us
 from data.repositories.workbench_report_facts_repo import WorkbenchReportFactsRepository
 
 from .exports import ensure_export_size
-from .review_records import choice_directory
+from .review_records import build_resource_directory, choice_directory
 
 
 def require_current_official(plan):
@@ -100,12 +100,22 @@ class WorkbenchReportFacts:
             batch = plan_context.entity_by_ref(scope.batch_ref) if scope.batch_ref else None
             if scope.batch_ref and (batch is None or batch.kind != "batch" or not batch.active):
                 raise WorkbenchCommandRejected("entity_not_found", "筛选记录已失效或类型不符，请重新选择。", 404)
-            # 带日期或批次筛选时，选项目录按整个分析范围列出，要读出整个范围实际用到的全部设备人员。
-            plan_wide_choices = include_choices and (scope.finish_days is not None or scope.batch_ref is not None)
+            # 带日期、批次或实际资源钻取筛选时，选项目录按整个分析范围列出，要读出整个范围实际用到的全部设备人员。
+            plan_wide_choices = include_choices and (
+                scope.finish_days is not None
+                or scope.batch_ref is not None
+                or scope.actual_machine_ref is not None
+                or scope.actual_operator_ref is not None
+            )
             if scope.resource_ref and scope.resource_ref != "unassigned":
                 identity = plan_context.entity_by_ref(scope.resource_ref)
                 if identity is None or identity.kind != scope.resource_type or not identity.active:
                     raise WorkbenchCommandRejected("entity_not_found", "筛选记录已失效或类型不符，请重新选择。", 404)
+            for kind, ref in (("machine", scope.actual_machine_ref), ("operator", scope.actual_operator_ref)):
+                if ref and ref != "unassigned":
+                    actual_identity = plan_context.entity_by_ref(ref)
+                    if actual_identity is None or actual_identity.kind != kind:
+                        raise WorkbenchCommandRejected("entity_not_found", "筛选记录已失效或类型不符，请重新选择。", 404)
             # 读整个分析范围的几次读取（整窗明细、整范围的选项目录）共用这里算一次的已结案退出 V 的批次；
             # 单批次不取整范围选项目录（如按批次导出 CSV）时把批次条件直接下推，单道工序详情不碰整个范围则不算它。
             batch_id = batch.entity_key if batch else None
@@ -115,53 +125,31 @@ class WorkbenchReportFacts:
                 else None
             )
             finish_bounds_us = None if scope.finish_days is None else plan_finish_bounds_us(*scope.finish_days)
-            export_decision = None
             if operation_ref is None:
-                if (
-                    check_records_export_limit
-                    and not scope.query.strip()
-                    and scope.focus == "all"
-                    and not scope.resource_ref
-                ):
-                    plan_refs = self.repo.scope_plan_refs(
-                        version, closed_out, finish_bounds_us=finish_bounds_us,
-                        batch_id=batch_id, limit=MAX_WINDOW_OPERATIONS + 1,
-                    )
-                    if len(plan_refs) > MAX_WINDOW_OPERATIONS:
-                        raise WorkbenchCommandRejected("query_too_large", "这个范围的正式计划工序太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。", 413)
-                    operation_refs = [op_ref for op_ref, _ in plan_refs]
-                    event_cnt, active_cnt = self.repo.report_counts(operation_refs)
-                    if event_cnt > MAX_WINDOW_REPORTS:
-                        raise WorkbenchCommandRejected(
-                            "query_too_large",
-                            "这个范围里的报工和更正记录太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。",
-                            413,
-                        )
-                    export_decision = ensure_export_size(active_cnt)
-                    rows = self.repo.plan_rows_for_refs(version, plan_refs)
-                else:
-                    rows = self.repo.plan_rows(version, closed_out, finish_bounds_us=finish_bounds_us, batch_id=batch_id,
-                                               limit=MAX_WINDOW_OPERATIONS + 1)
-                    if len(rows) > MAX_WINDOW_OPERATIONS:
-                        raise WorkbenchCommandRejected("query_too_large", "这个范围的正式计划工序太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。", 413)
+                rows = self.repo.plan_rows(
+                    version,
+                    closed_out,
+                    finish_bounds_us=finish_bounds_us,
+                    batch_id=batch_id,
+                    limit=MAX_WINDOW_OPERATIONS + 1,
+                    actual_machine_ref=scope.actual_machine_ref,
+                    actual_operator_ref=scope.actual_operator_ref,
+                )
+                if len(rows) > MAX_WINDOW_OPERATIONS:
+                    raise WorkbenchCommandRejected("query_too_large", "这个范围的正式计划工序太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。", 413)
             else:
                 # 单道工序详情只读这一道（仍受日期、批次筛选），不被整个范围的工序数和报工数拦下。
                 rows = self.repo.operation_plan_rows(version, operation_ref, finish_bounds_us=finish_bounds_us,
                                                      batch_id=batch_id)
-            # 无后置筛选 records 导出快路径已验证 event_cnt <= MAX_WINDOW_REPORTS，仅保留 MAX_FACT_ROWS 分块上限；
-            # 其余分支由台账分块装载时按 event_limit 把关。
-            event_limit = (
-                None
-                if export_decision is not None
-                else ReportEventLimit(
-                    MAX_WINDOW_REPORTS,
-                    "这个范围里的报工和更正记录太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。",
-                    effective_reports=False,
-                )
+            # 台账分块装载时按报工事件预算把关：超出即拒，剩下的分块不再读、什么也不投影。
+            event_limit = ReportEventLimit(
+                MAX_WINDOW_REPORTS,
+                "这个范围里的报工和更正记录太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。",
+                effective_reports=False,
             )
             if not plan_wide_choices:
                 window = ledger_reader.workspace_window(
-                    ledger_scope, scope.plan_ref, [row["operation_ref"] for row in rows],
+                    ledger_scope, [row["operation_ref"] for row in rows], comparison_plan_ref=scope.plan_ref,
                     include_history=include_history,
                     event_limit=event_limit,
                 )
@@ -178,6 +166,18 @@ class WorkbenchReportFacts:
                 resources = choice_resources
                 actual_refs = self.repo.actual_resource_refs(version, closed_out)
                 window = LedgerWindow(facts, include_history, ledger_reader.resources(ledger_scope, actual_refs))
+            # 报工记录导出没有搜索、关注项和资源钻取这些后置筛选时，导出行正好是装载出的每条有效报工：
+            # 在投影前按它的条数判导出上限。有后置筛选时导出行更少，由导出按筛出的行数判。
+            export_decision = None
+            if (
+                check_records_export_limit
+                and not scope.query.strip()
+                and scope.focus == "all"
+                and not scope.resource_ref
+                and not scope.actual_machine_ref
+                and not scope.actual_operator_ref
+            ):
+                export_decision = ensure_export_size(unvoided_report_count(window.facts))
         return {
             "plan": plan,
             "scope": scope,
@@ -190,15 +190,22 @@ class WorkbenchReportFacts:
 
 
 def project_report_facts(read):
-    """读事务外（仍占读额度）：把 ``WorkbenchReportFacts.read`` 装好的报工投影成台账视图，再组装筛选选项；不再查库。"""
+    """读事务外（仍占读额度）：把 ``WorkbenchReportFacts.read`` 装好的报工投影成台账视图，一次建好资源目录（需要筛选选项时附带批次选项）；不再查库。"""
     ledger = read["window"].project()
     choice_resources = read["choice_resources"]
+    if choice_resources is not None:
+        choices = choice_directory(choice_resources, ledger["resources"])
+        directory = choices
+    else:
+        choices = {}
+        directory = build_resource_directory(read["resources"], ledger["resources"])
     return {
         "plan": read["plan"],
         "scope": read["scope"],
         "rows": read["rows"],
         "ledger": ledger,
         "resources": read["resources"],
-        "choices": {} if choice_resources is None else choice_directory(choice_resources, ledger["resources"]),
+        "resource_directory": directory,
+        "choices": choices,
         "export_decision": read["export_decision"],
     }

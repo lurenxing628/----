@@ -2,19 +2,23 @@
 
 Route facts read the op types when they are built, and the outsourcing catalogs (suppliers, their capabilities and
 profiles, the op-type policies) only the first time a plan needs one of their rows (``outsourcing``): an outsourced
-operation a plan inserts or rebinds, or a stored operation or external group whose supplier a plan shows. Routes of
-internal work alone, over templates that name no supplier, never read them; the scope that owns these facts reads them
-at most once. The active suppliers' capability pairs (``capability_pairs``) are collected once, for a supplier
-suggestion or a default segment, and the default-segment catalog (``default_catalog``) is built only for a default
-segment; showing a supplier alone builds neither."""
+operation a plan inserts, rebinds or keeps, whose supplier it suggests, judges or still waits for, or an external group
+whose supplier a plan shows. Routes of internal work alone, over templates that name no supplier, never read them; the
+scope that owns these facts reads them at most once. Which suppliers can take each op type (``availability``) is the
+one fact a supplier suggestion, the choice an operation still waits for and a default segment all read; the
+default-segment catalog (``default_catalog``) is built only for a default segment, and showing a supplier alone builds
+none of them."""
 
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, Callable, Dict, List, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Set, Tuple, Union
 
-from core.models.resource_capabilities import active_capability_pairs
-from core.services.process.template_source import external_group_issues
+from core.services.process.template_source import (
+    SupplierAvailability,
+    TemplateSourceFacts,
+    operation_source_issues,
+)
 
 from . import group_defaults
 from .projection import project_group, supplier_columns
@@ -45,23 +49,23 @@ class RouteOutsourcing:
 
 class ProcessRouteFacts:
     def __init__(self, rows: ProcessRawFacts, op_types: ReferenceCatalog,
-                 read_outsourcing: Callable[[], ReferenceCatalog]):
+                 read_outsourcing: Callable[[], ReferenceCatalog], availability: SupplierAvailability):
         """``rows`` are a scope's template rows and ``op_types`` its op-type catalog; ``read_outsourcing`` returns its
-        outsourcing catalog, called the first time a plan needs it."""
+        outsourcing catalog, called the first time a plan needs it, and ``availability`` tells which of those
+        suppliers can take each op type."""
         self.op_types = op_types.references["OpTypes"]
         self._read_outsourcing = read_outsourcing
+        self.availability = availability
+        self._rows = rows
         self.operations = defaultdict(list)
-        self.group_members = defaultdict(list)
         for row in rows.operations:
             self.operations[row["part_no"]].append(row)
-            if row["ext_group_id"] is not None and row["status"] == "active":
-                self.group_members[row["ext_group_id"]].append(row)
         self.groups = defaultdict(list)
         self.groups_by_id = {}
         for row in rows.groups:
             self.groups[row["part_no"]].append(row)
             self.groups_by_id[row["group_id"]] = row
-        self.type_names = {row["op_type_id"]: row["name"] for row in self.op_types}
+        self.op_type_rows = {row["op_type_id"]: row for row in self.op_types}
         self.op_type_refs, self.op_type_keys = _active_refs(op_types.identities)
         # Each external group's projection with its active members, made once for every plan that shows the group.
         self._group_projections: Dict[str, Row] = {}
@@ -79,20 +83,34 @@ class ProcessRouteFacts:
         return RouteOutsourcing(catalog.references, supplier_index(catalog.references), refs, keys)
 
     @cached_property
-    def capability_pairs(self) -> Set[Tuple[str, str]]:
-        """The active suppliers' (supplier, op type) capability pairs
-        (``resource_capabilities.active_capability_pairs``), built the first time a supplier suggestion or a default
-        segment needs them and shared by both."""
-        references = self.outsourcing.references
-        return active_capability_pairs(references["Suppliers"], references["WorkbenchSupplierOpTypes"])
+    def default_catalog(self):
+        """``group_defaults.default_catalog`` of these catalogs, judging capability by the (supplier, op type) pairs of
+        the suppliers available to take each op type (``availability``), which also suggest a supplier; built by the
+        first plan that has an outsourcing candidate and shared by every later one."""
+        outsourcing = self.outsourcing
+        pairs: Set[Tuple[str, str]] = {(supplier, op_type) for op_type, suppliers in self.availability.candidates.items()
+                                       for supplier in suppliers}
+        return group_defaults.default_catalog(outsourcing.suppliers, pairs,
+                                              outsourcing.references["WorkbenchOpTypePolicies"])
 
     @cached_property
-    def default_catalog(self):
-        """``group_defaults.default_catalog`` of these catalogs, with ``capability_pairs``, built by the first plan
-        that has an outsourcing candidate and shared by every later one."""
-        outsourcing = self.outsourcing
-        return group_defaults.default_catalog(outsourcing.suppliers, self.capability_pairs,
-                                              outsourcing.references["WorkbenchOpTypePolicies"])
+    def source_facts(self) -> TemplateSourceFacts:
+        """The supplier and external-group source rules of these template rows, built the first time a plan judges a
+        stored outsourced operation."""
+        references = self.outsourcing.references
+        active = [row for row in self._rows.operations if row["status"] == "active"]
+        return TemplateSourceFacts(active, self._rows.groups, references["Suppliers"],
+                                   references["WorkbenchSupplierOpTypes"], references["WorkbenchSupplierProfiles"])
+
+    def source_issues(self, op: Mapping[str, Any], group) -> List[str]:
+        """The source diagnosis of stored operation ``op`` with ``group``, the stored group it keeps (``None`` when it
+        keeps none): an outsourced operation by ``source_facts``, which read the outsourcing catalogs, any other by its
+        own row and op type alone (``operation_source_issues``), which read none."""
+        op_type = None if op["op_type_id"] is None else self.op_type_rows[op["op_type_id"]]
+        type_name, category = (None, None) if op_type is None else (op_type["name"], op_type["category"])
+        if op["source"] == "external":
+            return self.source_facts.issues(op, type_name=type_name, category=category, group=group)
+        return operation_source_issues(op, type_name=type_name, category=category)
 
     def supplier(self, supplier_id) -> Union[Tuple[None, None], Tuple[str, Row]]:
         """The active ref and the row of supplier ``supplier_id``, both ``None`` for a row naming no supplier, which
@@ -104,13 +122,12 @@ class ProcessRouteFacts:
         return outsourcing.supplier_refs[supplier_id], outsourcing.suppliers[supplier_id]
 
     def group_projection(self, group_id) -> Row:
-        """``project_group`` of external group ``group_id`` with its active members, projected once and shared by the
-        retained operations that show its cycle and the plans that discard it."""
+        """``project_group`` of external group ``group_id`` with the issues of its active members
+        (``TemplateSourceFacts.group_issues``), projected once and shared by the retained operations that show its
+        cycle and the plans that discard it."""
         if group_id not in self._group_projections:
             group = self.groups_by_id[group_id]
             ref, supplier = self.supplier(group["supplier_id"])
             self._group_projections[group_id] = project_group(
-                {**group, **supplier_columns(supplier, ref)},
-                external_group_issues(group, self.group_members[group_id]),
-            )
+                {**group, **supplier_columns(supplier, ref)}, self.source_facts.group_issues[group_id])
         return self._group_projections[group_id]

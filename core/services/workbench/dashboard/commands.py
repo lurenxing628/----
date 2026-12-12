@@ -57,42 +57,39 @@ class WorkbenchDashboardCommandService:
         def guard(prefetched, ticket):
             now, item = prefetched.current(lambda: self._recompute(item_ref))
             ticket.confirm(item["_guard"])
-            after = next_handling(action, item["_handling"], normalized, now)
+            outcome = next_handling(action, item["_handling"], normalized, now)
             actor = self.actor_provider()
             if type(actor) is not str or not actor.strip():
                 raise RuntimeError("Server local operator is required")
-            return item, after, now, actor
+            return item, outcome, now, actor
 
         return self.commands.execute_prefetched(
             **intent,
             admit_ticket=lambda: admit_context(item_ref, action),
             prefetch=prefetch,
             guard=guard,
-            mutate=self._mutate(action, item_ref, normalized, request_key),
+            mutate=self._mutate(action, item_ref, request_key),
         )
 
-    def _mutate(self, action, item_ref, normalized, request_key):
+    def _mutate(self, action, item_ref, request_key):
         def mutate(prepared):
-            item, after, now, actor = prepared
-            before = item["_handling"]
-            changed = before != after
+            item, outcome, now, actor = prepared
             history_ref = None
-            if changed:
+            if outcome.changed:
                 history_ref = self.reader.repo.append(
                     item=item,
-                    before=before,
-                    after=after,
+                    before=item["_handling"],
+                    after=outcome.handling,
                     actor=actor,
                     action=action,
-                    reason=normalized.get("reason"),
                     request_key=request_key,
                     now=now,
                 )
             result = {
                 "item_ref": item_ref,
-                "handling": after,
+                "handling": outcome.handling,
                 "history_ref": history_ref,
             }
-            return WorkbenchCommandOutcome("committed" if changed else "unchanged", result)
+            return WorkbenchCommandOutcome("committed" if outcome.changed else "unchanged", result)
 
         return mutate

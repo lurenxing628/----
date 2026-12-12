@@ -32,7 +32,16 @@ def project_execution_snapshot(raw):
 def copied_execution(row, quantity, plan_identity):
     """复制出的新工序：身份有效（这行会真实插入）、还没有报工、也没排进计划，目标数量按新批次。"""
     operation = {**row, "operation_ref": None, "identity_active": 1, "batch_quantity": quantity}
-    return project_execution(operation, [], current_task_ref=None, comparison_task_ref=None, plan_identity=plan_identity)
+    return project_execution(
+        operation,
+        [],
+        current_task_ref=None,
+        comparison_task_ref=None,
+        plan_identity=plan_identity,
+        open_pause=None,
+        finish_estimate=None,
+        has_effective_pause=False,
+    )
 
 
 def operation_progress(execution):

@@ -5,20 +5,27 @@ import re
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
-from typing import Dict, NoReturn, Optional, cast
+from itertools import islice
+from typing import Dict, NoReturn, cast
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_field_report_file import (
     BYTE_LIMIT,
+    EXPORT_FIELDS,
+    EXPORT_HEADERS,
     FIELDS,
     HEADERS,
+    READONLY_HEADERS,
+    ROW_LIMIT,
     table_descriptor,
 )
 from core.models.workbench_table_descriptor import INSTRUCTION_SHEET
 from core.services.common.excel_cell_values import (
+    ExcelCellDecodeError,
     cell_number_format,
+    code_cell_text,
     excel_serial_second_tolerance,
-    is_formula_or_error,
+    is_error_value,
     is_invalid_excel_date_serial,
     open_readonly_xlsx_workbook,
     serial_datetime_kind,
@@ -31,7 +38,8 @@ from core.services.common.excel_templates import (
     mark_xlsx_text_cell,
     preserve_xlsx_archive_carriage_returns,
 )
-from core.services.workbench.facts.export_cells import local_time_text
+from core.services.workbench.facts.file_headers import match_headers
+from core.services.workbench.facts.file_source import CODE_CELL_MESSAGE, UNCACHED_FORMULA_MESSAGE
 from core.services.workbench.facts.table_cells import number_text
 from core.shared.stored_dates import stored_local_iso_datetime
 from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE, decimal_integral_span, scaled_decimal
@@ -40,6 +48,8 @@ from .field_report_files_xml import check_package
 
 MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 _NUMBER_FIELDS = ('completed_quantity', 'effective_processing_hours')
+# 编号列：数字格按编号原语转成文字（Excel 常把纯数字批号、单号、设备人员编号存成数字），之后只见到文字。
+_CODE_FIELDS = ('report_no', 'batch_id', 'machine_label', 'operator_label')
 
 
 def reject(message: str) -> NoReturn:
@@ -60,7 +70,7 @@ def _require_datetime_display(number_format, numeric_value):
         reject(_TIME_FORMAT_MESSAGE)
 
 
-def _serial_timestamp(raw_cell, number_format, epoch, parsed_times: Optional[Dict[str, datetime]]):
+def _serial_timestamp(raw_cell, number_format, epoch, parsed_times: Dict[str, datetime]):
     """数字格存的是 Excel 序列值，直接按原始十进制换算到秒。
 
     openpyxl 的 from_excel 换算先舍入到毫秒，23:59:59.9996 会进位成次日零点，所以按 XML 原文和工作簿的纪元自己换算。
@@ -86,8 +96,7 @@ def _serial_timestamp(raw_cell, number_format, epoch, parsed_times: Optional[Dic
     except OverflowError:
         reject(_INVALID_SERIAL_MESSAGE)
     iso_text = converted.isoformat(timespec='seconds')
-    if parsed_times is not None:
-        parsed_times[iso_text] = converted
+    parsed_times[iso_text] = converted
     return iso_text
 
 
@@ -105,7 +114,7 @@ class _CorruptXlsxError(Exception):
     """openpyxl 读取物理单元格或样式表失败，必须作为整文件 422 拒绝而非单行格级错误。"""
 
 
-def _timestamp(value, cell, raw_cell, epoch, read_errors, parsed_times: Optional[Dict[str, datetime]]):
+def _timestamp(value, cell, raw_cell, epoch, read_errors, parsed_times: Dict[str, datetime]):
     # 和页面报工（factory_time）一样认到秒：页面新增报工默认填带秒的当前时间，导出和分次报工模板
     # 都会原样带出秒，回导不能因此整份被拒。比秒更细的写法页面也不收，这里同样拒绝。
     if isinstance(raw_cell, Decimal):
@@ -126,15 +135,13 @@ def _timestamp(value, cell, raw_cell, epoch, read_errors, parsed_times: Optional
             # 显式设了样式的原生格，Excel 按样式显示：设成 yyyy-mm-dd 的格子看不到时分，和数字格一样拒绝。
             _require_datetime_display(number_format, serial)
         iso_text = parsed.isoformat(timespec='seconds')
-        if parsed_times is not None:
-            parsed_times[iso_text] = parsed
+        parsed_times[iso_text] = parsed
         return iso_text
     if type(value) is not str:
         reject(_TIME_FORMAT_MESSAGE)
     parsed = _local_timestamp(value.strip(), r'\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?', allow_space=True)
     iso_text = parsed.isoformat(timespec='seconds')
-    if parsed_times is not None:
-        parsed_times[iso_text] = parsed
+    parsed_times[iso_text] = parsed
     return iso_text
 
 
@@ -145,7 +152,7 @@ def _corrupt_xlsx(exc: BaseException) -> NoReturn:
 def _read_cell_raw(cell, read_errors):
     """只把 openpyxl 格子的公式/错误标记与原始值读取包在 read_errors 内，不触碰样式表。"""
     try:
-        return is_formula_or_error(cell), cell.value
+        return is_error_value(cell), cell.value
     except read_errors as exc:
         raise _CorruptXlsxError() from exc
 
@@ -158,18 +165,24 @@ def _read_cell_number_format(cell, read_errors):
         raise _CorruptXlsxError() from exc
 
 
-def _value(cell, field, raw_cell, epoch, read_errors, parsed_times: Optional[Dict[str, datetime]]):
-    formula_or_error, raw_value = _read_cell_raw(cell, read_errors)
-    if formula_or_error or type(raw_value) is bool:
-        reject('这一格不能填公式，也不能是 Excel 的错误值或「是/否」，请直接填实际值。')
+def _value(cell, field, raw_cell, epoch, read_errors, parsed_times: Dict[str, datetime]):
+    """公式格读 Excel 保存的计算结果，和直接填的值走同一套核对；没保存结果的公式格已在读格前按坐标报错。"""
+    is_error, raw_value = _read_cell_raw(cell, read_errors)
+    if is_error or type(raw_value) is bool:
+        reject('这一格不能是 Excel 的错误值或「是/否」，请直接填实际值。')
     if raw_value is None or (type(raw_value) is str and not raw_value.strip()):
         return None if field in FIELDS[3:7] else ''
     if field in _NUMBER_FIELDS:
         return _numeric(raw_value, cell, field, raw_cell, read_errors)
     if field in ('actual_start', 'actual_end'):
         return _timestamp(raw_value, cell, raw_cell, epoch, read_errors, parsed_times)
-    if type(raw_value) is not str:
-        reject('编号、批次、工序、设备人员和备注都要填文字。')
+    if field in _CODE_FIELDS:
+        try:
+            raw_value = code_cell_text(raw_value)
+        except ExcelCellDecodeError:
+            reject(CODE_CELL_MESSAGE)
+    elif type(raw_value) is not str:
+        reject('这一格要填文字，不能填数字或日期。')
     if len(raw_value) > XLSX_MAX_CELL_CHARS:
         reject('这一格的文字超过了 Excel 单元格能放的长度。')
     if ILLEGAL_XML_CHARS_RE.search(raw_value) is not None:
@@ -224,31 +237,71 @@ def _numeric(raw_value, cell, field, raw_cell, read_errors):
     return number
 
 
-def _column_order(header_values):
-    headers = [value.strip() if type(value) is str else value for value in header_values]
-    if len(headers) == len(HEADERS) and set(headers) == set(HEADERS):
-        return [headers.index(label) for label in HEADERS]
-    reject(f'第一张工作表的表头必须正好是导出文件里带任务编号、工序范围、单件编号的 {len(HEADERS)} 列。')
+def _header_error(message, _row, _field):
+    return WorkbenchCommandRejected('invalid_input', message, 422)
 
 
-def _decode_row(cells, number, order, raw_cells, epoch, read_errors, parsed_times: Optional[Dict[str, datetime]]):
+def _column_fields(header_values):
+    """第一行每一列的字段（``match_headers``）：原 14 列都要有，末尾 2 个只读参考列可带可省（认成 None），列的先后不限。"""
+    names = {**dict(zip(HEADERS, FIELDS)), **{header: None for header in READONLY_HEADERS}}
+    return match_headers(header_values, names, dict(zip(FIELDS, HEADERS)), error=_header_error)
+
+
+def _read_header_values(cells, uncached_cols, read_errors):
+    """先消费表头行的格级错误（无缓存公式、Excel 错误值），再交给共同表头匹配器处理空尾与列名识别。"""
+    values = []
+    for index, cell in enumerate(cells):
+        if index in uncached_cols:
+            reject(f'表头第 {index + 1} 列：{UNCACHED_FORMULA_MESSAGE}')
+        is_error, raw_value = _read_cell_raw(cell, read_errors)
+        if is_error:
+            reject(f'表头第 {index + 1} 列是 Excel 错误值，没有导入。请照模板里的列名填写。')
+        values.append(raw_value)
+    return values
+
+
+def _has_extra_column_content(cells, header_count, uncached_cols, read_errors) -> bool:
+    """表头之外的尾列是否填了实际内容或存在格级错误（纯格式空格放行）。"""
+    if any(col >= header_count for col in uncached_cols):
+        return True
+    for cell in islice(cells, header_count, None):
+        is_error, raw_value = _read_cell_raw(cell, read_errors)
+        if is_error:
+            return True
+        if raw_value is not None and not (type(raw_value) is str and not raw_value.strip()):
+            return True
+    return False
+
+
+def _decode_row(cells, number, fields, raw_cells, uncached_cols, epoch, read_errors,
+                parsed_times: Dict[str, datetime]):
+    """一行的各项取值、格错误与是否实际有内容或格错：读不出的格不给取值，问题记在 ``errors``；没写到的列取值为 None。"""
     row = {'row': number, 'values': {}, 'errors': []}
-    for field, index in zip(FIELDS, order):
+    for index, field in enumerate(fields):
+        if field is None:
+            continue
+        if index in uncached_cols:
+            row['errors'].append({'row': number, 'field': field, 'message': UNCACHED_FORMULA_MESSAGE})
+            continue
         if index >= len(cells):
             row['values'][field] = None
             continue
-        raw_cell = raw_cells.get((number, index))
         try:
-            row['values'][field] = _value(cells[index], field, raw_cell, epoch, read_errors, parsed_times)
+            row['values'][field] = _value(cells[index], field, raw_cells.get((number, index)), epoch, read_errors,
+                                          parsed_times)
         except WorkbenchCommandRejected as exc:
             row['errors'].append({'row': number, 'field': field, 'message': str(exc)})
-    return row
+    if _has_extra_column_content(cells, len(fields), uncached_cols, read_errors):
+        row['errors'].append({'row': number, 'field': 'columns',
+                              'message': '这一行有表头之外的多余列，没有导入。请删掉多余的列。'})
+    has_content = bool(row['errors']) or any(value not in (None, '') for value in row['values'].values())
+    return row, has_content
 
 
-def decode_reports(content, *, parsed_times: Optional[Dict[str, datetime]] = None):
+def decode_reports(content, *, parsed_times: Dict[str, datetime]):
     if type(content) is not bytes or not content or len(content) > BYTE_LIMIT:
         reject('请选择不超过 8 MB 的 XLSX 文件。')
-    raw_cells = check_package(content)
+    raw_cells, uncached_by_row, last_payload_row = check_package(content)
     read_errors = xlsx_read_errors()
     try:
         book = open_readonly_xlsx_workbook(content)
@@ -260,12 +313,17 @@ def decode_reports(content, *, parsed_times: Optional[Dict[str, datetime]] = Non
             # Do not trust a forged/undersized dimension to truncate physical rows.
             sheet.reset_dimensions()
             epoch = book.epoch
-            source = sheet.iter_rows()
-            header_values = [cell.value for cell in next(source, ())]
+            source = sheet.iter_rows(max_row=last_payload_row)
+            header_cells = next(source, ())
         except read_errors as exc:
             _corrupt_xlsx(exc)
-        order = _column_order(header_values)
+        try:
+            header_values = _read_header_values(header_cells, uncached_by_row.get(1, ()), read_errors)
+        except _CorruptXlsxError as exc:
+            _corrupt_xlsx(exc.__cause__ or exc)
+        fields = _column_fields(header_values)
         rows = []
+        last_content_len = 0
         number = 2
         while True:
             try:
@@ -275,10 +333,19 @@ def decode_reports(content, *, parsed_times: Optional[Dict[str, datetime]] = Non
             except read_errors as exc:
                 _corrupt_xlsx(exc)
             try:
-                rows.append(_decode_row(cells, number, order, raw_cells, epoch, read_errors, parsed_times))
+                row, has_content = _decode_row(cells, number, fields, raw_cells, uncached_by_row.get(number, ()),
+                                               epoch, read_errors, parsed_times)
             except _CorruptXlsxError as exc:
                 _corrupt_xlsx(exc.__cause__ or exc)
+            if has_content:
+                if number > ROW_LIMIT + 1:
+                    reject(f'最多允许 {ROW_LIMIT} 行，且原始行号不能重复或倒序。')
+                rows.append(row)
+                last_content_len = len(rows)
+            elif number <= ROW_LIMIT + 1:
+                rows.append(row)
             number += 1
+        del rows[last_content_len:]
         return rows
     finally:
         book.close()
@@ -299,7 +366,7 @@ def _export_value(value, field):
 
 
 def _append_report(sheet, row):
-    sheet.append([_export_value(row[field], field) for field in FIELDS])
+    sheet.append([_export_value(row[field], field) for field in EXPORT_FIELDS])
 
 
 def _style(page, is_report):
@@ -330,7 +397,7 @@ def encode_reports(rows, *, summaries, metadata):
     book = Workbook()
     sheet = cast(Worksheet, book.active)
     sheet.title = '报工记录'
-    sheet.append(HEADERS)
+    sheet.append(EXPORT_HEADERS)
     for row in rows:
         _append_report(sheet, row)
     # 模板和导出都带说明表，位置固定在数据表后面；回导时它会被当成多余的表忽略。
@@ -343,44 +410,6 @@ def encode_reports(rows, *, summaries, metadata):
     for page in book:
         if page.title != INSTRUCTION_SHEET:
             _style(page, page is sheet)
-    output = BytesIO()
-    book.save(output)
-    book.close()
-    return preserve_xlsx_archive_carriage_returns(output.getvalue())
-
-
-def encode_issues(rows):
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment
-    from openpyxl.worksheet.worksheet import Worksheet
-
-    book = Workbook()
-    sheet = cast(Worksheet, book.active)
-    sheet.title = '导入问题'
-    sheet.append(['Excel 行号', '问题', '关联批次', '关联工序', '分件', '正式版本', '计划开始', '计划结束',
-                  '工序编号', '安排编号', '正式计划编号', '约束编号'])
-    for row in rows:
-        for issue in row['errors']:
-            sheet.append([_check_export_cell(row['row']), _check_export_cell(issue['message'])])
-            for conflict in issue.get('conflicts', []):
-                plan = conflict['plan']
-                sheet.append([_check_export_cell(item) for item in (
-                    row['row'], conflict['message'], conflict['batch_id'], conflict['operation_label'],
-                    conflict['piece_id'], plan['version'] if plan else None,
-                    local_time_text(plan['start']) if plan else None, local_time_text(plan['end']) if plan else None,
-                    conflict['operation_ref'], plan['task_ref'] if plan else None,
-                    plan['plan_ref'] if plan else None, conflict['code'])])
-    sheet.column_dimensions['A'].width = 15
-    sheet.column_dimensions['B'].width = 85
-    for column, width in (('C', 22), ('D', 22), ('E', 16), ('F', 12), ('G', 23), ('H', 23),
-                          ('I', 52), ('J', 52), ('K', 52), ('L', 34)):
-        sheet.column_dimensions[column].width = width
-    sheet.freeze_panes = 'A2'
-    body_alignment = Alignment(vertical='top', wrap_text=True)
-    for cells in sheet:
-        for cell in cells:
-            mark_xlsx_text_cell(cell, cell.value)
-            cell.alignment = body_alignment
     output = BytesIO()
     book.save(output)
     book.close()

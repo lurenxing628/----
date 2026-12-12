@@ -3,17 +3,19 @@
 import getpass
 import re
 from datetime import datetime
-from typing import AbstractSet, Any, Callable, Dict, Mapping, Optional, Sequence
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import reject
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope
 from core.services.workbench.command_prefetch import write_stamp
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.execution_projection import ExecutionContextFactory
-from data.repositories.workbench_execution_report_repo import WorkbenchExecutionReportRepository
 
 from .ledger import ExecutionLedgerService
+from .production_report_commit import commit_prepared_reports
+from .production_report_dependencies import ReportDependencies
 from .production_report_prepare import (
     PreparedReportBatch,
     normalize_items,
@@ -56,24 +58,68 @@ class WorkbenchProductionReportService:
         supplement_targets: Sequence[Optional[str]],
         generated_report_nos: AbstractSet[str],
         parsed_times: Dict[str, datetime],
+        before_projections: Mapping[str, ExecutionProjection],
+        collect_preview_deltas: bool = False,
     ) -> PreparedReportBatch:
+        """Normalize report-file ``items`` (whose refs are tasks of ``task_operation_refs``), load their operations'
+        facts in ``ledger_scope`` and prepare them there (``prepare_loaded_batch``)."""
         normalized = normalize_items(items, parsed_times=parsed_times)
         operation_refs = [task_operation_refs[item["ref"]] for item in normalized]
-        before_facts = self.ledger.load(ledger_scope, list(dict.fromkeys(operation_refs)))
-        closed_out = self.ledger.closed_out_operation_refs(before_facts)
+        return self.prepare_loaded_batch(
+            ledger_scope,
+            normalized,
+            operation_refs=operation_refs,
+            before=self.ledger.load(ledger_scope, list(dict.fromkeys(operation_refs))),
+            preloaded_by_number=preloaded_by_number,
+            supplement_targets=supplement_targets,
+            generated_report_nos=generated_report_nos,
+            parsed_times=parsed_times,
+            from_file=True,
+            before_projections=before_projections,
+            collect_preview_deltas=collect_preview_deltas,
+        )
+
+    def prepare_loaded_batch(
+        self,
+        ledger_scope: ExecutionLedgerReadScope,
+        items: List[Dict[str, Any]],
+        *,
+        operation_refs: Sequence[str],
+        before: Dict[str, Any],
+        preloaded_by_number: Dict[str, Any],
+        supplement_targets: Sequence[Optional[str]],
+        generated_report_nos: AbstractSet[str],
+        parsed_times: Dict[str, datetime],
+        from_file: bool,
+        dependencies: Optional[ReportDependencies] = None,
+        before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
+        collect_preview_deltas: bool = False,
+    ) -> PreparedReportBatch:
+        """Prepare report ``items`` on facts the caller already loaded, without loading them again.
+
+        ``items`` passed ``normalize_items`` (with ``parsed_times``); ``operation_refs`` and ``supplement_targets``
+        align with them row by row (a row that is not a file supplement has ``None``). ``before`` is
+        ``self.ledger.load`` of those operations in ``ledger_scope``, with history; a caller may snapshot it for its
+        write ticket before preparing. ``preloaded_by_number`` holds report headers already read by number (this
+        preparation adds the batch's new numbers to it), ``generated_report_nos`` the numbers a file import
+        generated for blank cells, and ``from_file`` records whether the request entered through report file import."""
         return prepare_report_batch(
             self.ledger,
             ledger_scope,
-            normalized,
+            items,
             self._actor(),
             operation_refs=operation_refs,
-            before=before_facts,
-            closed_out=closed_out,
+            before=before,
+            closed_out=self.ledger.closed_out_operation_refs(before),
             parsed_times=parsed_times,
             clock=self.clock,
             preloaded_by_number=preloaded_by_number,
             supplement_targets=supplement_targets,
             generated_report_nos=generated_report_nos,
+            from_file=from_file,
+            dependencies=dependencies,
+            before_projections=before_projections,
+            collect_preview_deltas=collect_preview_deltas,
         )
 
     def execute(self, action, ref, payload, *, request_key, admit_context):
@@ -106,7 +152,7 @@ class WorkbenchProductionReportService:
                 # ① 404 与 ② 不可逆永久禁令（结案批次禁止新增、已撤销报工禁止补齐/更正/原单号导入）先于事实核票；
                 # 重号与随正式计划换版变化的安排检查留在核票之后的 _BatchRows.add，保住旧票复提先返 409 stale_write。
                 target = admit_report_target(
-                    item, operation_ref, before_facts, by_number, closed_out, supplement_target=None
+                    item, operation_ref, before_facts, by_number, closed_out, supplement_target=None, from_file=False
                 )
                 ticket.confirm(self.ledger.fact_snapshot(before_facts, operation_ref))
                 return prepare_admitted_report(
@@ -172,29 +218,10 @@ class WorkbenchProductionReportService:
             mutate=self._mutate(request_key),
         )
 
-    def _append(self, prepared: PreparedReportBatch, request_key):
-        prepared.materialize(self.clock())
-        repo = WorkbenchExecutionReportRepository(self.conn)
-        # 没填单号的新报工（首条修订）到提交时才分配单号；同一批里它后续的修订沿用同一个单号。
-        pending_refs = [row["report_ref"] for row in prepared.appended if row["sequence"] == 1 and row["allocate_number"]]
-        allocated = dict(zip(pending_refs, repo.allocate_numbers(len(pending_refs))))
-        for row in prepared.appended:
-            if row["report_ref"] in allocated:
-                row["report_no"] = allocated[row["report_ref"]]
-        repo.append_many(prepared.appended, request_key=request_key)
-        for row in prepared.rows:
-            if row["report_ref"] in allocated:
-                row["report_no"] = allocated[row["report_ref"]]
-
     def _mutate(self, request_key):
         def mutate(prepared: PreparedReportBatch):
             # 全部行都与已存报工相同（如导出原表重传）时不分配单号、不写报工，也不归约执行状态。
-            if prepared.appended:
-                self._append(prepared, request_key)
-            # 每行恰有一条结果：没变的记 unchanged，其余各对应一条要写入的修订。
-            return WorkbenchCommandOutcome("committed" if prepared.appended else "unchanged",
-                {"rows": prepared.rows, "summary": {"total": len(prepared.rows), "changed": len(prepared.appended),
-                 "unchanged": len(prepared.rows) - len(prepared.appended)},
-                 "operation_refs": prepared.operation_refs})
+            result = commit_prepared_reports(self.conn, prepared, request_key=request_key, now=self.clock())
+            return WorkbenchCommandOutcome("committed" if prepared.appended else "unchanged", result)
 
         return mutate

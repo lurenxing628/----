@@ -6,10 +6,12 @@ from io import StringIO
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_file import DISPLAY_NAMES
 from core.models.workbench_terms import (
+    ACTUAL_GANTT_FEEDBACK_FILTER_LABELS,
     ACTUAL_GANTT_LATE_FILTER_LABELS,
     PLAN_EVENT_KIND_LABELS,
     PLAN_QUANTITY_BASIS_LABELS,
 )
+from core.services.report.plan_labels import NOT_APPLICABLE_LABEL, UNSPECIFIED_SUPPLIER_LABEL
 from core.services.workbench.facts.execution_projection import (
     COMPLETION_BASIS_TEXT,
     DATA_QUALITY_TEXT,
@@ -20,7 +22,7 @@ from core.services.workbench.facts.export_cells import boolean_text, csv_cell, d
 from .actual_gantt import MAX_ACTUAL_RESPONSE_BYTES
 from .actual_gantt_scope import AdmittedActualGanttView, view_items
 
-HEADERS = ["计划编号", "任务编号", "工序编号", "批次", "工序", "计划开工", "计划完工", "计划设备", "计划人员",
+HEADERS = ["计划编号", "任务编号", "工序编号", "批次", "工序", "计划开工", "计划完工", "计划设备", "计划人员", "计划外协供应商",
            "目标数量", "整道状态", "完成依据", "已知完成数量", "未知记录数", "整道实际完工", "资料完整性",
            "报工编号", "报工单号", "录入依据计划", "录入依据任务", "本次开工", "本次结束", "本次数量", "有效加工工时（小时）",
            "实际设备", "实际人员", "备注", "登记时间", "剩余数量",
@@ -51,9 +53,11 @@ def _scope_text(scope, names):
 
 def _view_text(view: AdmittedActualGanttView):
     """「本地筛选」一格：写法同页面「导出现场实际甘特」确认框——本地搜索（原文，没有写“无”）、超期、仅选中；
-    只导出选中工序时再写它的任务编号。"""
+    筛了报工状态或只导出选中工序时再写出对应条件。"""
     entries = [[("本地搜索", view.query or "无")], [("超期", ACTUAL_GANTT_LATE_FILTER_LABELS[view.late])],
                [("仅选中", boolean_text(view.selected_task_ref is not None))]]
+    if view.feedback != "all":
+        entries.append([("报工状态", ACTUAL_GANTT_FEEDBACK_FILTER_LABELS[view.feedback])])
     if view.selected_task_ref is not None:
         entries.append([("选中工序", view.selected_task_ref)])
     return detail_text(entries)
@@ -67,9 +71,29 @@ def _gaps_text(execution):
                         + [("记录问题", gap["message"])] for gap in execution["data_gaps"]])
 
 
+def _resource_name(names, ref):
+    """资源格：没有引用写空；有引用就按本次资源目录取名（计划与报工引用到的资源都已进目录）。"""
+    return None if ref is None else names[ref]
+
+
+def _planned_executor(task, names):
+    """「计划设备」「计划人员」「计划外协供应商」三格，按这一版排程行冻结的工序来源归属：外协工序不占本厂设备人员，
+    设备、人员写“不适用”，供应商写这一版冻结的名称（没记供应商写“未指定外协供应商”）；本厂工序的供应商写“不适用”。"""
+    if task["source"] == "external":
+        supplier = task["supplier_label"]
+        return [NOT_APPLICABLE_LABEL, NOT_APPLICABLE_LABEL, UNSPECIFIED_SUPPLIER_LABEL if supplier is None else supplier]
+    return [_resource_name(names, task["machine_ref"]), _resource_name(names, task["operator_ref"]), NOT_APPLICABLE_LABEL]
+
+
+def _actual_executor(task, report, names):
+    """一条报工的「实际设备」「实际人员」：外协工序的报工不记本厂设备人员，写“不适用”。"""
+    if task["source"] == "external":
+        return [NOT_APPLICABLE_LABEL, NOT_APPLICABLE_LABEL]
+    return [_resource_name(names, report["actual_machine_ref"]), _resource_name(names, report["actual_operator_ref"])]
+
+
 def actual_gantt_csv(data, snapshot, view: AdmittedActualGanttView, *, byte_limit=MAX_ACTUAL_RESPONSE_BYTES):
-    names = {row["ref"]: row["label"] or row["business_code"] for row in data["resources"]}
-    selected = view_items(data, view, names=names)
+    selected = view_items(data, view)
     stream = StringIO(newline="")
     writer = csv.writer(stream)
     buf = bytearray(b"\xef\xbb\xbf")
@@ -91,13 +115,14 @@ def actual_gantt_csv(data, snapshot, view: AdmittedActualGanttView, *, byte_limi
     if not selected:
         # 没有匹配的工序只写表头；资源范围里没有工序时，所选资源也不在本次资源目录里，下面的「查询范围」组不出来。
         return bytes(buf), 0, 0
+    names = {row["ref"]: row["label"] or row["business_code"] for row in data["resources"]}
     count = 0
     as_of, scope_text, view_text = local_time_text(snapshot["as_of"]), _scope_text(data["scope"], names), _view_text(view)
     for item in selected:
         t, e = item["task"], item["execution"]
         basis, event_kind = e["completion_basis"], t.get("event_kind")
         prefix = [t["plan_ref"], t["task_ref"], t["operation_ref"], t["batch_id"], str(t["sequence"]) + " " + t["process_label"],
-                  local_time_text(t["start"]), local_time_text(t["end"]), names.get(t["machine_ref"]), names.get(t["operator_ref"]),
+                  local_time_text(t["start"]), local_time_text(t["end"]), *_planned_executor(t, names),
                   e["target_quantity"], EXECUTION_STATE_TEXT[e["execution_state"]],
                   None if basis is None else COMPLETION_BASIS_TEXT[basis],
                   e["known_completed_quantity"], e["unknown_record_count"],
@@ -117,7 +142,7 @@ def actual_gantt_csv(data, snapshot, view: AdmittedActualGanttView, *, byte_limi
             details = [report[key] for key in _REPORT_REFS] + [
                 local_time_text(report["actual_start"]), local_time_text(report["actual_end"]),
                 report["completed_quantity"], report["effective_processing_hours"],
-                names.get(report["actual_machine_ref"]), names.get(report["actual_operator_ref"]),
+                *_actual_executor(t, report, names),
                 report["remark"], local_time_text(report["recorded_at"]),
             ]
             write_row([csv_cell(value) for value in prefix + details + suffix])

@@ -7,9 +7,16 @@ from datetime import datetime
 from .columns import REPORT_TOPICS
 from .exports import ensure_export_size
 from .facts import project_report_facts
-from .review_projection import cohort_records, cohort_reports, display_operation, project_cohort, project_detail
-from .review_records import resource_directory
-from .review_summary import charts, resource_rows, summary
+from .review_projection import (
+    cohort_records,
+    cohort_reports,
+    display_operation,
+    project_cohort,
+    project_detail,
+    project_resource_rows,
+    project_resource_topic,
+)
+from .review_summary import charts, insights, insights_from_summary, summary
 
 PROVENANCE = "各工序最新一次计划安排与报工记录（逐次报工与更正）"
 GAPS = ["计划开工、计划完工和完工偏差按每道工序最新一次计划安排对照；重排和批次结案不会抹掉原计划。",
@@ -21,12 +28,12 @@ _RESOURCE_KIND_BY_SOURCE = {"machines": "machine", "people": "operator"}
 
 def _operations(facts, cohort, topic: str):
     """筛中的工序行。工序完成情况专题的列与排序要三种工时、正式执行复盘的整行标签要实际设备人员，只这个专题按
-    有效报工装配；数据完整性专题只用计数与缺口，其余专题只拿工序做摘要、图表和数据缺口。"""
+    当前生效的有效报工装配；数据完整性专题只用计数与缺口，其余专题只拿工序做摘要、图表和数据缺口。"""
     if topic == "delivery":
-        directory = resource_directory(facts)
-        for operation, projection in cohort:
-            display_operation(operation, projection["reports"], directory)
-    return [operation for operation, _ in cohort]
+        directory = facts["resource_directory"]
+        for entry in cohort:
+            display_operation(entry.operation, entry.reports, directory, all_reports=entry.projection["reports"])
+    return [entry.operation for entry in cohort]
 
 
 def _scope_gaps(operations):
@@ -39,26 +46,56 @@ def _scope_labels(facts, operations):
     scope, labels = facts["scope"], {}
     if not operations:
         return labels
+    directory = facts["resource_directory"]
     if scope.batch_ref is not None:
         labels["batch_ref"] = operations[0]["batch_label"]
     if scope.resource_ref is not None:
         labels["resource_ref"] = ("未填写" if scope.resource_ref == "unassigned"
-                                  else resource_directory(facts)[scope.resource_type][scope.resource_ref]["label"])
+                                  else directory[scope.resource_type][scope.resource_ref]["label"])
+    for field_name, kind, ref in (
+        ("actual_machine_ref", "machine", scope.actual_machine_ref),
+        ("actual_operator_ref", "operator", scope.actual_operator_ref),
+    ):
+        if ref is not None:
+            labels[field_name] = "未填写" if ref == "unassigned" else directory[kind][ref]["label"]
     return labels
 
 
-def report_workspace(read, as_of: datetime, topic: str, page):
-    """读事务外：``read`` 是 ``WorkbenchReportFacts.read`` 在读事务里装好的事实，这里投影并组装工作区可见页与分页信封。"""
+def report_workspace(read, as_of: datetime, topic: str, page, *, include_analytics: bool = True):
+    """读事务外：``read`` 是 ``WorkbenchReportFacts.read`` 在读事务里装好的事实，这里投影并组装工作区可见页与分页信封。
+    正式执行复盘目录只消费工序页、摘要与缺口，传 ``include_analytics=False`` 跳过不消费的整窗选项、趋势图与资源副表。"""
     spec = REPORT_TOPICS[topic]
     facts = project_report_facts(read)
     cohort = project_cohort(facts, as_of)
     operations = _operations(facts, cohort, topic)
-    # 工作区每个专题都带设备、人员工时，逐次报工展示行总要装配；每笔有效报工恰产一行、工时原样，摘要也直接按它算。
-    records = cohort_records(cohort, resource_directory(facts))
-    resources = {source: resource_rows(records, kind) for source, kind in _RESOURCE_KIND_BY_SOURCE.items()}
-    visible, pagination = page.apply({"operations": operations, "records": records, **resources}[spec.row_source])
-    choices = facts["choices"]
-    return {
+    if include_analytics:
+        directory = facts["resource_directory"]
+        focus = facts["scope"].focus
+        resources = {}
+        active_resource_projection = None
+        for source, kind in _RESOURCE_KIND_BY_SOURCE.items():
+            if spec.row_source == source:
+                active_resource_projection = project_resource_topic(cohort, directory, kind, focus=focus)
+                resources[source] = active_resource_projection.rows
+            else:
+                resources[source] = project_resource_rows(cohort, directory, kind, focus=focus)
+        if spec.row_source == "records":
+            records = cohort_records(cohort, directory)
+            visible, pagination = page.apply(records)
+            summary_data = summary(operations, records)
+            chart_insights = insights_from_summary(summary_data)
+        elif active_resource_projection is not None:
+            visible, pagination = page.apply(active_resource_projection.rows)
+            summary_data = summary(active_resource_projection.operations, active_resource_projection.reports)
+            chart_insights = insights(operations, cohort_reports(cohort))
+        else:
+            visible, pagination = page.apply(operations)
+            summary_data = summary(operations, cohort_reports(cohort))
+            chart_insights = insights_from_summary(summary_data)
+    else:
+        visible, pagination = page.apply(operations)
+        summary_data = summary(operations, cohort_reports(cohort))
+    result = {
         "plan": facts["plan"],
         "scope": facts["scope"].scope(),
         "topic": topic,
@@ -67,29 +104,48 @@ def report_workspace(read, as_of: datetime, topic: str, page):
         "rows": visible,
         "page": pagination,
         "data_gaps": _scope_gaps(operations),
-        "summary": summary(operations, records),
-        "charts": charts(operations, as_of),
-        "resources": resources,
+        "summary": summary_data,
         "capabilities": {
             "state": "partial" if any(row["data_quality"] != "complete" for row in operations) else "complete",
         },
-        "choices": {kind: sorted(values.values(), key=lambda row: row["label"]) for kind, values in choices.items()},
     }
+    if include_analytics:
+        choices = facts["choices"]
+        result["charts"] = charts(operations, as_of, chart_insights)
+        result["resources"] = resources
+        result["choices"] = {kind: sorted(values.values(), key=lambda row: row["label"]) for kind, values in choices.items()}
+    return result
 
 
 def report_export_cohort(read, as_of: datetime, topic: str, page, *, include_summary: bool):
     """读事务外：复用页码校验与全量排序产出导出集合与导出元数据（不切片可见页、不组装分页信封）。
-    只装配这个专题导出列要用的内容：以工序为行的专题不构造逐次报工展示行。"""
+    只装配这个专题导出列要用的内容：以工序为行的专题不构造逐次报工展示行，资源 CSV 导出不构造冗余的工序/报工汇总集合。"""
     spec = REPORT_TOPICS[topic]
     facts = project_report_facts(read)
     cohort = project_cohort(facts, as_of)
     operations = _operations(facts, cohort, topic)
     records = None
+    resource_projection = None
     if spec.row_source == "operations":
         rows = operations
+    elif spec.row_source == "records":
+        records = cohort_records(cohort, facts["resource_directory"])
+        rows = records
+    elif include_summary:
+        resource_projection = project_resource_topic(
+            cohort,
+            facts["resource_directory"],
+            _RESOURCE_KIND_BY_SOURCE[spec.row_source],
+            focus=facts["scope"].focus,
+        )
+        rows = resource_projection.rows
     else:
-        records = cohort_records(cohort, resource_directory(facts))
-        rows = records if spec.row_source == "records" else resource_rows(records, _RESOURCE_KIND_BY_SOURCE[spec.row_source])
+        rows = project_resource_rows(
+            cohort,
+            facts["resource_directory"],
+            _RESOURCE_KIND_BY_SOURCE[spec.row_source],
+            focus=facts["scope"].focus,
+        )
     prechecked = facts["export_decision"]
     decision = prechecked if prechecked is not None else (ensure_export_size(len(rows)) if rows else None)
     ordered = page.order(rows)
@@ -102,8 +158,13 @@ def report_export_cohort(read, as_of: datetime, topic: str, page, *, include_sum
         "scope_labels": _scope_labels(facts, operations),
     }
     if include_summary:
-        # 有逐次报工展示行的专题直接用它算摘要；以工序为行的专题没有构造展示行，直接取这些工序的有效报工。
-        export_meta["summary"] = summary(operations, cohort_reports(cohort) if records is None else records)
+        # 资源工时专题消费同源资源轴覆盖的自制工序与入选桶报工；报工专题直接复用展示行；工序专题取筛选工序的有效报工。
+        if resource_projection is not None:
+            summary_operations, summary_reports = resource_projection.operations, resource_projection.reports
+        else:
+            summary_operations = operations
+            summary_reports = cohort_reports(cohort) if records is None else records
+        export_meta["summary"] = summary(summary_operations, summary_reports)
     return export_meta, ordered, decision
 
 

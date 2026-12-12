@@ -12,13 +12,20 @@ from core.services.material.stage_availability import MaterialReadiness
 from core.services.workbench.facts.source_revisions import BATCH_SOURCE_KEYS, read_source_revisions
 from core.shared.pagination import page_count
 
-from .facts import BatchFacts, read_transaction
-from .projection import BatchExportProjection, BatchOperationInspector, BatchProjection, batch_choices
+from .facts import BatchFacts, read_transaction, unsplit_facts
+from .projection import (
+    BatchExportProjection,
+    BatchOperationInspector,
+    BatchProjection,
+    batch_action_policy,
+    batch_choices,
+    batch_detail_action_policy,
+)
 from .resource_choices import OperationChoiceResources, operation_choices, operator_machine_links
 from .scope import BatchFactScope, facts_fingerprint
 from .template_validation import template_status
 
-#: 优先级、齐套、状态按业务先后排，与 SQL 排序（workbench_batch_facts_repo）用同一份序号；其余列按原值排。
+#: 优先级、齐套、状态按业务先后排，与 SQL 排序（workbench_batch_list_repo）用同一份序号；其余列按原值排。
 _BUSINESS_RANKS = {"priority": BATCH_PRIORITY_RANKS, "ready_status": READY_STATUS_RANKS, "status": BATCH_STATUS_RANKS}
 
 
@@ -30,6 +37,8 @@ def _business_order(field: str, value: Any) -> Any:
 def _candidate_cell(row: Mapping[str, Any], key: str) -> Any:
     if key == "business_code":
         return row["batch_id"]
+    if key == "plan_code":
+        return row["plan_code"]
     if key == "part_no":
         return row["part_no"]
     if key == "quantity":
@@ -194,19 +203,19 @@ def _evaluate_candidates(
     ordered: bool,
     retain_stage2: bool,
 ) -> _Candidates:
-    candidates = facts_service.repo.query_candidates_stage1(query, need_derived=need_derived)
+    candidates = facts_service.listing.query_candidates_stage1(query, need_derived=need_derived)
     if not candidates:
         return _Candidates([], None, None, None)
     readiness = None
     availability = None
     if need_readiness:
         readiness, availability = _attach_candidate_readiness(
-            facts_service.repo, candidates, material_day, retain_stage2=retain_stage2
+            facts_service.listing, candidates, material_day, retain_stage2=retain_stage2
         )
         candidates = _filter_by_readiness(query, candidates)
     gaps = None
     if query["focus"] == "gaps" and candidates:
-        gap_ids, gaps = _batches_with_gaps(facts_service.repo, candidates, retain_stage2=retain_stage2)
+        gap_ids, gaps = _batches_with_gaps(facts_service.listing, candidates, retain_stage2=retain_stage2)
         candidates = [row for row in candidates if row["batch_id"] in gap_ids]
     if ordered:
         _sort_candidates(candidates, query)
@@ -235,21 +244,22 @@ class WorkbenchBatchQueryService:
         readiness_states: Optional[Mapping[str, Tuple[Optional[str], List[Dict[str, Any]]]]] = None,
         gaps: Optional[_GapEvaluation] = None,
     ) -> List[Dict[str, Any]]:
-        if not page_refs:
-            return []
+        """这一页（非空）各批的摘要与动作能力。"""
         projection = BatchProjection(
             closure_facts,
             inspector=None if gaps is None else gaps.inspector,
             record_issues=None if gaps is None else gaps.record_issues,
         )
         by_ref = {projection.ref("batch", row["batch_id"]): row for row in closure_facts["Batches"]}
-        return [
-            projection.summary(
-                by_ref[ref],
-                readiness=None if readiness_states is None else readiness_states[by_ref[ref]["batch_id"]],
+        entities = []
+        for ref in page_refs:
+            row = by_ref[ref]
+            entity = projection.summary(
+                row, readiness=None if readiness_states is None else readiness_states[row["batch_id"]]
             )
-            for ref in page_refs
-        ]
+            entity["write_context"] = batch_action_policy(projection.relations[row["batch_id"]])
+            entities.append(entity)
+        return entities
 
     def read_page(
         self, query: Mapping[str, Any], *, bind: Optional[Callable[[str], Any]] = None
@@ -258,7 +268,7 @@ class WorkbenchBatchQueryService:
             revisions, day, fingerprint = self._begin_query_snapshot(bind)
             need_readiness = _list_needs_readiness(query)
             if not need_readiness and query["focus"] != "gaps":
-                stage1 = self.facts.repo.query_page_stage1(query)
+                stage1 = self.facts.listing.query_page_stage1(query)
                 total, completed, page_refs = stage1["total"], stage1["completed"], tuple(stage1["page_refs"])
                 readiness = readiness_states = gaps = None
             else:
@@ -288,15 +298,16 @@ class WorkbenchBatchQueryService:
                     if availability is not None
                     else None
                 )
-            raw_closure = self.facts.capture_closure(
+            # 空页没有要展开的批次，不读第二阶段闭包（也就不读没人用的当前计划版本）。
+            raw_closure = None if not page_refs else self.facts.capture_closure(
                 page_refs,
                 revisions=revisions,
                 readiness=readiness,
                 inspected=None if gaps is None else gaps.tables,
             )
-        closure_facts = self.facts.project_captured(raw_closure, material_day=day)
-        entities = self._assemble_page_entities(
-            closure_facts, page_refs, readiness_states=readiness_states, gaps=gaps
+        entities = [] if raw_closure is None else self._assemble_page_entities(
+            self.facts.project_captured(raw_closure, material_day=day), page_refs,
+            readiness_states=readiness_states, gaps=gaps,
         )
         return (
             {
@@ -325,7 +336,7 @@ class WorkbenchBatchQueryService:
         with read_transaction(self.facts.conn):
             _, day, fingerprint = self._begin_query_snapshot(bind)
             if not need_readiness and query["focus"] != "gaps":
-                values = self.facts.repo.query_facet_values_stage1(query, field, max_values=5000)
+                values = self.facts.listing.query_facet_values_stage1(query, field, max_values=5000)
             else:
                 rows = _evaluate_candidates(
                     self.facts,
@@ -361,12 +372,12 @@ class WorkbenchBatchQueryService:
         with read_transaction(self.facts.conn):
             _, day, fingerprint = self._begin_query_snapshot(bind)
             if not need_readiness and query["focus"] != "gaps":
-                total, refs = self.facts.repo.query_export_refs_stage1(query, max_rows=MAX_WINDOW_BATCHES)
+                total, refs = self.facts.listing.query_export_refs_stage1(query, max_rows=MAX_WINDOW_BATCHES)
                 if total > MAX_WINDOW_BATCHES:
                     raise _selection_limit_exceeded()
                 return {"refs": refs, "count": len(refs)}, fingerprint
             if not _filters_by_readiness(query) and query["focus"] != "gaps":
-                total = self.facts.repo.count_stage1(query)
+                total = self.facts.listing.count_stage1(query)
                 if total > MAX_WINDOW_BATCHES:
                     raise _selection_limit_exceeded()
                 if total == 0:
@@ -397,12 +408,12 @@ class WorkbenchBatchQueryService:
         with read_transaction(self.facts.conn):
             _, day, fingerprint = self._begin_query_snapshot(bind)
             if not need_readiness and query["focus"] != "gaps":
-                total, refs = self.facts.repo.query_export_refs_stage1(query, max_rows=max_rows)
+                total, refs = self.facts.listing.query_export_refs_stage1(query, max_rows=max_rows)
                 if total > max_rows:
                     raise _export_limit_exceeded(total, max_rows)
                 return refs, fingerprint
             if not _filters_by_readiness(query) and query["focus"] != "gaps":
-                total = self.facts.repo.count_stage1(query)
+                total = self.facts.listing.count_stage1(query)
                 if total > max_rows:
                     raise _export_limit_exceeded(total, max_rows)
                 if total == 0:
@@ -422,13 +433,19 @@ class WorkbenchBatchQueryService:
         return [row["batch_ref"] for row in rows], fingerprint
 
     def detail(self, scope: BatchFactScope, ref):
-        """Expand complete operation details for the requested batch."""
+        """Expand complete operation details for the requested batch, with its ``split_lineage``; its ``write_context``
+        carries the action capabilities and blocked reasons, and the route signs the write token for the allowed ones."""
         facts = scope.load()
         row = scope.batch(ref)
         projection = BatchProjection(facts)
         entity = projection.entity(row)
         entity["materials"] = projection.materials(row)
         entity["template"] = template_status(facts, projection.inspector.resources.catalogs["op_type"])
+        entity["split_lineage"] = projection.split_lineage(row)
+        entity["write_context"] = batch_detail_action_policy(
+            row, projection.relations[row["batch_id"]], entity["template"], facts["split_parent_is_child"],
+            unsplit_facts(facts, facts["split_parent_gates"]),
+        )
         return entity
 
     def export_entities(self, scope: BatchFactScope, refs):

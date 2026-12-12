@@ -86,7 +86,7 @@ class BatchFactScope:
     def entity_tables(self) -> Dict[str, Any]:
         if self.target_refs is None:
             raise ValueError("Scoped entity tables require target_refs")
-        return self.reader.repo.scoped_entity_tables(self.target_refs)
+        return self.reader.entry.scoped_entity_tables(self.target_refs)
 
     def load(self) -> Dict[str, Any]:
         facts = self.current_facts()
@@ -149,7 +149,7 @@ class BatchFactScope:
         if facts is None:
             if self.resolved_batch is not None and self.resolved_batch[0] == ref:
                 return self.resolved_batch[1], self.resolved_batch[2]
-            resolved = self.reader.repo.active_batch_with_identity_by_ref(ref)
+            resolved = self.reader.single.active_batch_with_identity_by_ref(ref)
             if resolved is None:
                 raise WorkbenchCommandRejected("entity_not_found", "这条记录已经不在了，请重新选择。请刷新后重新选择。", 404)
             identity, row = resolved

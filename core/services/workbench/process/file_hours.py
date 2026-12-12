@@ -2,14 +2,16 @@
 
 The coordinator re-previews identical rows against the current closure of the
 file's parts under its outer BEGIN IMMEDIATE transaction before calling apply_rows.
-This layer never records or refreshes process-stage confirmations.
+Workflow stamps are settled once for all affected parts after writing facts.
 """
 
-from core.services.process.template_hours import ProcessTemplateHours
+from datetime import datetime
+
+from core.services.process.workflow_settlement import settle_part_workflows
 
 from .file_hours_preview import HoursFilePreview
 from .scope import ProcessFactScope
-from .stage_apply import revise_group_cycles
+from .stage_apply import apply_prepared_hours
 
 
 class ProcessHoursFileOperations:
@@ -22,12 +24,13 @@ class ProcessHoursFileOperations:
         rows, extra, applied = HoursFilePreview(scope.raw_facts(), target_ref).build(decoded_rows)
         return rows, extra, None, applied
 
-    def apply_rows(self, applied):
-        """Write each part's already-diffed operation changes once and changed merged-group cycles from ``preview_rows``."""
+    def apply_rows(self, applied, *, now: datetime):
+        """Write each part's already-diffed operation changes once and changed merged-group cycles from
+        ``preview_rows``, then settle workflow stamps once for all affected parts."""
         located, group_updates = applied
-        hours = ProcessTemplateHours(self.conn)
         results, affected = [], set()
-        changes_by_part = {}
+        op_changes = []
+        touched_parts = {group["part_no"] for group, _days in group_updates}
         for row, operation in located:
             op_diff = {
                 ("ext_days" if field == "external_days" else field): change["after"]
@@ -35,12 +38,12 @@ class ProcessHoursFileOperations:
                 if field != "group_total_days"
             }
             if op_diff:
-                changes_by_part.setdefault(operation["part_no"], []).append((operation["id"], op_diff))
+                op_changes.append((operation["id"], op_diff))
+                touched_parts.add(operation["part_no"])
             affected.add(row["entity_ref"])
             results.append({"row": row["row"], "result": "committed" if row["result"] == "update" else "unchanged",
                             "entity_ref": row["entity_ref"], "business_code": row["business_code"],
                             "sequence": row["sequence"]})
-        for part_no, op_changes in changes_by_part.items():
-            hours.apply_part_changes(part_no, op_changes)
-        revise_group_cycles(self.conn, group_updates, already_reset_parts=changes_by_part)
+        apply_prepared_hours(self.conn, op_changes, group_updates)
+        settle_part_workflows(self.conn, touched_parts, now=now)
         return results, sorted(affected)

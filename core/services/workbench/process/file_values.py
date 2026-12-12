@@ -14,6 +14,7 @@ from core.models.workbench_process_file import (
 )
 from core.services.common.excel_templates import has_invalid_xlsx_text
 from core.services.workbench.facts.file_codec import NUMBER
+from core.services.workbench.facts.file_source import code_text
 from core.services.workbench.facts.table_cells import number_text
 from core.shared.strict_parse import JS_SAFE_INT_MAX
 
@@ -45,7 +46,7 @@ def _number(value, field, number):
     except (ValueError, OverflowError):
         result = float("nan")
     if not math.isfinite(result):
-        raise file_error(LABELS[field] + "必须是有限数字，不能填 TRUE、FALSE、单位、公式或带千分位逗号。", number, field)
+        raise file_error(LABELS[field] + "必须是有限数字，不能填 TRUE、FALSE、单位或带千分位逗号。", number, field)
     if result == 0 and type(value) is str and not Decimal(value).is_zero():
         raise file_error(LABELS[field] + "的数值精度超出支持范围，请调整数值。", number, field)
     return result
@@ -56,7 +57,9 @@ def typed_value(value, field, number, file_format):
         return _integer(value, field, number)
     if field in NUMBER_FIELDS:
         return _number(value, field, number)
-    if type(value) is not str:
+    if field == "business_code":
+        value = code_text(value, field)
+    elif type(value) is not str:
         raise file_error(LABELS[field] + "必须填文本，系统不猜你写的是数字还是日期。请把这个格子改成文本格式再填。", number, field)
     if file_format == "xlsx" and has_invalid_xlsx_text(value):
         raise file_error("这段文字含 XLSX 不支持的字符，或者超过单元格 32767 字上限。请缩短后重新导入。", number, field)

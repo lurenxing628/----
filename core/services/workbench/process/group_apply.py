@@ -1,22 +1,15 @@
 """Validate and apply explicit outsourcing-stage edits in the command transaction."""
 
-import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Tuple
 from uuid import uuid4
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.process.workflow_state import (
-    reset_group_hours_confirmations,
-    reset_part_confirmations_from,
-)
 from data.repositories.external_group_repo import ExternalGroupRepository
-from data.repositories.part_operation_repo import PartOperationRepository
 
 from .group_defaults import (
     attach_merged_group_members,
     detach_group_members,
-    effective_member_supplier,
     update_merged_group_header,
 )
 from .stage_apply import require_supplier
@@ -103,27 +96,20 @@ def group_changes(prepared, discarded, *, names, by_group):
 
 @dataclass(frozen=True)
 class GroupsWritePlan:
-    """外协段改动的完整最终写计划：由确认校验与数据库落库共用，消除同事务写后回读。"""
+    """外协段改动的完整最终写计划。"""
 
     departing: List[Dict[str, Any]]
     groups_by_id: Dict[str, Dict[str, Any]]
     discarded: List[Dict[str, Any]]
-    discarded_ids: Set[str]
     header_updates: List[Tuple[str, Dict[str, Any], Any, List[Dict[str, Any]]]]
     created_groups: List[Dict[str, Any]]
     attachments: List[Tuple[str, Any, List[Tuple[int, Any]]]]
-    remaining_reset_ids: Set[int]
-    cycle_only_groups: List[str]
-    source_reset: bool
-    op_patches: Dict[int, Dict[str, Any]]
-    group_patches: Dict[str, Dict[str, Any]]
 
 
-def plan_groups_write(part_no, prepared, discarded, operations, *, changes, by_group):
+def plan_groups_write(part_no, prepared, discarded, operations, *, changes):
     if not changes:
         return None
     changed_refs = {row["ref"] for row in changes if row["action"] == "update"}
-    source_changed_ids, cycle_only_groups = _affected_confirmations(prepared, discarded, by_group, changed_refs)
     discarded_ids = {group["group_id"] for group in discarded}
     updated_items = [item for item in prepared if item["old"] is not None and item["old"]["ref"] in changed_refs]
     created_items = [item for item in prepared if item["old"] is None]
@@ -141,15 +127,8 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes, by_g
         if op["ext_group_id"] in discarded_ids
         or (op["ext_group_id"] in updated_ids and op["id"] not in retained_ids_by_group[op["ext_group_id"]])
     ]
-    op_patches: Dict[int, Dict[str, Any]] = {}
-    for op in departing:
-        op_patches[op["id"]] = {
-            "ext_group_id": None,
-            "supplier_id": effective_member_supplier(op, groups_by_id[op["ext_group_id"]]),
-        }
 
     header_updates: List[Tuple[str, Dict[str, Any], Any, List[Dict[str, Any]]]] = []
-    group_patches: Dict[str, Dict[str, Any]] = {}
     attachments: List[Tuple[str, Any, List[Tuple[int, Any]]]] = []
     for item in updated_items:
         old, members = item["old"], item["members"]
@@ -164,16 +143,9 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes, by_g
         header_changes = {key: value for key, value in fields.items() if old[key] != value}
         retained_members = [op for op in members if op["id"] in retained_ids_by_group[group_id]]
         header_updates.append((group_id, header_changes, item["supplier_id"], retained_members))
-        if header_changes:
-            group_patches[group_id] = header_changes
-        for op in retained_members:
-            if op["supplier_id"] != item["supplier_id"]:
-                op_patches.setdefault(op["id"], {})["supplier_id"] = item["supplier_id"]
         added = [(op["id"], op["supplier_id"]) for op in members if op["id"] not in retained_ids_by_group[group_id]]
         if added:
             attachments.append((group_id, item["supplier_id"], added))
-            for op_id, _cur_sup in added:
-                op_patches.setdefault(op_id, {}).update(ext_group_id=group_id, supplier_id=item["supplier_id"])
 
     created_groups: List[Dict[str, Any]] = []
     for item in created_items:
@@ -190,31 +162,20 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes, by_g
         })
         added = [(op["id"], op["supplier_id"]) for op in members]
         attachments.append((group_id, item["supplier_id"], added))
-        for op_id, _cur_sup in added:
-            op_patches.setdefault(op_id, {}).update(ext_group_id=group_id, supplier_id=item["supplier_id"])
 
-    departing_ids = {op["id"] for op in departing}
-    remaining_reset_ids = source_changed_ids - departing_ids
-    source_reset = bool(source_changed_ids) or bool(discarded)
     return GroupsWritePlan(
         departing=departing,
         groups_by_id=groups_by_id,
         discarded=list(discarded),
-        discarded_ids=discarded_ids,
         header_updates=header_updates,
         created_groups=created_groups,
         attachments=attachments,
-        remaining_reset_ids=remaining_reset_ids,
-        cycle_only_groups=cycle_only_groups,
-        source_reset=source_reset,
-        op_patches=op_patches,
-        group_patches=group_patches,
     )
 
 
 def apply_groups_plan(conn, part_no, plan: GroupsWritePlan) -> None:
-    op_repo, group_repo = PartOperationRepository(conn), ExternalGroupRepository(conn)
-    # 1. 先解绑离段/转段成员并保留其解绑前有效供应商（同时清空本序归属与工时确认），再删已解除的段头。
+    group_repo = ExternalGroupRepository(conn)
+    # 1. 先解绑离段/转段成员并保留其解绑前有效供应商，再删已解除的段头。
     detach_group_members(conn, plan.departing, groups_by_id=plan.groups_by_id)
     for group in plan.discarded:
         group_repo.delete_for_part(part_no, group["group_id"])
@@ -228,45 +189,3 @@ def apply_groups_plan(conn, part_no, plan: GroupsWritePlan) -> None:
     # 3. 按段头供应商挂接新成员（仅不同值时写供应商）。
     for group_id, supplier_id, added_members in plan.attachments:
         attach_merged_group_members(conn, group_id, supplier_id, added_members)
-    if plan.remaining_reset_ids:
-        op_repo.reset_confirmations_by_ids(json.dumps(list(plan.remaining_reset_ids)))
-    if plan.source_reset:
-        reset_part_confirmations_from(conn, part_no, "source")
-    if plan.cycle_only_groups:
-        reset_group_hours_confirmations(
-            conn,
-            plan.cycle_only_groups,
-            part_nos=() if plan.source_reset else (part_no,),
-        )
-
-
-def _is_cycle_only_group_update(old, members, old_members, supplier_id) -> bool:
-    if [op["id"] for op in old_members] != [member["id"] for member in members]:
-        return False
-    if (old["start_seq"], old["end_seq"], old["merge_mode"], old["supplier_id"]) != (
-        members[0]["seq"],
-        members[-1]["seq"],
-        "merged",
-        supplier_id,
-    ):
-        return False
-    return all(op["supplier_id"] == supplier_id for op in old_members)
-
-
-def _affected_confirmations(prepared, discarded, active_by_group, changed_refs):
-    source_changed_ids = {
-        op["id"] for group in discarded for op in active_by_group.get(group["group_id"], ())
-    }
-    cycle_only_groups = []
-    for item in prepared:
-        old, members = item["old"], item["members"]
-        if old is None:
-            source_changed_ids.update(member["id"] for member in members)
-        elif old["ref"] in changed_refs:
-            old_members = active_by_group.get(old["group_id"], ())
-            if _is_cycle_only_group_update(old, members, old_members, item["supplier_id"]):
-                cycle_only_groups.append(old["group_id"])
-            else:
-                source_changed_ids.update(op["id"] for op in old_members)
-                source_changed_ids.update(member["id"] for member in members)
-    return source_changed_ids, cycle_only_groups

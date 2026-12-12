@@ -5,19 +5,20 @@ import re
 import zlib
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
-from typing import NoReturn
+from typing import Dict, NoReturn, Set, Tuple, Union
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_field_report_file import HEADERS, ROW_LIMIT
+from core.services.workbench.facts.process_file_xml import lacks_saved_result
 
 NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 REL = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
 PKG_REL = '{http://schemas.openxmlformats.org/package/2006/relationships}'
-_COLUMN_COUNT = len(HEADERS)
+_MAX_EXCEL_ROW = 1048576
+_MAX_EXCEL_COL = 16384
 _CELL_REF_RE = re.compile(r'([A-Z]+)([1-9][0-9]*)')
-_OUT_OF_RANGE_CELL_MESSAGE = f'文件存在超出 {_COLUMN_COUNT} 列、重复或错位的单元格，请按模板修正。'
+_CELL_STRUCTURE_MESSAGE = '文件存在重复、倒序或错位的单元格，请按模板修正。'
 
 
 def _column_index(letters: str) -> int:
@@ -63,6 +64,8 @@ def _sheet(archive, names):
 
 
 def check_package(content):
+    """整份工作簿的结构检查，交出报工记录表的原始数字与原生日期格 {(行号, 从 0 起的列序): 原文}、没保存计算结果的
+    公式格按行索引 {行号: {从 0 起的列序}}，以及最后一个含原始值/内联文字/公式的物理行号。报工记录表只读一遍（``_rows``）。"""
     try:
         with ZipFile(BytesIO(content)) as archive:
             entries = archive.infolist()
@@ -86,7 +89,7 @@ def check_package(content):
                 invalid('这不是标准的 XLSX 文件，只把扩展名改成 .xlsx 不行。')
             sheet_path = _sheet(archive, names)
             with archive.open(sheet_path) as xml_stream:
-                rows = _rows(xml_stream)
+                rows, uncached, last_payload_row = _rows(xml_stream)
             # 上面已经整份读过的四个部件不再重读；其余 XML 部件逐个流式读一遍，损坏的文件在这里就被拒绝。
             parsed = {'[Content_Types].xml', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels', sheet_path}
             for name in sorted(names - parsed):
@@ -94,7 +97,7 @@ def check_package(content):
                     with archive.open(name) as xml_stream:
                         for _event, node in ElementTree.iterparse(xml_stream, events=('end',)):
                             node.clear()
-            return rows
+            return rows, uncached, last_payload_row
     except WorkbenchCommandRejected:
         raise
     except (BadZipFile, OSError, ElementTree.ParseError, KeyError, ValueError, zlib.error) as exc:
@@ -102,42 +105,55 @@ def check_package(content):
 
 
 def _rows(stream):
+    """一遍读完报工记录表：只做物理行号、单元格坐标与合并单元格的结构检查（不按纯格式尾列或纯格式尾行拒绝），
+    交出原始数值/原生日期、按行索引的无缓存公式列，以及最后一行带内容或公式元素的物理行号；行列业务边界由解码层按实际内容判定。"""
     previous = 0
-    raw_cells = {}
+    last_payload_row = 1
+    raw_cells: Dict[Tuple[int, int], Union[Decimal, str]] = {}
+    uncached_by_row: Dict[int, Set[int]] = {}
     for _event, node in ElementTree.iterparse(stream, events=('end',)):
         if node.tag == NS + 'mergeCell':
             invalid('第一张报工记录表里不能有合并单元格。')
         if node.tag != NS + 'row':
             continue
         number = int(node.get('r', '0'))
-        if not previous < number <= ROW_LIMIT + 1:
-            invalid(f'最多允许 {ROW_LIMIT} 行，且原始行号不能重复或倒序。')
+        if not previous < number <= _MAX_EXCEL_ROW:
+            invalid('这个 XLSX 的行号有重复、倒序或不合法，请重新保存文件后导入。')
         previous, column_index = number, -1
+        row_has_payload = False
         for cell in node:
             if cell.tag != NS + 'c':
-                invalid(_OUT_OF_RANGE_CELL_MESSAGE)
+                invalid(_CELL_STRUCTURE_MESSAGE)
             match = _CELL_REF_RE.fullmatch(cell.get('r', ''))
             if match is None or int(match[2]) != number:
-                invalid(_OUT_OF_RANGE_CELL_MESSAGE)
+                invalid(_CELL_STRUCTURE_MESSAGE)
             col_index = _column_index(match[1])
-            if col_index >= _COLUMN_COUNT or col_index <= column_index:
-                invalid(_OUT_OF_RANGE_CELL_MESSAGE)
+            if col_index <= column_index or col_index >= _MAX_EXCEL_COL:
+                invalid(_CELL_STRUCTURE_MESSAGE)
             column_index = col_index
-            cell_type = cell.get('t', 'n')
-            if cell_type in ('', 'n', 'd') and cell.find(NS + 'f') is None:
-                v_node = cell.find(NS + 'v')
-                if v_node is not None:
-                    if cell_type in ('', 'n'):
-                        raw_text = (v_node.text or '').strip()
-                        try:
-                            parsed_decimal = Decimal(raw_text)
-                        except InvalidOperation:
-                            invalid('这个 XLSX 文件里的数字格损坏，请重新保存文件后导入。')
-                        if not parsed_decimal.is_finite():
-                            invalid('这个 XLSX 文件里的数字格损坏，请重新保存文件后导入。')
-                        raw_cells[(number, col_index)] = parsed_decimal
-                    else:
-                        # openpyxl 读 <c t="d"> 只按前缀匹配，会把 Z、+08:00 这类时区后缀悄悄丢掉；留下原文交给时间列核对。
-                        raw_cells[(number, col_index)] = v_node.text or ''
+            if lacks_saved_result(cell):
+                uncached_by_row.setdefault(number, set()).add(col_index)
+                row_has_payload = True
+                continue
+            v_node = cell.find(NS + 'v')
+            if v_node is not None:
+                row_has_payload = True
+                cell_type = cell.get('t', 'n')
+                if cell_type in ('', 'n'):
+                    raw_text = (v_node.text or '').strip()
+                    try:
+                        parsed_decimal = Decimal(raw_text)
+                    except InvalidOperation:
+                        invalid('这个 XLSX 文件里的数字格损坏，请重新保存文件后导入。')
+                    if not parsed_decimal.is_finite():
+                        invalid('这个 XLSX 文件里的数字格损坏，请重新保存文件后导入。')
+                    raw_cells[(number, col_index)] = parsed_decimal
+                elif cell_type == 'd':
+                    # openpyxl 读 <c t="d"> 只按前缀匹配，会把 Z、+08:00 这类时区后缀悄悄丢掉；留下原文交给时间列核对。
+                    raw_cells[(number, col_index)] = v_node.text or ''
+            elif cell.find(NS + 'is') is not None:
+                row_has_payload = True
+        if row_has_payload:
+            last_payload_row = number
         node.clear()
-    return raw_cells
+    return raw_cells, uncached_by_row, last_payload_row

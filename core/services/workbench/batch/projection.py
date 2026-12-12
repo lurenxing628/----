@@ -1,7 +1,7 @@
 """Public batch facts, never guessed scheduling or execution state."""
 
 from functools import cached_property
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Dict, List, Mapping
 
 from core.models.workbench_batch import FIELDS
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -13,13 +13,18 @@ from core.shared.stored_dates import stored_date
 
 from .execution import batch_progress, copied_execution, operation_execution_fields, operation_progress
 from .facts import (
-    FOREIGN_MATERIAL_STAGE_DELETE_BLOCKED,
-    FOREIGN_MATERIAL_STAGE_SYNC_BLOCKED,
-    MATERIAL_STAGE_SYNC_BLOCKED,
+    BLOCKER_MESSAGES,
+    UnsplitFacts,
     delete_blocker,
     index_relations,
-    unreferenced_blocker,
+    split_blocker,
+    split_parent_id,
+    split_tier,
+    structure_blocker,
+    unsplit_message,
+    withdraw_blocker,
 )
+from .pinning import pin_action_eligibility
 from .resource_choices import BatchResourceFacts
 
 
@@ -96,62 +101,63 @@ def batch_choices(facts, links):
     }
 
 
-_POLICY_UNREFERENCED_MESSAGES = {
-    "outsourcing": "已有外协发出或回厂登记，不能删除、重建或编辑工序，以免原登记无法继续核对回厂。",
-    "protected": "已有排产或报工记录，暂不能删除、替换或编辑工序。",
-}
-_POLICY_DELETE_MESSAGES = {
-    "quantity_splits": "这个批次有数量拆分记录，需保留原批与子批以核对数量，不能删除。",
-    "materials": "批次还挂着物料需求，不能删除。请先清除这个批次的物料需求，再删除批次。",
-    "foreign_material_stages": FOREIGN_MATERIAL_STAGE_DELETE_BLOCKED,
-}
-
-
-_ROW_ACTIONS = ("batch.update", "batch.materials_update", "batch.delete", "batch.operation_update")
-#: 从工艺更新工序要看工艺模板是否齐全，只有带 ``template`` 的详情判得出；列表摘要不发布这项能力，也不发布它的阻断原因。
+_ROW_ACTIONS = ("batch.update", "batch.materials_update", "batch.delete", "batch.operation_update", "batch.withdraw")
+#: 从工艺更新工序要看零件工时章（详情的 ``template``）。
 _TEMPLATE_ACTION = "batch.sync_confirm"
-#: 模板缺项时这项动作的阻断原因：详情在它下方逐条列出 ``template.diagnostics``，这里只提示去补齐。
+#: 只有详情判得出、因此只由详情发布的动作：拆批、撤销拆批要看“父批也是子批”（单批读取的点查），从工艺更新工序要看零件
+#: 工时章；列表摘要不发布它们，也不发布它们的阻断原因。
+_DETAIL_ACTIONS = _ROW_ACTIONS + ("batch.split_confirm", "batch.unsplit_confirm", _TEMPLATE_ACTION)
+#: 结构门管住的已发布动作：删除、逐道改工序与从工艺更新工序。改数量也受结构门管，但它与改基础信息同一个动作，由命令拒绝。
+_STRUCTURE_ACTIONS = ("batch.delete", "batch.operation_update", _TEMPLATE_ACTION)
+#: 工时章未盖时这项动作的阻断原因：详情在它下方逐条列出 ``template.diagnostics``，这里只提示去补齐。
 _TEMPLATE_INCOMPLETE = "工艺资料还有缺项，请先补齐下列内容。"
 
 
-def batch_action_policy(entity: Mapping[str, Any]) -> Tuple[List[str], Dict[str, bool], List[Dict[str, str]]]:
-    """``entity`` 是 ``_entity`` 产出的批次摘要或详情；只有详情带 ``template``。阻断先后：外协登记、受保护，
-    再到删除的拆分、物料与外批反向使用工序绑定、更新工序的外批反向引用、本批物料使用工序绑定与模板缺项。"""
-    detail = "template" in entity
-    published = (_ROW_ACTIONS + (_TEMPLATE_ACTION,)) if detail else _ROW_ACTIONS
-    actions = ["batch.update", "batch.materials_update"]
-    blocked: List[Dict[str, str]] = []
-    relationships = entity["relationships"]
-    ref_blocker = unreferenced_blocker(
-        has_outsourcing=bool(relationships["outsourcing_reference_count"]), is_protected=entity["protected"]
-    )
-    if ref_blocker is None:
-        actions.append("batch.operation_update")
-        del_blocker = delete_blocker(
-            has_quantity_splits=bool(relationships["quantity_split_reference_count"]),
-            has_materials=bool(relationships["material_requirement_count"]),
-            has_foreign_material_stages=relationships["foreign_material_stage_bound"],
-        )
-        if del_blocker is None:
-            actions.append("batch.delete")
-        else:
-            blocked.append({"action": "batch.delete", "message": _POLICY_DELETE_MESSAGES[del_blocker]})
-        if detail:
-            template = entity["template"]
-            if relationships["foreign_material_stage_bound"]:
-                blocked.append({"action": _TEMPLATE_ACTION, "message": FOREIGN_MATERIAL_STAGE_SYNC_BLOCKED})
-            elif relationships["material_stage_bound"]:
-                blocked.append({"action": _TEMPLATE_ACTION, "message": MATERIAL_STAGE_SYNC_BLOCKED})
-            elif not template["complete"]:
-                blocked.append({"action": _TEMPLATE_ACTION, "message": _TEMPLATE_INCOMPLETE})
-            else:
-                actions.append(_TEMPLATE_ACTION)
+def _row_reasons(relations) -> Dict[str, str]:
+    reasons: Dict[str, str] = {}
+    structure = structure_blocker(relations)
+    if structure is not None:
+        reasons.update((action, BLOCKER_MESSAGES[structure]) for action in _STRUCTURE_ACTIONS)
     else:
-        # 外协登记或受保护时，基础信息与物料之外的每项已发布动作都按同一条原因关闭。
-        reason = _POLICY_UNREFERENCED_MESSAGES[ref_blocker]
-        blocked.extend({"action": action, "message": reason} for action in published if action not in actions)
-    capabilities = {action: action in actions for action in published}
-    return actions, capabilities, blocked
+        removal = delete_blocker(relations)
+        if removal is not None:
+            reasons["batch.delete"] = BLOCKER_MESSAGES[removal]
+    withdrawal = withdraw_blocker(relations)
+    if withdrawal is not None:
+        reasons["batch.withdraw"] = BLOCKER_MESSAGES[withdrawal]
+    return reasons
+
+
+def _published(actions, reasons) -> Dict[str, Any]:
+    return {
+        "capabilities": {action: action not in reasons for action in actions},
+        "blocked_reasons": [{"action": action, "message": reasons[action]} for action in actions if action in reasons],
+    }
+
+
+def batch_action_policy(relations) -> Dict[str, Any]:
+    """列表行的动作能力与阻断原因：``relations`` 是 ``index_relations`` 给这一批的关联。删除、逐道改工序先过结构门，删除
+    再过删除门；撤出只过撤出门；改基础信息与物料不受门禁限制。原因文案与命令拒绝同取 ``BLOCKER_MESSAGES``。"""
+    return _published(_ROW_ACTIONS, _row_reasons(relations))
+
+
+def batch_detail_action_policy(
+    batch, relations, template: Mapping[str, Any], parent_is_child: bool, unsplit: UnsplitFacts
+) -> Dict[str, Any]:
+    """详情的动作能力与阻断原因：列表行那几项之外，从工艺更新工序过结构门后再看 ``template`` 的零件工时章；拆批过拆批门
+    （层级、结构门、已有工序、数量大于 1，``batch`` 是这一批的批次行，``parent_is_child`` 是单批读取点查的“父批也是子批”）；
+    撤销拆批与撤销预检同过 ``unsplit_message``（卡的门、父批的结构门，再到卡上用料在父批的配对；``unsplit`` 取自详情读取的
+    ``split_parent_gates`` 与 ``unsplit_stage_targets``）。"""
+    reasons = _row_reasons(relations)
+    if _TEMPLATE_ACTION not in reasons and not template["ready"]:
+        reasons[_TEMPLATE_ACTION] = _TEMPLATE_INCOMPLETE
+    split = split_blocker(batch, relations, parent_is_child)
+    if split is not None:
+        reasons["batch.split_confirm"] = BLOCKER_MESSAGES[split]
+    message = unsplit_message(relations, unsplit)
+    if message is not None:
+        reasons["batch.unsplit_confirm"] = message
+    return _published(_DETAIL_ACTIONS, reasons)
 
 
 class BatchOperationInspector:
@@ -253,12 +259,13 @@ class BatchExportProjection(_MaterialProjectionBase):
     按批次归约的 ``batch_statuses``，不读 ``Parts``，也不建关联索引、工序缺项检查器与台账投影。"""
 
     def export_entity(self, row):
-        """批次清单导出的一行：``file_values`` 读的批次号、图号与六项字段，加三态进度与有效齐套。
+        """批次清单导出的一行：``file_values`` 读的批次号、计划号、图号与六项字段，加三态进度与有效齐套。
         与列表摘要共用同一 ``stored_or_raw_date`` 日期格式与有效齐套状态；导出不写零件名、工序缺项与关联计数，这里就不读不判。"""
         fields = stored_batch_fields(row)
         display_ready = self.material_availability.batch_status(row, self.material_day)
         return {
             "business_code": row["batch_id"],
+            "plan_code": row["plan_code"],
             "relationships": {"part_no": row["part_no"]},
             "fields": fields,
             "status": self.facts["batch_statuses"][row["batch_id"]],
@@ -327,9 +334,9 @@ class BatchProjection(_MaterialProjectionBase):
         )
         return {**operation_progress(projection), "issues": [*record_issues, *projection.data_gaps]}
 
-    def operation(self, batch, row, protected):
+    def operation(self, batch, row):
         ref, projection = self._ledger(row)
-        return self._operation(batch, row, not protected, ref, projection)
+        return self._operation(batch, row, ref, projection)
 
     def copied_operation(self, created, row):
         """复制出的工序：保留原工序的 id/batch_id 去核对随之复制的外协周期和合并组；执行情况是新批次里一道还没报工的新工序。"""
@@ -337,7 +344,7 @@ class BatchProjection(_MaterialProjectionBase):
         ref = self.facts["operation_refs"][row["id"]]
         plan_identity = self.facts["execution"]["projections"][ref].plan_identity
         execution = copied_execution(copied, created["quantity"], plan_identity)
-        return self._operation(created, copied, True, None, execution)
+        return self._operation(created, copied, None, execution)
 
     def operation_resources(self, *, machine, operator, supplier, op_type):
         """一道工序的四类资源与比较用的 *_ref。批次工序和模板替换后的行都由这里生成，两边同形。"""
@@ -345,7 +352,7 @@ class BatchProjection(_MaterialProjectionBase):
                      (("machine", machine), ("operator", operator), ("supplier", supplier), ("op_type", op_type))}
         return {**{kind + "_ref": item["ref"] if item else None for kind, item in resources.items()}, "resources": resources}
 
-    def _operation(self, batch, row, editable, ref, projection):
+    def _operation(self, batch, row, ref, projection):
         group, numbers, issues = self.inspector.operation_record_details(batch, row)
         issues.extend(projection.data_gaps)
         execution = operation_execution_fields(projection)
@@ -354,7 +361,7 @@ class BatchProjection(_MaterialProjectionBase):
                 "setup_hours": numbers["setup_hours"], "unit_hours": numbers["unit_hours"], "external_days": numbers["ext_days"],
                 **self.operation_resources(machine=row["machine_id"], operator=row["operator_id"],
                                            supplier=row["supplier_id"], op_type=row["op_type_id"]),
-                "external_group": group, "issues": issues, "editable": editable}
+                "external_group": group, "issues": issues}
 
     def entity(self, row):
         return self._entity(row, include_operations=True, ref=self.ref("batch", row["batch_id"]))
@@ -377,12 +384,10 @@ class BatchProjection(_MaterialProjectionBase):
             for op in sorted(source_facts["operations"], key=lambda op: (op["seq"], op["id"]))
         ]
         materials = source_facts["materials"]
-        # 复制按原样带走本批合法整批需求与使用工序的绑定（BatchMaterialRepository.copy_requirements），不继承外批反向引用。
+        # 复制按原样带走本批需求与使用工序的绑定（BatchMaterialRepository.copy_requirements）；新批次不在当前正式计划里。
         relations = {"operations": (), "materials": materials, "report_count": 0, "outsourcing_reference_count": 0,
-                     "quantity_splits": (), "plan_reference_count": 0, "protected": False,
-                     "has_own_stage_refs": source_facts["has_valid_material_stages"],
-                     "has_foreign_material_stages": False,
-                     "invalid_stage_reqs": {}}
+                     "quantity_splits": (),
+                     "plan_membership": {"state": "not_in_plan", "version": source_facts["plan_membership"]["version"]}}
         # 复制出的需求行与提交后同口径：沿用需求量，到料量从 0 开始，未核对 (NULL, 0)。
         copied = MaterialReadiness(requirements=[
             {"id": index, "batch_id": created["batch_id"], "material_id": row["material_id"],
@@ -395,34 +400,49 @@ class BatchProjection(_MaterialProjectionBase):
     def _entity(self, row, *, include_operations, ref, operations=None, relations=None, readiness=None):
         facts = self.relations[row["batch_id"]] if relations is None else relations
         part, fields, display_ready, issues = self.batch_header(row, readiness=readiness)
-        for problem in facts["invalid_stage_reqs"].values():
-            issues.append(problem.issue(field="operation_id"))
         if operations is not None:
             ops = operations
         elif include_operations:
             ops = [
-                self.operation(row, op, facts["protected"])
+                self.operation(row, op)
                 for op in sorted(facts["operations"], key=lambda op: (op["seq"], op["id"]))
             ]
         else:
             # 摘要只取件数和完工统计，不需要工序顺序。
             ops = [self.operation_summary(row, op) for op in facts["operations"]]
         done, all_complete, status = batch_progress(ops)
-        entity = {"ref": ref, "business_code": row["batch_id"], "label": part["part_name"], "status": status,
-                "fields": fields, "display_ready_status": display_ready, "relationships": {"part_ref": self.ref("part", row["part_no"]),
+        pinned = bool(row["pinned"])
+        has_open_pause = any(self._ledger(op)[1].open_pause is not None for op in facts["operations"])
+        entity = {"ref": ref, "business_code": row["batch_id"], "plan_code": row["plan_code"], "label": part["part_name"],
+                "status": status, "fields": fields, "display_ready_status": display_ready,
+                "relationships": {"part_ref": self.ref("part", row["part_no"]),
                     "part_no": row["part_no"], "part_name": part["part_name"], "operation_count": len(ops), "completed_count": done,
-                    "gap_count": sum(bool(op["issues"]) for op in ops), "plan_reference_count": facts["plan_reference_count"],
+                    "gap_count": sum(bool(op["issues"]) for op in ops),
                     "outsourcing_reference_count": facts["outsourcing_reference_count"],
-                    "quantity_split_reference_count": len(facts["quantity_splits"]),
                     "execution_reference_count": facts["report_count"],
-                    "material_requirement_count": len(facts["materials"]),
-                    "material_stage_bound": facts["has_own_stage_refs"],
-                    "foreign_material_stage_bound": facts["has_foreign_material_stages"]},
-                "all_operations_complete": all_complete, "issues": issues,
-                "write_context": None, "protected": facts["protected"]}
+                    "material_requirement_count": len(facts["materials"])},
+                "plan_membership": facts["plan_membership"],
+                "pinned": pinned,
+                "pin_action": pin_action_eligibility(pinned, facts["plan_membership"]["state"], has_open_pause),
+                "all_operations_complete": all_complete, "issues": issues, "write_context": None}
         if include_operations:
             entity["operations"] = ops
         return entity
+
+    def split_lineage(self, batch):
+        """详情的拆批关系：本批层级（主批 ``main``、分卡 ``sub``、子卡 ``child``）、父批与本批拆出的卡；卡的数量是拆出时的
+        件数（拆批关系里记的 ``split_quantity``），不是卡现在的数量。``facts`` 是带“父批也是子批”点查的单批读取。"""
+        relations = self.relations[batch["batch_id"]]
+        parent = split_parent_id(batch["batch_id"], relations["quantity_splits"])
+        return {
+            "tier": split_tier(relations, self.facts["split_parent_is_child"]),
+            "parent": None if parent is None else {"ref": self.ref("batch", parent), "business_code": parent},
+            "children": [
+                {"ref": self.ref("batch", row["child_batch_id"]), "business_code": row["child_batch_id"],
+                 "quantity": row["split_quantity"]}
+                for row in relations["quantity_splits"] if row["source_batch_id"] == batch["batch_id"]
+            ],
+        }
 
     def materials(self, batch):
         from core.models.workbench_batch_material import material_row_key
@@ -430,29 +450,20 @@ class BatchProjection(_MaterialProjectionBase):
         materials = {row["material_id"]: row for row in self.facts["Materials"]}
         batch_relations = self.relations[batch["batch_id"]]
         stage_by_req = batch_relations["stage_by_req"]
-        invalid_stage_reqs = batch_relations["invalid_stage_reqs"]
         rows = []
         batch_ref = self.ref("batch", batch["batch_id"])
         for row in sorted(batch_relations["materials"], key=lambda row: row["id"]):
             material = materials[row["material_id"]]
             issues = []
-            op_ref = None
-            stage_operation_label = None
-            invalid_problem = invalid_stage_reqs.get(row["id"])
-            if invalid_problem is not None:
-                stage_operation_label = invalid_problem.label
-                issues.append(invalid_problem.issue())
-            else:
-                stage_op = stage_by_req.get(row["id"])
-                if stage_op is not None:
-                    op_ref = self.facts["operation_refs"][stage_op["id"]]
+            stage_op = stage_by_req.get(row["id"])
+            op_ref = None if stage_op is None else self.facts["operation_refs"][stage_op["id"]]
             rows.append({"row_key": material_row_key(batch_ref, row["id"]),
                          "material_ref": self.ref("material", row["material_id"]), "business_code": row["material_id"],
                          "label": material["name"], "unit": material["unit"],
                          "required_quantity": row["required_qty"],
                          "available_quantity": row["available_qty"],
                          "ready_status": row["ready_status"], "review_required": row_review_required(row), "issues": issues,
-                         "operation_ref": op_ref, "stage_operation_label": stage_operation_label,
+                         "operation_ref": op_ref,
                          "arrivals": [{"arrival_date": date_text(item["arrival_date"], issues, "到料日期"),
                                        "quantity": item["quantity"]}
                                       for item in availability.arrivals[row["id"]]]})

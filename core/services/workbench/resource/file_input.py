@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 from core.errors import ValidationError
 from core.models.resource_capabilities import supports_source
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_resource_action import ResourceColumnRejected
 from core.models.workbench_resource_file import (
     MULTI_CODES,
     NULLABLE,
@@ -20,13 +21,29 @@ from core.models.workbench_resource_input import (
     has_surrounding_py_space,
     normalize_resource_fields_and_relations,
 )
+from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
+from core.services.workbench.facts.export_cells import boolean_text
 
 
-def check_selected_record(kind, raw, *, category=None) -> None:
+def _selected_record_violation(kind, raw, *, category) -> Optional[str]:
     if kind != "op_type" and raw["status"] != "active":
-        raise WorkbenchCommandRejected("constraint_conflict", "选中的关联资源已经停用，没有保存。请重新选择一个在用的。")
+        return "选中的关联资源已经停用，没有保存。请重新选择一个在用的。"
     if category is not None and not supports_source(raw["category"], category):
-        raise WorkbenchCommandRejected("constraint_conflict", "选中工种的自制或外协归属和当前资源不匹配，没有保存。请换一个工种。")
+        return "选中工种的自制或外协归属和当前资源不匹配，没有保存。请换一个工种。"
+    return None
+
+
+def check_selected_record(kind, raw, *, category) -> None:
+    message = _selected_record_violation(kind, raw, category=category)
+    if message is not None:
+        raise WorkbenchCommandRejected("constraint_conflict", message)
+
+
+def admit_imported_relation(kind, item, *, field: str, category=None) -> str:
+    message = _selected_record_violation(kind, item["record"], category=category)
+    if message is not None:
+        raise ResourceColumnRejected(message, column_field=field)
+    return item["identity"]["entity_key"]
 
 
 def _column(kind, field):
@@ -72,8 +89,8 @@ class ResourceFileInput:
             if key == "label":
                 payload["label"] = value
             elif key in RELATIONS[self.kind]:
-                target, target_kind, _ = RELATIONS[self.kind][key]
-                selected, evidence = self._relation(value, key, target_kind)
+                target, target_kind, target_category = RELATIONS[self.kind][key]
+                selected, evidence = self._relation(value, key, target_kind, target_category)
                 relationships[target] = selected
                 related[key] = evidence
             else:
@@ -95,17 +112,28 @@ class ResourceFileInput:
         if self.kind == "op_type" and "category" in values and not supports_source(values["category"], category):
             raise ValidationError("文件里的归属和这次导入选的归属不一样，这一行没有导入。请分开导入自制和外协工种。", field="category")
         # 状态在解码时已换成代号（页面叫法「在岗」「启用」也一样），和原值一样就是没改。
-        changes = {key: value for key, value in values.items() if key in WRITABLE[self.kind]
-                   and key != "business_code" and (before is None or not _same_column(key, value, before[key]))}
-        if self._declares_empty_skills(values, before):
-            changes["skill_codes"] = []
-        return changes
+        return {
+            key: value
+            for key, value in values.items()
+            if key in WRITABLE[self.kind]
+            and key != "business_code"
+            and self._field_changed(key, value, values, before)
+        }
 
-    def _declares_empty_skills(self, values, before):
-        # An exported provenance column keeps an unchanged empty skill list unchanged.
-        # A bare writable [] remains an explicit request to declare no skills.
-        return (self.kind == "operator" and before is not None and not before["skills_declared"]
-                and values.get("skill_codes") == [] and "skills_declared" not in values)
+    def _field_changed(self, key, value, values, before):
+        """决定某一可写列是否进入变更集。
+
+        人员在“技能工种编号”填“清除”（解码为 []）时，结合原状态与“技能已声明（只读）”一次判定：
+        - 新增人员：未带该只读占位，或占位明确读出“是”→ 声明无技能；占位读出“否”或其他非“是”内容/格错 → 保持未声明新增。
+        - 已有未声明人员：保留非空只读占位（含格错）→ 保持未声明；清除该格或删列再填“清除”→ 明确声明无技能（写 skills_declared=1）。
+        - 已有已声明人员：沿用常规列变更比较（原非空则清除技能、原已空则不变）。
+        """
+        if self.kind == "operator" and key == "skill_codes" and value == []:
+            if before is None:
+                return "skills_declared" not in values or values["skills_declared"] == boolean_text(True)
+            if not before["skills_declared"]:
+                return "skills_declared" not in values
+        return before is None or not _same_column(key, value, before[key])
 
     def _new_fields(self, changes, category, errored_fields):
         if self.kind == "op_type":
@@ -119,25 +147,30 @@ class ResourceFileInput:
                 raise ValidationError(_column(self.kind, key) + "不能用 \\N 清除，这一行没有导入。"
                                       + ("要移除全部工种，请填‘清除’。" if key in MULTI_CODES else ""), field=key)
 
-    def _relation(self, value, field, kind):
+    def _relation(self, value, field, kind, target_category):
         """文件里选的关联编号对应的永久编号，以及签进预检的关联资料（``related_fact``）。"""
         multiple = field in MULTI_CODES
         if not multiple and value is None:
             return None, None
         if not multiple:
-            fact = self._selected_code(value, kind, field)
+            fact = self._selected_code(value, kind, field, target_category)
             return fact["identity"]["ref"], fact
-        evidence = [self._selected_code(code, kind, field) for code in value]
+        evidence = [self._selected_code(code, kind, field, target_category) for code in value]
         return sorted(item["identity"]["ref"] for item in evidence), evidence
 
-    def _selected_code(self, code, kind, field):
-        if type(code) is not str or not code.strip(PYTHON38_ISSPACE_CHARS):
+    def _selected_code(self, code, kind, field, target_category):
+        if not code.strip(PYTHON38_ISSPACE_CHARS):
             raise ValidationError(_column(self.kind, field) + "要填准确的编号，不能填空格或名称，这一行没有导入。请改填编号。", field=field)
         identity = self.preparation.find_identity(kind, code)
         if identity is None:
             if has_surrounding_py_space(code):
                 raise ValidationError(_column(self.kind, field) + "要填准确的编号，不能填空格或名称，这一行没有导入。请改填编号。", field=field)
-            raise ValidationError(_column(self.kind, field) + "里的编号 " + code + " 在资料里找不到，这一行没有导入。请先在资料总览新增它，或者改填已有编号。", field=field)
+            path_key = f"op_type_{target_category}" if kind == "op_type" else kind
+            entry_path = MAINTENANCE_ENTRY_PATHS[path_key]
+            raise ValidationError(
+                _column(self.kind, field) + "里的编号 " + code + " 在资料里找不到，这一行没有导入。请先在「" + entry_path + "」新增它，或者改填已有编号。",
+                field=field,
+            )
         return self.preparation.facts.raw_related(kind, identity.entity_key)
 
 

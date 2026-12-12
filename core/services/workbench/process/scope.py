@@ -7,43 +7,42 @@ Its fingerprint, a fixed-length digest, carries that closure itself, so writes o
 Only a detail reader resolves a part identity, once, when its snapshot opens. A whole-catalog scope can still read the
 closure of just the parts a list export selects.
 
-Template rows carry only the template tables and their own identities. A read that judges or displays the op types
-and suppliers they name joins those dictionary rows in memory: a route read (``route_facts()``) from the op types, and
-from the outsourcing catalogs only when a route or a choice it shows needs them; a detail from only the ones its
-closure names. The scope reads each catalog tier, the op types or the outsourcing catalogs, at most once. A dictionary
-rename thus never changes a template row, and a read that read no dictionary binds none of them."""
+Template rows carry only the template tables and their own identities; how many batches use a part is read apart,
+for display alone, so no fingerprint of these rows binds it. A read that judges or displays the op types and suppliers
+they name joins those dictionary rows in memory: a route read (``route_facts()``) from the op types, and from the
+outsourcing catalogs only when a route or a choice it shows needs them; a list from the outsourcing catalogs only when
+an operation waits for a supplier; a detail from both, which also show which suppliers can take each op type. The scope
+reads each catalog tier, the op types or the outsourcing catalogs, at most once, and which suppliers can take each op
+type (``availability``) once from them. A dictionary rename thus never changes a template row, and a read that read no
+dictionary binds none of them."""
 
 from __future__ import annotations
 
 import hashlib
+from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
+from core.services.process.template_source import SupplierAvailability
 from core.services.process.workflow_state import project_part_workflow
 from core.services.workbench.facts.source_revisions import PROCESS_SHARED_DICTIONARY_KEYS, PROCESS_SOURCE_KEYS
 from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 
 from .projection import (
+    operation_counts,
     project_group,
     project_operation,
-    project_part,
     project_part_counts,
     supplier_columns,
 )
 from .route_facts import ProcessRouteFacts
-from .table import ProcessTable, business_code_facet_index
-from .template_facts import (
-    PartWorkflows,
-    ProcessRawFacts,
-    ProcessWorkflowFacts,
-    ReferenceCatalog,
-    part_workflows,
-    workflow_facts,
-)
+from .table import ProcessTable, business_code_facet_index, filter_part_identities
+from .template_facts import ProcessRawFacts, ProcessWorkflowFacts, ReferenceCatalog, workflow_facts
 
 if TYPE_CHECKING:
     from .queries import WorkbenchProcessQueryService
@@ -68,15 +67,20 @@ def join_group_suppliers(groups, suppliers, supplier_refs) -> List[Dict[str, Any
     return [{**row, **_supplier_columns_of(row, suppliers, supplier_refs)} for row in groups]
 
 
-def _judged_rows(raw: ProcessRawFacts, references, identities) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """``raw``'s operations and groups with the op type and supplier each names joined in from ``references`` and
-    their active ``identities``, under the column names the projections read; a row naming none joins ``None``.
-    ``references`` hold every row ``raw`` names: the operation and group columns' foreign keys keep those rows in the
-    same snapshot, and each such row carries its active ref."""
-    types = {row["op_type_id"]: row for row in references["OpTypes"]}
-    suppliers = {row["supplier_id"]: row for row in references["Suppliers"]}
-    op_type_refs = {row["entity_key"]: row["ref"] for row in identities if row["kind"] == "op_type"}
-    supplier_refs = {row["entity_key"]: row["ref"] for row in identities if row["kind"] == "supplier"}
+def _active_refs(catalog: ReferenceCatalog) -> Dict[str, str]:
+    """The active ref of each entity ``catalog``'s identities name, by entity key."""
+    return {row["entity_key"]: row["ref"] for row in catalog.identities}
+
+
+def _judged_rows(raw: ProcessRawFacts, op_types: ReferenceCatalog,
+                 outsourcing: ReferenceCatalog) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """``raw``'s operations and groups with the op type and supplier each names joined in from the ``op_types`` and
+    ``outsourcing`` catalogs, under the column names the projections read; a row naming none joins ``None``. The
+    operation and group columns' foreign keys keep every row they name in the same snapshot, and each such row carries
+    its active ref."""
+    types = {row["op_type_id"]: row for row in op_types.references["OpTypes"]}
+    suppliers = {row["supplier_id"]: row for row in outsourcing.references["Suppliers"]}
+    op_type_refs, supplier_refs = _active_refs(op_types), _active_refs(outsourcing)
 
     def op_type_columns(row):
         op_type_id = row["op_type_id"]
@@ -107,7 +111,6 @@ class ProcessFactScope:
     # The two shared-dictionary tiers, each read at most once: the op types, and the outsourcing catalogs.
     op_type_rows: Optional[ReferenceCatalog] = None
     outsourcing_rows: Optional[ReferenceCatalog] = None
-    workflow_cache: Optional[PartWorkflows] = None
     route_cache: Optional[ProcessRouteFacts] = None
     table_cache: Dict[Tuple[str, Optional[str]], ProcessTable] = field(default_factory=dict)
 
@@ -119,19 +122,24 @@ class ProcessFactScope:
     def part_ref(self) -> Optional[str]:
         return self.reader.part_ref
 
-    def state_fingerprint(self, *, shared_dictionaries: Union[bool, Dict[str, Any]] = True) -> str:
+    def state_fingerprint(
+        self,
+        *,
+        shared_dictionaries: Union[bool, Dict[str, Any]] = True,
+        revision_keys: Tuple[str, ...] = PROCESS_SOURCE_KEYS,
+    ) -> str:
         """The 32-hex-digit blake2b digest of the facts this scope's reads depend on.
 
-        The whole catalog binds its source revisions. A closure binds its own rows instead, serialized once for
-        every fingerprint of this scope (``closure_text``), plus ``shared_dictionaries``: ``True`` binds the shared
-        dictionaries' table revisions, ``False`` binds none, and a ``dict`` binds only the referenced dictionary rows
-        and identities. The digest reads the bound revisions and shared references as one JSON value and then the
-        closure's text, so the two never run into each other."""
-        bound = (
-            PROCESS_SOURCE_KEYS
-            if self.targets is None
-            else (PROCESS_SHARED_DICTIONARY_KEYS if shared_dictionaries is True else ())
-        )
+        The whole catalog binds the declared ``revision_keys`` (``PROCESS_SOURCE_KEYS`` by default, or the narrower
+        positive template/dictionary revision set for empty-refs bulk op-type matching). A closure binds its own rows
+        instead, serialized once for every fingerprint of this scope (``closure_text``), plus ``shared_dictionaries``:
+        ``True`` binds the shared dictionaries' table revisions, ``False`` binds none, and a ``dict`` binds only the
+        referenced dictionary rows and identities. The digest reads the bound revisions and shared references as one
+        JSON value and then the closure's text, so the two never run into each other."""
+        if self.targets is None:
+            bound = revision_keys
+        else:
+            bound = PROCESS_SHARED_DICTIONARY_KEYS if shared_dictionaries is True else ()
         state: Dict[str, Any] = {"revisions": {key: self.revisions[key] for key in bound}}
         if isinstance(shared_dictionaries, dict):
             state["shared_references"] = shared_dictionaries
@@ -179,35 +187,61 @@ class ProcessFactScope:
             self.outsourcing_rows = ReferenceCatalog(*self.repo.outsourcing_catalog())
         return self.outsourcing_rows
 
-    def workflows(self) -> PartWorkflows:
-        """The workflows and operation confirmations of this scope's template rows, from their persisted stamps alone."""
-        if self.workflow_cache is None:
-            self.workflow_cache = part_workflows(self.raw_facts())
-        return self.workflow_cache
+    @cached_property
+    def availability(self) -> SupplierAvailability:
+        """Which suppliers can take each op type, from the outsourcing catalogs, read the first time an operation
+        waits for a supplier, a route suggests one or a detail shows them."""
+        return SupplierAvailability(lambda: self.outsourcing_catalog().references)
 
     def route_facts(self) -> ProcessRouteFacts:
         """The route facts of this scope's template rows, built once: they read the op types now and the outsourcing
         catalogs the first time a plan needs them."""
         if self.route_cache is None:
-            self.route_cache = ProcessRouteFacts(self.raw_facts(), self.op_type_catalog(), self.outsourcing_catalog)
+            self.route_cache = ProcessRouteFacts(self.raw_facts(), self.op_type_catalog(), self.outsourcing_catalog,
+                                                 self.availability)
         return self.route_cache
+
+    def _part_entities(self, rows) -> List[Dict[str, Any]]:
+        """The list entities of part ``rows``: the counts of each part's active operations, read for all of them in one
+        query, and how many batches use it, read apart for display."""
+        codes = [row["part_no"] for row in rows]
+        batches = self.repo.batch_counts(codes)
+        active = defaultdict(list)
+        for op in self.repo.active_operation_choices(codes):
+            active[op["part_no"]].append(op)
+        entities = []
+        for row in rows:
+            operations = active[row["part_no"]]
+            counts = operation_counts(operations, [self.availability.pending(op) for op in operations])
+            entities.append(project_part_counts(row, batch_count=batches.get(row["part_no"], 0), counts=counts,
+                                                workflow=project_part_workflow(row)))
+        return entities
+
+    def matching_part_codes(self, query) -> List[str]:
+        """Active ``part_no`` matching ``query`` without loading batches, operation choices or outsourcing catalogs."""
+        if not query.column_filters:
+            return self.repo.part_codes(query)
+        need_op_count = "operation_count" in query.column_filters
+        rows = self.repo.part_identity_rows(query, include_op_count=need_op_count)
+        return [row["part_no"] for row in filter_part_identities(rows, query, include_op_count=need_op_count, ordered=False)]
+
+    def matching_part_identities(self, query) -> List[Dict[str, Any]]:
+        """Ordered active ``(part_no, ref)`` rows matching ``query`` for filtered exports without full table projection."""
+        if not query.column_filters:
+            return self.repo.ordered_part_identities(query)
+        need_op_count = (
+            "operation_count" in query.column_filters
+            or any(item["field"] == "operation_count" for item in query.ordering())
+        )
+        rows = self.repo.part_identity_rows(query, include_op_count=need_op_count)
+        return filter_part_identities(rows, query, include_op_count=need_op_count, ordered=True)
 
     def table(self, query) -> ProcessTable:
         key = (query.query.casefold(), query.stage)
         cached = self.table_cache.get(key)
         if cached is not None:
             return cached
-        summaries = self.repo.part_table_summaries(query)
-        built = ProcessTable([
-            project_part_counts(
-                row,
-                active_count=row["active_count"],
-                internal_count=row["internal_count"],
-                external_count=row["external_count"],
-                workflow=project_part_workflow(row),
-            )
-            for row in summaries
-        ])
+        built = ProcessTable(self._part_entities(self.repo.part_table_summaries(query)))
         self.table_cache[key] = built
         return built
 
@@ -244,18 +278,8 @@ class ProcessFactScope:
             return {**self.table(query).page(query), "create_context": None}
         counts, rows = self.repo.page_parts(query)
         total = counts["total"]
-        entities = [
-            project_part_counts(
-                row,
-                active_count=row["active_count"],
-                internal_count=row["internal_count"],
-                external_count=row["external_count"],
-                workflow=project_part_workflow(row),
-            )
-            for row in rows
-        ]
         return {
-            "entities": entities,
+            "entities": self._part_entities(rows),
             "page": {
                 "number": query.number,
                 "size": query.size,
@@ -268,20 +292,29 @@ class ProcessFactScope:
         }
 
     def resolved_detail(self):
-        """The detail part's projection from its single-part closure, judged against only the op types and suppliers
-        that closure's operations and groups name."""
+        """The detail part's projection from its single-part closure, judged against the op-type and outsourcing
+        catalogs, with which suppliers can take each op type (``supplier_candidates``), every op type a source draft
+        may choose."""
         rows = self.raw_facts()
-        op_type_ids = {row["op_type_id"] for row in rows.operations if row["op_type_id"] is not None}
-        supplier_ids = {row["supplier_id"] for row in rows.operations + rows.groups if row["supplier_id"] is not None}
-        references, identities = self.repo.references_by_ids(op_type_ids, supplier_ids)
-        operations, groups = _judged_rows(rows, references, identities)
-        judged = ProcessRawFacts(rows.parts, operations, groups)
-        row = self.part_row()
-        return self._project_detail(row, operations, groups, workflow_facts(judged, references))
+        op_types, outsourcing = self.op_type_catalog(), self.outsourcing_catalog()
+        operations, groups = _judged_rows(rows, op_types, outsourcing)
+        workflow = workflow_facts(ProcessRawFacts(rows.parts, operations, groups), outsourcing.references)
+        entity = self._project_detail(self.part_row(), operations, groups, workflow)
+        op_type_refs, supplier_refs = _active_refs(op_types), _active_refs(outsourcing)
+        entity["supplier_candidates"] = {
+            op_type_refs[op_type_id]: [supplier_refs[supplier_id] for supplier_id in suppliers]
+            for op_type_id, suppliers in self.availability.candidates.items()
+        }
+        return entity
 
     def _project_detail(self, row, operations, part_groups, workflow: ProcessWorkflowFacts):
-        part = workflow.parts[row["part_no"]]
-        entity = project_part(row, operations, part.workflow)
+        part_no = row["part_no"]
+        part = workflow.parts[part_no]
+        active = [op for op in operations if op["status"] == "active"]
+        # 每道活跃工序的待选原因只判一次，逐道显示与零件计数共用。
+        pending = {op["id"]: self.availability.pending(op) for op in active}
+        entity = project_part_counts(row, batch_count=self.repo.batch_counts([part_no]).get(part_no, 0),
+                                     counts=operation_counts(active, pending.values()), workflow=part.workflow)
         # 段头与工序共用 workflow.source_facts 对目标零件本件闭包算好的单次成员索引与 group_issues。
         group_issues = workflow.source_facts.group_issues
         groups = {
@@ -295,6 +328,7 @@ class ProcessFactScope:
                     part.confirmations[item["id"]],
                     workflow.source_facts,
                     None if item["ext_group_id"] is None else groups[item["ext_group_id"]],
+                    pending[item["id"]] if item["status"] == "active" else None,
                 )
                 for item in operations
             ],

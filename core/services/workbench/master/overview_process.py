@@ -1,4 +1,4 @@
-"""Route checks retain the current workflow's zero/unknown and merged-group rules."""
+"""Route checks retain the current workflow's unknown and merged-group rules."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def add_process(graph: MasterOverviewGraph):
         active = [op for op in operations if op["status"] == "active"]
         graph.field(part, "有效模板工序数", len(active), "PartOperations.status=active")
         if not active:
-            graph.issue(part, "part.route_missing", "零件无有效模板工序", "请为该零件建立并确认工序。",
+            graph.issue(part, "part.route_missing", "零件无有效模板工序", "请为该零件录入并保存工艺路线。",
                         stage="route", action="录入或核对路线")
         if operations or isinstance(row["route_raw"], str) and row["route_raw"].strip():
             name = row["part_name"] if isinstance(row["part_name"], str) and row["part_name"].strip() else key
@@ -65,17 +65,17 @@ def _route(graph: MasterOverviewGraph, route, row, operations, active, sources):
 def _workflow_confirmation(graph: MasterOverviewGraph, route, workflow):
     labels = {"route": "路线", "source": "归属", "hours": "工时"}
     for stage, label in labels.items():
-        confirmed = workflow[stage]["state"] == "confirmed"
-        graph.field(route, label + "确认", "已确认" if confirmed else "待保存",
-                    "Parts." + stage + "_confirmed_at", valid=confirmed)
+        ready = workflow[stage]["state"] == "confirmed"
+        graph.field(route, label + "状态", "已齐" if ready else "待补",
+                    "Parts." + stage + "_confirmed_at", valid=ready)
     if not workflow["ready"]:
         stage = workflow["stage"]
         message, action = {
-            "route": ("请保存工艺路线，完成后再保存工序归属和工时定额。", "保存工艺路线"),
-            "source": ("请保存工序归属，完成后再保存工时定额。", "保存工序归属"),
+            "route": ("请保存工艺路线，完成后再补齐工序归属和工时定额。", "保存工艺路线"),
+            "source": ("请补齐并保存工序归属，完成后再填写工时定额。", "补齐工序归属"),
             "hours": ("请填写并保存工时定额。", "填写工时定额"),
         }[stage]
-        graph.issue(route, "workflow.pending", "工艺确认尚未完成",
+        graph.issue(route, "workflow.pending", "工艺资料尚未齐全",
                     message, stage=stage, action=action)
 
 
@@ -105,8 +105,6 @@ def _operation(graph: MasterOverviewGraph, route, op, ref, sources):
             if not valid:
                 issue("operation." + key, label + "未填写",
                       label + "填的是" + text(value) + "，要填 0 或大于 0 的数字。", "hours")
-        if op["unit_hours"] == 0 and op["hours_confirmed_at"] is None:
-            issue("operation.zero_review", "单件工时 0 待复核", "请核对单件工时；确实为 0 时，在工时定额页按 0 保存。", "hours")
     if source == "external":
         _external(graph, route, op, ref, group, prefix, issue)
 

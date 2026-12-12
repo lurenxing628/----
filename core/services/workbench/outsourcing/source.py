@@ -6,15 +6,16 @@ projections of verified, snapshot-local instances. The repository only reads;
 every rejection is here.
 """
 
-from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, cast
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
+from core.models.target_quantity import target_quantity
 from core.models.workbench_outsourcing import (
-    MAX_ROWS,
     MEMBER_KEYS,
     OPERATION_REVISION_KEYS,
     raw_facts,
     reject,
 )
+from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts
 from data.repositories.workbench_outsourcing_source_repo import (
     WorkbenchOutsourcingSourceFacts,
     WorkbenchOutsourcingSourceRepository,
@@ -90,6 +91,11 @@ def _scoped_source(target, batch, part, supplier, operations) -> Dict[str, Any]:
     }
 
 
+def _target_quantity(batch, operations) -> int:
+    """这次外协应回的件数：成员同属的分件为 1 件，整批工序为批次数量，与报工台账的目标数量同一规则。"""
+    return target_quantity(operations[0]["row"]["piece_id"], batch["row"]["quantity"])[1]
+
+
 class RegisteredTarget(NamedTuple):
     """An existing receipt's target resolved from the snapshot's captured facts and checked against its instance
     rules; a receipt that has to be signed builds its ScopedSource from these same facts."""
@@ -102,6 +108,10 @@ class RegisteredTarget(NamedTuple):
 
     def scoped_source(self) -> Dict[str, Any]:
         return _scoped_source(self.target, self.batch, self.part, self.supplier, self.operations)
+
+    @property
+    def target_quantity(self) -> int:
+        return _target_quantity(self.batch, self.operations)
 
 
 class WorkbenchOutsourcingSourceService:
@@ -177,7 +187,8 @@ class WorkbenchOutsourcingSourceService:
             self.require_contiguous(operations)
 
     def load_facts(self, target) -> Dict[str, Any]:
-        """Resolve target identities and signing facts without same-version business conflict checks."""
+        """Resolve target identities, signing facts and the pieces to bring back, without same-version business
+        conflict checks."""
         batch, supplier, part, operations = self._resolve_raw(target)
         scoped = _scoped_source(target, batch, part, supplier, operations)
         return {
@@ -186,6 +197,7 @@ class WorkbenchOutsourcingSourceService:
             "scoped": scoped,
             "supplier": supplier,
             "operations": operations,
+            "target_quantity": _target_quantity(batch, operations),
         }
 
     def registered_target(self, target) -> RegisteredTarget:
@@ -201,13 +213,6 @@ class WorkbenchOutsourcingSourceService:
             batch_id = self.entity(batch_ref, "batch")["row"]["batch_id"]
         return self.repo.target_page(batch_id, query, number=number, size=size)
 
-    def unregistered_operation_rows(self):
-        """Read bounded unregistered external operation rows for dashboard gap evaluation."""
-        rows = self.repo.unregistered_operation_rows(MAX_ROWS)
-        if len(rows) > MAX_ROWS:
-            reject(f"外协工序超过{MAX_ROWS}项，请按批次号或工序查找，缩小范围。", "query_too_large", 413)
-        return rows
-
 
 def target_supplier_issues(row: Mapping[str, Any]) -> List[Dict[str, str]]:
     if row["supplier_ref"] is None:
@@ -220,7 +225,46 @@ def target_supplier_issues(row: Mapping[str, Any]) -> List[Dict[str, str]]:
     return []
 
 
-def project_target_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+def resolve_target_external_cycles(
+    rows: Sequence[Mapping[str, Any]],
+    contexts_by_op_id: Mapping[int, Mapping[str, Any]],
+    merged_member_ops: List[Dict[str, Any]],
+) -> Dict[str, Tuple[Optional[float], Optional[str]]]:
+    """按批次冻结的 BatchExternalContexts 与完整合并段成员供应商一致性判定每道外协目标的有效工艺周期与段编号：
+    - 冻结上下文合法且 merge_mode == 'merged'（段内供应商一致且表约束保证 total_days > 0）：交付 total_days 与冻结 group_ref；
+    - 冻结上下文合法且非合并工序：交付 BatchOperations.ext_days，external_group_ref 为 None；
+    - 冻结上下文缺失或失配：与 batch/projection.py:233 同口径置空，不回退合并段成员残留的逐序 ext_days。"""
+    if not rows:
+        return {}
+    batch_part_nos = {row["batch_id"]: row["part_no"] for row in rows}
+    verdicts = ExternalContextVerdicts(contexts_by_op_id)
+    members = verdicts.merged_members(merged_member_ops, batch_part_nos) if merged_member_ops else {}
+    resolved: Dict[str, Tuple[Optional[float], Optional[str]]] = {}
+    for row in rows:
+        context, _problem = verdicts.supplier_verdict(
+            members,
+            row["operation_id"],
+            part_no=row["part_no"],
+            sequence=row["seq"],
+            supplier_id=row["supplier_id"],
+            batch_id=row["batch_id"],
+            piece_id=row["piece_id"],
+        )
+        if context is None:
+            resolved[row["operation_ref"]] = (None, None)
+        elif context["merge_mode"] == "merged":
+            resolved[row["operation_ref"]] = (context["total_days"], context["group_ref"])
+        else:
+            resolved[row["operation_ref"]] = (row["ext_days"], None)
+    return resolved
+
+
+def project_target_row(
+    row: Mapping[str, Any],
+    *,
+    ext_days: Optional[float],
+    external_group_ref: Optional[str],
+) -> Dict[str, Any]:
     """Project one SQL-joined live external operation row directly into its target DTO."""
     issues = target_supplier_issues(row)
     supplier_missing = bool(issues)
@@ -233,6 +277,9 @@ def project_target_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         "batch_ref": row["batch_ref"],
         "supplier_ref": row["supplier_ref"],
         "outsourcing_ref": row["outsourcing_ref"],
+        "ext_days": ext_days,
+        "external_group_ref": external_group_ref,
+        "target_quantity": target_quantity(row["piece_id"], row["batch_quantity"])[1],
         "can_register": not supplier_missing and row["outsourcing_ref"] is None,
         "issues": issues,
         "batch": {
@@ -257,5 +304,15 @@ def project_target_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def project_target_rows(rows: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    return [project_target_row(row) for row in rows]
+def project_target_rows(
+    rows: Iterable[Mapping[str, Any]],
+    cycles_by_ref: Mapping[str, Tuple[Optional[float], Optional[str]]],
+) -> List[Dict[str, Any]]:
+    return [
+        project_target_row(
+            row,
+            ext_days=cycles_by_ref[row["operation_ref"]][0],
+            external_group_ref=cycles_by_ref[row["operation_ref"]][1],
+        )
+        for row in rows
+    ]

@@ -9,7 +9,9 @@ from datetime import date, datetime, time
 
 from core.errors import ValidationError
 from core.models.workbench_calendar_file import (
+    CODE_FIELDS,
     IMPORT_ROW_LIMIT,
+    LABELS,
     READONLY,
     REQUIRED,
     public_columns,
@@ -17,7 +19,8 @@ from core.models.workbench_calendar_file import (
 from core.models.workbench_table_descriptor import extra_sheet_notice
 from core.services.common.excel_cell_values import ClockWithHiddenDate, PartialClock
 from core.services.common.excel_validators import parse_spreadsheet_date_cell
-from core.services.workbench.facts.file_source import has_extra_columns, source_rows
+from core.services.workbench.facts.file_headers import match_headers
+from core.services.workbench.facts.file_source import cell_filled, code_text, has_extra_columns, source_rows
 
 NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 
@@ -77,20 +80,6 @@ def read_number(value, field):
     raise ValidationError("这一项必须填数字。", field=field)
 
 
-def _headers(kind, values):
-    names = {column["label"]: column["key"] for column in public_columns(kind)}
-    fields = []
-    for value in values:
-        if type(value) is not str or value not in names:
-            raise file_error("表头里有认不出的列或者空列，没有导入。请照模板里的列名填写。", field="headers")
-        fields.append(names[value])
-    missing = [key for key in REQUIRED[kind] if key not in fields]
-    if missing or len(fields) != len(set(fields)):
-        raise file_error("表头必须有日期这一列，而且不能有重复的列，"
-                         "没有导入。请照模板改好后重新上传。", field="headers")
-    return fields
-
-
 def _decode(value, fmt):
     if type(value) is str:
         if fmt == "csv" and value.startswith("'"):
@@ -102,7 +91,7 @@ def _decode(value, fmt):
     return value
 
 
-def _parse(number, values, errors, fields, fmt, readonly):
+def _parse(number, values, errors, fields, fmt, readonly, codes):
     parsed, issues = {}, []
     if has_extra_columns(values, errors, len(fields)):
         issues.append({"row": number, "field": "columns", "code": "invalid_input",
@@ -111,13 +100,13 @@ def _parse(number, values, errors, fields, fmt, readonly):
         value = values[index] if index < len(values) else None
         try:
             if field in readonly:
-                if value is not None and value != "":
-                    parsed[field] = value
+                if cell_filled(values, errors, index):
+                    parsed[field] = None if index in errors else value
                 continue
             if index in errors:
                 raise ValidationError(errors[index], field=field)
             if value is not None and value != "":
-                decoded = _decode(value, fmt)
+                decoded = _decode(code_text(value, field) if field in codes else value, fmt)
                 if decoded != "":
                     parsed[field] = decoded
         except ValidationError as exc:
@@ -132,7 +121,8 @@ def read_calendar_file(kind, content, fmt):
         header = next(source, None)
         if header is None or header[2]:
             raise file_error("文件第一行不是表头，没有导入。请照模板补上表头行。", field="headers")
-        fields = _headers(kind, header[1])
+        fields = match_headers(header[1], {column["label"]: column["key"] for column in public_columns(kind)},
+                               {key: LABELS[key] for key in REQUIRED[kind]}, error=file_error)
         rows = []
         for number, values, errors in source:
             if not errors and all(value is None or value == "" for value in values):
@@ -140,7 +130,7 @@ def read_calendar_file(kind, content, fmt):
             if len(rows) == IMPORT_ROW_LIMIT:
                 raise file_error("一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行，这个文件超了，一行都没有导入。"
                                  "请拆成几个小文件分次上传。", number)
-            rows.append(_parse(number, values, errors, fields, fmt, READONLY[kind]))
+            rows.append(_parse(number, values, errors, fields, fmt, READONLY[kind], CODE_FIELDS[kind]))
         return rows, extra_sheet_notice(state["sheets"])
     finally:
         source.close()

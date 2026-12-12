@@ -9,13 +9,15 @@ transaction, receipt, file token or public stage DTO. Affected part refs include
 the coordinator's read refresh.
 """
 
+from datetime import datetime
 from typing import List, Optional
 
+from core.services.process.workflow_settlement import settle_part_workflows
 from data.repositories.part_repo import PartRepository
 
 from .file_route_preview import RouteFilePreview, RouteFileRow
 from .part_actions import new_part
-from .route_plan import RoutePlan, apply_route_plan, confirm_route_plan
+from .route_plan import RoutePlan, apply_route_plan
 from .scope import ProcessFactScope
 
 
@@ -30,21 +32,23 @@ class ProcessRouteFileOperations:
         preview = RouteFilePreview(scope, target_ref)
         planned = [preview.row(file_row) for file_row in file_rows]
         plans = [plan for _row, plan in planned if plan is not None]
-        extra = {"affected_groups": preview.affected_groups(plans), "zero_review_required": False}
+        extra = {"affected_groups": preview.affected_groups(plans)}
         return [row for row, _plan in planned], extra, preview.shared_references(plans), planned
 
-    def apply_rows(self, planned, *, confirmed_at):
-        """Write each ``planned`` row with its plan (``RouteFilePreview.row``); every row whose route is saved is
-        confirmed with ``confirmed_at``, the command's one stamp. A row that creates a part names a number the preview
-        found among none of the closure's parts."""
-        results, affected_refs = [], set()
+    def apply_rows(self, planned, *, now: datetime):
+        """Write each ``planned`` row with its plan (``RouteFilePreview.row``), then settle workflow stamps once
+        for all affected parts using ``now``."""
+        results, affected_refs, touched_parts = [], set(), set()
         for row, plan in planned:
-            result = self._apply_row(row, plan, confirmed_at)
+            result = self._apply_row(row, plan)
             results.append(result)
             affected_refs.add(result["entity_ref"])
+            if row["action"] == "create" or plan is not None:
+                touched_parts.add(row["business_code"])
+        settle_part_workflows(self.conn, touched_parts, now=now)
         return results, sorted(affected_refs)
 
-    def _apply_row(self, row, plan: Optional[RoutePlan], confirmed_at):
+    def _apply_row(self, row, plan: Optional[RoutePlan]):
         fields = {}
         if row["action"] == "create":
             part = new_part(row["input"], route_parsed="no" if plan is None else "yes")
@@ -54,7 +58,6 @@ class ProcessRouteFileOperations:
             fields = self._text_fields(row)
         if plan is not None:
             apply_route_plan(self.conn, row["business_code"], plan, part_fields=fields)
-            confirm_route_plan(self.conn, row["business_code"], plan, confirmed_at=confirmed_at)
         elif fields:
             PartRepository(self.conn).update(row["business_code"], fields)
         return {

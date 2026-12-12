@@ -11,6 +11,7 @@ from core.models.workbench_execution_input import (
     REPORT_FIELDS,
     REQUIRED_FIELDS,
     normalize_report_input,
+    processing_hours_apply,
     public_ref,
     reject,
     require_actual_data,
@@ -19,13 +20,21 @@ from core.models.workbench_execution_input import (
 from core.services.execution.ledger_reader import project_loaded_fact_map, project_loaded_operation
 from core.shared.refs import new_ref
 
-from .production_report_check import BatchStep, OperationState, ReportBatchCheck, project_rows
+from .pause_settlement import EMPTY_PAUSE_SETTLEMENT, PauseSettlement, settle_batch_pauses
+from .production_report_check import BatchStep, OperationState, ReportBatchCheck, ReportTrack
 from .production_report_dependencies import ReportDependencies
+from .production_report_resources import (
+    MachineGrant,
+    ReportResourceValidator,
+    keeps_actual_pair,
+    reject_external_inapplicable,
+)
 from .production_report_validation import (
     AdmittedReportTarget,
-    ReportResourceValidator,
     admit_report_target,
+    adopted_before_projection,
     execution_facts_changed,
+    project_adopted_rows,
     require_current_plan_task,
 )
 
@@ -49,12 +58,17 @@ def normalize_items(items: Any, *, parsed_times: Dict[str, datetime]) -> List[Di
 @dataclass(frozen=True)
 class PreparedReportBatch:
     """一批已逐行准入、整批核对过的报工：``rows`` 是逐行结果，``appended`` 是要写入的修订（报工与修订编号已分配，
-    录入时刻到提交时再盖），``operation_refs`` 是涉及的工序，``prepared_at`` 是准备时的时钟。"""
+    录入时刻到提交时再盖），``operation_refs`` 是涉及的工序，``prepared_at`` 是准备时的时钟，``machine_grants`` 是
+    要随这批报工永久加入的 (工号, 设备编号) 授权：现场表单在人员只凭技能对得上时选了「永久加入授权并提交」，这批在
+    同一写事务里核过它们都还没有授权行（``ReportResourceValidator.validate``）。"""
 
     rows: List[Dict[str, Any]]
     appended: List[Dict[str, Any]]
     operation_refs: List[str]
     prepared_at: datetime
+    machine_grants: Tuple[MachineGrant, ...]
+    pause_settlement: PauseSettlement
+    preview_deltas: Optional[Dict[str, Dict[str, Any]]]
 
     def materialize(self, now: datetime) -> None:
         """Stamp commit-time timestamps onto the already-allocated report/revision identities."""
@@ -68,15 +82,63 @@ class PreparedReportBatch:
             row["revision_at"] = stamp
 
 
-def _merge(action, original, patch):
+def _temporary_cover(payload, values, old) -> bool:
+    """这条修订是否按仅本次临时顶班登记：载荷给了就按载荷；没给时新报工为否，已有报工沿用原记录，但换了实际设备或
+    人员就按否重新核验（顶班只对原来那一对人员设备成立）。"""
+    if "temporary_cover" in payload:
+        return payload["temporary_cover"]
+    return old is not None and old["temporary_cover"] and keeps_actual_pair(values, old)
+
+
+def _merge(action, original, patch, *, from_file: bool):
     values = dict(original)
     for key in REPORT_FIELDS:
         if key not in patch:
             continue
         if action == "supplement" and original[key] not in (None, "") and original[key] != patch[key]:
-            reject("已有的报工记录不能用「补齐」盖掉。请改用「更正」。", "constraint_conflict", 409)
+            message = (
+                "文件导入只能补齐原报工的空项，不能改动已经填过的内容。请在文件里恢复原值，或到「现场记录」打开原单点「更正」。"
+                if from_file
+                else "已有的报工记录不能用「补齐」盖掉。请改用「更正」。"
+            )
+            reject(message, "constraint_conflict", 409)
         values[key] = patch[key]
     return values
+
+
+def _revision_reason(item: Mapping[str, Any], action: str, *, from_file: bool) -> str:
+    """实际形成已有报工修订时的原因：更正与表单手写原因原样保留；补齐未填（或仅空白）时按真实入口生成缺省说明。"""
+    if from_file:
+        return "Excel 导入补齐原报工"
+    if item["action"] == "create":
+        return "表单补齐原报工"
+    reason = item["payload"]["reason"]
+    if action == "supplement" and not reason.strip():
+        return "表单补齐原报工"
+    return reason
+
+
+# 已结案原单修改锁定项的拒绝说明，键为 (from_file, hours_applicable)。
+_CLOSED_OUT_LOCKED_MESSAGES: Dict[Tuple[bool, bool], str] = {
+    (True, True): (
+        "已结案批次不能修改数量、实际起止时间与实际设备人员。"
+        "请恢复锁定列原值；保留原报工编号仅可补齐空备注，"
+        "自制工序修改有效工时或已填备注请到「现场记录」打开原单点「更正」。"
+    ),
+    (True, False): (
+        "已结案批次不能修改数量、实际起止时间与实际设备人员。"
+        "请恢复锁定列原值；保留原报工编号仅可补齐空备注，"
+        "修改已填备注请到「现场记录」打开原单点「更正」，外协工序不填有效工时。"
+    ),
+    (False, True): (
+        "已结案批次的自制原单仅可补齐空备注，或点「更正」修改有效工时与备注；"
+        "数量、实际起止时间、实际设备人员与临时顶班不能修改，也不能加设备授权。"
+    ),
+    (False, False): (
+        "已结案批次的外协原单仅可维护备注，不填有效工时；"
+        "数量、实际起止时间、实际设备人员与临时顶班不能修改，也不能加设备授权。"
+    ),
+}
 
 
 _NEW_REPORT_DEFAULTS: Dict[str, Any] = {key: ("" if key == "remark" else None) for key in REPORT_FIELDS}
@@ -98,6 +160,7 @@ def _new_row(
     task,
     values,
     *,
+    temporary_cover: bool,
     actor,
     stamp,
     row_number,
@@ -112,25 +175,62 @@ def _new_row(
             "recorded_against_task_ref": task["task_ref"], "recorded_against_plan_ref": task["plan_ref"],
             "source": payload["source"], "recorded_at": stamp,
             "revision_ref": new_ref(), "sequence": 1, "previous_revision_ref": None, "action": "create",
-            "values": values, "reason": "", "local_operator": actor, "declared_operator": payload["declared_operator"],
-            "revision_at": stamp, "receipt_ref": None}
+            "values": values, "temporary_cover": temporary_cover, "reason": "", "local_operator": actor,
+            "declared_operator": payload["declared_operator"], "revision_at": stamp, "receipt_ref": None}
 
 
 def _result(index, item, row, result, action=None):
     return {"row_number": index, "action": action or row["action"], "ref": item["ref"], "report_ref": row["report_ref"],
             "report_no": row["report_no"], "revision_ref": row["revision_ref"], "operation_ref": row["operation_ref"],
+            "reason": "" if result == "unchanged" else row["reason"],
             "result": result}
 
 
-def _resource_refs(items, operation_refs, facts, closed_out) -> Set[str]:
-    """要按今天的设备人员复核的报工引用的设备人员；已结案工序的报工不复核（见 ``_BatchRows.add``）。"""
+def _resource_refs(
+    items: Sequence[Mapping[str, Any]],
+    operation_refs: Sequence[str],
+    target_report_refs: Sequence[Optional[str]],
+    facts: Mapping[str, Any],
+    closed_out: FrozenSet[str],
+) -> Set[str]:
+    """只预载本批真正会进入 ``ReportResourceValidator.validate`` 复核的设备与人员：
+    已结案与外协工序不复核；新建行只取载荷，已有报工行取载荷与该目标原报工的最终生效资源对，不扫同工序其余历史报工。"""
     fields = ("actual_machine_ref", "actual_operator_ref")
-    refs = {item["payload"][field] for item, operation_ref in zip(items, operation_refs)
-            if operation_ref not in closed_out for field in fields if item["payload"].get(field)}
-    refs.update(history[-1]["values"][field] for operation_ref, group in facts["reports"].items()
-                if operation_ref not in closed_out
-                for history in group.values() for field in fields if history[-1]["values"][field])
+    refs: Set[str] = set()
+    operations = facts["operations"]
+    reports = facts["reports"]
+    for item, operation_ref, target_report_ref in zip(items, operation_refs, target_report_refs):
+        if operation_ref in closed_out:
+            continue
+        operation = operations.get(operation_ref)
+        if operation is None or operation["source"] == "external":
+            continue
+        payload = item["payload"]
+        history = reports.get(operation_ref, {}).get(target_report_ref) if target_report_ref is not None else None
+        old_values = history[-1]["values"] if history else None
+        for field in fields:
+            value = payload[field] if field in payload else (old_values[field] if old_values is not None else None)
+            if value:
+                refs.add(value)
     return refs
+
+
+def _target_report_ref(
+    item: Mapping[str, Any],
+    operation_ref: str,
+    supplement_target: Optional[str],
+    preloaded_by_number: Mapping[str, Any],
+) -> Optional[str]:
+    if supplement_target is not None:
+        return supplement_target
+    if item["action"] != "create":
+        return item["ref"]
+    if item["payload"]["source"] == "excel":
+        report_no = item["payload"].get("report_no")
+        existing = preloaded_by_number.get(report_no) if report_no else None
+        if existing is not None and existing["operation_ref"] == operation_ref and not existing["voided"]:
+            return existing["report_ref"]
+    return None
 
 
 class _BatchRows:
@@ -139,7 +239,7 @@ class _BatchRows:
     def __init__(self, before: Dict[str, Any], before_projections: Dict[str, ExecutionProjection],
                  closed_out: FrozenSet[str], resources: ReportResourceValidator, by_number: Dict[str, Any], *,
                  actor: str, parsed_times: Dict[str, datetime], now: datetime,
-                 generated_report_nos: AbstractSet[str]):
+                 generated_report_nos: AbstractSet[str], collect_preview_deltas: bool):
         self.before, self.before_projections, self.closed_out = before, before_projections, closed_out
         self.resources, self.by_number, self.actor, self.parsed_times = resources, by_number, actor, parsed_times
         self.generated_report_nos = generated_report_nos
@@ -152,6 +252,8 @@ class _BatchRows:
         self.rows: List[Dict[str, Any]] = []
         self.appended: List[Dict[str, Any]] = []
         self.steps: List[BatchStep] = []
+        self.machine_grants: List[MachineGrant] = []
+        self.preview_deltas: Optional[Dict[str, Dict[str, Any]]] = {} if collect_preview_deltas else None
 
     def add(self, item, operation_ref: str, index: int, target: AdmittedReportTarget):
         action = target.action
@@ -175,46 +277,76 @@ class _BatchRows:
                 self.facts, operation_ref, task_ref=item["ref"] if action == "create" else None
             )
         )
-        values = self._values(item["payload"], operation_ref, action, old, closed_out=closed_out)
+        payload = item["payload"]
+        from_file = target.from_file
+        operation = self.before["operations"][operation_ref]
+        values = self._values(
+            payload, operation_ref, operation, action, old, closed_out=closed_out, from_file=from_file
+        )
+        cover, grant = _temporary_cover(payload, values, old), payload["grant_machine_permission"]
+        reject_external_inapplicable(operation, values, temporary_cover=cover, grant_permission=grant,
+                                     from_file=from_file)
         validate_actual_values(values, self.now, parsed_times=self.parsed_times)
         # 已结案的原报工设备人员与起止都保持原值，不按今天的设备人员有效性复核。
         if not closed_out:
-            self.resources.validate(self.before["operations"][operation_ref], values,
-                                    previous_values=old["values"] if old is not None else None)
+            pair = self.resources.validate(operation, values, temporary_cover=cover, grant_permission=grant,
+                                           previous=old, from_file=from_file)
+            if pair is not None:
+                self.machine_grants.append(pair)
         if old is None:
-            row = _new_row(item, operation_ref, task, values, actor=self.actor, stamp=self.stamp, row_number=index,
-                           generated_report_nos=self.generated_report_nos)
+            row = _new_row(item, operation_ref, task, values, temporary_cover=cover, actor=self.actor, stamp=self.stamp,
+                           row_number=index, generated_report_nos=self.generated_report_nos)
             self.by_number[row["report_no"]] = row
-        elif values == old["values"]:
+        elif values == old["values"] and cover == old["temporary_cover"]:
             self.rows.append(_result(index, item, old, "unchanged", action=action))
             return
         else:
-            payload = item["payload"]
+            reason = _revision_reason(item, action, from_file=from_file)
             row = dict(old, revision_ref=new_ref(), sequence=old["sequence"] + 1, previous_revision_ref=old["revision_ref"],
-                       action=action, values=values, reason=payload.get("reason", "Excel 导入补齐原报工"),
+                       action=action, values=values, temporary_cover=cover, reason=reason,
                        local_operator=self.actor, declared_operator=payload["declared_operator"],
                        revision_at=self.stamp, receipt_ref=None)
-        is_fact_step = old is None or any(values[key] != old["values"][key] for key in REQUIRED_FIELDS)
+        if self.preview_deltas is not None:
+            if old is None:
+                self.preview_deltas[row["revision_ref"]] = {
+                    key: values[key] for key in REPORT_FIELDS if values[key] not in (None, "")
+                }
+            else:
+                old_values = old["values"]
+                self.preview_deltas[row["revision_ref"]] = {
+                    key: values[key] for key in REPORT_FIELDS if values[key] != old_values[key]
+                }
+        is_fact_step = (old is None or cover != old["temporary_cover"]
+                        or any(values[key] != old["values"][key] for key in REQUIRED_FIELDS))
         self.steps.append(BatchStep(len(self.steps) + 1, index, operation_ref, row["report_ref"], row, is_fact_step))
         self._record(row)
         self.appended.append(row)
         self.rows.append(_result(index, item, row, "committed"))
 
-    def _values(self, payload, operation_ref, action, old, *, closed_out):
+    def _values(self, payload, operation_ref, operation, action, old, *, closed_out, from_file: bool):
         """这一行之后的报工各项：新报工按填写的取值，已有报工按补齐、更正合并到它的最新修订上。"""
         if old is None:
             require_actual_data(payload)
             if self.before_projections[operation_ref].completion_basis == "complete_reports":
-                reject("这道工序已经报完工，用「新增」不能把完工撤掉。请改用「更正」并填写原因。", "constraint_conflict", 409)
+                message = (
+                    "这道工序已经报完工，不能通过文件新增报工。请删掉这一行；如需修改原报工，请到「现场记录」打开原单点「更正」。"
+                    if from_file
+                    else "这道工序已经报完工，用「新增」不能把完工撤掉。请改用「更正」并填写原因。"
+                )
+                reject(message, "constraint_conflict", 409)
             return new_report_values(payload)
         if closed_out:
-            # 已结案退出的工序只有补齐、更正走到这里（新增已被写入许可拒绝），只能改有效工时和备注。
+            # 已结案退出的工序只有补齐、更正走到这里（新增已被写入许可拒绝），自制仅可改有效工时和备注，外协仅可改备注。
             # 先于补齐的“不能盖掉已填项”核对：Excel 补齐与表单更正改到锁定项都报同一个锁定。
             locked = tuple(key for key in CLOSED_OUT_LOCKED_FIELDS if key in payload and payload[key] != old["values"][key])
+            if payload.get("temporary_cover", old["temporary_cover"]) != old["temporary_cover"]:
+                locked += ("temporary_cover",)
+            if payload["grant_machine_permission"]:
+                locked += ("grant_machine_permission",)
             if locked:
-                reject("已结案批次仅允许补齐或更正有效工时和备注，数量、实际起止时间与实际设备人员不能修改。",
-                       "closed_out_field_locked", 409, fields=locked)
-        return _merge(action, old["values"], payload)
+                message = _CLOSED_OUT_LOCKED_MESSAGES[(from_file, processing_hours_apply(operation["source"]))]
+                reject(message, "closed_out_field_locked", 409, fields=locked)
+        return _merge(action, old["values"], payload, from_file=from_file)
 
     def _record(self, row):
         """把修订接到这条报工的链尾；工序报工组与报工链第一次被追加时各复制一次。"""
@@ -228,45 +360,58 @@ class _BatchRows:
             self._copied_chains.add(report_ref)
         group[report_ref].append(row)
 
-    def operation_state(self, after: ExecutionProjection, op_steps: List[BatchStep], *, single: bool) -> OperationState:
+    def operation_state(self, after: ExecutionProjection, op_steps: List[BatchStep]) -> OperationState:
         op_ref = after.operation_ref
-        existing_facts, existing_after = self._existing(after, op_steps)
-        # 已结案退出当前正式计划的工序不再按正式安排和已采用依据保护。
-        protected = bool(existing_facts) and op_ref not in self.closed_out
-        # 只改备注的修订不动执行事实，不用比对事实签名；一步修订里 existing_after 即 after，未改执行事实（如仅改有效工时）不触发采用与前后道核对。
-        facts_changed = (
-            any(step.is_fact_step for step in op_steps)
-            and execution_facts_changed(self.before_projections[op_ref], after)
-        )
-        check_adopted = (
-            single
-            and protected
-            and facts_changed
-            and existing_facts[0].row["recorded_against_plan_ref"] != self.before["current_tasks"][op_ref]["plan_ref"]
-        )
+        before_proj = self.before_projections[op_ref]
+        all_steps = tuple(op_steps)
+        all_facts = tuple(step for step in all_steps if step.is_fact_step)
+        all_track = ReportTrack(all_steps, all_facts, after)
+        facts_changed = bool(all_facts) and execution_facts_changed(before_proj, after)
+        # 已结案退出当前正式计划的工序不再按已采用依据保护；adopted 轨仅从版前有效原单子集投影。
+        if op_ref not in self.closed_out:
+            plan_ref = self.before["current_tasks"][op_ref]["plan_ref"]
+            adopted_steps = tuple(
+                step for step in all_steps if step.row["recorded_against_plan_ref"] != plan_ref
+            )
+            adopted_facts = tuple(step for step in adopted_steps if step.is_fact_step)
+            if adopted_facts:
+                adopted_before = adopted_before_projection(self.before, before_proj, op_ref, plan_ref)
+                if adopted_before is before_proj and len(adopted_facts) == len(all_facts):
+                    adopted_after = after
+                else:
+                    adopted_after = project_adopted_rows(
+                        self.before, op_ref, plan_ref, [step.row for step in adopted_steps]
+                    )
+                adopted = ReportTrack(adopted_steps, adopted_facts, adopted_after)
+                check_adopted = (
+                    facts_changed
+                    if adopted_before is before_proj and adopted_after is after
+                    else execution_facts_changed(adopted_before, adopted_after)
+                )
+            else:
+                adopted_before = before_proj
+                adopted = ReportTrack((), (), before_proj)
+                check_adopted = False
+        else:
+            adopted_before = before_proj
+            adopted = ReportTrack((), (), before_proj)
+            check_adopted = False
         return OperationState(
-            after=after,
-            existing_after=existing_after,
-            existing_facts=existing_facts,
+            all=all_track,
+            adopted=adopted,
+            adopted_before=adopted_before,
             check_adopted=check_adopted,
-            check_conflicts=facts_changed,
-            plan_protected=facts_changed and protected,
+            check_conflicts=facts_changed or check_adopted,
         )
 
-    def _existing(self, after: ExecutionProjection, op_steps: List[BatchStep]):
-        """本批对批前已有报工的修订里涉及报工数据项（非仅备注）的步骤，及只走这些既有报工修订的终态投影。"""
-        op_ref = after.operation_ref
-        pre_existing = self.before["reports"].get(op_ref, {})
-        existing = [step for step in op_steps if step.report_ref in pre_existing]
-        existing_facts = tuple(step for step in existing if step.is_fact_step)
-        if not existing_facts:
-            return existing_facts, self.before_projections[op_ref]
-        if len(existing) == len(op_steps):
-            return existing_facts, after
-        return existing_facts, project_rows(self.before, op_ref, [step.row for step in existing])
 
-
-def _check(ledger, ledger_scope, batch: _BatchRows) -> None:
+def _check(
+    ledger,
+    ledger_scope,
+    batch: _BatchRows,
+    *,
+    dependencies: Optional[ReportDependencies] = None,
+) -> PauseSettlement:
     steps_by_op: Dict[str, List[BatchStep]] = {}
     for step in batch.steps:
         steps_by_op.setdefault(step.operation_ref, []).append(step)
@@ -274,19 +419,19 @@ def _check(ledger, ledger_scope, batch: _BatchRows) -> None:
     # 只改了备注的工序执行事实不变，直接沿用批前投影。
     fact_ops = {step.operation_ref for step in batch.steps if step.is_fact_step}
     projections = {ref: project_loaded_operation(facts, ref) if ref in fact_ops else before[ref] for ref in facts["operations"]}
-    single = len(batch.steps) == 1
-    states = {ref: batch.operation_state(after, steps_by_op[ref], single=single)
+    states = {ref: batch.operation_state(after, steps_by_op[ref])
               for ref, after in projections.items() if ref in steps_by_op}
-    dependencies = ReportDependencies(ledger_scope, projections)
-    dependencies.prepare(facts["operations"][ref] for ref, state in states.items() if state.check_conflicts)
-    downstream_refs = dependencies.downstream_refs(
-        facts["operations"][ref] for ref, state in states.items() if state.plan_protected)
-    task_map = ledger.task_map(ledger_scope, downstream_refs, facts["plan"]["plan_ref"]) if downstream_refs else {}
+    if dependencies is None:
+        dependencies = ReportDependencies(ledger_scope, projections)
+    else:
+        dependencies.projected = projections
+    dependencies.prepare([facts["operations"][ref] for ref, state in states.items() if state.check_conflicts])
     ReportBatchCheck(
         ledger=ledger, ledger_scope=ledger_scope, before=batch.before, before_projections=before,
         parsed_times=batch.parsed_times, closed_out=batch.closed_out, dependencies=dependencies,
-        task_map=task_map, steps=batch.steps, steps_by_op=steps_by_op, states=states,
+        steps=batch.steps, states=states,
     ).run()
+    return settle_batch_pauses(ledger.progress_repo, facts, projections, fact_ops=fact_ops, steps_by_op=steps_by_op)
 
 
 def _open_batch(
@@ -295,17 +440,32 @@ def _open_batch(
     actor,
     *,
     operation_refs: Sequence[str],
+    target_report_refs: Sequence[Optional[str]],
     before: Dict[str, Any],
     closed_out: FrozenSet[str],
     parsed_times: Dict[str, datetime],
     clock,
     preloaded_by_number: Dict[str, Any],
     generated_report_nos: AbstractSet[str],
+    preloaded_before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
+    collect_preview_deltas: bool = False,
 ) -> _BatchRows:
     resources = ReportResourceValidator(ledger.conn)
-    resources.preload(_resource_refs(items, operation_refs, before, closed_out))
+    refs = _resource_refs(items, operation_refs, target_report_refs, before, closed_out)
+    if refs:
+        resources.preload(refs)
     now = clock()
-    before_projections = project_loaded_fact_map(before).by_ref
+    if preloaded_before_projections:
+        before_projections = {
+            ref: (
+                preloaded_before_projections[ref]
+                if ref in preloaded_before_projections
+                else project_loaded_operation(before, ref)
+            )
+            for ref in before["operations"]
+        }
+    else:
+        before_projections = project_loaded_fact_map(before).by_ref
     return _BatchRows(
         before,
         before_projections,
@@ -316,17 +476,26 @@ def _open_batch(
         parsed_times=parsed_times,
         now=now,
         generated_report_nos=generated_report_nos,
+        collect_preview_deltas=collect_preview_deltas,
     )
 
 
-def _finish_batch(ledger, ledger_scope, batch: _BatchRows) -> PreparedReportBatch:
-    if batch.steps:
-        _check(ledger, ledger_scope, batch)
+def _finish_batch(
+    ledger,
+    ledger_scope,
+    batch: _BatchRows,
+    *,
+    dependencies: Optional[ReportDependencies] = None,
+) -> PreparedReportBatch:
+    settlement = (
+        _check(ledger, ledger_scope, batch, dependencies=dependencies)
+        if batch.steps
+        else EMPTY_PAUSE_SETTLEMENT
+    )
     return PreparedReportBatch(
-        rows=batch.rows,
-        appended=batch.appended,
-        operation_refs=list(batch.before["operations"]),
-        prepared_at=batch.now,
+        rows=batch.rows, appended=batch.appended, operation_refs=list(batch.before["operations"]),
+        prepared_at=batch.now, machine_grants=tuple(batch.machine_grants), pause_settlement=settlement,
+        preview_deltas=batch.preview_deltas,
     )
 
 
@@ -349,6 +518,7 @@ def prepare_admitted_report(
         [item],
         actor,
         operation_refs=[operation_ref],
+        target_report_refs=[target.report_ref],
         before=before,
         closed_out=closed_out,
         parsed_times=parsed_times,
@@ -378,20 +548,31 @@ def prepare_report_batch(
     preloaded_by_number: Dict[str, Any],
     supplement_targets: Sequence[Optional[str]],
     generated_report_nos: AbstractSet[str],
+    from_file: bool,
+    dependencies: Optional[ReportDependencies] = None,
+    before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
+    collect_preview_deltas: bool = False,
 ) -> PreparedReportBatch:
     """Admit every normalized row in order, simulate its revision and check the whole batch; raises the first rejection."""
     # 文件按单号补齐：早查已确认的同工序活跃补齐目标直接复用，未命中的走动态索引（含本批前序行新增的单号与别的工序单号）。
+    target_report_refs = [
+        _target_report_ref(item, operation_ref, supplement_target, preloaded_by_number)
+        for item, operation_ref, supplement_target in zip(items, operation_refs, supplement_targets)
+    ]
     batch = _open_batch(
         ledger,
         items,
         actor,
         operation_refs=operation_refs,
+        target_report_refs=target_report_refs,
         before=before,
         closed_out=closed_out,
         parsed_times=parsed_times,
         clock=clock,
         preloaded_by_number=preloaded_by_number,
         generated_report_nos=generated_report_nos,
+        preloaded_before_projections=before_projections,
+        collect_preview_deltas=collect_preview_deltas,
     )
     for index, (item, operation_ref, supplement_target) in enumerate(
         zip(items, operation_refs, supplement_targets), 1
@@ -404,9 +585,10 @@ def prepare_report_batch(
                 batch.by_number,
                 closed_out,
                 supplement_target=supplement_target,
+                from_file=from_file,
             )
             batch.add(item, operation_ref, index, target)
         except WorkbenchCommandRejected as exc:
             exc.row_number = index
             raise
-    return _finish_batch(ledger, ledger_scope, batch)
+    return _finish_batch(ledger, ledger_scope, batch, dependencies=dependencies)

@@ -7,11 +7,8 @@ from core.models.resource_capabilities import active_capability_pairs, supports_
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.process.template_hours import ProcessTemplateHours
 from core.services.process.template_source import external_group_issues, group_suppliers_consistent
-from core.services.process.workflow_state import reset_group_hours_confirmations
 from data.repositories.external_group_repo import ExternalGroupRepository
 from data.repositories.part_operation_repo import PartOperationRepository
-
-from .zero_hours import require_zero_confirmation
 
 
 def exact_operations(payload, operations):
@@ -84,7 +81,7 @@ def prepare_source(payload, operations, identities, *, catalog):
 
 
 def source_op_updates(changes, operations):
-    """Build each changed operation's field-update dict once for both stage validation and persistence."""
+    """Build each changed operation's field-update dict once for persistence."""
     old_types = {op["id"]: op["op_type_id"] for op in operations}
     updates = {}
     for source, type_key, supplier, key in changes:
@@ -92,8 +89,6 @@ def source_op_updates(changes, operations):
             "source": source,
             "op_type_id": type_key,
             "supplier_id": supplier,
-            "source_confirmed_at": None,
-            "hours_confirmed_at": None,
         }
         if old_types[key] != type_key:
             fields.update(setup_hours=None, unit_hours=None, ext_days=None)
@@ -141,7 +136,7 @@ def _merged_hours_groups(payload, active, groups):
 def _hours_fields(row, old, merged_keys):
     expected = {"ref", "setup_hours", "unit_hours"} if old["source"] == "internal" else {"ref", "external_days"}
     if old["source"] not in OPERATION_SOURCES or set(row) != expected:
-        raise WorkbenchCommandRejected("hours_source_mismatch", "填的工时项要和这道工序已确认的归属对上。", 422)
+        raise WorkbenchCommandRejected("hours_source_mismatch", "填的工时项要和这道工序的归属对上。", 422)
     if old["source"] == "external" and old["ext_group_id"] in merged_keys:
         # The effective value is the group total. Preserve the member's prior value
         # as the starting point if the user later dissolves this stage.
@@ -155,38 +150,20 @@ def _hours_fields(row, old, merged_keys):
     return {("ext_days" if key == "external_days" else key): value for key, value in row.items() if key != "ref"}
 
 
-def prepare_hours(payload, operations, groups, *, workflow):
+def prepare_hours(payload, operations, groups):
     """Each active operation's submitted hours and each merged group's changed total; whether an operation's hours
     changed is judged where they are written."""
     active = exact_operations(payload, operations)
     merged = _merged_hours_groups(payload, active, groups)
     merged_keys = {row["group_id"] for row in merged.values()}
     updates = [(active[row["ref"]], _hours_fields(row, active[row["ref"]], merged_keys)) for row in payload["operations"]]
-    require_zero_confirmation([(active[row["ref"]], row) for row in payload["operations"]],
-                              payload["confirm_zero_unit_hours"], workflow=workflow)
     group_updates = [(merged[row["ref"]], row["total_days"]) for row in payload["groups"]
                      if merged[row["ref"]]["total_days"] != row["total_days"]]
     return updates, group_updates
 
 
-def revise_group_cycles(conn, group_updates, *, already_reset_parts):
-    """Set each merged group's changed total cycle and reset its members' hours confirmations."""
-    if not group_updates:
-        return
-    group_repo = ExternalGroupRepository(conn)
-    for group, days in group_updates:
-        group_repo.set_total_days(group["group_id"], days)
-    reset_group_hours_confirmations(
-        conn,
-        [group["group_id"] for group, _days in group_updates],
-        part_nos=[
-            group["part_no"] for group, _days in group_updates if group["part_no"] not in already_reset_parts
-        ],
-    )
-
-
 def hours_op_changes(updates):
-    """Diff each operation's submitted hours once for both stage validation and persistence."""
+    """Diff each operation's submitted hours once for persistence."""
     result = []
     for old, fields in updates:
         diff = {key: value for key, value in fields.items() if old[key] != value}
@@ -195,11 +172,13 @@ def hours_op_changes(updates):
     return result
 
 
-def apply_prepared_hours(conn, prepared, *, op_changes) -> None:
-    updates, group_updates = prepared
-    reset_parts = set()
+def apply_prepared_hours(conn, op_changes, group_updates) -> None:
+    """Write the hours form's or file's already-diffed ``op_changes``, ``(operation id, changed columns)``, and each
+    merged group's changed total cycle among ``group_updates``, ``(group, days)``; workflow stamps are settled
+    afterwards by the caller."""
     if op_changes:
-        part_no = updates[0][0]["part_no"]
-        ProcessTemplateHours(conn).apply_part_changes(part_no, op_changes)
-        reset_parts.add(part_no)
-    revise_group_cycles(conn, group_updates, already_reset_parts=reset_parts)
+        ProcessTemplateHours(conn).apply_part_changes(op_changes)
+    if group_updates:
+        group_repo = ExternalGroupRepository(conn)
+        for group, days in group_updates:
+            group_repo.set_total_days(group["group_id"], days)

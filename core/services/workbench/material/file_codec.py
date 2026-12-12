@@ -1,15 +1,15 @@
 """Bytes-only material CSV/XLSX codec, using the repository's pinned openpyxl.
 
-Headers are the exported Chinese HEADERS only; business_code is required.
+Headers are the exported Chinese HEADERS only (facts/file_headers.match_headers); business_code is required.
 Missing columns and empty cells mean omission. The literal \\N means null (only
 spec/unit/remark can be cleared). Double an initial backslash for literal text.
-CSV is UTF-8 (optional BOM); exported text has one reversible apostrophe prefix
+CSV reads as UTF-8 (optional BOM), or strictly as GB18030 when it is not valid
+UTF-8; exported CSV is UTF-8 with BOM. Exported text has one reversible apostrophe prefix
 to prevent formula execution and automatic identifier/date coercion. XLSX text
 is explicitly typed as text, never formulas. stock_qty is written as the shortest
 exact decimal text in both formats and text numbers are read back as numbers.
-Numeric XLSX IDs are rejected by
-the input contract, since any lost leading zeros cannot be recovered reliably.
-created_at is an optional reference column, not an importable timestamp.
+Integer XLSX ID cells read as integer text (code_text); other non-text IDs are
+cell errors. created_at is an optional reference column, not an importable timestamp.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from core.models.workbench_material_file import (
     HEADER_FIELDS,
     HEADERS,
     IMPORT_ROW_LIMIT,
+    REQUIRED,
     STATUS_LABELS,
     STATUS_VALUES,
     table_descriptor,
@@ -42,18 +43,25 @@ from core.services.common.excel_templates import (
 )
 from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
 from core.services.workbench.facts.file_codec import NUMBER
-from core.services.workbench.facts.file_source import FileReadMessages, has_extra_columns, source_rows
+from core.services.workbench.facts.file_headers import match_headers
+from core.services.workbench.facts.file_source import (
+    FileReadMessages,
+    cell_filled,
+    code_text,
+    has_extra_columns,
+    source_rows,
+)
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.services.workbench.facts.table_cells import number_text
 
 _CLEARABLE = ("spec", "unit", "remark")
 _SPOOL_BYTES = 4 * 1024 * 1024
 _READ_MESSAGES = FileReadMessages(
-    csv_encoding="请将 CSV 保存为 UTF-8 编码。",
+    csv_encoding="CSV 的文字编码认不出来，请用 Excel 重新另存为 CSV。",
     csv_format="CSV 格式错误，请核对引号和分隔符。",
     xlsx_empty="这个 XLSX 里没有工作表，请核对文件格式和内容。",
     xlsx_read="XLSX 文件读取失败，请核对文件格式和内容。",
-    xlsx_cell="不接受公式或 Excel 错误单元格，请提供实际值。",
+    xlsx_error="不接受显示为 Excel 错误值的单元格，请提供实际值。",
 )
 
 
@@ -61,20 +69,12 @@ def _file_error(message, row=1, field="file"):
     return ValidationError(message, field=field, details={"row": row})
 
 
-def _headers(values):
-    fields = []
-    for value in values:
-        if type(value) is not str or value not in HEADER_FIELDS:
-            raise _file_error("表头里有认不出的列或空列，只能用系统认识的物料列。", field="headers")
-        fields.append(HEADER_FIELDS[value])
-    if "business_code" not in fields:
-        raise _file_error("缺少物料编号列。", field="headers")
-    if len(set(fields)) != len(fields):
-        raise _file_error("表头里有重复的列。", field="headers")
-    return fields
+_REQUIRED_HEADERS = {field: header for header, field in HEADER_FIELDS.items() if field in REQUIRED}
 
 
 def _decode_value(value, field, file_format):
+    if field == "business_code":
+        value = code_text(value, field)
     if type(value) is str:
         if "\x00" in value:
             raise ValidationError("这一格含有不支持的空字符，请删除后重新导入。", field=field)
@@ -95,7 +95,7 @@ def _decode_value(value, field, file_format):
             value = float(value)
     if field == "status":
         if type(value) is not str or value not in STATUS_VALUES:
-            raise ValidationError("状态只能填启用或停用，这一行没有导入。请照下拉选项填写。", field="status")
+            raise ValidationError("状态只能填启用或停用，这一行没有导入。", field="status")
         return STATUS_VALUES[value]
     return value
 
@@ -107,8 +107,8 @@ def _parse_row(number, values, cell_errors, fields, file_format):
     for index, field in enumerate(fields):
         value = values[index] if index < len(values) else None
         if field == "created_at":
-            if value is not None and value != "":
-                parsed[field] = value
+            if cell_filled(values, cell_errors, index):
+                parsed[field] = None if index in cell_errors else value
         elif index in cell_errors:
             errors.append({"row": number, "field": field, "code": "invalid_input", "message": cell_errors[index]})
         elif value is not None and value != "":
@@ -129,7 +129,7 @@ def read_material_file(content: bytes, file_format: str):
         header = next(source, None)
         if header is None or header[2]:
             raise _file_error("文件缺少有效的物料表头。", field="headers")
-        fields = _headers(header[1])
+        fields = match_headers(header[1], HEADER_FIELDS, _REQUIRED_HEADERS, error=_file_error)
         result = []
         for number, values, errors in source:
             if not errors and all(v is None or v == "" for v in values):

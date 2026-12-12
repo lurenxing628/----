@@ -46,7 +46,15 @@ def permission_rows(state):
 
 
 def _related(value):
-    return {"ref": value["identity"]["ref"], "business_code": value["identity"]["entity_key"], "label": value["record"]["name"]}
+    identity, record = value["identity"], value["record"]
+    kind = identity["kind"]
+    return {
+        "ref": identity["ref"],
+        "business_code": identity["entity_key"],
+        "label": record["name"],
+        "status": None if kind == "op_type" else public_resource_status(kind, record["status"], None),
+        "fields": {"category": record["category"]} if kind == "op_type" else {},
+    }
 
 
 def project_resource(kind, identity, state, *, availability=None):

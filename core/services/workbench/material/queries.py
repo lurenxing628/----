@@ -98,8 +98,7 @@ class MaterialFactScope:
         return [self._record(row) for row in rows]
 
     def metrics(self, query: MaterialPageRequest):
-        return {"scope": "filtered", "counts": self._counts(query),
-                "basis": {"low_stock": "尚未设置低库存阈值。"}}
+        return {"scope": "filtered", "counts": self._counts(query), "basis": {}}
 
     def _counts(self, query: MaterialPageRequest):
         """One SQL count per toolbar scope and column filters; filters narrow it to the matched codes.

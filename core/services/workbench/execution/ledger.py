@@ -1,7 +1,7 @@
 """Public SELECT-only ledger queries, usable inside an existing plan read snapshot."""
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from core.services.common.plan_catalog import PlanCatalog
 from core.services.execution.ledger_reader import (
@@ -22,14 +22,13 @@ def resource_collections(rows):
     }
 
 
-def _effective_resource_refs(facts, *, include_history: bool):
+def _effective_resource_refs(facts):
     """Every machine and operator the loaded effective reports record, as ``project_loaded_operation`` gives
     them to its reports: a fully read report's latest revision values, an active row's own columns."""
     voids = facts["voids"]
     values = [history[-1]["values"] for group in facts["reports"].values()
               for report_ref, history in group.items() if report_ref not in voids]
-    if not include_history:
-        values.extend(row for rows in facts["active_reports"].values() for row in rows)
+    values.extend(row for rows in facts["active_reports"].values() for row in rows)
     return {value[key] for value in values for key in ("actual_machine_ref", "actual_operator_ref") if value[key]}
 
 
@@ -81,15 +80,20 @@ class ExecutionLedgerService(ExecutionLedgerReader):
     def workspace_window(
         self,
         scope: ExecutionLedgerReadScope,
-        plan_ref,
         operation_refs,
         *,
+        comparison_plan_ref=None,
+        comparison_task_refs: Optional[Mapping[str, str]] = None,
         include_history: bool,
         event_limit: Optional[ReportEventLimit],
     ) -> LedgerWindow:
         """Inside the ledger snapshot: the window's stored facts, charged to ``event_limit`` while they load and
-        before any resource read, and the resources their effective reports record. Nothing is projected."""
-        facts = self.load(scope, operation_refs, comparison_plan_ref=plan_ref, include_history=include_history,
+        before any resource read, and the resources their effective reports record. Nothing is projected.
+
+        The comparison side is ``load``'s: a plan whose archived tasks are read, or the task refs the caller already
+        holds, never both."""
+        facts = self.load(scope, operation_refs, comparison_plan_ref=comparison_plan_ref,
+                          comparison_task_refs=comparison_task_refs, include_history=include_history,
                           event_limit=event_limit)
-        refs = _effective_resource_refs(facts, include_history=include_history)
+        refs = _effective_resource_refs(facts)
         return LedgerWindow(facts, include_history, self.resources(scope, refs))

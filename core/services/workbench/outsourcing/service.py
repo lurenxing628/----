@@ -17,7 +17,9 @@ from core.models.workbench_outsourcing import (
     reject,
 )
 from core.services.workbench.facts.source_revisions import (
+    OUTSOURCING_DETAIL_SOURCE_KEYS,
     OUTSOURCING_SOURCE_KEYS,
+    OUTSOURCING_TARGET_SOURCE_KEYS,
     read_source_revisions,
 )
 from data.repositories.workbench_outsourcing_repo import WorkbenchOutsourcingRepository
@@ -26,8 +28,8 @@ from .projection import fact, receipt
 from .source import (
     RegisteredTarget,
     WorkbenchOutsourcingSourceService,
-    project_target_row,
     project_target_rows,
+    resolve_target_external_cycles,
 )
 
 
@@ -63,13 +65,14 @@ class WorkbenchOutsourcingService:
         with TransactionManager(self.conn).transaction():
             yield
 
-    def _bind_revisions(self, bind_snapshot) -> None:
+    def _bind_revisions(self, bind_snapshot, keys=OUTSOURCING_SOURCE_KEYS) -> None:
         """Bind the read to the outsourcing source revisions, once, before anything else loads: a continuation's
         changed sources reject it here, ahead of a missing receipt or batch. Every public read enters here before
-        its first query, so this is where the caller-owned snapshot is required."""
+        its first query, so this is where the caller-owned snapshot is required. A receipt's detail and history
+        also read their members' reported quantities, so they bind ``OUTSOURCING_DETAIL_SOURCE_KEYS``."""
         if not self.conn.in_transaction:
             raise RuntimeError("Outsourcing reads require a caller-owned snapshot")
-        bind_snapshot({"revisions": read_source_revisions(self.conn, OUTSOURCING_SOURCE_KEYS)})
+        bind_snapshot({"revisions": read_source_revisions(self.conn, keys)})
 
     def capture_receipts(self) -> Dict[str, CapturedReceiptFacts]:
         count, captured = self.repo.all_receipt_facts(MAX_ROWS)
@@ -78,8 +81,8 @@ class WorkbenchOutsourcingService:
         return cast(Dict[str, CapturedReceiptFacts], captured)
 
     @staticmethod
-    def _receipt_item(header, latest, now, *, state: str, issues: list) -> Dict[str, Any]:
-        result = receipt(header, latest, now, source_state=state, issues=issues)
+    def _receipt_item(header, latest, now, *, target_quantity, state: str, issues: list) -> Dict[str, Any]:
+        result = receipt(header, latest, now, target_quantity=target_quantity, source_state=state, issues=issues)
         result["can_preview"] = state == "current"
         return result
 
@@ -94,12 +97,17 @@ class WorkbenchOutsourcingService:
             if exc.code not in ("entity_not_found", "constraint_conflict"):
                 raise
             issues = [{"code": exc.code, "message": str(exc)}]
-            return self._receipt_item(header, latest, now, state="source_unavailable", issues=issues), None
-        return self._receipt_item(header, latest, now, state="current", issues=[]), registered
+            item = self._receipt_item(header, latest, now, target_quantity=None, state="source_unavailable",
+                                      issues=issues)
+            return item, None
+        item = self._receipt_item(header, latest, now, target_quantity=registered.target_quantity, state="current",
+                                  issues=[])
+        return item, registered
 
     def _read_detail(self, ref, *, as_of, bind_snapshot):
+        """One receipt with each member's reported quantity in the execution ledger, next to the pieces returned."""
         reference(ref)
-        self._bind_revisions(bind_snapshot)
+        self._bind_revisions(bind_snapshot, OUTSOURCING_DETAIL_SOURCE_KEYS)
         header, latest = self.admitted_receipt(ref)
         item, _ = self.receipt_from_facts(
             header,
@@ -107,23 +115,31 @@ class WorkbenchOutsourcingService:
             as_of,
             sources=self.sources.capture([header["target"]]),
         )
-        return item, latest["sequence"]
+        item["reported_quantities"] = self.repo.reported_quantities(header["target"]["operation_refs"])
+        return item, latest
 
     def detail(self, ref, *, as_of, bind_snapshot):
-        item, _total = self._read_detail(ref, as_of=as_of, bind_snapshot=bind_snapshot)
+        item, _latest = self._read_detail(ref, as_of=as_of, bind_snapshot=bind_snapshot)
         return {"item": item}
 
     def history(self, ref, *, number=1, size=20, as_of, bind_snapshot):
         pagination(number, size)
-        item, total = self._read_detail(ref, as_of=as_of, bind_snapshot=bind_snapshot)
-        rows, paging = self.repo.history(ref, number, size, total=total)
-        return {"item": item, "history": {"items": [fact(row) for row in rows], "page": paging}}
+        item, latest = self._read_detail(ref, as_of=as_of, bind_snapshot=bind_snapshot)
+        rows, paging = self.repo.history(ref, number, size, total=latest["sequence"])
+        return {"item": item, "history": {"items": [fact(row, latest) for row in rows], "page": paging}}
 
-    def receipts(self, *, batch_ref=None, status="all", number=1, size=20, as_of, bind_snapshot):
+    @staticmethod
+    def _validate_query(query: Any) -> str:
+        if type(query) is not str or len(query) > 200 or "\x00" in query:
+            reject("查找内容须为不超过 200 字的文字。", status=400)
+        return query.strip()
+
+    def receipts(self, *, batch_ref=None, status="all", query="", number=1, size=20, as_of, bind_snapshot):
         if batch_ref is not None:
             reference(batch_ref)
         if status not in ("all", "awaiting", "overdue", "returned"):
             reject("外协筛选状态无效。", status=400)
+        query = self._validate_query(query)
         pagination(number, size)
         as_of_text = as_of.isoformat(timespec="seconds")
         self._bind_revisions(bind_snapshot)
@@ -133,6 +149,7 @@ class WorkbenchOutsourcingService:
             as_of_text=as_of_text,
             number=number,
             size=size,
+            query=query,
         )
         if raw_items:
             sources = self.sources.capture([header["target"] for header, _ in raw_items])
@@ -161,15 +178,12 @@ class WorkbenchOutsourcingService:
     ):
         if batch_ref is not None:
             reference(batch_ref)
-        if type(query) is not str or len(query) > 200 or "\x00" in query:
-            reject("查找内容须为不超过 200 字的文字。", status=400)
-        query = query.strip()
+        query = self._validate_query(query)
         pagination(number, size)
-        self._bind_revisions(bind_snapshot)
+        self._bind_revisions(bind_snapshot, OUTSOURCING_TARGET_SOURCE_KEYS)
         page_rows, total = self.sources.target_page(
             batch_ref, query, number=number, size=size
         )
-        rows = project_target_rows(page_rows)
         page_refs = {row["operation_ref"] for row in page_rows}
         missing_check_refs = [ref for ref in check_operation_refs if ref not in page_refs] if check_operation_refs else []
         extra_checked_by_ref = (
@@ -177,11 +191,18 @@ class WorkbenchOutsourcingService:
             if missing_check_refs
             else {}
         )
-        extra_items = [
-            project_target_row(row)
-            for row in extra_checked_by_ref.values()
-            if row["source"] == "external"
+        extra_external_rows = [
+            row for row in extra_checked_by_ref.values() if row["source"] == "external"
         ]
+        all_external_rows = [*page_rows, *extra_external_rows] if extra_external_rows else page_rows
+        contexts_by_op_id, merged_member_ops = self.sources.repo.external_contexts_for_operations(
+            all_external_rows
+        )
+        cycles_by_ref = resolve_target_external_cycles(
+            all_external_rows, contexts_by_op_id, merged_member_ops
+        )
+        rows = project_target_rows(page_rows, cycles_by_ref)
+        extra_items = project_target_rows(extra_external_rows, cycles_by_ref)
         result: Dict[str, Any] = {
             "items": rows,
             "page": page_meta(number, size, total),

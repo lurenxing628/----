@@ -6,7 +6,7 @@ Month totals count overnight tails once.
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from core.models.calendar import WorkCalendar
 from core.services.scheduler.calendar.engine import CalendarEngine
@@ -28,7 +28,7 @@ def effective_calendar_day(day: str, row: Optional[CalendarRow], *, projection: 
     normal, urgent = policy.is_priority_allowed("normal"), policy.is_priority_allowed("urgent")
     working = policy.is_working()
     start, end = policy.work_window()
-    return {"type": "work" if working else "rest", "day_type": policy.day_type,
+    return {"day_type": policy.day_type,
             "is_working": working, "is_rest": not working, "hours": policy.hours,
             "effective_hours": policy.hours * policy.efficiency if working else 0.0,
             "efficiency": policy.efficiency, "eff": policy.efficiency * 100,
@@ -38,7 +38,7 @@ def effective_calendar_day(day: str, row: Optional[CalendarRow], *, projection: 
             "window_start": start.isoformat(timespec="seconds"), "window_end": end.isoformat(timespec="seconds")}
 
 
-def is_working_row(row: Mapping[str, Any], periods: List[Dict[str, Any]]) -> bool:
+def is_working_row(row: Mapping[str, Any], periods: Sequence[Mapping[str, Any]]) -> bool:
     """一行配置能不能排产：有工作时段（periods 是这一行已解码的时段），且普通件或急件至少一类许可。"""
     return bool(periods) and (row["allow_normal"] == "yes" or row["allow_urgent"] == "yes")
 

@@ -1,25 +1,19 @@
-"""Preview-first batch file service, reusing existing batch validators and CRUD."""
+"""Preview-first batch file service, reusing existing batch validators, the one batch-creation gate and the
+create-then-generate entry."""
 
-from typing import Any, Dict, Optional, cast
+from functools import partial
+from typing import Any, Dict
 
 from core.errors import ValidationError
 from core.models.enums import BATCH_STATUS_LABELS, READY_STATUS_LABELS
-from core.models.workbench_batch import BATCH_QUANTITY_MAX, PYTHON38_ISSPACE_CHARS
-from core.models.workbench_batch_file import COLUMNS, HEADERS
+from core.models.workbench_batch_file import COLUMNS
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.shared.strict_parse import parse_required_int
 
 from .file_codec import read_batch_file, write_batch_file
-from .file_preview import BatchImportPreview, file_values
+from .file_preview import BatchImportPreview, admit_import_rows, file_batch_code, file_values
 from .scope import BatchFactScope
-from .service import WorkbenchBatchService
-
-
-def _nonblank_stripped(value: Any) -> Optional[str]:
-    if type(value) is not str:
-        return None
-    stripped = value.strip(PYTHON38_ISSPACE_CHARS)
-    return stripped or None
+from .service import DELETED_MATERIALS_PURGED, WorkbenchBatchService
+from .template_generation import OPERATIONS_NOT_GENERATED, create_batches
 
 
 class WorkbenchBatchFileService:
@@ -29,79 +23,54 @@ class WorkbenchBatchFileService:
 
     @staticmethod
     def read(content, mode):
-        """Check the mode and parse the workbook; needs no ledger, so routes do it before a read snapshot."""
+        """Check the mode and parse the workbook; needs no ledger, so routes do it before a read snapshot.
+
+        每行带上这一行的批号 ``business_code``（``file_batch_code``：批次号格有字用原文，留空时按“计划号-图号”生成；生成
+        不了为 ``None``，预检报行错）；计划号不过准入、生成时图号只填了空格，记成这一行的错误。``plan_code`` 是计划号格
+        原文（没有这一列或真空格子为 ``None``）。
+        """
         if mode not in ("overwrite", "append", "replace"):
             raise WorkbenchCommandRejected("invalid_input", "批次导入方式选得不对。", 400)
         parsed, warnings = read_batch_file(content)
         if not parsed:
             raise ValidationError("文件里一行批次数据都没有，不能用空文件清除已有资料。", field="file")
         for row in parsed:
-            values = row["values"]
-            row["stripped_code"] = _nonblank_stripped(values.get("批次号"))
-            row["stripped_part"] = _nonblank_stripped(values.get("图号"))
+            try:
+                code = file_batch_code(row["values"])
+            except ValidationError as exc:
+                row["errors"].append(exc.message)
+                code = None
+            row["business_code"], row["plan_code"] = code, row["values"].get("计划号")
         return parsed, warnings
 
     @staticmethod
     def import_preview_filter(upload, mode: str) -> Dict[str, Any]:
-        """构建 ``import_preview`` 读快照的按需过滤条件：append 无需关联，overwrite 按行意图仅在需要时取关联。"""
+        """构建 ``import_preview`` 读快照的按需过滤规格：只收集待点查批号与图号，拿到批头与零件后再按物理源行顺次准入。"""
         parsed, _warnings = upload
         batch_code_set = set()
         part_no_set = set()
-        seen = set()
-        quantity_by_code: Dict[str, int] = {}
-        quantity_errors_by_code: Dict[str, str] = {}
-        ready_by_code: Dict[str, Any] = {}
         for row in parsed:
-            values = row["values"]
-            if row["stripped_code"] is not None:
-                batch_code_set.add(values["批次号"])
-            if row["stripped_part"] is not None:
-                part_no_set.add(values["图号"])
-            if mode != "overwrite" or row["errors"] or row["stripped_code"] is None:
-                continue
-            code = values["批次号"]
-            if code in seen:
-                continue
-            seen.add(code)
-            qty = values.get("数量")
-            if qty not in (None, "") and type(qty) is not bool:
-                try:
-                    quantity_by_code[code] = parse_required_int(
-                        qty, field="数量", min_value=1, max_value=BATCH_QUANTITY_MAX
-                    )
-                except ValidationError as exc:
-                    quantity_errors_by_code[code] = exc.message
-            ready = values.get(HEADERS[5])
-            if ready not in (None, ""):
-                ready_by_code[code] = ready
+            code, part_no = row["business_code"], row["values"].get("图号")
+            if code is not None:
+                batch_code_set.add(code)
+            if part_no is not None:
+                part_no_set.add(part_no)
         return {
             "batch_codes": tuple(sorted(batch_code_set)),
             "part_nos": tuple(sorted(part_no_set)),
-            "import_mode": mode,
-            "quantity_values_by_code": quantity_by_code,
-            "quantity_errors_by_code": quantity_errors_by_code,
-            "ready_values_by_code": ready_by_code,
+            "admit_rows": partial(admit_import_rows, parsed, mode=mode),
         }
 
     def preview(self, scope: BatchFactScope, mode, upload):
         parsed, warnings = upload
         facts = scope.load()
-        if mode == "overwrite":
-            query_filter = cast(Dict[str, Any], scope.query_filter)
-            parsed_quantities = query_filter["quantity_values_by_code"]
-            parsed_quantity_errors = query_filter["quantity_errors_by_code"]
-        else:
-            parsed_quantities = {}
-            parsed_quantity_errors = {}
-        preview = BatchImportPreview(
-            facts,
-            mode,
-            parsed_quantities=parsed_quantities,
-            parsed_quantity_errors=parsed_quantity_errors,
-        )
-        rows = [preview.row(row) for row in parsed]
+        preview = BatchImportPreview(facts, mode)
+        rows = preview.rows(parsed)
         deleted = preview.deleted()
         can_confirm = not any(row["errors"] for row in rows + deleted)
+        # 清除重导要删的批次里有物料需求时，带与批量删除同一条清料提醒（逐批需求数在删除项的 before 里）。
+        if any(item["before"]["material_requirement_count"] for item in deleted):
+            warnings = warnings + [DELETED_MATERIALS_PURGED]
         return {"operation": "batch.import_confirm", "mode": mode,
                 "rows": rows, "deleted": deleted, "count": len(rows), "can_confirm": can_confirm,
                 "warnings": warnings}
@@ -125,32 +94,40 @@ class WorkbenchBatchFileService:
             for row in updated_rows
             if "ready_status" in row["input"]["fields"] and "quantity" not in row["input"]["fields"]
         ))
-        part_refs = [row["input"]["part_ref"] for row in created_rows]
-        create_codes = [row["input"]["business_code"] for row in created_rows]
+        # 清除重导时库里全部批次都在待删的批头里，新增行只和文件里其他行比批号与计划号图号：不再按新批号、计划号与图号
+        # 点查同一批旧记录，同计划同图号的登记表从空开始。
+        lookup_rows = () if document["mode"] == "replace" else created_rows
         preparation = self.domain.import_preparation(
             scope,
             batch_refs=batch_refs,
             relation_refs=relation_refs,
             material_refs=material_refs,
-            part_refs=part_refs,
-            create_codes=create_codes,
+            part_refs=[row["input"]["part_ref"] for row in created_rows],
+            create_codes=[row["input"]["business_code"] for row in lookup_rows],
+            create_plan_parts=[(row["input"]["plan_code"], row["input"]["part_ref"])
+                               for row in lookup_rows if row["input"]["plan_code"] is not None],
         )
+        # 先准备全部删除，让出它们的批号，再准备修改与新建；任何一项准备不过都还没有写入。
         deletions = [preparation.prepare("delete", {}, row["entity_ref"]) for row in document["deleted"]]
-        changes = [(row, preparation.prepare(row["action"], row["input"], row["entity_ref"]))
-                   for row in document["rows"] if row["action"] not in ("skipped", "unchanged")]
+        updates = [preparation.prepare("update", row["input"], row["entity_ref"]) for row in updated_rows]
+        creates = [preparation.prepare_create(row["input"]) for row in created_rows]
         self.domain.apply_prepared_many(deletions)
-        applied = iter(self.domain.apply_prepared_many([change for _row, change in changes]))
+        updated = self.domain.apply_prepared_many(updates)
+        created = create_batches(self.domain, creates)
+        applied = {"update": iter(updated), "create": iter(created)}
         outcomes = []
         for row in document["rows"]:
             if row["action"] in ("skipped", "unchanged"):
                 outcomes.append({"entity_ref": row["entity_ref"], "business_code": row["business_code"], "result": row["action"]})
             else:
-                result = next(applied)
+                result = next(applied[row["action"]])
                 outcomes.append({**result.data, "result": result.result})
         changed = bool(document["deleted"]) or any(row["result"] == "committed" for row in outcomes)
+        # 回执只给这次写入产生的提示（预检里的提示已在预检展示过）：工艺未齐的新批次只建批次，整份回执提醒一次。
+        warnings = [OPERATIONS_NOT_GENERATED] if any(not result.data["operation_count"] for result in created) else []
         return WorkbenchCommandOutcome("committed" if changed else "unchanged", {"items": outcomes, "count": len(outcomes),
             "deleted_count": len(document["deleted"]), "deleted_refs": [row["entity_ref"] for row in document["deleted"]],
-            "mode": document["mode"]}, document["warnings"])
+            "mode": document["mode"]}, warnings)
 
     @staticmethod
     def export(entities):

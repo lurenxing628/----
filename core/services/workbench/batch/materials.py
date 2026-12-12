@@ -4,8 +4,9 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import Any, Dict, cast
 
+from core.errors import ValidationError
 from core.models.enums import ReadyStatus
-from core.models.workbench_batch_material import material_row_key
+from core.models.workbench_batch_material import ARRIVALS_LIMIT_MESSAGE, MAX_MATERIAL_ARRIVALS, material_row_key
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.material.stage_availability import (
     arrival_day,
@@ -20,13 +21,17 @@ from data.repositories.batch_repo import BatchRepository
 from .scope import BatchFactScope
 
 
+def repeated_material_positions(positions):
+    """同一物料在同一道用料工序只能有一条需求：``positions`` 是各条需求的 ``(物料, 用料位置)``（开工前用料的位置为空），
+    返回出现不止一次的那些位置。物料保存与按工艺更新工序核对最终用料位置共用这一条规则。"""
+    return {position for position, count in Counter(positions).items() if count > 1}
+
+
 def reduce_material_readiness(rows, material_day):
-    """按已准入的分批到料 ``arrival_entries`` 归约各需求与整批齐套状态（零二次日期解析）。"""
-    codes, flags = set(), []
+    """按已准入的分批到料 ``arrival_entries`` 归约各需求与整批齐套状态（零二次日期解析），逐行写上 ``ready_status``。
+    ``rows`` 是一批定型后的全部需求：同一物料同一道用料工序只有一条，由物料保存核对，拆批与撤销拆批的输出本来就成立。"""
+    flags = []
     for row in rows:
-        if (row["material_id"], row["operation_id"]) in codes:
-            raise WorkbenchCommandRejected("constraint_conflict", "同一物料在同一道用料工序只能保留一条需求，请合并后再保存。")
-        codes.add((row["material_id"], row["operation_id"]))
         required = Decimal(str(row["required_qty"]))
         available = Decimal(str(row["available_qty"])) + sum(
             amount for day, amount in row["arrival_entries"] if day <= material_day
@@ -68,7 +73,7 @@ class WorkbenchBatchMaterialService:
         }
         for index, item in enumerate(payload["rows"]):
             key = item["row_key"]
-            final[key or "new:" + str(index)] = self._material_row(scope, item, key, old, materials, batch, ops_by_ref)
+            final[key or "new:" + str(index)] = self._material_row(scope, index, item, key, old, materials, batch, ops_by_ref)
         for row in final.values():
             if "arrival_entries" not in row:
                 # 存量未覆盖的到料日期在此单次核对（含齐套日之后的）。
@@ -78,7 +83,7 @@ class WorkbenchBatchMaterialService:
                 ]
         return old, final
 
-    def _material_row(self, scope: BatchFactScope, item, key, old, materials, batch, ops_by_ref):
+    def _material_row(self, scope: BatchFactScope, index, item, key, old, materials, batch, ops_by_ref):
         if key is not None and key not in old:
             raise WorkbenchCommandRejected("stale_write", "要修改的物料需求已变化，请刷新后重新核对。")
         identity = scope.resolve(item["material_ref"], "material")
@@ -88,8 +93,11 @@ class WorkbenchBatchMaterialService:
             raise WorkbenchCommandRejected("constraint_conflict", "所选物料已停用，请选择启用的物料。")
         if "unit" in item and (item["unit"] or "") != (materials[identity.entity_key]["unit"] or "").strip():
             raise WorkbenchCommandRejected("stale_write", "物料计量单位已变化，请刷新后按最新单位重新核对数量。")
-        operation = self._operation_id(item, old[key]["operation_id"] if key else None, batch["batch_id"], ops_by_ref)
+        operation = self._operation_id(item, batch["batch_id"], ops_by_ref)
         has_submitted_arrivals = "arrivals" in item
+        if has_submitted_arrivals and key is not None:
+            if len(item["arrivals"]) > max(MAX_MATERIAL_ARRIVALS, len(old[key]["arrivals"])):
+                raise ValidationError(ARRIVALS_LIMIT_MESSAGE, field=f"rows.{index}.arrivals")
         arrivals = item["arrivals"] if has_submitted_arrivals else (old[key]["arrivals"] if key else [])
         result = {
             "id": old[key]["id"] if key else None,
@@ -107,9 +115,7 @@ class WorkbenchBatchMaterialService:
         return result
 
     @staticmethod
-    def _operation_id(item, previous, batch_id, ops_by_ref):
-        if "operation_ref" not in item:
-            return previous
+    def _operation_id(item, batch_id, ops_by_ref):
         if item["operation_ref"] is None:
             return None
         target = ops_by_ref.get(item["operation_ref"])
@@ -124,6 +130,8 @@ class WorkbenchBatchMaterialService:
         facts = scope.load()
         batch = scope.batch(ref)
         old, final = self._proposed(scope, ref, payload, batch, facts)
+        if repeated_material_positions((row["material_id"], row["operation_id"]) for row in final.values()):
+            raise WorkbenchCommandRejected("constraint_conflict", "同一物料在同一道用料工序只能保留一条需求，请合并后再保存。")
         ready = reduce_material_readiness(final.values(), facts["material_day"])
         changed = bool(payload["removed_keys"])
         for key in payload["removed_keys"]:
@@ -150,10 +158,11 @@ class WorkbenchBatchMaterialService:
         batch_qty = batch["quantity"]
         if row["id"] is None:
             row["id"] = self.repo.add(
-                batch["batch_id"], row["material_id"], **fields, reviewed_batch_quantity=batch_qty
+                batch["batch_id"], row["material_id"], **fields, reviewed_batch_quantity=batch_qty,
+                quantity_review_required=0,
             )
             if row["operation_id"] is not None:
-                self.stages.replace_operation(row["id"], row["operation_id"])
+                self.stages.bind(row["id"], row["operation_id"])
             if row["arrivals"]:
                 self.stages.replace_arrivals(row["id"], row["arrivals"])
             return True
@@ -175,9 +184,9 @@ class WorkbenchBatchMaterialService:
         if previous["operation_id"] != row["operation_id"]:
             self.stages.replace_operation(row["id"], row["operation_id"])
             changed = True
-        if Counter((item["arrival_date"], item["quantity"]) for item in previous["arrivals"]) != Counter(
-            (item["arrival_date"], item["quantity"]) for item in row["arrivals"]
-        ):
+        if row["arrivals"] is not previous["arrivals"] and Counter(
+            (item["arrival_date"], item["quantity"]) for item in previous["arrivals"]
+        ) != Counter((item["arrival_date"], item["quantity"]) for item in row["arrivals"]):
             self.stages.replace_arrivals(row["id"], row["arrivals"])
             changed = True
         return changed

@@ -1,5 +1,6 @@
 """Atomic upsert and complete scoped export, using existing resource domains."""
 
+from datetime import datetime
 from typing import Union, cast
 
 from core.errors import BusinessError, ErrorCode, ValidationError
@@ -7,12 +8,14 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_action_values import AtomicActionPreview
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_resource_action import (
+    ResourceColumnRejected,
+    action_column_field,
     action_row,
     check_category,
     reject_action_row,
     resource_refs,
 )
-from core.models.workbench_resource_file import READONLY, RELATIONS, WRITABLE, import_request
+from core.models.workbench_resource_file import MULTI_CODES, READONLY, RELATIONS, WRITABLE, import_request
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.models.workbench_resource_input import (
     PYTHON38_ISSPACE_CHARS,
@@ -46,7 +49,10 @@ class WorkbenchResourceFileService:
         return PreparedImportSource.build(request, source, notices)
 
     def preview_import(self, content, *, file_format, mode, category):
-        prepared = self._prepare_source(content, file_format=file_format, mode=mode, category=category)
+        return self.preview_source(self._prepare_source(content, file_format=file_format, mode=mode, category=category))
+
+    def preview_source(self, prepared):
+        """按保留源重跑导入预检：文件不再读一遍，库里的现状在这次读事务里重新核对（剔错重检走这里）。"""
         with self.tx.transaction():
             return self._prepare_import(prepared)[0]
 
@@ -54,11 +60,12 @@ class WorkbenchResourceFileService:
         request = prepared.request()
         category = request["category"] if self.kind == "op_type" else None
         source, notices = prepared.parsed()
+        # 编号列在读文件时已转成文字；没有编号（留空、\N 或这一格已报错）的行不参与查库。
         codes = sorted({
             code
             for item in source
             for code in (item["values"].get("business_code"),)
-            if type(code) is str
+            if code is not None
         })
         file_labels = (
             {
@@ -77,7 +84,6 @@ class WorkbenchResourceFileService:
             if identity is not None
         }
         existing = list(identities)
-        references = preparation.capture_references(self.repo, self.kind, existing)
         states = preparation.states(self.kind, existing)
         histories = self.repo.identity_histories(self.kind, [code for code in codes if code not in states])
         inputs = ResourceFileInput(self.reader, preparation)
@@ -93,7 +99,7 @@ class WorkbenchResourceFileService:
         )
         planned = [
             self._import_row(
-                item, category, preparation, identities, states, references, histories, inputs, file_labels, prepare_change
+                item, category, preparation, identities, states, histories, inputs, file_labels, prepare_change
             )
             for item in source
         ]
@@ -101,6 +107,8 @@ class WorkbenchResourceFileService:
         self._duplicates(rows, "business_code", file_labels)
         if self.kind == "op_type":
             self._duplicates(rows, "label", file_labels)
+        if isinstance(self.adapter, WorkbenchSupplierService):
+            self.adapter.reject_if_exhausts_available(planned, field="status")
         preview = AtomicActionPreview.build(self.kind + ".import", request, rows, notices, source=prepared)
         return preview, [change for _row, change in planned]
 
@@ -109,8 +117,8 @@ class WorkbenchResourceFileService:
         for field, (_target, kind, _category) in RELATIONS[self.kind].items():
             for item in source:
                 value = item["values"].get(field)
-                selected.setdefault(kind, set()).update(code for code in (value if type(value) is list else [value])
-                                                        if type(code) is str)
+                if value is not None:
+                    selected.setdefault(kind, set()).update(value if field in MULTI_CODES else (value,))
         names = {"op_type": {label for label in file_labels.values() if label}} if self.kind == "op_type" else {}
         return self.reader.preparation(codes={self.kind: set(codes)}, selected_codes=selected,
             names=names, machine_authorizations=(self.kind == "machine"))
@@ -139,7 +147,7 @@ class WorkbenchResourceFileService:
                     reject_action_row(row, "文件里有重复的编号或名称，这些行都没有导入：第 " + numbers + " 行。请去掉重复项后重新上传。", field=field, code="duplicate_entry")
 
     def _import_row(
-        self, source, category, preparation, identities, states, references, histories, inputs, file_labels, prepare_change
+        self, source, category, preparation, identities, states, histories, inputs, file_labels, prepare_change
     ):
         row = action_row(source["row"])
         row["errors"] = list(source["errors"])
@@ -148,18 +156,17 @@ class WorkbenchResourceFileService:
         change = None
         row["reference_fields"] = [key for key in READONLY[self.kind] if key in values]
         code_label = "供应商编号" if self.kind == "supplier" else "编号"
-        raw_code = values.get("business_code")
-        if type(raw_code) is not str:
+        code = values.get("business_code")
+        if code is None:
             if "business_code" not in errored_fields:
-                reject_action_row(row, "这一项必须填文字。", field="business_code")
+                reject_action_row(row, code_label + "不能留空，这一行没有导入。请填好编号。", field="business_code")
             return row, None
-        code = raw_code
         row["business_code"] = code
         identity = identities.get(code)
         try:
             if identity is None:
-                row["action"] = "create"
-                row["expected"] = {"state": None, "history": histories[code]}
+                # 新编号还没有任何关联，关联数是真实的 0；没写编号的行认不出是哪一条，保持未知。
+                row.update(action="create", expected={"state": None, "history": histories[code]}, reference_count=0)
                 try:
                     admit_decoded_business_code(code, label=code_label)
                 except ValidationError as exc:
@@ -168,11 +175,11 @@ class WorkbenchResourceFileService:
                 row["action"] = "update"
                 state = states[code]
                 raw = state["supplier"] if self.kind == "supplier" else state["record"]
-                expected = {"state": state, "references": references[code]}
+                expected = {"state": state}
                 authorizations = preparation.authorizations(self.kind, code) if self.kind in ("machine", "operator") else ()
                 row.update(entity_ref=identity.ref, expected=expected,
                            before=flat_resource(self.kind, identity, preparation.export_state(self.kind, code), authorizations),
-                           reference_count=reference_count(expected))
+                           reference_count=reference_count(self.kind, state))
                 check_category(self.kind, raw, category)
             normalized, related = inputs.normalize(
                 row["action"],
@@ -189,14 +196,15 @@ class WorkbenchResourceFileService:
                 self._classify(row)
         except ValidationError as exc:
             # 文件取值与关联编号的每个拒绝点都指明了字段。
-            field = exc.field
-            col_field = field[len("fields."):] if field.startswith("fields.") else field
+            col_field = action_column_field(exc.field)
             if col_field not in errored_fields:
-                reject_action_row(row, exc.message, field=field)
+                reject_action_row(row, exc.message, field=col_field)
         except BusinessError as exc:
             if exc.code != ErrorCode.DUPLICATE_ENTRY:
                 raise
             reject_action_row(row, exc.message, code="duplicate_entry", field="label")
+        except ResourceColumnRejected as exc:
+            reject_action_row(row, str(exc), field=exc.column_field, code=exc.code)
         except WorkbenchCommandRejected as exc:
             reject_action_row(row, str(exc), code=exc.code)
         return row, change
@@ -215,23 +223,16 @@ class WorkbenchResourceFileService:
         row["requires_confirmation"] = bool(row["changes"] and (row["related"] or row["reference_count"]
                                             or set(row["changes"]) & {"status", "default_days", "default_merge_mode", "category"}))
 
-    def confirm_import(self, preview):
+    def confirm_import(self, preview, *, now: datetime):
         if not self.conn.in_transaction:
             raise RuntimeError("资源导入确认必须在外层工作台写事务中执行。")
         current, changes = self._prepare_import(preview.source)
         document = preview.check_current(current)
-        results = []
-        created_codes = []
-        for row, change in zip(document["rows"], changes):
-            outcome = self.adapter.apply_prepared(change, read_identity=False)
-            if change.action == "create":
-                created_codes.append(change.business_code)
-            results.append({"row": row["row"], "result": outcome.result, **outcome.data})
-        if created_codes:
-            identities = self.reader.identities.active_map(self.kind, created_codes)
-            for item in results:
-                if item["entity_ref"] is None:
-                    item["entity_ref"] = identities[item["business_code"]].ref
+        outcomes = self.adapter.apply_prepared_many(changes, now=now)
+        results = [
+            {"row": row["row"], "result": outcome.result, **outcome.data}
+            for row, outcome in zip(document["rows"], outcomes)
+        ]
         result = "committed" if any(row["result"] == "committed" for row in results) else "unchanged"
         return WorkbenchCommandOutcome(result, {"rows": results, "summary": document["summary"]})
 

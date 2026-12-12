@@ -93,8 +93,10 @@ def _supplier_fields(raw):
 
 def file_resource(kind, identity, state, authorizations):
     """导出文件里的一行：只读参考列写成导入预检页面同一格的写法，可写列保持代号与原值，由 ``write_resource_file``
-    按回导编码写出。只读参考列导入时不读值，只有人员的“技能已声明”看这一格是否非空（见 ``_reference_text``）。"""
+    按回导编码写出。人员的“技能工种编号”按三态写出：未声明写空格子（None），明确无技能写“清除”（[]），有技能写编号列表。"""
     row = flat_resource(kind, identity, state, authorizations)
+    if kind == "operator" and not row["skills_declared"]:
+        row["skill_codes"] = None
     row.update((key, _reference_text(key, row[key])) for key in READONLY[kind])
     return row
 
@@ -106,12 +108,14 @@ def _reference_text(key, value):
         return detail_text([[(label, _DETAIL_VALUE_LABELS[field][item[field]] if field in _DETAIL_VALUE_LABELS else item[field])
                              for field, label in RESOURCE_DETAIL_FIELD_LABELS[key].items()] for item in value], empty="未选")
     if key == "skills_declared":
-        # “否”也是非空格：导入器靠这一格是否非空区分“原样导回空技能列表”和“明确声明没有技能”（file_input._declares_empty_skills）。
+        # 新导出已把未声明人员的“技能工种编号”写成空格；只读列继续写出“是 / 否”供核对，并兼容旧导出“清除 + 否”。
         return boolean_text(value)
     if value is None:
         return "未填写"
     return INACTIVE_REASON_LABELS[value] if key == "inactive_reason" else value
 
 
-def reference_count(expected):
-    return sum(len(rows) for rows in expected["references"].values())
+def reference_count(kind, state):
+    """一条已有资源被引用的总条数：写状态里各类引用的条数之和，与删除阻断用的是同一份计数。"""
+    counts = state["supplier"]["counts"] if kind == "supplier" else state["dependencies"]
+    return sum(counts.values())

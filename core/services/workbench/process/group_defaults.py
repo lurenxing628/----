@@ -4,7 +4,6 @@
 rebinds as outsourced, source confirmations to the operations they newly outsource; both plan the segments from the
 operations as they will be written, and a segment becomes a group row, with its id, only when it is written."""
 
-from typing import Any, Dict, NamedTuple
 from uuid import uuid4
 
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -23,16 +22,11 @@ def _detach_fields(op, group):
     return {"ext_group_id": None} if op["supplier_id"] == supplier_id else {"ext_group_id": None, "supplier_id": supplier_id}
 
 
-def _write_detached(conn, detach_updates):
-    """按工序号写各成员的离段字段，并清空本序归属与工时确认。"""
-    op_repo = PartOperationRepository(conn)
-    for op_id, fields in detach_updates.items():
-        op_repo.update_fields_by_id(op_id, {**fields, "source_confirmed_at": None, "hours_confirmed_at": None})
-
-
 def detach_group_members(conn, operations, *, groups_by_id):
-    """先解绑离段或转段成员，保留其解绑前的有效供应商并清空本序归属与工时确认。"""
-    _write_detached(conn, {op["id"]: _detach_fields(op, groups_by_id[op["ext_group_id"]]) for op in operations})
+    """先解绑离段或转段成员，保留其解绑前的有效供应商。"""
+    op_repo = PartOperationRepository(conn)
+    for op in operations:
+        op_repo.update_fields_by_id(op["id"], _detach_fields(op, groups_by_id[op["ext_group_id"]]))
 
 
 def update_merged_group_header(conn, group_id, changes, *, supplier_id, active_members):
@@ -70,35 +64,26 @@ def require_discarded(refs, groups):
         raise WorkbenchCommandRejected("group_discard_required", "受影响的外协组已经变了。请重新核对并勾选全部受影响的组，不要多选或漏选。")
 
 
-class GroupDiscardPlan(NamedTuple):
-    """What dissolving a route or source confirmation's affected groups writes: the groups by id, and by operation id
-    each member's detach fields (``_detach_fields``)."""
-
-    groups_by_id: Dict[str, Dict[str, Any]]
-    detach_updates: Dict[int, Dict[str, Any]]
-
-
-def plan_group_discard(groups, operations) -> GroupDiscardPlan:
-    """The plan that dissolves ``groups``: every operation among ``operations`` in one of them leaves it."""
+def discard_groups(conn, part_no, groups, operations):
+    """Dissolve ``groups``: detach every member among ``operations`` (preserving its effective supplier), then delete
+    the groups."""
+    if not groups:
+        return
     groups_by_id = {group["group_id"]: group for group in groups}
-    return GroupDiscardPlan(groups_by_id, {
-        op["id"]: _detach_fields(op, groups_by_id[op["ext_group_id"]])
-        for op in operations if op["ext_group_id"] in groups_by_id
-    })
-
-
-def discard_groups(conn, part_no, plan: GroupDiscardPlan):
-    """Write ``plan``: detach each member first (preserving its effective supplier), then delete the groups."""
-    _write_detached(conn, plan.detach_updates)
+    detach_group_members(
+        conn,
+        (op for op in operations if op["ext_group_id"] in groups_by_id),
+        groups_by_id=groups_by_id,
+    )
     group_repo = ExternalGroupRepository(conn)
-    for group_id in plan.groups_by_id:
+    for group_id in groups_by_id:
         group_repo.delete_for_part(part_no, group_id)
 
 
 def default_catalog(suppliers, capabilities, policies):
     """What a default segment reads: of the op-type ``policies`` the op types whose default merge mode is merged, and
-    the active suppliers' (supplier, op type) ``capabilities`` (``resource_capabilities.active_capability_pairs``),
-    with each such supplier's default cycle from ``suppliers`` (``stage_apply.supplier_index``), by supplier id."""
+    the (supplier, op type) ``capabilities`` of the suppliers that can take work, with each such supplier's default
+    cycle from ``suppliers`` (``stage_apply.supplier_index``), by supplier id."""
     merged = {row["op_type_id"] for row in policies if row["default_merge_mode"] == "merged"}
     # 有承接能力就有启用的供应商行；它的默认周期由表约束定为必填且在 (0, 36500] 天，整段直接取这一个值。
     return merged, capabilities, {supplier: suppliers[supplier]["default_days"] for supplier, _op_type in capabilities}
@@ -107,9 +92,10 @@ def default_catalog(suppliers, capabilities, policies):
 def default_segments(sequences, candidates, *, catalog_reader):
     """The merged segments the defaults create among a part's active operations, ``sequences`` in route order as they
     will be written. ``candidates`` maps the sequence of each operation newly outsourced outside any group to its
-    (op type, supplier); a segment is a run of consecutive candidates whose op type merges by default and whose one
-    available supplier serves each of them, given as ``(sequences, supplier, total_days)`` with that supplier's
-    default cycle. ``catalog_reader`` returns ``default_catalog`` and is called only when there is a candidate."""
+    (op type, supplier); a segment is a run of 2 or more consecutive candidates whose op type merges by default and
+    whose one available supplier serves each of them, given as ``(sequences, supplier, total_days)`` with that
+    supplier's default cycle. ``catalog_reader`` returns ``default_catalog`` and is called only when there is a
+    candidate."""
     if not candidates:
         return ()
     merged, capabilities, default_days = catalog_reader()
@@ -118,13 +104,14 @@ def default_segments(sequences, candidates, *, catalog_reader):
         op_type, supplier = candidates.get(seq, (None, None))
         usable = op_type in merged and (supplier, op_type) in capabilities
         if run and (not usable or supplier != run_supplier):
-            segments.append((tuple(run), run_supplier, default_days[run_supplier]))
+            if len(run) >= 2:
+                segments.append((tuple(run), run_supplier, default_days[run_supplier]))
             run = []
         if usable:
             if not run:
                 run_supplier = supplier
             run.append(seq)
-    if run:
+    if len(run) >= 2:
         segments.append((tuple(run), run_supplier, default_days[run_supplier]))
     return tuple(segments)
 

@@ -1,4 +1,4 @@
-"""一次性离线下载。编号与看起来像公式的文字一律按文本写出。"""
+"""一次性离线下载。编号与看起来像公式的文字一律按文本写出；空文字写成空格子。"""
 
 import codecs
 import csv
@@ -50,7 +50,8 @@ def _csv(kind, rows, filename):
         writer.writerow([item["label"] for item in public_columns(kind)])
         for count, row in enumerate(rows, 1):
             values = [_value(row[field], field, count + 1, "csv") for field in columns]
-            writer.writerow(["'" + value for value in values])
+            # 文字前加一撇防公式；空文字写真空格子，导回就是留空（加了撇会成为只填了撇号的非法格子）。
+            writer.writerow(["'" + value if value else "" for value in values])
         text.flush()
         buffer.seek(0)
         return FileDownload(filename + ".csv", "text/csv; charset=utf-8", buffer.read(), count)

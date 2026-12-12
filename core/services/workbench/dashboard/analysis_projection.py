@@ -12,7 +12,8 @@ from .projection import project_pending_material_items
 
 
 def _pending(facts):
-    """待排批次：没有排入当前正式计划（含待料）、也没有报工的批次；已结案的批次必有报工。"""
+    """待排批次（``DashboardFacts.pending_batches``）：不在当前正式计划的在用底盘里（含整批待料）、也没有报工的活跃批次；
+    已结案的批次必有报工。"""
     rows = facts.pending_batches()
     return {"state": "available", "count": len(rows), "known_count": len(rows), "items": [], "issues": [],
             "basis": "unplanned_unreported_batches"}, rows
@@ -30,7 +31,7 @@ def _tasks(facts, *, selected_refs=None, slice_range=None, planned=False):
             continue
         start_dt, end_dt = row_interval(raw)
         result.append({**task, "batch_ref": refs[task["batch_id"]],
-                       "machine_label": raw["machine_name"], "operator_label": raw["operator_name"],
+                       "machine_label": raw["machine_label"], "operator_label": raw["operator_label"],
                        "source": raw["source"],
                        "span_hours": (end_dt - start_dt).total_seconds() / 3600})
     return result
@@ -39,24 +40,20 @@ def _tasks(facts, *, selected_refs=None, slice_range=None, planned=False):
 def _resources(facts, scope, query):
     """资源行、设备与人员分组摘要，以及由两组摘要相加的头条；身份缺口只在分组摘要里按资源类型计一次。"""
     metrics = facts.pressure_metrics
-    work_available = metrics.work_available
     result = [{"resource_ref": resource["ref"], "label": resource["label"], "kind": resource["kind"],
                **values, "task_refs": [], "issues": values["window_metrics"]["issues"]}
               for resource, values in metrics.resource_values(query.resource_ref)]
     windows = [row["window_metrics"] for row in result]
     identity_issues = metrics.identity_issues
-    summaries = {}
-    for kind in ("machine", "operator"):
-        summary = resource_summary(
+    summaries = {
+        kind: resource_summary(
             windows,
             kind=kind,
             identity_issues=identity_issues,
-            work_available=work_available,
+            work_available=True,
         )
-        if not work_available:
-            summary["available_hours"] = summary["known_available_hours"] = summary["denominator_hours"] = None
-            summary["issues"] = list(facts.pressure["issues"])
-        summaries[kind] = summary
+        for kind in ("machine", "operator")
+    }
     common = {"metric_version": RESOURCE_METRIC_VERSION, "source": "current_transaction_snapshot",
               "start": scope["range_start"], "end": scope["range_end"], "time_basis": "factory_local",
               "calendar_state": facts.pressure["calendar_state"],
@@ -64,7 +61,7 @@ def _resources(facts, scope, query):
               **summaries}
     pressure = pressure_summary(summaries.values(),
                                 zero_capacity_resources=sum(window["available_hours"] == 0 for window in windows),
-                                work_available=work_available)
+                                work_available=True)
     return result, common, pressure
 
 

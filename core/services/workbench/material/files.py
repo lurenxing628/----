@@ -35,8 +35,8 @@ from core.models.workbench_material_file import (
     MATERIAL_COLUMNS,
     MaterialPreview,
     preview_row,
-    reject_row,
 )
+from core.models.workbench_resource_action import action_column_field, reject_action_row
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.models.workbench_resource_input import admit_decoded_business_code
 from core.services.workbench import messages
@@ -68,7 +68,10 @@ class WorkbenchMaterialFileService:
         return PreparedImportSource.build(request, source, notices)
 
     def preview_import(self, content, *, file_format, mode):
-        prepared = self._prepare_source(content, file_format=file_format, mode=mode)
+        return self.preview_source(self._prepare_source(content, file_format=file_format, mode=mode))
+
+    def preview_source(self, prepared):
+        """按保留源重跑导入预检：文件不再读一遍，库里的现状在这次读事务里重新核对（剔错重检走这里）。"""
         with self.tx.transaction():
             preview, _ = self._prepare_import(prepared)
             return preview
@@ -76,10 +79,11 @@ class WorkbenchMaterialFileService:
     def _prepare_import(self, prepared):
         request = prepared.request()
         source, notices = prepared.parsed()
+        # 编号列在读文件时已转成文字；没有编号（留空、\N 或这一格已报错）的行不参与查库。
         codes = set()
         for item in source:
             code = item["values"].get("business_code")
-            if type(code) is str:
+            if code is not None:
                 codes.add(code)
         captured = self.repo.capture_by_codes(codes)
         planned = [self._import_row(item, captured) for item in source]
@@ -92,7 +96,7 @@ class WorkbenchMaterialFileService:
             if len(repeated) > 1:
                 numbers = ", ".join(str(row["row"]) for row in repeated)
                 for row in repeated:
-                    reject_row(row, "同一编号在文件中重复，涉及行：" + numbers, code="duplicate_entry")
+                    reject_action_row(row, "同一编号在文件中重复，涉及行：" + numbers, field="business_code", code="duplicate_entry")
         return MaterialPreview.build("material.import", request, rows, notices, source=prepared), planned
 
     def _import_row(self, source, captured):
@@ -102,13 +106,12 @@ class WorkbenchMaterialFileService:
         errored_fields = {item["field"] for item in row["errors"]}
         values = source["values"]
         row["reference_fields"] = ["created_at"] if "created_at" in values else []
-        raw_code = values.get("business_code")
+        code = values.get("business_code")
         prepared = None
-        if type(raw_code) is not str:
+        if code is None:
             if "business_code" not in errored_fields:
-                reject_row(row, "这一项必须填文字。", field="business_code")
+                reject_action_row(row, "物料编号不能留空，这一行没有导入。请填好编号。", field="business_code")
             return row, prepared
-        code = raw_code
         row["business_code"] = code
         raw = captured["materials"].get(code)
         row["action"] = "create" if raw is None else "update"
@@ -119,7 +122,7 @@ class WorkbenchMaterialFileService:
             try:
                 admit_decoded_business_code(code, label="物料编号")
             except ValidationError as exc:
-                reject_row(row, exc.message, field="business_code")
+                reject_action_row(row, exc.message, field="business_code")
         else:
             identity = WorkbenchEntityIdentity(raw["ref"], "material", code, raw["revision"], True)
             row["expected"] = full_material_snapshot(captured, identity)
@@ -130,10 +133,9 @@ class WorkbenchMaterialFileService:
                 prepared = self._classify(row, raw, identity)
         except ValidationError as exc:
             # 物料取值的每个拒绝点都指明了字段。
-            field = exc.field
-            col_field = field[len("fields."):] if field.startswith("fields.") else field
+            col_field = action_column_field(exc.field)
             if col_field not in errored_fields:
-                reject_row(row, exc.message, field=field)
+                reject_action_row(row, exc.message, field=col_field)
         return row, prepared
 
     @staticmethod
@@ -167,7 +169,7 @@ class WorkbenchMaterialFileService:
         try:
             diff = resolve_material_update_changes(normalized, raw)
         except WorkbenchCommandRejected as exc:
-            reject_row(row, str(exc), field=exc.fields[0], code=exc.code)
+            reject_action_row(row, str(exc), field=action_column_field(exc.fields[0]), code=exc.code)
             return None
         row["changes"] = {key: {"before": raw[key], "after": value} for key, value in diff.items()}
         row["result"] = "update" if diff else "unchanged"

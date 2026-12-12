@@ -1,14 +1,16 @@
 """Atomic process-file commands bound to the retained parsed source and one read-snapshot scope; each file
 domain reads the facts it needs from that scope."""
 
+from datetime import datetime
+
 from core.models.workbench_action_values import AtomicActionPreview
-from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_command import WorkbenchCommandOutcome
 from core.models.workbench_resource_file_source import PreparedImportSource
 
 from .file_codec import decode_process_file
 from .file_hours import ProcessHoursFileOperations
 from .file_route import ProcessRouteFileOperations
-from .file_route_preview import admit_route_rows
+from .file_route_preview import DISPLAY_KEYS, RouteFileRow
 from .group_defaults import require_discarded
 from .queries import WorkbenchProcessQueryService
 
@@ -29,8 +31,8 @@ class WorkbenchProcessFileService:
 
     def _prepare_source(self, kind, content, *, file_format, mode, target_ref):
         decoded, notices = decode_process_file(kind, content, file_format)
-        # A route file keeps each row's admitted route with it: its previews and confirmation never admit it again.
-        rows = admit_route_rows(decoded) if kind == "route" else decoded
+        # A route file wraps each row so non-verbatim route texts are admitted on demand at most once and cached.
+        rows = [RouteFileRow(item) for item in decoded] if kind == "route" else decoded
         request = {"kind": kind, "scope": {}, "target_ref": target_ref, "format": file_format, "mode": mode}
         return PreparedImportSource.build(request, rows, notices)
 
@@ -62,25 +64,22 @@ class WorkbenchProcessFileService:
                 state=scope.state_fingerprint(shared_dictionaries=False if shared_refs is None else shared_refs),
                 acknowledgements={
                     "discard_group_refs": sorted(group["ref"] for group in extra["affected_groups"]),
-                    "zero_review_required": extra["zero_review_required"],
                 },
             )
-            return AtomicActionPreview.build(file_operation(kind), request, rows, notices, source=prepared), extra, domain, applied
+            # Hours rows show no route summary: their ``route_summary`` is always None.
+            preview = AtomicActionPreview.build(file_operation(kind), request, rows, notices, source=prepared,
+                                                display_keys=DISPLAY_KEYS)
+            return preview, extra, domain, applied
 
-    def confirm_import(self, preview, *, discard_group_refs, confirm_zero_unit_hours, confirmed_at):
-        """``confirmed_at`` is the command's one confirmation stamp; only a route file confirms what it saves."""
+    def confirm_import(self, preview, *, discard_group_refs, now: datetime):
+        """Write the file changes and settle workflow stamps once with ``now``."""
         if not self.conn.in_transaction:
             raise RuntimeError("工艺文件确认必须位于外层命令与回执事务中。")
         current, extra, domain, applied = self._prepare_import(preview.source)
         body = preview.check_current(current)
         kind = body["request"]["kind"]
         require_discarded(discard_group_refs, extra["affected_groups"])
-        if extra["zero_review_required"] and not confirm_zero_unit_hours:
-            raise WorkbenchCommandRejected("zero_review_required", "单件工时为 0，排产只计算换型工时，数量增加不会增加加工时长。请按 0 导入。")
-        if isinstance(domain, ProcessRouteFileOperations):
-            rows, affected_refs = domain.apply_rows(applied, confirmed_at=confirmed_at)
-        else:
-            rows, affected_refs = domain.apply_rows(applied)
+        rows, affected_refs = domain.apply_rows(applied, now=now)
         data = {"kind": kind, "rows": rows, "summary": body["summary"], "affected_refs": affected_refs}
         unchanged = all(row["result"] == "unchanged" for row in rows)
         return WorkbenchCommandOutcome("unchanged" if unchanged else "committed", data)

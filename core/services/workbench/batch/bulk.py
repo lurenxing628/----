@@ -1,21 +1,29 @@
-"""Exact-set bulk preview and atomic application; no partial success claims."""
+"""Exact-set bulk preview and atomic application.
+
+Update, copy and delete apply to every selected batch or to none. Generating operations sorts the selection into
+three groups (to generate, already has operations, process not settled) in the preview and again in the command
+transaction; only the first group is generated, and the receipt counts all three."""
 
 import re
 
 from core.models.workbench_batch import normalize_batch_input, object_fields, public_ref
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.services.process.workflow_state import project_part_workflow
 from core.services.scheduler.template_lineage import TemplateLineageWriter
-from core.shared.strict_parse import JS_SAFE_INT_MAX
 from data.repositories.batch_material_repo import BatchMaterialRepository
 
 from .projection import BatchProjection
 from .scope import BatchFactScope
-from .service import WorkbenchBatchService, stored_batch_values
+from .service import DELETED_MATERIALS_PURGED, WorkbenchBatchService, stored_batch_values
+from .template_generation import WORKFLOW_STAGE_LABELS, generate_template_operations
+
+_GENERATION_GROUPS = ("generate", "has_operations", "template_incomplete")
+_HAS_OPERATIONS = "这个批次已经有工序，没有重复生成；要按新工艺更新，请到批次详情更新工序。"
 
 
 def normalize_bulk(payload):
     object_fields(payload, ("action", "refs", "patch"), ("action", "refs"))
-    if payload["action"] not in ("update", "delete", "copy"):
+    if payload["action"] not in ("update", "delete", "copy", "generate_operations"):
         raise WorkbenchCommandRejected("invalid_input", "不支持这种批量操作。", 400)
     refs = payload["refs"]
     if not isinstance(refs, list) or not 1 <= len(refs) <= 5000:
@@ -39,7 +47,9 @@ class WorkbenchBatchBulkService:
         for ref in payload["refs"]:
             if payload["action"] == "copy":
                 batch = preparation.batch(ref)
-                code = self._copy_code(batch["batch_id"], preparation.used_codes, successors)
+                # 普通主批（没有计划号、没参与过拆批）按尾号递增；带计划号或参与过拆批的复制成“原批号-copy-N”。
+                by_suffix = batch["plan_code"] is None and not preparation.relations[batch["batch_id"]]["quantity_splits"]
+                code = self._copy_code(batch["batch_id"], preparation.used_codes, successors, by_suffix=by_suffix)
                 with stored_batch_values(ref, batch, "复制"):
                     change = preparation.copy(batch, code)
             else:
@@ -48,16 +58,7 @@ class WorkbenchBatchBulkService:
             prepared.append((ref, batch, change))
         return prepared
 
-    @staticmethod
-    def _check_copy_stage_requirements(source_relations, changes):
-        for _ref, batch, _change in changes:
-            invalid_stage_reqs = source_relations[batch["batch_id"]]["invalid_stage_reqs"]
-            if invalid_stage_reqs:
-                problem = next(iter(invalid_stage_reqs.values()))
-                raise WorkbenchCommandRejected(problem.code, problem.message)
-
     def _prepare_copy_write(self, facts, source_relations, changes):
-        self._check_copy_stage_requirements(source_relations, changes)
         source_operations = [
             op
             for _ref, batch, _change in changes
@@ -76,14 +77,39 @@ class WorkbenchBatchBulkService:
         prepared_rows = writer.prepare_instances(source_operations, facts=facts)
         return writer, {op["id"]: ready for op, ready in zip(source_operations, prepared_rows)}, requirements
 
+    @staticmethod
+    def _generation_rows(payload, preparation):
+        """批量生成工序的逐批分组，预检与确认共用：已有工序的跳过，零件工艺未齐的跳过并写明卡在哪一段，其余将生成。"""
+        rows = []
+        for ref in payload["refs"]:
+            batch = preparation.batch(ref)
+            part = preparation.parts[batch["part_no"]]
+            stage = project_part_workflow(part)["stage"]
+            if preparation.relations[batch["batch_id"]]["operations"]:
+                group, reason = "has_operations", _HAS_OPERATIONS
+            elif stage != "ready":
+                group = "template_incomplete"
+                reason = "零件工艺的" + WORKFLOW_STAGE_LABELS[stage] + "还没齐，请先到工艺详情查看具体缺项，补齐并保存。"
+            else:
+                group, reason = "generate", None
+            rows.append(({"entity_ref": ref, "business_code": batch["batch_id"], "group": group, "reason": reason}, part))
+        return rows
+
+    @staticmethod
+    def _group_counts(rows):
+        return {group: sum(row["group"] == group for row, _part in rows) for group in _GENERATION_GROUPS}
+
     def plan_normalized(self, scope: BatchFactScope, payload):
         facts = scope.load()
         preparation = self.domain.preparation(scope)
+        if payload["action"] == "generate_operations":
+            rows = self._generation_rows(payload, preparation)
+            groups = self._group_counts(rows)
+            return {"operation": "batch.bulk_confirm", "action": payload["action"], "rows": [row for row, _part in rows],
+                    "count": len(rows), "groups": groups, "warnings": [], "can_confirm": groups["generate"] > 0}
         prepared = self._prepare_changes(payload, preparation)
-        # 关系索引由 preparation 按需建一次（删除准备时已建好，修改和复制在这里首次建），直接交给投影复用。
+        # 关系索引由 preparation 按需建一次（删除与复制准备时已建好，修改在这里首次建），直接交给投影复用。
         relations = preparation.relations
-        if payload["action"] == "copy":
-            self._check_copy_stage_requirements(relations, prepared)
         projection = BatchProjection(facts, relations)
         rows = []
         for ref, batch, change in prepared:
@@ -94,27 +120,30 @@ class WorkbenchBatchBulkService:
             elif payload["action"] == "copy":
                 after = projection.copied_entity(batch, change.created.to_dict())
             rows.append({"entity_ref": ref, "before": before, "after": after})
+        warnings = []
+        if payload["action"] == "copy":
+            warnings.append({"code": "copied_materials_unconfirmed", "message": "复制时保留物料需求，到料量从 0 开始，齐套和齐套日期需要重新核对。"})
+        elif payload["action"] == "delete" and any(relations[batch["batch_id"]]["materials"] for _ref, batch, _change in prepared):
+            warnings.append(DELETED_MATERIALS_PURGED)
         return {
             "operation": "batch.bulk_confirm",
             "action": payload["action"],
             "rows": rows,
             "count": len(rows),
-            "warnings": (
-                [{"code": "copied_materials_unconfirmed", "message": "复制时保留物料需求，到料量从 0 开始，齐套和齐套日期需要重新核对。"}]
-                if payload["action"] == "copy"
-                else []
-            ),
+            "warnings": warnings,
+            "can_confirm": True,
         }
 
     @staticmethod
-    def _copy_code(code, used, successors):
-        """Find the nearest free suffix, sharing occupied runs within this operation."""
-        match = re.search(r"([0-9]+)$", code)
+    def _copy_code(code, used, successors, *, by_suffix):
+        """Find the nearest free code, sharing occupied runs within this operation: with ``by_suffix`` the trailing
+        number goes up (``FREE-001`` → ``FREE-002``); otherwise, or with no trailing number, ``{code}-copy-N``."""
+        match = re.search(r"([0-9]+)$", code) if by_suffix else None
         prefix = code[:match.start()] if match else code + "-copy-"
         digits = len(match[1]) if match else 1
         serial = (int(match[1]) if match else 0) + 1
         following, visited = successors.setdefault((prefix, digits), {}), []
-        while serial <= JS_SAFE_INT_MAX:
+        while True:
             if serial in following:
                 visited.append(serial)
                 serial = following[serial]
@@ -135,9 +164,11 @@ class WorkbenchBatchBulkService:
     def apply_normalized(self, scope: BatchFactScope, payload):
         if not self.conn.in_transaction:
             raise RuntimeError("批量保存必须由工作台命令事务持有。")
-        if payload["action"] in ("delete", "copy"):
+        if payload["action"] in ("delete", "copy", "generate_operations"):
             scope.load()
         preparation = self.domain.preparation(scope)
+        if payload["action"] == "generate_operations":
+            return self._generate(payload, preparation)
         prepared = self._prepare_changes(payload, preparation)
         if payload["action"] == "copy":
             relations = preparation.relations
@@ -163,6 +194,19 @@ class WorkbenchBatchBulkService:
             )
             outcomes.append({**result.data, "source_ref": ref, "result": "committed"})
         return self._outcome(payload, outcomes)
+
+    def _generate(self, payload, preparation):
+        """确认在写事务里按同一规则重新分组，只给第一组生成；回执逐批给出生成道数，并给三组计数。第一组一定非空：预检
+        第一组为空时不签写票，签票后批次、工序或零件工艺有变化，确认守卫会先按指纹报“预检之后资料有变化”。"""
+        rows = self._generation_rows(payload, preparation)
+        generated = [(row, part) for row, part in rows if row["group"] == "generate"]
+        counts = generate_template_operations(self.conn, [(row["business_code"], part["part_no"]) for row, part in generated])
+        result = self._outcome(payload, [
+            {"entity_ref": row["entity_ref"], "business_code": row["business_code"],
+             "operation_count": counts[row["business_code"]], "result": "committed"}
+            for row, _part in generated])
+        result.data["groups"] = self._group_counts(rows)
+        return result
 
     @staticmethod
     def _outcome(payload, outcomes):

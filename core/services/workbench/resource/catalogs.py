@@ -1,5 +1,7 @@
 """Equipment groups and rotating shifts use the shared prepared-change write path."""
 
+from datetime import datetime
+
 from core.errors import ValidationError
 from core.models.calendar_periods import shift_pattern_fields
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
@@ -50,7 +52,9 @@ class WorkbenchResourceCatalogService:
         changes = {"status": "active", **fields} if action == "create" else {key: value for key, value in fields.items() if raw[key] != value}
         return ResourceChange(action, code, identity, changes, related)
 
-    def apply_prepared(self, change):
+    def apply_prepared(self, change, *, now: datetime):
+        """与工种、设备、人员、供应商的写口同一协议：``now`` 是命令的应用墙钟时刻；班次与设备组不影响工艺资料是否
+        齐全，目录写入不结算工艺确认章，不使用它。"""
         if not self.conn.in_transaction:
             raise RuntimeError("资源目录写入必须由外层工作台事务负责。")
         code = change.business_code

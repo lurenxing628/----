@@ -13,11 +13,11 @@ from core.models.workbench_dashboard import (
     CATEGORIES,
     MAX_FACT_ROWS,
     DashboardAnalysisQuery,
-    allowed_transitions,
     empty_handling,
     page,
     reference,
 )
+from core.models.workbench_dashboard_input import transition_rules
 from core.services.material.stage_availability import MaterialReadiness
 from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 
@@ -81,19 +81,23 @@ def _category_counts(categories, observations_by_category, stored):
     categories = {name: dict(summary) for name, summary in categories.items()}
     for name, summary in categories.items():
         scope = observations_by_category.get(name, ())
+        # 风险计数与证据缺口从两个独立集合分别产出：已确认风险照计入风险数，缺口单列进 evaluation_gaps。
         summary["known_risk_count"] = sum(row["risk"]["active"] is True for row in scope)
         known = name != "candidate" and summary["state"] in ("loaded", "no_data") and not summary["unknown_count"]
         summary["risk_count"] = summary["known_risk_count"] if known else None
-        summary["evaluation_gaps"] = [
-            {
-                "source_ref": row["anchor_ref"],
-                "subject": row["subject"],
-                "code": row["risk"]["code"],
-                "message": row["risk"]["message"],
-            }
-            for row in scope
-            if row["risk"]["active"] is None and row["risk"]["code"] != "due_not_applicable"
-        ]
+        gaps = []
+        for row in scope:
+            explicit_gap = row["_evaluation_gap"]
+            if explicit_gap is not None:
+                gaps.append(explicit_gap)
+            elif row["risk"]["active"] is None and row["risk"]["code"] != "due_not_applicable":
+                gaps.append({
+                    "source_ref": row["anchor_ref"],
+                    "subject": row["subject"],
+                    "code": row["risk"]["code"],
+                    "message": row["risk"]["message"],
+                })
+        summary["evaluation_gaps"] = gaps
         summary.update(handling_counts(handled_by_category[name]))
     return categories
 
@@ -108,14 +112,13 @@ class DashboardSources:
 
 @dataclass(frozen=True)
 class ExternalItemCapture:
-    """One outsourcing item's receipt facts and its evaluation gap, read inside a snapshot."""
+    """One outsourcing item's captured receipt facts (including nullable source_gap), read inside a snapshot."""
 
     item_ref: str
     now: datetime
     identity: Dict[str, Any]
     saved: Optional[Dict[str, Any]]
     entry: Dict[str, Any]
-    gap_row: Optional[Dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -192,8 +195,8 @@ class WorkbenchDashboardService:
         )
         category_name = identity["category"]
         if category_name == "external":
-            entry, gap_row = load_external_item(self.conn, as_of, identity["outsourcing_ref"])
-            return ExternalItemCapture(item_ref, as_of, identity, saved, entry, gap_row)
+            entry = load_external_item(self.conn, as_of, identity["outsourcing_ref"])
+            return ExternalItemCapture(item_ref, as_of, identity, saved, entry)
         if category_name == "material":
             observations = DashboardFacts(self.conn, as_of).load_material_item(identity["batch_ref"])
             return MaterialItemCapture(item_ref, as_of, identity, saved, observations)
@@ -223,7 +226,6 @@ class WorkbenchDashboardService:
                 captured.item_ref,
                 identity["outsourcing_ref"],
                 captured.entry,
-                captured.gap_row,
                 saved,
             )
             if projected is None:
@@ -302,8 +304,8 @@ class WorkbenchDashboardService:
         }
         # 齐套要按批次查来源编号，留在读快照里判断；交期、报工、停机在 project() 里只用已读出的事实。
         material = self._load_material(facts, handled_material_refs)
-        external_summary, receipts = load_external(self.conn, as_of)
-        external_items, handling = self.external_handling.read(external_summary, receipts, stored)
+        external_summary, receipts = load_external(self.conn, as_of, facts)
+        external_items, handling = self.external_handling.read(receipts, stored)
         return DashboardSources(
             facts,
             material,
@@ -409,7 +411,7 @@ class WorkbenchDashboardService:
         }
         item.update(
             handling=_handling_view(saved, now),
-            allowed_transitions=allowed_transitions(handling["status"]),
+            transition_rules=transition_rules(handling["status"]),
             _handling=handling,
         )
         item["write_context"] = None

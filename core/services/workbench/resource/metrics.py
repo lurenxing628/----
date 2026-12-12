@@ -24,16 +24,20 @@ READ_FACTS = {
     "shift_profile": {"shift_profile", "shift_pattern", "operator_profiles", "operator"},
 }
 READ_FACTS["op_type"] = set().union(_INTERNAL, _EXTERNAL, *READ_FACTS.values())
+# 统计卡的口径说明，按它说明的计数键登记（工种页的能力计数，设备页的设备组数，人员页的技能登记数）。
 _BASIS = {
-    "machines": "启用并绑定了对应自制工种的设备；没算班表和当前占用。",
-    "operators": "启用、对匹配设备有授权、并符合技能资格规则的人数，同一人只算一次；没算班表和当前占用。",
     "linked_machines": "绑定所选自制工种的全部设备，含停机和停用的设备。",
+    "available_operators": "启用、对匹配设备有授权、并符合技能资格规则的人数，同一人只算一次；没算班表和当前占用。",
     "without_machines": "所选自制工种里一台设备都没绑的工种数，不是说设备都占满了。",
     "available_suppliers": "启用并且能做所选外协工种的供应商数，同一家只算一次。",
     "skills": "已登记的人员与自制工种关系条数；旧的设备授权不算技能登记。",
     "groups": "筛选范围内设备实际绑定的不同设备组数。",
-    "status": "按资料中的启用状态统计。",
 }
+
+
+def _counts_basis(counts):
+    """只说明这组统计实际返回的计数键。"""
+    return {key: _BASIS[key] for key in counts if key in _BASIS}
 
 
 class WorkbenchResourceMetricsService:
@@ -152,11 +156,12 @@ class WorkbenchResourceMetricsService:
 
     def status_metrics(self, counts: Dict[str, int], *, scope: str = "filtered") -> Dict[str, Any]:
         """SQL 按对外状态数出的 ``counts``（``status_counts``）配上统计口径。"""
-        return {"scope": scope, "counts": counts, "basis": dict(_BASIS)}
+        return {"scope": scope, "counts": counts, "basis": _counts_basis(counts)}
 
     def op_type_metrics(self, codes, *, scope="filtered"):
         """工种的能力计数要按资格规则在内存里算，不走 SQL 状态计数。"""
-        return {"scope": scope, "counts": self._work_type_counts(set(codes)), "basis": dict(_BASIS)}
+        counts = self._work_type_counts(set(codes))
+        return {"scope": scope, "counts": counts, "basis": _counts_basis(counts)}
 
     def _work_type_counts(self, codes):
         self.op_type_records()

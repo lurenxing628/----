@@ -135,11 +135,12 @@ def _qualification_fields(graph: MasterOverviewGraph):
 
 def _person_fields(graph: MasterOverviewGraph, entity, row, profiles, shifts, skill_count):
     profile = profiles.get(row["operator_id"])
-    shift = shifts.get(profile["shift_profile_id"]) if profile else None
-    graph.field(entity, "班次", shift["name"] if shift else None, "WorkbenchOperatorProfiles.shift_profile_id -> WorkbenchShiftProfiles.name")
-    if shift is None:
-        graph.issue(entity, "shift.missing", "人员班次待设置", "请为该人员选择有效班次。")
+    shift_profile_id = profile["shift_profile_id"] if profile else None
+    if shift_profile_id is None:
+        graph.field(entity, "班次", "跟随全局工作日历（个人日历优先）", "WorkbenchOperatorProfiles.shift_profile_id -> WorkbenchShiftProfiles.name")
     else:
+        shift = shifts[shift_profile_id]
+        graph.field(entity, "班次", shift["name"], "WorkbenchOperatorProfiles.shift_profile_id -> WorkbenchShiftProfiles.name")
         graph.field(entity, "班次状态", table_status_label("shift_profile", shift["status"]), "WorkbenchShiftProfiles.status")
         if shift["status"] != "active":
             graph.issue(entity, "shift.inactive", "人员班次未启用", "所在班次是" + text(shift["name"]) + "，这个班次当前不是启用状态。")

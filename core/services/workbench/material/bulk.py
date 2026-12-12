@@ -24,9 +24,9 @@ from core.models.workbench_material_file import (
     MaterialPreview,
     normalize_refs,
     preview_row,
-    reject_row,
     wire_scope,
 )
+from core.models.workbench_resource_action import reject_action_row
 from data.repositories.workbench_material_file_repo import WorkbenchMaterialFileRepository
 
 from .service import PreparedMaterialChange, WorkbenchMaterialService, material_action_policy
@@ -65,14 +65,14 @@ class WorkbenchMaterialBulkService:
         row["entity_ref"] = ref
         raw = by_ref.get(ref)
         if raw is None:
-            reject_row(row, "这条物料记录已失效，请重新选择。", field="entity_ref", code="entity_not_found")
+            reject_action_row(row, "这条物料记录已失效，请重新选择。", field="entity_ref", code="entity_not_found")
             return row, None
         identity = WorkbenchEntityIdentity(raw["ref"], "material", raw["material_id"], raw["revision"], True)
         row["business_code"] = identity.entity_key
         row["expected"] = full_material_snapshot(captured, identity)
         _, capabilities, blocked = material_action_policy(row["expected"]["material"]["requirement_count"])
         if not capabilities["material.delete"]:
-            reject_row(row, blocked[0]["message"], field="entity_ref", code=blocked[0]["code"])
+            reject_action_row(row, blocked[0]["message"], field="entity_ref", code=blocked[0]["code"])
             return row, None
         row["result"] = "delete"
         return row, PreparedMaterialChange("delete", identity, identity.entity_key, {})

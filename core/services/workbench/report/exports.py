@@ -34,10 +34,15 @@ _REVISION_TIMES = ("actual_start", "actual_end")
 _REVISION_NUMBERS = ("completed_quantity", "effective_processing_hours")
 # 更正前后的设备、人员编号：页面放在引用区，有值才列。
 _REVISION_RESOURCES = (("actual_machine_ref", "原设备编号", "新设备编号"), ("actual_operator_ref", "原人员编号", "新人员编号"))
+# 交付与逐次报工专题的行按工序来源决定有效工时是否适用；其余专题（设备/人员工时已排除外协，质量与目录报表无工时列）恒适用。
+_HOURS_APPLICABILITY_TOPICS = frozenset(("delivery", "records"))
+_APPLICABLE_HOUR_COLUMNS = frozenset(("effective_processing_hours", "known_effective_processing_hours"))
 
 
-def _revision_value(key, value):
-    """更正前后的一项：时刻写空格写法，数写最短十进制，没有值写“未知”，与报工详情页同一格一致。"""
+def _revision_value(key, value, *, hours_applicable):
+    """更正前后的一项：外协工时写“不适用”；时刻写空格写法，数写最短十进制，没有值写“未知”，与报工详情页同一格一致。"""
+    if key == "effective_processing_hours" and not hours_applicable:
+        return "不适用"
     if value is None:
         return "未知"
     if key in _REVISION_TIMES:
@@ -47,7 +52,7 @@ def _revision_value(key, value):
     return value
 
 
-def correction_history_text(history):
+def correction_history_text(history, *, hours_applicable):
     """完整更正记录：每次修订一条，写法同报工详情页——动作、登记时间、原因、记录人、经办人、更正前后各项（新增没有原值，
     写一次“更正前：新增，无原值”，各项只写新值），再列有值的版本编号、结果编号与前后设备、人员编号。"""
     entries = []
@@ -58,10 +63,19 @@ def correction_history_text(history):
                  ("经办人", revision["declared_operator"])]
         if before is None:
             items.append(("更正前", "新增，无原值"))
-            items += [(label, _revision_value(key, after[key])) for key, label in REPORT_REVISION_FIELD_LABELS.items()]
+            items += [
+                (label, _revision_value(key, after[key], hours_applicable=hours_applicable))
+                for key, label in REPORT_REVISION_FIELD_LABELS.items()
+            ]
         else:
-            items += [(label, f"{_revision_value(key, before[key])} → {_revision_value(key, after[key])}")
-                      for key, label in REPORT_REVISION_FIELD_LABELS.items()]
+            items += [
+                (
+                    label,
+                    f"{_revision_value(key, before[key], hours_applicable=hours_applicable)}"
+                    f" → {_revision_value(key, after[key], hours_applicable=hours_applicable)}",
+                )
+                for key, label in REPORT_REVISION_FIELD_LABELS.items()
+            ]
         refs = [("版本编号", revision["revision_ref"]), ("结果编号", revision["receipt_ref"])]
         for key, old_label, new_label in _REVISION_RESOURCES:
             refs += [(old_label, None if before is None else before[key]), (new_label, after[key])]
@@ -79,20 +93,25 @@ _CELL_WRITERS = {
     **dict.fromkeys(("planned_start", "planned_end", "actual_start", "confirmed_finish", "event_time", "actual_end",
                      "recorded_at"), local_time_text),
     "records_complete": boolean_text,
-    "correction_history": correction_history_text,
 }
 
 
-def _cell(column_key, value):
+def _cell(column_key, value, *, hours_applicable):
+    if column_key in _APPLICABLE_HOUR_COLUMNS and not hours_applicable:
+        return "不适用"
+    if column_key == "correction_history":
+        return correction_history_text(value, hours_applicable=hours_applicable)
     if value is None:
         return "未知"
     writer = _CELL_WRITERS.get(column_key)
     return value if writer is None else writer(value)
 
 
-def _summary_value(value, unit):
-    """摘要按规格的单位写：完成率写成百分数（0.5 写 50，0.57 写 57），换算同分析类导出的 ``percent_number``；
-    分母为空的完成率与其余空值一样写未知。"""
+def _summary_value(key, value, unit, *, hours_applicable):
+    """摘要按规格的单位写：纯外协范围的工时项写“不适用”；完成率写成百分数（0.5 写 50，0.57 写 57），
+    换算同分析类导出的 ``percent_number``；分母为空的完成率与其余空值一样写未知。"""
+    if key in _APPLICABLE_HOUR_COLUMNS and hours_applicable is False:
+        return "不适用"
     if value is None:
         return "未知"
     if unit == "%":
@@ -114,6 +133,10 @@ def _analysis_scope_items(scope, selected):
         items.append((REPORT_SCOPE_LABELS["resource_type"], DISPLAY_NAMES[scope["resource_type"]]))
     if scope["resource_ref"] is not None:
         items.append((REPORT_SCOPE_LABELS["resource_ref"], selected["resource_ref"]))
+    if scope["actual_machine_ref"] is not None:
+        items.append((REPORT_SCOPE_LABELS["actual_machine_ref"], selected["actual_machine_ref"]))
+    if scope["actual_operator_ref"] is not None:
+        items.append((REPORT_SCOPE_LABELS["actual_operator_ref"], selected["actual_operator_ref"]))
     if scope["focus"] != "all":
         items.append((REPORT_SCOPE_LABELS["focus"], REPORT_FOCUS_LABELS[scope["focus"]]))
     return items
@@ -158,10 +181,14 @@ def ensure_export_size(count: int) -> ReportExportDecision:
     return decision
 
 
-def _iter_export_values(columns, rows):
+def _iter_export_values(topic, columns, rows):
     """逐行生成导出格子，不先把整份结果展开成一张二维表。"""
     keys = [column["key"] for column in columns]
-    return ([_cell(key, row[key]) for key in keys] for row in rows)
+    check_hours = topic in _HOURS_APPLICABILITY_TOPICS
+    return (
+        [_cell(key, row[key], hours_applicable=row["processing_hours_applicable"] if check_hours else True) for key in keys]
+        for row in rows
+    )
 
 
 def _csv_chunks(header, body):
@@ -218,13 +245,14 @@ class _ChunkReader(io.RawIOBase):
 def export_table(engine, data, rows, snapshot, format_name, decision):
     if not rows:
         raise WorkbenchCommandRejected("empty_export", "当前筛选范围里没有可导出的结果，没有开始下载。请放宽筛选条件后重试。", 422)
+    topic = data["topic"]
     columns = data["columns"]
-    filename = export_title(data["topic"]) + "-" + export_stamp(snapshot["as_of"])
+    filename = export_title(topic) + "-" + export_stamp(snapshot["as_of"])
     if format_name == "csv":
         header = [column["label"] for column in columns] + ["数据截至", IDENTITY_LABELS[1], "筛选范围", "数据来源", "统计说明与待补资料"]
         static_values = [csv_cell(value) for value in [local_time_text(snapshot["as_of"]), snapshot["snapshot_ref"],
             scope_text(data), data["provenance"], "；".join(data["data_gaps"])]]
-        body = ([csv_cell(value) for value in row] + static_values for row in _iter_export_values(columns, rows))
+        body = ([csv_cell(value) for value in row] + static_values for row in _iter_export_values(topic, columns, rows))
         stream = io.BufferedReader(_ChunkReader(_csv_chunks(header, body)))
         return ReportExport(filename + ".csv", "text/csv;charset=utf-8", stream, estimated_rows=decision.estimated_rows)
     import openpyxl
@@ -237,11 +265,15 @@ def export_table(engine, data, rows, snapshot, format_name, decision):
         for row in metadata(data, snapshot):
             append_write_only_row(sheet, row)
         summary = data["summary"]
+        hours_applicable = summary["processing_hours_applicable"]
         for key, label, unit in SUMMARY_FIELDS:
-            append_write_only_row(sheet, [label + "（" + unit + "）", _summary_value(summary[key], unit)])
+            append_write_only_row(
+                sheet,
+                [label + "（" + unit + "）", _summary_value(key, summary[key], unit, hours_applicable=hours_applicable)],
+            )
         sheet = workbook.create_sheet("范围全部结果")
         append_write_only_row(sheet, [column["label"] for column in columns], is_header=True)
-        for row in _iter_export_values(columns, rows):
+        for row in _iter_export_values(topic, columns, rows):
             append_write_only_row(sheet, row)
         for ws in workbook.worksheets:
             preserve_carriage_returns(ws)

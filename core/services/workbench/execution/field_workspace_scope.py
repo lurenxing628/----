@@ -1,4 +1,5 @@
-"""Field-only scope normalization. Pagination never changes the selected cohort."""
+"""Field-only scope normalization and the read scopes a field read runs in. Pagination never changes the selected
+cohort."""
 
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
@@ -7,6 +8,8 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES, too_many_batches
 from core.models.workbench_plan_scope import request_window
 from core.models.workbench_report import validate_date_range
+from core.services.execution.ledger_reader import ExecutionLedgerReadScope
+from core.services.workbench.plan.read_context import PlanReadContext
 from core.shared.local_datetime import plan_finish_bounds_us
 from core.shared.refs import is_ref
 from core.shared.strict_parse import parse_bounded_positive_int
@@ -36,6 +39,23 @@ class FieldScope:
     def with_plan(self, plan_ref: str) -> 'FieldScope':
         """This scope pinned to the plan it resolved to."""
         return FieldScope(dict(self.filters, plan_ref=plan_ref), self.finish_bounds_us, self.range_bounds_us)
+
+
+@dataclass(frozen=True)
+class FieldWorkspaceReadScope:
+    """One field read's plan and ledger snapshots, opened together (``FieldWorkspaceService.read_snapshot``)."""
+
+    plan_context: PlanReadContext
+    ledger_scope: ExecutionLedgerReadScope
+
+
+@dataclass(frozen=True)
+class FieldReadState:
+    """``scope`` is the effective admitted scope: the request's, pinned to the plan it resolved to."""
+
+    plan_ref: Optional[str]
+    scope: FieldScope
+    state: str
 
 
 def _references(result):

@@ -113,10 +113,15 @@ class MasterOverviewReadScope:
             raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
         start = (number - 1) * scope.size
         page_rows = rows[start:start + scope.size]
-        if selected_entity is None and page_rows:
-            first = page_rows[0]
-            selected_entity = first if scope.view == "entities" else self.entity_by_key[(first["domain"], first["entity_ref"])]
+        default_op_type_category = (
+            "external"
+            if scope.domain == "opType"
+            and rows
+            and all(row["target"]["context"]["category"] == "external" for row in rows)
+            else "internal"
+        )
         return {"rows": [brief(row) for row in page_rows], "scope": scope.values(), "overview": self.overview(),
+                "default_op_type_category": default_op_type_category,
                 "selected_detail": self._detail(scope, selected_entity, "issues", 1) if selected_entity is not None else None,
                 "page": {"number": number, "size": scope.size, "total": len(rows), "pages": pages}}
 

@@ -6,7 +6,7 @@ from core.models.workbench_execution_input import MAX_OPERATIONS, reject
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.scheduler.contracts.external_context import require_context
-from core.services.workbench.facts.piece_scope import build_piece_operation_work
+from core.services.workbench.facts.piece_scope import batch_piece_work
 from data.repositories.batch_external_context_repo import BatchExternalContextRepository
 from data.repositories.workbench_report_validation_repo import WorkbenchReportValidationRepository
 
@@ -17,7 +17,7 @@ def _predecessors(rows):
     if mixed:
         first = rows[0]
         try:
-            works = build_piece_operation_work(rows, {first["batch_id"]: first["batch_quantity"]})
+            works = batch_piece_work(first["batch_id"], rows, first["batch_quantity"])
         except PieceAdoptionBlocked:
             reject("共同工序和分件工序的关系不完整，请先核对工艺，未修改报工。", "execution_dependencies_unproven", 409)
         return {work.op_id: work.predecessor_op_ids for work in works}
@@ -26,8 +26,6 @@ def _predecessors(rows):
     for row in rows:
         chains[row["piece_id"]].append(row)
     for chain in chains.values():
-        if len({row["seq"] for row in chain}) != len(chain):
-            reject("工序顺序号重复，无法核对报工前后关系，请先核对工艺。", "execution_dependencies_unproven", 409)
         previous = ()
         for row in chain:
             result[row["id"]] = previous
@@ -104,27 +102,6 @@ class ReportDependencies:
             reachable = _reachable(parents if predecessors else children, ref)
             self._relative_rows[predecessors] = [other for other in reachable if not self.same_merged_cycle(ref, other)]
         return self._relative_rows[predecessors]
-
-    def downstream_refs(self, operations):
-        operations = list(operations)
-        if not operations:
-            return []
-        if len(operations) == 1:
-            return self.relatives(operations[0])
-        batches = defaultdict(set)
-        for operation in operations:
-            batches[operation["batch_id"]].add(operation["operation_ref"])
-        refs = set()
-        for batch_id, roots in batches.items():
-            _, children = self._route(batch_id)
-            reachable = _reachable_from(children, (other for ref in roots for other in children[ref]))
-            cycles = {self.merged.get(ref) for ref in roots}
-            shared_cycle = next(iter(cycles)) if len(cycles) == 1 else None
-            if shared_cycle is None:
-                refs.update(reachable)
-            else:
-                refs.update(other for other in reachable if self.merged.get(other) != shared_cycle)
-        return sorted(refs)
 
     def prepare(self, operations):
         batches = defaultdict(set)

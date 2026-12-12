@@ -1,26 +1,58 @@
-"""Explicit raw template copies and guarded resource edits, without default hours."""
+"""Template-lineage operation sync and guarded per-operation edits, without default hours."""
 
 from dataclasses import dataclass
+from typing import Dict, Iterable, Optional
 
 from core.models.resource_capabilities import supports_source
 from core.models.workbench_batch import object_fields
-from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.services.personnel.operator_qualification import OperatorQualificationError
+from core.services.process.workflow_state import project_part_workflow
 from core.services.scheduler.contracts.external_context import merged_supplier_problem
-from core.services.scheduler.template_lineage import TemplateLineageWriter
+from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts
+from data.repositories.batch_material_stage_repo import BatchMaterialStageRepository
 from data.repositories.batch_operation_repo import BatchOperationRepository
 
-from .facts import (
-    FOREIGN_MATERIAL_STAGE_SYNC_BLOCKED,
-    MATERIAL_STAGE_SYNC_BLOCKED,
-    index_relations,
-    require_unreferenced,
-)
+from .facts import index_relations, require_structure_editable
 from .projection import BatchProjection
 from .resource_choices import BatchResourceFacts
 from .scope import BatchFactScope
-from .template_preview import before_preview_operations, template_after, template_changes
-from .template_validation import inspect_template
+from .template_preview import sync_preview
+from .template_sync import CHOICES, MANUAL_CONTENT, SyncStep, carried_assignment, plan_sync
+
+_TEMPLATE_NOT_READY = "零件工艺还有缺项，请先到工艺详情补齐并保存，再更新工序。"
+
+
+def require_internal_resources(resources, row):
+    """自制工序指定的设备、人员核对：都还启用、设备能做这道工序的工种、人员获该设备授权并有本工种资格；不满足时拒绝。
+    逐道改设备人员与按模板替换时带不带原指定共用这一套核对。"""
+    for kind in ("machine", "operator"):
+        key = row[kind + "_id"]
+        if key is not None and resources.catalogs[kind][key]["status"] != "active":
+            raise WorkbenchCommandRejected("constraint_conflict", "所选设备、人员或供应商当前不可用。")
+    if row["machine_id"] is not None and row["op_type_id"] not in resources.machine_types[row["machine_id"]]:
+        raise WorkbenchCommandRejected("constraint_conflict", "设备与工序工种不匹配。")
+    resources.require_operator(row["operator_id"], row["op_type_id"], row["machine_id"])
+
+
+def _carry_problem(resources, step) -> Optional[str]:
+    row = step.existing
+    if row["source"] != "internal" or step.template.row["source"] != "internal" or (
+        row["op_type_id"] != step.template.row["op_type_id"]
+    ):
+        return "这道工序的归属或工种变了。"
+    try:
+        # 新旧同为自制、同一工种：核对原指定能不能照样指定到新工序上。
+        require_internal_resources(resources, row)
+    except (WorkbenchCommandRejected, OperatorQualificationError) as exc:
+        return str(exc)
+    return None
+
+
+def carried_assignments(resources, steps: Iterable[SyncStep]) -> Dict[str, Optional[str]]:
+    """按模板工序永久编号给出 ``steps`` 里原来指定了设备或人员的工序若按模板插入还带不带得上：带得上为空，带不上为原因。"""
+    return {step.template_ref: _carry_problem(resources, step) for step in steps}
 
 
 @dataclass(frozen=True)
@@ -46,51 +78,76 @@ class WorkbenchBatchOperationService:
 
     @staticmethod
     def normalize_sync(payload):
-        # Replacement always checks completeness, so the sync command takes no options.
-        return object_fields(payload, ())
+        """同步预检的选择，在路由准入一次：``choices`` 按批次工序永久编号给待人选工序选 ``use_template``（用新工艺）或
+        ``keep_batch``（保留批次现状）；``materials`` 按物料需求行键给要改绑的用料选去处（预检给出的位置键，开工前为空）。
+        两项都可省略，省略就是还没选；选得齐不齐、在不在候选里由预检列为问题。"""
+        object_fields(payload, ("choices", "materials"))
+        choices, materials = payload.get("choices", {}), payload.get("materials", {})
+        if (
+            type(choices) is not dict
+            or any(value not in CHOICES for value in choices.values())
+            or type(materials) is not dict
+            or any(value is not None and type(value) is not str for value in materials.values())
+        ):
+            raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
+        return {"choices": choices, "materials": materials}
 
-    def _prepare_sync(self, facts, *, relations, op_types):
-        require_unreferenced(relations)
-        if relations["has_foreign_material_stages"]:
-            raise WorkbenchCommandRejected("constraint_conflict", FOREIGN_MATERIAL_STAGE_SYNC_BLOCKED)
-        if relations["has_own_stage_refs"]:
-            raise WorkbenchCommandRejected("constraint_conflict", MATERIAL_STAGE_SYNC_BLOCKED)
-        status, rows, groups = inspect_template(facts, op_types)
-        if status["diagnostics"]:
-            raise WorkbenchCommandRejected("constraint_conflict", "\n".join(row["message"] for row in status["diagnostics"]))
-        return rows, groups
+    def _prepare_sync(self, facts, ref, relations, payload):
+        """从工艺更新工序的前提（结构门、零件工时章）与按这份选择算出的同步规划；预检与确认共用。"""
+        require_structure_editable(relations)
+        [part] = facts["Parts"]
+        if not project_part_workflow(part)["ready"]:
+            raise WorkbenchCommandRejected("constraint_conflict", _TEMPLATE_NOT_READY)
+        writer = TemplateLineageWriter(self.conn)
+        groups = {row["group_id"]: row for row in facts["ExternalGroups"]}
+        prepared = writer.prepare_templates(facts["PartOperations"], facts=facts, groups=groups)
+        return writer, plan_sync(facts, relations, ref, prepared, payload)
 
-    def sync_preview_normalized(self, scope: BatchFactScope, ref):
+    def sync_preview_normalized(self, scope: BatchFactScope, ref, payload):
         facts = scope.load()
         batch = scope.batch(ref)
         projection = BatchProjection(facts)
-        relations = projection.relations[batch["batch_id"]]
-        rows, groups = self._prepare_sync(
-            facts, relations=relations, op_types=projection.inspector.resources.catalogs["op_type"]
-        )
-        before_ops = before_preview_operations(relations["operations"], batch, projection)
-        after_ops = template_after(rows, groups, projection)
+        _writer, plan = self._prepare_sync(facts, ref, projection.relations[batch["batch_id"]], payload)
+        steps = [step for step in plan.steps if step.disposition in ("replaced", "pending") and step.has_assignment]
+        carried = carried_assignments(projection.inspector.resources, steps) if steps else {}
         return {"entity_ref": ref, "business_code": batch["batch_id"], "operation": "batch.sync_confirm",
-                "before": before_ops, "after": after_ops, **template_changes(before_ops, after_ops),
-                "warnings": []}
+                **sync_preview(plan, batch, projection, carried), "problems": plan.problems, "warnings": [],
+                "can_confirm": not plan.problems}
 
-    def sync_normalized(self, scope: BatchFactScope, ref):
+    def sync_normalized(self, scope: BatchFactScope, ref, payload):
+        """用预检票绑定的同一份选择在写事务里重算规划并写入：解除受影响用料的旧绑定 → 按编号删除被替换与删除的工序 →
+        一次插入按模板新增的工序（带上还能用的原指定）→ 绑定用料的新去处。全部保留时不写业务表。"""
         if not self.conn.in_transaction:
             raise RuntimeError("工序同步必须由工作台命令事务持有。")
         facts = scope.load()
         batch = scope.batch(ref)
-        op_types = {row["op_type_id"]: row for row in facts["OpTypes"]}
-        rows, groups = self._prepare_sync(
-            facts, relations=index_relations(facts)[batch["batch_id"]], op_types=op_types
+        batch_id = batch["batch_id"]
+        writer, plan = self._prepare_sync(facts, ref, index_relations(facts)[batch_id], payload)
+        data = {"entity_ref": ref, "business_code": batch_id,
+                "operation_count": sum(step.template is not None for step in plan.steps)}
+        if not plan.changed:
+            return WorkbenchCommandOutcome("unchanged", data)
+        inserted_steps = [step for step in plan.steps if step.uses_template]
+        steps = [step for step in inserted_steps if step.has_assignment]
+        carried = carried_assignments(BatchResourceFacts(facts), steps) if steps else {}
+        assignments = {step.template_ref: carried_assignment(step, carried) for step in steps}
+        stages = BatchMaterialStageRepository(self.conn)
+        stages.unbind([move.requirement["id"] for move in plan.moves])
+        BatchOperationRepository(self.conn).delete_by_ids(plan.deleted_ids)
+        inserted = (
+            writer.copy_prepared_templates(
+                [TemplateCopyTarget(batch_id, [step.template for step in inserted_steps], assignments)]
+            )[batch_id]
+            if inserted_steps else {}
         )
-        writer = TemplateLineageWriter(self.conn)
-        prepared = writer.prepare_templates(rows, facts=facts, groups=groups)
-        BatchOperationRepository(self.conn).delete_by_batch(batch["batch_id"])
-        writer.copy_prepared_templates(batch["batch_id"], prepared)
-        return WorkbenchCommandOutcome("committed", {"entity_ref": ref, "business_code": batch["batch_id"], "operation_count": len(rows)})
+        for move in plan.moves:
+            target = move.target
+            if target is not None:
+                stages.bind(move.requirement["id"], target.existing["id"] if target.keeps_batch else inserted[target.template_ref])
+        return WorkbenchCommandOutcome("committed", data)
 
     def locate_update_target(self, scope: BatchFactScope, ref, operation_ref) -> LocatedBatchOperation:
-        """Resolve the batch and target operation (404) and enforce permanent reference blocks before fact check."""
+        """Resolve the batch and target operation (404) and enforce the structure gate before fact check."""
         if not self.conn.in_transaction:
             raise RuntimeError("工序编辑必须由工作台命令事务持有。")
         facts = scope.load()
@@ -103,7 +160,7 @@ class WorkbenchBatchOperationService:
         )
         if row is None:
             raise WorkbenchCommandRejected("entity_not_found", "工序已失效或不属于该批次，不能按序号猜测替换。", 404)
-        require_unreferenced(relations)
+        require_structure_editable(relations)
         return LocatedBatchOperation(facts, batch, relations, row)
 
     def prepare_update(
@@ -130,16 +187,18 @@ class WorkbenchBatchOperationService:
 
     @staticmethod
     def _changes(scope: BatchFactScope, fields, internal):
-        allowed = ("machine_ref", "operator_ref", "setup_hours", "unit_hours") if internal else ("supplier_ref", "external_days")
-        if set(fields) - set(allowed):
+        columns = {key: key[:-4] + "_id" if key.endswith("_ref") else "ext_days" if key == "external_days" else key
+                   for key in fields}
+        # 自制工序还能指定设备、人员；其余能改的只有批次能单独改的内容列。
+        allowed = ("machine_id", "operator_id") + MANUAL_CONTENT["internal"] if internal else MANUAL_CONTENT["external"]
+        if set(columns.values()) - set(allowed):
             raise WorkbenchCommandRejected("invalid_input", "要改的项和这道工序的归属对不上：自制和外协能改的内容不一样。", 422)
         changes = {}
         for key, value in fields.items():
             if key.endswith("_ref"):
-                kind = key[:-4]
-                changes[kind + "_id"] = scope.resolve(value, kind).entity_key if value is not None else None
+                changes[columns[key]] = scope.resolve(value, key[:-4]).entity_key if value is not None else None
             else:
-                changes["ext_days" if key == "external_days" else key] = value
+                changes[columns[key]] = value
         return changes
 
     def _validate(self, facts, batch, row, internal, changes, operations):
@@ -147,21 +206,15 @@ class WorkbenchBatchOperationService:
         op_type_id = row["op_type_id"]
         if op_type_id is None or not supports_source(resources.catalogs["op_type"][op_type_id]["category"], row["source"]):
             raise WorkbenchCommandRejected("constraint_conflict", "该工种不支持本序归属，请先核对工艺。")
-        for kind in ("machine", "operator") if internal else ("supplier",):
-            key = row[kind + "_id"]
-            if key is not None and resources.catalogs[kind][key]["status"] != "active":
-                raise WorkbenchCommandRejected("constraint_conflict", "所选设备、人员或供应商当前不可用。")
         if internal:
-            self._validate_internal(resources, row)
+            require_internal_resources(resources, row)
         else:
             self._validate_external(resources, facts, batch, row, changes, operations)
 
-    def _validate_internal(self, resources, row):
-        if row["machine_id"] is not None and row["op_type_id"] not in resources.machine_types[row["machine_id"]]:
-            raise WorkbenchCommandRejected("constraint_conflict", "设备与工序工种不匹配。")
-        resources.require_operator(row["operator_id"], row["op_type_id"], row["machine_id"])
-
     def _validate_external(self, resources, facts, batch, row, changes, operations):
+        supplier = row["supplier_id"]
+        if supplier is not None and resources.catalogs["supplier"][supplier]["status"] != "active":
+            raise WorkbenchCommandRejected("constraint_conflict", "所选设备、人员或供应商当前不可用。")
         verdicts = ExternalContextVerdicts(
             {item["operation_id"]: item for item in facts["BatchExternalContexts"]}
         )

@@ -1,4 +1,7 @@
-"""Actual registered downtime versus the exact current formal task intervals."""
+"""Actual registered downtime versus the exact current formal task intervals.
+
+Only the current official plan's in-use tasks are assessed: a task whose operation was deleted or whose batch was
+withdrawn (``DashboardFacts.exited_tasks``) stays in the plan's archive but has no downtime impact to report."""
 
 import hashlib
 from bisect import bisect_left, bisect_right
@@ -165,8 +168,9 @@ def downtime_overlap_count(facts):
         return sum(1 for item in facts._observations["downtime"][0] if item["source"]["known_overlap_hours"])
     index = facts.downtime_index()
     overlaps, intersections = 0, 0
+    exited = facts.exited_tasks
     for raw_task in facts.task_rows:
-        if raw_task["source"] != "internal" or raw_task["basis_kind"] != "planned":
+        if raw_task["source"] != "internal" or raw_task["basis_kind"] != "planned" or raw_task["task_ref"] in exited:
             continue
         key = raw_task["machine_id"]
         if key not in index["indexes"]:
@@ -184,8 +188,9 @@ def downtime(facts):
     result, unknown, intersections = [], 0, 0
     if facts.tasks:
         index, resource_rows = facts.downtime_index(), {row["machine_id"]: row for row in facts.raw["Machines"]}
+        exited = facts.exited_tasks
         for task, raw_task in zip(facts.tasks, facts.task_rows):
-            if raw_task["source"] != "internal" or raw_task["basis_kind"] != "planned":
+            if raw_task["source"] != "internal" or raw_task["basis_kind"] != "planned" or raw_task["task_ref"] in exited:
                 continue
             item, bad, count = _task(
                 task,

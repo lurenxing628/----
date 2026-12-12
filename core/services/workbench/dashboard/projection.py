@@ -6,6 +6,7 @@ from core.models.enums import DueState
 from core.services.material.stage_availability import MaterialReadiness
 from core.shared.local_datetime import us_to_iso
 from core.shared.stored_dates import stored_date
+from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS
 
 from .material_views import project_batch_material_view
 
@@ -21,7 +22,18 @@ def category(state="loaded", *, issues=None, assessed=0, unknown=0):
     }
 
 
-def observation(category_name, source_ref, subject, source, active, code, message, source_revision):
+def observation(
+    category_name,
+    source_ref,
+    subject,
+    source,
+    active,
+    code,
+    message,
+    source_revision,
+    *,
+    evaluation_gap=None,
+):
     return {
         "category": category_name,
         "anchor_ref": source_ref,
@@ -29,31 +41,25 @@ def observation(category_name, source_ref, subject, source, active, code, messag
         "source": source,
         "risk": {"active": active, "code": code, "message": message},
         "_guard": {"source_revision": source_revision},
+        "_evaluation_gap": evaluation_gap,
     }
 
 
 def _delivery_revisions(facts):
-    """Per-batch lightweight source revision without cloning full schedule/operation trees."""
+    """Per-batch lightweight source revision without cloning full schedule/operation trees: the batch head fields the
+    version published (``VERSION_HEAD_FIELDS`` of ``ScheduleVersionBatches``) and the version's tasks of the batch."""
     tasks_by_batch = defaultdict(list)
     for row in facts.raw["Schedule"]:
         tasks_by_batch[row["batch_id"]].append(
             [row["task_ref"], us_to_iso(row["start_us"]), us_to_iso(row["end_us"])]
         )
-    batches = {row["batch_id"]: row for row in facts.raw["Batches"]}
+    heads = facts.raw["version_batches"]
     result = {}
     for row in facts.delivery_items:
         key = row["batch_id"]
-        batch = batches[key]
+        head = heads[key]
         result[key] = {
-            "batch": [
-                batch["part_no"],
-                batch["part_name"],
-                batch["quantity"],
-                batch["due_date"],
-                batch["ready_date"],
-                batch["ready_status"],
-                batch["priority"],
-            ],
+            "batch": [head[field] for field in VERSION_HEAD_FIELDS],
             "tasks": tasks_by_batch[key],
         }
     return result

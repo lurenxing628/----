@@ -3,7 +3,8 @@
 个人日历会整体盖过班次轮换：排产读到某人某天的个人日历行时，就不再叠加他的班次档案。所以这一层
 必须把"哪些天有个人行"如实报给界面，绝不凭空补行，也绝不把默认规则固化成数据。
 
-范围清除是这一层存在的另一半理由：个人日历原先没有任何批量删除入口，导错一年只能逐日改或者删人。
+范围维护是这一层存在的另一半理由：一段请假或加班不用逐日填，导错一年也不用逐日改或者删人。设置按所选范围
+逐日展开（含还没有个人行的日期），每天与单日保存同一构造；清除只删命中日期里已有的个人行。
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from core.models.calendar_periods import PeriodFacts, decode_period_facts
 from core.models.workbench_calendar import (
     calendar_date,
     calendar_domain_fields,
+    calendar_range_dates,
     form_field_error,
     require_periods_when_rest_turns_work,
 )
@@ -107,7 +109,7 @@ class WorkbenchOperatorCalendarService:
                 "calendar_ref": identity["ref"] if identity else None}
 
     def _listed_state(self, raw: Dict[str, Any]) -> Dict[str, Any]:
-        """月历和范围预览列出的一天：单独设置过的行经引擎缓存解码一次时段，月合计和 public_day 共用这一份。"""
+        """月历和范围预检列出的一天：单独设置过的行经引擎缓存解码一次时段，月合计和 public_day 共用这一份。"""
         row = raw["row"]
         return {**self._identified(raw),
                 "periods": None if row is None else self._base_engine().decoded_periods_for_json(row["periods_json"])}
@@ -169,25 +171,25 @@ class WorkbenchOperatorCalendarService:
         return self._identified(self._raw_day(day, states))
 
     def _prepare_operator_payload(
-        self, fields: Dict[str, Any], before: Dict[str, Any]
+        self, patch: Dict[str, Any], before: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], Optional[PeriodFacts]]:
+        """``patch`` 是这次修改映射成日历领域列后的结果（``calendar_domain_fields``），这里只读不改：范围设置逐日共用同一份。"""
         row = before["row"]
         payload: Dict[str, Any] = {"operator_id": self.operator_code, "date": before["date"]}
         if row is not None:
             payload.update({key: row[key] for key in
                             ("day_type", "efficiency", "allow_normal", "allow_urgent", "remark")})
-        patch = calendar_domain_fields(fields)
         if row is None and patch["day_type"] == "workday" and "periods" not in patch:
             raise ValidationError("上班的日子必须填写工作时段。", field="periods")
         require_periods_when_rest_turns_work(before["date"], row, patch)
+        payload.update(patch)
         facts: Optional[PeriodFacts] = None
         if "periods" in patch:
-            admitted_facts: PeriodFacts = patch.pop("periods")
+            admitted_facts: PeriodFacts = payload.pop("periods")
             payload["periods_json"] = admitted_facts.periods_json
             facts = admitted_facts
         elif row is not None:
             payload["periods_json"] = row["periods_json"]
-        payload.update(patch)
         return payload, facts
 
     def proposed_row(
@@ -203,7 +205,7 @@ class WorkbenchOperatorCalendarService:
         新增上班的一天必须填工作时段（没有个人行的日子按班次或全局日历走，不替它套默认时段）；
         原来是假期的一天改成上班同样必须填。显式空数组表示明确零工时。
         """
-        payload, facts = self._prepare_operator_payload(fields, before)
+        payload, facts = self._prepare_operator_payload(calendar_domain_fields(fields), before)
         if facts is not None:
             projection.register_period_facts(facts)
         elif before["row"] is not None:
@@ -216,20 +218,15 @@ class WorkbenchOperatorCalendarService:
         if not self.conn.in_transaction or not in_transaction_context(self.conn):
             raise RuntimeError("个人日历写入必须由外层 WorkbenchCommandService 持有写事务。")
 
-    def apply_checked(self, action, normalized_input, checked):
-        """The guard has already read and bound these facts under this command lock.
+    def apply_checked(self, action, normalized_input, before):
+        """The guard has already read and bound this day's facts under this command lock.
 
-        ``action`` 是路由注册的动作（单日 upsert/delete、范围 range_clear），入参已经 ``normalize()`` 准入。"""
-        if action == "range_clear":
-            return self._clear_checked_range(checked)
-        return self._apply_day(action, normalized_input, checked)
-
-    def _apply_day(self, action, payload, before):
+        ``action`` 是路由注册的单日动作（upsert/delete），入参已经 ``normalize()`` 准入。"""
         if action != "upsert":
             return self._write(before, None)
         context = self._normalization_context()
         try:
-            row_payload, facts = self._prepare_operator_payload(payload["fields"], before)
+            row_payload, facts = self._prepare_operator_payload(calendar_domain_fields(normalized_input["fields"]), before)
             if facts is None and before["row"] is not None:
                 decode_period_facts(row_payload["periods_json"])
             after = self._admin.build_operator_calendar_from_payload(row_payload, context=context)
@@ -271,29 +268,57 @@ class WorkbenchOperatorCalendarService:
                 outcome.data["calendar_ref"] = refs[entity_key(self.operator_code, outcome.data["date"])]
         return results
 
-    def range_facts(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        """这段日期里单独设过的天的原始日历事实，不解码时段、不做展示；范围预检的展示和写票、写锁内确认核对的写票
-        都从这一份算。
+    def range_plan(
+        self, request: Dict[str, Any]
+    ) -> Tuple[List[Tuple[Dict[str, Any], Optional[OperatorCalendar]]], List[Dict[str, Any]]]:
+        """范围设置或清除逐日的写入前状态与写入后的行，以及写票要绑定的逐日事实。预检与写锁内确认各算一次。
 
-        ``request`` 是路由边界 ``normalize("range_clear", ...)`` 交出的范围；预检与确认共用这一份，不再归一。"""
+        ``request`` 是路由边界 ``normalize("range", ...)`` 交出的范围操作。按「应用到」展开日期（``calendar_range_dates``）：
+        设置覆盖每一个选中日期，含还没有个人行的日子，每天以原行为基底套同一份已准入字段，与单日保存同一构造；
+        清除只取其中已有个人行的日子，写入后为 None。逐日事实是原始状态加写入后的行：新增的休息日效率取当时的
+        假期默认效率，默认效率变了，写入后的行跟着变，写票随之作废。"""
         self._require_read_transaction()
         states = self.range_states(request["start_date"], request["end_date"])
-        return {"request": request,
-                "days": [self._raw_day(day, states) for day, state in states.items() if state["row"] is not None]}
+        dates = calendar_range_dates(request)
+        changes: List[Tuple[Dict[str, Any], Optional[OperatorCalendar]]]
+        if request["operation"] == "delete":
+            # 只从这段日期读到的个人行里挑选中的日子，没有个人行的日子不构造状态。
+            selected = set(dates)
+            changes = [(self._identified(self._raw_day(day, states)), None)
+                       for day, state in states.items() if state["row"] is not None and day in selected]
+        else:
+            patch = calendar_domain_fields(request["fields"])
+            context = self._normalization_context()
+            changes = []
+            for day in dates:
+                before = self._identified(self._raw_day(day, states))
+                payload, _facts = self._prepare_operator_payload(patch, before)
+                changes.append((before, self._admin.build_operator_calendar_from_payload(payload, context=context)))
+        facts = [{**before, "after": None if after is None else after.to_dict()} for before, after in changes]
+        return changes, facts
 
-    def preview_range_clear(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        """只读：这段日期里有哪些天是单独设过的，清除后会恢复成班次或全局日历。``facts`` 是预检所依据的
-        ``range_facts``，预检按它签写票。"""
-        facts = self.range_facts(request)
-        days = [self._listed_state(raw) for raw in facts["days"]]
-        return {"request": request, "days": days, "count": len(days), "facts": facts}
+    def preview_range(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """只读：这次范围设置或清除逐日会写成什么样。每天给出结果（new/update/unchanged/delete）与前后两份对外投影；
+        ``facts`` 是预检所依据的 ``range_plan`` 逐日事实，预检按它签写票。"""
+        _changes, facts = self.range_plan(request)
+        days = [self._preview_day(day) for day in facts]
+        return {"days": days, "facts": facts,
+                "counts": {"selected": len(days), "changed": sum(day["result"] != "unchanged" for day in days)}}
 
-    def _clear_checked_range(self, facts):
-        results = self.write_days([(self._identified(raw), None) for raw in facts["days"]])
+    def _preview_day(self, day: Dict[str, Any]) -> Dict[str, Any]:
+        before, after = self.public_day(self._listed_state(day)), day["after"]
+        if after is None:
+            return {"date": day["date"], "result": "delete", "before": before, "after": None}
+        result = "new" if day["row"] is None else "unchanged" if after == day["row"] else "update"
+        return {"date": day["date"], "result": result, "before": before,
+                "after": self.public_day(self._listed_state({**day, "row": after}))}
+
+    def apply_range(self, changes) -> WorkbenchCommandOutcome:
+        """写锁内 ``range_plan`` 核对过写票后的逐日结果，一次批量写入。"""
+        results = self.write_days(changes)
         return WorkbenchCommandOutcome(
-            "committed" if results else "unchanged",
-            {"dates": [{**item.data, "result": item.result} for item in results],
-             "cleared_count": len(results)},
+            "committed" if any(item.result == "committed" for item in results) else "unchanged",
+            {"dates": [{**item.data, "result": item.result} for item in results]},
         )
 
     @staticmethod

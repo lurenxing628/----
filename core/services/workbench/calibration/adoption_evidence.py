@@ -7,12 +7,6 @@ Preview and confirmation take the same path: ``read_evidence_facts`` reads store
 from datetime import datetime
 from typing import Any, Callable, Dict, NamedTuple, Optional
 
-from core.models.workbench_calibration import (
-    MAX_SAMPLES,
-    MIN_SAMPLES,
-    SUGGESTION_BELOW_PRECISION_CODE,
-    issue,
-)
 from core.models.workbench_calibration_adoption import MAX_EVIDENCE_BYTES, CalibrationAdoptionEvidence
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_template_lineage import snapshot
@@ -47,13 +41,13 @@ def read_evidence_facts(conn, repo, template_ref, clock: Callable[[], datetime])
         return EvidenceFacts(template, loaded, repo.latest_adoption(template_ref), as_of)
 
 
-def build_evidence(facts: EvidenceFacts, intent) -> CalibrationAdoptionEvidence:
+def build_evidence(facts: EvidenceFacts) -> CalibrationAdoptionEvidence:
     detail = project_single_template(facts.loaded, as_of=facts.as_of)
     row = detail["row"]
     suggestion = {
         key: value
         for key, value in row.items()
-        if key not in ("generated_at", "blocked_reasons")
+        if key not in ("generated_at", "blocked_reasons", "sample_gap_message")
     }
     selected = {
         sample["sample_ref"]: sample
@@ -67,38 +61,22 @@ def build_evidence(facts: EvidenceFacts, intent) -> CalibrationAdoptionEvidence:
     binding = {
         "schema_version": 2,
         "source": "production",
-        "intent": intent,
         "template": snapshot(facts.template),
         "source_revisions": _source_revisions(detail),
         "source_constraints": detail["source_constraints"],
         "suggestion": suggestion,
         "latest_adoption": facts.latest_adoption,
     }
-    method_blockers = [
-        reason
-        for reason in row["blocked_reasons"]
-        if reason["code"] == SUGGESTION_BELOW_PRECISION_CODE
-    ]
-    blockers = _blockers(facts.template, suggestion, method_blockers)
+    # 采纳资格直接复用 build_suggestion 产出的单一来源 blocked_reasons，不另算第二套阻断规则。
     evidence = CalibrationAdoptionEvidence(
         facts.template,
         suggestion,
         samples,
         binding,
         facts.as_of.isoformat(timespec="seconds"),
-        blockers,
+        list(row["blocked_reasons"]),
     )
     encoded = evidence.audit_document()
     if len(encoded.encode("utf-8")) > MAX_EVIDENCE_BYTES:
         raise WorkbenchCommandRejected("query_too_large", "采用依据超过 8 MB，系统没有截断完工记录，请缩小范围后重试。", 413)
     return evidence
-
-
-def _blockers(template, suggestion, method_blockers):
-    blockers = []
-    if template["source"] != "internal":
-        blockers.append(issue("processing_basis_unconfirmed", "只有已确认按自制加工计算的模板才能采用。"))
-    if suggestion["suggested_unit_hours"] is None or not MIN_SAMPLES <= suggestion["sample_count"] <= MAX_SAMPLES:
-        blockers.append(issue("insufficient_samples", "这个模板版本下合格的整道完工记录不足 5 条，不能采用。"))
-    blockers.extend(method_blockers)
-    return blockers

@@ -49,7 +49,9 @@ def project_state_calibration(templates, instances, *, as_of):
     samples_by_ref = {}
     exact_unit_hours: Dict[str, Fraction] = {}
     for row in instances:
-        sample, exact_ratio = review_state_sample(row, by_ref=by_ref, as_of=as_of)
+        sample, exact_ratio = review_state_sample(
+            row, by_ref=by_ref, as_of=as_of, has_effective_pause=bool(row["has_effective_pause"])
+        )
         samples_by_ref[sample["sample_ref"]] = sample
         if exact_ratio is not None:
             exact_unit_hours[sample["sample_ref"]] = exact_ratio
@@ -85,6 +87,7 @@ def project_single_template_calibration(template, instances, projections, *, as_
             template=template,
             as_of=as_of,
             problems=problems,
+            has_effective_pause=candidate.execution.has_effective_pause,
         )
         if exact_ratio is not None:
             exact_unit_hours[sample["sample_ref"]] = exact_ratio

@@ -1,15 +1,14 @@
-"""Validate raw template facts for an explicit batch operation refresh."""
+"""批次详情里零件工艺模板的完整度：工时章与逐道缺项。"""
 
 from core.services.process.template_source import SOURCE_MESSAGES, TemplateSourceFacts
 from core.services.process.workflow_state import project_part_workflow
 
 from .projection import issue
+from .template_generation import WORKFLOW_STAGE_LABELS
 
 
-def _inspect_source(facts, op_types):
+def _source_diagnostics(facts, rows, op_types):
     diagnostics = []
-    # The single-template snapshot reads the part's active operations alone.
-    rows = facts["PartOperations"]
     source_facts = TemplateSourceFacts(
         rows,
         facts["ExternalGroups"],
@@ -31,26 +30,21 @@ def _inspect_source(facts, op_types):
             diagnostics.extend(_internal_diagnostics(row))
         elif row["source"] == "external":
             diagnostics.extend(_external_diagnostics(row, group))
-    return diagnostics, rows, source_facts.groups if rows else {}
-
-
-def inspect_template(facts, op_types):
-    """Single-pass completeness evaluation over a ``single_template`` snapshot returning ``(status, rows, groups_by_id)``."""
-    [part] = facts["Parts"]
-    workflow = project_part_workflow(part)
-    diagnostics, rows, groups = _inspect_source(facts, op_types)
-    if not rows:
-        diagnostics.insert(0, issue("尚未录入有效工序，请先完善工艺路线。"))
-    elif not workflow["ready"]:
-        stage = {"route": "工艺路线", "source": "工序归属", "hours": "工时定额"}[workflow["stage"]]
-        diagnostics.append(issue("请先到工艺详情保存并确认" + stage + "。"))
-    status = {**workflow, "operation_count": len(rows), "complete": not diagnostics, "diagnostics": diagnostics}
-    return status, rows, groups
+    return diagnostics
 
 
 def template_status(facts, op_types):
-    """The detail and replacement preview apply the same completeness policy."""
-    return inspect_template(facts, op_types)[0]
+    """批次详情的工艺完整度：在 ``single_template`` 快照上一次算出零件工时章与逐道缺项。"""
+    [part] = facts["Parts"]
+    workflow = project_part_workflow(part)
+    # 单模板快照只读零件的现用工序。
+    rows = facts["PartOperations"]
+    diagnostics = _source_diagnostics(facts, rows, op_types)
+    if not rows:
+        diagnostics.insert(0, issue("尚未录入有效工序，请先完善工艺路线。"))
+    elif not workflow["ready"]:
+        diagnostics.append(issue("请先到工艺详情补齐并保存" + WORKFLOW_STAGE_LABELS[workflow["stage"]] + "。"))
+    return {**workflow, "operation_count": len(rows), "diagnostics": diagnostics}
 
 
 def _missing(sequence, label):
