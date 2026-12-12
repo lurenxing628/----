@@ -1,5 +1,7 @@
 """Additive report-void facts."""
 
+from core.models.enums import nonblank_text_check
+
 
 def execution_void_objects():
     objects = {
@@ -8,7 +10,7 @@ def execution_void_objects():
             report_ref TEXT NOT NULL UNIQUE,
             original_revision_ref TEXT NOT NULL UNIQUE,
             reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
-            local_operator TEXT NOT NULL CHECK(length(trim(local_operator)) > 0),
+            local_operator TEXT NOT NULL """ + nonblank_text_check("local_operator") + """,
             declared_operator TEXT NOT NULL, recorded_at TEXT NOT NULL,
             request_key TEXT NOT NULL UNIQUE,
             FOREIGN KEY(report_ref) REFERENCES WorkbenchProductionReports(report_ref),

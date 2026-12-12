@@ -154,8 +154,8 @@ def copy_database_snapshot(source: sqlite3.Connection, dest_path: str) -> None:
 
 def admit_backup(path: str) -> AdmittedBackup:
     """数据库文件准入：只读打开并固定读快照，过 PRAGMA integrity_check，再按启动同一套规则核对当前版本与结构。
-    系统维护恢复的备份与便携交付的预置业务库共用这一条准入。拒绝 0 表无结构空文件，仅完整 v52 结构的备份库可恢复
-    （含业务数据为空的 v52 库）；已标定但与当前程序不兼容的旧版/新版抛 BackupVersionIncompatibleError，
+    系统维护恢复的备份与便携交付的预置业务库共用这一条准入。拒绝 0 表无结构空文件，仅当前版本且结构完整的备份库可恢复
+    （含业务数据为空的当前版本库）；已标定但与当前程序不兼容的旧版/新版抛 BackupVersionIncompatibleError，
     其余打不开、不完整、无版本/结构不对、结构读不出来（例如 sqlite_master 里的结构文本损坏，integrity_check 查不出）
     都抛 BackupIntegrityError，这里不记日志，由拒绝它的调用方处理一次。"""
     name = os.path.basename(path)

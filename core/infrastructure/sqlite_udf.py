@@ -10,6 +10,7 @@ from contextlib import closing
 from functools import lru_cache
 from typing import Any, Optional
 
+from core.models.resource_identity import resource_search_text
 from core.shared.stored_dates import stored_day
 from core.shared.text_keys import text_key
 
@@ -65,6 +66,7 @@ def _convert_stored_date(value: bytes):
 sqlite3.register_converter("DATE", _convert_stored_date)
 
 SQL_CASEFOLD_FUNCTION = "aps_casefold"
+SQL_RESOURCE_SEARCH_FUNCTION = "aps_resource_search"
 SQL_TEXT_SORT_KEY_FUNCTION = "aps_text_sort_key"
 
 
@@ -83,6 +85,7 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     for name, count, function in (
         (SQL_CASEFOLD_FUNCTION, 1, casefold_for_sql),
+        (SQL_RESOURCE_SEARCH_FUNCTION, 2, resource_search_text),
         (SQL_TEXT_SORT_KEY_FUNCTION, 1, text_sort_key_for_sql),
     ):
         conn.create_function(name, count, function, deterministic=True)
@@ -91,6 +94,7 @@ def configure_connection(conn: sqlite3.Connection) -> None:
 __all__ = [
     "DETECT_TYPES",
     "SQL_CASEFOLD_FUNCTION",
+    "SQL_RESOURCE_SEARCH_FUNCTION",
     "SQL_TEXT_SORT_KEY_FUNCTION",
     "casefold_for_sql",
     "configure_connection",

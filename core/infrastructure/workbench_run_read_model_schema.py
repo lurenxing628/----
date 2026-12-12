@@ -1,9 +1,7 @@
 """Projections of the original run archive: permanent once written; a run's decision row is completed once at its end."""
 
 from core.models.enums import (
-    RUN_RESOURCE_VIEW_VALUES,
     SOURCE_TYPE_VALUES,
-    enum_check,
     flag_check,
     nullable_enum_check,
     nullable_time_us_check,
@@ -16,8 +14,6 @@ READ_MODEL_TABLES = (
     "WorkbenchRunSideBatches",
     "WorkbenchRunOperationCatalog",
     "WorkbenchRunSideOperations",
-    "WorkbenchRunSideResources",
-    "WorkbenchRunSideResourceDays",
     "WorkbenchRunCatalogMachines",
 )
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
@@ -30,13 +26,15 @@ def objects():
             scope_json TEXT NOT NULL, header_json TEXT,
             context_json TEXT NOT NULL, memberships_json TEXT NOT NULL,
             calendar_json TEXT NOT NULL, official_json TEXT NOT NULL,
-            official_arrangements_json TEXT NOT NULL, process_json TEXT,
-            CHECK((header_json IS NULL AND process_json IS NULL) OR header_json IS NOT NULL),
+            official_arrangements_json TEXT NOT NULL, official_occupancy_json TEXT NOT NULL,
+            process_json TEXT, actual_background_json TEXT,
+            CHECK((header_json IS NULL AND process_json IS NULL AND actual_background_json IS NULL)
+                OR header_json IS NOT NULL),
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(_REF.format("run_ref")),
         "WorkbenchRunCandidateReadModels": """CREATE TABLE WorkbenchRunCandidateReadModels (
             candidate_ref {} PRIMARY KEY, run_ref TEXT NOT NULL,
             summary_json TEXT NOT NULL, preparation_json TEXT NOT NULL,
-            completion_json TEXT NOT NULL, arrangements_json TEXT NOT NULL,
+            completion_json TEXT NOT NULL, arrangements_json TEXT NOT NULL, occupancy_json TEXT NOT NULL,
             FOREIGN KEY(candidate_ref) REFERENCES WorkbenchRunCandidates(candidate_ref),
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(_REF.format("candidate_ref")),
         "WorkbenchRunSideBatches": """CREATE TABLE WorkbenchRunSideBatches (
@@ -89,26 +87,6 @@ def objects():
                 _REF.format("run_ref"), start_us=nullable_time_us_check("start_us"), end_us=nullable_time_us_check("end_us"),
                 arranged=flag_check("arranged"), deferred=flag_check("deferred"), is_remaining=flag_check("is_remaining"),
                 source=nullable_enum_check("source", SOURCE_TYPE_VALUES)),
-        "WorkbenchRunSideResources": """CREATE TABLE WorkbenchRunSideResources (
-            run_ref {},
-            side_key TEXT NOT NULL,
-            resource_view TEXT NOT NULL {resource_view},
-            window_rows_json TEXT NOT NULL,
-            day_filter_summaries_json TEXT NOT NULL,
-            drill_bounds_json TEXT NOT NULL,
-            PRIMARY KEY(run_ref, side_key, resource_view),
-            FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(
-                _REF.format("run_ref"), resource_view=enum_check("resource_view", RUN_RESOURCE_VIEW_VALUES)),
-        "WorkbenchRunSideResourceDays": """CREATE TABLE WorkbenchRunSideResourceDays (
-            run_ref {},
-            side_key TEXT NOT NULL,
-            resource_view TEXT NOT NULL {resource_view},
-            resource_ref TEXT NOT NULL,
-            group_key TEXT NOT NULL,
-            period_json TEXT NOT NULL,
-            PRIMARY KEY(run_ref, side_key, resource_view, resource_ref, group_key),
-            FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(
-                _REF.format("run_ref"), resource_view=enum_check("resource_view", RUN_RESOURCE_VIEW_VALUES)),
         "WorkbenchRunCatalogMachines": """CREATE TABLE WorkbenchRunCatalogMachines (
             run_ref {},
             machine_ref TEXT NOT NULL,
@@ -132,7 +110,7 @@ def objects():
             name = "wb_" + stem + "_no_" + event.lower()
             definitions[name] = "CREATE TRIGGER " + name + " BEFORE " + event + " ON " + table + \
                 " BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END"
-    admitted = ("run_ref", "scope_json", "calendar_json", "official_arrangements_json")
+    admitted = ("run_ref", "scope_json", "calendar_json", "official_arrangements_json", "official_occupancy_json")
     definitions["wb_rundecisionreadmodels_finish_once"] = """CREATE TRIGGER wb_rundecisionreadmodels_finish_once
         BEFORE UPDATE ON WorkbenchRunDecisionReadModels WHEN OLD.header_json IS NOT NULL OR NEW.header_json IS NULL OR {}
         BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END""".format(

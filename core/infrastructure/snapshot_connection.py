@@ -1,4 +1,4 @@
-"""归档/备份库的只读连接与备份复制。"""
+"""归档/备份库的只读连接。"""
 
 from __future__ import annotations
 
@@ -20,9 +20,3 @@ def open_readonly_immutable(path: str) -> Iterator[sqlite3.Connection]:
         configure_connection(conn)
         with readonly_connection(conn):
             yield conn
-
-
-def backup_to_file(source: sqlite3.Connection, path: str) -> None:
-    """Materialize a consistent caller-owned database copy and release its handles."""
-    with closing(sqlite3.connect(path)) as destination:
-        source.backup(destination)

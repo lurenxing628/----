@@ -9,6 +9,12 @@ from core.models.enums import (
 )
 
 
+def _digest_check(column):
+    """条件指纹可空；非空时是 32 位小写十六进制（blake2b digest_size=16）。"""
+    return (f"CHECK({column} IS NULL OR (typeof({column}) = 'text' AND length({column}) = 32 "
+            f"AND {column} NOT GLOB '*[^0-9a-f]*'))")
+
+
 def workbench_history_objects():
     run_unfinished = enum_predicate("state", RUN_UNFINISHED_STATE_VALUES)
     run_terminal = enum_predicate("state", RUN_TERMINAL_STATE_VALUES)
@@ -38,8 +44,8 @@ def workbench_history_objects():
             selection_json TEXT NOT NULL,
             times_json TEXT NOT NULL,
             objective_json TEXT NOT NULL,
-            static_condition_digest TEXT,
-            default_7d_calendar_digest TEXT,
+            static_condition_digest TEXT {_digest_check('static_condition_digest')},
+            default_7d_calendar_digest TEXT {_digest_check('default_7d_calendar_digest')},
             CHECK(
                 (timeline = 'run' AND source_kind = 'run'
                  AND run_ref IS NOT NULL AND length(run_ref) = 48 AND run_ref NOT GLOB '*[^0-9a-f]*'

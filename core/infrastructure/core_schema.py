@@ -9,7 +9,6 @@ from core.models.enums import (
     BATCH_PRIORITY_VALUES,
     CALENDAR_DAY_TYPE_STORED_VALUES,
     DOWNTIME_SCOPE_TYPE_VALUES,
-    LOCK_STATUS_VALUES,
     MACHINE_DOWNTIME_REASON_VALUES,
     MACHINE_DOWNTIME_STATUS_VALUES,
     MACHINE_STATUS_VALUES,
@@ -19,6 +18,7 @@ from core.models.enums import (
     OPERATOR_STATUS_VALUES,
     PART_OPERATION_STATUS_VALUES,
     READY_STATUS_VALUES,
+    RETENTION_REASON_VALUES,
     SCHEDULE_BASIS_KIND_VALUES,
     SCHEDULE_QUANTITY_BASIS_VALUES,
     SKILL_LEVEL_VALUES,
@@ -38,6 +38,7 @@ from core.models.enums import (
     nullable_enum_check,
     nullable_external_days_check,
     nullable_hours_check,
+    nullable_nonblank_text_check,
     positive_amount_check,
     positive_count_check,
     time_us_check,
@@ -84,7 +85,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (start_us < end_us),
-    FOREIGN KEY (machine_id) REFERENCES Machines(machine_id) ON DELETE CASCADE
+    FOREIGN KEY (machine_id) REFERENCES Machines(machine_id)
 )""",
     'idx_machine_downtimes_machine_time': 'CREATE INDEX idx_machine_downtimes_machine_time ON MachineDowntimes(machine_id, start_us, end_us)',
     'OperatorMachine': f"""CREATE TABLE OperatorMachine (
@@ -94,8 +95,8 @@ _CORE_OBJECTS: Dict[str, str] = {
     skill_level     TEXT NOT NULL DEFAULT 'normal' {enum_check('skill_level', SKILL_LEVEL_VALUES)},
     is_primary      TEXT NOT NULL DEFAULT 'no' {enum_check('is_primary', YESNO_VALUES)},
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (operator_id) REFERENCES Operators(operator_id) ON DELETE CASCADE,
-    FOREIGN KEY (machine_id) REFERENCES Machines(machine_id) ON DELETE CASCADE,
+    FOREIGN KEY (operator_id) REFERENCES Operators(operator_id),
+    FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     UNIQUE (operator_id, machine_id)
 )""",
     'OperatorSkill': f"""CREATE TABLE OperatorSkill (
@@ -106,7 +107,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     is_primary      TEXT NOT NULL DEFAULT 'no' {enum_check('is_primary', YESNO_VALUES)},
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id) ON DELETE CASCADE,
-    FOREIGN KEY (op_type_id) REFERENCES OpTypes(op_type_id) ON DELETE CASCADE,
+    FOREIGN KEY (op_type_id) REFERENCES OpTypes(op_type_id),
     UNIQUE (operator_id, op_type_id)
 )""",
     'idx_operators_status': 'CREATE INDEX idx_operators_status ON Operators(status)',
@@ -188,6 +189,8 @@ _CORE_OBJECTS: Dict[str, str] = {
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+    plan_code       TEXT {nullable_nonblank_text_check('plan_code')},
+    pinned          INTEGER NOT NULL DEFAULT 0 {flag_check('pinned')},
     FOREIGN KEY (part_no) REFERENCES Parts(part_no)
 )""",
     'BatchOperations': f"""CREATE TABLE BatchOperations (
@@ -209,8 +212,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     FOREIGN KEY (batch_id) REFERENCES Batches(batch_id) ON DELETE CASCADE,
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id),
-    FOREIGN KEY (supplier_id) REFERENCES Suppliers(supplier_id),
-    UNIQUE (batch_id, seq, piece_id)
+    FOREIGN KEY (supplier_id) REFERENCES Suppliers(supplier_id)
 )""",
     'ScheduleHistory': f"""CREATE TABLE ScheduleHistory (
     version                      INTEGER PRIMARY KEY,
@@ -237,7 +239,6 @@ _CORE_OBJECTS: Dict[str, str] = {
     baseline_captured_at         TEXT NOT NULL,
     baseline_captured_task_count INTEGER NOT NULL,
     material_policy_json         TEXT NOT NULL,
-    deferred_operation_ids_json  TEXT NOT NULL,
     operation_effort_json        TEXT,
     plan_start_time              TEXT NOT NULL,
     plan_end_time                TEXT NOT NULL,
@@ -250,6 +251,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     version            INTEGER NOT NULL,
     task_ref           TEXT NOT NULL UNIQUE CHECK(length(task_ref) = 48 AND task_ref NOT GLOB '*[^0-9a-f]*'),
     op_id              INTEGER NOT NULL,
+    op_code            TEXT NOT NULL {business_code_check('op_code')},
     operation_ref      TEXT NOT NULL,
     start_time         TEXT NOT NULL,
     end_time           TEXT NOT NULL,
@@ -280,14 +282,14 @@ _CORE_OBJECTS: Dict[str, str] = {
     supplier_id        TEXT,
     supplier_ref       TEXT,
     supplier_label     TEXT,
-    lock_status        TEXT NOT NULL DEFAULT 'unlocked' {enum_check('lock_status', LOCK_STATUS_VALUES)},
+    retention_reason   TEXT NOT NULL {enum_check('retention_reason', RETENTION_REASON_VALUES)},
     basis_kind         TEXT NOT NULL {enum_check('basis_kind', SCHEDULE_BASIS_KIND_VALUES)},
     created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (start_us <= end_us),
+    CHECK ((basis_kind = 'execution_seed') = (retention_reason = 'report_protected')),
     CHECK (is_point_event = (start_us = end_us)),
     CHECK ((source = 'internal' AND setup_hours IS NOT NULL AND unit_hours IS NOT NULL) OR source = 'external'),
-    FOREIGN KEY (version) REFERENCES ScheduleHistory(version),
-    FOREIGN KEY (op_id) REFERENCES BatchOperations(id) ON DELETE CASCADE,
+    FOREIGN KEY (version, batch_id) REFERENCES ScheduleVersionBatches(version, batch_id),
     FOREIGN KEY (operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id)
@@ -314,7 +316,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     remark          TEXT,
     periods_json    TEXT NOT NULL,              -- 工作时段数组；[] 表示零工时，起止与工时都由它现算
     PRIMARY KEY (operator_id, date),
-    FOREIGN KEY (operator_id) REFERENCES Operators(operator_id) ON DELETE CASCADE
+    FOREIGN KEY (operator_id) REFERENCES Operators(operator_id)
 )""",
     'idx_operator_calendar_date': 'CREATE INDEX idx_operator_calendar_date ON OperatorCalendar(date)',
     'ScheduleConfig': """CREATE TABLE ScheduleConfig (
@@ -342,6 +344,14 @@ _CORE_OBJECTS: Dict[str, str] = {
     'idx_batches_priority': 'CREATE INDEX idx_batches_priority ON Batches(priority)',
     'idx_batches_due_date': 'CREATE INDEX idx_batches_due_date ON Batches(due_date)',
     'idx_batch_operations_batch': 'CREATE INDEX idx_batch_operations_batch ON BatchOperations(batch_id)',
+    'idx_batch_ops_whole_unique': (
+        'CREATE UNIQUE INDEX idx_batch_ops_whole_unique ON BatchOperations(batch_id, seq) WHERE piece_id IS NULL'
+    ),
+    'idx_batch_ops_piece_unique': (
+        'CREATE UNIQUE INDEX idx_batch_ops_piece_unique ON BatchOperations(batch_id, seq, piece_id) '
+        'WHERE piece_id IS NOT NULL'
+    ),
+    'idx_batches_plan_code': 'CREATE INDEX idx_batches_plan_code ON Batches(plan_code) WHERE plan_code IS NOT NULL',
     'idx_schedule_op': 'CREATE INDEX idx_schedule_op ON Schedule(op_id)',
     'idx_schedule_machine': 'CREATE INDEX idx_schedule_machine ON Schedule(machine_id)',
     'idx_schedule_operator': 'CREATE INDEX idx_schedule_operator ON Schedule(operator_id)',
@@ -383,9 +393,12 @@ _CORE_OBJECTS: Dict[str, str] = {
     FOREIGN KEY (batch_id) REFERENCES Batches(batch_id) ON DELETE CASCADE,
     FOREIGN KEY (material_id) REFERENCES Materials(material_id)
 )""",
-    'idx_schedule_version_op_unique': 'CREATE UNIQUE INDEX idx_schedule_version_op_unique ON Schedule(version, op_id)',
+    'idx_schedule_version_op_ref_unique': (
+        'CREATE UNIQUE INDEX idx_schedule_version_op_ref_unique ON Schedule(version, operation_ref)'
+    ),
     'idx_schedule_version_page': 'CREATE INDEX idx_schedule_version_page ON Schedule(version, start_us ASC, id ASC)',
     'idx_schedule_version_span': 'CREATE INDEX idx_schedule_version_span ON Schedule(version, end_us, start_us)',
+    'idx_schedule_version_batch': 'CREATE INDEX idx_schedule_version_batch ON Schedule(version, batch_id)',
     'idx_schedule_operation_ref_version': 'CREATE INDEX idx_schedule_operation_ref_version ON Schedule(operation_ref, version)',
 }
 

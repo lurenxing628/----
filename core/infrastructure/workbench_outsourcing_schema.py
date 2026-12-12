@@ -5,10 +5,16 @@ from core.models.enums import (
     OUTSOURCING_TARGET_KIND_VALUES,
     OutsourcingConfirmedState,
     enum_check,
+    nonblank_text_check,
 )
 
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 _CONFIRMED_STATE = enum_check("confirmed_state", OUTSOURCING_CONFIRMED_STATE_VALUES)
+_RETURNED = OutsourcingConfirmedState.RETURNED.value
+_ARRIVED_STATES = "('" + OutsourcingConfirmedState.PARTIALLY_RETURNED.value + "', '" + _RETURNED + "')"
+#: 外协登记是否已整单回厂只看确认状态：两条部分索引与外协分页筛选共用这两条谓词。
+RETURNED_PREDICATE = "confirmed_state = '" + _RETURNED + "'"
+UNRETURNED_PREDICATE = "confirmed_state != '" + _RETURNED + "'"
 
 
 def workbench_outsourcing_objects():
@@ -22,13 +28,16 @@ def workbench_outsourcing_objects():
             history_count INTEGER NOT NULL CHECK(typeof(history_count)='integer' AND history_count>0),
             sent TEXT NOT NULL, planned TEXT NOT NULL, returned TEXT,
             confirmed_state TEXT NOT NULL """ + _CONFIRMED_STATE + """,
-            declared_operator TEXT NOT NULL CHECK(length(trim(declared_operator))>0),
-            local_operator TEXT NOT NULL CHECK(length(trim(local_operator))>0),
-            reason TEXT NOT NULL CHECK(length(trim(reason))>0),
+            declared_operator TEXT NOT NULL """ + nonblank_text_check("declared_operator") + """,
+            local_operator TEXT NOT NULL """ + nonblank_text_check("local_operator") + """,
+            reason TEXT NOT NULL """ + nonblank_text_check("reason") + """,
             recorded_at TEXT NOT NULL,
+            returned_quantity INTEGER NOT NULL DEFAULT 0 CHECK(typeof(returned_quantity)='integer'
+                AND returned_quantity>=0 AND (confirmed_state IN """ + _ARRIVED_STATES + """ OR returned_quantity=0)),
+            last_arrival_at TEXT,
             CHECK(planned>=sent AND (returned IS NULL OR returned>=sent)),
             CHECK(sent<=recorded_at AND (returned IS NULL OR returned<=recorded_at)),
-            CHECK((confirmed_state='""" + OutsourcingConfirmedState.RETURNED.value + """')=(returned IS NOT NULL)),
+            CHECK((confirmed_state='""" + _RETURNED + """')=(returned IS NOT NULL)),
             FOREIGN KEY(batch_ref) REFERENCES WorkbenchEntityRefs(ref),
             FOREIGN KEY(supplier_ref) REFERENCES WorkbenchEntityRefs(ref)
         )""",
@@ -44,11 +53,11 @@ def workbench_outsourcing_objects():
         ),
         "idx_wb_outsourcing_receipts_awaiting": (
             "CREATE INDEX idx_wb_outsourcing_receipts_awaiting "
-            "ON WorkbenchOutsourcingReceipts(outsourcing_ref, planned) WHERE returned IS NULL"
+            "ON WorkbenchOutsourcingReceipts(outsourcing_ref, planned) WHERE " + UNRETURNED_PREDICATE
         ),
         "idx_wb_outsourcing_receipts_returned": (
             "CREATE INDEX idx_wb_outsourcing_receipts_returned "
-            "ON WorkbenchOutsourcingReceipts(outsourcing_ref) WHERE returned IS NOT NULL"
+            "ON WorkbenchOutsourcingReceipts(outsourcing_ref) WHERE " + RETURNED_PREDICATE
         ),
         "idx_wb_outsourcing_external_ops": (
             "CREATE INDEX idx_wb_outsourcing_external_ops "
@@ -59,14 +68,16 @@ def workbench_outsourcing_objects():
             sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence>0), previous_fact_ref TEXT,
             sent TEXT NOT NULL, planned TEXT NOT NULL, returned TEXT,
             confirmed_state TEXT NOT NULL """ + _CONFIRMED_STATE + """,
-            declared_operator TEXT NOT NULL CHECK(length(trim(declared_operator))>0),
-            local_operator TEXT NOT NULL CHECK(length(trim(local_operator))>0),
-            reason TEXT NOT NULL CHECK(length(trim(reason))>0), recorded_at TEXT NOT NULL,
+            declared_operator TEXT NOT NULL """ + nonblank_text_check("declared_operator") + """,
+            local_operator TEXT NOT NULL """ + nonblank_text_check("local_operator") + """,
+            reason TEXT NOT NULL """ + nonblank_text_check("reason") + """, recorded_at TEXT NOT NULL,
             before_json TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE,
+            arrival_at TEXT,
+            arrival_quantity INTEGER NOT NULL DEFAULT 0 CHECK(typeof(arrival_quantity)='integer' AND arrival_quantity>=0),
             UNIQUE(outsourcing_ref,sequence), UNIQUE(previous_fact_ref),
             CHECK(planned>=sent AND (returned IS NULL OR returned>=sent)),
             CHECK(sent<=recorded_at AND (returned IS NULL OR returned<=recorded_at)),
-            CHECK((confirmed_state='""" + OutsourcingConfirmedState.RETURNED.value + """')=(returned IS NOT NULL)),
+            CHECK((confirmed_state='""" + _RETURNED + """')=(returned IS NOT NULL)),
             FOREIGN KEY(outsourcing_ref) REFERENCES WorkbenchOutsourcingReceipts(outsourcing_ref),
             FOREIGN KEY(previous_fact_ref) REFERENCES WorkbenchOutsourcingFacts(fact_ref),
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED)""",

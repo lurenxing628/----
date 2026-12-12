@@ -12,7 +12,13 @@ from typing import Optional
 from .schema_registry import schema_contract_issues
 from .schema_structure import SchemaStructure
 
-CURRENT_SCHEMA_VERSION = 52
+CURRENT_SCHEMA_VERSION = 53
+
+#: 旧版本库被拒绝（启动直连旧库、系统维护恢复旧版备份）时共用的下一步引导：不升级迁移，换到新库后按说明书导入资料。
+OLDER_VERSION_GUIDANCE = (
+    "请原样保留旧版文件夹（含旧库）备查；在新的空文件夹启动当前程序建立新库，再按使用说明书「工作台能导入导出的表」里"
+    "「换到新库」一列，把旧版程序导出的资料表导入新库；正式计划、现场报工等运行记录不跨库导入，留在旧版文件夹里备查。"
+)
 
 
 class MigrationContractError(RuntimeError):
@@ -64,7 +70,7 @@ def ensure_schema_version_not_older(db_version: int) -> None:
                 " ".join(
                     [
                         *prefix,
-                        "请原样保留旧库和旧目录备查，在新空目录启动当前版本程序建立新库，并按随包说明通过模板导入迁入业务数据。",
+                        OLDER_VERSION_GUIDANCE,
                     ]
                 ),
                 mismatch_kind="older_version",

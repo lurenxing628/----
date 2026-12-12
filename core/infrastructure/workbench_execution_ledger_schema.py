@@ -8,6 +8,7 @@ from core.models.enums import (
     enum_check,
     flag_check,
     integer_sum_check,
+    nonblank_text_check,
     nullable_count_check,
     positive_count_check,
 )
@@ -44,6 +45,7 @@ def execution_ledger_objects():
             remark TEXT NOT NULL DEFAULT '',
             current_local_operator TEXT NOT NULL DEFAULT '',
             current_declared_operator TEXT NOT NULL DEFAULT '',
+            temporary_cover INTEGER NOT NULL DEFAULT 0 {flag_check('temporary_cover')},
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
             FOREIGN KEY(recorded_against_plan_ref) REFERENCES ScheduleHistory(plan_ref)
         )""",
@@ -52,9 +54,10 @@ def execution_ledger_objects():
             report_ref TEXT NOT NULL, sequence INTEGER NOT NULL {positive_count_check('sequence')},
             previous_revision_ref TEXT, action TEXT NOT NULL {enum_check('action', REPORT_REVISION_ACTION_VALUES)},
             values_json TEXT NOT NULL, reason TEXT NOT NULL,
-            local_operator TEXT NOT NULL CHECK(length(trim(local_operator)) > 0),
+            local_operator TEXT NOT NULL {nonblank_text_check('local_operator')},
             declared_operator TEXT NOT NULL, recorded_at TEXT NOT NULL,
             request_key TEXT NOT NULL,
+            temporary_cover INTEGER NOT NULL DEFAULT 0 {flag_check('temporary_cover')},
             UNIQUE(report_ref, sequence), UNIQUE(previous_revision_ref),
             FOREIGN KEY(report_ref) REFERENCES WorkbenchProductionReports(report_ref),
             FOREIGN KEY(previous_revision_ref) REFERENCES WorkbenchProductionReportRevisions(revision_ref),

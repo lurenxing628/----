@@ -15,6 +15,7 @@ from .core_schema import core_objects
 from .efficiency_indexes_schema import objects as efficiency_index_objects
 from .machine_capabilities_schema import objects as machine_capabilities_objects
 from .material_stages_schema import objects as material_stages_objects
+from .schedule_version_archive_schema import schedule_version_archive_objects
 from .schema_structure import SchemaStructure, contract_issues_for, declared_objects
 from .single_pass_indexes_schema import objects as single_pass_index_objects
 from .workbench_calibration_adoption_schema import objects as calibration_adoption_objects
@@ -24,11 +25,13 @@ from .workbench_execution_ledger_schema import (
     execution_ledger_initialization_sql,
     execution_ledger_objects,
 )
+from .workbench_execution_progress_schema import execution_progress_objects
 from .workbench_execution_void_schema import execution_void_objects
 from .workbench_history_schema import workbench_history_objects
 from .workbench_metadata_schema import canonical_sql, metadata_objects
 from .workbench_outsourcing_schema import workbench_outsourcing_objects
 from .workbench_plan_identity_schema import plan_identity_objects
+from .workbench_plan_impacts_schema import plan_impacts_objects
 from .workbench_process_schema import process_objects
 from .workbench_resource_schema import resource_objects
 from .workbench_run_read_model_schema import objects as run_read_model_objects
@@ -86,11 +89,14 @@ _MODULES: Tuple[SchemaModule, ...] = (
     _ddl_module(resource_objects, "missing_workbench_resource: ", "bad_workbench_resource: "),
     _ddl_module(process_objects, "missing_workbench_process: ", "bad_workbench_process: "),
     _ddl_module(plan_identity_objects, "missing_workbench_plan_identity: ", "bad_workbench_plan_identity: "),
+    _ddl_module(schedule_version_archive_objects, "missing_schedule_version_archive:", "invalid_schedule_version_archive:"),
     # 执行台账与来源修订的核对还读各自的时钟或种子行。
     SchemaModule(execution_ledger_objects, execution_ledger_contract_issues, execution_ledger_initialization_sql),
     _ddl_module(execution_void_objects, "missing_execution_void:", "invalid_execution_void:"),
+    _ddl_module(execution_progress_objects, "missing_execution_progress:", "invalid_execution_progress:"),
     _ddl_module(workbench_run_objects, "missing_run_schema:", "invalid_run_schema:"),
     _ddl_module(run_read_model_objects, "missing_run_read_model:", "invalid_run_read_model:"),
+    _ddl_module(plan_impacts_objects, "missing_plan_impacts:", "invalid_plan_impacts:"),
     _ddl_module(template_lineage_objects, "missing_template_lineage:", "invalid_template_lineage:"),
     _ddl_module(workbench_trial_objects, "missing_trial_schema:", "invalid_trial_schema:"),
     _ddl_module(workbench_history_objects, "missing_history_schema:", "invalid_history_schema:"),

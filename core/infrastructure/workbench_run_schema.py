@@ -1,13 +1,15 @@
 """Explicit run-ledger schema and contract validation."""
 
 from core.models.enums import (
+    RETENTION_REASON_VALUES,
+    RUN_CANDIDATE_STRATEGY_ROLE_VALUES,
     RUN_STATE_VALUES,
     RUN_TERMINAL_STATE_VALUES,
     SOURCE_TYPE_VALUES,
     RunState,
     enum_check,
     enum_predicate,
-    flag_check,
+    nullable_enum_check,
     time_us_check,
 )
 
@@ -50,9 +52,11 @@ def workbench_run_objects():
             candidate_ref {} PRIMARY KEY, run_ref TEXT NOT NULL, candidate_key TEXT NOT NULL,
             sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence>=0),
             task_count INTEGER NOT NULL CHECK(typeof(task_count)='integer' AND task_count>=0),
-            artifact_json TEXT NOT NULL, UNIQUE(run_ref,candidate_key), UNIQUE(run_ref,sequence),
+            artifact_json TEXT NOT NULL, strategy_role TEXT {strategy_role},
+            UNIQUE(run_ref,candidate_key), UNIQUE(run_ref,sequence),
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref)
-        )""".format(_REF.format("candidate_ref")),
+        )""".format(_REF.format("candidate_ref"),
+                     strategy_role=nullable_enum_check("strategy_role", RUN_CANDIDATE_STRATEGY_ROLE_VALUES)),
         "WorkbenchRunCandidateTasks": """CREATE TABLE WorkbenchRunCandidateTasks (
             row_ref {} PRIMARY KEY,
             candidate_ref TEXT NOT NULL,
@@ -64,14 +68,15 @@ def workbench_run_objects():
             operator_id TEXT,
             start_us INTEGER NOT NULL {start_us},
             end_us INTEGER NOT NULL {end_us},
-            locked INTEGER NOT NULL {locked},
+            retention_reason TEXT NOT NULL {retention_reason},
             CHECK(start_us <= end_us),
             UNIQUE(candidate_ref, ordinal),
             UNIQUE(candidate_ref, operation_ref),
             FOREIGN KEY(candidate_ref) REFERENCES WorkbenchRunCandidates(candidate_ref),
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref)
         )""".format(_REF.format("row_ref"), source=enum_check("source", SOURCE_TYPE_VALUES),
-                     start_us=time_us_check("start_us"), end_us=time_us_check("end_us"), locked=flag_check("locked")),
+                     start_us=time_us_check("start_us"), end_us=time_us_check("end_us"),
+                     retention_reason=enum_check("retention_reason", RETENTION_REASON_VALUES)),
         "idx_wb_run_state": "CREATE INDEX idx_wb_run_state ON WorkbenchRunJobs(state,accepted_at,run_ref)",
     }
     for table in RUN_TABLES:
