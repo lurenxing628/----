@@ -31,7 +31,8 @@ def run_candidate_comparison(
         required_hours_by_op_id=solver_input.required_hours_by_op_id,
         start_dt=solver_input.start, end_date=solver_input.end_date,
         downtime_map=resources.downtime_map, seed_results=solver_input.seeds.seed_results,
-        outside_occupancies=solver_input.seeds.outside_occupancies,
+        historical_occupancies=solver_input.seeds.historical_occupancies,
+        changeover_background=solver_input.changeover_background,
         resource_pool=resources.resource_pool, version=resources.optimizer_seed_version,
         readiness_gate_enabled=solver_input.readiness_gate_enabled,
         graph_prepare=lambda: prepare_schedule_graph_for_dispatch(
@@ -39,6 +40,8 @@ def run_candidate_comparison(
             resource_pool=resources.resource_pool,
         ),
         search_budget=budget,
+        expected_operations=solver_input.expected_operations,
+        pre_excluded_failures=solver_input.pre_excluded_failures,
     )
     primary = shared.archive.primary_objective
     targets = shared.target_objectives
@@ -71,17 +74,22 @@ def run_candidate_comparison(
         reason_code=("primary_objective_best_found" if scope["is_complete"] else
                      "primary_objective_best_in_completed_scope" if known else "partial_scope_score_unavailable"),
         evidence_state="complete" if scope["is_complete"] and known else "partial",
+        strategy_cards=None,
     )
     return CandidateComparisonOutcome(
         candidates=candidates, selection=selection,
         time_budget_reached=shared.process_facts["stop_reason"] == "time_budget",
         run_time_budget_seconds=total_budget, primary_objective=primary,
         target_objectives=list(targets), unified_process=shared.process_facts["unified_process"],
+        strategy_cards=None,
     )
 
 
-def _business_representative(shared, entry, *, sequence, primary, targets, cfg, preparation, total_budget):
+def _business_representative(
+    shared, entry, *, sequence, primary, targets, cfg, preparation, total_budget,
+):
     candidate = shared.archive.materialize(entry.entry_id)
+    summary = candidate["summary"]
     scope = score_scope_payload(entry.score_scope)
     representatives = ([target for target in targets
                         if shared.process_facts["selected_entries_by_objective"][target] == entry.entry_id]
@@ -96,7 +104,7 @@ def _business_representative(shared, entry, *, sequence, primary, targets, cfg, 
         sequence=sequence, candidate_key="business_" + str(sequence + 1),
         label=" · ".join(OBJECTIVE_SPECS[target].candidate_label for target in representatives) if representatives else "算法选中的部分结果",
         score=tuple(entry.evaluations[primary].score),
-        results=candidate["results"], summary=candidate["summary"], metrics=candidate["metrics"],
+        results=candidate["results"], summary=summary, metrics=candidate["metrics"],
         graph_analysis_public=preparation.graph_analysis_public,
         graph_analysis_diagnostics=preparation.graph_analysis_diagnostics,
         used_strategy=candidate["strategy"], used_params=params,

@@ -27,7 +27,7 @@ def prepare_run_state(
             state=state,
             ready_starts=prepared_inputs.parsed_ready_starts(),
         )
-    for occ in prepared_inputs.outside_occupancies:
+    for occ in prepared_inputs.historical_occupancies:
         occupy_resource(state.machine_timeline, occ.machine_id, occ.start_time, occ.end_time)
         occupy_resource(state.operator_timeline, occ.operator_id, occ.start_time, occ.end_time)
         update_machine_last_state(

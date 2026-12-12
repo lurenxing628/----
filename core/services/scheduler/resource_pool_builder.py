@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import List, Set
+from copy import copy
+from typing import AbstractSet, Dict, List, Sequence, Set, Tuple
 
 from core.algorithm_contracts.resource_pool import DISABLED_RESOURCE_POOL, ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.algorithm_contracts.value_domains import INTERNAL
 from core.models.enums import SKILL_LEVEL_RANKS, MachineStatus, OperatorStatus, YesNo
 from core.models.machine import Machine
+from core.models.resource_capabilities import has_work_type_qualification
 from core.services.personnel.operator_qualification import (
     OperatorQualificationError,
     OperatorQualificationService,
@@ -64,6 +66,42 @@ class CapturedResourceFacts:
                 skills.extend(self._skills.get(oid, ()))
             self._qualifications.update(OperatorQualificationService.project_facts(profiles, skills))
         return {oid: self._qualifications[oid] for oid in sorted(ids)}
+
+    def qualified_resource_edges(
+        self, required_op_type_ids: AbstractSet[str]
+    ) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, Tuple[Tuple[str, str], ...]]]:
+        """返回所求工种的活跃可用设备与有效 (machine_id, operator_id) 资格边，供前检、产能概览与资源池同源复用。"""
+        active_machines: Dict[str, Tuple[str, ...]] = {}
+        machines_by_op_type: Dict[str, List[str]] = defaultdict(list)
+        for machine in self.machines:
+            matched = tuple(op_type_id for op_type_id in machine.op_type_ids if op_type_id in required_op_type_ids)
+            if matched:
+                active_machines[machine.machine_id] = matched
+                for op_type_id in matched:
+                    machines_by_op_type[op_type_id].append(machine.machine_id)
+        active_operators = {
+            oid
+            for oid, row in self.operators.items()
+            if row["status"] == OperatorStatus.ACTIVE.value
+        }
+        links = [
+            row
+            for row in self.links
+            if row["machine_id"] in active_machines and row["operator_id"] in active_operators
+        ]
+        by_op_type: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        if links:
+            qualifications = self.qualifications_for({row["operator_id"] for row in links})
+            for row in links:
+                mid, oid = row["machine_id"], row["operator_id"]
+                skills = qualifications[oid]
+                for op_type_id in active_machines[mid]:
+                    if has_work_type_qualification(skills, op_type_id):
+                        by_op_type[op_type_id].append((mid, oid))
+        return (
+            {op_type_id: tuple(mids) for op_type_id, mids in machines_by_op_type.items()},
+            {op_type_id: tuple(pairs) for op_type_id, pairs in by_op_type.items()},
+        )
 
     def validate_fixed(self, operations):
         """Fixed internal operators must be authorized for their machine and qualified for their work type."""
@@ -192,3 +230,20 @@ def extend_downtime_map_for_resource_pool(*, resource_pool: ResourcePool, downti
         if mid not in downtime_map:
             downtime_map[mid] = [(start, end) for start, end in downtimes.get(mid, ()) if end > start_dt]
     return downtime_map
+
+
+def relax_internal_operations(
+    algo_ops: Sequence[OpForScheduleAlgo],
+    relaxed_op_ids: AbstractSet[int],
+) -> List[OpForScheduleAlgo]:
+    """为获准人机松弛的受挤老工序放开工艺预设人机，返回按原顺序对齐的工序列表。"""
+    relaxed_ops: List[OpForScheduleAlgo] = []
+    for op in algo_ops:
+        if op.source == INTERNAL and op.id in relaxed_op_ids:
+            cloned = copy(op)
+            cloned.machine_id = None
+            cloned.operator_id = None
+            relaxed_ops.append(cloned)
+        else:
+            relaxed_ops.append(op)
+    return relaxed_ops

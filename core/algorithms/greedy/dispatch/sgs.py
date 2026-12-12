@@ -128,8 +128,8 @@ def _run_sgs_loop(
             ops_by_batch=ops_by_batch,
             skip_initial_frontier=decode_resume is not None,
         )
-        # Only a piece graph carries piece_scope.
-        if graph_ready_context.get("piece_scope"):
+        # Piece graphs and every graph decode with seeds track completion per operation.
+        if graph_ready_context.get("piece_scope") or ctx.native_preparation.seed_results:
             graph_state["end_time_by_op_id"] = {row.op_id: row.end_time for row in state.results}
             if state.readiness_gate_enabled:
                 graph_state["ready_starts_by_batch_id"] = ctx.native_preparation.parsed_ready_starts()

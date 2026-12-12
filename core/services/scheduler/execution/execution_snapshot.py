@@ -13,7 +13,7 @@ class ExecutionSnapshot:
 
 
 def build_execution_snapshot(facts_by_op_id: Dict[int, ExecutionFact]) -> ExecutionSnapshot:
-    """Facts keep the plan identity their execution scopes were admitted with (OperationExecutionScope.from_values)."""
+    """Snapshot the sorted operation ids carried by the active chassis's adapted ``ExecutionFact`` map."""
     ids = sorted(facts_by_op_id)
     return ExecutionSnapshot(
         op_ids=ids,

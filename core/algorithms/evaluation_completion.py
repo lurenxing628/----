@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Dict, FrozenSet, Iterable, Optional, Set, Tuple
 
+from core.algorithm_contracts.changeover_events import EMPTY_CHANGEOVER_BACKGROUND, MachineChangeoverBackground
 from core.algorithm_contracts.date_parsers import due_exclusive, parse_date
 from core.algorithm_contracts.priority_constants import PRIORITY_WEIGHT
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
@@ -48,6 +49,7 @@ class PreparedEvaluationContext:
     priority_weights: Dict[str, float]
     # Every batch's due facts, in batch input order.
     due_batches: Tuple[PreparedBatchDue, ...]
+    changeover_background: MachineChangeoverBackground
 
 
 def prepare_evaluation_context(
@@ -55,6 +57,7 @@ def prepare_evaluation_context(
     batches: Dict[str, Batch],
     expected_operations: Iterable[OpForScheduleAlgo],
     seed_results: Iterable[ScheduleResult],
+    changeover_background: MachineChangeoverBackground = EMPTY_CHANGEOVER_BACKGROUND,
 ) -> PreparedEvaluationContext:
     keys, expected_by_batch, batch_by_op_id = _prepare_expected_keys(expected_operations, seed_results)
     priority_weights: Dict[str, float] = {}
@@ -72,6 +75,7 @@ def prepare_evaluation_context(
         expected_keys=frozenset(keys), expected_by_batch=expected_by_batch, batch_by_op_id=batch_by_op_id,
         batch_ids=frozenset(priority_weights.keys() | expected_by_batch.keys()),
         priority_weights=priority_weights, due_batches=tuple(due_batches),
+        changeover_background=changeover_background,
     )
 
 

@@ -4,13 +4,18 @@ from datetime import datetime
 from itertools import groupby
 from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NoReturn, Sequence, Set, Tuple
 
+from core.algorithm_contracts.fixed_topology import (
+    select_other_group,
+    topology_bounds,
+    topology_pair_problem,
+    update_top_two_by_group,
+)
 from core.algorithm_contracts.ordering import clean_resource_id
 from core.errors import AppError, ErrorCode
 from core.models.batch_operation import BatchOperation
 
 from .schedule_input_seed_metadata import (
     merged_external_group_identity,
-    protected_interval_problem,
     with_external_seed_metadata,
     with_merged_actual_group_seeds,
 )
@@ -21,16 +26,18 @@ def _resolve_algo_ops_to_schedule(
     algo_ops: List[Any],
     frozen_op_ids: Set[int],
     execution_completed_op_ids: Set[int],
+    execution_continuation_op_ids: AbstractSet[int],
     raise_schedule_empty_result_fn: Callable[..., NoReturn],
     derived_group_op_ids: Set[int],
+    allow_all_seeded: bool,
 ) -> List[Any]:
     fixed_seed_op_ids = frozen_op_ids | execution_completed_op_ids
     algo_ops_to_schedule = [op for op in algo_ops if op.id not in fixed_seed_op_ids]
     if algo_ops_to_schedule:
         return algo_ops_to_schedule
-    if derived_group_op_ids:
-        # Unreported members still produce a plan result, but their already
-        # started physical cycle has been represented by exact derived seeds.
+    if derived_group_op_ids or execution_continuation_op_ids or (allow_all_seeded and algo_ops):
+        # Unreported derived members, WIP continuation tails, or active-chassis all-seeded plans
+        # (e.g. pinned / A-card baseline_fill) still produce a valid schedule without remaining free operations.
         return []
     algo_op_ids = {op.id for op in algo_ops}
     if algo_op_ids and algo_op_ids <= execution_completed_op_ids:
@@ -51,10 +58,13 @@ def prepare_runtime_seeds(
     frozen_op_ids: AbstractSet[int],
     freeze_seed_results: Sequence[Dict[str, Any]],
     execution_completed_op_ids: Set[int],
+    execution_continuation_op_ids: AbstractSet[int],
     execution_seed_results: Sequence[Dict[str, Any]],
     actual_group_intervals: Mapping[Any, Tuple[datetime, datetime]],
     raise_schedule_empty_result_fn: Callable[..., NoReturn],
     validate_fixed_operator_qualifications_fn: Any,
+    allow_all_seeded: bool,
+    execution_topology_starts: Mapping[int, datetime],
     validate_completed_seed_constraints_fn: Any = None,
 ) -> Tuple[Set[int], List[Dict[str, Any]], List[Any], Dict[int, Tuple[datetime, datetime]]]:
     seed_results = _merge_execution_and_freeze_seed_results(
@@ -70,7 +80,8 @@ def prepare_runtime_seeds(
         actual_op_ids=execution_completed_op_ids,
         actual_group_intervals=actual_group_intervals,
     )
-    fixed_frozen_op_ids = derived_group_ids | frozen_op_ids
+    fixed_frozen_op_ids = derived_group_ids | frozen_op_ids | set(execution_continuation_op_ids)
+    fixed_execution_op_ids = execution_completed_op_ids | set(execution_continuation_op_ids)
     seed_results = with_external_seed_metadata(seed_results, groups=groups)
     if validate_completed_seed_constraints_fn is not None:
         validate_completed_seed_constraints_fn(
@@ -82,25 +93,51 @@ def prepare_runtime_seeds(
             seed_results=seed_results,
             operations=operations,
             groups=groups,
-            execution_completed_op_ids=execution_completed_op_ids,
+            execution_completed_op_ids=fixed_execution_op_ids,
+            execution_continuation_op_ids=execution_continuation_op_ids,
+            execution_topology_starts=execution_topology_starts,
         )
     algo_ops_to_schedule = _resolve_algo_ops_to_schedule(
         algo_ops=algo_ops,
         frozen_op_ids=fixed_frozen_op_ids,
         execution_completed_op_ids=execution_completed_op_ids,
+        execution_continuation_op_ids=execution_continuation_op_ids,
         raise_schedule_empty_result_fn=raise_schedule_empty_result_fn,
         derived_group_op_ids=derived_group_ids,
+        allow_all_seeded=allow_all_seeded,
     )
     validate_fixed_operator_qualifications_fn(algo_ops_to_schedule)
     return fixed_frozen_op_ids, seed_results, algo_ops_to_schedule, external_intervals
 
 
-def _raise_downstream_seed_conflict(*, op_id: int, completed_op_id: int) -> None:
+def _raise_downstream_seed_conflict(
+    *, op_id: int, completed_op_id: int, is_continuation: bool, is_execution: bool,
+) -> None:
+    if is_continuation:
+        raise AppError(
+            ErrorCode.SCHEDULE_CONFLICT,
+            "在制续占的前道工序有预计完工时间，后续工序不能早于预计完工开工。本次没有写入新排程。请到现场记录核对前道预计完工时间或报工后重新排。",
+            details={
+                "reason": "execution_continuation_downstream_before_eta",
+                "op_id": int(op_id),
+                "completed_op_id": int(completed_op_id),
+            },
+        )
+    if is_execution:
+        raise AppError(
+            ErrorCode.SCHEDULE_CONFLICT,
+            "已完工的前道工序有真实完工时间，后续工序不能排在它之前。本次没有写入新排程。请刷新后重新排。",
+            details={
+                "reason": "execution_completed_downstream_before_actual_finish",
+                "op_id": int(op_id),
+                "completed_op_id": int(completed_op_id),
+            },
+        )
     raise AppError(
         ErrorCode.SCHEDULE_CONFLICT,
-        "已完工的前道工序有真实完工时间，后续工序不能排在它之前。本次没有写入新排程。请刷新后重新排。",
+        "要原样保留的前道原安排晚于同批后道的开工时间，本次没有写入新排程。请刷新后核对前后道安排与报工。",
         details={
-            "reason": "execution_completed_downstream_before_actual_finish",
+            "reason": "locked_predecessor_finish_conflict",
             "op_id": int(op_id),
             "completed_op_id": int(completed_op_id),
         },
@@ -113,27 +150,12 @@ def _raise_merged_seed_conflict(*, op_id: int, completed_op_id: int) -> None:
         details={"reason": "execution_merged_group_split", "op_id": op_id, "completed_op_id": completed_op_id})
 
 
-def _validate_downstream_seed_pair(completed_seed, seed, *, completed_op_id, op_id, groups):
-    problem = protected_interval_problem(completed_seed, seed,
-        previous_group=groups.get(completed_op_id), current_group=groups.get(op_id))
-    if problem == "merged_group_split":
-        _raise_merged_seed_conflict(op_id=int(op_id), completed_op_id=int(completed_op_id))
-    if problem == "precedence_violation":
-        _raise_downstream_seed_conflict(op_id=int(op_id), completed_op_id=int(completed_op_id))
+def _later_completed_slot(cand, existing) -> bool:
+    return (cand[0], -cand[1]) > (existing[0], -existing[1])
 
 
-def _update_latest_completed(best, second, cand):
-    rank = (cand[0], -cand[1])
-    if best is None:
-        return cand, None
-    best_rank = (best[0], -best[1])
-    if best[3] is not None and best[3] == cand[3]:
-        return (cand if rank > best_rank else best), second
-    if rank > best_rank:
-        return cand, best
-    if second is None or rank > (second[0], -second[1]):
-        second = cand
-    return best, second
+def _completed_slot_group(entry):
+    return entry[3]
 
 
 def validate_completed_downstream_intervals(
@@ -167,15 +189,19 @@ def validate_completed_downstream_intervals(
             seq_op_ids = [op_id for _, op_id in same_seq_pairs]
             if best is not None:
                 for op_id in seq_op_ids:
-                    op_group = groups.get(op_id)
-                    chosen = second if (best[3] is not None and best[3] == op_group) else best
+                    chosen = select_other_group((best, second), groups.get(op_id), group_fn=_completed_slot_group)
                     if chosen is not None:
                         validate_pair_fn(chosen[2], op_id, completed_op_id=chosen[1])
             for op_id in seq_op_ids:
                 interval = completed_intervals.get(op_id)
                 if interval is not None:
-                    best, second = _update_latest_completed(
-                        best, second, (interval["end_time"], op_id, interval, groups.get(op_id)))
+                    best, second = update_top_two_by_group(
+                        best,
+                        second,
+                        (interval["end_time"], op_id, interval, groups.get(op_id)),
+                        is_better=_later_completed_slot,
+                        group_fn=_completed_slot_group,
+                    )
 
 
 def _validate_completed_downstream_seed_constraints(
@@ -184,21 +210,50 @@ def _validate_completed_downstream_seed_constraints(
     operations: List[BatchOperation],
     groups: Dict[int, Any],
     execution_completed_op_ids: Set[int],
+    execution_continuation_op_ids: AbstractSet[int],
+    execution_topology_starts: Mapping[int, datetime],
 ) -> None:
-    if not seed_results or not execution_completed_op_ids:
+    if not seed_results:
         return
     seed_by_op_id = {int(seed["op_id"]): seed for seed in seed_results}
-    completed_intervals = {
-        completed_op_id: seed_by_op_id[completed_op_id]
-        for completed_op_id in execution_completed_op_ids
-    }
+
+    def _check_pair(completed_seed, op_id, *, completed_op_id):
+        seed = seed_by_op_id.get(op_id)
+        pred_bounds = topology_bounds(
+            first_actual_start=None,
+            interval=(completed_seed["start_time"], completed_seed["end_time"]),
+            finish_basis="continuation" if completed_op_id in execution_continuation_op_ids else "completed",
+        )
+        curr_bounds = topology_bounds(
+            first_actual_start=execution_topology_starts.get(op_id),
+            interval=None if seed is None else (seed["start_time"], seed["end_time"]),
+            finish_basis="paused" if seed is None else seed.get("seed_source", "retained"),
+        )
+        problem = topology_pair_problem(
+            pred_bounds,
+            curr_bounds,
+            previous_group=groups.get(completed_op_id),
+            current_group=groups.get(op_id),
+        )
+        if problem == "merged_group_split":
+            _raise_merged_seed_conflict(op_id=int(op_id), completed_op_id=int(completed_op_id))
+        if problem == "precedence_violation":
+            _raise_downstream_seed_conflict(
+                op_id=int(op_id),
+                completed_op_id=int(completed_op_id),
+                is_continuation=completed_op_id in execution_continuation_op_ids,
+                is_execution=completed_op_id in execution_completed_op_ids,
+            )
+
     validate_completed_downstream_intervals(
-        operations_in_scope=((op.batch_id, op.seq, op.id) for op in operations if op.id in seed_by_op_id),
-        groups=groups,
-        completed_intervals=completed_intervals,
-        validate_pair_fn=lambda completed_seed, op_id, *, completed_op_id: _validate_downstream_seed_pair(
-            completed_seed, seed_by_op_id[op_id], completed_op_id=completed_op_id, op_id=op_id, groups=groups
+        operations_in_scope=(
+            (op.batch_id, op.seq, op.id)
+            for op in operations
+            if op.id in seed_by_op_id or op.id in execution_topology_starts
         ),
+        groups=groups,
+        completed_intervals=seed_by_op_id,
+        validate_pair_fn=_check_pair,
     )
 
 

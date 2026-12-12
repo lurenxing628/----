@@ -71,7 +71,6 @@ class ScheduleRunState:
     def record_seed_result(self, result: ScheduleResult, *, occupancies: Tuple[ResourceOccupancy, ...]) -> None:
         self.results.append(result)
         self.seed_count += 1
-        self.advance_batch(result.batch_id, result.end_time)
         self._record_internal_usage(seed_mode=True, occupancies=occupancies)
 
     def record_dispatch_success(self, result: ScheduleResult) -> None:

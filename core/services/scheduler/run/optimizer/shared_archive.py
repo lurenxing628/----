@@ -82,6 +82,30 @@ class _ContentIdentity:
     first_found_elapsed_ms: int
 
 
+class SharedArchiveIdentities:
+    """Run-wide content identity allocator owned by one ``SharedProcessLedger``."""
+
+    def __init__(self) -> None:
+        self._by_key: Dict[ContentKey, _ContentIdentity] = {}
+        self._next_entry_id = 1
+
+    def lookup(self, content_key: ContentKey) -> Optional[_ContentIdentity]:
+        return self._by_key.get(content_key)
+
+    def allocate_temporary_id(self) -> int:
+        entry_id = self._next_entry_id
+        self._next_entry_id += 1
+        return entry_id
+
+    def resolve_verified(self, content_key: ContentKey, *, elapsed_ms: int) -> _ContentIdentity:
+        identity = self._by_key.get(content_key)
+        if identity is None:
+            identity = _ContentIdentity(self._next_entry_id, content_key, elapsed_ms)
+            self._next_entry_id += 1
+            self._by_key[content_key] = identity
+        return identity
+
+
 @dataclass
 class _StoredSchedule:
     identity: _ContentIdentity
@@ -146,7 +170,8 @@ class SharedScheduleArchive:
 
     def __init__(
         self, primary_objective: str, target_objectives: Tuple[str, ...],
-        expected_operation_ids: Iterable[int], batch_ids: Iterable[str], *, retention_limit: int = 64,
+        expected_operation_ids: Iterable[int], batch_ids: Iterable[str], *,
+        identities: SharedArchiveIdentities, retention_limit: int = 64,
     ) -> None:
         self.primary_objective = normalize_objective_name(primary_objective)
         self.target_objectives = tuple(target_objectives)
@@ -160,21 +185,16 @@ class SharedScheduleArchive:
         self.expected_operation_ids = frozenset(expected_operation_ids)
         self.batch_ids = frozenset(batch_ids)
         self.retention_limit = retention_limit
-        self._identities: Dict[ContentKey, _ContentIdentity] = {}
+        self._identities = identities
+        self._evicted_entry_ids: Set[int] = set()
         self._entries: Dict[int, _StoredSchedule] = {}
         self._best: Dict[str, int] = {}
-        self._improvements = dict.fromkeys(self.target_objectives, 0)
         self._current: Dict[str, Optional[int]] = dict.fromkeys(self.target_objectives)
         self._starts: Dict[str, Tuple[int, ...]] = dict.fromkeys(self.target_objectives, ())
         self._active_entry_ids: Set[int] = set()
         self._retention_depth = 0
         self._partial: Dict[PartialScopeKey, Dict[str, int]] = {}
         self._partial_entry_ids: Dict[PartialScopeKey, List[int]] = {}
-        self._next_entry_id = 1
-
-    @property
-    def improvement_counts(self) -> Dict[str, int]:
-        return dict(self._improvements)
 
     def __contains__(self, entry_id: object) -> bool:
         return entry_id in self._entries
@@ -237,12 +257,12 @@ class SharedScheduleArchive:
         """
         key = schedule_content_key(candidate["results"])
         if not verified:
-            identity = self._identities.get(key)
+            identity = self._identities.lookup(key)
             if identity is not None:
                 return ArchiveObservation(entry_id=identity.entry_id, reason="validation_unknown", reused=True)
-            entry_id = self._next_entry_id
-            self._next_entry_id += 1
-            return ArchiveObservation(entry_id=entry_id, reason="validation_unknown")
+            return ArchiveObservation(
+                entry_id=self._identities.allocate_temporary_id(), reason="validation_unknown",
+            )
         return self._register_verified(candidate, elapsed_ms=elapsed_ms, content_key=key)
 
     def finish_observation(self, observed: ArchiveObservation, candidate: Dict[str, Any], *,
@@ -257,18 +277,15 @@ class SharedScheduleArchive:
 
     def _register_verified(self, candidate: Dict[str, Any], *, elapsed_ms: int,
                            content_key: ContentKey) -> ArchiveObservation:
-        identity = self._identities.get(content_key)
-        if identity is not None and identity.entry_id in self._entries:
+        identity = self._identities.resolve_verified(content_key, elapsed_ms=elapsed_ms)
+        if identity.entry_id in self._entries:
             # One evaluation context scores every decode, so a content identity has one score scope:
             # a repeated arrangement only reuses its entry.
             return ArchiveObservation(entry_id=identity.entry_id, reused=True)
+        restored = identity.entry_id in self._evicted_entry_ids
+        self._evicted_entry_ids.discard(identity.entry_id)
         scope = self._score_scope(candidate)
         evaluations = self._objective_evaluations(candidate)
-        restored = identity is not None
-        if identity is None:
-            identity = _ContentIdentity(self._next_entry_id, content_key, elapsed_ms)
-            self._next_entry_id += 1
-            self._identities[content_key] = identity
         payload = dict(candidate, decoded_batch_order=decoded_batch_order(candidate["results"]))
         stored = _StoredSchedule(identity, payload, scope, evaluations, {})
         self._entries[identity.entry_id] = stored
@@ -378,8 +395,6 @@ class SharedScheduleArchive:
             elif stored.evaluations[objective].score < self._entries[previous_id].evaluations[objective].score:
                 best[objective] = entry_id
                 improved.append(objective)
-                if stored.score_scope.is_complete:
-                    self._improvements[objective] += 1
         return tuple(initialized), tuple(improved)
 
     def _protected_entry_ids(self) -> set:
@@ -407,6 +422,7 @@ class SharedScheduleArchive:
                 break
             if entry_id not in protected:
                 stored = self._entries.pop(entry_id)
+                self._evicted_entry_ids.add(entry_id)
                 if not stored.score_scope.is_complete:
                     self._remove_partial_entry(stored)
                 surplus -= 1
@@ -433,4 +449,4 @@ class SharedScheduleArchive:
 
 
 __all__ = ["ArchiveObservation", "CandidateArchiveRef", "ScheduleArchiveEntry", "ScheduleEvaluation",
-           "ScheduleScoreScope", "SharedScheduleArchive", "decoded_batch_order"]
+           "ScheduleScoreScope", "SharedArchiveIdentities", "SharedScheduleArchive", "decoded_batch_order"]

@@ -8,7 +8,7 @@ beyond that day's capacity, change efficiency, or relax either priority flag.
 from collections import defaultdict
 from dataclasses import replace
 from datetime import date
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from core.errors import ValidationError
 from core.shared.stored_dates import stored_day
@@ -84,17 +84,15 @@ class OperatorShiftCalendar:
         profile = self.facts.profiles.get(operator_id)
         if profile is None:
             return None
-        self._validate_profile(profile)
+        error = self._profile_error(profile)
+        if error is not None:
+            return None, None, error
         anchor = stored_day(profile["anchor_date"])
         if anchor is None:
-            raise ValidationError("人员班次的轮换基准日期无效，不能推测排班。", field="shift_profile")
-        return profile, anchor
+            return None, None, "人员班次的轮换基准日期无效，不能推测排班。"
+        return profile, anchor, None
 
-    def apply_policy(self, policy, operator_id, *, prepare_periods):
-        prepared = self._profile(operator_id)
-        if prepared is None:
-            return policy
-        profile, anchor = prepared
+    def _apply_resolved(self, policy, profile, anchor, *, prepare_periods):
         current = date.fromisoformat(policy.date_str)
         offset = (current - anchor).days % profile["cycle_days"]
         key = profile["profile_id"], offset
@@ -103,18 +101,38 @@ class OperatorShiftCalendar:
         minutes, periods_json, offsets = self._patterns[key]
         return replace(policy, work_minutes=min(policy.work_minutes, minutes), periods_json=periods_json, _period_offsets=offsets)
 
+    def apply_policy(self, policy, operator_id, *, prepare_periods):
+        prepared = self._profile(operator_id)
+        if prepared is None:
+            return policy
+        profile, anchor, error = prepared
+        if error is not None:
+            raise ValidationError(error, field="shift_profile")
+        return self._apply_resolved(policy, profile, anchor, prepare_periods=prepare_periods)
+
+    def apply_policy_for_scheduling(self, policy, operator_id, *, prepare_periods):
+        """排产班段投影口径：轮班档停用或配置不全时仅对该人员该日返回 ``None``（无班段），不吞 ``periods_json`` 损坏。"""
+        prepared = self._profile(operator_id)
+        if prepared is None:
+            return policy
+        profile, anchor, error = prepared
+        if error is not None:
+            return None
+        return self._apply_resolved(policy, profile, anchor, prepare_periods=prepare_periods)
+
     def _pattern(self, profile_id, offset, prepare_periods):
-        # _validate_profile 核过第 0 至周期末一天各有一条；(profile_id, day_offset) 是主键（库里与归档准入都不重复）。
+        # _profile_error 核过第 0 至周期末一天各有一条；(profile_id, day_offset) 是主键（库里与归档准入都不重复）。
         day = self.facts.patterns[profile_id, offset]
         periods_json = day["periods_json"]
         offsets, full_minutes = prepare_periods(periods_json)
         return (0 if day["is_rest"] else full_minutes), periods_json, offsets
 
     @staticmethod
-    def _validate_profile(profile):
+    def _profile_error(profile) -> Optional[str]:
         if profile["profile_id"] is None or profile["status"] != "active":
-            raise ValidationError("人员关联的班次不存在或已停用，请先维护班次。", field="shift_profile")
+            return "人员关联的班次不存在或已停用，请先维护班次。"
         # 周期、日期序号和休息标记的值域由建表 CHECK 与归档准入保证；这里只核对各天是否齐全。
         days = profile["cycle_days"]
         if profile["day_count"] != days or profile["first_day"] != 0 or profile["last_day"] != days - 1:
-            raise ValidationError("人员班次的轮换日期不完整，不能推测缺失安排。", field="shift_profile")
+            return "人员班次的轮换日期不完整，不能推测缺失安排。"
+        return None

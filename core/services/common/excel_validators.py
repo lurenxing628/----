@@ -14,6 +14,7 @@ from core.models.enums import (
     ReadyStatus,
 )
 from core.models.workbench_batch import BATCH_QUANTITY_MAX
+from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
 from core.services.common.normalize import normalize_text
 from core.shared.strict_parse import parse_required_int
 
@@ -87,7 +88,7 @@ def get_batch_row_validate_and_normalize(
     def _validate_and_normalize(row: dict) -> Optional[str]:
         pn = row["图号"]
         if pn not in parts_cache:
-            return f"图号“{pn}”不存在，请先在工艺管理中维护零件。"
+            return f"图号“{pn}”不存在，请先在「{MAINTENANCE_ENTRY_PATHS['part']}」中维护零件。"
 
         qty = row.get("数量")
         if not (type(qty) is int and 1 <= qty <= BATCH_QUANTITY_MAX):

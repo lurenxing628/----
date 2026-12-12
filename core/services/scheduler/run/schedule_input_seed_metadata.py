@@ -15,7 +15,7 @@ def _enrich_external_seed(
 ) -> Dict[str, Any]:
     if seed["source"] != EXTERNAL:
         return seed
-    identity = groups[seed["op_id"]]
+    identity = groups.get(seed["op_id"])
     if identity is None:
         return seed
     batch_id, group_id, piece = identity
@@ -103,13 +103,3 @@ def with_merged_actual_group_seeds(seed_results, *, algo_ops, groups, actual_op_
                        "seed_source": MERGED_EXECUTION_GROUP_SOURCE})
         derived.add(op.id)
     return result, derived, external_intervals
-
-
-def protected_interval_problem(previous, current, *, previous_group, current_group):
-    """Merged members share the exact interval; ordinary dependencies follow completion."""
-    if previous_group is not None and previous_group == current_group:
-        if (previous["start_time"], previous["end_time"]) != (current["start_time"], current["end_time"]):
-            return "merged_group_split"
-    elif current["start_time"] < previous["end_time"]:
-        return "precedence_violation"
-    return None

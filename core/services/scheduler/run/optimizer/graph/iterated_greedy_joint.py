@@ -39,7 +39,7 @@ class _WindowIndex:
             timelines = resource_timeline_groups(
                 reference.candidate["results"],
                 seed_occupancies_by_op_id=preparation.seed_occupancies_by_op_id,
-                outside_occupancies=preparation.outside_occupancies,
+                historical_occupancies=preparation.historical_occupancies,
             )
         for resource, queue in timelines.items():
             search._require_budget()

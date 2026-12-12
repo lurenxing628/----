@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from core.algorithms.greedy.auto_assign import ResourceCandidates
 
 _RESIDUAL_CAPACITY_MAX_WINDOW = timedelta(days=30)
-_ResourceKey = Tuple[Optional[str], Optional[str], str]
+_ResourceKey = Tuple[Optional[str], Optional[str], str, Optional[int]]
 # A machine/operator pair's exact (window, residual) capacity hours, ``0 <= residual <= window``.
 _Capacity = Tuple[Fraction, Fraction]
 
@@ -43,7 +43,7 @@ class FixedResourceBlockingFacts:
     def machine_operators(self, op: Any, *, candidates: ResourceCandidates) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
         """Each candidate machine with the non-empty operators that could staff ``op`` on it; a machine with no
         qualified operator drops out. A fixed operator keeps its own calendar even when the automatic pool is empty."""
-        key = (op.machine_id, op.operator_id, op.op_type_id)
+        key = (op.machine_id, op.operator_id, op.op_type_id, candidates.op_id)
         if key not in self._machine_operators:
             fixed_operator = candidates.fixed_operator
             if fixed_operator:
@@ -114,6 +114,8 @@ def residual_capacity_for_operation(
     window_end: datetime,
     calendar_service: Any,
     prepared: FixedResourceBlockingFacts,
+    resource_candidates: Optional[ResourceCandidates],
+    machine_operators: Optional[Tuple[Tuple[str, Tuple[str, ...]], ...]],
 ) -> Dict[str, float]:
     if op.source != INTERNAL:
         return _capacity_payload(
@@ -123,7 +125,7 @@ def residual_capacity_for_operation(
             resource_candidate_machine_count=0,
             bottleneck_machine_count=0,
         )
-    resource_candidates = prepared.resource_candidates_for(op)
+    assert resource_candidates is not None and machine_operators is not None
     machine_ids = resource_candidates.machines
     if not machine_ids or window_end <= start_dt:
         return _capacity_payload(
@@ -135,7 +137,6 @@ def residual_capacity_for_operation(
         )
 
     priority = batch.priority
-    machine_operators = prepared.machine_operators(op, candidates=resource_candidates)
     effective_candidate_machine_count = len(machine_operators)
     candidates = [
         _machine_residual_capacity(

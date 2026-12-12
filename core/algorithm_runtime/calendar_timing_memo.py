@@ -23,6 +23,16 @@ class TimingCalendar(Protocol):
 
     def add_effective_hours(self, start: datetime, hours: Any, *, priority: Any, operator_id: Any) -> datetime: ...
 
+    def advance_effective_hours(
+        self,
+        start: datetime,
+        hours: Any,
+        *,
+        priority: Any,
+        operator_id: Any,
+        finish_by: Optional[datetime] = None,
+    ) -> Tuple[Optional[datetime], Optional[datetime], Optional[str]]: ...
+
     def working_hours_between(self, start: datetime, end: datetime, *, priority: Any, operator_id: Any) -> float: ...
 
     def certified_slot_window(self, dt: datetime, *, priority: Any, operator_id: Any) -> Optional[Tuple[datetime, datetime]]: ...
@@ -50,13 +60,14 @@ def _remember(memo: Dict[Any, Any], key: Any, value: Any) -> Any:
 class MemoizedTimingCalendar:
     """The estimator-facing timing surface of the run's calendar, with memoized pure answers."""
 
-    __slots__ = ("calendar", "_adjust", "_efficiency", "_effective_hours", "_window", "_between")
+    __slots__ = ("calendar", "_adjust", "_efficiency", "_effective_hours", "_advance_effective_hours", "_window", "_between")
 
     def __init__(self, calendar: TimingCalendar) -> None:
         self.calendar = calendar
         self._adjust: Dict[Tuple[Any, ...], datetime] = {}
         self._efficiency: Dict[Tuple[Any, ...], float] = {}
         self._effective_hours: Dict[Tuple[Any, ...], datetime] = {}
+        self._advance_effective_hours: Dict[Tuple[Any, ...], Tuple[Optional[datetime], Optional[datetime], Optional[str]]] = {}
         self._window: Dict[Tuple[Any, ...], Optional[Tuple[datetime, datetime]]] = {}
         self._between: Dict[Tuple[Any, ...], float] = {}
 
@@ -88,6 +99,27 @@ class MemoizedTimingCalendar:
         if found is not _MISSING:
             return found
         return _remember(self._effective_hours, key, self.calendar.add_effective_hours(start, hours, priority=priority, operator_id=operator_id))
+
+    def advance_effective_hours(
+        self,
+        start: datetime,
+        hours: Any,
+        *,
+        priority: Any,
+        operator_id: Any,
+        finish_by: Optional[datetime] = None,
+    ) -> Tuple[Optional[datetime], Optional[datetime], Optional[str]]:
+        key = (start, hours, priority, operator_id, finish_by)
+        found = self._advance_effective_hours.get(key, _MISSING)
+        if found is not _MISSING:
+            return found
+        return _remember(
+            self._advance_effective_hours,
+            key,
+            self.calendar.advance_effective_hours(
+                start, hours, priority=priority, operator_id=operator_id, finish_by=finish_by
+            ),
+        )
 
     def certified_slot_window(self, dt: datetime, *, priority: Any, operator_id: Any) -> Optional[Tuple[datetime, datetime]]:
         """The underlying certificate, or None outside a constant work window."""

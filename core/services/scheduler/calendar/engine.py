@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
@@ -24,15 +25,163 @@ from .defaults import validate_default_periods
 from .operator_shift import OperatorShiftCalendar
 from .working_hours import WorkingHoursPrefix
 
+MAX_CALENDAR_DATES = 3660
+
 _NORMAL_PRIORITY = BatchPriority.NORMAL.value
 _ONE_MICROSECOND = timedelta(microseconds=1)
 _MICROSECONDS_PER_HOUR = 3_600_000_000
+PRIORITY_NORMAL_BIT = 1
+PRIORITY_URGENT_BIT = 2
+OpDaySegments = Tuple[Tuple[datetime, datetime, float, int], ...]
 
 
 def _round_half_even_div(num: int, den: int) -> int:
     q, r = divmod(num, den)
     two_r = r << 1
     return q + 1 if two_r > den or (two_r == den and (q & 1)) else q
+
+
+def _step_effective_segment(
+    cur: datetime,
+    end_w: datetime,
+    efficiency: float,
+    rem_n: int,
+    rem_d: int,
+) -> Tuple[Optional[datetime], int, int]:
+    """在单段班内有效工时上推进：能在该段内完成则返回 ``(完工时刻, 0, 1)``，否则返回 ``(None, 剩余分子, 剩余分母)``。"""
+    avail_us = (end_w - cur) // _ONE_MICROSECOND
+    en, ed = efficiency.as_integer_ratio()
+    step_us = max(1, _round_half_even_div(rem_n * ed, en * rem_d))
+    if step_us <= avail_us:
+        return cur + timedelta(microseconds=step_us), 0, 1
+    denominator = max(rem_d, ed)
+    next_rem_n = rem_n * (denominator // rem_d) - avail_us * en * (denominator // ed)
+    return None, next_rem_n, denominator
+
+
+def advance_effective_hours_bounded(
+    start: datetime,
+    hours: float,
+    *,
+    priority_bit: int,
+    calendar: CalendarEngine,
+    operator_id: Optional[str],
+    max_day: date,
+    finish_by: Optional[datetime] = None,
+) -> Tuple[Optional[datetime], Optional[datetime], Optional[str]]:
+    """在统一日期预算 ``max_day`` 与固定后道闭截止 ``finish_by`` 内推进有效工时，复用 ``CalendarEngine``
+    实例级班段缓存、空班段区间跳过与唯一微秒步进公式。
+
+    返回 ``(slot_start, slot_end, stop_reason)``：
+    - 成功：``(slot_start, slot_end, None)``，且满足 ``slot_end <= finish_by``（若提供）；
+    - 遇到真实工作班段使其开工或预计完工越过 ``finish_by``：``(slot_start, done_dt, "deadline_exceeded")``（已在当前班段
+      完整算出超界完工时刻）或 ``(None, None, "deadline_exceeded")``（开工已达/越过 ``finish_by`` 或班段耗尽跨过
+      ``finish_by`` 早停）；
+    - 直至 ``max_day`` 仍无足够真实工作班段且未因真实班段越过 ``finish_by``：``(None, None, "calendar_exhausted")``。
+    """
+    day = start.date()
+    if day > max_day:
+        return None, None, "calendar_exhausted"
+    op_key = calendar.operator_cache_key(operator_id)
+    empty_run_start: Optional[date] = None
+    scanned_new_empty = False
+    cur = start
+    if hours == 0.0:
+        while day <= max_day:
+            skip_end = calendar.empty_span_end(day, op_key=op_key, priority_bit=priority_bit)
+            if skip_end is not None:
+                if empty_run_start is None:
+                    empty_run_start = day
+                day = skip_end + timedelta(days=1)
+                next_midnight = datetime.combine(day, time.min)
+                if next_midnight > cur:
+                    cur = next_midnight
+                continue
+            day_has_allowed = False
+            for seg_start, seg_end, _eff, avail_bits in calendar.day_segments(day, operator_id):
+                if not (avail_bits & priority_bit):
+                    continue
+                day_has_allowed = True
+                if empty_run_start is not None:
+                    if scanned_new_empty:
+                        calendar.record_empty_span(
+                            empty_run_start, day - timedelta(days=1), op_key=op_key, priority_bit=priority_bit
+                        )
+                        scanned_new_empty = False
+                    empty_run_start = None
+                if seg_end <= cur:
+                    continue
+                t0 = cur if cur > seg_start else seg_start
+                if finish_by is not None and t0 > finish_by:
+                    return t0, t0, "deadline_exceeded"
+                return t0, t0, None
+            if not day_has_allowed:
+                if empty_run_start is None:
+                    empty_run_start = day
+                scanned_new_empty = True
+            day += timedelta(days=1)
+            next_midnight = datetime.combine(day, time.min)
+            if next_midnight > cur:
+                cur = next_midnight
+        if empty_run_start is not None and scanned_new_empty:
+            calendar.record_empty_span(
+                empty_run_start, min(day - timedelta(days=1), max_day), op_key=op_key, priority_bit=priority_bit
+            )
+        return None, None, "calendar_exhausted"
+
+    rem_n, rem_d = hours.as_integer_ratio()
+    rem_n *= _MICROSECONDS_PER_HOUR
+    slot_start: Optional[datetime] = None
+    while day <= max_day:
+        skip_end = calendar.empty_span_end(day, op_key=op_key, priority_bit=priority_bit)
+        if skip_end is not None:
+            if empty_run_start is None:
+                empty_run_start = day
+            day = skip_end + timedelta(days=1)
+            next_midnight = datetime.combine(day, time.min)
+            if next_midnight > cur:
+                cur = next_midnight
+            continue
+        day_has_allowed = False
+        for seg_start, seg_end, eff, avail_bits in calendar.day_segments(day, operator_id):
+            if not (avail_bits & priority_bit):
+                continue
+            day_has_allowed = True
+            if empty_run_start is not None:
+                if scanned_new_empty:
+                    calendar.record_empty_span(
+                        empty_run_start, day - timedelta(days=1), op_key=op_key, priority_bit=priority_bit
+                    )
+                    scanned_new_empty = False
+                empty_run_start = None
+            if seg_end <= cur:
+                continue
+            t0 = cur if cur > seg_start else seg_start
+            if finish_by is not None and t0 >= finish_by:
+                return None, None, "deadline_exceeded"
+            if slot_start is None:
+                slot_start = t0
+            done_dt, rem_n, rem_d = _step_effective_segment(t0, seg_end, eff, rem_n, rem_d)
+            if done_dt is not None:
+                if finish_by is not None and done_dt > finish_by:
+                    return slot_start, done_dt, "deadline_exceeded"
+                return slot_start, done_dt, None
+            if finish_by is not None and seg_end >= finish_by:
+                return None, None, "deadline_exceeded"
+            cur = seg_end
+        if not day_has_allowed:
+            if empty_run_start is None:
+                empty_run_start = day
+            scanned_new_empty = True
+        day += timedelta(days=1)
+        next_midnight = datetime.combine(day, time.min)
+        if next_midnight > cur:
+            cur = next_midnight
+    if empty_run_start is not None and scanned_new_empty:
+        calendar.record_empty_span(
+            empty_run_start, min(day - timedelta(days=1), max_day), op_key=op_key, priority_bit=priority_bit
+        )
+    return None, None, "calendar_exhausted"
 
 
 @lru_cache(maxsize=4096)
@@ -149,7 +298,11 @@ class CalendarEngine:
         self._public_policy_cache: Dict[str, DayPolicy] = {}
         self._policy_cache: Dict[Tuple[str, str], DayPolicy] = {}
         self._policy_operator_keys: Dict[str, Dict[Tuple[str, str], None]] = {}
+        self._scheduling_policy_cache: Dict[Tuple[str, str], Optional[DayPolicy]] = {}
+        self._scheduling_policy_operator_keys: Dict[str, Dict[Tuple[str, str], None]] = {}
         self._segment_cache: Dict[str, Dict[date, tuple]] = {}
+        self._day_segments_cache: Dict[str, Dict[date, OpDaySegments]] = {}
+        self._empty_day_spans: Dict[Tuple[str, int], List[Tuple[date, date]]] = {}
         self._working_hours_prefix: Dict[Tuple[str, str], WorkingHoursPrefix] = {}
         self._decode_checkpoint_signature: Optional[Tuple[str, tuple]] = None
 
@@ -208,8 +361,13 @@ class CalendarEngine:
             return
         for key in self._policy_operator_keys.pop(op_id, ()):
             self._policy_cache.pop(key, None)
+        for key in self._scheduling_policy_operator_keys.pop(op_id, ()):
+            self._scheduling_policy_cache.pop(key, None)
         self._operator_calendar_rows.pop(op_id, None)
         self._segment_cache.pop(op_id, None)
+        self._day_segments_cache.pop(op_id, None)
+        self._empty_day_spans.pop((op_id, PRIORITY_NORMAL_BIT), None)
+        self._empty_day_spans.pop((op_id, PRIORITY_URGENT_BIT), None)
         for priority in (_NORMAL_PRIORITY, "urgent"):
             self._working_hours_prefix.pop((op_id, priority), None)
         self.operator_shift_calendar.discard_operator(op_id)
@@ -232,6 +390,61 @@ class CalendarEngine:
     @staticmethod
     def _normalize_text(value: Optional[str]) -> Optional[str]:
         return value if value and value.strip() else None
+
+    def operator_cache_key(self, operator_id: Optional[str]) -> str:
+        op_id = self._normalize_text(operator_id) if operator_id is not None else None
+        return op_id or ""
+
+    def day_segments(self, day: date, operator_id: Optional[str]) -> OpDaySegments:
+        """按归一化人员缓存自然日允许班段 ``(start, end, efficiency, priority_bits)``，同一实例每 ``(day, op)`` 至多投影一次。"""
+        op_id = self._normalize_text(operator_id) if operator_id is not None else None
+        cache = self._day_segments_cache.setdefault(op_id or "", {})
+        cached = cache.get(day)
+        if cached is None:
+            raw = self.effective_day_segments(day, operator_id=op_id)
+            cached = tuple(
+                (
+                    start,
+                    end,
+                    eff,
+                    (PRIORITY_NORMAL_BIT if allow_n else 0) | (PRIORITY_URGENT_BIT if allow_u else 0),
+                )
+                for start, end, eff, allow_n, allow_u in raw
+                if allow_n or allow_u
+            )
+            cache[day] = cached
+        return cached
+
+    def empty_span_end(self, day: date, *, op_key: str, priority_bit: int) -> Optional[date]:
+        """若 ``day`` 落在已证实全天无该优先级可用班段的闭区间内，返回该空区间右端点；否则返回 ``None``。"""
+        spans = self._empty_day_spans.get((op_key, priority_bit))
+        if not spans:
+            return None
+        if len(spans) == 1:
+            low, high = spans[0]
+            return high if low <= day <= high else None
+        idx = bisect_right(spans, (day, date.max)) - 1
+        if idx >= 0 and spans[idx][0] <= day <= spans[idx][1]:
+            return spans[idx][1]
+        return None
+
+    def record_empty_span(self, low: date, high: date, *, op_key: str, priority_bit: int) -> None:
+        """记录已证实全天无该优先级可用班段的闭日期区间 ``[low, high]``，并与相邻/重叠空区间归并。"""
+        spans = self._empty_day_spans.setdefault((op_key, priority_bit), [])
+        prev_day = low - timedelta(days=1) if low > date.min else low
+        next_day = high + timedelta(days=1) if high < date.max else high
+        idx = bisect_left(spans, (low, low))
+        if idx > 0 and spans[idx - 1][1] >= prev_day:
+            idx -= 1
+        end_idx = idx
+        merged_low, merged_high = low, high
+        while end_idx < len(spans) and spans[end_idx][0] <= next_day:
+            if spans[end_idx][0] < merged_low:
+                merged_low = spans[end_idx][0]
+            if spans[end_idx][1] > merged_high:
+                merged_high = spans[end_idx][1]
+            end_idx += 1
+        spans[idx:end_idx] = [(merged_low, merged_high)]
 
     def default_period_entry(self) -> PeriodFacts:
         """默认工作时段定型事实，无数据库默认行时直接复用模块级不可变常量。"""
@@ -353,6 +566,35 @@ class CalendarEngine:
             self._policy_operator_keys.setdefault(op_id, {})[(op_id, date_str)] = None
         return p
 
+    def _scheduling_policy_for_date(self, date_str: str, operator_id: Optional[str] = None) -> Optional[DayPolicy]:
+        """排产班段投影用的单日策略：个人日历覆盖优先，无个人覆盖且落入停用/残缺轮班档时返回 ``None``。"""
+        op_id = self._normalize_text(operator_id) if operator_id is not None else None
+        if op_id is None:
+            return self._policy_for_date(date_str, operator_id=None)
+        cache_key = (op_id, date_str)
+        if cache_key in self._scheduling_policy_cache:
+            return self._scheduling_policy_cache[cache_key]
+        cached_strict = self._policy_cache.get(cache_key)
+        if cached_strict is not None:
+            self._scheduling_policy_cache[cache_key] = cached_strict
+            self._scheduling_policy_operator_keys.setdefault(op_id, {})[cache_key] = None
+            return cached_strict
+
+        cal = self._resolve_calendar_row(date_str, op_id)
+        if isinstance(cal, OperatorCalendar):
+            p: Optional[DayPolicy] = self._policy_from_calendar(cal)
+        else:
+            pub = self._public_policy_cache.get(date_str)
+            if pub is None:
+                pub = self._policy_from_calendar(cal)
+                self._public_policy_cache[date_str] = pub
+            p = self.operator_shift_calendar.apply_policy_for_scheduling(
+                pub, op_id, prepare_periods=self.period_facts_for_json
+            )
+        self._scheduling_policy_cache[cache_key] = p
+        self._scheduling_policy_operator_keys.setdefault(op_id, {})[cache_key] = None
+        return p
+
     def _policy_from_calendar(self, cal: Any) -> DayPolicy:
         """Normalize a public date once, or one explicit personal override."""
         periods_json = cal.periods_json
@@ -384,9 +626,10 @@ class CalendarEngine:
             return p_today
 
         # Today's empty/rest window may start at 00:00 while yesterday's night shift is still running.
+        # Yesterday's inactive/broken shift profile only means no overnight tail; never break today's personal override.
         prev_str = (today - timedelta(days=1)).isoformat()
-        p_prev = self._policy_for_date(prev_str, operator_id=operator_id)
-        if any(start <= dt < end for start, end in p_prev.work_windows()):
+        p_prev = self._scheduling_policy_for_date(prev_str, operator_id=operator_id)
+        if p_prev is not None and any(start <= dt < end for start, end in p_prev.work_windows()):
             return p_prev
 
         return p_today
@@ -396,15 +639,17 @@ class CalendarEngine:
 
     def certified_slot_window(self, dt: datetime, *, priority: str, operator_id: Optional[str]):
         """Constant native policy span."""
-        policy = self.policy_for_datetime(dt, operator_id=operator_id)
-        if policy.date_str != dt.date().isoformat() or not policy.is_priority_allowed(priority):
+        today = dt.date()
+        today_str = _native_date_isoformat(today)
+        policy = self._scheduling_policy_for_date(today_str, operator_id=operator_id)
+        if policy is None or not policy.is_priority_allowed(priority):
             return None
         window = next(((start, end) for start, end in policy.work_windows() if start <= dt < end), None)
         if window is None:
             return None
         start, end = window
-        if end.date() != dt.date():
-            end = datetime.combine(dt.date() + timedelta(days=1), datetime.min.time())
+        if end.date() != today:
+            end = datetime.combine(today + timedelta(days=1), datetime.min.time())
         return start, end
 
     def capacity_fraction_between(
@@ -418,8 +663,6 @@ class CalendarEngine:
         if start >= end:
             return Fraction(0, 1)
         day, last_day, num, den = start.date(), (end - _ONE_MICROSECOND).date(), 0, 1
-        if (last_day - day).days > 4000:
-            raise ValidationError("产能计算日期范围过长。", field="calendar")
         while day <= last_day:
             for low, high, policy in self._effective_segments(day, operator_id):
                 low, high = max(start, low), min(end, high)
@@ -442,13 +685,12 @@ class CalendarEngine:
             return cache[day]
         lo = datetime.combine(day, time.min)
         hi = lo + timedelta(days=1)
-        policies = [
-            self._policy_for_date((day - timedelta(days=1)).isoformat(), operator_id=op_id),
-            self._policy_for_date(day.isoformat(), operator_id=op_id),
-        ]
+        prev_policy = self._scheduling_policy_for_date((day - timedelta(days=1)).isoformat(), operator_id=op_id)
+        today_policy = self._scheduling_policy_for_date(day.isoformat(), operator_id=op_id)
         raw_windows = [
             (max(lo, start), min(hi, end), p.date_str, p)
-            for p in policies
+            for p in (prev_policy, today_policy)
+            if p is not None
             for start, end in p.work_windows()
         ]
         result = tuple(overlay_overnight_tail_windows(raw_windows))
@@ -457,13 +699,67 @@ class CalendarEngine:
 
     def adjust_to_working_time(self, dt: datetime, *, priority: str, operator_id: Optional[str]) -> datetime:
         """Advance to the earliest allowed segment, including today's later shift."""
+        op_id = self._normalize_text(operator_id) if operator_id is not None else None
+        op_key = op_id or ""
+        priority_bit = PRIORITY_URGENT_BIT if priority_class(priority) == "urgent" else PRIORITY_NORMAL_BIT
+        day = dt.date()
+        max_day = day + timedelta(days=MAX_CALENDAR_DATES - 1)
         cur = dt
-        for _ in range(3660):
-            for start, end in self._allowed_segments(cur.date(), priority=priority, operator_id=operator_id):
-                if cur < end:
-                    return max(cur, start)
-            cur = datetime.combine(cur.date() + timedelta(days=1), time.min)
+        empty_run_start: Optional[date] = None
+        scanned_new_empty = False
+        while day <= max_day:
+            skip_end = self.empty_span_end(day, op_key=op_key, priority_bit=priority_bit)
+            if skip_end is not None:
+                if empty_run_start is None:
+                    empty_run_start = day
+                day = skip_end + timedelta(days=1)
+                cur = datetime.combine(day, time.min)
+                continue
+            segs = self._allowed_segments(day, priority=priority, operator_id=op_id)
+            if not segs:
+                if empty_run_start is None:
+                    empty_run_start = day
+                scanned_new_empty = True
+            else:
+                if empty_run_start is not None:
+                    if scanned_new_empty:
+                        self.record_empty_span(
+                            empty_run_start, day - timedelta(days=1), op_key=op_key, priority_bit=priority_bit
+                        )
+                        scanned_new_empty = False
+                    empty_run_start = None
+                for start, end in segs:
+                    if cur < end:
+                        return max(cur, start)
+            day += timedelta(days=1)
+            cur = datetime.combine(day, time.min)
+        if empty_run_start is not None and scanned_new_empty:
+            self.record_empty_span(
+                empty_run_start, min(day - timedelta(days=1), max_day), op_key=op_key, priority_bit=priority_bit
+            )
         raise BusinessError(ErrorCode.CALENDAR_ERROR, "工作日历计算异常：循环次数过多，请检查日历配置。")
+
+    def advance_effective_hours(
+        self,
+        start: datetime,
+        hours: float,
+        *,
+        priority: str,
+        operator_id: Optional[str],
+        finish_by: Optional[datetime] = None,
+    ) -> Tuple[Optional[datetime], Optional[datetime], Optional[str]]:
+        """在统一 ``MAX_CALENDAR_DATES`` 视界与可选固定后道截止 ``finish_by`` 内推进有效工时。"""
+        priority_bit = PRIORITY_URGENT_BIT if priority_class(priority) == "urgent" else PRIORITY_NORMAL_BIT
+        max_day = start.date() + timedelta(days=MAX_CALENDAR_DATES - 1)
+        return advance_effective_hours_bounded(
+            start,
+            hours,
+            priority_bit=priority_bit,
+            calendar=self,
+            operator_id=operator_id,
+            max_day=max_day,
+            finish_by=finish_by,
+        )
 
     def add_effective_hours(
         self,
@@ -485,19 +781,12 @@ class CalendarEngine:
         rem_n, rem_d = hours.as_integer_ratio()
         rem_n *= _MICROSECONDS_PER_HOUR
 
-        for _ in range(36600):
+        for _ in range(MAX_CALENDAR_DATES * 10):
             end_w, policy = next((end, policy) for left, end, policy in self._effective_segments(
                 cur.date(), operator_id) if left <= cur < end and policy.is_priority_allowed(priority))
-            avail_us = (end_w - cur) // _ONE_MICROSECOND
-            en, ed = policy.efficiency.as_integer_ratio()
-            step_us = max(1, _round_half_even_div(rem_n * ed, en * rem_d))
-            if step_us <= avail_us:
-                return cur + timedelta(microseconds=step_us)
-
-            # 用完当前工作窗剩余工时：推进到该窗结束，再跳到下一可排产时刻
-            denominator = max(rem_d, ed)
-            rem_n = rem_n * (denominator // rem_d) - avail_us * en * (denominator // ed)
-            rem_d = denominator
+            done_dt, rem_n, rem_d = _step_effective_segment(cur, end_w, policy.efficiency, rem_n, rem_d)
+            if done_dt is not None:
+                return done_dt
             cur = self.adjust_to_working_time(end_w, priority=priority, operator_id=operator_id)
 
         raise BusinessError(ErrorCode.CALENDAR_ERROR, "工作日历计算异常：循环次数过多，请检查日历配置。")
@@ -505,6 +794,21 @@ class CalendarEngine:
     def _allowed_segments(self, day: date, *, priority: str, operator_id: Optional[str]) -> tuple:
         return tuple((start, end) for start, end, policy in self._effective_segments(day, operator_id)
                      if policy.is_priority_allowed(priority))
+
+    def effective_day_segments(
+        self, day: date, *, operator_id: Optional[str]
+    ) -> Tuple[Tuple[datetime, datetime, float, bool, bool], ...]:
+        """该自然日内经跨夜覆盖裁齐的不交工作班段 ``(start, end, efficiency, allow_normal, allow_urgent)``。"""
+        return tuple(
+            (
+                start,
+                end,
+                policy.efficiency,
+                policy.is_priority_allowed(_NORMAL_PRIORITY),
+                policy.is_priority_allowed("urgent"),
+            )
+            for start, end, policy in self._effective_segments(day, operator_id)
+        )
 
     def working_hours_between(
         self,

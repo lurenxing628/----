@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from datetime import datetime
+from typing import Any, Dict, Tuple
 
-from core.errors import AppError, ErrorCode
-from core.services.execution.ledger_reader import AdmittedExecutionProjections, ExecutionLedgerReadScope
+from core.services.execution.ledger_reader import AdmittedExecutionProjections
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact, ExecutionFactProvider
 from core.services.scheduler.execution.execution_snapshot import (
     ExecutionSnapshot,
@@ -11,26 +11,16 @@ from core.services.scheduler.execution.execution_snapshot import (
 )
 
 
-def execution_conflict(reason: str) -> AppError:
-    return AppError(
-        ErrorCode.SCHEDULE_CONFLICT,
-        "现场执行事实或正式计划身份不完整，本次没有写入新排程。请先核对现场反馈和正式计划。",
-        details={"reason": reason},
-    )
-
-
 def collect_resource_execution_facts(
     *, prev_version: int,
     execution_projections: AdmittedExecutionProjections,
-    capture, ledger: ExecutionLedgerReadScope,
+    capture, ledger: Any,
+    evaluated_at: datetime,
 ) -> Tuple[Dict[int, ExecutionFact], ExecutionSnapshot]:
-    try:
-        plan_rows = capture.latest_plan_rows(prev_version)
-        facts = ExecutionFactProvider(ledger=ledger).facts_by_op_id_for_plan_rows(
-            list(plan_rows.values()),
-            execution_projections=execution_projections,
-        )
-        snapshot = build_execution_snapshot(facts)
-    except (ValueError, TypeError, OverflowError) as exc:
-        raise execution_conflict("invalid_execution_fact") from exc
-    return facts, snapshot
+    facts = ExecutionFactProvider(ledger=ledger).facts_by_op_id_for_plan_rows(
+        capture.active_chassis_scope(prev_version).plan_rows,
+        operations=capture.index("BatchOperations", "id"),
+        execution_projections=execution_projections,
+        evaluated_at=evaluated_at,
+    )
+    return facts, build_execution_snapshot(facts)

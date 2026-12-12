@@ -1,16 +1,56 @@
-"""Preserve actual execution across plan versions."""
+"""Preserve actual execution across plan versions: single disposition entry for completed, continuation, and paused."""
+
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.algorithm_contracts.schedule_point_evidence import is_point_work
 from core.errors import AppError, ErrorCode
 from core.models.enums import SourceType
 from core.services.execution.projection import (
+    ParsedReportSegment,
+    ReportTimeline,
     actual_period,
-    occupied_segments,
-    report_segments,
+    execution_report_timeline,
 )
 
-_STATUSES = {"unreported": "not_started", "started": "processing", "partial": "processing",
-             "complete": "completed"}
+_STATUSES = {
+    "unreported": "not_started",
+    "started": "processing",
+    "partial": "processing",
+    "complete": "completed",
+}
+# 已完工工序的执行不能沿用成窗口内排程种子时的说明；排产受理（``ensure_ledger_execution_schedulable``）与排产检查共用。
+LEDGER_SEED_UNREPRESENTABLE_MESSAGE = (
+    "已完工工序的报工起止同刻（零工时工序除外）、零工时工序的报工分在不同时刻，或实际资源不可用，无法作为本次窗口内的排程种子。"
+    "请到现场记录核对报工起止时间，或将排产开始日期调到该批次完工之后。"
+)
+WIP_ETA_EXPIRED_CODE = "wip_eta_expired"
+WIP_ETA_EXPIRED_MESSAGE = "预计完工已过，请到现场填预计完工或登记暂停。"
+PAUSED_REMAINING_UNKNOWN_CODE = "paused_remaining_quantity_unknown"
+PAUSED_REMAINING_UNKNOWN_MESSAGE = "暂停的工序剩余数量未知，请先补齐报工数量。"
+EXTERNAL_EXECUTION_INCOMPLETE_CODE = "external_execution_incomplete"
+
+
+def protection_blocker_code(reasons: Tuple[str, ...]) -> str:
+    """排产检查中受保护但不能沿用的工序对应的阻断码。"""
+    if WIP_ETA_EXPIRED_CODE in reasons:
+        return WIP_ETA_EXPIRED_CODE
+    if PAUSED_REMAINING_UNKNOWN_CODE in reasons:
+        return PAUSED_REMAINING_UNKNOWN_CODE
+    return "execution_review_required"
+
+
+def protection_blocker_message(state: Optional[str], reasons: Tuple[str, ...]) -> str:
+    """排产检查与受理守卫共用的阻断文案，单一事实源。"""
+    if WIP_ETA_EXPIRED_CODE in reasons:
+        return WIP_ETA_EXPIRED_MESSAGE
+    if PAUSED_REMAINING_UNKNOWN_CODE in reasons:
+        return PAUSED_REMAINING_UNKNOWN_MESSAGE
+    if state == "complete":
+        return LEDGER_SEED_UNREPRESENTABLE_MESSAGE
+    if EXTERNAL_EXECUTION_INCOMPLETE_CODE in reasons:
+        return "外协工序已有报工但还未报齐完工，不能沿用成重排安排。请先到现场记录补齐完工报工。"
+    return "工序的报工记录不完整、存在冲突或实际资源不可用，请先到现场记录补齐或核对报工。"
 
 
 def _resource_id(ref, resources, kind, reasons):
@@ -24,108 +64,213 @@ def _resource_id(ref, resources, kind, reasons):
     return resource["business_code"]
 
 
-def _actual_intervals(reasons, segments, *, is_point):
+def _actual_intervals(
+    reasons: List[str],
+    segments: Tuple[ParsedReportSegment, ...],
+    *,
+    is_point: bool,
+    valid_open_ref: Optional[str],
+):
     intervals = []
-    for start, end, report in segments:
-        valid_point = is_point and end == start and report.effective_processing_hours == 0
-        if start is None or end is None or (end <= start and not valid_point):
+    for seg in segments:
+        if valid_open_ref is not None and seg.report.report_ref == valid_open_ref:
+            continue
+        valid_point = is_point and seg.is_point and seg.report.effective_processing_hours == 0
+        if seg.start is None or seg.end is None or (seg.end <= seg.start and not valid_point):
             reasons.append("execution_ledger_actual_interval_missing")
         else:
-            intervals.append((start, end))
+            intervals.append((seg.start, seg.end))
     return tuple(intervals)
 
 
-def _protected_status(projection, reasons, gap_codes):
-    status = _STATUSES[projection.execution_state]
+def _protection_gaps(projection, reasons, *, status: str, source: str, valid_open_ref: Optional[str]) -> None:
+    """台账数据缺口与外协未报齐记入 ``reasons``；唯一合法开放段（``valid_open_ref``）缺完工项不算缺口。"""
     if projection.data_quality == "invalid" or not projection.records_complete:
-        reasons.extend(gap_codes)
+        for item in projection.data_gaps:
+            # 每条 ``report_fields_missing`` 缺口都带它所属报工的 ``report_ref``（``totals.report_totals``）。
+            if item["code"] == "report_fields_missing" and item["report_ref"] == valid_open_ref:
+                continue
+            reasons.append(item["code"])
+    if status != "completed" and source == SourceType.EXTERNAL.value:
+        reasons.append(EXTERNAL_EXECUTION_INCOMPLETE_CODE)
+
+
+def _check_protected_intervals(
+    status: str,
+    reasons: List[str],
+    timeline: ReportTimeline,
+    *,
+    is_point: bool,
+    valid_open_ref: Optional[str],
+) -> None:
+    """已完工工序的实际时段能否作为排程种子：正时长段之间可以留空，互不重叠由报工写入保证（``overlapping_segments``）；
+    零工时工序的点报工须落在首段开始到末段结束之间，只有点报工时须全在同一瞬间。"""
+    intervals = _actual_intervals(reasons, timeline.segments, is_point=is_point, valid_open_ref=valid_open_ref)
     if status != "completed":
-        # Only a completed operation's actual execution is carried into a replan; never derive the
-        # unfinished part from a plan tail, a quantity ratio, or a zero duration.
-        reasons.append("execution_ledger_execution_incomplete")
-    return status
+        return
+    positive = timeline.positive_segments
+    if positive:
+        # 正时长段按开始排序且互不重叠，首段开始到末段结束就是全部实际时段的跨度。
+        start_bound, end_bound = positive[0].start, positive[-1].end
+        unrepresentable = any(start < start_bound or end > end_bound for start, end in intervals)
+    else:
+        unrepresentable = not intervals or len(set(intervals)) > 1
+    if unrepresentable:
+        reasons.append("execution_ledger_intervals_not_representable")
 
 
-def _check_protected_intervals(status, reasons, report_segments, positive, *, is_point) -> None:
-    intervals = _actual_intervals(reasons, report_segments, is_point=is_point)
-    if status == "completed":
-        span = tuple((start, end) for start, end, _ in positive) or intervals
-        if not span or any(left[1] != right[0] for left, right in zip(span, span[1:])) or any(
-            start < span[0][0] or end > span[-1][1] for start, end in intervals
-        ):
-            reasons.append("execution_ledger_intervals_not_representable")
-
-
-def _actual_resources(projection, resources, *, source, reasons, report_segments, positive, include_segments):
+def _actual_resources(
+    projection,
+    resources,
+    *,
+    source: str,
+    reasons: List[str],
+    timeline: ReportTimeline,
+):
     machine, operator, frozen_segments = None, None, ()
-    if source == SourceType.INTERNAL.value:
-        primary = positive[0][2] if positive else report_segments[0][2]
-        machine_codes = {
-            ref: _resource_id(ref, resources, "machine", reasons)
-            for ref in {report.actual_machine_ref for report in projection.reports}
-        }
-        operator_codes = {
-            ref: _resource_id(ref, resources, "operator", reasons)
-            for ref in {report.actual_operator_ref for report in projection.reports}
-        }
-        machine = machine_codes[primary.actual_machine_ref]
-        operator = operator_codes[primary.actual_operator_ref]
-        if include_segments and positive:
-            resolved = tuple(
-                (
-                    start,
-                    end,
-                    machine_codes[report.actual_machine_ref],
-                    operator_codes[report.actual_operator_ref],
-                    report.report_ref,
-                )
-                for start, end, report in positive
-            )
-            if all(
-                machine_id is not None and operator_id is not None
-                for _, _, machine_id, operator_id, _ in resolved
-            ):
-                frozen_segments = resolved
+    if source != SourceType.INTERNAL.value:
+        return machine, operator, frozen_segments
+    machine_codes = {
+        ref: _resource_id(ref, resources, "machine", reasons)
+        for ref in {report.actual_machine_ref for report in projection.reports}
+    }
+    operator_codes = {
+        ref: _resource_id(ref, resources, "operator", reasons)
+        for ref in {report.actual_operator_ref for report in projection.reports}
+    }
+    machine_ref, operator_ref = timeline.actual_resources
+    machine = machine_codes[machine_ref]
+    operator = operator_codes[operator_ref]
+    raw_segments = [
+        (
+            seg.start,
+            seg.end,
+            machine_codes[seg.actual_machine_ref],
+            operator_codes[seg.actual_operator_ref],
+            seg.report_ref,
+        )
+        for seg in timeline.history_segments
+    ]
+    if raw_segments and all(
+        machine_id is not None and operator_id is not None
+        for _, _, machine_id, operator_id, _ in raw_segments
+    ):
+        frozen_segments = tuple(raw_segments)
     return machine, operator, frozen_segments
 
 
-def ledger_fact_changes(projection, resources, *, source, setup_hours, unit_hours):
+def ledger_fact_changes(
+    projection,
+    resources,
+    *,
+    source: str,
+    setup_hours,
+    unit_hours,
+    planned_end: Optional[datetime],
+    evaluated_at: datetime,
+) -> Optional[Dict[str, Any]]:
+    """唯一执行处置入口：把一道已报工工序归约为 completed / continuation / paused 或受阻原因。
+
+    ``evaluated_at`` 是调用方传入的受理或预检墙钟（本地无时区 ``datetime``），绝不取排产起日。
+    """
     if not projection.reports:
         return None
-    gap_codes = [gap["code"] for gap in projection.data_gaps]
     is_point = is_point_work(source, setup_hours, unit_hours, projection.target_quantity)
-    reasons = []
-    status = _protected_status(projection, reasons, gap_codes)
-    segments = report_segments(projection)
-    positive = occupied_segments(projection)
+    reasons: List[str] = []
+    timeline = execution_report_timeline(projection)
+    positive = timeline.positive_segments
     first_start, confirmed_finish = actual_period(projection)
-    _check_protected_intervals(status, reasons, segments, positive, is_point=is_point)
-    include_segments = status == "completed"
-    machine, operator, frozen_segments = _actual_resources(
-        projection,
-        resources,
-        source=source,
-        reasons=reasons,
-        report_segments=segments,
-        positive=positive,
-        include_segments=include_segments,
+    status = _STATUSES[projection.execution_state]
+    valid_open = (
+        timeline.open_segment
+        if status == "processing" and source == SourceType.INTERNAL.value
+        else None
     )
-    anchor_segments = (positive or segments) if include_segments else ()
-    entry_report_ref = anchor_segments[0][2].report_ref if anchor_segments else None
-    exit_report_ref = anchor_segments[-1][2].report_ref if anchor_segments else None
-    return {"actual_status": status, "actual_start_time": first_start,
-            "actual_end_time": confirmed_finish, "actual_machine_id": machine,
-            "actual_operator_id": operator, "ledger_operation_ref": projection.operation_ref,
-            "ledger_execution_state": projection.execution_state, "remaining_quantity": projection.remaining_quantity,
-            "execution_protection_reasons": tuple(dict.fromkeys(reasons)),
-            "entry_report_ref": entry_report_ref,
-            "exit_report_ref": exit_report_ref,
-            "execution_frozen_segments": frozen_segments}
+    valid_open_ref = None if valid_open is None else valid_open.report.report_ref
+    _protection_gaps(projection, reasons, status=status, source=source, valid_open_ref=valid_open_ref)
+    _check_protected_intervals(status, reasons, timeline, is_point=is_point, valid_open_ref=valid_open_ref)
+    machine, operator, frozen_segments = _actual_resources(
+        projection, resources, source=source, reasons=reasons, timeline=timeline,
+    )
+
+    disposition_kind: Optional[str] = None
+    continuation_tail_start: Optional[datetime] = None
+    continuation_eta: Optional[datetime] = None
+    pause_release_at: Optional[datetime] = None
+    slot_quantity: Optional[int] = None
+    entry_report_ref: Optional[str] = None
+    exit_report_ref: Optional[str] = None
+
+    if status == "completed":
+        anchor_segments = positive or timeline.segments
+        entry_report_ref = anchor_segments[0].report.report_ref
+        exit_report_ref = anchor_segments[-1].report.report_ref
+        if not reasons:
+            disposition_kind = "completed"
+    elif source == SourceType.INTERNAL.value and timeline.paused_at is not None:
+        paused_at = timeline.paused_at
+        last_history_end = max((seg[1] for seg in frozen_segments), default=None)
+        pause_release_at = paused_at if last_history_end is None else max(paused_at, last_history_end)
+        if projection.remaining_quantity is None:
+            reasons.append(PAUSED_REMAINING_UNKNOWN_CODE)
+        if not reasons:
+            disposition_kind = "paused"
+            slot_quantity = projection.remaining_quantity
+    elif source == SourceType.INTERNAL.value:
+        if not reasons:
+            tail_start: Optional[datetime] = (
+                valid_open.start if valid_open is not None else (positive[-1].end if positive else None)
+            )
+            eta: Optional[datetime] = (
+                datetime.fromisoformat(projection.finish_estimate)
+                if projection.finish_estimate is not None
+                else planned_end
+            )
+            if eta is None or eta <= evaluated_at or (tail_start is not None and eta <= tail_start):
+                reasons.append(WIP_ETA_EXPIRED_CODE)
+            elif tail_start is None:
+                reasons.append("execution_ledger_actual_interval_missing")
+            if not reasons:
+                disposition_kind = "continuation"
+                continuation_tail_start = tail_start
+                continuation_eta = eta
+
+    return {
+        "actual_status": status,
+        "actual_start_time": first_start,
+        "actual_end_time": confirmed_finish,
+        "actual_machine_id": machine,
+        "actual_operator_id": operator,
+        "ledger_operation_ref": projection.operation_ref,
+        "ledger_execution_state": projection.execution_state,
+        "remaining_quantity": projection.remaining_quantity,
+        "execution_protection_reasons": tuple(dict.fromkeys(reasons)),
+        "entry_report_ref": entry_report_ref,
+        "exit_report_ref": exit_report_ref,
+        "execution_frozen_segments": frozen_segments,
+        "disposition_kind": disposition_kind,
+        "continuation_tail_start": continuation_tail_start,
+        "continuation_eta": continuation_eta,
+        "pause_release_at": pause_release_at,
+        "slot_quantity": slot_quantity,
+        "first_actual_start": timeline.first_actual_start,
+        "open_pause_ref": timeline.open_pause_ref,
+    }
 
 
-def cached_ledger_fact_changes(ledger_scope, projection, resources, *, source, setup_hours, unit_hours):
-    """同一只读台账快照内按 (operation_ref, source, setup_hours, unit_hours) 归约一次执行事实变更。"""
-    key = (projection.operation_ref, source, setup_hours, unit_hours)
+def cached_ledger_fact_changes(
+    ledger_scope,
+    projection,
+    resources,
+    *,
+    source: str,
+    setup_hours,
+    unit_hours,
+    planned_end: Optional[datetime],
+    evaluated_at: datetime,
+):
+    """同一只读台账快照内按 (operation_ref, source, setup_hours, unit_hours, planned_end, evaluated_at) 归约一次。"""
+    key = (projection.operation_ref, source, setup_hours, unit_hours, planned_end, evaluated_at)
     cache = ledger_scope.fact_changes
     if key in cache:
         return cache[key]
@@ -135,32 +280,55 @@ def cached_ledger_fact_changes(ledger_scope, projection, resources, *, source, s
         source=source,
         setup_hours=setup_hours,
         unit_hours=unit_hours,
+        planned_end=planned_end,
+        evaluated_at=evaluated_at,
     )
     cache[key] = result
     return result
 
 
-def _raise_reconciliation(op_id, state, remaining_quantity, reasons):
+def _raise_reconciliation(blocked_items: List[Dict[str, Any]]):
+    first = blocked_items[0]
+    reasons = first["data_gaps"]
+    base = first["message"]
     message = (
-        "已完工工序的报工起止时间相同、时段不连续或实际资源不可用，无法作为本次窗口内的排程种子，暂不能重排。"
-        "请到现场记录核对报工起止时间，或将排产开始日期调到该批次完工之后；本次没有写入排程。"
-        if state == "complete"
-        else "工序已有真实报工，但工序尚未完工或执行资料不完整，暂不能重排。请先补齐或核对报工；本次没有写入排程。"
+        base
+        if WIP_ETA_EXPIRED_CODE in reasons or PAUSED_REMAINING_UNKNOWN_CODE in reasons
+        else base + "暂不能重排，本次没有写入排程。"
     )
-    raise AppError(ErrorCode.SCHEDULE_CONFLICT, message,
-                   details={"reason": "execution_ledger_requires_reconciliation", "op_id": op_id,
-                            "execution_state": state, "data_gaps": list(reasons),
-                            "remaining_quantity": remaining_quantity})
+    raise AppError(
+        ErrorCode.SCHEDULE_CONFLICT,
+        message,
+        details={
+            "reason": "execution_ledger_requires_reconciliation",
+            "op_id": first["op_id"],
+            "execution_state": first["execution_state"],
+            "data_gaps": reasons,
+            "remaining_quantity": first["remaining_quantity"],
+            "blocked_items": blocked_items,
+        },
+    )
+
+
+def ledger_execution_blocked(fact) -> bool:
+    """这道工序已有台账报工，但它的执行不能沿用成重排处置（``ledger_fact_changes`` 交出的
+    ``execution_protection_reasons``）。没有报工的工序不在其中。"""
+    return fact.ledger_operation_ref is not None and bool(fact.execution_protection_reasons)
 
 
 def ensure_ledger_execution_schedulable(facts):
-    for op_id, fact in sorted(facts.items()):
-        if fact.ledger_operation_ref is None:
-            continue
-        if fact.execution_protection_reasons:
-            _raise_reconciliation(
-                op_id,
-                fact.ledger_execution_state,
-                fact.remaining_quantity,
-                fact.execution_protection_reasons,
-            )
+    """按工序主键顺序收集全部 ``ledger_execution_blocked`` 工序；任一受阻即拒绝重排并交付全部明细。"""
+    blocked_items = [
+        {
+            "op_id": op_id,
+            "code": protection_blocker_code(fact.execution_protection_reasons),
+            "message": protection_blocker_message(fact.ledger_execution_state, fact.execution_protection_reasons),
+            "execution_state": fact.ledger_execution_state,
+            "data_gaps": list(fact.execution_protection_reasons),
+            "remaining_quantity": fact.remaining_quantity,
+        }
+        for op_id, fact in sorted(facts.items())
+        if ledger_execution_blocked(fact)
+    ]
+    if blocked_items:
+        _raise_reconciliation(blocked_items)

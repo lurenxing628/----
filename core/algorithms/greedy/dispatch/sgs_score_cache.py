@@ -15,7 +15,7 @@ itself. External candidates are cheap and never cached.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 from core.algorithm_contracts.value_domains import INTERNAL
 from core.algorithm_runtime.calendar_timing_memo import MemoizedTimingCalendar, TimingCalendar
@@ -181,6 +181,7 @@ class SgsScoreCache:
         pair = (machine_id, operator_id)
         entry = pairs.get(pair)
         if entry is not None:
+            # 精确 witness 未变时确定性直接复用（含 scan_span=None 的日历视界耗尽失败，不再重扫）。
             if entry.witness == witness:
                 return entry.estimate
             estimate = self._revalidated(entry, witness, op, machine_id, operator_id, machine_timeline, operator_timeline)
@@ -204,7 +205,10 @@ class SgsScoreCache:
         old = entry.witness
         if old[0] != witness[0]:
             return None
-        scan = cast(Tuple[Any, Any], entry.estimate.scan_span)
+        scan = entry.estimate.scan_span
+        # 跨 witness 仅当上次扫描留下有限 scan_span 才可证新占用在区间外；scan_span=None（如视界耗尽）返回 None 触发重算。
+        if scan is None:
+            return None
         for timeline, resource_id, before, after in (
             (machine_timeline, machine_id, old[1], witness[1]), (operator_timeline, operator_id, old[2], witness[2]),
         ):
@@ -301,8 +305,8 @@ class SgsScoreCache:
         if not self._reuse_keys:
             return None
         state = self.state
-        # Piece scope scores against predecessor completion evidence that never changes once the
-        # operation is ready; every other scope reads the live batch progress.
+        # Graph scopes tracking per-operation completion score against predecessor evidence that
+        # never changes once the operation is ready; every other scope reads live batch progress.
         prev_end = (None if graph_state is not None and "end_time_by_op_id" in graph_state
                     else state.batch_progress.get(batch_id, state.base_time))
         types = state.last_op_type_by_machine

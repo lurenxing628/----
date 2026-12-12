@@ -9,11 +9,16 @@ from core.algorithm_contracts.dispatch_rules import (
     DispatchRuleSpec,
     build_dispatch_key,
 )
+from core.algorithm_contracts.material_release import end_exceeds_bounds
 from core.algorithm_contracts.resource_pool import ResourcePool
-from core.algorithm_runtime.auto_assign_contract import AUTO_ASSIGN_REASON_WINDOW_BLOCKED
+from core.algorithm_runtime.auto_assign_contract import (
+    AUTO_ASSIGN_REASON_FIXED_SUCCESSOR_BLOCKED,
+    AUTO_ASSIGN_REASON_WINDOW_BLOCKED,
+)
 from core.algorithm_runtime.internal_slot import InternalSlotEstimate, estimate_internal_slot
 from core.algorithm_runtime.run_state import ScheduleRunState
 from core.errors import ValidationError
+from core.models.scheduler_public_errors import CALENDAR_NO_WORKING_TIME
 
 from .resource_validation import (
     RESOURCE_REASON_AUTO_ASSIGN_UNAVAILABLE,
@@ -130,7 +135,11 @@ def score_external_candidate(
             batch_id=batch_id,
             seq=meta["seq"],
             op_id=meta["op_id"],
-            score_penalty=(1.0 if end_dt_exclusive is not None and est_end >= end_dt_exclusive else 0.0),
+            score_penalty=(
+                1.0
+                if end_exceeds_bounds(est_start, est_end, end_dt_exclusive=end_dt_exclusive, finish_by=op.fixed_finish_by)
+                else 0.0
+            ),
             slack_hours=slack_hours,
             time_left_hours=time_left_hours,
         )
@@ -164,12 +173,15 @@ def score_internal_candidate(
         resource_pool=resource_pool,
     )
     if not resources.machine_id or not resources.operator_id:
-        if resources.auto_assign_reason == AUTO_ASSIGN_REASON_WINDOW_BLOCKED:
-            # 窗口截止导致的自动派工不可放置：与固定资源 blocked_by_window 走同一条降级路径。
+        if resources.auto_assign_reason in (
+            AUTO_ASSIGN_REASON_WINDOW_BLOCKED,
+            AUTO_ASSIGN_REASON_FIXED_SUCCESSOR_BLOCKED,
+            CALENDAR_NO_WORKING_TIME,
+        ):
+            # 窗口截止或固定后道截止导致的自动派工不可放置：与固定资源 blocked_by_window 走同一条降级路径。
             # 不抛 ValidationError（否则评分阶段中止整个排产 run），改为返回 score_penalty=1.0
             # 的垫底排序 key——可行候选（penalty=0）永远优先；该候选真被选中时会在放置层
-            # （internal_operation._resolve_internal_resources）按 WINDOW_BLOCKED 记单批失败
-            # 并留下截止日期文案，其余批次继续。
+            # （internal_operation._resolve_internal_resources）按对应原因记单批失败，其余批次继续。
             slack_hours, time_left_hours = due_span_inputs(
                 ctx.timing_calendar, due_date=meta["due_date"], est_start=meta["prev_end"], est_end=meta["prev_end"],
                 priority=meta["priority"], operator_id="", horizon=end_dt_exclusive,
@@ -189,8 +201,9 @@ def score_internal_candidate(
                     slack_hours=slack_hours,
                     time_left_hours=time_left_hours,
                 ),
+                estimate=resources.estimate,
                 pair_tie_occurred=resources.pair_tie_occurred,
-                auto_assign_reason=AUTO_ASSIGN_REASON_WINDOW_BLOCKED,
+                auto_assign_reason=resources.auto_assign_reason,
             )
         message, details = internal_resource_validation_message(
             batch=batch,
@@ -281,7 +294,7 @@ def _scoring_resources(
     )
     if not attempt.machine_id or not attempt.operator_id:
         return _ScoringResources(
-            "", "", RESOURCE_REASON_AUTO_ASSIGN_UNAVAILABLE, attempt.reason, None, attempt.pair_tie_occurred,
+            "", "", RESOURCE_REASON_AUTO_ASSIGN_UNAVAILABLE, attempt.reason, attempt.estimate, attempt.pair_tie_occurred,
         )
     return _ScoringResources(
         attempt.machine_id, attempt.operator_id, RESOURCE_REASON_FIXED, "", attempt.estimate, attempt.pair_tie_occurred,

@@ -59,7 +59,7 @@ def prepare_schedule_graph_for_dispatch(
     started = time.monotonic()
     nodes = build_operation_nodes_from_rows(
         schedule_input.algo_ops,
-        batches=schedule_input.batches,
+        required_hours_by_op_id=schedule_input.required_hours_by_op_id,
         resource_pool=resource_pool,
         frozen_op_ids=schedule_input.seeds.frozen_op_ids,
     )

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from core.models.workbench_execution_input import required_report_fields
 
-from .quality import gap
+from .quality import gap, quantity_exceeds
 
 
 @dataclass
@@ -42,11 +42,6 @@ def report_totals(reports, source):
         if report.actual_start:
             totals.starts.append(report.actual_start)
     return totals
-
-
-def quantity_exceeds(known, target):
-    """累计已知完工数量超过目标数量；目标数量未知时不算超报。"""
-    return target is not None and known > target
 
 
 def quantity_consistency(totals, target):

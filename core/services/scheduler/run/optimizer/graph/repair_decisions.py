@@ -43,7 +43,7 @@ class PreparedRepairScope:
     sorted_resource_pairs_for: Callable[[Any], Tuple[Tuple[str, str], ...]]
     # The run's seed occupancies and outside occupancies: a decoded parent's resource timelines hold them.
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]]
-    outside_occupancies: Tuple[ResourceOccupancy, ...]
+    historical_occupancies: Tuple[ResourceOccupancy, ...]
 
 
 @dataclass(frozen=True)
@@ -89,7 +89,7 @@ def prepare_repair_scope(
         changeable_operations=changeable_operations,
         sorted_resource_pairs_for=preparation.sorted_qualified_resource_pairs,
         seed_occupancies_by_op_id=preparation.seed_occupancies_by_op_id,
-        outside_occupancies=preparation.outside_occupancies,
+        historical_occupancies=preparation.historical_occupancies,
     )
 
 
@@ -107,7 +107,7 @@ def prepare_repair_parent(
     inherited = _inherited_resource_rows(current, changeable_op_ids=scope.changeable_op_ids)
     timelines_by_resource = resource_timeline_groups(
         candidate["results"], seed_occupancies_by_op_id=scope.seed_occupancies_by_op_id,
-        outside_occupancies=scope.outside_occupancies,
+        historical_occupancies=scope.historical_occupancies,
     )
     batch_ends = {}
     for row in candidate["results"]:
@@ -151,13 +151,13 @@ def decoded_topological_order(
 
 def resource_timeline_groups(
     results: List[ScheduleResult], *, seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
-    outside_occupancies: Tuple[ResourceOccupancy, ...],
+    historical_occupancies: Tuple[ResourceOccupancy, ...],
 ) -> Dict[Tuple[str, str], List[ScheduleResult]]:
     """Each machine's and operator's timeline of the results' resource time (``resource_occupancy_rows``): rows
     that each last a positive time, so a point event is on no timeline and adjacent rows are real neighbours."""
     timelines: Dict[Tuple[str, str], List[ScheduleResult]] = defaultdict(list)
     for row in resource_occupancy_rows(
-            results, seed_occupancies_by_op_id=seed_occupancies_by_op_id, outside_occupancies=outside_occupancies):
+            results, seed_occupancies_by_op_id=seed_occupancies_by_op_id, historical_occupancies=historical_occupancies):
         for field, resource in (("machine_id", row.machine_id), ("operator_id", row.operator_id)):
             if resource is not None:
                 timelines[(field, resource)].append(row)

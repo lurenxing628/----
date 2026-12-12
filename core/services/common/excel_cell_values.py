@@ -1,14 +1,15 @@
 """openpyxl 单元格到业务值的翻译，七个文件读取器共用。
 
-原来每个家族各写一份"这个格子能不能用、值是多少"：公式与错误值的判定重复了七次，
+原来每个家族各写一份"这个格子能不能用、值是多少"：错误值的判定重复了七次，
 而 Excel 的**数字格式**一次也没处理。后果是效率列被悄悄缩小 100 倍——用户把格子设成
 百分比格式填 90%，Excel 存的是 0.9，读取层当成"效率 0.9%"写进库；0.9 又正好落在
 0–200 的值域里，所以连报错都不会有。
 
-取值口径：**用户在 Excel 里看到几，系统就读到几**。这与 read_date 接受原生日期格子
-是同一条原则——尊重 Excel 的格式语义，而不是猜格子背后的存储值。误设百分比格式的情况
-还原后基本都会撞上各列自己的值域上限（填 100 显示 10000%，还原成 10000 超过 200 被拒），
-仍然 fail loud。
+取值口径：**按格子实际生效的显示格式认它是什么，按格子里的实际值取数**。百分比格式的格子
+乘 100（存 0.9 读成 90），显示位数不参与取值：实际 99.5%、只显示成 100% 的格子读成 99.5。
+这与 read_date 接受原生日期格子是同一条原则——尊重 Excel 的格式语义，而不是把存储值直接
+当业务值。误设百分比格式的情况还原后基本都会撞上各列自己的值域上限（填 100 显示 10000%，
+还原成 10000 超过 200 被拒），仍然 fail loud。
 
 日期时间同一口径：百分比、日期时间和普通数字都按 serial_datetime_kind 认出的实际生效段区分，
 不用 openpyxl 只看第一段格式的预转。
@@ -28,9 +29,6 @@ from io import BytesIO
 from typing import Any, Tuple, Type
 from xml.etree import ElementTree
 from zipfile import BadZipFile
-
-#: openpyxl 的 data_type：f = 公式，e = 错误值。两者都不是用户想导入的实际值。
-_FORMULA_AND_ERROR_TYPES = ("f", "e")
 
 #: 数字格式里被引号包起来的部分是字面量文本，`\x` 是转义字符，`_.` / `*.` 是留白/填充修饰，都不表示百分比。
 #: 例如 `0.00"%"` 显示一个百分号但并不把数值放大 100 倍。
@@ -96,22 +94,23 @@ def xlsx_read_errors() -> Tuple[Type[Exception], ...]:
 
 
 def open_readonly_xlsx_workbook(content: bytes) -> Any:
-    """只读打开 XLSX，数字格一律交出原数，由 serial_datetime_kind 按实际生效的那段格式认。
+    """只读打开 XLSX，公式格读 Excel 保存的计算结果，数字格一律交出原数，由 serial_datetime_kind 按实际生效的那段格式认。
 
+    没保存计算结果的公式格读出来是空的，和空格子分不出来，要由读取层按工作表 XML 另行认出。
     openpyxl 只看第一段格式就把数字预转成日期：``[<=1000]yyyy-mm-dd;0`` 里显示成数字的 3000000 超出日期范围，
     会被伪报成 #VALUE! 错误格。清空它的日期样式表，就不做这一步预转。打不开的文件由调用方按各自的边界拒绝。
     """
     # openpyxl 只在真正读 XLSX 时才导入，不进软件启动的导入链。
     from openpyxl import load_workbook
 
-    wb: Any = load_workbook(BytesIO(content), read_only=True, data_only=False, keep_links=False)
+    wb: Any = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
     wb._date_formats = set()
     return wb
 
 
-def is_formula_or_error(cell: Any) -> bool:
-    """这个格子装的是公式或 Excel 错误值，取不到实际值。"""
-    return cell.data_type in _FORMULA_AND_ERROR_TYPES
+def is_error_value(cell: Any) -> bool:
+    """这个格子显示的是 Excel 错误值（如 #DIV/0!，含公式算出并保存下来的错误），取不到实际值。"""
+    return cell.data_type == "e"
 
 
 def _matches_condition(op: str, threshold: float, value: float) -> bool:
@@ -259,6 +258,24 @@ class ExcelCellDecodeError(ValueError):
         super().__init__(reason)
 
 
+#: Excel 只保 15 位有效数字：更长的数字格在 Excel 里已经失真，不当编号收。
+_CODE_FLOAT_LIMIT = 10 ** 15
+
+
+def code_cell_text(value: Any) -> str:
+    """编号格的文字：文字原样（不去首尾空格，存量编号按原值精确匹配）；整数格写成整数文字，Excel 存成 ``1001.0``
+    的整数在绝对值小于 10^15 时也一样；小数、更长的浮点、是否、日期时间抛 ``ExcelCellDecodeError(reason="not_code")``。
+
+    各表在表头认出之后、按编号查库之前对自己的编号列调用，之后服务层只见到文字。"""
+    if type(value) is str:
+        return value
+    if type(value) is int:
+        return str(value)
+    if type(value) is float and value.is_integer() and abs(value) < _CODE_FLOAT_LIMIT:
+        return str(int(value))
+    raise ExcelCellDecodeError(value, reason="not_code")
+
+
 _DAY_MICROSECONDS = 86400 * 1_000_000
 
 
@@ -331,7 +348,7 @@ def _decode_native_temporal(value: Any, number_format: Any, epoch: datetime) -> 
 
 
 def cell_value(value: Any, number_format: Any, *, epoch: datetime) -> Any:
-    """按 Excel 实际生效的那段格式把已读出的原始单元格值还原成用户看到的东西。
+    """按 Excel 实际生效的那段格式把已读出的原始单元格值还原成业务值（类型看显示格式，数值取格子里的实际值）。
 
     ``value`` 与 ``number_format`` 均已在 openpyxl 读取边界提取完毕，数字格交来的都是原数：
     显示成百分比的乘 100；显示成纯时刻（``clock``/``partial_clock``）的要求序列 ``>= 0``，含整日部分时优先返回

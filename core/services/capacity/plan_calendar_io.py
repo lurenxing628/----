@@ -63,22 +63,22 @@ class CalendarFacts:
         self.rows["shift_profiles"] = list(shift_profiles.values())
         self.keyed("patterns", self.repo.shift_patterns, shift_profiles)
 
-    def assignments(self, machine_ids, operator_ids, operation_ids):
-        """Work types, personnel and authorizations that task feasibility checks against."""
+    def assignments(self, machine_ids, operator_ids, op_type_refs):
+        """Work types, personnel and authorizations that task feasibility checks against; ``op_type_refs`` are the
+        work-type refs the plan rows recorded."""
         self.keyed("machine_capabilities", self.repo.machine_capabilities, machine_ids)
         self.keyed("operators", self.repo.operators, operator_ids)
-        self.keyed("operations", self.repo.operations, operation_ids)
+        self.keyed("operation_types", self.repo.operation_types, op_type_refs)
         # 设备能做的工种只在 MachineOpTypes；外协工序可以不带工种。
-        types = {row["op_type_id"] for name in ("operations", "machine_capabilities") for row in self.rows[name]
-                 if row["op_type_id"] is not None}
+        types = {row["op_type_id"] for name in ("operation_types", "machine_capabilities") for row in self.rows[name]}
         self.keyed("work_types", self.repo.work_types, types)
         self.keyed("authorizations", self.repo.authorizations, operator_ids)
         self.keyed("skill_profiles", self.repo.skill_profiles, operator_ids)
         self.keyed("skills", self.repo.skills, operator_ids)
 
-    def resources(self, machine_ids, operator_ids, operation_ids, start, end):
+    def resources(self, machine_ids, operator_ids, op_type_refs, start, end):
         self.keyed("machines", self.repo.machines, machine_ids)
-        self.assignments(machine_ids, operator_ids, operation_ids)
+        self.assignments(machine_ids, operator_ids, op_type_refs)
         self.keyed("downtimes", self.repo.downtimes, machine_ids, (end, start))
 
     def resource_states(self, machine_ids, operator_ids, start, end):

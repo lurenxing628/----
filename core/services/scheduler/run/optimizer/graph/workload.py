@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import heapq
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
 from core.algorithm_contracts.value_domains import EXTERNAL, MERGED
 from core.algorithm_runtime.piece_input import external_group_key
-from core.errors import ValidationError
+from core.errors import BusinessError, ErrorCode, ValidationError
 
 if TYPE_CHECKING:
     from core.services.scheduler.run.optimizer.shared_budget import SharedSearchBudget
@@ -18,6 +18,7 @@ def operation_workload_signals(
     start_dt: datetime, graph_ready_context: Any,
     seed_results: List[Any], calendar_service: Any, work_buckets: Any,
     release_by_op_id: Dict[int, datetime],
+    resource_candidates_for: Callable[[Any], Any],
     budget: SharedSearchBudget,
 ) -> Optional[Tuple[Dict[int, float], Dict[int, datetime]]]:
     """Count each reachable work bucket once; release follows longest predecessor path.
@@ -39,6 +40,7 @@ def operation_workload_signals(
     ordered = _topological_order(links)
     if not _advance_releases(
         operations, batches, members, work, links, release, ordered, calendar_service,
+        resource_candidates_for=resource_candidates_for,
         budget=budget,
     ):
         return None
@@ -109,7 +111,7 @@ def _bucket_releases(
 
 def _advance_releases(
     operations, batches, members, work, links, release, ordered, calendar_service,
-    *, budget: SharedSearchBudget,
+    *, resource_candidates_for: Callable[[Any], Any], budget: SharedSearchBudget,
 ) -> bool:
     for bucket in ordered:
         if not links[bucket]:
@@ -117,7 +119,10 @@ def _advance_releases(
         if budget.clock() >= budget.deadline:
             return False
         op = operations[members[bucket][0]]
-        finish = _gross_finish(op, batches[str(op.batch_id)], release[bucket], work[bucket], calendar_service)
+        finish = _gross_finish(
+            op, batches[str(op.batch_id)], release[bucket], work[bucket], calendar_service,
+            resource_candidates_for=resource_candidates_for,
+        )
         for child in links[bucket]:
             release[child] = max(release[child], finish)
     return True
@@ -172,10 +177,30 @@ def _topological_order(links):
     return ordered
 
 
-def _gross_finish(op: Any, batch: Any, start: datetime, hours: float, calendar: Any) -> datetime:
+def _gross_finish(
+    op: Any,
+    batch: Any,
+    start: datetime,
+    hours: float,
+    calendar: Any,
+    *,
+    resource_candidates_for: Callable[[Any], Any],
+) -> datetime:
     if op.source == EXTERNAL:
         return start + timedelta(hours=hours)
-    return calendar.add_effective_hours(start, hours, priority=batch.priority, operator_id=op.operator_id)
+    operator_candidates: Tuple[Optional[str], ...]
+    if op.operator_id is not None:
+        operator_candidates = (op.operator_id,)
+    else:
+        eligible = resource_candidates_for(op).eligible_resources
+        operator_candidates = eligible[1] if eligible is not None and eligible[1] else (None,)
+    for operator_id in operator_candidates:
+        try:
+            return calendar.add_effective_hours(start, hours, priority=batch.priority, operator_id=operator_id)
+        except BusinessError as exc:
+            if exc.code != ErrorCode.CALENDAR_ERROR:
+                raise
+    return start
 
 
 def _invalid(message: str) -> NoReturn:

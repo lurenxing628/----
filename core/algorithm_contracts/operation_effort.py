@@ -29,6 +29,7 @@ class OperationEffort:
     external_merge_mode: Optional[str] = None
     effort_basis: str = RUNTIME_REQUIREMENT_BASIS
     data_gaps: Tuple[Dict[str, str], ...] = ()
+    slot_quantity: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)

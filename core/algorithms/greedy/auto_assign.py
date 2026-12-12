@@ -4,10 +4,15 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
+from core.algorithm_contracts.material_release import (
+    FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
+    SCHEDULE_WINDOW_EXCEEDED,
+)
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.algorithm_runtime.algo_stats import increment_counter
 from core.algorithm_runtime.auto_assign_contract import (
+    AUTO_ASSIGN_REASON_FIXED_SUCCESSOR_BLOCKED,
     AUTO_ASSIGN_REASON_MISSING_MACHINE_POOL,
     AUTO_ASSIGN_REASON_NO_MACHINE_CANDIDATE,
     AUTO_ASSIGN_REASON_NO_OPERATOR_CANDIDATE,
@@ -20,6 +25,7 @@ from core.algorithm_runtime.internal_slot import InternalSlotEstimate, estimate_
 from core.algorithm_runtime.resource_quality import MachineTypeState, prefer_resource_pair
 from core.algorithm_runtime.slot_overlap_reuse import SlotOverlapReuse
 from core.models.batch import Batch
+from core.models.scheduler_public_errors import CALENDAR_NO_WORKING_TIME
 
 if TYPE_CHECKING:
     from .dispatch.sgs_score_cache import SgsScoreCache
@@ -37,6 +43,7 @@ class ResourceCandidates:
     pool: ResourcePool
     reason: str
     counters: Tuple[str, ...]
+    op_id: Optional[int] = None
     _operators_by_machine: Dict[str, Tuple[str, ...]] = field(default_factory=dict, init=False)
     _pairs: Optional[Tuple[Tuple[str, str], ...]] = field(default=None, init=False)
     _sorted_pairs: Optional[Tuple[Tuple[str, str], ...]] = field(default=None, init=False)
@@ -44,7 +51,7 @@ class ResourceCandidates:
 
     def operators_for_machine(self, machine_id: str) -> Tuple[str, ...]:
         if machine_id not in self._operators_by_machine:
-            qualified = self.pool.qualified_operators(self.pool.operators_by_machine.get(machine_id, ()), self.op_type_id)
+            qualified = self.pool.qualified_operators_for_machine(machine_id, self.op_type_id, op_id=self.op_id)
             fixed_operator = self.fixed_operator
             if fixed_operator:
                 qualified = (fixed_operator,) if fixed_operator in qualified else ()
@@ -81,9 +88,11 @@ class ResourceCandidates:
 def prepare_resource_candidates(
     fixed_inputs: Tuple[Optional[str], Optional[str], str],
     resource_pool: ResourcePool,
+    *,
+    op_id: Optional[int] = None,
 ) -> ResourceCandidates:
     fixed_machine, fixed_operator, op_type_id = fixed_inputs
-    machines = resource_pool.static_machine_candidates(fixed_machine, fixed_operator, op_type_id)
+    machines = resource_pool.static_machine_candidates(fixed_machine, fixed_operator, op_type_id, op_id=op_id)
     if machines:
         reason, counters = AUTO_ASSIGN_REASON_SUCCESS, ()
     elif resource_pool.machines_by_op_type.get(op_type_id):
@@ -91,7 +100,7 @@ def prepare_resource_candidates(
         reason, counters = AUTO_ASSIGN_REASON_NO_MACHINE_CANDIDATE, ("auto_assign_no_machine_candidate_count",)
     else:
         reason, counters = AUTO_ASSIGN_REASON_MISSING_MACHINE_POOL, ("auto_assign_missing_machine_pool_count",)
-    return ResourceCandidates(machines, fixed_operator, op_type_id, resource_pool, reason, counters)
+    return ResourceCandidates(machines, fixed_operator, op_type_id, resource_pool, reason, counters, op_id=op_id)
 
 
 def auto_assign_internal_resources_attempt(
@@ -202,6 +211,7 @@ def _choose_best_pair(
     best_estimate: Optional[InternalSlotEstimate] = None
     seen_operator = False
     tie_seen = False
+    block_estimate: Optional[InternalSlotEstimate] = None
     prev_end = batch_progress.get(op.batch_id, base_time)
     for machine_id in machine_candidates:
         operator_candidates = static_candidates.operators_for_machine(machine_id)
@@ -212,7 +222,7 @@ def _choose_best_pair(
         m_downtimes = (machine_downtimes.get(machine_id) or []) if machine_downtimes and machine_id else []
         m_busy = machine_busy_hours.get(machine_id, 0.0)
         for operator_id in _sort_operator_candidates(operator_candidates, machine_id=machine_id, pool=pool, operator_busy_hours=operator_busy_hours):
-            pair_result = _pair_score(
+            pair_result, blocked_estimate = _pair_score(
                 calendar=calendar,
                 op=op,
                 batch=batch,
@@ -242,9 +252,21 @@ def _choose_best_pair(
                     best = score
                     best_pair = (machine_id, operator_id)
                     best_estimate = estimate
+            elif blocked_estimate is not None and (
+                block_estimate is None or block_estimate.window_block_code != SCHEDULE_WINDOW_EXCEEDED
+            ):
+                if blocked_estimate.window_block_code == SCHEDULE_WINDOW_EXCEEDED:
+                    block_estimate = blocked_estimate
+                elif blocked_estimate.window_block_code == FIXED_SUCCESSOR_DEADLINE_EXCEEDED and _prefer_fixed_successor_block(
+                    blocked_estimate, block_estimate
+                ):
+                    block_estimate = blocked_estimate
+                elif blocked_estimate.window_block_code == CALENDAR_NO_WORKING_TIME and block_estimate is None:
+                    block_estimate = blocked_estimate
     if best_pair is None:
         return _pair_failure_attempt(
             seen_operator=seen_operator,
+            block_estimate=block_estimate,
             count=count,
         )
     return AutoAssignAttempt(
@@ -255,14 +277,35 @@ def _choose_best_pair(
     )
 
 
+def _prefer_fixed_successor_block(
+    candidate: InternalSlotEstimate, current: Optional[InternalSlotEstimate]
+) -> bool:
+    if current is None or current.window_block_code == CALENDAR_NO_WORKING_TIME:
+        return True
+    if candidate.end_time_proven != current.end_time_proven:
+        return candidate.end_time_proven
+    return candidate.end_time_proven and candidate.end_time < current.end_time
+
+
 def _pair_failure_attempt(
     *,
     seen_operator: bool,
+    block_estimate: Optional[InternalSlotEstimate],
     count: Any,
 ) -> AutoAssignAttempt:
     if not seen_operator:
         count("auto_assign_no_operator_candidate_count")
         return AutoAssignAttempt(reason=AUTO_ASSIGN_REASON_NO_OPERATOR_CANDIDATE)
+    if block_estimate is not None and block_estimate.window_block_code == FIXED_SUCCESSOR_DEADLINE_EXCEEDED:
+        return AutoAssignAttempt(
+            reason=AUTO_ASSIGN_REASON_FIXED_SUCCESSOR_BLOCKED,
+            estimate=block_estimate,
+        )
+    if block_estimate is not None and block_estimate.window_block_code == CALENDAR_NO_WORKING_TIME:
+        return AutoAssignAttempt(
+            reason=CALENDAR_NO_WORKING_TIME,
+            estimate=block_estimate,
+        )
     count("auto_assign_window_blocked_count")
     return AutoAssignAttempt(reason=AUTO_ASSIGN_REASON_WINDOW_BLOCKED)
 
@@ -299,7 +342,7 @@ def _pair_score(
     m_downtimes: List[Tuple[datetime, datetime]],
     m_busy: float,
     overlap_reuse: Optional[SlotOverlapReuse],
-) -> Optional[Tuple[Tuple[Any, ...], InternalSlotEstimate]]:
+) -> Tuple[Optional[Tuple[Tuple[Any, ...], InternalSlotEstimate]], Optional[InternalSlotEstimate]]:
     def estimate_pair(abort_at: Optional[datetime]) -> InternalSlotEstimate:
         return estimate_internal_slot(
             calendar=calendar,
@@ -330,8 +373,10 @@ def _pair_score(
         )
     if estimate is None:
         estimate = estimate_pair(abort_after)
-    if estimate.abort_after_hit or (abort_after is not None and estimate.start_time > abort_after) or estimate.blocked_by_window:
-        return None
+    if estimate.abort_after_hit or (abort_after is not None and estimate.start_time > abort_after):
+        return None, None
+    if estimate.blocked_by_window:
+        return None, estimate
     load_penalty = m_busy + operator_busy_hours.get(operator_id, 0.0)
     score = (estimate.end_time, estimate.changeover_penalty, load_penalty, pool.rank(operator_id, machine_id), machine_id, operator_id)
-    return score, estimate
+    return (score, estimate), None

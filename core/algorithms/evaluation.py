@@ -4,7 +4,7 @@ import math
 import statistics
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from core.algorithm_contracts.changeover_events import count_known_changeovers
 from core.algorithm_contracts.resource_occupancy import ResourceOccupancy, project_internal_occupancies
@@ -119,7 +119,7 @@ def compute_metrics(
     prepared: PreparedEvaluationContext,
     failure_details: Iterable[Dict[str, Any]],
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
-    outside_occupancies: Tuple[ResourceOccupancy, ...],
+    historical_occupancies: Tuple[ResourceOccupancy, ...],
 ) -> ScheduleMetrics:
     """Use the run's prepared evaluation facts to distinguish completion from a partial result.
 
@@ -127,10 +127,12 @@ def compute_metrics(
     identities (``prepare_evaluation_context``); the results stay dynamic.
     """
     completion = collect_batch_completion(results, prepared=prepared, failure_details=failure_details)
+    result_op_ids = {result.op_id for result in results}
     result_state = _collect_result_metric_state(
         results,
         seed_occupancies_by_op_id=seed_occupancies_by_op_id,
-        outside_occupancies=outside_occupancies,
+        historical_occupancies=historical_occupancies,
+        result_op_ids=result_op_ids,
     )
     due_state = _compute_due_metrics(prepared, result_state.finish_by_batch, completion=completion)
     utilization = _build_utilization_metrics(result_state)
@@ -149,7 +151,8 @@ def compute_metrics(
         # shared projection's separate completeness and known subtotal.
         changeover_count=count_known_changeovers(
             result_state.by_machine,
-            candidate_op_ids={result.op_id for result in results},
+            candidate_op_ids=result_op_ids,
+            changeover_background=prepared.changeover_background,
         ),
         weighted_tardiness_hours=float(due_state.weighted_tardiness_hours),
         makespan_internal_hours=float(utilization.makespan_internal_hours),
@@ -176,14 +179,18 @@ def _collect_result_metric_state(
     results: List[ScheduleResult],
     *,
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
-    outside_occupancies: Tuple[ResourceOccupancy, ...],
+    historical_occupancies: Tuple[ResourceOccupancy, ...],
+    result_op_ids: AbstractSet[int],
 ) -> _ResultMetricState:
     # A18: this maximum describes observed output only. _compute_due_metrics
     # checks completion evidence before treating it as the batch finish time;
     # partial output still contributes real resource usage, never a forecast.
     state = _ResultMetricState()
-    for occ in outside_occupancies:
-        state.by_machine.setdefault(occ.machine_id, []).append(occ)
+    for occ in historical_occupancies:
+        if occ.op_id in result_op_ids:
+            _record_internal_occupancy(state, occ=occ)
+        else:
+            state.by_machine.setdefault(occ.machine_id, []).append(occ)
     for result in results:
         st, et = result.start_time, result.end_time
         _record_batch_finish(state, bid=result.batch_id, start_time=st, end_time=et)

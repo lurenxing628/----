@@ -54,6 +54,7 @@ def candidate_public_summary(candidate: CandidatePlan, *, roles: List[str]) -> D
     """One receipt-summary candidate: its own keys and the BUSINESS_FIELDS the stored artifact also carries."""
     return {
         "label": candidate.label,
+        "strategy_role": candidate.strategy_role,
         "score": candidate_score_summary(candidate),
         "metrics": candidate_metrics_summary(candidate),
         "graph_enabled": candidate_graph_enabled(candidate),

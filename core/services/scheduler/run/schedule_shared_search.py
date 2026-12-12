@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from core.algorithm_contracts.changeover_events import EMPTY_CHANGEOVER_BACKGROUND, MachineChangeoverBackground
 from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
@@ -20,9 +21,17 @@ from .optimizer.local_search import LocalSearchStage
 from .optimizer.search_report import OptimizationSearchReportState
 from .optimizer.search_stage import SearchStage
 from .optimizer.search_state import OptimizerSearchState
-from .optimizer.shared_archive import ArchiveObservation, CandidateArchiveRef, SharedScheduleArchive
+from .optimizer.shared_archive import (
+    ArchiveObservation,
+    CandidateArchiveRef,
+    PartialScopeKey,
+    ScheduleEvaluation,
+    ScheduleScoreScope,
+    SharedArchiveIdentities,
+    SharedScheduleArchive,
+)
 from .optimizer.shared_budget import SharedSearchBudget, SharedSearchSkip
-from .optimizer.shared_decode import SharedDecodeSession
+from .optimizer.shared_decode import DecodeAccounting, SharedDecodeSession
 from .schedule_candidate_plan import search_origin
 
 if TYPE_CHECKING:
@@ -45,29 +54,114 @@ class GoalView:
     stage_charged_seconds: Dict[int, float] = field(default_factory=dict)
 
 
+@dataclass
+class SharedProcessLedger:
+    """Single run-wide budget, decode accounting, archive identities, best-score tracker, and event/action/bridge streams."""
+
+    budget: SharedSearchBudget
+    accounting: DecodeAccounting
+    identities: SharedArchiveIdentities = field(default_factory=SharedArchiveIdentities)
+    events: List[Dict[str, Any]] = field(default_factory=list)
+    actions: List[Dict[str, Any]] = field(default_factory=list)
+    bridges: List[Dict[str, Any]] = field(default_factory=list)
+    _best_complete: Dict[str, Tuple[float, ...]] = field(default_factory=dict, init=False, repr=False)
+    _best_partial: Dict[PartialScopeKey, Dict[str, Tuple[float, ...]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    improvement_counts: Dict[str, int] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.improvement_counts = dict.fromkeys(self.budget.target_objectives, 0)
+
+    @property
+    def primary_objective(self) -> str:
+        return self.budget.target_objectives[0]
+
+    @property
+    def target_objectives(self) -> Tuple[str, ...]:
+        return self.budget.target_objectives
+
+    def observe_verified(
+        self,
+        scope: ScheduleScoreScope,
+        evaluations: Mapping[str, ScheduleEvaluation],
+    ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+        """Update run-wide best scores from one verified observation; return ``(initialized, improved)``."""
+        if not scope.components_known:
+            return (), ()
+        best = self._best_complete if scope.is_complete else self._best_partial.setdefault(scope.group_key, {})
+        initialized: List[str] = []
+        improved: List[str] = []
+        for objective in self.budget.target_objectives:
+            score = tuple(evaluations[objective].score)
+            previous = best.get(objective)
+            if previous is None:
+                best[objective] = score
+                initialized.append(objective)
+            elif score < previous:
+                best[objective] = score
+                improved.append(objective)
+                if scope.is_complete:
+                    self.improvement_counts[objective] += 1
+        return tuple(initialized), tuple(improved)
+
+    def record_event(
+        self,
+        fact: Dict[str, Any],
+        *,
+        search_objective: str,
+        phase: str,
+        parent_entry_id: Optional[int] = None,
+    ) -> int:
+        event = {
+            "search_objective": search_objective,
+            "phase": phase,
+            "verified": False,
+            "entry_id": None,
+            "improved_objectives": [],
+            "parent_entry_id": parent_entry_id,
+            **fact,
+        }
+        event["event_id"] = len(self.events) + 1
+        self.events.append(event)
+        return event["event_id"]
+
+    def record_action(self, action: Dict[str, Any], *, decoder_calls_before: int) -> int:
+        action_id = len(self.actions) + 1
+        initial_construction = (
+            decoder_calls_before == 0 and self.accounting.actual_decoder_calls > decoder_calls_before
+        )
+        self.actions.append({"action_id": action_id, **action, "initial_construction": initial_construction})
+        return action_id
+
+
 class SharedSearch:
     """Own archive observations and refresh stable target views only at action boundaries.
 
     Elapsed times are the run budget's (``budget.clock`` since ``budget.started_at``).
     """
 
-    def __init__(self, *, archive: SharedScheduleArchive, budget: SharedSearchBudget) -> None:
+    def __init__(
+        self,
+        *,
+        archive: SharedScheduleArchive,
+        ledger: SharedProcessLedger,
+    ) -> None:
         self.archive = archive
-        self.budget = budget
+        self.ledger = ledger
+        self.budget = ledger.budget
         # The decode session records its events through this search: open_shared_search attaches it right after
         # construction.
         self.decode_session: SharedDecodeSession
         self.views: Dict[str, GoalView] = {}
         self.phase = "preparation"
         self.search_objective = archive.primary_objective
-        self.events: List[Dict[str, Any]] = []
-        self.actions: List[Dict[str, Any]] = []
-        self.bridges: List[Dict[str, Any]] = []
-        self.trajectories: Dict[str, List[Dict[str, Any]]] = {objective: [] for objective in archive.target_objectives}
+        self.events = self.ledger.events
+        self.actions = self.ledger.actions
+        self.bridges = self.ledger.bridges
         self.initial_entry_id: Optional[int] = None
         self.first_complete_elapsed_ms: Optional[int] = None
         self.evidence_event_ids: Dict[int, int] = {}
-        self.trajectory_entries: Dict[str, int] = {}
 
     def open_view(self, objective: str) -> GoalView:
         """Register one target's stable view; its report observes into this search on the run budget's clock."""
@@ -81,14 +175,12 @@ class SharedSearch:
         return view
 
     def record_event(self, fact: Dict[str, Any]) -> int:
-        event = {
-            "search_objective": self.search_objective, "phase": self.phase,
-            "verified": False, "entry_id": None, "improved_objectives": [],
-            "parent_entry_id": self.archive.current_entry(self.search_objective), **fact,
-        }
-        event["event_id"] = len(self.events) + 1
-        self.events.append(event)
-        return event["event_id"]
+        return self.ledger.record_event(
+            fact,
+            search_objective=self.search_objective,
+            phase=self.phase,
+            parent_entry_id=self.archive.current_entry(self.search_objective),
+        )
 
     def observe(self, objective: str, *, candidate: Dict[str, Any], origin: str,
                 verified: bool, elapsed_ms: int) -> None:
@@ -104,15 +196,19 @@ class SharedSearch:
         if retained and verified:
             self.archive.finish_observation(observed, candidate, origin=source)
         entry = self.archive.entry(entry_id) if retained else None
-        strict_improvements = (list(observed.improved_objectives)
-                               if entry is not None and entry.score_scope.is_complete else [])
+        initialized: Tuple[str, ...] = ()
+        improved: Tuple[str, ...] = ()
+        if entry is not None and verified:
+            initialized, improved = self.ledger.observe_verified(entry.score_scope, entry.evaluations)
+        strict_improvements = (list(improved)
+                               if entry is not None and verified and entry.score_scope.is_complete else [])
         if retained:
             self.decode_session.bind_observation(receipt, observed.entry_id, verified, candidate=candidate)
         event_source = {key: value for key, value in source.items() if key != "repair_decision"}
         event: Dict[str, Any] = dict(event_source, event_type="archive_observation", elapsed_ms=elapsed_ms,
                                     verified=verified, entry_id=observed.entry_id, reason=observed.reason,
                                     content_reused=observed.reused, restored=observed.restored,
-                                    initialized_objectives=list(observed.initialized_objectives),
+                                    initialized_objectives=list(initialized),
                                     improved_objectives=strict_improvements, decode_receipt=dict(receipt))
         event_id = self.record_event(event)
         event = self.events[-1]
@@ -122,27 +218,13 @@ class SharedSearch:
                                     for target, evaluation in entry.evaluations.items()}
             event["score_scope"] = entry.score_scope
             if not entry.score_scope.is_complete:
-                event["partial_group_improved_objectives"] = list(observed.improved_objectives)
+                event["partial_group_improved_objectives"] = list(improved)
             if self.initial_entry_id is None:
                 self.initial_entry_id = entry_id
             if entry_id not in self.evidence_event_ids or observed.restored:
                 self.evidence_event_ids[entry_id] = event_id
             if entry.score_scope.is_complete and self.first_complete_elapsed_ms is None:
                 self.first_complete_elapsed_ms = elapsed_ms
-            for target in self.archive.target_objectives:
-                selected_id = self.archive.selected_entry(target)
-                if selected_id is None or self.trajectory_entries.get(target) == selected_id:
-                    continue
-                self.trajectory_entries[target] = selected_id
-                selected = entry if selected_id == entry_id else self.archive.entry(selected_id)
-                evaluation = selected.evaluations[target]
-                self.trajectories[target].append({
-                    "elapsed_ms": elapsed_ms, "entry_id": selected_id,
-                    "source_event_id": self.evidence_event_ids.get(selected_id),
-                    "search_objective": selected.evidence_origin.get("search_objective"),
-                    "origin": selected.evidence_origin.get("origin"), "score": list(evaluation.score),
-                    "field_order": list(evaluation.field_order), "score_scope": selected.score_scope,
-                })
             if entry.score_scope.is_complete:
                 for target in self.archive.target_objectives:
                     if not self.archive.starting_entries(target):
@@ -201,6 +283,7 @@ class SharedSearch:
         clock = self.budget.clock
         started_at, before_events = clock(), len(self.events)
         before_complete = self.first_complete_elapsed_ms
+        before_decoder_calls = self.ledger.accounting.actual_decoder_calls
         before_new, before_reused = self.decode_session.new_decisions, self.decode_session.reused_decisions
         self.search_objective, self.phase = view.objective, stage.name
         skip_reason = None
@@ -229,18 +312,21 @@ class SharedSearch:
             new_decisions=new_decisions, reused_decisions=reused_decisions, improved_objectives=improvements,
             first_complete=before_complete is None and self.first_complete_elapsed_ms is not None,
             initial=initial, skip_reason=skip_reason)
-        self.actions.append({
-            "action_id": len(self.actions) + 1, "search_objective": view.objective,
-            "phase": stage.name, "initial_construction": initial,
-            "started_elapsed_ms": max(int((started_at - self.budget.started_at) * 1000), 0),
-            "finished_elapsed_ms": max(int((finished_at - self.budget.started_at) * 1000), 0),
-            "elapsed_ms": max((finished_at - started_at) * 1000.0, 0.0),
-            "evaluation_count": sum(event.get("event_type") == "archive_observation" for event in new_events),
-            "verified_evaluation_count": sum(event["verified"] and event.get("event_type") == "archive_observation"
-                                              for event in new_events),
-            "new_decisions": new_decisions, "reused_decisions": reused_decisions, "skip_reason": skip_reason,
-            "improved_objectives": improvements,
-        })
+        self.ledger.record_action(
+            {
+                "search_objective": view.objective, "phase": stage.name,
+                "started_elapsed_ms": max(int((started_at - self.budget.started_at) * 1000), 0),
+                "finished_elapsed_ms": max(int((finished_at - self.budget.started_at) * 1000), 0),
+                "elapsed_ms": max((finished_at - started_at) * 1000.0, 0.0),
+                "evaluation_count": sum(event.get("event_type") == "archive_observation" for event in new_events),
+                "verified_evaluation_count": sum(
+                    event["verified"] and event.get("event_type") == "archive_observation" for event in new_events
+                ),
+                "new_decisions": new_decisions, "reused_decisions": reused_decisions, "skip_reason": skip_reason,
+                "improved_objectives": improvements,
+            },
+            decoder_calls_before=before_decoder_calls,
+        )
 
     def _refresh_active_entries(self) -> None:
         """Replace archive roots with the candidates that paused generators actually hold."""
@@ -294,35 +380,41 @@ class SharedSearch:
 def open_shared_search(
     *, objective_name: str, scheduler: GreedyScheduler, operations: List[OpForScheduleAlgo], batches: Dict[str, Batch],
     required_hours_by_op_id: Mapping[int, float], seed_results: List[ScheduleResult],
-    outside_occupancies: Tuple[ResourceOccupancy, ...],
+    historical_occupancies: Tuple[ResourceOccupancy, ...],
     downtime_map: Dict[str, List[Tuple[datetime, datetime]]], resource_pool: ResourcePool,
     graph_ready_context: Optional[Dict[str, Any]], start_dt: datetime, end_date: date, readiness_gate_enabled: bool,
-    clock: Callable[[], float], started_at: float, deadline: float, configured_seconds: float,
+    ledger: SharedProcessLedger,
+    changeover_background: MachineChangeoverBackground = EMPTY_CHANGEOVER_BACKGROUND,
+    expected_operations: Optional[Sequence[OpForScheduleAlgo]] = None,
+    pre_excluded_failures: Sequence[Dict[str, Any]] = (),
 ) -> SharedSearch:
-    """The shared search over one run input, with its archive, budget and decode session.
+    """The shared search over one run input, bound to the run's ``SharedProcessLedger``.
 
     The run's static evaluation facts are prepared once: they name the archive's expected operations and batches
     and score every decode. The run's start, window end and readiness gate enter the decode session once; the
-    clock, start and deadline belong to the budget. The decode session reports each decode to this search as an
-    event.
+    clock, budget, decode accounting and archive identities come from ``ledger``.
     """
     evaluation_context = prepare_evaluation_context(
-        batches=batches, expected_operations=operations, seed_results=seed_results,
+        batches=batches,
+        expected_operations=operations if expected_operations is None else expected_operations,
+        seed_results=seed_results,
+        changeover_background=changeover_background,
     )
     targets = target_objectives_for(objective_name)
-    archive = SharedScheduleArchive(objective_name, targets, evaluation_context.batch_by_op_id,
-                                    evaluation_context.batch_ids)
-    budget = SharedSearchBudget(clock=clock, started_at=started_at, deadline=deadline,
-                                target_objectives=targets, configured_seconds=configured_seconds)
-    search = SharedSearch(archive=archive, budget=budget)
+    archive = SharedScheduleArchive(
+        objective_name, targets, evaluation_context.batch_by_op_id,
+        evaluation_context.batch_ids, identities=ledger.identities,
+    )
+    search = SharedSearch(archive=archive, ledger=ledger)
     search.decode_session = SharedDecodeSession(
-        archive=archive, budget=budget, scheduler=scheduler, operations=operations, batches=batches,
+        archive=archive, budget=ledger.budget, scheduler=scheduler, operations=operations, batches=batches,
         required_hours_by_op_id=required_hours_by_op_id, seed_results=seed_results,
-        outside_occupancies=outside_occupancies, downtime_map=downtime_map, resource_pool=resource_pool,
+        historical_occupancies=historical_occupancies, downtime_map=downtime_map, resource_pool=resource_pool,
         graph_ready_context=graph_ready_context, start_dt=start_dt, end_date=end_date,
         readiness_gate_enabled=readiness_gate_enabled, event_sink=search.record_event,
-        evaluation_context=evaluation_context)
+        evaluation_context=evaluation_context, accounting=ledger.accounting,
+        pre_excluded_failures=pre_excluded_failures)
     return search
 
 
-__all__ = ["GoalView", "SharedSearch", "open_shared_search"]
+__all__ = ["GoalView", "SharedProcessLedger", "SharedSearch", "open_shared_search"]

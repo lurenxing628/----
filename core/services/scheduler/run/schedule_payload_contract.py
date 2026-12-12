@@ -9,11 +9,8 @@ from core.algorithm_contracts.schedule_point_evidence import verified_point
 from core.algorithm_contracts.types import ScheduleResult
 from core.algorithm_contracts.value_domains import OPERATION_SOURCES
 from core.errors import ValidationError
-from core.models.batch_operation import BatchOperation
 from core.models.enums import SourceType
 from core.shared.strict_parse import parse_required_int
-
-from .schedule_persistence_errors import raise_no_actionable_schedule_error
 
 
 @dataclass(frozen=True)
@@ -38,7 +35,8 @@ def arrangement_row(values: Mapping[str, Any]) -> ValidatedScheduleRow:
 # （trial_scenario_archive.schedule_rows）重建的 ValidatedScheduleRow。两者共有工序编号、设备、人员、起止和来源；
 # 只有 ScheduleResult 另带工序代码、批次和工序号，供错误提示定位。
 ScheduleRowInput = Union[ScheduleResult, ValidatedScheduleRow]
-# 本次排产输入建好的零工时见证核对（workbench/facts/zero_duration.candidate_point_validator）。
+# 零工时行的见证来源：排产与候选采用按本次排产输入建好的核对（workbench/facts/zero_duration.candidate_point_validator），
+# 试调采用直接查这次试调核对签发的当前侧见证（workbench/run/candidate_adoption_constraints.bind_validated_schedule_outcome）。
 PointValidator = Callable[[ValidatedScheduleRow], Any]
 
 
@@ -187,11 +185,8 @@ def _build_validated_schedule_row(
 def build_validated_schedule_payload(
     results: Sequence[Optional[ScheduleRowInput]],
     *,
-    operations: List[BatchOperation],
     operation_sources: Dict[int, str],
     allowed_op_ids: Set[int],
-    missing_internal_resource_op_ids: Set[int],
-    failure_details: Sequence[Dict[str, Any]] = (),
     point_validator: PointValidator,
 ) -> ValidatedSchedulePayload:
     schedule_rows: List[ValidatedScheduleRow] = []
@@ -232,15 +227,8 @@ def build_validated_schedule_payload(
         _raise_out_of_scope_schedule_rows_error(out_of_scope_op_ids)
     if duplicate_op_ids:
         _raise_duplicate_schedule_rows_error(duplicate_op_ids)
-    if validation_errors and schedule_rows:
+    if validation_errors:
         _raise_invalid_schedule_rows_error(validation_errors)
-    if not schedule_rows:
-        raise_no_actionable_schedule_error(
-            validation_errors,
-            operations=operations,
-            missing_internal_resource_op_ids=missing_internal_resource_op_ids,
-            failure_details=failure_details,
-        )
 
     return ValidatedSchedulePayload(
         schedule_rows=schedule_rows,

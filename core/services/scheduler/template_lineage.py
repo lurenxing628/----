@@ -4,10 +4,10 @@ The repository reads identity rows and appends origin records. Fixed source prep
 and newly inserted birth origins belong to this caller's transaction.
 """
 
-from dataclasses import dataclass
-from typing import Optional, cast
+from dataclasses import dataclass, field
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
-from core.models.workbench_template_lineage import copy_payload
+from core.models.workbench_template_lineage import instance_copy_payload, template_copy_payload
 from data.repositories.batch_external_context_repo import BatchExternalContextRepository
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
@@ -73,8 +73,18 @@ class _PreparedTemplate:
 class _PreparedInstance:
     row: dict
     context: Optional[dict]
-    origin: Optional[dict]
+    origin: dict
     source_eligible: bool
+
+
+@dataclass(frozen=True)
+class TemplateCopyTarget:
+    """One batch of a template copy: the prepared template rows it receives and, by template operation ref, the
+    ``(machine_id, operator_id)`` a new operation keeps; an operation absent from ``resources`` gets neither."""
+
+    batch_id: str
+    prepared: Sequence[_PreparedTemplate]
+    resources: Mapping[str, Tuple[Optional[str], Optional[str]]] = field(default_factory=dict)
 
 
 class TemplateLineageWriter:
@@ -97,15 +107,25 @@ class TemplateLineageWriter:
             prepared.append(_PreparedTemplate(template, _template_context(template, groups, entities)))
         return prepared
 
-    def copy_prepared_templates(self, batch_id, prepared_rows) -> None:
+    def copy_prepared_templates(self, targets: Sequence[TemplateCopyTarget]) -> Dict[str, Dict[str, int]]:
+        """Insert every target's new operations in one ``insert_instances`` call and read their permanent refs once,
+        then write each one's frozen external context and birth origin. Returns, per batch, the new operation id by
+        template operation ref."""
         self.require_ready()
-        if not prepared_rows:
-            return
+        pending = [(target, prepared) for target in targets for prepared in target.prepared]
         op_ids = self.repo.insert_instances(
-            [copy_payload(prepared.row, batch_id, from_template=True) for prepared in prepared_rows]
+            [
+                template_copy_payload(
+                    prepared.row,
+                    target.batch_id,
+                    *target.resources.get(prepared.row["template_operation_ref"], (None, None)),
+                )
+                for target, prepared in pending
+            ]
         )
         refs_by_id = self.identities.operation_refs_by_ids(op_ids)
-        for prepared, op_id in zip(prepared_rows, op_ids):
+        copied: Dict[str, Dict[str, int]] = {target.batch_id: {} for target in targets}
+        for (target, prepared), op_id in zip(pending, op_ids):
             template = prepared.row
             if template["source"] == "external":
                 self.contexts.insert_template_context(op_id, cast(dict, prepared.context))
@@ -115,9 +135,12 @@ class TemplateLineageWriter:
                 template["template_revision"],
                 source_eligible=True,
             )
+            copied[target.batch_id][template["template_operation_ref"]] = op_id
+        return copied
 
     def prepare_instances(self, rows, *, facts):
-        """Capture source contexts and lineage together, before any source write."""
+        """Capture source contexts and lineage together, before any source write. Every batch operation is born
+        of a template or instance copy, so each one has its origin."""
         operation_refs = facts["operation_refs"]
         refs = [operation_refs[row["id"]] for row in rows]
         contexts = {row["operation_id"]: row for row in facts["BatchExternalContexts"]}
@@ -127,33 +150,29 @@ class TemplateLineageWriter:
                 row,
                 contexts[row["id"]] if row["source"] == "external" else None,
                 origin,
-                bool(origin["source_eligible"]) and not origin["instance_modified"] if origin is not None else True,
+                bool(origin["source_eligible"]) and not origin["instance_modified"],
             )
             for row, ref in zip(rows, refs)
-            for origin in (origins.get(ref),)
+            for origin in (origins[ref],)
         ]
 
-    def copy_prepared_instances(self, batch_id, prepared_rows):
+    def copy_prepared_instances(self, batch_id, prepared_rows) -> List[int]:
         """batch_id is a copy of the source batch in this transaction, so both share one part identity."""
         self.require_ready()
-        if not prepared_rows:
-            return []
         op_ids = self.repo.insert_instances(
-            [copy_payload(prepared.row, batch_id, from_template=False) for prepared in prepared_rows]
+            [instance_copy_payload(prepared.row, batch_id) for prepared in prepared_rows]
         )
-        origin_op_ids = [op_id for prepared, op_id in zip(prepared_rows, op_ids) if prepared.origin is not None]
-        refs_by_id = self.identities.operation_refs_by_ids(origin_op_ids)
+        refs_by_id = self.identities.operation_refs_by_ids(op_ids)
         for prepared, op_id in zip(prepared_rows, op_ids):
             original = prepared.row
             if original["source"] == "external":
                 self.contexts.copy_captured(cast(dict, prepared.context), op_id)
             origin = prepared.origin
-            # Known but polluted origins remain known and polluted after copying.
-            if origin is not None:
-                self.repo.append_origin(
-                    refs_by_id[op_id],
-                    origin["template_operation_ref"],
-                    origin["template_revision"],
-                    source_eligible=prepared.source_eligible,
-                )
+            # A polluted origin stays polluted on the copy: the copy's eligibility folds in the source's.
+            self.repo.append_origin(
+                refs_by_id[op_id],
+                origin["template_operation_ref"],
+                origin["template_revision"],
+                source_eligible=prepared.source_eligible,
+            )
         return op_ids

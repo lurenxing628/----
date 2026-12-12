@@ -32,6 +32,13 @@ class OpForScheduleAlgo:
 
     # 物料到齐当天 0 点；排产输入构建时由规范日期解析一次（workbench/run/input.py）。
     material_ready_date: Optional[datetime] = None
+    # 暂停让机工序的最早可重排时刻（max(暂停时刻, 最后历史段结束)）；其余工序为 None。
+    execution_release_at: Optional[datetime] = None
+    # 沿工艺关系（普通链、分件图或混排）可达的异组固定前道的最晚有效完工；None 表示无固定前道放行下界。
+    fixed_release_at: Optional[datetime] = None
+    # 沿工艺关系可达的异组固定后道（保留种子，或已开工未入种子工序的首次实际开工）的最早有效首开
+    # （合法排程须满足 end_time <= fixed_finish_by）；None 表示无上限。
+    fixed_finish_by: Optional[datetime] = None
 
 
 @dataclass

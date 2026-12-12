@@ -2,19 +2,13 @@ from __future__ import annotations
 
 from data.repositories.operator_machine_repo import OperatorMachineRepository
 
-from .operator_machine_changes import prepare_operator_machine_changes
-
 
 class OperatorMachineService:
-    """人员-设备关联；所有入口先准备最终关系，再应用实际差异。"""
+    """人员-设备关联；所有入口先由 ``prepare_operator_machine_changes`` 算出差异，再在这里只写实际变化。"""
 
     def __init__(self, conn, logger=None):
         self.conn = conn
         self.repo = OperatorMachineRepository(conn, logger=logger)
-
-    @staticmethod
-    def prepare_changes(current_rows, requested, *, removed=()):
-        return prepare_operator_machine_changes(current_rows, requested, removed=removed)
 
     def apply_changes(self, changes) -> None:
         if not self.conn.in_transaction:

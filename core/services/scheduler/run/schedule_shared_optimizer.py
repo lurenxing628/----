@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
+from core.algorithm_contracts.changeover_events import EMPTY_CHANGEOVER_BACKGROUND, MachineChangeoverBackground
 from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.sort_strategies import WeightedParams
 from core.algorithm_contracts.types import OpForScheduleAlgo
 from core.models.batch import Batch
 from core.models.enums import SortStrategy
+from core.models.objective import target_objectives_for
 
 from .optimizer.candidate_profile import derive_grasp_ig_limits
 from .optimizer.config import resolve_optimizer_config
@@ -29,9 +31,10 @@ from .optimizer.search_budget import SearchBudget, SearchBudgetExhausted
 from .optimizer.search_stage import SearchStage
 from .optimizer.shared_archive import SharedScheduleArchive
 from .optimizer.shared_budget import SharedSearchBudget
+from .optimizer.shared_decode import DecodeAccounting
 from .optimizer.shared_process import build_shared_process
 from .schedule_seed_contracts import coerce_seed_results
-from .schedule_shared_search import GoalView, open_shared_search
+from .schedule_shared_search import GoalView, SharedProcessLedger, open_shared_search
 
 if TYPE_CHECKING:
     from core.algorithms.greedy.scheduler import GreedyScheduler
@@ -45,6 +48,16 @@ class SharedOptimizationResult:
     target_objectives: Tuple[str, ...]
     process_facts: Dict[str, Any]
     preparation: ScheduleGraphDispatchPreparation
+
+
+def resolve_construction_dispatch(
+    graph_ready_context: Optional[Mapping[str, Any]],
+    *,
+    configured_modes: Sequence[str],
+) -> Tuple[List[str], bool]:
+    """Unique construction dispatch rule: piece DAG runs force unscored SGS over the real DAG."""
+    piece = bool(graph_ready_context is not None and graph_ready_context.get("piece_scope"))
+    return (["sgs"] if piece else list(configured_modes)), piece
 
 
 def _business_neighborhoods(objective: str) -> Tuple[str, ...]:
@@ -94,9 +107,13 @@ def optimize_shared_schedule(
     *, scheduler: GreedyScheduler, algo_ops_to_schedule: List[OpForScheduleAlgo],
     batches: Dict[str, Batch], required_hours_by_op_id: Mapping[int, float], start_dt: datetime, end_date: date,
     downtime_map: Dict[str, List[Tuple[datetime, datetime]]], seed_results: List[Dict[str, Any]],
-    outside_occupancies: Tuple[ResourceOccupancy, ...], resource_pool: ResourcePool, version: int,
+    historical_occupancies: Tuple[ResourceOccupancy, ...], resource_pool: ResourcePool, version: int,
     readiness_gate_enabled: bool,
     graph_prepare: Callable[[], ScheduleGraphDispatchPreparation], search_budget: SearchBudget,
+    changeover_background: MachineChangeoverBackground = EMPTY_CHANGEOVER_BACKGROUND,
+    ledger: Optional[SharedProcessLedger] = None,
+    expected_operations: Optional[Sequence[OpForScheduleAlgo]] = None,
+    pre_excluded_failures: Sequence[Dict[str, Any]] = (),
 ) -> SharedOptimizationResult:
     """Construct once, then rotate one action at a time over all target generators.
 
@@ -114,19 +131,35 @@ def optimize_shared_schedule(
 
     preparation = graph_prepare()
     graph_ready_context: Optional[Any] = preparation.graph_ready_context
-    piece = bool(graph_ready_context is not None and graph_ready_context.get("piece_scope"))
-    dispatch_modes = ["sgs"] if piece else config.dispatch_modes()
+    dispatch_modes, piece = resolve_construction_dispatch(
+        graph_ready_context, configured_modes=config.dispatch_modes()
+    )
+    targets = target_objectives_for(config.objective_name)
+    active_ledger = (
+        SharedProcessLedger(
+            budget=SharedSearchBudget(
+                clock=search_budget.clock,
+                started_at=started_at,
+                deadline=deadline,
+                target_objectives=targets,
+                configured_seconds=search_budget.assigned_seconds,
+            ),
+            accounting=DecodeAccounting(),
+        )
+        if ledger is None
+        else ledger
+    )
     session = open_shared_search(
         objective_name=config.objective_name, scheduler=scheduler, operations=algo_ops_to_schedule,
         batches=batches, required_hours_by_op_id=required_hours_by_op_id, seed_results=seeds,
-        outside_occupancies=outside_occupancies,
+        historical_occupancies=historical_occupancies,
+        changeover_background=changeover_background,
         downtime_map=downtime_map, resource_pool=resource_pool, graph_ready_context=graph_ready_context,
         start_dt=start_dt, end_date=end_date, readiness_gate_enabled=readiness_gate_enabled,
-        clock=search_budget.clock, started_at=started_at, deadline=deadline,
-        configured_seconds=search_budget.assigned_seconds)
+        ledger=active_ledger, expected_operations=expected_operations,
+        pre_excluded_failures=pre_excluded_failures)
     archive, shared_budget, decode_session = session.archive, session.budget, session.decode_session
     clock = shared_budget.clock
-    targets = archive.target_objectives
     native_preparation = decode_session.native_preparation
 
     def build_order(strategy: SortStrategy, weights: Optional[WeightedParams]) -> Tuple[str, ...]:
@@ -243,10 +276,8 @@ def optimize_shared_schedule(
     if best is None:
         raise SearchBudgetExhausted("candidate_time_budget_reached")
     finished_at = clock()
-    runtime_ms = max(int((finished_at - started_at) * 1000), 0)
-    budget_stats = shared_budget.summary(finished_at=finished_at)
-    decode_stats = decode_session.stats()
-    facts = {
+    runtime_ms = max(int((finished_at - shared_budget.started_at) * 1000), 0)
+    facts: Dict[str, Any] = {
         "events": session.events, "actions": session.actions, "bridges": session.bridges,
         "initial_entry_id": session.initial_entry_id,
         "initial_construction_count": initial_construction_count,
@@ -256,9 +287,21 @@ def optimize_shared_schedule(
         "selected_entries_by_objective": {target: archive.selected_entry(target) for target in targets},
         "evidence_event_ids_by_entry": dict(session.evidence_event_ids),
     }
-    facts["unified_process"] = build_shared_process(session, runtime_ms=runtime_ms, stop_reason=stop_reason,
-        decode_stats=decode_stats, budget_stats=budget_stats)
+    if ledger is None:
+        budget_stats = shared_budget.summary(finished_at=finished_at)
+        winner_event_ids = {
+            target: session.evidence_event_ids.get(selected_id) if selected_id is not None else None
+            for target, selected_id in facts["selected_entries_by_objective"].items()
+        }
+        facts["unified_process"] = build_shared_process(
+            active_ledger,
+            runtime_ms=runtime_ms,
+            stop_reason=stop_reason,
+            decode_stats=active_ledger.accounting.stats(),
+            budget_stats=budget_stats,
+            winner_event_ids=winner_event_ids,
+        )
     return SharedOptimizationResult(archive, targets, facts, preparation)
 
 
-__all__ = ["SharedOptimizationResult", "optimize_shared_schedule"]
+__all__ = ["SharedOptimizationResult", "optimize_shared_schedule", "resolve_construction_dispatch"]

@@ -17,7 +17,7 @@ def resource_occupancy_rows(
     results: Iterable[ScheduleResult],
     *,
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
-    outside_occupancies: Tuple[ResourceOccupancy, ...],
+    historical_occupancies: Tuple[ResourceOccupancy, ...],
 ) -> Iterator[ScheduleResult]:
     """The resource time of a decoded result list as rows, as every decode holds it (``prepare_run_state``).
 
@@ -37,7 +37,7 @@ def resource_occupancy_rows(
                               machine_id=occ.machine_id or None, operator_id=occ.operator_id or None)
         elif row.end_time > row.start_time:
             yield row
-    for occ in outside_occupancies:
+    for occ in historical_occupancies:
         # An outside occupancy always names both its resources (scan_outside_execution).
         yield ScheduleResult(op_id=occ.op_id, op_code="", batch_id="", seq=0, machine_id=occ.machine_id,
                              operator_id=occ.operator_id, start_time=occ.start_time, end_time=occ.end_time,
@@ -146,13 +146,13 @@ class LocalSearchResultFacts:
         due_batches: Tuple[PreparedBatchDue, ...],
         finish_by_batch: Mapping[str, datetime],
         seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
-        outside_occupancies: Tuple[ResourceOccupancy, ...],
+        historical_occupancies: Tuple[ResourceOccupancy, ...],
     ) -> None:
         self.results = results
         self.due_batches = due_batches
         self.finish_by_batch = finish_by_batch
         self.seed_occupancies_by_op_id = seed_occupancies_by_op_id
-        self.outside_occupancies = outside_occupancies
+        self.historical_occupancies = historical_occupancies
         self._latest_row: Any = _UNSET
         self._most_tardy_batch_id: Any = _UNSET
         self._earliest_due_pressure_batch_id: Any = _UNSET
@@ -183,7 +183,7 @@ class LocalSearchResultFacts:
         if self._machine_groups is _UNSET:
             self._machine_groups = _group_by_machine(resource_occupancy_rows(
                 self.results, seed_occupancies_by_op_id=self.seed_occupancies_by_op_id,
-                outside_occupancies=self.outside_occupancies,
+                historical_occupancies=self.historical_occupancies,
             ))
         return self._machine_groups
 

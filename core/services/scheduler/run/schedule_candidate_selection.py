@@ -21,6 +21,7 @@ class BusinessObjectiveSelectionResult:
     scoring_scope: Dict[str, Any]
     reason_code: str
     evidence_state: str
+    strategy_cards: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {"primary_objective": self.primary_objective,
@@ -32,7 +33,7 @@ class BusinessObjectiveSelectionResult:
                 "selected_score": numeric_score(self.selected_score,
                     components_known=self.scoring_scope["components_known"]),
                 "reason_code": self.reason_code, "scoring_scope": self.scoring_scope,
-                "evidence_state": self.evidence_state}
+                "evidence_state": self.evidence_state, "strategy_cards": self.strategy_cards}
 
 
 

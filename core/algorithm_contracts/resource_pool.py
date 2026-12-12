@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import InitVar, dataclass, field, replace
 from functools import cached_property
-from typing import Any, Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
 
 from core.models.resource_capabilities import has_work_type_qualification
 
@@ -20,11 +20,13 @@ _ResourceKey = Tuple[Optional[str], Optional[str], str]
 
 class _StaticCandidates:
     """One pool's static machine candidates, kept per (fixed machine, fixed operator, work type) as computed,
-    and the machines of each listed work type as a set for filtering. Both read only the machine mappings."""
+    the machines of each listed work type as a set for filtering, and each (machine, work type)'s qualified
+    operators. All read only the immutable machine/operator/skill mappings."""
 
     def __init__(self) -> None:
         self.by_resources: Dict[_ResourceKey, Tuple[str, ...]] = {}
         self.allowed_sets: Dict[str, FrozenSet[str]] = {}
+        self.operators_by_machine_type: Dict[Tuple[str, str], Tuple[str, ...]] = {}
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,7 @@ class ResourcePool:
     machines_by_operator: Mapping[str, Tuple[str, ...]]
     pair_rank: Mapping[Tuple[str, str], int]
     operator_skills: Optional[Mapping[str, Optional[FrozenSet[str]]]]
+    excluded_operators_by_op_id: Mapping[int, FrozenSet[str]] = field(default_factory=dict)
     static_candidates: InitVar[Optional[_StaticCandidates]] = None
     _static: _StaticCandidates = field(init=False, repr=False, compare=False)
 
@@ -63,22 +66,43 @@ class ResourcePool:
         ranks.update(overrides)
         return replace(self, pair_rank=ranks, static_candidates=self._static)
 
+    def with_excluded_operators_by_op_id(self, excluded: Mapping[int, FrozenSet[str]]) -> ResourcePool:
+        """Derive a pool restricting per-operation unreachable operators while sharing static machine caches."""
+        return replace(
+            self,
+            excluded_operators_by_op_id=dict(excluded),
+            static_candidates=self._static,
+        )
+
     def rank(self, operator_id: str, machine_id: str) -> int:
         return self.pair_rank.get((operator_id, machine_id), _MISSING_PAIR_RANK)
 
     def static_machine_candidates(
-        self, fixed_machine: Optional[str], fixed_operator: Optional[str], op_type_id: str,
+        self,
+        fixed_machine: Optional[str],
+        fixed_operator: Optional[str],
+        op_type_id: str,
+        *,
+        op_id: Optional[int] = None,
     ) -> Tuple[str, ...]:
         """The machines an internal operation may use before timing, in pool order; equal inputs share one tuple.
 
         A fixed machine is the only candidate and a fixed operator offers its machines, both kept to the work
         type's machines when the pool lists that work type; a free operation takes its work type's machines.
+        When ``op_id`` has excluded operators, machines left with no qualified available operator are dropped.
         """
         key = (fixed_machine, fixed_operator, op_type_id)
         known = self._static.by_resources
         if key not in known:
             known[key] = self._machine_candidates(fixed_machine, fixed_operator, op_type_id)
-        return known[key]
+        machines = known[key]
+        if op_id is None or not machines or op_id not in self.excluded_operators_by_op_id:
+            return machines
+        return tuple(
+            mid
+            for mid in machines
+            if self.qualified_operators_for_machine(mid, op_type_id, op_id=op_id)
+        )
 
     def _machine_candidates(
         self, fixed_machine: Optional[str], fixed_operator: Optional[str], op_type_id: str,
@@ -98,16 +122,26 @@ class ResourcePool:
         allowed_set = allowed_sets[op_type_id]
         return tuple(machine_id for machine_id in candidates if machine_id in allowed_set)
 
-    def qualified_operators(self, candidates: Iterable[str], op_type_id: str) -> Tuple[str, ...]:
-        """``candidates`` that may perform ``op_type_id``, in their order."""
-        skills = self.operator_skills
-        if skills is None:
-            return tuple(candidates)
-        qualified = []
-        for oid in candidates:
-            if has_work_type_qualification(skills[oid], op_type_id):
-                qualified.append(oid)
-        return tuple(qualified)
+    def qualified_operators_for_machine(
+        self, machine_id: str, op_type_id: str, *, op_id: Optional[int] = None,
+    ) -> Tuple[str, ...]:
+        """``machine_id``'s operators qualified for ``op_type_id`` (excluding operators unreachable for ``op_id``), in order."""
+        key = (machine_id, op_type_id)
+        cached = self._static.operators_by_machine_type.get(key)
+        if cached is None:
+            raw = self.operators_by_machine.get(machine_id, ())
+            skills = self.operator_skills
+            if skills is None or not raw:
+                cached = raw
+            else:
+                cached = tuple(oid for oid in raw if has_work_type_qualification(skills[oid], op_type_id))
+            self._static.operators_by_machine_type[key] = cached
+        if op_id is None or not cached:
+            return cached
+        excluded = self.excluded_operators_by_op_id.get(op_id)
+        if not excluded:
+            return cached
+        return tuple(oid for oid in cached if oid not in excluded)
 
     @cached_property
     def fingerprint(self) -> Tuple[Any, ...]:
@@ -122,6 +156,9 @@ class ResourcePool:
             tuple(sorted(self.pair_rank.items())),
             None if skills is None else tuple(sorted(
                 (oid, None if declared is None else tuple(sorted(declared))) for oid, declared in skills.items()
+            )),
+            tuple(sorted(
+                (oid, tuple(sorted(ops))) for oid, ops in self.excluded_operators_by_op_id.items()
             )),
         )
 

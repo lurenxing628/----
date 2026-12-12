@@ -27,8 +27,8 @@ def coerce_seed_result_item(item: Dict[str, Any]) -> ScheduleResult:
         source=item["source"],
         op_type_name=item["op_type_name"],
         seed_source=item["seed_source"],
-        # Only an execution seed carries the execution state it was built from.
-        state_revision=item["state_revision"] if item["seed_source"] == "execution_fact" else None,
+        # Only execution / WIP continuation seeds carry the execution state they were built from.
+        state_revision=item["state_revision"] if item["seed_source"] in ("execution_fact", "wip_continuation") else None,
         op_type_id=item["op_type_id"],
     )
     if "_external_group_metadata" in item:

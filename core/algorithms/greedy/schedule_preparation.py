@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from core.algorithm_contracts.date_parsers import require_optional_date, require_optional_datetime
+from core.algorithm_contracts.fixed_topology import (
+    BatchTopologyBounds,
+    ReachableFixedWindows,
+    operation_fixed_window,
+    tighten_fixed_window,
+)
 from core.algorithm_contracts.resource_occupancy import PreparedSeedApplication, ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.sort_strategies import BatchForSort, StrategyFactory, WeightedParams
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
+from core.algorithm_contracts.value_domains import MERGED
 from core.algorithm_runtime.calendar_timing_memo import TimingCalendar
 from core.algorithm_runtime.checkpoint_calendar import (
     checkpoint_calendar_signature,
     unsupported_calendar,
 )
 from core.algorithm_runtime.checkpoint_inputs import input_record, input_value
-from core.algorithm_runtime.piece_input import operation_batch
+from core.algorithm_runtime.piece_input import external_group_key, operation_batch
 from core.algorithm_runtime.resource_demand import ResourceClaim
 from core.errors import ValidationError
 from core.models.batch import Batch
@@ -40,8 +47,9 @@ class NativeSchedulePreparation:
     seed_results: List[ScheduleResult]
     seed_applications: Tuple[PreparedSeedApplication, ...]
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]]
-    # Completed actual production outside the run, occupied before every decode and never output.
-    outside_occupancies: Tuple[ResourceOccupancy, ...]
+    # Historical actual production (completed outside the run + paused operation history segments),
+    # occupied before every decode without advancing batch progress or producing result rows.
+    historical_occupancies: Tuple[ResourceOccupancy, ...]
     seed_external_group_cache: Dict[Any, Any]
     resource_pool: ResourcePool
     graph_ready_context: Any
@@ -49,11 +57,18 @@ class NativeSchedulePreparation:
     fallback_counts: Dict[str, int]
     # Compiled once from graph_ready_context; None exactly when the run has no graph input.
     topology: Optional[PreparedGraphReadyTopology]
+    # Seed fixed windows: along the graph's precedence when the run has a graph and seeds (``seed_graph_windows``),
+    # otherwise by in-batch sequence (``seed_topology_bounds``, empty without seeds).
+    seed_graph_windows: Optional[ReachableFixedWindows]
+    seed_topology_bounds: Mapping[str, BatchTopologyBounds]
     resource_candidates: Dict[Any, Any] = field(default_factory=dict)
     resource_claims: Dict[int, Any] = field(default_factory=dict)
     piece_batches: Dict[int, Any] = field(default_factory=dict)
     total_hours_by_op_id: Dict[int, float] = field(default_factory=dict)
     average_internal_proc_hours: Optional[float] = None
+    _windowed_operations: Dict[int, Tuple[OpForScheduleAlgo, OpForScheduleAlgo]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _batch_sort_inputs: Dict[SortStrategy, Tuple[BatchForSort, ...]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -168,9 +183,11 @@ class NativeSchedulePreparation:
         return self.piece_batches[token]
 
     def resource_candidates_for(self, op: OpForScheduleAlgo) -> Any:
-        key = fixed_resource_inputs(op)
+        fixed = fixed_resource_inputs(op)
+        scoped_op_id = op.id if op.id in self.resource_pool.excluded_operators_by_op_id else None
+        key: Any = fixed if scoped_op_id is None else (*fixed, scoped_op_id)
         if key not in self.resource_candidates:
-            self.resource_candidates[key] = prepare_resource_candidates(key, self.resource_pool)
+            self.resource_candidates[key] = prepare_resource_candidates(fixed, self.resource_pool, op_id=scoped_op_id)
         return self.resource_candidates[key]
 
     def qualified_resource_pairs(self, op: OpForScheduleAlgo) -> Any:
@@ -195,6 +212,27 @@ class NativeSchedulePreparation:
                                   Counter(mid for mid, _ in pairs), Counter(oid for _, oid in pairs))
         self.resource_claims[token] = claim
         return claim
+
+    def operation_with_fixed_window(self, op: OpForScheduleAlgo) -> OpForScheduleAlgo:
+        """为本趟解码绑定最终生效的固定拓扑时窗（与工序已带时窗取更紧交集）；时窗不变或无种子时零拷贝返回原对象。"""
+        if self.seed_graph_windows is None and not self.seed_topology_bounds:
+            return op
+        token = id(op)
+        cached = self._windowed_operations.get(token)
+        if cached is not None:
+            return cached[1]
+        group = external_group_key(op) if op.ext_merge_mode == MERGED else None
+        if self.seed_graph_windows is not None:
+            release_at, finish_by = tighten_fixed_window(op, *self.seed_graph_windows.fixed_window(op.id, group=group))
+        else:
+            release_at, finish_by = operation_fixed_window(op, self.seed_topology_bounds, group=group)
+        if release_at == op.fixed_release_at and finish_by == op.fixed_finish_by:
+            self._windowed_operations[token] = (op, op)
+            return op
+        bound = replace(op, fixed_release_at=release_at, fixed_finish_by=finish_by)
+        self.register_operation_variant(bound)
+        self._windowed_operations[token] = (op, bound)
+        return bound
 
     def register_operation_variant(self, variant_op: OpForScheduleAlgo) -> None:
         variant_token = id(variant_op)
@@ -223,8 +261,8 @@ class NativeSchedulePreparation:
                 "batches": tuple((key, input_record(batch, field="batches")) for key, batch in self.batches.items()),
                 "downtimes": input_value(self.normalized_machine_downtimes, field="machine_downtimes"),
                 "seeds": tuple(seed_signature(result) for result in self.seed_results),
-                "outside": input_value(tuple(tuple(item) for item in self.outside_occupancies),
-                                       field="outside_occupancies"),
+                "historical": input_value(tuple(tuple(item) for item in self.historical_occupancies),
+                                          field="historical_occupancies"),
                 "contexts": {},
             }
         return self._checkpoint_parts

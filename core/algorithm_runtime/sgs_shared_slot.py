@@ -13,6 +13,7 @@ this cache; operation-specific changeover penalties are always recomputed.
 """
 
 from core.algorithm_contracts.material_release import released_start
+from core.errors import BusinessError, ErrorCode
 
 from . import internal_slot
 from .calendar_timing_memo import TimingCalendar
@@ -44,7 +45,12 @@ def constant_efficiency_span(calendar: TimingCalendar, start, end, priority, ope
             return False
         if end <= window[1]:
             return True
-        cursor = calendar.adjust_to_working_time(window[1], priority=priority, operator_id=operator_id)
+        try:
+            cursor = calendar.adjust_to_working_time(window[1], priority=priority, operator_id=operator_id)
+        except BusinessError as exc:
+            if exc.code != ErrorCode.CALENDAR_ERROR:
+                raise
+            return False
     return False
 
 
@@ -72,32 +78,53 @@ class SharedSlotEstimateCache:
 
     def resolve(self, *, state, calendar, op, priority, machine_id, operator_id, prev_end,
                 total_hours, end_dt_exclusive, compute):
-        key = self._key(state, calendar, priority, machine_id, operator_id, total_hours, end_dt_exclusive)
+        key = self._key(
+            state, calendar, priority, machine_id, operator_id, total_hours, end_dt_exclusive, op.fixed_finish_by,
+        )
         if key is None:
             return compute()
-        earliest = calendar.adjust_to_working_time(released_start(op, max(prev_end, state.base_time)), priority=priority, operator_id=operator_id)
         entry = self._entries.get(key)
-        if entry is not None and entry[0] <= earliest <= entry[1].start_time:
-            self.hits += 1
-            # entry[1].scan_span is already a conservative superset of the later release's actual scan.
-            return internal_slot.refresh_changeover_penalty(
-                entry[1], op=op, machine_id=machine_id, last_op_type_by_machine=state.last_op_type_by_machine)
+        if entry is not None:
+            release = released_start(op, max(prev_end, state.base_time))
+            if release <= entry[1].start_time:
+                try:
+                    earliest = calendar.adjust_to_working_time(
+                        release,
+                        priority=priority,
+                        operator_id=operator_id,
+                    )
+                except BusinessError as exc:
+                    if exc.code != ErrorCode.CALENDAR_ERROR:
+                        raise
+                else:
+                    if entry[0] <= earliest <= entry[1].start_time:
+                        self.hits += 1
+                        # entry[1].scan_span is already a conservative superset of the later release's actual scan.
+                        return internal_slot.refresh_changeover_penalty(
+                            entry[1], op=op, machine_id=machine_id, last_op_type_by_machine=state.last_op_type_by_machine)
         estimate = compute()
-        if not earliest <= estimate.start_time < estimate.end_time:
+        scan_span = estimate.scan_span
+        if scan_span is None:
             return estimate
-        if constant_efficiency_span(calendar, earliest, estimate.end_time, priority, operator_id):
+        anchor = scan_span[0]
+        if estimate.end_time <= estimate.start_time:
+            return estimate
+        if constant_efficiency_span(calendar, anchor, estimate.end_time, priority, operator_id):
             if len(self._entries) >= _LIMIT:
                 # Evict the oldest entry of the round instead of dropping every proof at once.
                 del self._entries[next(iter(self._entries))]
-            self._entries[key] = (earliest, estimate)
+            self._entries[key] = (anchor, estimate)
         return estimate
 
-    def _key(self, state, calendar, priority, machine_id, operator_id, total_hours, end_dt_exclusive):
+    def _key(self, state, calendar, priority, machine_id, operator_id, total_hours, end_dt_exclusive, fixed_finish_by):
         # The score cache passes its memoized timing calendar and the decode's own values: naive datetimes,
         # finite float hours, text priority and resource ids. A zero-hour estimate never enters the cache
-        # (resolve keeps only start < end), and the key carries the hours.
+        # (resolve keeps only start < end), and the key carries the hours and effective upper finish bound.
         machine = self._token(state.machine_timeline.get(machine_id, ()))
         operator = self._token(state.operator_timeline.get(operator_id, ()))
         if machine is _UNSUPPORTED or operator is _UNSUPPORTED:
             return None
-        return calendar, machine_id, operator_id, machine, operator, total_hours, priority, end_dt_exclusive
+        return (
+            calendar, machine_id, operator_id, machine, operator, total_hours, priority, end_dt_exclusive,
+            fixed_finish_by,
+        )

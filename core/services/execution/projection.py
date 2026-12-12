@@ -1,11 +1,13 @@
 """The only execution aggregation, shared by reads, previews and command guards."""
 
+from dataclasses import dataclass
 from datetime import datetime
+from itertools import islice
 from operator import attrgetter
-from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Tuple, TypeVar
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple, TypeVar
 
 from core.models.hours import stored_hours
-from core.models.workbench_execution import ExecutionProjection, ProductionReport
+from core.models.workbench_execution import ExecutionProjection, OperationOpenPause, ProductionReport
 from core.models.workbench_execution_input import REPORT_FIELDS, reject
 
 from .quality import classify_quality, operation_target
@@ -88,21 +90,8 @@ def _positive_segments(
             if start is not None and end is not None and end > start)
 
 
-def ordered_positive_segments(
-    segments: Iterable[Tuple[Optional[datetime], Optional[datetime], _Report]],
-) -> Tuple[Tuple[datetime, datetime, _Report], ...]:
-    """The segments a report sequence occupies: each positive-duration ``(start, end, report)`` of ``segments``,
-    ordered by ``(start, end, report order)``.
-
-    ``segments`` keep report order among equal spans and the sort is stable, so equal spans stay in it. Every
-    occupied-segment reading (execution projections and archived execution records alike) keeps the same segments
-    in this order; callers project the report's own fields.
-    """
-    return tuple(sorted(_positive_segments(segments), key=lambda segment: (segment[0], segment[1])))
-
-
 def occupied_segments(projection: ExecutionProjection) -> Tuple[Tuple[datetime, datetime, ProductionReport], ...]:
-    """The projection's occupied ``(start, end, report)`` segments (``ordered_positive_segments``).
+    """The projection's occupied ``(start, end, report)`` segments in ``(start, end, report order)`` order.
 
     ``report_segments`` is already in ``(start, end, report order)`` order, so its positive segments need no re-sort.
     """
@@ -111,6 +100,159 @@ def occupied_segments(projection: ExecutionProjection) -> Tuple[Tuple[datetime, 
     if cached is None:
         cached = cache["occupied_segments"] = tuple(_positive_segments(report_segments(projection)))
     return cached
+
+
+@dataclass(frozen=True)
+class ParsedReportSegment:
+    """单条有效报工解析后的起止时刻、原记录及点事件标记，供上层各自准入。"""
+
+    start: Optional[datetime]
+    end: Optional[datetime]
+    report: ProductionReport
+    is_point: bool
+
+
+class PositiveReportSegment(NamedTuple):
+    """已结束正时长报工段（``start < end``，起止非空定型）。"""
+
+    start: datetime
+    end: datetime
+    report: ProductionReport
+
+
+class OpenReportSegment(NamedTuple):
+    """唯一合法开放段（无 ``actual_end``、有 ``actual_start`` 与实际人机、且不早于所有已结束段结束）。"""
+
+    start: datetime
+    report: ProductionReport
+
+
+class TimelineOccupiedSegment(NamedTuple):
+    """按未关闭暂停截断后的单段有序正时长历史实占段。"""
+
+    start: datetime
+    end: datetime
+    actual_machine_ref: Optional[str]
+    actual_operator_ref: Optional[str]
+    report_ref: str
+
+
+@dataclass(frozen=True)
+class ReportTimeline:
+    """一道工序有效报工时间线的唯一事实源。
+
+    ``actual_resources`` 是这道工序当前实际所在的 ``(设备, 人员)`` 永久编号，取自唯一一条主报工：整道完工取首个
+    正时长段（没有正时长段取首条报工），未完工依次取最新一条开放报工（已开工、未填完工，缺一侧资源时那一侧照实为
+    None）、末个正时长段、末条报工；没有报工时为 ``(None, None)``。台账守卫与试调都只读它。"""
+
+    segments: Tuple[ParsedReportSegment, ...]
+    positive_segments: Tuple[PositiveReportSegment, ...]
+    open_segment: Optional[OpenReportSegment]
+    history_segments: Tuple[TimelineOccupiedSegment, ...]
+    first_actual_start: Optional[datetime]
+    paused_at: Optional[datetime]
+    open_pause_ref: Optional[str]
+    actual_resources: Tuple[Optional[str], Optional[str]]
+
+
+def _primary_report(
+    complete: bool,
+    parsed: Tuple[ParsedReportSegment, ...],
+    positive: Tuple[PositiveReportSegment, ...],
+    open_candidates: List[OpenReportSegment],
+) -> ProductionReport:
+    if complete:
+        return positive[0].report if positive else parsed[0].report
+    if open_candidates:
+        return open_candidates[-1].report
+    return positive[-1].report if positive else parsed[-1].report
+
+
+def execution_report_timeline(projection: ExecutionProjection) -> ReportTimeline:
+    """统一解析报工时间线并按投影缓存一次：全部起止记录、唯一合法开放段、暂停截断历史实占段与首段开工时刻。"""
+    cache = _projection_cache(projection)
+    cached = cache.get("report_timeline")
+    if cached is not None:
+        return cached
+
+    raw = report_segments(projection)
+    parsed = tuple(
+        ParsedReportSegment(
+            start=start,
+            end=end,
+            report=report,
+            is_point=start is not None and end is not None and end == start,
+        )
+        for start, end, report in raw
+    )
+    positive = tuple(
+        PositiveReportSegment(start, end, report)
+        for start, end, report in raw
+        if start is not None and end is not None and end > start
+    )
+
+    open_candidates = [
+        OpenReportSegment(start, report) for start, end, report in raw if start is not None and end is None
+    ]
+    open_segment: Optional[OpenReportSegment] = None
+    if len(open_candidates) == 1:
+        candidate = open_candidates[0]
+        if (
+            candidate.report.actual_machine_ref is not None
+            and candidate.report.actual_operator_ref is not None
+            and not any(end is not None and candidate.start < end for _, end, _ in raw)
+        ):
+            open_segment = candidate
+
+    open_pause = projection.open_pause
+    paused_at = None if open_pause is None else datetime.fromisoformat(open_pause.paused_at)
+    open_pause_ref = None if open_pause is None else open_pause.pause_ref
+    history: List[TimelineOccupiedSegment] = [
+        TimelineOccupiedSegment(
+            seg.start, seg.end, seg.report.actual_machine_ref, seg.report.actual_operator_ref, seg.report.report_ref
+        )
+        for seg in positive
+    ]
+    if paused_at is not None and open_segment is not None and paused_at > open_segment.start:
+        history.append(
+            TimelineOccupiedSegment(
+                open_segment.start,
+                paused_at,
+                open_segment.report.actual_machine_ref,
+                open_segment.report.actual_operator_ref,
+                open_segment.report.report_ref,
+            )
+        )
+
+    first_closed_start = next((start for start, end, _ in raw if start is not None and end is not None), None)
+    first_actual_start = first_closed_start if first_closed_start is not None else (
+        None if open_segment is None else open_segment.start
+    )
+    actual_resources: Tuple[Optional[str], Optional[str]] = (None, None)
+    if parsed:
+        primary = _primary_report(projection.execution_state == "complete", parsed, positive, open_candidates)
+        actual_resources = (primary.actual_machine_ref, primary.actual_operator_ref)
+    timeline = ReportTimeline(
+        segments=parsed, positive_segments=positive, open_segment=open_segment,
+        history_segments=tuple(history), first_actual_start=first_actual_start,
+        paused_at=paused_at, open_pause_ref=open_pause_ref, actual_resources=actual_resources,
+    )
+    cache["report_timeline"] = timeline
+    return timeline
+
+
+def overlapping_segments(
+    segments: Tuple[Tuple[datetime, datetime, _Report], ...],
+) -> Optional[Tuple[Tuple[datetime, datetime, _Report], Tuple[datetime, datetime, _Report]]]:
+    """The first adjacent pair ``(left, right)`` of ``segments`` that overlaps (``left`` ends after ``right`` starts),
+    or None. Segments that only touch end to start do not overlap; equal spans do.
+
+    ``segments`` is in ``occupied_segments`` order (by start). Comparing neighbours is enough: when segments ``i``
+    and ``j > i`` overlap, segment ``i + 1`` starts no later than ``j`` and therefore before ``i`` ends, so ``i`` and
+    ``i + 1`` overlap too. Report writing rejects overlap here, so the replan guard can rely on stored reports not
+    overlapping.
+    """
+    return next(((left, right) for left, right in zip(segments, islice(segments, 1, None)) if left[1] > right[0]), None)
 
 
 def retained_resource_refs(projection: ExecutionProjection) -> Tuple[FrozenSet[str], FrozenSet[str]]:
@@ -178,11 +320,13 @@ def validate_history_chain(history):
 
 
 def validated_correction_history(history):
+    """Each revision in order, with the values before and after it and its own temporary-cover flag."""
     corrections = []
     previous = None
     for row in history:
         corrections.append({"revision_ref": row["revision_ref"], "previous_revision_ref": row["previous_revision_ref"],
-                            "action": row["action"], "before": previous, "after": row["values"], "reason": row["reason"],
+                            "action": row["action"], "before": previous, "after": row["values"],
+                            "temporary_cover": row["temporary_cover"], "reason": row["reason"],
                             "local_operator": row["local_operator"], "declared_operator": row["declared_operator"],
                             "recorded_at": row["revision_at"], "receipt_ref": row["receipt_ref"]})
         previous = row["values"]
@@ -194,7 +338,7 @@ def _validated_report_dto(history):
     return ProductionReport(
         **{key: latest[key] for key in ("report_ref", "report_no", "operation_ref", "recorded_against_task_ref",
                                         "recorded_against_plan_ref", "source", "recorded_at",
-                                        "revision_ref", "local_operator", "declared_operator")},
+                                        "revision_ref", "temporary_cover", "local_operator", "declared_operator")},
         **latest["values"],
         revision_count=len(history),
     )
@@ -218,6 +362,7 @@ def active_report_dto(row) -> ProductionReport:
         remark=row["remark"],
         recorded_at=row["recorded_at"],
         revision_ref=row["current_revision_ref"],
+        temporary_cover=bool(row["temporary_cover"]),
         local_operator=row["current_local_operator"],
         declared_operator=row["current_declared_operator"],
         revision_count=row["revision_count"],
@@ -300,8 +445,22 @@ def _completion(reports, complete):
     return max(report.actual_end for report in reports), "complete_reports"
 
 
-def project_execution(operation, reports, *, current_task_ref, comparison_task_ref, plan_identity):
-    """No writes, synthesized reports, time-derived hours or scheduler invocations."""
+def project_execution(
+    operation,
+    reports,
+    *,
+    current_task_ref,
+    comparison_task_ref,
+    plan_identity,
+    open_pause: Optional[OperationOpenPause],
+    finish_estimate: Optional[str],
+    has_effective_pause: bool,
+):
+    """No writes, synthesized reports, time-derived hours or scheduler invocations.
+
+    ``operation`` is the work ``reports`` are measured against: its ``operation_ref``, ``identity_active``, ``source``,
+    ``piece_id`` and ``batch_quantity``, such as a live operation row or the work a version's task row froze
+    (``ledger_reader.project_archived_operation``)."""
     target, basis, gaps = operation_target(operation)
     totals = report_totals(reports, operation["source"])
     gaps.extend(totals.gaps + quantity_consistency(totals, target))
@@ -321,4 +480,5 @@ def project_execution(operation, reports, *, current_task_ref, comparison_task_r
         first_actual_start=min(totals.starts) if totals.starts else None,
         confirmed_finish=finish, execution_state=state, completion_basis=completion_basis,
         data_quality=quality, reports=reports,
-        remaining_quantity=remaining, data_gaps=gaps)
+        remaining_quantity=remaining, data_gaps=gaps,
+        open_pause=open_pause, finish_estimate=finish_estimate, has_effective_pause=has_effective_pause)

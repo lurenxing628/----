@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -11,6 +11,7 @@ from core.algorithm_contracts.ordering import normalize_batch_order_override
 from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.sort_strategies import WeightedParams
+from core.algorithm_contracts.types import ScheduleSummary
 from core.algorithms.evaluation import compute_metrics
 from core.algorithms.evaluation_completion import PreparedEvaluationContext
 from core.algorithms.greedy.schedule_params import resolve_schedule_params
@@ -84,6 +85,59 @@ class _RequestRecord:
     new_decision_registered: bool = False
 
 
+@dataclass
+class DecodeAccounting:
+    """Shared request-id sequence and real decode/reuse tallies across one run's decode sessions."""
+
+    next_request_id: int = 1
+    actual_decoder_calls: int = 0
+    new_decisions: int = 0
+    reused_decisions: int = 0
+    skipped_requests: int = 0
+    failed_decoder_calls: int = 0
+    request_count: int = 0
+    execution_counts: Dict[str, int] = field(default_factory=dict)
+
+    def allocate_request_id(self) -> int:
+        rid = self.next_request_id
+        self.next_request_id += 1
+        self.request_count += 1
+        return rid
+
+    def record_execution(self, kind: str) -> None:
+        self.execution_counts[kind] = self.execution_counts.get(kind, 0) + 1
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "actual_decoder_calls": self.actual_decoder_calls,
+            "new_decisions": self.new_decisions,
+            "decision_reuses": self.reused_decisions,
+            "skipped_requests": self.skipped_requests,
+            "failed_decoder_calls": self.failed_decoder_calls,
+            "request_count": self.request_count,
+            "execution_counts": dict(self.execution_counts),
+        }
+
+
+def with_pre_excluded_failures(
+    summary: ScheduleSummary,
+    pre_excluded_failures: Sequence[Dict[str, Any]],
+) -> ScheduleSummary:
+    """将求解前班段准入隔离的结构化失败明细合入求解摘要，按新增失败工序去重计数，保持 ``total_ops == scheduled_ops + failed_ops``。"""
+    if not pre_excluded_failures:
+        return summary
+    existing_op_ids = {detail["op_id"] for detail in summary.failure_details}
+    added_op_ids = {detail["op_id"] for detail in pre_excluded_failures} - existing_op_ids
+    extra_count = len(added_op_ids)
+    return replace(
+        summary,
+        success=False,
+        total_ops=summary.total_ops + extra_count,
+        failed_ops=summary.failed_ops + extra_count,
+        failure_details=[*summary.failure_details, *pre_excluded_failures],
+    )
+
+
 class SharedDecodeSession:
     """One optimizer run's scope: its decode inputs, request identity and costs.
 
@@ -98,21 +152,25 @@ class SharedDecodeSession:
     def __init__(
         self, *, archive: Any, budget: SharedSearchBudget, scheduler: GreedyScheduler, operations: Any, batches: Any,
         required_hours_by_op_id: Mapping[int, float], seed_results: Any,
-        outside_occupancies: Tuple[ResourceOccupancy, ...], downtime_map: Any, resource_pool: ResourcePool,
+        historical_occupancies: Tuple[ResourceOccupancy, ...], downtime_map: Any, resource_pool: ResourcePool,
         graph_ready_context: Optional[Dict[str, Any]], start_dt: datetime, end_date: date,
         readiness_gate_enabled: bool,
         event_sink: Callable[[Dict[str, Any]], int],
         evaluation_context: PreparedEvaluationContext,
+        accounting: DecodeAccounting,
+        pre_excluded_failures: Sequence[Dict[str, Any]],
     ) -> None:
         self.archive, self.budget, self.scheduler = archive, budget, scheduler
         self.operations = operations
         self.start_dt, self.end_date = start_dt, end_date
         self.readiness_gate_enabled = readiness_gate_enabled
         self.event_sink = event_sink
+        self.accounting = accounting
+        self.pre_excluded_failures: Tuple[Dict[str, Any], ...] = tuple(pre_excluded_failures)
         self.native_preparation = prepare_native_schedule_inputs(
             downtime_map, scheduler=scheduler, operations=operations, batches=batches,
             required_hours_by_op_id=required_hours_by_op_id, seed_results=seed_results,
-            outside_occupancies=outside_occupancies, resource_pool=resource_pool,
+            historical_occupancies=historical_occupancies, resource_pool=resource_pool,
             graph_ready_context=graph_ready_context,
         )
         self.evaluation_context = evaluation_context
@@ -125,12 +183,18 @@ class SharedDecodeSession:
         self._last_resources_ops: Optional[Tuple[Tuple[Tuple[int, str, str], ...], List[Any]]] = None
         self._records: Dict[DecodeRequest, _RequestRecord] = {}
         self._by_id: Dict[int, _RequestRecord] = {}
-        self.actual_decoder_calls = 0
-        self.new_decisions = 0
-        self.reused_decisions = 0
-        self.skipped_requests = 0
-        self.failed_decoder_calls = 0
-        self._execution_counts: Dict[str, int] = {}
+
+    @property
+    def actual_decoder_calls(self) -> int:
+        return self.accounting.actual_decoder_calls
+
+    @property
+    def new_decisions(self) -> int:
+        return self.accounting.new_decisions
+
+    @property
+    def reused_decisions(self) -> int:
+        return self.accounting.reused_decisions
 
     def _request(self, kwargs: Dict[str, Any]) -> Tuple[DecodeRequest, Any, Dict[str, int], Any, Any, Any]:
         pair_rank = kwargs["resource_pair_rank"]
@@ -201,7 +265,7 @@ class SharedDecodeSession:
     def _record(self, request: DecodeRequest) -> _RequestRecord:
         record = self._records.get(request)
         if record is None:
-            record = _RequestRecord(len(self._by_id) + 1, request)
+            record = _RequestRecord(self.accounting.allocate_request_id(), request)
             self._records[request] = record
             self._by_id[record.request_id] = record
         return record
@@ -226,7 +290,7 @@ class SharedDecodeSession:
 
     def _skip(self, record: _RequestRecord, *, reason: str, objective_name: str, started: float,
               error: Optional[SharedSearchSkip] = None) -> None:
-        self.skipped_requests += 1
+        self.accounting.skipped_requests += 1
         receipt = self._receipt(record, "decode_skipped", verified=False, calls=0,
                                 elapsed_ms=max((self.budget.clock() - started) * 1000, 0), reason=reason)
         self._event(record, receipt, objective_name=objective_name)
@@ -252,7 +316,7 @@ class SharedDecodeSession:
         if verified_decode is not None and not needs_capture:
             if verified_decode.entry_id in self.archive:
                 candidate = self.archive.view(verified_decode.entry_id, objective=objective_name)
-                self.reused_decisions += 1
+                self.accounting.reused_decisions += 1
                 receipt = self._receipt(record, "decision_reused", verified=True, calls=0,
                                         elapsed_ms=max((clock() - started) * 1000, 0))
                 self._event(record, receipt, objective_name=objective_name)
@@ -284,18 +348,19 @@ class SharedDecodeSession:
                 self.budget.reject("time_budget")
             except SharedSearchSkip as exc:
                 self._skip(record, reason=exc.reason, objective_name=objective_name, started=started, error=exc)
-        self.actual_decoder_calls += 1
-        self._execution_counts[kind] = self._execution_counts.get(kind, 0) + 1
+        self.accounting.actual_decoder_calls += 1
+        self.accounting.record_execution(kind)
         try:
             res, summ, fallback_counts = self._decode(schedule_kwargs, params, batch_order, operations, pool, context)
+            summ = with_pre_excluded_failures(summ, self.pre_excluded_failures)
             metrics = compute_metrics(res, prepared=self.evaluation_context,
                                       seed_occupancies_by_op_id=self.native_preparation.seed_occupancies_by_op_id,
-                                      outside_occupancies=self.native_preparation.outside_occupancies,
+                                      historical_occupancies=self.native_preparation.historical_occupancies,
                                       failure_details=summ.failure_details)
         except Exception as exc:
             elapsed = max(clock() - call_started, 0)
             self.budget.record_decode(cost_kind, elapsed, unpruned_sgs=unpruned_sgs)
-            self.failed_decoder_calls += 1
+            self.accounting.failed_decoder_calls += 1
             receipt = self._receipt(record, kind, verified=False, calls=1, elapsed_ms=elapsed * 1000,
                                     reason=type(exc).__name__)
             self._event(record, receipt, objective_name=objective_name)
@@ -340,7 +405,7 @@ class SharedDecodeSession:
         new = record.exploration_requested and not record.new_decision_registered
         if new:
             record.new_decision_registered = True
-            self.new_decisions += 1
+            self.accounting.new_decisions += 1
         if record.source_runtime_ms is None:
             value = candidate.get("runtime_ms")
             record.source_runtime_ms = value if value is not None else record.original_decode_ms
@@ -371,10 +436,7 @@ class SharedDecodeSession:
         }
 
     def stats(self) -> Dict[str, Any]:
-        return {"actual_decoder_calls": self.actual_decoder_calls, "new_decisions": self.new_decisions,
-                "decision_reuses": self.reused_decisions, "skipped_requests": self.skipped_requests,
-                "failed_decoder_calls": self.failed_decoder_calls, "request_count": len(self._records),
-                "execution_counts": dict(self._execution_counts)}
+        return self.accounting.stats()
 
 
 def decode_and_metrics(
@@ -408,4 +470,4 @@ def decode_and_metrics(
     )
 
 
-__all__ = ["DecodeRequest", "DecodedEvaluation", "SharedDecodeSession", "decode_and_metrics"]
+__all__ = ["DecodeAccounting", "DecodeRequest", "DecodedEvaluation", "SharedDecodeSession", "decode_and_metrics"]

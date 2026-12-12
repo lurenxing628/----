@@ -1,10 +1,12 @@
 """Scheduler-owned current official plan identity for execution readers."""
 
+from typing import Any, Dict, Mapping, Optional
+
 from core.services.common.plan_catalog import PlanCatalog
 
 
-def current_execution_plan(catalog: PlanCatalog):
-    history = catalog.repo.latest_history_row()
+def official_plan_identity(history: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Build the ledger's official plan identity from one ``ScheduleHistory`` row (online or archived)."""
     if history is None:
         return None
     return {
@@ -18,3 +20,7 @@ def current_execution_plan(catalog: PlanCatalog):
         "baseline_ref": None,
         "blocked_reasons": [],
     }
+
+
+def current_execution_plan(catalog: PlanCatalog) -> Optional[Dict[str, Any]]:
+    return official_plan_identity(catalog.repo.latest_history_row())

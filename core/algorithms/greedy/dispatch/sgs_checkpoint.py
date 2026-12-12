@@ -225,7 +225,7 @@ def decode_input_signature(*, operations: Sequence[OpForScheduleAlgo], batch_ord
         fixed["contexts"][context_key],
         readiness_gate_enabled,
         prepared_inputs.checkpoint_calendar_component(), tuple(warnings),
-        fixed["outside"],
+        fixed["historical"],
     ]
     return tuple(parts)
 

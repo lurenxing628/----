@@ -70,6 +70,8 @@ class CandidatePlan:
     dispatch_mode: str
     representative_objectives: List[str]
     evaluations: Dict[str, Dict[str, Any]]
+    # 有在用底盘时取 RunCandidateStrategyRole 三值之一；首次无基线排产为 None（真实二态）。
+    strategy_role: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,7 @@ class CandidateComparisonOutcome:
     primary_objective: str
     unified_process: Dict[str, Any]
     target_objectives: List[str]
+    strategy_cards: Optional[Dict[str, Any]] = None
 
 
 __all__ = [

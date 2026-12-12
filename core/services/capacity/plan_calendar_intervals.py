@@ -15,6 +15,17 @@ def interval_microseconds(start: datetime, end: datetime) -> int:
     return (end - start) // _MICROSECOND
 
 
+def hours_microseconds(hours: float) -> int:
+    """Restore hours derived from datetimes to the integer microseconds they came from.
+
+    Plan, calendar and delivery durations are integer microseconds of local datetimes, published as those counts
+    divided by ``HOUR_MICROSECONDS`` (a derived field subtracts two such values). Within the calendar window and a
+    real workshop's summed load or tardiness, the float error stays far below half a microsecond, so rounding returns
+    the exact integer. Totals and differences add these integers and convert to hours once, so equal workloads and
+    equal tardiness stay equal instead of differing by a regrouped binary tail."""
+    return round(hours * HOUR_MICROSECONDS)
+
+
 def instant(value):
     parsed = parse_local_datetime(value)
     if parsed is None:

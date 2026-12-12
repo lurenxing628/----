@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.algorithm_contracts.material_release import bound_violation_code, window_deadline_label
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
 from core.algorithm_contracts.value_domains import EXTERNAL, MERGED
 from core.algorithm_runtime.algo_stats import increment_counter
@@ -83,12 +84,12 @@ def schedule_external(
     start, end = external_candidate_window(
         calendar, external_group_cache, op=op, prev_end=batch_progress.get(bid, base_time),
     )
-    if end_dt_exclusive is not None and end >= end_dt_exclusive:
-        deadline = (end_dt_exclusive - timedelta(seconds=1)).strftime("%Y-%m-%d")
+    violation = bound_violation_code(start, end, end_dt_exclusive=end_dt_exclusive, finish_by=op.fixed_finish_by)
+    if violation is not None:
         return None, {
-            "code": "schedule_window_exceeded",
+            "code": violation,
             "source": EXTERNAL,
-            "deadline": deadline,
+            "deadline": window_deadline_label(violation, end_dt_exclusive=end_dt_exclusive, finish_by=op.fixed_finish_by),
             "estimated_end_time": end.strftime("%Y-%m-%d %H:%M"),
             "ext_merge_mode": op.ext_merge_mode,
             "ext_group_id": op.ext_group_id,

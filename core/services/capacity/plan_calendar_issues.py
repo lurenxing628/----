@@ -5,8 +5,6 @@ _MESSAGES = {
     "calendar_range_limit": "查询的日期范围太大，班表读不完。请缩小时间范围后重试。",
     "calendar_cell_limit": "设备人员和日期的组合太多，算不完。请缩小时间范围后重试。",
     "calendar_fact_limit": "要读的班表或设备人员记录超过上限。请缩小时间范围后重试。",
-    "execution_report_limit": "要读的现场报工记录超过上限，实占时段和负荷暂无法展开。请缩小时间范围后重试。",
-    "execution_seed_unavailable": "部分保留实绩工序的报工或实际设备人员资料不完整，实占时段和负荷暂无法展开。请到现场记录或资料总览核对。",
     "resource_missing": "这条安排关联的设备或人员记录找不到，产能算不出来。请到资料总览核对。",
     "calendar_unavailable": "班表资料不完整，可排时长暂无数据。请到工作日历核对。",
     "zero_available_capacity": "此时段没有可排时间，无法计算占用比例。",

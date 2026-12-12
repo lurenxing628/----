@@ -6,10 +6,20 @@
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from core.algorithm_contracts.fixed_topology import (
+    BatchTopologyBounds,
+    ReachableFixedWindows,
+    TopologyBounds,
+    build_batch_topology_bounds_from_entries,
+    reachable_endpoint_pairs,
+    topological_order,
+    topology_bounds,
+)
 from core.algorithm_contracts.ordering import (
     clean_resource_id,
     operation_sort_key,
@@ -66,7 +76,8 @@ class GreedyScheduler:
         warnings = list(prepared_inputs.warnings)
         batches = prepared_inputs.batches
         machine_downtimes = prepared_inputs.normalized_machine_downtimes
-        sorted_ops = sorted(operations, key=lambda op: operation_sort_key(op, batch_order))
+        bound_ops = [prepared_inputs.operation_with_fixed_window(op) for op in operations]
+        sorted_ops = sorted(bound_ops, key=lambda op: operation_sort_key(op, batch_order))
         checkpoint_signature = None
         if decode_resume is not None or decode_checkpoints is not None:
             checkpoint_signature = decode_input_signature(
@@ -129,18 +140,41 @@ def _normalize_machine_downtimes(machine_downtimes: Dict[str, List[Tuple[datetim
     }
 
 
+def _seed_fixed_windows(
+    seed_results: List[ScheduleResult], seed_group_keys: Mapping[int, Any], graph_ready_context: Any,
+) -> Tuple[Optional[ReachableFixedWindows], Dict[str, BatchTopologyBounds]]:
+    """Seeds bound the operations they precede or follow: along the graph's real precedence (ordinary chain, piece
+    graph or both) when the run has one, otherwise by in-batch sequence."""
+    if not seed_results:
+        return None, {}
+    if graph_ready_context is not None:
+        predecessors = graph_ready_context["predecessor_op_ids_by_op_id"]
+        successors = graph_ready_context["successor_op_ids_by_op_id"]
+        return ReachableFixedWindows(*reachable_endpoint_pairs(
+            topological_order(predecessors, successors), predecessors, successors,
+            finishes={seed.op_id: (seed.end_time, seed_group_keys.get(seed.op_id)) for seed in seed_results},
+            starts={seed.op_id: (seed.start_time, seed_group_keys.get(seed.op_id)) for seed in seed_results},
+        )), {}
+    entries_by_batch: Dict[str, List[Tuple[int, TopologyBounds, Any]]] = defaultdict(list)
+    for seed in seed_results:
+        bounds = topology_bounds(first_actual_start=None, interval=(seed.start_time, seed.end_time), finish_basis="seed")
+        entries_by_batch[seed.batch_id].append((seed.seq, bounds, seed_group_keys.get(seed.op_id)))
+    return None, build_batch_topology_bounds_from_entries(entries_by_batch)
+
+
 def prepare_native_schedule_inputs(
     machine_downtimes: Dict[str, List[Tuple[datetime, datetime]]], *, scheduler: GreedyScheduler,
     operations: List[OpForScheduleAlgo], batches: Dict[str, Batch], required_hours_by_op_id: Mapping[int, float],
-    seed_results: List[ScheduleResult], outside_occupancies: Tuple[ResourceOccupancy, ...],
+    seed_results: List[ScheduleResult], historical_occupancies: Tuple[ResourceOccupancy, ...],
     resource_pool: ResourcePool, graph_ready_context: Any,
 ) -> NativeSchedulePreparation:
     """``required_hours_by_op_id`` holds the run's standard hours of every internal operation it schedules.
 
-    ``operations`` are the run's operations to schedule; its seeds are the held and completed operations, which the
-    run input keeps apart from them and keys by operation ID, one seed per operation (``prepare_runtime_seeds``).
-    ``outside_occupancies`` is completed actual production outside the run that still holds machines and operators
-    in its window: every decode starts with it occupied, and it yields no result row.
+    ``operations`` are the run's operations to schedule; its seeds are the held, completed and WIP-continuation
+    operations, which the run input keeps apart from them and keys by operation ID, one seed per operation
+    (``prepare_runtime_seeds``). ``historical_occupancies`` is historical actual production (completed actuals
+    outside the run plus history segments of paused operations) that still holds machines and operators without
+    advancing batch progress or yielding result rows.
     """
     calendar = scheduler.calendar
     fallback_counts: Dict[str, int] = {}
@@ -158,10 +192,12 @@ def prepare_native_schedule_inputs(
         output_result = seed_result_for_output(seed)
         seed_applications.append(PreparedSeedApplication(output_result, occupancies))
         seed_occupancies_by_op_id[output_result.op_id] = occupancies
+    seed_group_keys = seed_external_group_keys(seed_results)
     rebuild_external_group_cache_from_seeds(
         seed_results=seed_results, external_group_cache=external_seed_cache,
-        warnings=warnings, fallback_counts=fallback_counts, seed_group_keys=seed_external_group_keys(seed_results),
+        warnings=warnings, fallback_counts=fallback_counts, seed_group_keys=seed_group_keys,
     )
+    seed_graph_windows, seed_topology_bounds = _seed_fixed_windows(seed_results, seed_group_keys, graph_ready_context)
     # Each decode request brings its own score switch and keys; only the static graph facts are compiled here.
     topology = None if graph_ready_context is None else prepare_graph_ready_topology(graph_ready_context)
     preparation = NativeSchedulePreparation(
@@ -169,10 +205,11 @@ def prepare_native_schedule_inputs(
         registered_operations={id(op): op for op in operations}, batches=batches,
         seed_results=seed_results, seed_applications=tuple(seed_applications),
         seed_occupancies_by_op_id=MappingProxyType(seed_occupancies_by_op_id),
-        outside_occupancies=outside_occupancies,
+        historical_occupancies=historical_occupancies,
         seed_external_group_cache=external_seed_cache, resource_pool=resource_pool,
         graph_ready_context=graph_ready_context,
         warnings=tuple(warnings), fallback_counts=fallback_counts, topology=topology,
+        seed_graph_windows=seed_graph_windows, seed_topology_bounds=MappingProxyType(seed_topology_bounds),
     )
     grouped: Dict[str, List[OpForScheduleAlgo]] = {}
     for op in operations:

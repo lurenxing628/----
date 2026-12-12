@@ -46,47 +46,34 @@ def arrival_day(value):
 
 @dataclass(frozen=True)
 class StageTargetProblem:
-    """分阶段用料目标工序的归属异常结论：排产检查、批次关联、物料保存、批量复制与详情投影共用同一事实源。"""
+    """分阶段用料目标工序的归属异常结论：排产检查与物料保存共用同一事实源。"""
 
     code: str
-    label: str
     message: str
 
-    def issue(self, *, field: Optional[str] = None) -> Dict[str, str]:
-        result = {"code": self.code, "message": self.message}
-        if field is not None:
-            result["field"] = field
-        return result
+    def issue(self) -> Dict[str, str]:
+        return {"code": self.code, "message": self.message}
 
 
 _STAGE_TARGET_PROBLEMS = {
     "foreign": StageTargetProblem(
         code="material_stage_invalid",
-        label="使用工序归属异常",
         message="使用工序不属于当前批次，请重新选择本批工序或改为开工前用料。",
     ),
     "piece": StageTargetProblem(
         code="material_stage_invalid",
-        label="使用工序为单件分支",
         message="分阶段用料请选择整批工序，单件分支须先合并核对。",
     ),
 }
 
 
-def classify_stage_target(
-    batch_id: str, target_operation: Optional[Mapping[str, Any]]
-) -> Tuple[bool, Optional[StageTargetProblem]]:
-    """唯一共享的分阶段用料目标工序归属判定：返回 ``(是否属于本批, 归属异常结论)``。"""
-    if target_operation is None or target_operation["batch_id"] != batch_id:
-        return False, _STAGE_TARGET_PROBLEMS["foreign"]
-    if target_operation["piece_id"] is not None:
-        return True, _STAGE_TARGET_PROBLEMS["piece"]
-    return True, None
-
-
 def stage_target_problem(batch_id: str, target_operation: Optional[Mapping[str, Any]]) -> Optional[StageTargetProblem]:
     """唯一共享的分阶段用料目标工序归属判定：目标必须存在、属于本批且为整批工序（piece_id 为空）。"""
-    return classify_stage_target(batch_id, target_operation)[1]
+    if target_operation is None or target_operation["batch_id"] != batch_id:
+        return _STAGE_TARGET_PROBLEMS["foreign"]
+    if target_operation["piece_id"] is not None:
+        return _STAGE_TARGET_PROBLEMS["piece"]
+    return None
 
 
 _MATERIAL_REVIEW_MESSAGE = "批次数量或用料口径尚未核对，请在物料需求中核对并保存后再排产或拆批。"
@@ -595,8 +582,6 @@ class MaterialRelease:
         readiness = self.readiness
         readiness.verify_review(batch, required=True)
         rows = readiness.requirements[batch["batch_id"]]
-        if not rows:
-            raise WorkbenchCommandRejected("material_requirements_missing", "请先登记物料需求，再预览可开工数量。")
         total = Decimal(batch["quantity"])
         self._ensure_valid_stages(batch["batch_id"])
         amounts = [(readiness.available(row, day), readiness.amount(row, "required_qty")) for row in rows]

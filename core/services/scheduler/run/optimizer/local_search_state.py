@@ -24,20 +24,20 @@ class LocalSearchState:
     # outside occupancies.
     due_batches: Tuple[PreparedBatchDue, ...]
     seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]]
-    outside_occupancies: Tuple[ResourceOccupancy, ...]
+    historical_occupancies: Tuple[ResourceOccupancy, ...]
     current_facts: LocalSearchResultFacts
     best_facts: LocalSearchResultFacts
 
     @classmethod
     def from_best(cls, best: Dict[str, Any], *, due_batches: Tuple[PreparedBatchDue, ...],
                   seed_occupancies_by_op_id: Mapping[int, Tuple[ResourceOccupancy, ...]],
-                  outside_occupancies: Tuple[ResourceOccupancy, ...]) -> LocalSearchState:
+                  historical_occupancies: Tuple[ResourceOccupancy, ...]) -> LocalSearchState:
         facts = LocalSearchResultFacts(
             best["results"],
             due_batches=due_batches,
             finish_by_batch=best["metrics"]._finish_by_batch,
             seed_occupancies_by_op_id=seed_occupancies_by_op_id,
-            outside_occupancies=outside_occupancies,
+            historical_occupancies=historical_occupancies,
         )
         return cls(
             current=best,
@@ -46,7 +46,7 @@ class LocalSearchState:
             current_resource_pair_rank=best["resource_pair_rank"],
             due_batches=due_batches,
             seed_occupancies_by_op_id=seed_occupancies_by_op_id,
-            outside_occupancies=outside_occupancies,
+            historical_occupancies=historical_occupancies,
             current_facts=facts,
             best_facts=facts,
         )
@@ -57,7 +57,7 @@ class LocalSearchState:
             due_batches=self.due_batches,
             finish_by_batch=candidate["metrics"]._finish_by_batch,
             seed_occupancies_by_op_id=self.seed_occupancies_by_op_id,
-            outside_occupancies=self.outside_occupancies,
+            historical_occupancies=self.historical_occupancies,
         )
 
     def accept_current(self, candidate: Dict[str, Any]) -> None:

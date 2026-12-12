@@ -1,26 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any, Dict, List, Optional
-
-
-def group_seed_operations_by_batch(seed_operations: List[Any]) -> Dict[str, List[Any]]:
-    grouped: Dict[str, List[Any]] = {}
-    for op in seed_operations:
-        grouped.setdefault(op.batch_id, []).append(op)
-    return grouped
-
-
-def window_anchors_by_batch(schedule_map: Dict[int, Dict[str, Any]],
-                            op_by_id: Dict[int, Any]) -> Dict[str, Dict[Optional[str], int]]:
-    """{批次: {分件号（None 为不分件或共同工序）: 窗口里这一件最大的工序号}}。"""
-    anchors: Dict[str, Dict[Optional[str], int]] = {}
-    for oid in schedule_map.keys():
-        op0 = op_by_id[int(oid)]
-        pieces = anchors.setdefault(op0.batch_id, {})
-        piece = op0.piece_id
-        pieces[piece] = max(pieces.get(piece, 0), op0.seq)
-    return anchors
 
 
 def prefix_op_ids_for_anchors(operations: List[Any], anchors: Dict[Optional[str], int]) -> List[int]:
@@ -37,14 +17,3 @@ def prefix_op_ids_for_anchors(operations: List[Any], anchors: Dict[Optional[str]
         for op in operations
         if op.seq <= (top if op.piece_id is None else max(common_bound, anchors.get(op.piece_id, 0)))
     ]
-
-
-def rows_in_window(start: datetime, end: datetime,
-                   schedule_map: Dict[int, Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
-    """和时段重叠的原安排（开工即完工的按时刻落在时段内）才决定一批要保留到第几道。"""
-    result = {}
-    for oid, row in schedule_map.items():
-        begin, finish = row["_parsed_times"]
-        if begin < end and (finish > start or begin == finish >= start):
-            result[oid] = row
-    return result

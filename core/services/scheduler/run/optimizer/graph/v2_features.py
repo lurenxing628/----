@@ -10,7 +10,7 @@ from core.algorithm_contracts.date_parsers import due_exclusive
 from core.algorithm_contracts.material_release import released_start
 from core.algorithm_contracts.priority_constants import PRIORITY_WEIGHT
 from core.algorithm_contracts.types import OpForScheduleAlgo
-from core.algorithm_contracts.value_domains import EXTERNAL, MERGED
+from core.algorithm_contracts.value_domains import EXTERNAL, INTERNAL, MERGED
 from core.services.scheduler.run.optimizer.graph_ready_feature_basis import (
     BATCH_WORKLOAD_BASIS,
     SUCCESSOR_WORKLOAD_BASIS,
@@ -124,7 +124,7 @@ def _prepare_common_features(metrics, *, op_by_id, batches, start_dt, downtime_m
         # The decode's fixed occupancies (prepare_run_state): outside actual production and the seed applications.
         "resource_blocking": FixedResourceBlockingFacts(
             downtime_map=downtime_map,
-            occupancies=chain(native_preparation.outside_occupancies,
+            occupancies=chain(native_preparation.historical_occupancies,
                               *(app.occupancies for app in native_preparation.seed_applications)),
             resource_candidates_for=native_preparation.resource_candidates_for),
         "capacity_by_window": {},
@@ -160,10 +160,12 @@ def _enrich_feature_basis(*, batches, start_dt, calendar_service,
         return None
     op_by_id, metrics_by_op_id, duration_by_op_id = prepared["operations"], prepared["metrics"], prepared["durations"]
     out: Dict[int, Dict[str, Any]] = {}
+    resource_blocking = prepared["resource_blocking"]
     signals = _workload_signals(
         feature_basis, op_by_id, duration_by_op_id, batches=batches, start_dt=start_dt,
         graph_ready_context=graph_ready_context, seed_results=seed_results, calendar_service=calendar_service,
         work_buckets=prepared["work_buckets"], release_by_op_id=prepared["release_by_op_id"],
+        resource_candidates_for=resource_blocking.resource_candidates_for,
         budget=budget)
     if signals is None:
         return None
@@ -192,15 +194,20 @@ def _enrich_feature_basis(*, batches, start_dt, calendar_service,
                 start_dt=capacity_start_dt,
                 due_exclusive=parsed_due_exclusive,
             )
-            window_key = (
-                op.source,
-                op.machine_id,
-                op.operator_id,
-                op.op_type_id,
-                batch.priority,
-                capacity_start_dt,
-                window_end,
-            )
+            if op.source != INTERNAL:
+                resource_candidates = None
+                machine_operators = None
+                window_key: Tuple[Any, ...] = (op.source,)
+            else:
+                resource_candidates = resource_blocking.resource_candidates_for(op)
+                machine_operators = resource_blocking.machine_operators(op, candidates=resource_candidates)
+                window_key = (
+                    bool(resource_candidates.machines),
+                    machine_operators,
+                    batch.priority,
+                    capacity_start_dt,
+                    window_end,
+                )
             if window_key not in capacity_by_window:
                 capacity_by_window[window_key] = residual_capacity_for_operation(
                     op,
@@ -208,7 +215,9 @@ def _enrich_feature_basis(*, batches, start_dt, calendar_service,
                     start_dt=capacity_start_dt,
                     window_end=window_end,
                     calendar_service=calendar_service,
-                    prepared=prepared["resource_blocking"],
+                    prepared=resource_blocking,
+                    resource_candidates=resource_candidates,
+                    machine_operators=machine_operators,
                 )
             capacity = capacity_by_window[window_key]
             # A baseline row orders by its batch's deadline from the run start, already on the base row.

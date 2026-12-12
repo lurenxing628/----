@@ -1,13 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from core.algorithm_contracts.material_release import (
+    FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
+    window_deadline_label,
+)
 from core.algorithm_contracts.resource_pool import ResourcePool
 from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
 from core.algorithm_contracts.value_domains import INTERNAL
 from core.algorithm_runtime.algo_stats import increment_counter
 from core.algorithm_runtime.auto_assign_contract import (
+    AUTO_ASSIGN_REASON_FIXED_SUCCESSOR_BLOCKED,
     AUTO_ASSIGN_REASON_MISSING_MACHINE_POOL,
     AUTO_ASSIGN_REASON_WINDOW_BLOCKED,
 )
@@ -17,6 +22,7 @@ from core.algorithm_runtime.internal_slot import InternalSlotEstimate, estimate_
 from core.algorithm_runtime.resource_quality import MachineTypeState
 from core.algorithm_runtime.slot_overlap_reuse import SlotOverlapReuse
 from core.models.batch import Batch
+from core.models.scheduler_public_errors import CALENDAR_NO_WORKING_TIME
 
 if TYPE_CHECKING:
     from .dispatch.sgs_score_cache import SgsScoreCache
@@ -84,8 +90,14 @@ def schedule_internal_operation(
             total_hours_base=total_hours_by_op_id[op.id],
             overlap_reuse=overlap_reuse,
         )
-    if estimate.blocked_by_window:
-        return None, _window_blocked_failure(end_time=estimate.end_time, end_dt_exclusive=end_dt_exclusive)
+    if estimate.window_block_code is not None:
+        return None, _window_blocked_failure(
+            code=estimate.window_block_code,
+            end_time=estimate.end_time,
+            end_time_proven=estimate.end_time_proven,
+            end_dt_exclusive=end_dt_exclusive,
+            finish_by=op.fixed_finish_by,
+        )
 
     if occupy_resource(machine_timeline, machine_id, estimate.start_time, estimate.end_time) and score_cache is not None:
         score_cache.observe_occupation(machine_timeline, machine_id, estimate.start_time, estimate.end_time)
@@ -126,10 +138,20 @@ def _resolve_internal_resources(
             # The scoring probe of this very round already chose the pair and its slot against the unchanged state.
             increment_counter(fallback_counts, "internal_auto_assign_success_count")
             return scored.resources[0], scored.resources[1], scored.estimate, None
-        if scored.auto_assign_reason == AUTO_ASSIGN_REASON_WINDOW_BLOCKED:
-            increment_counter(fallback_counts, "auto_assign_window_blocked_count")
+        if scored.auto_assign_reason in (
+            AUTO_ASSIGN_REASON_WINDOW_BLOCKED,
+            AUTO_ASSIGN_REASON_FIXED_SUCCESSOR_BLOCKED,
+            CALENDAR_NO_WORKING_TIME,
+        ):
+            if scored.auto_assign_reason == AUTO_ASSIGN_REASON_WINDOW_BLOCKED:
+                increment_counter(fallback_counts, "auto_assign_window_blocked_count")
             increment_counter(fallback_counts, "internal_auto_assign_failed_count")
-            return "", "", None, _auto_assign_failure_detail(reason=AUTO_ASSIGN_REASON_WINDOW_BLOCKED)
+            return "", "", None, _auto_assign_failure_detail(
+                reason=scored.auto_assign_reason,
+                estimate=scored.estimate,
+                end_dt_exclusive=end_dt_exclusive,
+                finish_by=op.fixed_finish_by,
+            )
 
     attempt = auto_assign_resources(
         op=op,
@@ -149,10 +171,42 @@ def _resolve_internal_resources(
         increment_counter(fallback_counts, "internal_auto_assign_success_count")
         return attempt.machine_id, attempt.operator_id, attempt.estimate, None
     increment_counter(fallback_counts, "internal_auto_assign_failed_count")
-    return "", "", None, _auto_assign_failure_detail(reason=attempt.reason)
+    return "", "", None, _auto_assign_failure_detail(
+        reason=attempt.reason,
+        estimate=attempt.estimate,
+        end_dt_exclusive=end_dt_exclusive,
+        finish_by=op.fixed_finish_by,
+    )
 
 
-def _auto_assign_failure_detail(*, reason: str) -> Dict[str, Any]:
+def _auto_assign_failure_detail(
+    *,
+    reason: str,
+    estimate: Optional[InternalSlotEstimate],
+    end_dt_exclusive: Optional[datetime],
+    finish_by: Optional[datetime],
+) -> Dict[str, Any]:
+    if reason == AUTO_ASSIGN_REASON_FIXED_SUCCESSOR_BLOCKED:
+        assert estimate is not None
+        detail: Dict[str, Any] = {
+            "code": FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
+            "source": INTERNAL,
+            "auto_assign_reason": reason,
+            "deadline": window_deadline_label(
+                FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
+                end_dt_exclusive=end_dt_exclusive,
+                finish_by=finish_by,
+            ),
+        }
+        if estimate.end_time_proven:
+            detail["estimated_end_time"] = estimate.end_time.strftime("%Y-%m-%d %H:%M")
+        return detail
+    if reason == CALENDAR_NO_WORKING_TIME:
+        return {
+            "code": CALENDAR_NO_WORKING_TIME,
+            "source": INTERNAL,
+            "auto_assign_reason": reason,
+        }
     if reason == AUTO_ASSIGN_REASON_MISSING_MACHINE_POOL:
         code = "auto_assign_resource_pool_incomplete"
     elif reason == AUTO_ASSIGN_REASON_WINDOW_BLOCKED:
@@ -199,14 +253,27 @@ def _estimate_internal(
     )
 
 
-def _window_blocked_failure(*, end_time: datetime, end_dt_exclusive: Optional[datetime]) -> Dict[str, Any]:
-    deadline = (end_dt_exclusive - timedelta(seconds=1)).strftime("%Y-%m-%d") if end_dt_exclusive else "-"
-    return {
-        "code": "schedule_window_exceeded",
+def _window_blocked_failure(
+    *,
+    code: str,
+    end_time: datetime,
+    end_time_proven: bool,
+    end_dt_exclusive: Optional[datetime],
+    finish_by: Optional[datetime],
+) -> Dict[str, Any]:
+    if code == CALENDAR_NO_WORKING_TIME:
+        return {
+            "code": CALENDAR_NO_WORKING_TIME,
+            "source": INTERNAL,
+        }
+    detail: Dict[str, Any] = {
+        "code": code,
         "source": INTERNAL,
-        "deadline": deadline,
-        "estimated_end_time": end_time.strftime("%Y-%m-%d %H:%M"),
+        "deadline": window_deadline_label(code, end_dt_exclusive=end_dt_exclusive, finish_by=finish_by),
     }
+    if end_time_proven:
+        detail["estimated_end_time"] = end_time.strftime("%Y-%m-%d %H:%M")
+    return detail
 
 
 def _build_internal_result(*, op: OpForScheduleAlgo, batch_id: str, machine_id: str, operator_id: str, estimate: Any) -> ScheduleResult:
