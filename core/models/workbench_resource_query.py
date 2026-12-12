@@ -12,7 +12,7 @@ RESOURCE_KINDS = ("op_type", "machine", "operator", "supplier", "machine_group",
 
 def resource_kind(kind):
     if kind not in RESOURCE_KINDS:
-        raise WorkbenchCommandRejected("entity_not_found", "没有这个资源页面。请从左边的资料总览重新进入。", 404)
+        raise WorkbenchCommandRejected("entity_not_found", "没有这个资源页面。请从左侧基础资料菜单重新进入。", 404)
     return kind
 
 

@@ -32,8 +32,11 @@ PREPARATION_ALLOCATION_LABELS = {
 #: 工时计算方式。WorkbenchTerms.effort_basis_labels（契约钉住）。
 EFFORT_BASIS_LABELS = {"runtime_requirement_v1": "排产时保存的工时需求", "archived_operation_standard": "保存的工序标准"}
 #: 工时资料状态（工序变化“工时状态”、两侧所需工时与准备需求的“工时资料状态”“归档标准状态”）。页面同一格：外协工序写
-#: “外协按周期”（RunOperationEffort.jsx 的 hours 与 Standard、TrialResults.jsx 的工时格）。WorkbenchTerms.effort_states（契约钉住）。
-EFFORT_STATE_LABELS = {"complete": "完整", "partial": "部分", "unavailable": "缺少资料", "not_applicable": "外协按周期"}
+#: “外协按周期”，在制续占工序写“按预计完工续占，本次不计标准工时”（RunOperationEffort.jsx 的 hours 与 Standard、TrialResults.jsx 的工时格）。WorkbenchTerms.effort_states（契约钉住）。
+EFFORT_STATE_LABELS = {
+    "complete": "完整", "partial": "部分", "unavailable": "缺少资料",
+    "not_applicable": "外协按周期", "retained_continuation": "按预计完工续占，本次不计标准工时",
+}
 #: 需求来源类型（evidence_source.kind）。RunOperationEffort.jsx 的 Source 组件内的 labels，页面写在函数里，契约用例读不到。
 EFFORT_EVIDENCE_SOURCE_LABELS = {
     "run": "排产记录", "candidate": "候选记录", "trial": "试调记录", "scenario": "试调记录", "official": "正式计划记录",
@@ -52,18 +55,24 @@ RESOURCE_VIEW_LABELS = {"selected_batches": "本次选中批次", "full_candidat
 COMPARISON_MODE_LABELS = {"candidates": "同次候选", "admission_official": "排产时的正式计划"}
 #: 查看基准类型。WorkbenchTerms.candidate 与 WorkbenchTerms.baseline_plan（契约钉住）。
 BASELINE_KIND_LABELS = {"candidate": "候选方案", "admission_official": "排产时的正式计划"}
+#: 一条安排的保留原因（候选任务与正式计划行的 retention_reason，取值即 core/models/enums.py 的 RETENTION_REASON_VALUES，
+#: 两张表都由 CHECK 约束）：候选导出与方案对比导出的保留原因各格。WorkbenchTerms.retention_reasons（契约钉住）。
+RETENTION_REASON_LABELS = {
+    "none": "无", "report_protected": "报工保护", "group_derived": "合并外协组推导", "wip_continuation": "在制续占",
+    "hold_window": "不重排时段保留", "batch_pinned": "批次钉死", "baseline_fill": "沿用原计划",
+}
 
 # ============================================================
 # 交付：批次影响、推荐工序安排
 # ============================================================
 
-#: 逐批交付的原因码（批次影响的基准缺项、所选缺项，推荐工序安排的安排缺少资料）。WorkbenchTerms.js 的 deliveryIssues，
-#: 经 WorkbenchTerms.delivery_issue 读出（契约钉住）；页面兜底：词表外的码显示“原因说明缺失”。
+#: 逐批交付的原因码（批次影响的基准缺项、所选缺项，推荐工序安排的安排缺少资料）：后端只给这八个码。WorkbenchTerms.js 的
+#: deliveryIssues，经 WorkbenchTerms.delivery_issue 读出（契约钉住）。
 DELIVERY_ISSUE_LABELS = {
     "no_admission_baseline": "排产时没有正式计划可供对比", "saved_plan_incomplete": "保存的工序安排记录不完整",
     "operations_unscheduled": "尚有工序未安排", "material_deferred": "工序因缺料暂未安排",
-    "operations_missing": "排产时工序资料未记录", "due_date_missing": "交期未记录", "due_date_invalid": "交期无效",
-    "part_label_missing": "图号或零件名称未填写", "deferred_operation_source_missing": "待料工序的来源批次未知",
+    "due_date_missing": "交期未记录", "due_date_invalid": "交期无效",
+    "part_label_missing": "图号或零件名称未填写",
     "trial_constraints_blocked": "试调安排有约束冲突",
 }
 #: 批次工序安排状态（completion_state）。WorkbenchTerms.delivery_completion_states（契约钉住）。
@@ -81,9 +90,10 @@ DUE_ISSUE_LABELS = {"due_date_missing": "交期缺失", "due_date_invalid": "交
 # 推荐说明
 # ============================================================
 
-#: 指标范围。WorkbenchTerms.js 的 metric_scopes（契约钉住，九键全比）。
+#: 指标范围。WorkbenchTerms.js 的 metric_scopes（契约钉住，十键全比）。selected_batch 是值班台单批查询的换设备工序范围。
 METRIC_SCOPE_LABELS = {
-    "full_admission": "本次选中的全部批次和工序", "full_candidate": "整份候选安排",
+    "full_admission": "本次选中的全部批次和工序", "selected_batch": "当前查看批次的工序",
+    "full_candidate": "本次排产涉及的全部已排工序（自最早开工至最晚完工）",
     "completed_batches_only": "工序已排齐的批次", "saved_algorithm_batches": "计算时比较的批次",
     "candidate_search": "本次候选搜索", "saved_schedule_resources": "计算时保存的时间范围和资源",
     "fixed_resource_window": "当前时间范围和设备、人员",
@@ -225,12 +235,22 @@ REPORT_FOCUS_LABELS = {
 #: 现场分析筛选的项目名。ReportControls.jsx 的 scopeNames（契约钉住）。
 REPORT_SCOPE_LABELS = {
     "plan_finish_date_from": "计划完工起日", "plan_finish_date_to": "计划完工止日", "batch_ref": "批次", "query": "搜索",
-    "resource_type": "资源类型", "resource_ref": "关联资源", "focus": "分析范围",
+    "resource_type": "资源类型", "resource_ref": "关联资源",
+    "actual_machine_ref": "实际设备", "actual_operator_ref": "实际人员",
+    "focus": "分析范围",
 }
 #: 实际甘特的本地筛选（late_filter）。ActualGanttModel.js 的 lateLabels（契约钉住）。
 ACTUAL_GANTT_LATE_FILTER_LABELS = {"all": "全部工序", "finishLate": "已晚完成", "unclosed": "到期未确认完成"}
+#: 实际甘特的报工状态快筛（feedback）。
+ACTUAL_GANTT_FEEDBACK_FILTER_LABELS = {"all": "全部工序", "reported": "有报工", "unreported": "待报工"}
 #: 校准的建议状态筛选。CalibrationControls.jsx「状态」下拉的行内选项。
-CALIBRATION_STATUS_FILTER_LABELS = {"all": "全部状态", "suggested": "已有建议", "insufficient_data": "数据不足"}
+CALIBRATION_STATUS_FILTER_LABELS = {
+    "all": "全部状态",
+    "suggested": "已有建议",
+    "collecting": "积累中",
+    "has_samples": "已有可用记录",
+    "insufficient_data": "数据不足",
+}
 #: 校准的偏差筛选。CalibrationControls.jsx 勾选框的行内文字；不勾即 all，页面不写字。
 CALIBRATION_DEVIATION_FILTER_LABELS = {"over_20_percent": "仅看绝对偏差 > 20%"}
 #: 校准的排序列。CalibrationAPI.js 的 sorts（契约钉住）。
@@ -245,7 +265,7 @@ SORT_DIRECTION_LABELS = {"asc": "升序", "desc": "降序"}
 DECISION_BATCH_CHANGE_LABELS = {
     "all": "全部", "changed": "有明确变化", "earlier": "预计完工提前", "later": "预计完工推迟", "new_overdue": "新增超期",
     "relieved_overdue": "解除超期", "completion_improved": "工序安排改善", "completion_worsened": "工序安排变差",
-    "unchanged": "持平", "unknown": "差值待确认",
+    "operation_changed": "工序安排变化", "unchanged": "持平", "unknown": "差值待确认",
 }
 #: 工序变化的变化筛选。RunDecisionDetails.jsx 的 operationChanges（契约钉住）。
 DECISION_OPERATION_CHANGE_LABELS = {
@@ -271,7 +291,8 @@ DECISION_RESOURCE_SORT_LABELS = {
 }
 #: 资源影响的状态筛选（pressure_filter）。RunDecisionResources.jsx 的 pressureFilters（契约钉住）。
 DECISION_PRESSURE_FILTER_LABELS = {
-    "all": "全部资源", "high_pressure": "高负荷", "demand_overload": "需求超载", "zero_capacity": "无可排时段仍有工作",
+    "all": "全部资源", "high_pressure": "高负荷", "demand_overload": "需求超载",
+    "off_shift_actual_work": "非工作时段实绩", "zero_capacity_reservation": "零容量时段预约",
     "conflicts": "班表内冲突", "unknown": "班表待确认",
 }
 #: 资源时段的粒度（grain）。RunDecisionResources.jsx 的 grains（契约钉住）。
@@ -301,9 +322,9 @@ DECISION_PROCESS_SORT_LABELS = {
 # 新起叫法：页面暂无对应叫法，叫法按产生它的代码定
 # ============================================================
 
-#: 实际工作片段状态。页面暂无对应叫法。资源投影固定写 not_recorded（facts/resource_projection.py），
-#: 系统不保存现场实际工作片段；「比较范围」附页的零容量工作证据说明写的是“未保存工作片段”。
-ACTUAL_WORK_STATE_LABELS = {"not_recorded": "未记录实际工作片段"}
+#: 实际工作片段状态。页面暂无对应叫法。资源投影按时段内有无已保存的现场报工实绩段写 recorded / not_recorded
+#: （facts/resource_projection.py）；计划安排跨度不算实际工作片段。资源导出的「实际工作片段状态」列用这组叫法。
+ACTUAL_WORK_STATE_LABELS = {"recorded": "已保存现场工作片段", "not_recorded": "未记录实际工作片段"}
 #: 共同计时来源。页面暂无对应叫法。共同优化过程只写 shared_monotonic（optimizer/shared_process.py、shared_budget.py）：
 #: 各方向的耗时都从同一个计时起点量起。
 PROCESS_CLOCK_LABELS = {"shared_monotonic": "共同计算计时"}
@@ -367,8 +388,8 @@ METRIC_GROUP_LABELS = {
     "resources": "设备与人员", "stability": "安排变化",
 }
 #: 批次影响、工序变化的变化类型，也是两个变化筛选的取值。RunDecisionDetails.jsx 的 changeLabels（契约钉住）：
-#: 批次与工序两组变化筛选合成一张，另加批次的 operation_changed。
-DECISION_CHANGE_KIND_LABELS = {**DECISION_BATCH_CHANGE_LABELS, **DECISION_OPERATION_CHANGE_LABELS, "operation_changed": "工序安排变化"}
+#: 批次与工序两组变化筛选合成一张。
+DECISION_CHANGE_KIND_LABELS = {**DECISION_BATCH_CHANGE_LABELS, **DECISION_OPERATION_CHANGE_LABELS}
 #: 工序变化一侧没有安排时的排产状态。WorkbenchTerms.js 的 arrangement_states（契约钉住）；已安排的一侧页面直接画出安排，
 #: 没有这一格的词。
 DECISION_ARRANGEMENT_STATE_LABELS = {"deferred": "待料未排", "closed_out": "已结案退出", "missing": "未安排", "unavailable": "比较基准缺失"}
@@ -378,8 +399,8 @@ DECISION_ARRANGEMENT_STATE_LABELS = {"deferred": "待料未排", "closed_out": "
 #: 资源类型同现场分析筛选（ReportControls.jsx）的叫法；小时筛选起止取附页“小时筛选范围”一行的说法；所选时段起止是
 #: 资源热力图里点选的时段；查看过程候选同计算过程导出的“查看过程候选编号”。
 DECISION_FILTER_FIELD_LABELS = {
-    "batches": {"batch_ref": "批次", "delivery_filter": "当前状态", "change_kind": "变化", "sort": "排序", "order": "顺序",
-                "selected_batch_ref": "当前查看"},
+    "batches": {"batch_ref": "批次", "delivery_filter": "当前状态", "change_kind": "变化", "color_tier": "影响档位",
+                "sort": "排序", "order": "顺序", "selected_batch_ref": "当前查看"},
     "operations": {"batch_ref": "批次", "change_kind": "工序变化", "resource_ref": "资源", "sort": "排序", "order": "顺序"},
     "resources": {"resource_kind": "资源类型", "grain": "时间粒度", "display_start": "小时筛选起点（含）",
                   "display_end": "小时筛选终点（不含）", "pressure_threshold": "关注线", "resource_ref": "资源",
@@ -432,3 +453,45 @@ RECOMMENDATION_CONCLUSION_STATE_LABELS = {"available": "已有推荐方案", "un
 RECOMMENDATION_SELECTION_SCOPE_LABELS = {
     **RECOMMENDATION_FIXED_SCOPE_LABELS, "shared_search": "多个方向共用的一次求解", "saved_scoring_scope": "推荐评分范围",
 }
+#: 影响账单颜色档、差值归因与调整原因的中文叫法，供导出与比较范围附页使用。
+PLAN_IMPACT_COLOR_TIER_LABELS = {
+    "red": "新增超期",
+    "orange": "超期加剧",
+    "yellow": "顺延或换设备",
+    "green": "无变化或提前",
+    "neutral": "不可比或待排齐",
+}
+PLAN_IMPACT_ATTRIBUTION_LABELS = {
+    "site_deviation": "现场偏差",
+    "plan_difference": "方案差",
+}
+PLAN_IMPACT_REASON_LABELS = {
+    "original_infeasible": "原安排已不成立",
+}
+#: 有在用底盘时三张策略卡的角色标签（裁决单 T3-4 与看板 #99 联合冻结）。
+STRATEGY_ROLE_LABELS = {
+    "insert_only": "A 原计划不动·见缝插针",
+    "rush_minimal_shift": "B 急单按期·最小顺延（推荐）",
+    "global_reoptimize": "C 全厂重新统筹",
+}
+#: 策略卡沿用另一张策略卡已验证安排时的中文说明。
+STRATEGY_CARD_REUSE_LABELS = {
+    "insert_only": "沿用原计划不动方案",
+    "rush_minimal_shift": "沿用急单按期方案",
+}
+#: 导入外键报错与操作指路共用的唯一基础资料维护入口路径词表。
+MAINTENANCE_ENTRY_PATHS = {
+    "op_type_internal": "基础资料 → 自制工种",
+    "op_type_external": "基础资料 → 外协工种",
+    "op_type": "基础资料 → 自制工种 / 外协工种",
+    "machine": "基础资料 → 设备",
+    "machine_group": "基础资料 → 设备 → 维护设备组",
+    "operator": "基础资料 → 人员",
+    "shift_profile": "基础资料 → 人员 → 维护班次",
+    "supplier": "基础资料 → 供应商",
+    "part": "基础资料 → 工艺",
+}
+#: 基础资料关系列、默认班次与表单空值文案（与前端 resource-contract.js 同字，跨语言契约锁定）。
+EMPTY_RELATION_LABEL = "未选"
+DEFAULT_SHIFT_PROFILE_LABEL = "跟随全局工作日历"
+EMPTY_FIELD_LABEL = "未填写"

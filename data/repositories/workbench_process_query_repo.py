@@ -9,8 +9,9 @@ from core.models.workbench_process_query import PROCESS_STAGES
 
 from .base_repo import BaseRepository
 
-_PART_SELECT = """SELECT p.*, r.ref, r.revision,
-    (SELECT COUNT(*) FROM Batches b WHERE b.part_no=p.part_no) AS batch_count
+# Part rows carry the part's own process facts and identity alone: how many batches use a part is shown apart
+# (``batch_counts``), so a ticket that binds these rows never goes stale because a batch was created.
+_PART_SELECT = """SELECT p.*, r.ref, r.revision
     FROM Parts p CROSS JOIN WorkbenchEntityRefs r
       ON r.kind='part' AND r.entity_key=p.part_no AND r.active=1 """
 
@@ -66,19 +67,33 @@ def _part_where(query) -> Tuple[str, List[Any]]:
     return where_sql, params
 
 
+def _op_count_sql(include_op_count: bool) -> str:
+    return (
+        ", (SELECT COUNT(*) FROM PartOperations o WHERE o.part_no = p.part_no AND o.status = 'active') AS op_count"
+        if include_op_count
+        else ""
+    )
+
+
+def _order_terms(ordering) -> List[str]:
+    terms = [
+        f"{_SORT_SQL_MAP[item['field']]} {'DESC' if item['direction'] == 'desc' else 'ASC'}"
+        for item in ordering
+    ]
+    if not any(item["field"] == "business_code" for item in ordering):
+        terms.append("aps_text_sort_key(f.part_no) ASC")
+    terms.append("f.ref ASC")
+    return terms
+
+
 class WorkbenchProcessQueryRepository(BaseRepository):
     def page_parts(self, query) -> Tuple[Dict[str, int], List[Dict[str, Any]]]:
         """SQLite B-Tree / index-backed pagination for process part list."""
         where_sql, filter_params = _part_where(query)
         ordering = query.ordering()
         need_op_sort = any(item["field"] == "operation_count" for item in ordering)
-        op_sort_col = (
-            ", (SELECT COUNT(*) FROM PartOperations o WHERE o.part_no = p.part_no AND o.status = 'active') AS op_count"
-            if need_op_sort
-            else ""
-        )
         cte = f"""WITH filtered AS (
-            SELECT p.*, r.ref, r.revision, {_STAGE_IDX_SQL} AS stage_idx{op_sort_col}
+            SELECT p.*, r.ref, r.revision, {_STAGE_IDX_SQL} AS stage_idx{_op_count_sql(need_op_sort)}
             FROM Parts p
             CROSS JOIN WorkbenchEntityRefs r
               ON r.kind='part' AND r.entity_key=p.part_no AND r.active=1
@@ -102,90 +117,58 @@ class WorkbenchProcessQueryRepository(BaseRepository):
         offset = (query.number - 1) * query.size
         if total == 0 or offset >= total:
             return counts, []
-        order_terms = [
-            f"{_SORT_SQL_MAP[item['field']]} {'DESC' if item['direction'] == 'desc' else 'ASC'}"
-            for item in ordering
-        ]
-        if not any(item["field"] == "business_code" for item in ordering):
-            order_terms.append("aps_text_sort_key(f.part_no) ASC")
-        order_terms.append("f.ref ASC")
         page_rows = self.fetchall(
-            cte + f" SELECT * FROM filtered f ORDER BY {', '.join(order_terms)} LIMIT ? OFFSET ?",
+            cte + f" SELECT * FROM filtered f ORDER BY {', '.join(_order_terms(ordering))} LIMIT ? OFFSET ?",
             (*filter_params, query.size, offset),
         )
-        self._attach_page_counts(page_rows)
         return counts, page_rows
 
-    def _attach_page_counts(self, page_rows: List[Dict[str, Any]]) -> None:
-        part_nos_json = json.dumps([row["part_no"] for row in page_rows])
-        op_counts = {
-            row["part_no"]: row
-            for row in self.fetchall(
-                """SELECT part_no,
-                          COUNT(*) AS active_count,
-                          COALESCE(SUM(source = 'internal'), 0) AS internal_count,
-                          COALESCE(SUM(source = 'external'), 0) AS external_count
-                   FROM PartOperations
-                   WHERE status = 'active' AND part_no IN (SELECT value FROM json_each(?))
-                   GROUP BY part_no""",
-                (part_nos_json,),
-            )
-        }
-        batch_counts = {
-            row["part_no"]: row["batch_count"]
-            for row in self.fetchall(
-                """SELECT part_no, COUNT(*) AS batch_count
-                   FROM Batches
-                   WHERE part_no IN (SELECT value FROM json_each(?))
-                   GROUP BY part_no""",
-                (part_nos_json,),
-            )
-        }
-        for row in page_rows:
-            code = row["part_no"]
-            op_stat = op_counts.get(code)
-            row["active_count"] = op_stat["active_count"] if op_stat is not None else 0
-            row["internal_count"] = op_stat["internal_count"] if op_stat is not None else 0
-            row["external_count"] = op_stat["external_count"] if op_stat is not None else 0
-            row["batch_count"] = batch_counts.get(code, 0)
-
     def part_table_summaries(self, query) -> List[Dict[str, Any]]:
-        """Lightweight aggregated part rows for column_filters, facets and filtered exports."""
+        """The part rows matching ``query``'s search and stage, for column filters, facets and filtered exports."""
         where_sql, params = _part_where(query)
         return self.fetchall(
-            f"""WITH matched AS (
-                    SELECT p.*, r.ref, r.revision
-                    FROM Parts p
-                    CROSS JOIN WorkbenchEntityRefs r
-                      ON r.kind='part' AND r.entity_key=p.part_no AND r.active=1
-                    {where_sql}
-                )
-                SELECT m.*,
-                       COALESCE(b.amount, 0) AS batch_count,
-                       COALESCE(op.active_count, 0) AS active_count,
-                       COALESCE(op.internal_count, 0) AS internal_count,
-                       COALESCE(op.external_count, 0) AS external_count
-                FROM matched m
-                LEFT JOIN (
-                    SELECT part_no, COUNT(*) AS amount
-                    FROM Batches
-                    WHERE part_no IN (SELECT part_no FROM matched)
-                    GROUP BY part_no
-                ) b ON b.part_no = m.part_no
-                LEFT JOIN (
-                    SELECT part_no,
-                           COUNT(*) AS active_count,
-                           COALESCE(SUM(source = 'internal'), 0) AS internal_count,
-                           COALESCE(SUM(source = 'external'), 0) AS external_count
-                    FROM PartOperations
-                    WHERE status = 'active' AND part_no IN (SELECT part_no FROM matched)
-                    GROUP BY part_no
-                ) op ON op.part_no = m.part_no""",
+            f"""SELECT p.*, r.ref, r.revision
+                FROM Parts p
+                CROSS JOIN WorkbenchEntityRefs r
+                  ON r.kind='part' AND r.entity_key=p.part_no AND r.active=1
+                {where_sql}""",
             tuple(params),
         )
 
+    def batch_counts(self, part_nos: Sequence[str]) -> Dict[str, int]:
+        """How many batches use each of ``part_nos``; a part no batch uses has no key."""
+        return {
+            row["part_no"]: row["batch_count"]
+            for row in self.fetchall(
+                """SELECT part_no, COUNT(*) AS batch_count FROM Batches
+                   WHERE part_no IN (SELECT value FROM json_each(?)) GROUP BY part_no""",
+                (json.dumps(list(part_nos)),),
+            )
+        }
+
+    def active_operation_choices(self, part_nos: Sequence[str]) -> List[Dict[str, Any]]:
+        """The op type, source and supplier of each active operation of ``part_nos``, which a list row counts."""
+        return self.fetchall(
+            """SELECT part_no, op_type_id, source, supplier_id FROM PartOperations
+               WHERE status = 'active' AND part_no IN (SELECT value FROM json_each(?))""",
+            (json.dumps(list(part_nos)),),
+        )
+
+    def part_codes_with_unbound_ops(self, part_nos: Sequence[str]) -> List[str]:
+        """The subset of ``part_nos`` that currently have at least one active operation with ``op_type_id IS NULL``."""
+        if not part_nos:
+            return []
+        rows = self.fetchall(
+            """SELECT DISTINCT part_no FROM PartOperations
+               WHERE status = 'active' AND op_type_id IS NULL
+                 AND part_no IN (SELECT value FROM json_each(?))
+               ORDER BY part_no""",
+            (json.dumps(list(part_nos)),),
+        )
+        return [row["part_no"] for row in rows]
+
     def part_codes(self, query) -> List[str]:
-        """Lightweight active part_no list for toolbar-scoped business_code facets without batch/operation joins."""
+        """Lightweight active part_no list for toolbar-scoped facets and bulk matching without batch/operation joins."""
         where_sql, params = _part_where(query)
         rows = self.fetchall(
             f"""SELECT p.part_no
@@ -196,6 +179,35 @@ class WorkbenchProcessQueryRepository(BaseRepository):
             tuple(params),
         )
         return [row["part_no"] for row in rows]
+
+    def part_identity_rows(self, query, *, include_op_count: bool) -> List[Dict[str, Any]]:
+        """Lightweight identity rows for column-filtered code selection and exports without batch or outsourcing joins."""
+        where_sql, params = _part_where(query)
+        return self.fetchall(
+            f"""SELECT p.part_no, p.part_name, r.ref, {_STAGE_IDX_SQL} AS stage_idx{_op_count_sql(include_op_count)}
+                FROM Parts p
+                CROSS JOIN WorkbenchEntityRefs r
+                  ON r.kind='part' AND r.entity_key=p.part_no AND r.active=1
+                {where_sql}""",
+            tuple(params),
+        )
+
+    def ordered_part_identities(self, query) -> List[Dict[str, Any]]:
+        """Ordered ``(part_no, ref)`` rows matching ``query``'s toolbar filters in SQL, loading ``op_count`` only when sorted by it."""
+        where_sql, params = _part_where(query)
+        ordering = query.ordering()
+        need_op_sort = any(item["field"] == "operation_count" for item in ordering)
+        cte = f"""WITH filtered AS (
+            SELECT p.part_no, p.part_name, r.ref, {_STAGE_IDX_SQL} AS stage_idx{_op_count_sql(need_op_sort)}
+            FROM Parts p
+            CROSS JOIN WorkbenchEntityRefs r
+              ON r.kind='part' AND r.entity_key=p.part_no AND r.active=1
+            {where_sql}
+        )"""
+        return self.fetchall(
+            cte + f" SELECT f.part_no, f.ref FROM filtered f ORDER BY {', '.join(_order_terms(ordering))}",
+            tuple(params),
+        )
 
     def parts(self):
         return self.fetchall(_PART_SELECT + "ORDER BY p.part_no")
@@ -225,11 +237,14 @@ class WorkbenchProcessQueryRepository(BaseRepository):
         return ({table: self.fetchall('SELECT * FROM "' + table + '" ORDER BY rowid') for table in _OUTSOURCING_CATALOGS},
                 self.fetchall(_SHARED_IDENTITY_SELECT + "kind='supplier' ORDER BY ref"))
 
-    def references_by_ids(self, op_type_ids: Collection[str], supplier_ids: Collection[str]):
-        """The catalog rows of these op types and suppliers, keyed like ``catalog_references``, and the active
-        identity rows naming them; an absent code adds no row."""
-        types_json = json.dumps(list(op_type_ids)) if op_type_ids else "[]"
-        suppliers_json = json.dumps(list(supplier_ids)) if supplier_ids else "[]"
+    def catalog_rows_by_ids(
+        self, op_type_ids: Collection[str], supplier_ids: Collection[str]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """The OpTypes rows of these op types and the Suppliers, WorkbenchSupplierProfiles and WorkbenchSupplierOpTypes
+        rows of these suppliers, by table; an absent code adds no row, and an empty collection reads none of its
+        tables."""
+        types_json = json.dumps(list(op_type_ids))
+        suppliers_json = json.dumps(list(supplier_ids))
         references: Dict[str, List[Dict[str, Any]]] = {
             "OpTypes": (
                 self.fetchall(
@@ -249,18 +264,4 @@ class WorkbenchProcessQueryRepository(BaseRepository):
                 if supplier_ids
                 else []
             )
-        if not op_type_ids and not supplier_ids:
-            return references, []
-        identities = self.fetchall(
-            """WITH requested(kind, entity_key) AS (
-                   SELECT 'op_type', value FROM json_each(?)
-                   UNION ALL
-                   SELECT 'supplier', value FROM json_each(?)
-               )
-               SELECT r.ref, r.kind, r.entity_key, r.revision, r.active
-               FROM requested
-               CROSS JOIN "WorkbenchEntityRefs" AS r INDEXED BY idx_workbench_refs_active_key
-                 ON r.kind = requested.kind AND r.entity_key = requested.entity_key AND r.active = 1""",
-            (types_json, suppliers_json),
-        )
-        return references, identities
+        return references

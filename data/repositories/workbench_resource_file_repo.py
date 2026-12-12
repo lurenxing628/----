@@ -1,12 +1,8 @@
-"""Read-only complete selection and dependency evidence for resource actions."""
+"""Read-only complete selection rows and identity histories for resource actions."""
 
 import json
-from datetime import date
-
-from core.shared.strict_json import canonical_json
 
 from .base_repo import BaseRepository
-from .workbench_resource_dependencies import DEPENDENCIES, report_revision_rows
 from .workbench_resource_state_repo import RESOURCE_KEYS
 
 TABLES = dict(RESOURCE_KEYS, supplier=("Suppliers", "supplier_id"))
@@ -34,26 +30,4 @@ class WorkbenchResourceFileRepository(BaseRepository):
         ):
             code = row.pop("entity_key")
             result[code].append(row)
-        return result
-
-    def references_many(self, kind, codes):
-        result = {code: {dependency.source: [] for dependency in DEPENDENCIES[kind]} for code in codes}
-        # 空选择（全新资源导入 existing=[]）直接返回空结果，不为每类依赖各发一条空查询。
-        if not result:
-            return result
-        encoded = json.dumps(list(result))
-        for dependency in DEPENDENCIES[kind]:
-            if dependency.table == "WorkbenchProductionReportRevisions":
-                for code, rows in report_revision_rows(self.conn, kind, dependency.column, encoded).items():
-                    result[code][dependency.source] = rows
-                continue
-            for row in self.fetchall(
-                f"SELECT * FROM {dependency.table} WHERE {dependency.column} IN (SELECT value FROM json_each(?))",
-                (encoded,),
-            ):
-                values = {name: value.isoformat() if type(value) is date else value for name, value in row.items()}
-                result[row[dependency.column]][dependency.source].append(values)
-        for references in result.values():
-            for rows in references.values():
-                rows.sort(key=canonical_json)
         return result

@@ -28,7 +28,6 @@ _INSERT_COLUMNS = (
     "baseline_captured_at",
     "baseline_captured_task_count",
     "material_policy_json",
-    "deferred_operation_ids_json",
     "operation_effort_json",
     "plan_start_time",
     "plan_end_time",

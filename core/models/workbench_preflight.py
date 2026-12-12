@@ -14,6 +14,13 @@ from core.shared.refs import is_ref
 SCHEDULING_PREFERENCES_KEY = "workbench_scheduling_preferences"
 SCHEDULING_PREFERENCES_ACTION = "scheduling.preferences.save"
 SCHEDULING_PREFERENCES_SUBJECT = "scheduling-preferences"
+DEFAULT_PREFLIGHT_WINDOW_DAYS = 7
+
+
+def default_preflight_date_window(today_date: Optional[date] = None) -> Tuple[str, str]:
+    """默认初始排产日期范围唯一工厂：起始日（默认今日）至其后 6 天（共 7 个自然日）。"""
+    start = date.today() if today_date is None else today_date
+    return start.isoformat(), (start + timedelta(days=DEFAULT_PREFLIGHT_WINDOW_DAYS - 1)).isoformat()
 INPUT_FIELDS = ("batch_refs", "start_date", "end_date", "ready_check", "missing_resource_policy", "completed_policy")
 # 提交时可省略的项：不带 material_strategy 按整批齐套（规范后的输入总带上它）；不带 hold_window 按交付设置推算不重排时段。
 OPTIONAL_FIELDS = frozenset(("material_strategy", "hold_window", "time_budget_seconds"))

@@ -69,10 +69,3 @@ def operation_metrics(comparisons):
         "machine_change_count": metric(machines, machines, 0, len(rows)),
     }
     return metrics, {"operation_count": len(rows), "changed_operation_refs": changed}
-
-
-def delivery_deltas(before, after, *, comparable):
-    if not comparable:
-        return {key: None for key in before}
-    return {key: None if before[key]["value"] is None or after[key]["value"] is None
-            else round(after[key]["value"] - before[key]["value"], 6) for key in before}

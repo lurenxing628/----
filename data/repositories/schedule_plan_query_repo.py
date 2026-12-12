@@ -4,10 +4,12 @@ import json
 from datetime import datetime
 from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from core.infrastructure.single_pass_indexes_schema import planned_machine_span_predicate
 from core.models.schedule_plan_resolution import ScheduleTimeSpanRow
 from core.shared.local_datetime import LocalWindow, datetime_to_us, us_to_datetime
 
 from .base_repo import BaseRepository
+from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL
 from .sqlite_rows import batch_execution_summary_sql
 
 HISTORY_HEADER_COLUMNS = (
@@ -62,57 +64,34 @@ def official_adoption_entry(
 
 _HISTORY_DOCUMENT_COLUMNS = frozenset({
     "algorithm_json",
+    "gantt_graph_json",
     "material_policy_json",
-    "deferred_operation_ids_json",
     "operation_effort_json",
 })
 
 
 def schedule_row_columns(plan_alias: str) -> str:
-    """计划读取的 Schedule 行列清单：任务身份与工序属性取任务行 ``s``；计划安排（起止、点事件与设备、人员、外协）
-    取 ``plan_alias`` 那一行，现用名称取按它联出的 ``m`` / ``op``（``live_name_joins``）。"""
+    """计划读取的 Schedule 行列清单：任务身份与工序属性取任务行 ``s``；计划安排（起止、点事件、
+    冻结单件工时与目标数量及设备、人员、外协和该版冻结标签）取 ``plan_alias`` 那一行，不联活表。"""
     p = plan_alias
     return (
-        "s.id, s.id AS schedule_id, s.version, s.task_ref, s.op_id, s.operation_ref, "
+        "s.id, s.id AS schedule_id, s.version, s.task_ref, s.op_id, s.op_code, s.operation_ref, "
         f"{p}.start_time, {p}.end_time, {p}.start_us, {p}.end_us, {p}.is_point_event, "
         "s.batch_id, s.batch_priority, s.piece_id, s.seq, "
         "s.op_type_name, s.op_type_ref, s.op_type_label, s.source, "
         "s.setup_hours, s.unit_hours, s.quantity, s.remaining_quantity, s.batch_quantity, "
+        f"{p}.unit_hours AS basis_unit_hours, {p}.quantity AS basis_quantity, "
         "s.quantity_basis, s.quantity_reason, "
         f"{p}.machine_id, {p}.machine_ref, {p}.machine_label, "
         f"{p}.operator_id, {p}.operator_ref, {p}.operator_label, "
         f"{p}.supplier_id, {p}.supplier_ref, {p}.supplier_label, "
-        "s.lock_status, s.basis_kind, +s.created_at AS created_at, "
-        "m.name AS machine_name, op.name AS operator_name"
-    )
-
-
-def live_name_joins(plan_alias: str) -> str:
-    """按 ``plan_alias`` 那一行的设备、人员联出现用名称（``schedule_row_columns`` 的 ``m`` / ``op``）。"""
-    return (
-        f"LEFT JOIN Machines m ON m.machine_id = {plan_alias}.machine_id "
-        f"LEFT JOIN Operators op ON op.operator_id = {plan_alias}.operator_id"
+        "s.retention_reason, s.basis_kind, +s.created_at AS created_at"
     )
 
 
 _SCHEDULE_SELF_CONTAINED_COLUMNS = schedule_row_columns("s")
 
-_SCHEDULE_FROZEN_COLUMNS = (
-    "s.id, s.id AS schedule_id, s.version, s.task_ref, s.op_id, s.operation_ref, "
-    "s.start_time, s.end_time, s.start_us, s.end_us, s.is_point_event, "
-    "s.batch_id, s.batch_priority, s.piece_id, s.seq, "
-    "s.op_type_name, s.op_type_ref, s.op_type_label, s.source, "
-    "s.setup_hours, s.unit_hours, s.quantity, s.remaining_quantity, s.batch_quantity, "
-    "s.quantity_basis, s.quantity_reason, "
-    "s.machine_id, s.machine_ref, s.machine_label, "
-    "s.operator_id, s.operator_ref, s.operator_label, "
-    "s.supplier_id, s.supplier_ref, s.supplier_label, "
-    "s.lock_status, s.basis_kind, +s.created_at AS created_at"
-)
-
 _WINDOW_SEED_COLUMNS = "s.id, s.operation_ref, s.source, s.basis_kind, s.start_us, s.end_us"
-
-_SCHEDULE_LIVE_JOINS = "FROM Schedule s " + live_name_joins("s")
 
 
 def range_overlap_sql(alias: str) -> str:
@@ -152,45 +131,62 @@ def _range_where(version: int, window: Optional[LocalWindow]) -> Tuple[str, List
     )
 
 
-def _visible_ops_cte(
-    base_version: int, selected_version: int, window: Optional[LocalWindow]
-) -> Tuple[str, List[Any]]:
-    """两版之间至少一侧落在请求时间窗内的去重 ``operation_ref`` 集合（无窗时为两版全集）。
+_RESOURCE_SUMMARY_KEYS: Tuple[str, ...] = (
+    "machine_id", "machine_ref", "machine_label",
+    "operator_id", "operator_ref", "operator_label",
+    "supplier_id", "supplier_ref", "supplier_label",
+)
 
-    有时间窗时拆为单版本正区间与点事件分路 ``UNION``，命中 ``idx_schedule_version_span`` /
-    ``idx_schedule_version_page`` 并在 ``UNION`` 中按 ``operation_ref`` 去重。
-    """
+
+def _window_ops_select(version: int, start_us: int, end_us: int) -> Tuple[str, List[Any]]:
+    return (
+        "SELECT operation_ref FROM Schedule "
+        "WHERE version = ? AND is_point_event = 0 AND start_us < ? AND end_us > ? "
+        "UNION "
+        "SELECT operation_ref FROM Schedule "
+        "WHERE version = ? AND is_point_event = 1 AND start_us >= ? AND start_us < ?",
+        [int(version), end_us, start_us, int(version), start_us, end_us],
+    )
+
+
+def _window_matched_ops_cte(
+    version: int,
+    window: LocalWindow,
+    extra_operation_refs: Collection[str],
+) -> Tuple[str, List[Any]]:
+    """单版本窄窗命中（行区间与窗口相交 ∪ 冻结历史段与窗口相交的工序），按 ``operation_ref`` 去重。"""
+    start_us, end_us = window.bounds_us
+    base_sql, params = _window_ops_select(version, start_us, end_us)
+    params.append(json.dumps(list(extra_operation_refs)))
+    return f"WITH matched_ops(operation_ref) AS ({base_sql} UNION SELECT value FROM json_each(?))", params
+
+
+def _visible_ops_cte(
+    base_version: int,
+    selected_version: int,
+    window: Optional[LocalWindow],
+    *,
+    base_extra_ops: Collection[str] = (),
+    selected_extra_ops: Collection[str] = (),
+) -> Tuple[str, List[Any]]:
+    """两版之间至少一侧（行区间或冻结历史段）落在请求时间窗内的去重 ``operation_ref`` 集合（无窗时为两版全集）。"""
     if window is None:
         return (
             "WITH visible_ops(operation_ref) AS ("
             "SELECT operation_ref FROM Schedule WHERE version = ? "
-            "UNION "
-            "SELECT operation_ref FROM Schedule WHERE version = ?"
-            ")",
+            "UNION SELECT operation_ref FROM Schedule WHERE version = ?)",
             [int(base_version), int(selected_version)],
         )
     start_us, end_us = window.bounds_us
-    return (
-        "WITH visible_ops(operation_ref) AS ("
-        "SELECT operation_ref FROM Schedule "
-        "WHERE version = ? AND is_point_event = 0 AND start_us < ? AND end_us > ? "
-        "UNION "
-        "SELECT operation_ref FROM Schedule "
-        "WHERE version = ? AND is_point_event = 1 AND start_us >= ? AND start_us < ? "
-        "UNION "
-        "SELECT operation_ref FROM Schedule "
-        "WHERE version = ? AND is_point_event = 0 AND start_us < ? AND end_us > ? "
-        "UNION "
-        "SELECT operation_ref FROM Schedule "
-        "WHERE version = ? AND is_point_event = 1 AND start_us >= ? AND start_us < ?"
-        ")",
-        [
-            int(base_version), end_us, start_us,
-            int(base_version), start_us, end_us,
-            int(selected_version), end_us, start_us,
-            int(selected_version), start_us, end_us,
-        ],
-    )
+    b_sql, b_params = _window_ops_select(base_version, start_us, end_us)
+    s_sql, s_params = _window_ops_select(selected_version, start_us, end_us)
+    extra = list(dict.fromkeys((*base_extra_ops, *selected_extra_ops)))
+    params: List[Any] = [*b_params, *s_params]
+    extra_sql = ""
+    if extra:
+        extra_sql = " UNION SELECT value FROM json_each(?)"
+        params.append(json.dumps(extra))
+    return f"WITH visible_ops(operation_ref) AS ({b_sql} UNION {s_sql}{extra_sql})", params
 
 
 class SchedulePlanQueryRepository(BaseRepository):
@@ -221,17 +217,10 @@ class SchedulePlanQueryRepository(BaseRepository):
             raise KeyError(f"ScheduleHistory version {version} not found")
         return row[column]
 
-    def get_gantt_graph_json(self, version: int) -> Optional[str]:
-        return self.fetchvalue(
-            "SELECT gantt_graph_json FROM ScheduleHistory WHERE version = ?",
-            (int(version),),
-            default=None,
-        )
-
     def count_scoped_gantt_nodes(self, version: int, scoped_batch_ids: Collection[str]) -> int:
         """窄时间窗工作区首屏节点计数：仅展开 ``critical_task_refs`` 走 ``Schedule(task_ref)`` 唯一索引并入关键链批次，
-        与 ``scoped_batch_ids`` 做 ``UNION`` 去重后经 ``BatchOperations(batch_id)`` 与 ``Schedule(version, op_id)``
-        唯一覆盖索引统计工序节点数，免拉取并解码整列 ``gantt_graph_json``。"""
+        与 ``scoped_batch_ids`` 做 ``UNION`` 去重后，按 ``Schedule(version, batch_id)`` 覆盖索引直接数这一版排在这些批次上
+        的排程行（工序图每个节点就是这一版的一条排程行），不经活表批次工序，免拉取并解码整列 ``gantt_graph_json``。"""
         ver = int(version)
         row = self.conn.execute(
             """
@@ -245,9 +234,8 @@ class SchedulePlanQueryRepository(BaseRepository):
                 WHERE h.version = ?
             )
             SELECT COUNT(*)
-            FROM target_batches tb
-            CROSS JOIN BatchOperations bo ON bo.batch_id = tb.batch_id
-            CROSS JOIN Schedule s ON s.version = ? AND s.op_id = bo.id
+            FROM Schedule s
+            WHERE s.version = ? AND s.batch_id IN (SELECT batch_id FROM target_batches)
             """,
             (json.dumps(list(scoped_batch_ids)), ver, ver),
         ).fetchone()
@@ -258,16 +246,20 @@ class SchedulePlanQueryRepository(BaseRepository):
         *,
         version: int,
         window: Optional[LocalWindow],
+        extra_operation_refs: Collection[str] = (),
     ) -> List[Dict[str, Any]]:
-        """窗口内计划行仅需计总数、起止跨度、续页游标与执行种子扫描的 6 个窄列，不联设备与人员表。"""
+        """窗口内计划行仅需计总数、起止跨度与续页游标的 6 个窄列，不联设备与人员表。"""
+        if window is not None and extra_operation_refs:
+            cte_sql, cte_params = _window_matched_ops_cte(version, window, extra_operation_refs)
+            return self.fetchall(
+                f"{cte_sql} SELECT {_WINDOW_SEED_COLUMNS} FROM matched_ops mo "
+                "CROSS JOIN Schedule s ON s.version = ? AND s.operation_ref = mo.operation_ref "
+                "ORDER BY s.start_us ASC, s.id ASC",
+                (*cte_params, int(version)),
+            )
         where_sql, params = _range_where(version, window)
         return self.fetchall(
-            f"""
-            SELECT {_WINDOW_SEED_COLUMNS}
-            FROM Schedule s
-            WHERE {where_sql}
-            ORDER BY s.start_us ASC, s.id ASC
-            """,
+            f"SELECT {_WINDOW_SEED_COLUMNS} FROM Schedule s WHERE {where_sql} ORDER BY s.start_us ASC, s.id ASC",
             tuple(params),
         )
 
@@ -277,7 +269,22 @@ class SchedulePlanQueryRepository(BaseRepository):
         version: int,
         window: Optional[LocalWindow] = None,
         page: Optional[Tuple[Tuple[int, int], int]] = None,
+        extra_operation_refs: Collection[str] = (),
     ) -> List[Dict[str, Any]]:
+        if window is not None and extra_operation_refs:
+            cte_sql, params = _window_matched_ops_cte(version, window, extra_operation_refs)
+            params.append(int(version))
+            where_sql, limit_sql = "", ""
+            if page is not None:
+                (start_us, row_id), limit = page
+                where_sql, limit_sql = "WHERE (s.start_us, s.id) >= (?, ?)", "LIMIT ?"
+                params.extend((int(start_us), int(row_id), int(limit)))
+            return self.fetchall(
+                f"{cte_sql} SELECT {_SCHEDULE_SELF_CONTAINED_COLUMNS} FROM matched_ops mo "
+                "CROSS JOIN Schedule s ON s.version = ? AND s.operation_ref = mo.operation_ref "
+                f"{where_sql} ORDER BY s.start_us ASC, s.id ASC {limit_sql}",
+                tuple(params),
+            )
         where_sql, params = _range_where(version, window)
         limit_sql = ""
         if page is not None:
@@ -286,20 +293,36 @@ class SchedulePlanQueryRepository(BaseRepository):
             params.extend((int(start_us), int(row_id), int(limit)))
             limit_sql = "LIMIT ?"
         return self.fetchall(
-            f"""
-            SELECT {_SCHEDULE_SELF_CONTAINED_COLUMNS}
-            {_SCHEDULE_LIVE_JOINS}
-            WHERE {where_sql}
-            ORDER BY s.start_us ASC, s.id ASC
-            {limit_sql}
-            """,
+            f"SELECT {_SCHEDULE_SELF_CONTAINED_COLUMNS} FROM Schedule s "
+            f"WHERE {where_sql} ORDER BY s.start_us ASC, s.id ASC {limit_sql}",
             tuple(params),
         )
 
+    def list_schedule_resource_labels(self, *, version: int) -> List[Dict[str, Any]]:
+        """正式版本 ``version`` 每条排程行的任务身份与这一版记下的设备、人员名称，只读 Schedule 三列，不联活表。"""
+        return self.fetchall("SELECT task_ref, machine_label, operator_label FROM Schedule WHERE version = ?", (version,))
+
     def window_count_and_batch_ids(
-        self, *, version: int, window: LocalWindow
+        self,
+        *,
+        version: int,
+        window: LocalWindow,
+        extra_operation_refs: Collection[str] = (),
     ) -> Tuple[int, Set[str]]:
-        """窄窗甘特仅需窗口内工序行数与去重批次集合，分路 ``UNION ALL`` 走索引并在 SQL 按批次聚合计数。"""
+        """窄窗甘特仅需窗口内去重工序行数与批次集合，按批次聚合计数。"""
+        if extra_operation_refs:
+            cte_sql, cte_params = _window_matched_ops_cte(version, window, extra_operation_refs)
+            rows = self.conn.execute(
+                f"""
+                {cte_sql}
+                SELECT s.batch_id, COUNT(*)
+                FROM matched_ops mo
+                CROSS JOIN Schedule s ON s.version = ? AND s.operation_ref = mo.operation_ref
+                GROUP BY s.batch_id
+                """,
+                (*cte_params, int(version)),
+            ).fetchall()
+            return sum(row[1] for row in rows), {row[0] for row in rows}
         start_us, end_us = window.bounds_us
         rows = self.conn.execute(
             """
@@ -323,9 +346,17 @@ class SchedulePlanQueryRepository(BaseRepository):
         base_version: int,
         selected_version: int,
         window: Optional[LocalWindow],
+        base_extra_ops: Collection[str] = (),
+        selected_extra_ops: Collection[str] = (),
     ) -> Tuple[int, List[Dict[str, Any]], List[Dict[str, Any]]]:
         """原安排对照窄摘要：单条 ``WITH visible_ops`` SQL 直接关联两侧并返回 ``(可见工序对总数, 窗外当前侧资源行, 可见原安排冻结资源行)``。"""
-        cte_sql, cte_params = _visible_ops_cte(base_version, selected_version, window)
+        cte_sql, cte_params = _visible_ops_cte(
+            base_version,
+            selected_version,
+            window,
+            base_extra_ops=base_extra_ops,
+            selected_extra_ops=selected_extra_ops,
+        )
         if window is None:
             raw_rows = self.conn.execute(
                 f"""
@@ -340,23 +371,18 @@ class SchedulePlanQueryRepository(BaseRepository):
                 """,
                 (*cte_params, int(base_version)),
             ).fetchall()
-            before_rows = [
-                {
-                    "machine_id": row[1],
-                    "machine_ref": row[2],
-                    "machine_label": row[3],
-                    "operator_id": row[4],
-                    "operator_ref": row[5],
-                    "operator_label": row[6],
-                    "supplier_id": row[7],
-                    "supplier_ref": row[8],
-                    "supplier_label": row[9],
-                }
-                for row in raw_rows
-                if row[0]
-            ]
+            before_rows = [dict(zip(_RESOURCE_SUMMARY_KEYS, row[1:10])) for row in raw_rows if row[0]]
             return len(raw_rows), [], before_rows
         start_us, end_us = window.bounds_us
+        extra_exclude_sql = (
+            " AND a.operation_ref NOT IN (SELECT value FROM json_each(?))" if selected_extra_ops else ""
+        )
+        params: List[Any] = [
+            *cte_params, int(base_version), int(selected_version),
+            end_us, start_us, start_us, end_us,
+        ]
+        if selected_extra_ops:
+            params.append(json.dumps(list(selected_extra_ops)))
         raw_rows = self.conn.execute(
             f"""
             {cte_sql}
@@ -365,47 +391,19 @@ class SchedulePlanQueryRepository(BaseRepository):
                    b.operator_id, b.operator_ref, b.operator_label,
                    b.supplier_id, b.supplier_ref, b.supplier_label,
                    a.id IS NOT NULL,
-                   a.machine_id, m.name,
-                   a.operator_id, op.name,
+                   a.machine_id, a.machine_ref, a.machine_label,
+                   a.operator_id, a.operator_ref, a.operator_label,
                    a.supplier_id, a.supplier_ref, a.supplier_label
             FROM visible_ops v
             LEFT JOIN Schedule b ON b.version = ? AND b.operation_ref = v.operation_ref
             LEFT JOIN Schedule a ON a.version = ? AND a.operation_ref = v.operation_ref
-                AND NOT {range_overlap_sql("a")}
-            {live_name_joins("a")}
+                AND NOT {range_overlap_sql("a")}{extra_exclude_sql}
             ORDER BY v.operation_ref ASC
             """,
-            (*cte_params, int(base_version), int(selected_version), end_us, start_us, start_us, end_us),
+            tuple(params),
         ).fetchall()
-        before_rows = []
-        out_of_scope_after_rows = []
-        for row in raw_rows:
-            if row[0]:
-                before_rows.append(
-                    {
-                        "machine_id": row[1],
-                        "machine_ref": row[2],
-                        "machine_label": row[3],
-                        "operator_id": row[4],
-                        "operator_ref": row[5],
-                        "operator_label": row[6],
-                        "supplier_id": row[7],
-                        "supplier_ref": row[8],
-                        "supplier_label": row[9],
-                    }
-                )
-            if row[10]:
-                out_of_scope_after_rows.append(
-                    {
-                        "machine_id": row[11],
-                        "machine_name": row[12],
-                        "operator_id": row[13],
-                        "operator_name": row[14],
-                        "supplier_id": row[15],
-                        "supplier_ref": row[16],
-                        "supplier_label": row[17],
-                    }
-                )
+        before_rows = [dict(zip(_RESOURCE_SUMMARY_KEYS, row[1:10])) for row in raw_rows if row[0]]
+        out_of_scope_after_rows = [dict(zip(_RESOURCE_SUMMARY_KEYS, row[11:20])) for row in raw_rows if row[10]]
         return len(raw_rows), out_of_scope_after_rows, before_rows
 
     def page_baseline_pairs(
@@ -416,9 +414,17 @@ class SchedulePlanQueryRepository(BaseRepository):
         window: Optional[LocalWindow],
         offset: int,
         limit: int,
+        base_extra_ops: Collection[str] = (),
+        selected_extra_ops: Collection[str] = (),
     ) -> Tuple[int, List[str], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
         """按 ``operation_ref ASC`` 下推原安排对比分页，仅对当页工序按 ``(operation_ref, version)`` 无窗回连两侧行。"""
-        cte_sql, cte_params = _visible_ops_cte(base_version, selected_version, window)
+        cte_sql, cte_params = _visible_ops_cte(
+            base_version,
+            selected_version,
+            window,
+            base_extra_ops=base_extra_ops,
+            selected_extra_ops=selected_extra_ops,
+        )
         total = int(
             self.conn.execute(
                 cte_sql + " SELECT COUNT(*) FROM visible_ops",
@@ -437,7 +443,7 @@ class SchedulePlanQueryRepository(BaseRepository):
         ops_json = json.dumps(paged_refs)
         before_rows = self.fetchall(
             f"""
-            SELECT {_SCHEDULE_FROZEN_COLUMNS}
+            SELECT {_SCHEDULE_SELF_CONTAINED_COLUMNS}
             FROM json_each(?) AS p
             CROSS JOIN Schedule s ON s.operation_ref = p.value AND s.version = ?
             """,
@@ -448,7 +454,6 @@ class SchedulePlanQueryRepository(BaseRepository):
             SELECT {_SCHEDULE_SELF_CONTAINED_COLUMNS}
             FROM json_each(?) AS p
             CROSS JOIN Schedule s ON s.operation_ref = p.value AND s.version = ?
-            {live_name_joins("s")}
             """,
             (ops_json, int(selected_version)),
         )
@@ -467,7 +472,7 @@ class SchedulePlanQueryRepository(BaseRepository):
         return self.fetchone(
             f"""
             SELECT {_SCHEDULE_SELF_CONTAINED_COLUMNS}
-            {_SCHEDULE_LIVE_JOINS}
+            FROM Schedule s
             WHERE s.version = ? AND s.task_ref = ?
             LIMIT 1
             """,
@@ -491,7 +496,7 @@ class SchedulePlanQueryRepository(BaseRepository):
             "SELECT s.machine_id, s.start_us, s.end_us "
             "FROM json_each(?) AS m "
             "CROSS JOIN Schedule s ON s.version = ? AND s.machine_id = m.value "
-            "AND s.basis_kind = 'planned' AND s.is_point_event = 0 "
+            "AND " + planned_machine_span_predicate("s.") + " "
             "AND s.end_us > ? AND s.start_us < ? "
             "LIMIT ?",
             (json.dumps(list(machine_ids)), version, start_us, end_us, limit + 1),
@@ -502,10 +507,11 @@ class SchedulePlanQueryRepository(BaseRepository):
         *,
         version: int,
     ) -> List[Dict[str, Any]]:
-        """填了交期的批次，各带 ``finish_dt`` 与它的依据 ``finish_basis``：凡按台账整批有效完工（无论是否仍排在该版本内
-        或已结案退出）均优先取最晚实际完工，依据是 ``"actual"``；否则批次全部工序都在该版本排齐时取最晚结束时刻即计划
-        完工（零工时点事件开工即完工，照样计入），依据是 ``"planned"``；其余（未排程，或仅部分工序已排、仍有待料/未排
-        工序）两者都是 None，过交期后按未排程超期单列。"""
+        """当前正式计划 ``version`` 的超期底稿：当下每个填了交期的批次，各带 ``finish_dt`` 与它的依据 ``finish_basis``。
+        凡按台账整批有效完工（无论是否仍排在该版本内或已结案退出）均优先取最晚实际完工，依据是 ``"actual"``；否则批次
+        仍在该版本的在用底盘里（``ACTIVE_CHASSIS_BATCH_IDS_SQL``），且当下全部工序都按工序永久编号在该版本排齐时，取最晚结束时刻即计划
+        完工（零工时点事件开工即完工，照样计入），依据是 ``"planned"``；其余（未排程、已撤出，或仅部分工序已排、仍有
+        待料/未排工序）两者都是 None，过交期后按未排程超期单列。"""
         sql = f"""
             WITH planned AS (
               SELECT
@@ -515,12 +521,14 @@ class SchedulePlanQueryRepository(BaseRepository):
                 b.quantity AS quantity,
                 CAST(b.due_date AS TEXT) AS due_date,
                 CASE
-                  WHEN COUNT(bo.id) > 0 AND COUNT(s.op_id) = COUNT(bo.id)
+                  WHEN COUNT(bo.id) > 0 AND COUNT(s.id) = COUNT(bo.id)
+                    AND b.batch_id IN ({ACTIVE_CHASSIS_BATCH_IDS_SQL})
                   THEN MAX(s.end_us)
                 END AS max_end_us
               FROM Batches b
               LEFT JOIN BatchOperations bo ON bo.batch_id = b.batch_id
-              LEFT JOIN Schedule s ON s.op_id = bo.id AND s.version = ?
+              LEFT JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
+              LEFT JOIN Schedule s ON s.version = ? AND s.operation_ref = r.ref
               WHERE b.due_date IS NOT NULL AND TRIM(CAST(b.due_date AS TEXT)) <> ''
               GROUP BY b.batch_id
             )
@@ -533,7 +541,7 @@ class SchedulePlanQueryRepository(BaseRepository):
             )}) ex ON ex.batch_id = p.batch_id
             ORDER BY p.due_date ASC, p.batch_id ASC
         """
-        rows = self.fetchall(sql, (int(version),))
+        rows = self.fetchall(sql, (int(version), int(version)))
         for row in rows:
             max_end_us, actual_end = row.pop("max_end_us"), row.pop("actual_end")
             if actual_end is not None:

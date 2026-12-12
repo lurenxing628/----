@@ -3,7 +3,7 @@
 import json
 
 from core.models.hours import exact_hours_text, hours_text, stored_hours, sum_hours
-from core.models.workbench_execution_input import ACTUAL_DATA_FIELDS, REQUIRED_FIELDS
+from core.models.workbench_execution_input import required_report_fields
 from core.shared.strict_json import canonical_json
 
 
@@ -103,9 +103,12 @@ class WorkbenchExecutionReportRepository:
         self._sync_operation_states(row["operation_ref"] for row in rows)
 
     def _write_revision(self, row, request_key):
+        """Write one revision: its report values go to ``values_json``; its temporary-cover flag has a column of its own
+        on the revision and, for the current revision, on the report row that effective-report reads use."""
         values = row["values"]
         hours = values["effective_processing_hours"]
         stored_hours_text = None if hours is None else hours_text(hours)
+        cover = int(row["temporary_cover"])
         revision_params = (
             row["revision_ref"],
             row["report_ref"],
@@ -118,10 +121,12 @@ class WorkbenchExecutionReportRepository:
             row["declared_operator"],
             row["revision_at"],
             request_key,
+            cover,
         )
         revision_sql = """INSERT INTO WorkbenchProductionReportRevisions
             (revision_ref, report_ref, sequence, previous_revision_ref, action, values_json, reason,
-             local_operator, declared_operator, recorded_at, request_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+             local_operator, declared_operator, recorded_at, request_key, temporary_cover)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
         if row["sequence"] == 1:
             self.conn.execute(
                 """INSERT INTO WorkbenchProductionReports (
@@ -130,8 +135,8 @@ class WorkbenchExecutionReportRepository:
                        current_revision_ref, revision_count, voided,
                        actual_start, actual_end, completed_quantity, effective_processing_hours,
                        actual_machine_ref, actual_operator_ref, remark,
-                       current_local_operator, current_declared_operator
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       current_local_operator, current_declared_operator, temporary_cover
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     row["report_ref"],
                     row["report_no"],
@@ -151,6 +156,7 @@ class WorkbenchExecutionReportRepository:
                     values["remark"],
                     row["local_operator"],
                     row["declared_operator"],
+                    cover,
                 ),
             )
             self.conn.execute(revision_sql, revision_params)
@@ -168,7 +174,8 @@ class WorkbenchExecutionReportRepository:
                        actual_operator_ref = ?,
                        remark = ?,
                        current_local_operator = ?,
-                       current_declared_operator = ?
+                       current_declared_operator = ?,
+                       temporary_cover = ?
                    WHERE report_ref = ?""",
                 (
                     row["revision_ref"],
@@ -182,6 +189,7 @@ class WorkbenchExecutionReportRepository:
                     values["remark"],
                     row["local_operator"],
                     row["declared_operator"],
+                    cover,
                     row["report_ref"],
                 ),
             )
@@ -189,7 +197,9 @@ class WorkbenchExecutionReportRepository:
 
 def _operation_state(operation_ref, rows):
     """An operation's state row from its active reports; with none left, every count is 0 and every
-    start, end and known-hours value is NULL (unknown), never a zero amount."""
+    start, end and known-hours value is NULL (unknown), never a zero amount. The internal and external
+    completeness flags check ``required_report_fields`` of each source, as ``report_totals`` does."""
+    internal, external = required_report_fields("internal"), required_report_fields("external")
     starts = [row["actual_start"] for row in rows if row["actual_start"]]
     ends = [row["actual_end"] for row in rows if row["actual_end"]]
     hours = sum_hours(
@@ -201,8 +211,8 @@ def _operation_state(operation_ref, rows):
         len(rows),
         sum(row["completed_quantity"] for row in rows if row["completed_quantity"] is not None),
         sum(row["completed_quantity"] is None for row in rows),
-        int(bool(rows) and all(all(row[key] is not None for key in REQUIRED_FIELDS) for row in rows)),
-        int(bool(rows) and all(all(row[key] is not None for key in ACTUAL_DATA_FIELDS) for row in rows)),
+        int(bool(rows) and all(all(row[key] is not None for key in internal) for row in rows)),
+        int(bool(rows) and all(all(row[key] is not None for key in external) for row in rows)),
         int(bool(ends)),
         min(starts) if starts else None,
         max(ends) if ends else None,

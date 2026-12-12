@@ -92,7 +92,7 @@ class WorkbenchDashboardRepository:
             (item_ref, size, offset),
         )
 
-    def append(self, *, item, before, after, actor, action, reason, request_key, now):
+    def append(self, *, item, before, after, actor, action, request_key, now):
         if not self.conn.in_transaction:
             raise RuntimeError("Dashboard persistence requires the command transaction")
         ref, stamp = item["item_ref"], now.isoformat(timespec="seconds")
@@ -118,6 +118,6 @@ class WorkbenchDashboardRepository:
         history_ref = new_ref()
         self.conn.execute(
             "INSERT INTO WorkbenchDashboardHistory(history_ref,item_ref,sequence,action,before_json,after_json,source_json,reason,local_operator,recorded_at,request_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (history_ref, ref, sequence, action, before_text, after_text, source_text, reason, actor, stamp, request_key),
+            (history_ref, ref, sequence, action, before_text, after_text, source_text, after["remark"], actor, stamp, request_key),
         )
         return history_ref

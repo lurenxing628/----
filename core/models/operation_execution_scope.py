@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
-
-from core.shared.strict_parse import is_exact_positive_int
 
 EXECUTION_STATUS_NOT_STARTED = "not_started"
 EXECUTION_STATUS_COMPLETED = "completed"
@@ -30,40 +27,8 @@ def parse_operation_event_time(value: Any) -> datetime:
     raise ValueError(f"event_time must be a valid datetime: {value!r}")
 
 
-def required_execution_text(value: Any, field: str) -> str:
-    """Required text in the execution storage contract: an exact non-blank str, preserved verbatim."""
-    if type(value) is not str or not value.strip():
-        raise ValueError(f"{field} is required")
-    return value
-
-
-@dataclass(frozen=True)
-class OperationExecutionScope:
-    schedule_version: int
-    schedule_id: int
-    op_id: int
-    batch_id: str
-
-    @classmethod
-    def from_values(
-        cls,
-        *,
-        schedule_version: Any,
-        schedule_id: Any,
-        op_id: Any,
-        batch_id: Any,
-    ) -> OperationExecutionScope:
-        identities = {"schedule_version": schedule_version, "schedule_id": schedule_id, "op_id": op_id}
-        for field, value in identities.items():
-            if not is_exact_positive_int(value):
-                raise ValueError(f"{field} must be a positive integer")
-        return cls(**identities, batch_id=required_execution_text(batch_id, "batch_id"))
-
-
 __all__ = [
     "EXECUTION_STATUS_COMPLETED",
     "EXECUTION_STATUS_NOT_STARTED",
-    "OperationExecutionScope",
     "parse_operation_event_time",
-    "required_execution_text",
 ]

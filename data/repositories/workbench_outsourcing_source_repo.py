@@ -8,10 +8,13 @@ import json
 
 from core.models.workbench_outsourcing import MEMBER_KEYS, OPERATION_REVISION_KEYS
 
+from .sqlite_rows import sql_execution_state_expr, sql_target_quantity_expr
+
 # Fixed legacy source table, key column and the stored columns the source rules read, per identity
-# kind; never derived from caller input. Operation rows carry exactly the receipt evidence columns.
+# kind; never derived from caller input. Operation rows carry exactly the receipt evidence columns; a batch row
+# carries its quantity, the pieces a whole-batch shipment has to bring back.
 SOURCE_TABLES = {
-    "batch": ("Batches", "batch_id", ("batch_id", "part_no", "part_name")),
+    "batch": ("Batches", "batch_id", ("batch_id", "part_no", "part_name", "quantity")),
     "supplier": ("Suppliers", "supplier_id", ("supplier_id", "name")),
     "part": ("Parts", "part_no", ("part_no", "part_name")),
     "operation": ("BatchOperations", "id", MEMBER_KEYS + OPERATION_REVISION_KEYS),
@@ -20,8 +23,8 @@ SOURCE_TABLES = {
 _EXTERNAL_OP_ORDER = "o.batch_id COLLATE NOCASE, o.piece_id COLLATE NOCASE, o.seq, o.id"
 
 _TARGET_ROW_COLUMNS = (
-    "r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, "
-    "o.batch_id, batch.part_name AS batch_part_name, b.ref AS batch_ref, "
+    "o.id AS operation_id, r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, o.ext_days, "
+    "o.batch_id, batch.part_name AS batch_part_name, batch.quantity AS batch_quantity, b.ref AS batch_ref, "
     "part.part_no, part.part_name, p.ref AS part_ref, "
     "o.supplier_id, supplier.name AS supplier_name, s.ref AS supplier_ref, "
     "m.outsourcing_ref"
@@ -118,6 +121,7 @@ _CAPTURE_ENTITIES_SQL = (
     "WITH requested(value) AS (SELECT value FROM json_each(?)) "
     "SELECT r.ref, r.kind, r.entity_key, r.revision, r.active, "
     '+b."batch_id" AS batch_id, +b."part_no" AS batch_part_no, +b."part_name" AS batch_part_name, '
+    '+b."quantity" AS batch_quantity, '
     "pr.ref AS part_ref, pr.entity_key AS part_entity_key, pr.revision AS part_revision, pr.active AS part_active, "
     '+p."part_no" AS part_no, +p."part_name" AS part_name, '
     "NULL AS supplier_id, NULL AS supplier_name "
@@ -130,7 +134,7 @@ _CAPTURE_ENTITIES_SQL = (
     'CROSS JOIN "Parts" AS p ON p."part_no" = pr.entity_key '
     "UNION ALL "
     "SELECT r.ref, r.kind, r.entity_key, r.revision, r.active, "
-    "NULL AS batch_id, NULL AS batch_part_no, NULL AS batch_part_name, "
+    "NULL AS batch_id, NULL AS batch_part_no, NULL AS batch_part_name, NULL AS batch_quantity, "
     "NULL AS part_ref, NULL AS part_entity_key, NULL AS part_revision, NULL AS part_active, "
     "NULL AS part_no, NULL AS part_name, "
     '+s."supplier_id" AS supplier_id, +s."name" AS supplier_name '
@@ -150,6 +154,24 @@ _CAPTURE_OPERATIONS_SQL = (
     'CROSS JOIN "BatchOperations" AS source ON source."id" = CAST(r.source_key AS INTEGER) '
     "CROSS JOIN WorkbenchEntityRefs AS br INDEXED BY idx_workbench_refs_active_key "
     'ON br.kind = \'batch\' AND br.active = 1 AND br.entity_key = +source."batch_id"'
+)
+
+
+_MERGED_MEMBER_CONTEXTS_SQL = (
+    "WITH targets(batch_id, group_ref, piece_key) AS ("
+    "  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') "
+    "  FROM json_each(?)"
+    ") "
+    "SELECT o.id, o.batch_id, o.piece_id, o.seq, o.supplier_id, "
+    "c.part_no, c.sequence, c.template_operation_id, c.template_operation_ref, "
+    "c.template_status, c.group_ref, c.merge_mode, c.total_days, "
+    "c.supplier_id AS ctx_supplier_id "
+    "FROM (SELECT DISTINCT batch_id FROM targets) b "
+    "CROSS JOIN BatchOperations o ON o.batch_id = b.batch_id "
+    "CROSS JOIN BatchExternalContexts c ON c.operation_id = o.id "
+    "WHERE c.merge_mode = 'merged' "
+    "AND (o.batch_id, c.group_ref, COALESCE(o.piece_id, '')) "
+    "IN (SELECT batch_id, group_ref, piece_key FROM targets)"
 )
 
 
@@ -197,6 +219,7 @@ class WorkbenchOutsourcingSourceRepository:
                         "batch_id": row["batch_id"],
                         "part_no": row["batch_part_no"],
                         "part_name": row["batch_part_name"],
+                        "quantity": row["batch_quantity"],
                     },
                     part_identity,
                     {
@@ -329,16 +352,94 @@ class WorkbenchOutsourcingSourceRepository:
         ).fetchall()
         return {row["operation_ref"]: dict(row) for row in rows}
 
-    def unregistered_operation_rows(self, limit: int):
-        """Up to limit + 1 unregistered external operations ordered by idx_wb_outsourcing_external_ops."""
+    def external_contexts_for_operations(self, target_rows):
+        """按命中工序的 o.id 批量读取 BatchExternalContexts；对命中合并段的工序按去重精确 (batch_id, group_ref, piece_key)
+        三元组通过单次 SQL 补齐同批同分件同段全部成员：外层先由去重 batch_id 驱动 idx_batch_operations_batch 每批仅扫一次，
+        再用行值 IN（COALESCE(o.piece_id, '') 区分整批 NULL 与非空分件、保真前导零字符串）精确过滤，
+        同三元组内改供应商的成员照常读出交给供应商一致性核对。"""
+        op_ids = list(dict.fromkeys(row["operation_id"] for row in target_rows))
+        if not op_ids:
+            return {}, []
+        identity_by_op_id = {
+            row["operation_id"]: (row["batch_id"], row["piece_id"])
+            for row in target_rows
+        }
+        context_rows = self.conn.execute(
+            "SELECT operation_id, part_no, sequence, template_operation_id, template_operation_ref, "
+            "template_status, group_ref, merge_mode, total_days, supplier_id "
+            "FROM BatchExternalContexts "
+            "WHERE operation_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(op_ids),),
+        ).fetchall()
+        contexts_by_op_id = {row["operation_id"]: dict(row) for row in context_rows}
+        merged_tuples = list(
+            dict.fromkeys(
+                (
+                    identity_by_op_id[op_id][0],
+                    ctx["group_ref"],
+                    "" if identity_by_op_id[op_id][1] is None else identity_by_op_id[op_id][1],
+                )
+                for op_id, ctx in contexts_by_op_id.items()
+                if ctx["merge_mode"] == "merged" and ctx["group_ref"] is not None
+            )
+        )
+        if not merged_tuples:
+            return contexts_by_op_id, []
+        member_rows = self.conn.execute(
+            _MERGED_MEMBER_CONTEXTS_SQL,
+            (json.dumps(merged_tuples),),
+        ).fetchall()
+        merged_member_ops = []
+        for row in member_rows:
+            op_id = row["id"]
+            if op_id not in contexts_by_op_id:
+                contexts_by_op_id[op_id] = {
+                    "operation_id": op_id,
+                    "part_no": row["part_no"],
+                    "sequence": row["sequence"],
+                    "template_operation_id": row["template_operation_id"],
+                    "template_operation_ref": row["template_operation_ref"],
+                    "template_status": row["template_status"],
+                    "group_ref": row["group_ref"],
+                    "merge_mode": row["merge_mode"],
+                    "total_days": row["total_days"],
+                    "supplier_id": row["ctx_supplier_id"],
+                }
+            merged_member_ops.append(
+                {
+                    "id": op_id,
+                    "batch_id": row["batch_id"],
+                    "piece_id": row["piece_id"],
+                    "seq": row["seq"],
+                    "supplier_id": row["supplier_id"],
+                }
+            )
+        return contexts_by_op_id, merged_member_ops
+
+    def completed_unregistered_external_rows(self, limit: int):
+        """Up to limit + 1 active external operations already confirmed complete in the execution ledger
+        (including closed-out batches) without any outsourcing receipt membership.
+
+        Driven by partial index idx_wb_outsourcing_external_ops in _EXTERNAL_OP_ORDER so SQLite avoids
+        scanning OperationExecutionStates and avoids a temp B-tree sort."""
+        exec_state_sql = sql_execution_state_expr(
+            target_sql=sql_target_quantity_expr(piece_id_sql="o.piece_id", batch_quantity_sql="batch.quantity"),
+            rep_cnt_sql="oes.active_report_count",
+            known_qty_sql="oes.known_completed_quantity",
+            unk_qty_sql="oes.unknown_quantity_count",
+            records_complete_sql="oes.external_complete_flag",
+            any_end_sql="oes.any_actual_end",
+        )
         rows = self.conn.execute(
-            "SELECT r.ref AS operation_ref, o.op_code, o.op_type_name, s.ref AS supplier_ref "
+            "SELECT r.ref AS operation_ref, o.op_code, o.op_type_name, o.batch_id, b.ref AS batch_ref "
             "FROM BatchOperations o "
-            "CROSS JOIN WorkbenchPlanSourceRefs r ON r.active=1 AND r.source_key=CAST(o.id AS TEXT) "
-            "LEFT JOIN WorkbenchOutsourcingMembers m ON m.operation_ref=r.ref "
-            "LEFT JOIN Suppliers supplier ON supplier.supplier_id=o.supplier_id "
-            "LEFT JOIN WorkbenchEntityRefs s ON s.kind='supplier' AND s.active=1 AND s.entity_key=supplier.supplier_id "
-            "WHERE o.source='external' AND m.outsourcing_ref IS NULL "
+            "CROSS JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(o.id AS TEXT) "
+            "CROSS JOIN OperationExecutionStates oes ON oes.operation_ref = r.ref "
+            "CROSS JOIN Batches batch ON batch.batch_id = o.batch_id "
+            "CROSS JOIN WorkbenchEntityRefs b ON b.kind = 'batch' AND b.active = 1 AND b.entity_key = batch.batch_id "
+            "WHERE o.source = 'external' AND oes.active_report_count > 0 "
+            "AND NOT EXISTS (SELECT 1 FROM WorkbenchOutsourcingMembers m WHERE m.operation_ref = r.ref) "
+            "AND " + exec_state_sql + " = 'complete' "
             "ORDER BY " + _EXTERNAL_OP_ORDER + " LIMIT ?",
             (limit + 1,),
         ).fetchall()

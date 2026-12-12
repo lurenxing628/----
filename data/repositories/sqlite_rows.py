@@ -7,7 +7,7 @@ from typing import Any, Dict, Tuple
 RAW_TABLE_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "Batches": (
         "batch_id", "part_no", "part_name", "quantity", "+due_date", "priority",
-        "ready_status", "+ready_date", "remark", "created_at", "updated_at",
+        "ready_status", "+ready_date", "remark", "created_at", "updated_at", "plan_code", "pinned",
     ),
     "WorkCalendar": ("+date", "day_type", "efficiency", "allow_normal", "allow_urgent", "remark", "periods_json"),
 }
@@ -103,7 +103,7 @@ def sql_execution_state_expr(*, target_sql: str, rep_cnt_sql: str, known_qty_sql
 def batch_execution_summary_sql(batch_where: str) -> str:
     """每个批次的工序数 ``op_cnt``、台账完工工序数 ``done_cnt``、是否有工序已开工 ``started_flag`` 与最晚实际完工
     ``last_actual_end``（报工原文）。批次三态（列表筛选、排序与批次清单导出）与 ``batch_progress`` 同构地由前三项得出，
-    写法只在 ``workbench_batch_facts_repo._DERIVED_STATUS_SQL`` 一处。
+    写法只在 ``workbench_batch_list_repo._DERIVED_STATUS_SQL`` 一处。
 
     ``batch_where`` 是限定 ``o.batch_id`` 的 SQL 条件（仓储常量拼出，参数由调用方按序给出）。GROUP BY 只产出
     至少有一道工序的批次，``op_cnt = done_cnt`` 即整批台账完工：在批次的有效工序上与

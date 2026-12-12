@@ -176,11 +176,6 @@ class MachineDowntimeReason(str, Enum):
     OTHER = "other"
 
 
-class LockStatus(str, Enum):
-    UNLOCKED = "unlocked"
-    LOCKED = "locked"
-
-
 class DowntimeScopeType(str, Enum):
     MACHINE = "machine"
     CATEGORY = "category"
@@ -225,7 +220,6 @@ PART_OPERATION_STATUS_VALUES = tuple(m.value for m in PartOperationStatus)
 MACHINE_DOWNTIME_STATUS_VALUES = tuple(m.value for m in MachineDowntimeStatus)
 MACHINE_DOWNTIME_REASON_VALUES = tuple(m.value for m in MachineDowntimeReason)
 
-LOCK_STATUS_VALUES = tuple(m.value for m in LockStatus)
 DOWNTIME_SCOPE_TYPE_VALUES = tuple(m.value for m in DowntimeScopeType)
 
 
@@ -375,12 +369,21 @@ def nullable_business_code_check(column: str) -> str:
     return "CHECK(" + column + " IS NULL OR (" + _business_code_predicate(column) + "))"
 
 
-def nonblank_text_check(column: str) -> str:
-    """必填非空白文本列（工序名称 ``op_type_name``）的约束：无 NUL 字节、非空且不全是 Python 3.8 空白字符，保留引号首尾空格原文，列本身另写 ``NOT NULL``。"""
+def _nonblank_text_predicate(column: str) -> str:
     return (
-        "CHECK(typeof(" + column + ") = 'text' AND instr(" + column + ", char(0)) = 0 AND "
-        "length(trim(" + column + ", " + _ISSPACE_CHAR_SQL + ")) > 0)"
+        "typeof(" + column + ") = 'text' AND instr(" + column + ", char(0)) = 0 AND "
+        "length(trim(" + column + ", " + _ISSPACE_CHAR_SQL + ")) > 0"
     )
+
+
+def nonblank_text_check(column: str) -> str:
+    """必填非空白文本列（工序名称、经办人、原因这类）的约束：无 NUL 字节、非空且不全是 Python 3.8 空白字符，保留首尾空格原文，列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _nonblank_text_predicate(column) + ")"
+
+
+def nullable_nonblank_text_check(column: str) -> str:
+    """可空非空白文本列（计划号 ``plan_code``）的约束：``NULL`` 或 ``nonblank_text_check`` 的同一值域。"""
+    return "CHECK(" + column + " IS NULL OR (" + _nonblank_text_predicate(column) + "))"
 
 
 def efficiency_check(column: str) -> str:
@@ -443,6 +446,25 @@ class ScheduleBasisKind(str, Enum):
     GROUP_ACTUAL_DERIVED = "group_actual_derived"
 
 
+class RetentionReason(str, Enum):
+    """一条安排为什么原样保留：与区间来源 ``ScheduleBasisKind`` 正交分列。"""
+
+    NONE = "none"
+    REPORT_PROTECTED = "report_protected"
+    GROUP_DERIVED = "group_derived"
+    WIP_CONTINUATION = "wip_continuation"
+    HOLD_WINDOW = "hold_window"
+    BATCH_PINNED = "batch_pinned"
+    BASELINE_FILL = "baseline_fill"
+
+
+class DeferredOperationReason(str, Enum):
+    """正式版本里因等料延后、没有排进计划的工序的延后原因。"""
+
+    MATERIAL_NOT_READY = "material_not_ready"
+    MATERIAL_AFTER_WINDOW = "material_after_window"
+
+
 class ReportSource(str, Enum):
     MANUAL = "manual"
     EXCEL = "excel"
@@ -461,6 +483,10 @@ SCHEDULE_QUANTITY_BASIS_VALUES = tuple(m.value for m in ScheduleQuantityBasis)
 #: 正式排程行的基准类别：计划行（planned）、执行种子（execution_seed）、组实际推导（group_actual_derived）；
 #: 写入时显式必填（NOT NULL）。
 SCHEDULE_BASIS_KIND_VALUES = tuple(m.value for m in ScheduleBasisKind)
+#: 安排的保留原因；执行种子行（execution_seed）恰好是报工保护（report_protected）行，由表级约束钉住。
+RETENTION_REASON_VALUES = tuple(m.value for m in RetentionReason)
+#: 待料工序的延后原因。
+DEFERRED_OPERATION_REASON_VALUES = tuple(m.value for m in DeferredOperationReason)
 #: 报工来源与报工修订动作。
 REPORT_SOURCE_VALUES = tuple(m.value for m in ReportSource)
 REPORT_REVISION_ACTION_VALUES = tuple(m.value for m in ReportRevisionAction)
@@ -497,6 +523,7 @@ class OutsourcingTargetKind(str, Enum):
 
 class OutsourcingConfirmedState(str, Enum):
     IN_TRANSIT = "in_transit"
+    PARTIALLY_RETURNED = "partially_returned"
     RETURNED = "returned"
     AWAITING_CONFIRMATION = "awaiting_confirmation"
 
@@ -515,14 +542,48 @@ class RunResourceView(str, Enum):
     FULL_CANDIDATE = "full_candidate"
 
 
+class RunCandidateStrategyRole(str, Enum):
+    """有正式基线时三张策略卡的角色；首次无基线排产不填。"""
+
+    INSERT_ONLY = "insert_only"
+    RUSH_MINIMAL_SHIFT = "rush_minimal_shift"
+    GLOBAL_REOPTIMIZE = "global_reoptimize"
+
+
+class PlanImpactTargetKind(str, Enum):
+    RUN_CANDIDATE = "run_candidate"
+    TRIAL_SCENARIO = "trial_scenario"
+
+
+class PlanImpactReferenceKind(str, Enum):
+    OFFICIAL_PLAN = "official_plan"
+    RUN_CANDIDATE = "run_candidate"
+    TRIAL_SCENARIO = "trial_scenario"
+    NONE = "none"
+
+
+class PlanImpactColorTier(str, Enum):
+    RED = "red"
+    ORANGE = "orange"
+    YELLOW = "yellow"
+    GREEN = "green"
+    NEUTRAL = "neutral"
+
+
+class ExecutionPauseClosedKind(str, Enum):
+    RESUMED = "resumed"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
 class TrialBaseKind(str, Enum):
     PLAN_REF = "plan_ref"
     CANDIDATE_REF = "candidate_ref"
+    TRIAL_SCENARIO = "trial_scenario"
 
 
 class TrialDraftStatus(str, Enum):
     EDITING = "editing"
-    SAVED = "saved"
     DISCARDED = "discarded"
 
 
@@ -538,6 +599,14 @@ RUN_TERMINAL_STATE_VALUES = tuple(m.value for m in (RunState.COMPLETE, RunState.
 RUN_TERMINAL_STATES = frozenset(RUN_TERMINAL_STATE_VALUES)
 #: 决策读模型的资源视角：本次所选批次，或方案全部安排。
 RUN_RESOURCE_VIEW_VALUES = tuple(m.value for m in RunResourceView)
+#: 运行候选的策略卡角色。
+RUN_CANDIDATE_STRATEGY_ROLE_VALUES = tuple(m.value for m in RunCandidateStrategyRole)
+#: 批次级影响账单的对象种类、对照种类与颜色档。
+PLAN_IMPACT_TARGET_KIND_VALUES = tuple(m.value for m in PlanImpactTargetKind)
+PLAN_IMPACT_REFERENCE_KIND_VALUES = tuple(m.value for m in PlanImpactReferenceKind)
+PLAN_IMPACT_COLOR_TIER_VALUES = tuple(m.value for m in PlanImpactColorTier)
+#: 在制工序暂停让机记录的关闭方式。
+EXECUTION_PAUSE_CLOSED_KIND_VALUES = tuple(m.value for m in ExecutionPauseClosedKind)
 #: 试调草稿的来源种类与状态。
 TRIAL_BASE_KIND_VALUES = tuple(m.value for m in TrialBaseKind)
 TRIAL_DRAFT_STATUS_VALUES = tuple(m.value for m in TrialDraftStatus)
@@ -579,3 +648,16 @@ def integer_sum_check(column: str) -> str:
 RUN_UNFINISHED_STATE_VALUES = (RunState.QUEUED.value, RunState.RUNNING.value)
 #: 运行结束并留下了候选结果的状态（完成、部分完成）。
 RUN_RESULT_STATE_VALUES = (RunState.COMPLETE.value, RunState.PARTIAL.value)
+
+
+class PlanImpactAttributionKind(str, Enum):
+    """批次影响账单的差值归因：A 相对正式版是现场偏差，其余对照是方案差。"""
+
+    SITE_DEVIATION = "site_deviation"
+    PLAN_DIFFERENCE = "plan_difference"
+
+
+class PlanImpactReasonCode(str, Enum):
+    """批次影响账单的受控调整原因码；无特殊原因时库列存 NULL。"""
+
+    ORIGINAL_INFEASIBLE = "original_infeasible"

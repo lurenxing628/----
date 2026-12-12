@@ -6,7 +6,7 @@ from typing import Optional
 
 @dataclass
 class BatchOperation:
-    """批次工序存储行模型（对齐 v52 BatchOperations 表约束）；候选排产入口经 run_input_rows.operation_model 拦截缺自制工时后构造，已落库行复核经 stored_algo_inputs.stored_batch_operation 按原值构造。"""
+    """批次工序存储行模型（对齐 BatchOperations 表约束）；候选排产入口经 run_input_rows.operation_model 拦截缺自制工时后构造，已落库行复核经 stored_algo_inputs.stored_batch_operation 按原值构造。"""
 
     id: int
     op_code: str

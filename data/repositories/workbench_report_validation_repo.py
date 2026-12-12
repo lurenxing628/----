@@ -14,11 +14,19 @@ from .machine_capability_repo import MachineCapabilityRepository
 
 class WorkbenchReportValidationRepository(BaseRepository):
     def entity_rows_with_machine_type(self, refs: Collection[str]) -> List[Dict[str, Any]]:
-        """读取这些 ref 的实体行，设备行附带它能做的全部工种 op_type_ids（MachineOpTypes）。"""
+        """读取这些 ref 的实体行，附带设备/人员存储状态与人员停用原因，设备行另带能做的全部工种 op_type_ids。"""
         if not refs:
             return []
         result = self.fetchall(
-            "SELECT * FROM WorkbenchEntityRefs WHERE ref IN (SELECT value FROM json_each(?))",
+            """SELECT e.*,
+                CASE WHEN e.active=0 THEN NULL WHEN e.kind='machine' THEN m.status
+                     WHEN e.kind='operator' THEN o.status END AS stored_status,
+                CASE WHEN e.active=1 AND e.kind='operator' THEN op.inactive_reason END AS inactive_reason
+                FROM WorkbenchEntityRefs e
+                LEFT JOIN Machines m ON e.kind='machine' AND e.active=1 AND m.machine_id=e.entity_key
+                LEFT JOIN Operators o ON e.kind='operator' AND e.active=1 AND o.operator_id=e.entity_key
+                LEFT JOIN WorkbenchOperatorProfiles op ON e.kind='operator' AND e.active=1 AND op.operator_id=e.entity_key
+                WHERE e.ref IN (SELECT value FROM json_each(?))""",
             (json.dumps(list(refs)),),
         )
         capabilities = MachineCapabilityRepository(self.conn).by_machines(

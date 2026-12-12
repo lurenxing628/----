@@ -35,6 +35,13 @@ class PersistedReceipt:
             "operation_effort": self.operation_effort,
         }
 
+    def operation_effort_for(self, candidate_ref: str) -> Dict[str, Any]:
+        """Return the single-candidate operation_effort payload for ``candidate_ref``."""
+        return {
+            "effort_basis": self.operation_effort["effort_basis"],
+            "items": self.operation_effort["by_candidate"][candidate_ref],
+        }
+
 
 @dataclass(frozen=True)
 class FailedReceipt:

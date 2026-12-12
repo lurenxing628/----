@@ -54,9 +54,21 @@ class ProductionReport:
     remark: str
     recorded_at: str
     revision_ref: str
+    # A one-off cover: the operator's declared skills include the work type, but they hold no authorization for the machine.
+    temporary_cover: bool
     local_operator: str = ""
     declared_operator: str = ""
     revision_count: int = 1
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _snapshot_value(self)
+
+
+@dataclass(frozen=True)
+class OperationOpenPause:
+    pause_ref: str
+    paused_at: str
+    reason: str
 
     def to_dict(self) -> Dict[str, Any]:
         return _snapshot_value(self)
@@ -79,6 +91,9 @@ class ExecutionProjection:
     execution_state: str
     completion_basis: Optional[str]
     data_quality: str
+    open_pause: Optional[OperationOpenPause]
+    finish_estimate: Optional[str]
+    has_effective_pause: bool
     reports: List[ProductionReport] = field(default_factory=list)
     remaining_quantity: Optional[int] = None
     data_gaps: List[Dict[str, Any]] = field(default_factory=list)
@@ -95,6 +110,6 @@ def _dto_fields(dto: type) -> Any:
     return names, attrgetter(*names)
 
 
-_DTO_FIELDS.update({dto: _dto_fields(dto) for dto in (ProductionReport, ExecutionProjection)})
+_DTO_FIELDS.update({dto: _dto_fields(dto) for dto in (ProductionReport, OperationOpenPause, ExecutionProjection)})
 # The exact key set of each stored snapshot dictionary, from the same field table ``to_dict`` writes.
 SNAPSHOT_KEYS: Dict[type, FrozenSet[str]] = {dto: frozenset(names) for dto, (names, _) in _DTO_FIELDS.items()}

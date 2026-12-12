@@ -1,4 +1,8 @@
-"""Receipt facts describe a shipment, never execution or supplier lead times."""
+"""Receipt facts describe a shipment and its piece-counted arrivals, never supplier lead times.
+
+A receipt's state follows from the pieces counted back: none yet keeps the state chosen before arrival, some keeps it
+partially returned and all of them make it returned. An arrival may report its pieces as completed in the same write;
+the reports themselves belong to the execution ledger."""
 
 from datetime import date, datetime
 from typing import NoReturn, Sequence
@@ -9,9 +13,13 @@ from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 from core.shared.strict_json import canonical_json
 
-FACT_FIELDS = ("sent", "planned", "returned", "confirmedState")
-STATES = {OutsourcingConfirmedState.IN_TRANSIT.value: "在途", OutsourcingConfirmedState.RETURNED.value: "已回厂",
-          OutsourcingConfirmedState.AWAITING_CONFIRMATION.value: "待确认"}
+#: 每种确认状态的中文名。
+STATE_LABELS = {OutsourcingConfirmedState.IN_TRANSIT.value: "在途",
+                OutsourcingConfirmedState.PARTIALLY_RETURNED.value: "部分回厂",
+                OutsourcingConfirmedState.RETURNED.value: "已回厂",
+                OutsourcingConfirmedState.AWAITING_CONFIRMATION.value: "待确认"}
+#: 还没有到货时可以直接填写的确认状态，按界面列出的顺序；部分回厂与已回厂只由累计到货件数推出。
+RECORDABLE_STATES = (OutsourcingConfirmedState.IN_TRANSIT.value, OutsourcingConfirmedState.AWAITING_CONFIRMATION.value)
 MAX_MEMBERS = 200
 # 全库计数上限：未登记的外协工序、外协登记各自的条数。看板的外协缺口和观察读的就是这两份，看板 MAX_ROWS 与它同值。
 MAX_ROWS = 20000

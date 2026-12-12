@@ -37,10 +37,6 @@ def empty_handling() -> Dict[str, Any]:
     return dict(status="new", **{key: None for key in HANDLING_FIELDS})
 
 
-def allowed_transitions(status):
-    return [] if status == "closed" else list(STATUSES)
-
-
 @dataclass(frozen=True)
 class DashboardQuery:
     category: str = "all"

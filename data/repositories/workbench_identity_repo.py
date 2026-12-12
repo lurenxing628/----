@@ -10,16 +10,10 @@ from core.models.workbench_identity import WorkbenchEntityIdentity
 from .base_repo import BaseRepository
 
 
-def _identity(row) -> Optional[WorkbenchEntityIdentity]:
-    return None if row is None else WorkbenchEntityIdentity.from_row(row)
-
-
 class WorkbenchIdentityRepository(BaseRepository):
     def get(self, ref: str) -> Optional[WorkbenchEntityIdentity]:
-        return _identity(self.fetchone("SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs WHERE ref = ?", (ref,)))
-
-    def find_active(self, kind: str, key: str) -> Optional[WorkbenchEntityIdentity]:
-        return _identity(self.fetchone("SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs WHERE kind = ? AND entity_key = ? AND active = 1", (kind, key)))
+        row = self.fetchone("SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs WHERE ref = ?", (ref,))
+        return None if row is None else WorkbenchEntityIdentity.from_row(row)
 
     def active_map(self, kind: str, keys: Iterable[str]) -> Dict[str, WorkbenchEntityIdentity]:
         rows = self.fetchall(

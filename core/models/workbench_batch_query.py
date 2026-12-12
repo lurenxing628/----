@@ -8,7 +8,7 @@ from core.shared.stored_dates import stored_date
 from core.shared.strict_parse import JS_SAFE_INT_MAX, is_exact_finite_number
 
 #: ``active_for_start_date`` 是排产开始日期（YYYY-MM-DD）：状态列筛选不含已完成时，已完工但完工晚于当天 0 点、
-#: 仍在当前正式计划里的批次还没结案，照常列入（见 workbench_batch_facts_repo 的阶段一筛选）。
+#: 仍在当前正式计划里的批次还没结案，照常列入（见 workbench_batch_list_repo 的阶段一筛选）。
 SCOPE_FIELDS = ("query", "status", "ready_status", "page", "size", "sort", "direction", "snapshot_ref", "column_filters",
                 "focus", "batch_ids", "active_for_start_date")
 

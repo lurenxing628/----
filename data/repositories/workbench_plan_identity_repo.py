@@ -1,7 +1,7 @@
 """SELECT-only permanent plan and operation ref lookups in the caller's read snapshot.
 
 ``fetch_plan_version`` and ``fetch_plan_history_row`` resolve one ``ScheduleHistory`` plan ref
-(raising ``reference_not_found`` when absent); ``fetch_plan_versions`` maps non-empty FK-backed
+(raising ``WorkbenchPlanReferenceError`` when absent); ``fetch_plan_versions`` maps non-empty FK-backed
 plan refs to versions in one ``json_each(?)`` query; ``operation_refs_by_ids`` resolves active
 ``WorkbenchPlanSourceRefs`` for ``BatchOperations`` ids in one ``json_each(?)`` query.
 No missing mapping is repaired, no stale ref is rebound, and no latest fallback exists.
@@ -19,7 +19,7 @@ from .schedule_plan_query_repo import HISTORY_HEADER_COLUMNS
 
 
 def fail_plan_reference() -> NoReturn:
-    raise WorkbenchPlanReferenceError("reference_not_found", "所选计划引用不存在或已失效。")
+    raise WorkbenchPlanReferenceError("所选计划已不存在，请刷新列表后重新选择。")
 
 
 class WorkbenchPlanIdentityRepository(BaseRepository):
@@ -57,3 +57,13 @@ class WorkbenchPlanIdentityRepository(BaseRepository):
             (json.dumps(keys),),
         )
         return {row["op_id"]: row["ref"] for row in rows}
+
+    def operation_ids_by_refs(self, refs: Sequence[str]) -> Dict[str, int]:
+        """调用方传入非空去重永久工序 ref 集，一次查出对应 ``BatchOperations.id``（不限 active，涵盖已退役历史记录）。"""
+        rows = self.fetchall(
+            "SELECT ref, CAST(source_key AS INTEGER) AS op_id "
+            "FROM WorkbenchPlanSourceRefs "
+            "WHERE ref IN (SELECT value FROM json_each(?))",
+            (json.dumps(refs),),
+        )
+        return {row["ref"]: row["op_id"] for row in rows}

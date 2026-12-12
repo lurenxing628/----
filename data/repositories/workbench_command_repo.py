@@ -5,11 +5,10 @@ from __future__ import annotations
 from typing import Any, Dict, NoReturn, Optional, Tuple
 
 from core.models.content import read_stored_json
-from core.models.workbench_command import WorkbenchCommandOutcome
+from core.models.workbench_command import COMMAND_OUTCOME_RESULTS, WorkbenchCommandOutcome
 from core.shared.strict_json import canonical_json
 
 from .base_repo import BaseRepository
-from .workbench_trial_repo import HISTORY_REFERENCE_FORMAT, WorkbenchTrialRepository, history_reference
 
 
 def _corrupt_receipt() -> NoReturn:
@@ -22,36 +21,21 @@ class WorkbenchCommandRepository(BaseRepository):
 
     def insert(self, *, request_key: str, receipt_ref: str, action: str, context_ref: str,
                input_json: str, outcome: WorkbenchCommandOutcome) -> Tuple[Dict[str, Any], str]:
+        # 回执原样存下首发响应：同一操作编号重放读回的就是这一份。
         payload = outcome.payload()
-        stored_payload = payload
-        if action == "trial.change":
-            # Changes are permanent evidence. Keep this receipt's exact prefix
-            # instead of storing every earlier validation body again.
-            stored_payload = dict(
-                payload,
-                data=dict(payload["data"], change_history=history_reference(context_ref, outcome.history_revision)),
-            )
-        outcome_json = canonical_json(stored_payload)
         row = self.execute(
             """INSERT INTO WorkbenchCommandReceipts
                 (request_key, receipt_ref, action, context_ref, input_json, outcome_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 RETURNING committed_at_utc""",
-            (request_key, receipt_ref, action, context_ref, input_json, outcome_json),
+            (request_key, receipt_ref, action, context_ref, input_json, canonical_json(payload)),
         ).fetchone()
         committed_at_utc = row["committed_at_utc"]
         return {"ok": True, **payload, "receipt_ref": receipt_ref, "replayed": False}, committed_at_utc
 
     def public_result(self, row: Dict[str, Any]) -> Dict[str, Any]:
         data = read_stored_json(row["outcome_json"], dict)
-        if set(data) != {"result", "data", "warnings"}:
+        if not (set(data) == {"result", "data", "warnings"} and data["result"] in COMMAND_OUTCOME_RESULTS
+                and type(data["warnings"]) is list):
             _corrupt_receipt()
-        outcome = WorkbenchCommandOutcome(**data).payload()
-        if row["action"] == "trial.change":
-            value = outcome["data"]["change_history"]
-            if type(value) is not dict or value.get("format") != HISTORY_REFERENCE_FORMAT:
-                _corrupt_receipt()
-            outcome["data"]["change_history"] = WorkbenchTrialRepository(self.conn).public_history(
-                value["draft_ref"], through_revision=value["through_revision"]
-            )
-        return {"ok": True, **outcome, "receipt_ref": row["receipt_ref"], "replayed": True}
+        return {"ok": True, **data, "receipt_ref": row["receipt_ref"], "replayed": True}

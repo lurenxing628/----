@@ -1,18 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple, cast
+import json
+from typing import Any, Collection, Dict, List, Mapping, Optional, cast
 
 from .base_repo import BaseRepository
-
-_SUPPLIER_BASE_WHERE = """status='active' AND source='external' AND (
-    supplier_id=?
-    OR EXISTS (
-        SELECT 1 FROM ExternalGroups g
-        WHERE g.group_id=PartOperations.ext_group_id
-          AND g.merge_mode='merged'
-          AND g.supplier_id=?
-    )
-)"""
 
 
 class PartOperationRepository(BaseRepository):
@@ -20,13 +11,13 @@ class PartOperationRepository(BaseRepository):
 
     def mark_deleted_by_id(self, op_id: int) -> None:
         self.execute(
-            "UPDATE PartOperations SET status='deleted', source_confirmed_at=NULL, hours_confirmed_at=NULL WHERE id=?",
+            "UPDATE PartOperations SET status='deleted' WHERE id=?",
             (op_id,),
         )
 
     def restore_with_op_type_name(self, op_id: int, op_type_name: str) -> None:
         self.execute(
-            "UPDATE PartOperations SET op_type_name=?, status='active', source_confirmed_at=NULL, hours_confirmed_at=NULL WHERE id=?",
+            "UPDATE PartOperations SET op_type_name=?, status='active' WHERE id=?",
             (op_type_name, op_id),
         )
 
@@ -58,85 +49,37 @@ class PartOperationRepository(BaseRepository):
             (*fields.values(), op_id),
         )
 
-    def set_stage_confirmed_at(self, part_no: str, stage: str, stamp: str) -> None:
-        if stage == "source":
-            self.execute(
-                "UPDATE PartOperations SET source_confirmed_at=? "
-                "WHERE part_no=? AND status='active' AND source_confirmed_at IS NULL",
-                (stamp, part_no),
-            )
-        elif stage == "hours":
-            self.execute(
-                "UPDATE PartOperations SET hours_confirmed_at=? "
-                "WHERE part_no=? AND status='active' AND hours_confirmed_at IS NULL",
-                (stamp, part_no),
-            )
-        else:
-            raise ValueError(f"Unsupported operation stage: {stage}")
-
-    def reset_confirmations_by_ids(self, ids_json: str) -> None:
-        """清空这些工序的归属与工时确认。"""
-        self.execute(
-            """UPDATE PartOperations
-               SET source_confirmed_at=NULL, hours_confirmed_at=NULL
-               WHERE id IN (SELECT value FROM json_each(?))
-                 AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)""",
-            (ids_json,),
-        )
-
-    def reset_group_hours_confirmations(
-        self, groups_json: str, *, part_nos_json: Optional[str]
-    ) -> None:
-        if part_nos_json is not None:
-            self.execute(
-                """UPDATE Parts
-                   SET hours_confirmed_at=NULL
-                   WHERE hours_confirmed_at IS NOT NULL
-                     AND part_no IN (SELECT value FROM json_each(?))""",
-                (part_nos_json,),
-            )
-        self.execute(
-            """UPDATE PartOperations
-               SET hours_confirmed_at=NULL
-               WHERE status='active'
-                 AND ext_group_id IN (SELECT value FROM json_each(?))
-                 AND hours_confirmed_at IS NOT NULL""",
-            (groups_json,),
-        )
-
-    def invalidate_op_type_confirmations(self, op_type_id: str) -> None:
-        self.execute(
-            "UPDATE Parts SET source_confirmed_at=NULL, hours_confirmed_at=NULL "
-            "WHERE part_no IN (SELECT part_no FROM PartOperations WHERE op_type_id=? AND status='active') "
-            "AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)",
-            (op_type_id,),
-        )
-        self.execute(
-            "UPDATE PartOperations SET source_confirmed_at=NULL, hours_confirmed_at=NULL "
-            "WHERE op_type_id=? AND status='active' "
-            "AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)",
-            (op_type_id,),
-        )
-
-    def invalidate_supplier_confirmations(
-        self, supplier_id: str, *, became_unavailable: bool, removed_op_types_json: Optional[str]
-    ) -> None:
-        if became_unavailable:
-            where = _SUPPLIER_BASE_WHERE
-            params: Tuple[Any, ...] = (supplier_id, supplier_id)
-        elif removed_op_types_json is not None:
-            where = _SUPPLIER_BASE_WHERE + " AND op_type_id IN (SELECT value FROM json_each(?))"
-            params = (supplier_id, supplier_id, removed_op_types_json)
-        else:
+    def write_confirmations(self, stamps_by_id: Mapping[int, Mapping[str, Optional[str]]]) -> None:
+        """工艺结算器写工序确认章的原语：按工序 id 给出两枚章（键是列名）写后的值，一条语句写定每道工序的两枚章，
+        表上“工时章依赖归属章”的 CHECK 只看写后的整行。"""
+        if not stamps_by_id:
             return
-        self.execute(
-            "UPDATE Parts SET source_confirmed_at=NULL, hours_confirmed_at=NULL "
-            "WHERE part_no IN (SELECT part_no FROM PartOperations WHERE " + where + ") "
-            "AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)",
-            params,
+        self.executemany(
+            "UPDATE PartOperations SET source_confirmed_at=?, hours_confirmed_at=? WHERE id=?",
+            (
+                (stamps["source_confirmed_at"], stamps["hours_confirmed_at"], op_id)
+                for op_id, stamps in stamps_by_id.items()
+            ),
         )
-        self.execute(
-            "UPDATE PartOperations SET source_confirmed_at=NULL, hours_confirmed_at=NULL "
-            "WHERE " + where + " AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)",
-            params,
+
+    def part_nos_using_suppliers(self, supplier_ids: Collection[str]) -> List[str]:
+        """活跃工序自己的供应商是这些供应商之一的零件号（不重复）。
+
+        合并外协段的段头供应商不必另查：段头改供应商时 ``update_merged_group_header`` 同步全部活跃成员，挂接新成员时
+        ``attach_merged_group_members`` 把成员改成段头供应商，归属页提交与段头不一致的供应商时 ``source_group_changes``
+        直接拒绝，所以合并段活跃成员的供应商恒与段头一致。"""
+        rows = self.fetchall(
+            "SELECT DISTINCT part_no FROM PartOperations "
+            "WHERE status='active' AND supplier_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(supplier_ids)),),
         )
+        return [row["part_no"] for row in rows]
+
+    def part_nos_using_op_types(self, op_type_ids: Collection[str]) -> List[str]:
+        """活跃工序用到这些工种的零件号（不重复）。"""
+        rows = self.fetchall(
+            "SELECT DISTINCT part_no FROM PartOperations "
+            "WHERE status='active' AND op_type_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(op_type_ids)),),
+        )
+        return [row["part_no"] for row in rows]

@@ -1,5 +1,8 @@
 """Shipment membership, inline receipt status and append-only confirmation history.
 
+Each fact row records one registration and the pieces that arrived with it; the receipt row keeps the latest record,
+including the pieces counted back so far and the latest arrival.
+
 Judgement (missing schema, unknown receipt, member drift, row caps) belongs to
 core.services.workbench.outsourcing.service; this module only returns what is stored.
 """
@@ -7,6 +10,7 @@ core.services.workbench.outsourcing.service; this module only returns what is st
 import json
 from typing import Any, Dict, List, Optional, TypedDict
 
+from core.infrastructure.workbench_outsourcing_schema import RETURNED_PREDICATE, UNRETURNED_PREDICATE
 from core.models.content import read_stored_json
 from core.models.workbench_outsourcing import document_text, page_meta
 from core.shared.refs import new_ref
@@ -19,9 +23,30 @@ class RawReceiptFacts(TypedDict):
 
 _RECEIPT_READ_COLUMNS = (
     "outsourcing_ref,target_kind,batch_ref,supplier_ref,origin_json,created_at,"
-    "latest_fact_ref,history_count,sent,planned,returned,"
+    "latest_fact_ref,history_count,sent,planned,returned,returned_quantity,last_arrival_at,"
     "confirmed_state,declared_operator,local_operator,reason,recorded_at"
 )
+
+# 主列表搜索唯一谓词：命中封存 origin_json（成员工序已随登记封存且受登记结构保护，多成员合并单以单个
+# EXISTS 检索绝不因 JOIN 产生重复行）；COUNT(*) 与分页 SELECT 共用同一 WHERE 谓词。
+_RECEIPT_SEARCH_PREDICATE = (
+    "("
+    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.batch.business_code'), '')), lower(?))>0 OR "
+    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.batch.label'), '')), lower(?))>0 OR "
+    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.part.business_code'), '')), lower(?))>0 OR "
+    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.part.label'), '')), lower(?))>0 OR "
+    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.supplier.business_code'), '')), lower(?))>0 OR "
+    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.supplier.label'), '')), lower(?))>0 OR "
+    "instr(lower(WorkbenchOutsourcingReceipts.declared_operator), lower(?))>0 OR "
+    "EXISTS ("
+    "SELECT 1 FROM json_each(WorkbenchOutsourcingReceipts.origin_json, '$.operations') op "
+    "WHERE instr(lower(COALESCE(json_extract(op.value, '$.business_code'), '')), lower(?))>0 "
+    "OR instr(lower(COALESCE(json_extract(op.value, '$.label'), '')), lower(?))>0 "
+    "OR instr(lower(COALESCE(json_extract(op.value, '$.piece'), '')), lower(?))>0"
+    ")"
+    ")"
+)
+_RECEIPT_SEARCH_PARAM_COUNT = _RECEIPT_SEARCH_PREDICATE.count("?")
 
 
 class WorkbenchOutsourcingRepository:
@@ -55,6 +80,8 @@ class WorkbenchOutsourcingRepository:
             "sent": row["sent"],
             "planned": row["planned"],
             "returned": row["returned"],
+            "returned_quantity": row["returned_quantity"],
+            "last_arrival_at": row["last_arrival_at"],
             "confirmed_state": row["confirmed_state"],
             "declared_operator": row["declared_operator"],
             "local_operator": row["local_operator"],
@@ -124,6 +151,7 @@ class WorkbenchOutsourcingRepository:
         as_of_text: str,
         number: int,
         size: int,
+        query: str = "",
     ):
         """Filter and slice WorkbenchOutsourcingReceipts via B-Tree indexes before reading members."""
         clauses: List[str] = []
@@ -131,13 +159,17 @@ class WorkbenchOutsourcingRepository:
         if batch_ref is not None:
             clauses.append("batch_ref=?")
             params.append(batch_ref)
+        # 待回与逾期都是“还没整单回厂”，已回厂是“整单回厂”：与两条部分索引同一谓词。
         if status == "awaiting":
-            clauses.append("returned IS NULL")
+            clauses.append(UNRETURNED_PREDICATE)
         elif status == "overdue":
-            clauses.append("returned IS NULL AND planned<?")
+            clauses.append(UNRETURNED_PREDICATE + " AND planned<?")
             params.append(as_of_text)
         elif status == "returned":
-            clauses.append("returned IS NOT NULL")
+            clauses.append(RETURNED_PREDICATE)
+        if query:
+            clauses.append(_RECEIPT_SEARCH_PREDICATE)
+            params.extend([query] * _RECEIPT_SEARCH_PARAM_COUNT)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         total = self.conn.execute(
             "SELECT COUNT(*) FROM WorkbenchOutsourcingReceipts" + where,
@@ -165,15 +197,37 @@ class WorkbenchOutsourcingRepository:
         return items, total
 
     def history(self, ref, number: int, size: int, *, total: int):
+        """One page of facts, newest first. ``next_before_json`` is the next fact's stored before-record, which is
+        this fact's after-record; the newest fact has none (its after-record is the receipt row)."""
         offset = (number - 1) * size
         if offset >= total:
             return [], page_meta(number, size, total)
         rows = self.conn.execute(
-            "SELECT * FROM WorkbenchOutsourcingFacts WHERE outsourcing_ref=? "
-            "ORDER BY sequence DESC LIMIT ? OFFSET ?",
+            "SELECT f.*, n.before_json AS next_before_json FROM WorkbenchOutsourcingFacts f "
+            "LEFT JOIN WorkbenchOutsourcingFacts n ON n.previous_fact_ref=f.fact_ref "
+            "WHERE f.outsourcing_ref=? ORDER BY f.sequence DESC LIMIT ? OFFSET ?",
             (ref, size, offset),
         ).fetchall()
         return [dict(row) for row in rows], page_meta(number, size, total)
+
+    def earliest_arrival_at(self, ref: str) -> Optional[str]:
+        """Earliest physical arrival timestamp recorded on this receipt, or None if no arrival row exists."""
+        return self.conn.execute(
+            "SELECT MIN(arrival_at) FROM WorkbenchOutsourcingFacts "
+            "WHERE outsourcing_ref=? AND arrival_at IS NOT NULL",
+            (ref,),
+        ).fetchone()[0]
+
+    def reported_quantities(self, operation_refs: List[str]) -> Dict[str, int]:
+        """The completed quantity the execution ledger knows for each operation; one without reports has 0."""
+        return {
+            row["operation_ref"]: row["quantity"]
+            for row in self.conn.execute(
+                "SELECT j.value AS operation_ref, COALESCE(s.known_completed_quantity, 0) AS quantity "
+                "FROM json_each(?) j LEFT JOIN OperationExecutionStates s ON s.operation_ref=j.value",
+                (json.dumps(operation_refs),),
+            )
+        }
 
     def append(self, prepared, *, request_key, local_operator, now):
         if not self.conn.in_transaction:
@@ -182,9 +236,10 @@ class WorkbenchOutsourcingRepository:
         ref = prepared["ref"] or new_ref()
         fact_ref = new_ref()
         target, source = prepared["target"], prepared["source"]
-        values = prepared["after"]
+        record = prepared["record"]
+        values = record.values
         declared_operator = prepared["input"]["declared_operator"]
-        reason = prepared["input"]["reason"]
+        reason = record.reason
         sequence = previous["sequence"] + 1 if previous else 1
         before_text = document_text(prepared["before"])
         if previous is None:
@@ -194,9 +249,9 @@ class WorkbenchOutsourcingRepository:
                 """INSERT INTO WorkbenchOutsourcingReceipts(
                     outsourcing_ref,target_kind,batch_ref,supplier_ref,
                     origin_json,identity_json,created_at,
-                    latest_fact_ref,history_count,sent,planned,returned,
+                    latest_fact_ref,history_count,sent,planned,returned,returned_quantity,last_arrival_at,
                     confirmed_state,declared_operator,local_operator,reason,recorded_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ref,
                     target["kind"],
@@ -210,6 +265,8 @@ class WorkbenchOutsourcingRepository:
                     values["sent"],
                     values["planned"],
                     values["returned"],
+                    values["returned_quantity"],
+                    values["last_arrival_at"],
                     values["confirmedState"],
                     declared_operator,
                     local_operator,
@@ -224,8 +281,8 @@ class WorkbenchOutsourcingRepository:
         else:
             self.conn.execute(
                 """UPDATE WorkbenchOutsourcingReceipts SET
-                    latest_fact_ref=?,history_count=?,sent=?,planned=?,returned=?,
-                    confirmed_state=?,declared_operator=?,local_operator=?,reason=?,recorded_at=?
+                    latest_fact_ref=?,history_count=?,sent=?,planned=?,returned=?,returned_quantity=?,
+                    last_arrival_at=?,confirmed_state=?,declared_operator=?,local_operator=?,reason=?,recorded_at=?
                 WHERE outsourcing_ref=?""",
                 (
                     fact_ref,
@@ -233,6 +290,8 @@ class WorkbenchOutsourcingRepository:
                     values["sent"],
                     values["planned"],
                     values["returned"],
+                    values["returned_quantity"],
+                    values["last_arrival_at"],
                     values["confirmedState"],
                     declared_operator,
                     local_operator,
@@ -244,10 +303,10 @@ class WorkbenchOutsourcingRepository:
         self.conn.execute(
             """INSERT INTO WorkbenchOutsourcingFacts(
                 fact_ref,outsourcing_ref,sequence,previous_fact_ref,
-                sent,planned,returned,confirmed_state,
+                sent,planned,returned,confirmed_state,arrival_at,arrival_quantity,
                 declared_operator,local_operator,reason,recorded_at,
                 before_json,request_key
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 fact_ref,
                 ref,
@@ -257,6 +316,8 @@ class WorkbenchOutsourcingRepository:
                 values["planned"],
                 values["returned"],
                 values["confirmedState"],
+                record.arrival_at,
+                record.arrival_quantity,
                 declared_operator,
                 local_operator,
                 reason,

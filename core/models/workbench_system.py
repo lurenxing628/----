@@ -2,10 +2,17 @@
 
 import re
 from datetime import datetime
-from typing import Dict, FrozenSet, Optional, TypedDict, overload
+from typing import Any, Dict, FrozenSet, Optional, TypedDict, overload
 
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
 from core.shared.key_sets import keys_conform
+
+
+class MaintenanceAdmissionRejected(WorkbenchCommandRejected):
+    """系统维护在发布 accepted 外部记录之前的明确 503 拒绝：保证磁盘尚未落盘本次 job_ref。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(code, message, 503)
 
 CONFIG_FIELDS = (
     "auto_backup_enabled", "auto_backup_interval_minutes", "auto_backup_cleanup_enabled",
@@ -55,6 +62,7 @@ def log_level_label(value: Optional[str]) -> str:
 
 class SystemQuery(TypedDict):
     query: str
+    record_kind: str
     type: str
     status: str
     level: str
@@ -65,7 +73,11 @@ class SystemQuery(TypedDict):
     page_size: int
 
 
-QUERY_FIELDS: FrozenSet[str] = frozenset(("query", "type", "status", "level", "file", "start", "end", "page", "page_size", "snapshot_ref"))
+QUERY_FIELDS: FrozenSet[str] = frozenset((
+    "query", "record_kind", "type", "status", "level", "file", "start", "end", "page", "page_size", "snapshot_ref",
+))
+BACKUP_NOTE_MAX_LENGTH = 200
+RECORD_KINDS = ("", "backup_file", "maintenance_event")
 
 
 _MAINTENANCE_JOB_REF = re.compile(r"[a-f0-9]{32}")
@@ -81,6 +93,52 @@ def validate_maintenance_job_ref(reference):
     if not is_maintenance_job_ref(reference):
         raise WorkbenchCommandRejected("invalid_input", "这个维护记录编号无效，请重新打开维护页。", 400)
     return reference
+
+
+def normalize_backup_note(value: object) -> str:
+    """外部输入的备份备注：须为无空字节的字符串，去首尾空白且不超过 200 字，空串归一为 ""。"""
+    if type(value) is not str or "\x00" in value:
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "备份备注填写不对，这次没有新增备份。请修改后重试。",
+            422,
+            fields=("note",),
+        )
+    text = value.strip()
+    if len(text) > BACKUP_NOTE_MAX_LENGTH:
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "备份备注最多 200 个字，这次没有新增备份。请精简后重试。",
+            422,
+            fields=("note",),
+        )
+    return text
+
+
+def admit_file_action_input(action: str, value: object) -> Dict[str, Any]:
+    """系统文件维护命令入参的一次性边界准入（兼容旧的空入参 create 与仅含 backup_ref 的 delete/restore）。"""
+    if action == "create":
+        if not keys_conform(value, (), ("job_ref", "note")):
+            raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
+        note = normalize_backup_note(value["note"]) if "note" in value else ""
+        backup_ref = None
+    else:
+        if not keys_conform(value, ("backup_ref",), ("job_ref",)):
+            raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
+        note = ""
+        backup_ref = value["backup_ref"]
+    job_ref: Optional[str] = None
+    if "job_ref" in value:
+        raw_ref = value["job_ref"]
+        if not is_maintenance_job_ref(raw_ref):
+            raise WorkbenchCommandRejected(
+                "invalid_input",
+                "维护编号格式不对，这次操作没有执行。请刷新页面后重试。",
+                400,
+                fields=("job_ref",),
+            )
+        job_ref = raw_ref
+    return {"job_ref": job_ref, "note": note, "backup_ref": backup_ref}
 
 
 def system_object(value, required):
@@ -144,15 +202,16 @@ def query_input(value: Dict[str, str], kind) -> SystemQuery:
         result[key] = item
     _query_dates(result)
     result["level"] = normalize_log_level(result["level"])
-    choices = {"type": ("", "runtime", "operation") if kind == "logs" else
-               ("", "manual", "auto", "before_restore", "unknown", "restore", "backup_create", "backup_delete", "cleanup"),
+    choices = {"record_kind": ("",) if kind == "logs" else RECORD_KINDS,
+               "type": ("", "runtime", "operation") if kind == "logs" else
+               ("", "manual", "auto", "exit", "before_restore", "unknown", "restore", "backup_create", "backup_delete", "cleanup"),
                "status": ("", "recorded") if kind == "logs" else ("", "unverified", "partial", "skipped", "unknown") + tuple(sorted(JOB_STATES)),
                "level": ("",) + LOG_LEVELS,
                "file": ("", "aps.log", "aps_error.log", "launcher.log", "OperationLogs")}
     if any(result[key] not in items for key, items in choices.items()):
         raise WorkbenchCommandRejected("invalid_input", "不支持这个日志来源、类型或状态的筛选条件，请重新选择。", 400)
     pagination = _query_pagination(value)
-    return SystemQuery(query=result["query"], type=result["type"], status=result["status"],
+    return SystemQuery(query=result["query"], record_kind=result["record_kind"], type=result["type"], status=result["status"],
                        level=result["level"], file=result["file"], start=result["start"],
                        end=result["end"], page=pagination["page"], page_size=pagination["page_size"])
 
@@ -165,5 +224,5 @@ def filter_records(rows, query):
         day = (row.get("time") or "")[:10]
         if (query["start"] and (not day or day < query["start"])) or (query["end"] and (not day or day > query["end"])):
             return False
-        return not text or text in " ".join(str(row.get(key) or "") for key in ("summary", "body", "filename", "time", "file")).lower()
+        return not text or text in " ".join(str(row.get(key) or "") for key in ("summary", "body", "filename", "note", "time", "file")).lower()
     return sorted((row for row in rows if matches(row)), key=lambda row: (row.get("time") or "", row["key"]), reverse=True)

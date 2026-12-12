@@ -5,9 +5,10 @@ from typing import Any, List, Tuple
 
 _BASE_JOINS = """LEFT JOIN ScheduleHistory h ON d.base_kind='plan_ref' AND h.plan_ref=d.base_ref
     LEFT JOIN WorkbenchRunCandidates c ON d.base_kind='candidate_ref' AND c.candidate_ref=d.base_ref
-    LEFT JOIN WorkbenchRunJobs r ON r.run_ref=c.run_ref"""
+    LEFT JOIN WorkbenchRunJobs r ON r.run_ref=c.run_ref
+    LEFT JOIN WorkbenchTrialScenarios bs ON d.base_kind='trial_scenario' AND bs.scenario_ref=d.base_ref"""
 _BASE_COLUMNS = """d.draft_ref,d.base_kind,d.base_ref,d.row_count,h.version AS base_version,
-    c.sequence AS candidate_sequence,r.accepted_at AS candidate_accepted_at"""
+    c.sequence AS candidate_sequence,r.accepted_at AS candidate_accepted_at,bs.name AS base_scenario_name"""
 
 
 class WorkbenchTrialCatalogRepository:
@@ -35,6 +36,9 @@ class WorkbenchTrialCatalogRepository:
 def _where(scope) -> Tuple[str, List[Any]]:
     where: List[str] = []
     params: List[Any] = []
+    if scope.draft_ref is not None:
+        where.append("s.draft_ref=?")
+        params.append(scope.draft_ref)
     if scope.base_kind is not None:
         where += ["d.base_kind=?", "d.base_ref=?"]
         params += [scope.base_kind, scope.base_ref]
@@ -49,25 +53,30 @@ def _query(scope) -> Tuple[str, List[Any]]:
     if scope.collection == "drafts":
         order = "d.updated_at DESC,d.draft_ref ASC"
         page = (
-            "(SELECT draft_ref,base_kind,base_ref,row_count,status,created_at,updated_at,local_operator "
+            "(SELECT draft_ref,name,base_kind,base_ref,row_count,status,created_at,updated_at,local_operator "
             "FROM WorkbenchTrialDrafts d WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) d"
         )
-        columns = _BASE_COLUMNS + ",d.status,d.created_at,d.updated_at,d.local_operator,s.scenario_ref,s.name AS saved_name"
-        source = page + " LEFT JOIN WorkbenchTrialScenarios s ON s.draft_ref=d.draft_ref " + _BASE_JOINS
+        columns = (
+            _BASE_COLUMNS
+            + ",d.name,d.status,d.created_at,d.updated_at,d.local_operator,"
+            + "(SELECT COUNT(*) FROM WorkbenchTrialScenarios s WHERE s.draft_ref=d.draft_ref) AS scenario_count,"
+            + "(SELECT MAX(s.saved_at) FROM WorkbenchTrialScenarios s WHERE s.draft_ref=d.draft_ref) AS latest_saved_at"
+        )
+        source = page + " " + _BASE_JOINS
     elif scope.base_kind is None:
         order = "s.saved_at DESC,s.scenario_ref ASC"
         page = (
             "(SELECT scenario_ref,draft_ref,name,saved_at,local_operator "
-            "FROM WorkbenchTrialScenarios s ORDER BY " + order + " LIMIT ? OFFSET ?) s"
+            "FROM WorkbenchTrialScenarios s WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) s"
         )
         columns = _BASE_COLUMNS + ",s.scenario_ref,s.name,s.saved_at,s.local_operator"
         source = page + " JOIN WorkbenchTrialDrafts d ON d.draft_ref=s.draft_ref " + _BASE_JOINS
     else:
-        order = "saved_at DESC,scenario_ref ASC"
+        order = "d.saved_at DESC,d.scenario_ref ASC"
         page = (
             "(SELECT s.scenario_ref,s.draft_ref,s.name,s.saved_at,s.local_operator,d.base_kind,d.base_ref,d.row_count "
             "FROM WorkbenchTrialScenarios s JOIN WorkbenchTrialDrafts d ON d.draft_ref=s.draft_ref WHERE "
-            + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) d"
+            + where + " ORDER BY s.saved_at DESC,s.scenario_ref ASC LIMIT ? OFFSET ?) d"
         )
         columns = _BASE_COLUMNS + ",d.scenario_ref,d.name,d.saved_at,d.local_operator"
         source = page + " " + _BASE_JOINS

@@ -14,8 +14,9 @@ class BatchRepository(BaseRepository):
         self.execute(
             """
             INSERT INTO Batches
-            (batch_id, part_no, part_name, quantity, due_date, priority, ready_status, ready_date, remark)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (batch_id, part_no, part_name, quantity, due_date, priority, ready_status, ready_date, remark,
+             plan_code, pinned)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 batch.batch_id,
@@ -27,6 +28,8 @@ class BatchRepository(BaseRepository):
                 batch.ready_status,
                 batch.ready_date,
                 batch.remark,
+                batch.plan_code,
+                batch.pinned,
             ),
         )
 

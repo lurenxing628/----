@@ -3,6 +3,8 @@
 值域、叫法和业务顺序取 ``core.models.enums``；这里只写“停用原因怎样变成对外状态”这一条规则。
 """
 
+from typing import Optional
+
 from core.models.enums import (
     MACHINE_GROUP_STATUS_VALUES,
     MACHINE_STATUS_VALUES,
@@ -62,3 +64,8 @@ def public_status_sql(kind, status, reason):
         return status
     special = SPECIAL_INACTIVE_REASONS[kind]
     return f"CASE WHEN {status}='inactive' AND {reason}='{special}' THEN '{special}' ELSE {status} END"
+
+
+def is_recordable_now(active: bool, stored_status: Optional[str]) -> bool:
+    """资源当前能否新记入报工实绩：永久引用仍有效且设备处于可用、人员处于在岗（与手选下拉资格同源）。"""
+    return bool(active) and stored_status == "active"

@@ -22,7 +22,7 @@ from core.models.enums import MATERIAL_STATUS_VALUES
 from core.models.workbench_action_values import AtomicActionPreview
 from core.models.workbench_material_query import MaterialPageRequest
 from core.models.workbench_resource_status import table_status_label
-from core.models.workbench_table_descriptor import DEFAULT_IMPORT_BYTE_LIMIT, UPSERT_ONLY
+from core.models.workbench_table_descriptor import DEFAULT_IMPORT_BYTE_LIMIT, UPSERT_ONLY, carry_over_by_code
 from core.shared.refs import is_ref
 
 IMPORT_ROW_LIMIT = 2000
@@ -48,7 +48,7 @@ _VALUE_HINTS = {
     "created_at": "导出时带出的创建时间，导入时不看这一列",
 }
 _ERROR_HINTS = {
-    "business_code": "留空、有首尾空格、或同一份文件里出现了两次",
+    "business_code": "留空、有首尾空格、填了小数或日期、或同一份文件里出现了两次",
     "label": "新增时留空",
     "spec": "填了 \\N 以外的清除写法",
     "unit": "填了 \\N 以外的清除写法，或尝试修改/清除已被批次物料需求引用的物料单位",
@@ -94,6 +94,7 @@ def table_descriptor():
         "file_stem": "物料",
         "columns": columns,
         "general_rules": _GENERAL_RULES,
+        "carry_over": carry_over_by_code(),
         "sample_rows": _SAMPLE_ROWS,
         "row_limit": IMPORT_ROW_LIMIT,
         "byte_limit": DEFAULT_IMPORT_BYTE_LIMIT,
@@ -133,8 +134,3 @@ def preview_row(number, *, action=None, normalized=None):
     return {"row": number, "business_code": None, "entity_ref": None, "action": action, "input": normalized,
             "expected": None, "result": "rejected", "changes": {}, "errors": [], "notes": [],
             "requires_confirmation": False, "reference_fields": []}
-
-
-def reject_row(row, message, *, field="business_code", code="invalid_input"):
-    row["result"] = "rejected"
-    row["errors"].append({"row": row["row"], "field": field, "code": code, "message": message})

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Tuple, cast
+from typing import Any, Dict, Mapping, Optional, Tuple, cast
 
 from core.models.part import Part
 
@@ -55,41 +55,18 @@ class PartRepository(BaseRepository):
     def delete(self, part_no: str) -> None:
         self.execute("DELETE FROM Parts WHERE part_no = ?", (part_no,))
 
-    def set_stage_confirmed_at(self, part_no: str, stage: str, stamp: str) -> None:
-        if stage == "route":
-            self.execute("UPDATE Parts SET route_confirmed_at=? WHERE part_no=?", (stamp, part_no))
-        elif stage == "source":
-            self.execute("UPDATE Parts SET source_confirmed_at=? WHERE part_no=?", (stamp, part_no))
-        elif stage == "hours":
-            self.execute("UPDATE Parts SET hours_confirmed_at=? WHERE part_no=?", (stamp, part_no))
-        else:
-            raise ValueError(f"Unsupported stage: {stage}")
-
-    def reset_confirmations_from(self, part_no: str, stage: str) -> None:
-        if stage == "route":
-            self.execute(
-                """UPDATE Parts
-                   SET route_confirmed_at=NULL, source_confirmed_at=NULL, hours_confirmed_at=NULL
-                   WHERE part_no=?
-                     AND (route_confirmed_at IS NOT NULL
-                          OR source_confirmed_at IS NOT NULL
-                          OR hours_confirmed_at IS NOT NULL)""",
-                (part_no,),
-            )
-        elif stage == "source":
-            self.execute(
-                """UPDATE Parts
-                   SET source_confirmed_at=NULL, hours_confirmed_at=NULL
-                   WHERE part_no=? AND (source_confirmed_at IS NOT NULL OR hours_confirmed_at IS NOT NULL)""",
-                (part_no,),
-            )
-        elif stage == "hours":
-            self.execute(
-                "UPDATE Parts SET hours_confirmed_at=NULL WHERE part_no=? AND hours_confirmed_at IS NOT NULL",
-                (part_no,),
-            )
-        else:
-            raise ValueError(f"Unsupported stage: {stage}")
+    def write_confirmations(self, stamps_by_part: Mapping[str, Mapping[str, Optional[str]]]) -> None:
+        """工艺结算器写零件确认章的原语：按零件号给出三枚章（键是列名）写后的值，一条语句写定每件零件的三枚章，
+        表上“归属章依赖路线章、工时章依赖归属章”的 CHECK 只看写后的整行。"""
+        if not stamps_by_part:
+            return
+        self.executemany(
+            "UPDATE Parts SET route_confirmed_at=?, source_confirmed_at=?, hours_confirmed_at=? WHERE part_no=?",
+            (
+                (stamps["route_confirmed_at"], stamps["source_confirmed_at"], stamps["hours_confirmed_at"], part_no)
+                for part_no, stamps in stamps_by_part.items()
+            ),
+        )
 
     def process_readiness_counts(self) -> Tuple[int, ...]:
         return tuple(self.execute(_PROCESS_READINESS_SQL).fetchone())

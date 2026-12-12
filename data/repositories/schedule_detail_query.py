@@ -10,18 +10,19 @@ _COMMON_DETAIL_COLUMNS = (
     "s.start_us AS start_us",
     "s.end_us AS end_us",
     "s.is_point_event AS is_point_event",
-    "bo.op_code AS op_code",
+    "s.op_code AS op_code",
     "s.batch_id AS batch_id",
     "s.op_type_name AS op_type_name",
     "s.source AS source",
     "s.machine_id AS machine_id",
     "s.operator_id AS operator_id",
+    "s.supplier_ref AS supplier_ref",
+    "s.supplier_label AS supplier_label",
     "m.name AS machine_name",
     "o.name AS operator_name",
 )
 
 _COMMON_JOINS = (
-    "JOIN BatchOperations bo ON bo.id = s.op_id",
     "LEFT JOIN Machines m ON m.machine_id = s.machine_id",
     "LEFT JOIN Operators o ON o.operator_id = s.operator_id",
 )

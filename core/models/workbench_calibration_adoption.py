@@ -12,29 +12,24 @@ ADOPT_ACTION = "calibration.adopt"
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 
 
-def _normalize_fields(value):
-    result = {}
+def adoption_input(value) -> Dict[str, str]:
+    """The adoption request's declared operator (required) and reason (optional).
+
+    Preview takes no input, so editing either never stales a preview. An omitted reason becomes the default note,
+    which also satisfies the audit row's non-blank reason.
+    """
+    if not keys_conform(value, ("declared_operator",), ("reason",)):
+        raise WorkbenchCommandRejected("invalid_input", "采用只收经办人和选填的采用原因，不要带其他内容。", 400)
+    result = {"reason": "采用实绩中位数校准定额"}
     for key, limit in (("reason", 2000), ("declared_operator", 100)):
+        if key not in value:  # 只有原因可以省略，经办人已由键集保证必有。
+            continue
         text = value[key]
         if not is_filled_text(text, limit):
-            raise WorkbenchCommandRejected("invalid_input", "请填写采用原因和经办人；原因最多 2000 字，经办人最多 100 字。", 422,
+            raise WorkbenchCommandRejected("invalid_input", "请填写经办人（最多 100 字）；采用原因可以不填，填写时最多 2000 字。", 422,
                                            fields=(key,))
         result[key] = text.strip()
     return result
-
-
-def preview_input(value):
-    if not keys_conform(value, ("reason", "declared_operator")):
-        raise WorkbenchCommandRejected("invalid_input", "预检要填写原因和经办人；建议值、完工记录和记录人由系统自动带出。", 400)
-    return _normalize_fields(value)
-
-
-def adoption_input(value):
-    if not keys_conform(value, ("reason", "declared_operator", "confirm")):
-        raise WorkbenchCommandRejected("invalid_input", "采用要填写原因和经办人，并勾选确认；不要带其他内容。", 400)
-    if value["confirm"] is not True:
-        raise WorkbenchCommandRejected("confirmation_required", "请先核对预检结果，再勾选确认采用。", 422)
-    return _normalize_fields(value)
 
 
 @dataclass(frozen=True)

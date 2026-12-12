@@ -8,10 +8,11 @@ from typing import Any, Dict, List, NoReturn, Tuple, TypedDict
 
 from core.models.process_route_text import (
     MAX_ROUTE_TEXT_BYTES,
+    MISSING_START_SEQ_ERROR,
     check_route_capacity,
+    missing_tail_op_error,
     parse_explicit_route,
     preprocess_route_string,
-    route_format_errors,
     route_tokens,
     serialize_route_rows,
 )
@@ -110,14 +111,14 @@ def _explicit_rows(explicit: List[Tuple[str, str]], diagnostics: List[Dict[str, 
 
 
 def _segment_diagnostics(segment: str, normalized: str, tail, diagnostics: List[Dict[str, Any]]) -> None:
-    errors = route_format_errors(normalized)
-    for message in errors:
-        is_tail = tail is not None and message == errors[-1]
+    if re.match(r"^\d", normalized) is None:
+        diagnostics.append(route_diagnostic("missing_sequence", MISSING_START_SEQ_ERROR))
+    if tail is not None:
         diagnostics.append(
             route_diagnostic(
-                "missing_operation_name" if is_tail else "missing_sequence",
-                message,
-                sequence=route_sequence(tail.group(1)) if is_tail else None,
+                "missing_operation_name",
+                missing_tail_op_error(tail.group(1)),
+                sequence=route_sequence(tail.group(1)),
             )
         )
     if _segment_ambiguities(segment):
@@ -194,7 +195,6 @@ def _structured_name_warnings(rows: List[Tuple[int, str]], diagnostics: List[Dic
         if (
             any(char.isdecimal() for char in name)
             or route_tokens(normalized) != [(str(seq), name)]
-            or route_format_errors(normalized)
             or ";" in name
             or "；" in name
         ):
@@ -263,6 +263,37 @@ def admit_route_text(raw: Any) -> ProcessRoutePreviewInput:
         raise WorkbenchCommandRejected("invalid_input", "route_raw必须是文字。", 422)
     utf8_route_size(raw)
     return _admit_parsed_route_text(raw)
+
+
+def matches_admitted_route(admitted: ProcessRoutePreviewInput, raw_route: Any) -> bool:
+    """Return True iff ``raw_route`` is type-identical to the exact request that produced ``admitted``."""
+    mode = admitted["mode"]
+    if mode == "text":
+        return (
+            keys_conform(raw_route, ("mode", "route_raw"))
+            and type(raw_route["mode"]) is str
+            and raw_route["mode"] == "text"
+            and type(raw_route["route_raw"]) is str
+            and raw_route["route_raw"] == admitted["route_raw"]
+        )
+    if not (
+        keys_conform(raw_route, ("mode", "rows"))
+        and type(raw_route["mode"]) is str
+        and raw_route["mode"] == "rows"
+        and type(raw_route["rows"]) is list
+        and len(raw_route["rows"]) == len(admitted["rows"])
+    ):
+        return False
+    for item, (seq, name) in zip(raw_route["rows"], admitted["rows"]):
+        if not (
+            keys_conform(item, ("seq", "op_type_name"))
+            and type(item["seq"]) is int
+            and item["seq"] == seq
+            and type(item["op_type_name"]) is str
+            and item["op_type_name"] == name
+        ):
+            return False
+    return True
 
 
 def normalize_route_preview_input(body) -> ProcessRoutePreviewInput:

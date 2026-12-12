@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, FrozenSet, Mapping, Optional, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import AdmittedRunInput
@@ -21,6 +21,11 @@ class AdmittedPreflightInput:
     run_input: AdmittedRunInput
     fingerprint: str
     expires_at: float
+    disposition_semantics: Mapping[str, Any]
+    blocker_codes: FrozenSet[str]
+    config_error_code: Optional[str]
+    baseline_version: Optional[int]
+    chassis_batch_refs: Tuple[str, ...]
 
 
 def validate_run_ref(value):

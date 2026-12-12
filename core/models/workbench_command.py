@@ -43,17 +43,16 @@ def validate_request_key(value: object) -> str:
     return value
 
 
+#: 普通数据库命令仅有的两种结果状态：写入了（committed）或没有改动（unchanged）；回执读回时据此校验存储的结果。
+COMMAND_OUTCOME_RESULTS = ("committed", "unchanged")
+
+
 @dataclass(frozen=True)
 class WorkbenchCommandOutcome:
     result: str
     data: Any
     warnings: List[Dict[str, Any]] = field(default_factory=list)
-    history_revision: Optional[int] = None
     after_receipt: Optional[Callable[[str, str], None]] = field(default=None, repr=False, compare=False)
 
     def payload(self) -> Dict[str, Any]:
-        if self.result not in ("committed", "unchanged"):
-            raise ValueError("普通数据库命令的结果状态无效。")
-        if not isinstance(self.warnings, list):
-            raise ValueError("命令警告必须是列表。")
         return {"result": self.result, "data": self.data, "warnings": self.warnings}

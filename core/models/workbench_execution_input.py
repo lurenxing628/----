@@ -10,9 +10,14 @@ from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
 from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE, is_stored_number
 
-# 报工的实际数据：起止、数量、有效工时。外协不占本厂设备人员，只看这四项；Excel 的设备人员是模板预填，也只认这四项。
-ACTUAL_DATA_FIELDS = ("actual_start", "actual_end", "completed_quantity", "effective_processing_hours")
+# 外协报工完整只看起止与数量：外协不占本厂设备人员，也不填有效工时。
+EXTERNAL_REQUIRED_FIELDS = ("actual_start", "actual_end", "completed_quantity")
+# 报工的实际数据：起止、数量、有效工时。当前模板为 14 列核心字段 + 末尾 2 列只读计划设备/人员参考列
+# （新行实际资源默认留空，兼容旧 14 列按计划预填回导），判断 Excel 新行填没填实际数据只认这四项。
+ACTUAL_DATA_FIELDS = EXTERNAL_REQUIRED_FIELDS + ("effective_processing_hours",)
 REQUIRED_FIELDS = ACTUAL_DATA_FIELDS + ("actual_machine_ref", "actual_operator_ref")
+# 外协报工不填的项：只有自制工序的报工才有的有效工时与实际设备人员。
+EXTERNAL_EXCLUDED_FIELDS = tuple(key for key in REQUIRED_FIELDS if key not in EXTERNAL_REQUIRED_FIELDS)
 REPORT_FIELDS = REQUIRED_FIELDS + ("remark",)
 MAX_OPERATIONS = 10000
 MAX_FACT_ROWS = 50000
@@ -22,7 +27,12 @@ _FACTORY_TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-
 
 
 def required_report_fields(source: str):
-    return ACTUAL_DATA_FIELDS if source == "external" else REQUIRED_FIELDS
+    return EXTERNAL_REQUIRED_FIELDS if source == "external" else REQUIRED_FIELDS
+
+
+def processing_hours_apply(source: str) -> bool:
+    """这类工序的报工计不计有效工时：外协工序不填也不计。SQL 侧按 ``source != 'external'`` 写同一口径。"""
+    return source != "external"
 
 
 def reject(message: str, code: str = "invalid_input", status: int = 422, *, fields: Sequence[str] = ()) -> NoReturn:
@@ -35,15 +45,21 @@ def public_ref(value: object) -> str:
     return value
 
 
-def factory_time(value: object, path: str, *, parsed_times: Optional[Dict[str, datetime]] = None) -> datetime:
+def factory_time(
+    value: object,
+    path: str,
+    *,
+    label: str = "实际时间",
+    parsed_times: Optional[Dict[str, datetime]] = None,
+) -> datetime:
     if parsed_times is not None and type(value) is str and value in parsed_times:
         return parsed_times[value]
-    if not isinstance(value, str) or _FACTORY_TIME_RE.fullmatch(value) is None:
-        reject("实际时间格式不对，请按 2026-09-13 08:30:00 这样填写。", fields=(path,))
+    if type(value) is not str or _FACTORY_TIME_RE.fullmatch(value) is None:
+        reject(f"{label}格式不对，请按 2026-09-13 08:30:00 这样填写。", fields=(path,))
     try:
         parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
     except ValueError:
-        reject("实际时间不是有效日期。", fields=(path,))
+        reject(f"{label}不是有效日期。", fields=(path,))
     if parsed_times is not None:
         parsed_times[value] = parsed
     return parsed
@@ -59,6 +75,10 @@ def _validate_hours(value):
         reject("有效加工小时请填 0 或正数；不填就留空。", fields=("effective_processing_hours",))
 
 
+# 现场报工表单在人员缺这台设备授权时的二选一：仅本次临时顶班（记在这条修订上），或永久加入授权并提交（与报工同一事务写授权）。
+REPORT_CHOICE_FIELDS = ("temporary_cover", "grant_machine_permission")
+
+
 def _validate_field(key, value, *, parsed_times: Optional[Dict[str, datetime]] = None):
     if key in ("actual_start", "actual_end"):
         if value is not None:
@@ -69,6 +89,9 @@ def _validate_field(key, value, *, parsed_times: Optional[Dict[str, datetime]] =
     elif key == "effective_processing_hours":
         if value is not None:
             _validate_hours(value)
+    elif key in REPORT_CHOICE_FIELDS:
+        if type(value) is not bool:
+            reject("临时顶班或永久加入授权的选择无效，请刷新页面后重试。", fields=(key,))
     elif key.endswith("_ref"):
         if value is not None:
             public_ref(value)
@@ -88,36 +111,43 @@ def require_actual_data(payload):
     """真新增的报工至少要有一项实际数据。Excel 按已有单号导入的行是补齐，只带备注也行，所以这条只在
     定下真实动作之后核对（``prepare_report_batch``）。
 
-    Excel 行的实际设备、人员是模板按计划预填的，原样留着不说明现场报了工，所以 Excel 新增只认数量、
-    起止和工时；表单里的设备人员是现场明确选的，单填它们也算。"""
+    当前模板为 14 列核心字段加末尾 2 列只读计划设备/人员参考列（新行实际设备、人员留空，兼容旧 14 列按计划预填回导），
+    仅留着实际设备、人员不说明现场报了工，所以 Excel 新增只认数量、起止和工时；表单里的设备人员是现场明确选的，单填它们也算。"""
     fields = ACTUAL_DATA_FIELDS if payload["source"] == ReportSource.EXCEL.value else REQUIRED_FIELDS
     if not any(key in payload and payload[key] is not None for key in fields):
         reject("报工至少要填一项实际数据。")
 
 
-def _validate_revision(result):
+def _validate_revision(action, result):
+    """补齐只填原来空着的项，原因可以不写（实际形成修订时由修订生成处补缺省说明）；更正改的是已有事实，必须写原因。"""
     if "original_revision_ref" not in result or result["original_revision_ref"] is None:
         reject("这条记录已失效，请刷新后重新选择。", status=400)
-    if not result.get("reason", "").strip():
-        reject("补齐或更正必须填写原因，并选好要改的那条记录。", fields=("reason",))
-    if not any(key in result for key in REPORT_FIELDS):
+    result.setdefault("reason", "")
+    if action == "correct" and not result["reason"].strip():
+        reject("更正报工必须填写原因。", fields=("reason",))
+    if not any(key in result for key in REPORT_FIELDS + ("temporary_cover",)):
         reject("没有填写要补齐或更正的内容。")
 
 
 def normalize_report_input(action, payload, *, parsed_times: Optional[Dict[str, datetime]] = None):
+    """``temporary_cover`` 缺省时新报工为否、补齐与更正沿用原记录（``production_report_prepare`` 定这一条修订的取值），
+    所以准入不补它；``grant_machine_permission`` 缺省为否。两个选择只由现场报工表单发出，Excel 导入的行不带。"""
     if action not in REPORT_REVISION_ACTION_VALUES or type(payload) is not dict:
         reject("报工动作或输入结构无效。", status=400)
-    extra = {"declared_operator"}
+    extra = {"declared_operator", *REPORT_CHOICE_FIELDS}
     extra |= {"source", "report_no"} if action == "create" else {"original_revision_ref", "reason"}
     if not keys_conform(payload, (), set(REPORT_FIELDS) | extra):
         reject("报工内容含有不支持的项，这次没有保存。请刷新页面后重试。", status=400)
     result = dict(payload)
     for key, value in result.items():
         _validate_field(key, value, parsed_times=parsed_times)
+    result.setdefault("grant_machine_permission", False)
+    if result["grant_machine_permission"] and result.get("temporary_cover", False):
+        reject("「仅本次临时顶班」和「永久加入授权」只能选一个。", fields=REPORT_CHOICE_FIELDS)
     if action == "create":
         _validate_create(result)
     else:
-        _validate_revision(result)
+        _validate_revision(action, result)
     result.setdefault("declared_operator", "")
     return result
 
@@ -163,13 +193,13 @@ def closed_write_context():
             "blocked_reasons": [{"code": "context_not_bound", "message": "本页数据已过期，请刷新后核对正式计划再录入。"}]}
 
 
-# 已结案退出当前正式计划的工序：原报工只能补齐或更正有效工时和备注，不能新增、不能撤销。
-# 写上下文的阻断原因与写入闸门的拒绝用同一句话。
+# 已结案退出当前正式计划的工序：原报工仅可补齐空备注，自制修改有效工时或备注走更正，外协不填有效工时；不能新增、不能撤销。
+# 写上下文的阻断原因与表单写入闸门的拒绝用同一句话。
 CLOSED_OUT_MESSAGES = {
-    "create": "这批已完工结案，不能新增报工；如需维护工时或备注，请在原报工记录上点「补齐」或「更正」。",
-    "report_void": "这批已完工结案，不能撤销报工；仅可补齐或更正有效工时与备注。",
+    "create": "这批已完工结案，不能新增报工。已结案原单仅可「补齐」空备注；自制工序修改有效工时或备注请在原单点「更正」，外协工序不填有效工时，仅可维护备注。",
+    "report_void": "这批已完工结案，不能撤销报工。已结案原单仅可「补齐」空备注；自制工序修改有效工时或备注请在原单点「更正」，外协工序不填有效工时，仅可维护备注。",
 }
-# 补齐、更正时必须保持原值的报工字段：只剩有效工时和备注可改。
+# 补齐、更正时必须保持原值的报工字段：只剩有效工时和备注可改；临时顶班标志同样保持原值，也不能借此加设备授权。
 CLOSED_OUT_LOCKED_FIELDS = ("completed_quantity", "actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref")
 
 

@@ -9,7 +9,7 @@ from .base_repo import BaseRepository
 
 class WorkbenchTemplateLineageRepository(BaseRepository):
     def insert_instances(self, payloads):
-        """批量插入 ``copy_payload`` 给出的新工序，返回按输入顺序排列的新工序 ``id`` 列表。"""
+        """批量插入 ``template_copy_payload`` / ``instance_copy_payload`` 给出的新工序，返回按输入顺序排列的新工序 ``id`` 列表。"""
         op_ids = []
         for payload in payloads:
             cursor = self.execute(

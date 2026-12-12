@@ -9,10 +9,13 @@ MODULE_LABELS = {
     "personnel": "人员管理",
     "process": "工艺管理",
     "scheduler": "排产管理",
+    "scheduling": "排产设置",
     "system": "系统管理",
 }
 
 ACTION_LABELS = {
+    "adopt_run_candidate": "正式采用排产候选",
+    "adopt_trial_scenario": "正式采用试调方案",
     "backup": "备份",
     "backup_delete": "删除备份",
     "batch_material_add": "添加批次物料",
@@ -30,6 +33,11 @@ ACTION_LABELS = {
     "simulate": "模拟排产",
     "toggle": "切换状态",
     "update": "更新",
+    "workbench_config_save": "保存维护设置",
+    "workbench_create": "新增备份",
+    "workbench_delete": "删除备份",
+    "workbench_restore": "恢复备份",
+    "workbench_scheduling_preferences_save": "保存排产偏好",
 }
 
 

@@ -7,7 +7,7 @@ from typing import Any, Dict
 from core.errors import ValidationError
 from core.models.enums import MATERIAL_STATUS_VALUES
 from core.models.workbench_resource_input import business_code_text, resource_object, resource_text
-from core.shared.strict_parse import JS_SAFE_INT_MAX, is_stored_number
+from core.shared.strict_parse import is_stored_number
 
 _CLEARABLE = ("spec", "unit", "remark")
 _FIELDS = frozenset(_CLEARABLE + ("stock_qty", "status"))
@@ -21,8 +21,7 @@ _TOP_LEVEL = {
 def _stock_qty(value: Any) -> float:
     """写入与读取共用 is_stored_number：能存进去的库存，下次读出来一定合法。"""
     if not is_stored_number(value):
-        over = type(value) in (int, float) and value > JS_SAFE_INT_MAX
-        raise ValidationError("库存数量超出有效数字范围。" if over else "库存数量请填 0 或正数。", field="fields.stock_qty")
+        raise ValidationError("库存数量请填 0 或正数。", field="fields.stock_qty")
     quantity = float(value)
     return quantity if quantity else 0.0
 

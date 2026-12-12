@@ -1,16 +1,16 @@
 """Trial-only reads/writes. The command service owns the outer transaction, receipt and every ruling."""
 
+from typing import Any, Dict, Optional, Tuple
+
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
+from core.models.workbench_trial import BASE_KIND_BY_INPUT_KEY
 from core.models.workbench_trial_codec import dump, load_object
 from core.models.workbench_trial_scenario_archive import EncodedScenario
 from core.shared.refs import new_ref
 
-HISTORY_REFERENCE_FORMAT = "trial-change-history-ref-v1"
 
-
-def history_reference(draft_ref, revision):
-    """Bind a command to the immutable change ledger at its committed revision."""
-    return {"format": HISTORY_REFERENCE_FORMAT, "draft_ref": draft_ref, "through_revision": revision}
+def _public_arrangement(value):
+    return {key: value[key] for key in ("machine_ref", "operator_ref", "start", "end")}
 
 
 class WorkbenchTrialRepository:
@@ -20,7 +20,7 @@ class WorkbenchTrialRepository:
     def draft_scalar_header(self, draft_ref):
         """Scalar columns of one WorkbenchTrialDrafts row (no JSON archive columns), or None."""
         row = self.conn.execute(
-            """SELECT draft_ref,base_kind,base_ref,row_count,revision,status,
+            """SELECT draft_ref,name,base_kind,base_ref,row_count,revision,status,
                       created_at,updated_at,local_operator,request_key
                FROM WorkbenchTrialDrafts WHERE draft_ref=?""",
             (draft_ref,),
@@ -35,73 +35,113 @@ class WorkbenchTrialRepository:
         ).fetchone()
         return {"admission_json": row[0], "validation_json": row[1]}
 
+    def draft_admission_scalars(self, draft_ref: str) -> Optional[Tuple[Optional[str], Optional[int], Optional[str]]]:
+        """单条 SQL 定点读取草稿准入记下的基准身份 ``(baseline_ref, baseline_version)`` 与参与本次试调的批次永久编号
+        （JSON 数组文本），不把整份 ``admission_json`` 拉回 Python；准入正文不是合法 JSON 时返回 None。草稿由调用方
+        已读到的标量头或引用它的方案外键保证存在。"""
+        row = self.conn.execute(
+            "SELECT json_extract(admission_json, '$.baseline.plan_ref'), "
+            "json_extract(admission_json, '$.baseline.version'), "
+            "json_extract(admission_json, '$.participating_batch_refs') "
+            "FROM WorkbenchTrialDrafts WHERE draft_ref = ? AND json_valid(admission_json)",
+            (draft_ref,),
+        ).fetchone()
+        return None if row is None else (row[0], row[1], row[2])
+
+    def draft_refresh_scalars(
+        self, draft_ref: str
+    ) -> Optional[Tuple[Optional[str], Optional[str], Optional[str], Optional[int]]]:
+        """单条 SQL 定点读取按现场刷新沿用的准入片段：来源身份与显示范围（JSON 对象文本）、派生来源的方案名称，以及
+        建稿时沿用的净调数（``derivation.carried``，不是派生草稿时为 None），不把整份 ``admission_json`` 拉回 Python；
+        准入正文不是合法 JSON 时返回 None。草稿由调用方已读到的标量头保证存在。"""
+        row = self.conn.execute(
+            "SELECT json_extract(admission_json, '$.source.identity'), "
+            "json_extract(admission_json, '$.input.scope'), "
+            "json_extract(admission_json, '$.derivation.from_name'), "
+            "json_extract(admission_json, '$.derivation.carried') "
+            "FROM WorkbenchTrialDrafts WHERE draft_ref = ? AND json_valid(admission_json)",
+            (draft_ref,),
+        ).fetchone()
+        return None if row is None else (row[0], row[1], row[2], row[3])
+
     def draft_admission_header(self, draft_ref):
         """Scalar columns plus admission_json of one WorkbenchTrialDrafts row (no validation_json), or None."""
         row = self.conn.execute(
-            """SELECT draft_ref,base_kind,base_ref,admission_json,row_count,revision,status,
+            """SELECT draft_ref,name,base_kind,base_ref,admission_json,row_count,revision,status,
                       created_at,updated_at,local_operator,request_key
                FROM WorkbenchTrialDrafts WHERE draft_ref=?""",
             (draft_ref,),
         ).fetchone()
         return None if row is None else dict(row)
 
-    def draft_header_if_baseline_matches(self, draft_ref, latest_version):
-        """单条 SQL 核对草稿准入记下的基准版本：版本匹配时返回草稿标量头与 ``admission_json``（不拉
-        ``validation_json``，同版只查一次表），异版时不把大 ``admission_json`` 拉进 Python、直接返回 None。
-        草稿由引用它的方案外键保证存在。"""
+    def latest_official_head(self) -> Dict[str, Any]:
+        """最新正式计划的两列标量头 ``{"plan_ref", "version"}``，无正式计划时两值皆为 ``None``。"""
         row = self.conn.execute(
-            """SELECT draft_ref,base_kind,base_ref,row_count,revision,status,
-                      created_at,updated_at,local_operator,request_key,
-                      CASE WHEN json_extract(admission_json,'$.baseline.version') IS ? THEN admission_json END AS admission_json
-               FROM WorkbenchTrialDrafts WHERE draft_ref=?""",
-            (latest_version, draft_ref),
+            "SELECT plan_ref, version FROM ScheduleHistory ORDER BY version DESC LIMIT 1"
         ).fetchone()
-        if row["admission_json"] is None:
-            return None
-        return dict(row)
+        if row is None:
+            return {"plan_ref": None, "version": None}
+        return {"plan_ref": row[0], "version": row[1]}
 
     def draft_rows(self, draft_ref):
         """All WorkbenchTrialRows of one draft in stored ordinal order (JSON columns undecoded)."""
         return [dict(raw) for raw in self.conn.execute(
             "SELECT * FROM WorkbenchTrialRows WHERE draft_ref=? ORDER BY ordinal LIMIT ?", (draft_ref, MAX_WINDOW_OPERATIONS + 1))]
 
-    def create(self, admission, rows, checked, request_key, actor, now):
+    def iter_draft_replay_rows(self, draft_ref):
+        """Replay-needed columns of one draft's rows in stored ordinal order (JSON columns undecoded)."""
+        cursor = self.conn.execute(
+            """SELECT ordinal, operation_ref, original_json, current_json
+               FROM WorkbenchTrialRows
+               WHERE draft_ref = ?
+               ORDER BY ordinal ASC
+               LIMIT ?""",
+            (draft_ref, MAX_WINDOW_OPERATIONS + 1),
+        )
+        return (dict(row) for row in cursor)
+
+    def create(self, admission, rows, checked, request_key, actor, now, *, name=""):
+        """Insert one editing draft (``admission`` already in its stored form) and its rows; returns the head's
+        ``{"draft_ref", "revision", "status"}`` as written."""
         self._transaction()
         ref = new_ref()
         key, value = next(iter(admission["input"]["base"].items()))
-        admission_json = dump(admission)
-        self.conn.execute("""INSERT INTO WorkbenchTrialDrafts
-            (draft_ref,base_kind,base_ref,admission_json,row_count,revision,status,
+        head = dict(self.conn.execute("""INSERT INTO WorkbenchTrialDrafts
+            (draft_ref,name,base_kind,base_ref,admission_json,row_count,revision,status,
              validation_json,created_at,updated_at,local_operator,request_key)
-            VALUES (?,?,?,?,?,1,'editing',?,?,?,?,?)""",
-            (ref, key, value, admission_json, len(rows), dump(checked), now, now, actor, request_key))
-        stored_rows = []
-        for index, row in enumerate(rows):
-            original_json = dump(row["original"])
-            stored_rows.append((row["row_ref"], row["task_ref"], ref, row["operation_ref"], row["source_task_ref"],
-                                row["source_row_ref"], index, original_json, dump(row["current"])))
+            VALUES (?,?,?,?,?,?,1,'editing',?,?,?,?,?) RETURNING draft_ref,revision,status""",
+            (ref, name, BASE_KIND_BY_INPUT_KEY[key], value, dump(admission), len(rows), dump(checked), now, now, actor,
+             request_key)).fetchone())
         self.conn.executemany("""INSERT INTO WorkbenchTrialRows
             (row_ref,task_ref,draft_ref,operation_ref,source_task_ref,source_row_ref,ordinal,
              original_json,current_json) VALUES (?,?,?,?,?,?,?,?,?)""",
-            stored_rows)
-        head = {"draft_ref": ref, "base_kind": key, "base_ref": value, "admission": admission,
-                "row_count": len(rows), "revision": 1, "status": "editing",
-                "validation": checked, "created_at": now, "updated_at": now, "local_operator": actor,
-                "request_key": request_key}
-        return head, [dict(row, draft_ref=ref, ordinal=index) for index, row in enumerate(rows)]
+            [(row["row_ref"], row["task_ref"], ref, row["operation_ref"], row["source_task_ref"], row["source_row_ref"],
+              index, dump(row["original"]), dump(row["current"])) for index, row in enumerate(rows)])
+        return head
 
-    def change(self, head, row, before, checked, request_key, actor, now) -> int:
-        """Record one arrangement change and advance the editing draft head."""
+    def change(self, head, changed_rows, checked, request_key, actor, now) -> int:
+        """Record one arrangement change (with any cascaded rows) and advance the editing draft head once."""
         self._transaction()
-        current_json, checked_json = dump(row["current"]), dump(checked)
-        self.conn.execute("UPDATE WorkbenchTrialRows SET current_json=? WHERE row_ref=? AND draft_ref=?",
-                          (current_json, row["row_ref"], head["draft_ref"]))
+        primary, *cascaded = changed_rows
+        checked_json = dump(checked)
+        self.conn.executemany(
+            "UPDATE WorkbenchTrialRows SET current_json=? WHERE row_ref=? AND draft_ref=?",
+            [(dump(item.after), item.row["row_ref"], head["draft_ref"]) for item in changed_rows],
+        )
         revision = self._transition(head, head["status"], checked_json, now)
+        before_payload = {
+            "arrangement": primary.before,
+            "cascaded": [{"task_ref": item.row["task_ref"], "arrangement": item.before} for item in cascaded],
+        }
+        after_payload = {
+            "arrangement": primary.after,
+            "cascaded": [{"task_ref": item.row["task_ref"], "arrangement": item.after} for item in cascaded],
+        }
         self.conn.execute("""INSERT INTO WorkbenchTrialChanges
             (change_ref,draft_ref,task_ref,revision,before_json,after_json,validation_json,
              recorded_at,local_operator,request_key) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (new_ref(), head["draft_ref"], row["task_ref"], revision, dump(before),
-             current_json, checked_json, now, actor, request_key))
+            (new_ref(), head["draft_ref"], primary.row["task_ref"], revision, dump(before_payload),
+             dump(after_payload), checked_json, now, actor, request_key))
         return revision
 
     def transition(self, head, status, checked, now) -> int:
@@ -117,7 +157,9 @@ class WorkbenchTrialRepository:
         ).fetchone()[0]
 
     def save(self, head, snapshot, encoded: EncodedScenario, resources_json: str, request_key, actor, now):
-        """Persist compact scenario metadata, save-time resources and permanent task bodies."""
+        """Persist compact scenario metadata, save-time resources and the scenario's task rows without closing the draft:
+        each row keeps its current arrangement and save-time payload, its original is its draft row's (``source_row_ref``),
+        which never changes once written."""
         self._transaction()
         ref = snapshot["scenario_ref"]
         self.conn.execute("""INSERT INTO WorkbenchTrialScenarios
@@ -125,10 +167,11 @@ class WorkbenchTrialRepository:
             VALUES (?,?,?,?,?,?,?,?,?)""", (ref, head["draft_ref"], snapshot["name"], head["revision"],
             encoded.header, resources_json, now, actor, request_key))
         self.conn.executemany("""INSERT INTO WorkbenchTrialScenarioRows
-            (row_ref,task_ref,scenario_ref,source_row_ref,payload_json) VALUES (?,?,?,?,?)""",
-            [(row["row_ref"], row["task_ref"], ref, row["source_row_ref"], text)
-             for row, text in zip(snapshot["tasks"], encoded.tasks)])
-        self._transition(head, "saved", dump(snapshot["validation"]), now)
+            (row_ref,task_ref,scenario_ref,source_row_ref,ordinal,operation_ref,current_json,payload_json)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            [(row.row_ref, row.task_ref, ref, row.source_row_ref, row.ordinal, row.operation_ref,
+              row.current_json, row.payload_json)
+             for row in encoded.rows])
 
     def scenario_scalar_header(self, ref):
         """Scalar columns of one WorkbenchTrialScenarios row (no JSON archive columns), or None."""
@@ -139,18 +182,19 @@ class WorkbenchTrialRepository:
         ).fetchone()
         return None if row is None else dict(row)
 
-    def scenario_adoption_history_header(self, ref):
-        """Scalar columns of one WorkbenchTrialScenarios row plus its parent draft's current revision, or None."""
+    def scenario_replay_header(self, ref: str) -> Optional[Tuple[str, Optional[str], int, Optional[int]]]:
+        """派生草稿要读的方案名称、它的根来源身份（``$.snapshot.base_identity`` 的 JSON 对象文本）、方案自身记下的
+        草稿修订号，以及它保存时草稿建稿沿用的净调数（``$.snapshot.derivation.carried``，不是派生草稿时为 None），不把
+        整份 ``snapshot_json`` 拉回 Python；方案不存在时返回 None，快照正文不是合法 JSON 时身份为 None。"""
         row = self.conn.execute(
-            """SELECT s.scenario_ref, s.draft_ref, s.name, s.revision,
-                      s.saved_at, s.local_operator, s.request_key,
-                      d.revision AS draft_revision
-               FROM WorkbenchTrialScenarios AS s
-               JOIN WorkbenchTrialDrafts AS d ON d.draft_ref = s.draft_ref
-               WHERE s.scenario_ref = ?""",
+            "SELECT name, CASE WHEN json_valid(snapshot_json) "
+            "THEN json_extract(snapshot_json, '$.snapshot.base_identity') END, revision, "
+            "CASE WHEN json_valid(snapshot_json) "
+            "THEN json_extract(snapshot_json, '$.snapshot.derivation.carried') END "
+            "FROM WorkbenchTrialScenarios WHERE scenario_ref = ?",
             (ref,),
         ).fetchone()
-        return None if row is None else dict(row)
+        return None if row is None else (row[0], row[1], row[2], row[3])
 
     def scenario_archives(self, ref):
         """The stored JSON archive columns (snapshot_json, resources_json) of an admitted scenario."""
@@ -160,20 +204,59 @@ class WorkbenchTrialRepository:
         ).fetchone()
         return {"snapshot_json": row[0], "resources_json": row[1]}
 
-    def scenario_header(self, ref):
-        """The whole WorkbenchTrialScenarios row of one scenario, or None."""
-        row = self.conn.execute("SELECT * FROM WorkbenchTrialScenarios WHERE scenario_ref=?", (ref,)).fetchone()
+    def scenario_snapshot_archive(self, ref: str) -> Dict[str, Any]:
+        """Admitted scenario's ``snapshot_json`` plus SQL-measured ``resources_bytes`` (no scalar re-read or ``resources_json``)."""
+        row = self.conn.execute(
+            "SELECT snapshot_json, length(CAST(resources_json AS BLOB)) AS resources_bytes "
+            "FROM WorkbenchTrialScenarios WHERE scenario_ref = ?",
+            (ref,),
+        ).fetchone()
+        return {"snapshot_json": row[0], "resources_bytes": row[1]}
+
+    def scenario_resources_json(self, ref: str) -> str:
+        """Admitted scenario's ``resources_json`` text, read once only after adoption gates pass."""
+        row = self.conn.execute(
+            "SELECT resources_json FROM WorkbenchTrialScenarios WHERE scenario_ref = ?",
+            (ref,),
+        ).fetchone()
+        return row[0]
+
+    def scenario_header_without_resources(self, ref: str):
+        """One WorkbenchTrialScenarios row with ``resources_json`` replaced by its UTF-8 byte length, or None."""
+        row = self.conn.execute(
+            """SELECT scenario_ref, draft_ref, name, revision, saved_at, local_operator, request_key,
+                      snapshot_json,
+                      length(CAST(resources_json AS BLOB)) AS resources_bytes
+               FROM WorkbenchTrialScenarios WHERE scenario_ref = ?""",
+            (ref,),
+        ).fetchone()
         return None if row is None else dict(row)
 
     def iter_scenario_rows(self, ref):
-        """Each permanent task row of one scenario in its source draft's ordinal order."""
+        """Each permanent task row of one scenario in stored ordinal order, with its draft row's original
+        (JSON columns undecoded)."""
         cursor = self.conn.execute(
-            """SELECT sr.row_ref, sr.task_ref, sr.source_row_ref, sr.payload_json
-               FROM WorkbenchTrialScenarioRows AS sr
-               JOIN WorkbenchTrialRows AS r ON r.row_ref = sr.source_row_ref
+            """SELECT sr.row_ref, sr.task_ref, sr.source_row_ref, sr.ordinal, sr.operation_ref,
+                      tr.original_json AS original_json, sr.current_json, sr.payload_json
+               FROM WorkbenchTrialScenarioRows sr
+               JOIN WorkbenchTrialRows tr ON tr.row_ref = sr.source_row_ref
                WHERE sr.scenario_ref = ?
-               ORDER BY r.ordinal ASC""",
+               ORDER BY sr.ordinal ASC""",
             (ref,),
+        )
+        return (dict(row) for row in cursor)
+
+    def iter_scenario_replay_rows(self, ref):
+        """Replay-needed columns of one scenario's rows in stored ordinal order, with their draft rows' originals
+        (JSON columns undecoded)."""
+        cursor = self.conn.execute(
+            """SELECT sr.ordinal, sr.operation_ref, tr.original_json AS original_json, sr.current_json
+               FROM WorkbenchTrialScenarioRows sr
+               JOIN WorkbenchTrialRows tr ON tr.row_ref = sr.source_row_ref
+               WHERE sr.scenario_ref = ?
+               ORDER BY sr.ordinal ASC
+               LIMIT ?""",
+            (ref, MAX_WINDOW_OPERATIONS + 1),
         )
         return (dict(row) for row in cursor)
 
@@ -197,8 +280,17 @@ class WorkbenchTrialRepository:
         """Original historical evidence, with the established public arrangement fields."""
         result = self.changes(draft_ref, through_revision=through_revision)
         for item in result:
-            for side in ("before", "after"):
-                item[side] = {key: item[side][key] for key in ("machine_ref", "operator_ref", "start", "end")}
+            before_doc, after_doc = item["before"], item["after"]
+            item["before"] = _public_arrangement(before_doc["arrangement"])
+            item["after"] = _public_arrangement(after_doc["arrangement"])
+            item["cascaded"] = [
+                {
+                    "task_ref": before_row["task_ref"],
+                    "before": _public_arrangement(before_row["arrangement"]),
+                    "after": _public_arrangement(after_row["arrangement"]),
+                }
+                for before_row, after_row in zip(before_doc["cascaded"], after_doc["cascaded"])
+            ]
         return result
 
     def _transaction(self):

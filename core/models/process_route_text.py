@@ -109,16 +109,6 @@ def preprocess_route_string(route_string: str) -> str:
     return re.sub(SEPARATORS, "", route_string)
 
 
-def route_format_errors(normalized: str) -> List[str]:
-    errors: List[str] = []
-    if re.match(r"^\d", normalized) is None:
-        errors.append(MISSING_START_SEQ_ERROR)
-    tail_m = re.search(r"(\d+)$", normalized)
-    if tail_m:
-        errors.append(missing_tail_op_error(tail_m.group(1)))
-    return errors
-
-
 def route_tokens(normalized: str) -> List[Tuple[str, str]]:
     return re.findall(ROUTE_TOKEN_PATTERN, normalized)
 

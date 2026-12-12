@@ -87,7 +87,12 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
                       COALESCE(oes.any_actual_end, 0) AS any_actual_end,
                       oes.max_actual_end,
                       oes.known_effective_hours_text,
-                      COALESCE(oes.unknown_hour_count, 0) AS unknown_hour_count
+                      COALESCE(oes.unknown_hour_count, 0) AS unknown_hour_count,
+                      EXISTS (
+                          SELECT 1 FROM OperationExecutionPauses p
+                          WHERE p.operation_ref = r.ref
+                            AND (p.closed_kind IS NULL OR p.closed_kind != 'cancelled')
+                      ) AS has_effective_pause
                FROM Batches b
                CROSS JOIN BatchOperations bo ON bo.batch_id=b.batch_id
                CROSS JOIN WorkbenchPlanSourceRefs r ON r.active=1

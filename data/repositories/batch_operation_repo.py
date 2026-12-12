@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+import json
+from typing import Any, Collection, Dict
 
 from .base_repo import BaseRepository
 
@@ -22,5 +23,9 @@ class BatchOperationRepository(BaseRepository):
         sql = f"UPDATE BatchOperations SET {', '.join(set_parts)} WHERE id = ?"
         self.execute(sql, tuple(params))
 
-    def delete_by_batch(self, batch_id: str) -> None:
-        self.execute("DELETE FROM BatchOperations WHERE batch_id = ?", (batch_id,))
+    def delete_by_ids(self, op_ids: Collection[int]) -> None:
+        """按主键删除这些批次工序；它们冻结的外协上下文随外键级联删除，仍被用料绑定的工序由外键拒删。"""
+        self.execute(
+            "DELETE FROM BatchOperations WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(op_ids)),),
+        )

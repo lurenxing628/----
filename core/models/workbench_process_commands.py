@@ -1,4 +1,4 @@
-"""Strict, JSON-shaped inputs for explicit process-stage confirmations."""
+"""Strict, JSON-shaped inputs for process-stage saves."""
 
 from __future__ import annotations
 
@@ -6,7 +6,11 @@ from typing import Dict, Optional, Union
 
 from core.models.enums import SOURCE_TYPE_VALUES
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
-from core.models.workbench_process_route import normalize_route_preview_input
+from core.models.workbench_process_route import (
+    ProcessRoutePreviewInput,
+    matches_admitted_route,
+    normalize_route_preview_input,
+)
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
 from core.shared.strict_parse import EXTERNAL_DAYS_RANGE_TEXT, JS_SAFE_INT_MAX, is_external_days, is_stored_number
@@ -62,10 +66,10 @@ def process_unique(rows, *, refs_only=False):
 def _source_operations(rows):
     result = []
     for row in process_list(rows):
-        process_object(row, {"ref", "source", "op_type_ref", "supplier_ref", "confirmed"})
+        process_object(row, {"ref", "source", "op_type_ref", "supplier_ref"})
         process_ref(row["ref"])
-        if type(row["source"]) is not str or row["source"] not in SOURCE_TYPE_VALUES or row["confirmed"] is not True:
-            raise WorkbenchCommandRejected("invalid_input", "每道工序都需要选定归属并确认。", 422)
+        if type(row["source"]) is not str or row["source"] not in SOURCE_TYPE_VALUES:
+            raise WorkbenchCommandRejected("invalid_input", "每道工序都需要选定归属。", 422)
         process_ref(row["op_type_ref"])
         if row["source"] == "internal":
             if row["supplier_ref"] is not None:
@@ -119,27 +123,30 @@ def _normalize_group_input(payload):
             "discard_group_refs": discarded}
 
 
-def normalize_process_input(action, payload):
+def normalize_process_input(action, payload, *, admitted_route: Optional[ProcessRoutePreviewInput] = None):
     if type(action) is not str or action not in PROCESS_ACTIONS:
         raise WorkbenchCommandRejected("invalid_input", "不支持的工艺阶段操作。", 400)
     if action == "groups_confirm":
         return _normalize_group_input(payload)
     if action == "hours_confirm":
-        process_object(payload, {"operations", "groups", "confirm_zero_unit_hours"})
-        if type(payload["confirm_zero_unit_hours"]) is not bool:
-            raise WorkbenchCommandRejected("invalid_input", "零单件工时的保存选项必须是明确的是或否。", 422)
+        process_object(payload, {"operations", "groups"})
         operations = _hours_operations(payload["operations"])
         groups = []
         for row in process_list(payload["groups"]):
             process_object(row, {"ref", "total_days"})
             ref = process_ref(row["ref"])
             groups.append({"ref": ref, "total_days": process_days(row["total_days"], "groups." + ref + ".total_days")})
-        return {"operations": operations, "groups": process_unique(groups),
-                "confirm_zero_unit_hours": payload["confirm_zero_unit_hours"]}
+        return {"operations": operations, "groups": process_unique(groups)}
     field = "route" if action == "route_confirm" else "operations"
     if not keys_conform(payload, (field,), ("discard_group_refs",)):
         raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
     discarded = process_unique(process_list(payload.get("discard_group_refs", [])), refs_only=True)
     if action == "source_confirm":
         return {field: _source_operations(payload[field]), "discard_group_refs": discarded}
-    return {field: normalize_route_preview_input(payload[field]), "discard_group_refs": discarded}
+    raw_route = payload[field]
+    route = (
+        admitted_route
+        if admitted_route is not None and matches_admitted_route(admitted_route, raw_route)
+        else normalize_route_preview_input(raw_route)
+    )
+    return {field: route, "discard_group_refs": discarded}

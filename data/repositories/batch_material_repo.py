@@ -11,7 +11,7 @@ class BatchMaterialRepository(BaseRepository):
     def copy_requirements(self, target_batch_id, operation_map, *, requirements):
         """Copy demand and exact use-operation binding, never another batch's arrivals.
 
-        operation_map 覆盖源批次全部工序；调用方已核对每条需求的使用工序都属于源批次。
+        operation_map 覆盖源批次全部工序；用料绑定的各写入口只绑本批整批工序，每条需求的使用工序都在其中。
         复制出的新批物料保持未复核 ``(NULL, 0)``。
         """
         from .batch_material_stage_repo import BatchMaterialStageRepository
@@ -24,9 +24,10 @@ class BatchMaterialRepository(BaseRepository):
                 available_qty=0,
                 ready_status="no",
                 reviewed_batch_quantity=None,
+                quantity_review_required=0,
             )
             if row["operation_id"] is not None:
-                stages.replace_operation(created_id, operation_map[row["operation_id"]])
+                stages.bind(created_id, operation_map[row["operation_id"]])
 
     def add(
         self,
@@ -37,14 +38,17 @@ class BatchMaterialRepository(BaseRepository):
         available_qty: float,
         ready_status: str,
         reviewed_batch_quantity: Optional[int],
+        quantity_review_required: int,
     ) -> int:
+        """新增一条需求，核对状态与 ``update_qty`` 同样由调用方写明：已核对 ``(批次数量, 0)``、未核对 ``(NULL, 0)``、
+        待复核 ``(NULL, 1)``。"""
         cur = self.execute(
             """
             INSERT INTO BatchMaterials (
                 batch_id, material_id, required_qty, available_qty, ready_status,
                 reviewed_batch_quantity, quantity_review_required
             )
-            VALUES (?, ?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 batch_id,
@@ -53,6 +57,7 @@ class BatchMaterialRepository(BaseRepository):
                 available_qty,
                 ready_status,
                 reviewed_batch_quantity,
+                quantity_review_required,
             ),
         )
         return cast(int, cur.lastrowid)
@@ -95,4 +100,8 @@ class BatchMaterialRepository(BaseRepository):
 
     def delete(self, bm_id: int) -> None:
         self.execute("DELETE FROM BatchMaterials WHERE id = ?", (bm_id,))
+
+    def delete_by_batch(self, batch_id: str) -> None:
+        """删批前清掉本批全部物料需求；到料与使用工序绑定随需求级联删除，之后删批不会再撞上使用工序的外键。"""
+        self.execute("DELETE FROM BatchMaterials WHERE batch_id = ?", (batch_id,))
 

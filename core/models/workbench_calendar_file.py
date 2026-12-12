@@ -1,5 +1,6 @@
 """全局工作日历文件的列目录。文件只改列出的日期，不删除整行；清除某一天请用日历页的范围清除。"""
 
+from datetime import date, timedelta
 from typing import Any, Dict, Optional, Tuple
 
 from core.models.calendar_period_columns import PERIOD_CLOCKS, PERIOD_COLUMNS, PERIOD_DAYS, period_column_label
@@ -7,6 +8,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_table_descriptor import (
     DEFAULT_IMPORT_BYTE_LIMIT,
     UPSERT_ONLY,
+    carry_over_by_code,
     instructions_text,
 )
 
@@ -56,77 +58,157 @@ UI_FIELDS = {
 SHEET_NAMES = {"work_calendar": "工作日历", "operator_calendar": "个人日历"}
 DISPLAY_NAMES = {"work_calendar": "工作日历", "operator_calendar": "个人日历"}
 
+#: 两类日历文件的列说明、通用规则、预检提示和上传页共用下面这些事实，每件事只在这里写一次。
+#: 工作时段是一整套一起保存的（PERIOD_SET_RULE）：时段各列不套用“留空保持原样”，
+#: 留空、清除和改类型怎么处理都从这一条推出来；逐格保存的只有类型、效率、两项许可和备注。
+PERIOD_SET_RULE = ("工作时段整套保存：时段各列（班次开始、班次结束、工作时段数，以及第 2～8 段的开始、结束和开始日期）"
+                   "只要有一格有内容，这一天就只按本行写出的时段保存，本行没写的段不会保留；"
+                   "只改其中一段时，其余要保留的段也要照原样写上")
+ONE_PERIOD_RULE = "只填班次起止、不填工作时段数时，按一段导入"
+PERIOD_COUNT_RULE = ("填了工作时段数就按段数导入：第 1 段用班次开始和班次结束列，第 2 段起填对应的第几段列，"
+                     "段数以外的段（包括开始日期）都要留空；填 0 表示没有工作时段；"
+                     "第 2～8 段有任何一格填了内容，就必须填工作时段数")
+HOLIDAY_TO_WORKDAY_RULE = ("原来是假期的日子把类型改成工作日时，必须同时填班次起止或工作时段数，否则这一行不导入；"
+                           "工作时段数填 0 表示明确安排 0 工时的工作日")
+EFFICIENCY_BLANK_RULE = ("效率留空时，已登记过的日期保持原效率；没登记过的日期类型填假期时取排产设置里的假期工作效率，"
+                         "其余按 100%")
+GLOBAL_PERMISSION_BLANK_RULE = ("两项许可留空时，已登记过的日期保持原值；没登记过的日期按「是」保存，"
+                                "只有类型也留空的周末按「否」保存（见通用规则里尚未登记的周末那条）")
+PERSONAL_PERMISSION_BLANK_RULE = ("两项许可留空时，已登记过的日期保持原值，没登记过的日期按「是」保存；"
+                                  "这一天按假期保存时一律为否，填是不导入")
+#: \N 只有备注能填；其余可填写的列填了，预检拒绝时说的也是这句。只读列导入时不看，填什么都不拒。
+NULL_ONLY_FOR_REMARK = "\\N 只用来清除备注，其他可填写的列不能填"
+#: 文件日期跨度的口径：最早到最晚两头都算，通用规则和预检拒绝共用。
+FILE_SPAN_TEXT = "文件里从最早到最晚的日期（两头都算）"
+#: 有工时却两项许可都是否时的补救；周末默认规则和预检提示共用。
+PERMISSION_REMEDY = "要安排哪一类，就把对应许可填「是」。"
+#: 没登记过的周末类型留空时怎么存、两项许可决定哪一类能排；只有这种周末的预检提示才附这一段。
+WEEKEND_DEFAULT_RULE = (
+    "全局工作日历中，尚未登记的周末把类型留空，默认按假期处理。填了工作时段后，普通件、急件哪一项填「是」，哪一类就能排。"
+    "为这种周末新增设置时，两项都留空，可排工时为 0。" + PERMISSION_REMEDY
+)
+
+_SEE_RULES = "留空、清除和改类型时怎么填，见通用规则"
+_REMARK_HINT = "随便写；留空保持原样；要清除请填 \\N（大写），小写 \\n、“清除”这类写法会当成文字保存"
+#: 日期列两类日历同一套读法：文字只认年月日；Excel 日期格子按格子里的实际值读，时间要是 0 点。
+_DATE_HINT = "YYYY-MM-DD 或 YYYY/MM/DD，例如 2026-10-01；也接受 Excel 的日期格子"
 _VALUE_HINTS = {
     "work_calendar": {
-        "date": "YYYY-MM-DD，例如 2026-10-01；也接受 Excel 的日期格子",
-        "day_type": "工作日 / 假期；留空保持原样，这一天原来没配置过就按默认规则定",
-        "shift_start": "24 小时制 HH:MM；留空不改；原来是假期的日子改成工作日必须填写；没配置过的日子留空采用页面配置的默认工作时间",
-        "shift_end": "24 小时制 HH:MM；不晚于开始表示次日",
-        "efficiency": "大于 0 且不超过 200 的数字，按百分比填；留空保持原样",
-        "allow_normal": "是 / 否；留空保持原样",
-        "allow_urgent": "是 / 否；留空保持原样",
-        "remark": "随便写；要清除请填 \\N（大写）",
-        "shift_hours": "导出时带出的可排工时，由工作时段算出来，导入时不看这一列",
+        "date": _DATE_HINT,
+        "day_type": "工作日 / 假期；留空保持原样，这一天原来没配置过就按默认规则定（平日按工作日，周末按假期）",
+        "shift_start": "24 小时制 HH:MM，和班次结束成对填写，是这一天的第 1 段；" + PERIOD_SET_RULE + "；" + _SEE_RULES,
+        "shift_end": "24 小时制 HH:MM，和班次开始成对填写；不晚于开始表示次日",
+        "efficiency": "大于 0 且不超过 200 的数字，按百分比填；" + EFFICIENCY_BLANK_RULE,
+        "allow_normal": "是 / 否；" + GLOBAL_PERMISSION_BLANK_RULE,
+        "allow_urgent": "是 / 否；" + GLOBAL_PERMISSION_BLANK_RULE,
+        "remark": _REMARK_HINT,
+        "shift_hours": "导出时带出的可排工时：这一天能排产时由工作时段算出来，排不了产是 0；导入时不看这一列",
     },
     "operator_calendar": {
         "operator_code": "已存在的人员工号，例如 OP001",
-        "date": "YYYY-MM-DD，例如 2026-10-01；也接受 Excel 的日期格子",
+        "date": _DATE_HINT,
         "day_type": "工作日 / 假期；留空保持原样，这一天原来没配置过就按工作日处理",
-        "shift_start": "24 小时制的 HH:MM，例如 09:00；已上班的日子可留空保持原样，新增上班或从假期改成上班的日子必须填写",
-        "shift_end": "24 小时制的 HH:MM；不晚于开始表示次日",
-        "efficiency": "大于 0 且不超过 200 的数字，按百分比填；留空保持原样",
-        "allow_normal": "是 / 否；留空保持原样",
-        "allow_urgent": "是 / 否；留空保持原样",
-        "remark": "随便写；要清除请填 \\N（大写）",
+        "shift_start": "24 小时制的 HH:MM，例如 09:00，和班次结束成对填写，是这一天的第 1 段；" + PERIOD_SET_RULE + "；" + _SEE_RULES,
+        "shift_end": "24 小时制的 HH:MM，和班次开始成对填写；不晚于开始表示次日",
+        "efficiency": "大于 0 且不超过 200 的数字，按百分比填；" + EFFICIENCY_BLANK_RULE,
+        "allow_normal": "是 / 否；" + PERSONAL_PERMISSION_BLANK_RULE,
+        "allow_urgent": "是 / 否；" + PERSONAL_PERMISSION_BLANK_RULE,
+        "remark": _REMARK_HINT,
         "operator_label": "导出时带出的人员姓名，导入时不看这一列",
-        "shift_hours": "导出时带出的可排工时，由工作时段算出来，导入时不看这一列",
+        "shift_hours": "导出时带出的可排工时：这一天能排产时由工作时段算出来，排不了产是 0；导入时不看这一列",
     },
 }
+#: 日期列的报错两类日历共用，只有“出现了多次”的主语不同。
+_DATE_ERROR_HEAD = "留空、格式不对、不是真实日期，写成文字时带了时间（00:00 也算），Excel 日期格子里的时间不是 0 点，"
+_DATE_ERROR_TAIL = "；" + FILE_SPAN_TEXT + "超过 " + str(MAX_RANGE_DAYS) + " 天时整份文件不导入"
 _ERROR_HINTS = {
     "work_calendar": {
-        "shift_start": "原来是假期的日子改成工作日却没填工作时段，或者不是 08:00 这样的时刻",
-        "shift_end": "不是 16:00 这样的时刻",
-        "date": "留空、不是真实日期、或同一个日期在文件里出现了两次",
+        "shift_start": "填了工作时段数（不是 0）却没填班次开始，只填了班次结束，原来是假期的日子改成工作日却没填工作时段，"
+                       "或者不是 08:00 这样的时刻",
+        "shift_end": "只填了班次开始没填结束，或者不是 16:00 这样的时刻",
+        "date": _DATE_ERROR_HEAD + "或同一个日期在文件里出现了多次" + _DATE_ERROR_TAIL,
         "day_type": "填了工作日和假期以外的词",
         "efficiency": "不是数字、不大于 0 或大于 200",
         "allow_normal": "填了是和否以外的词",
         "allow_urgent": "填了是和否以外的词",
-        "remark": "填了 \\N 以外的清除写法",
+        "remark": "只填了空格",
         "shift_hours": "这一列不校验",
     },
     "operator_calendar": {
-        "operator_code": "留空，或这个工号在系统里找不到",
-        "date": "留空、不是真实日期、或同一个人同一个日期在文件里出现了两次",
+        "operator_code": "留空、填了小数或日期，或这个工号在系统里找不到",
+        "date": _DATE_ERROR_HEAD + "或同一个人同一个日期在文件里出现了多次" + _DATE_ERROR_TAIL,
         "day_type": "填了工作日和假期以外的词",
-        "shift_start": "新增上班或从假期改成上班的日子没填工作时段，或者不是 09:00 这样的时刻",
-        "shift_end": "不是 17:30 这样的时刻",
+        "shift_start": "这一天按假期保存却留着时段，新增上班或从假期改成上班的日子没填工作时段，"
+                       "填了工作时段数（不是 0）却没填班次开始，只填了班次结束，或者不是 09:00 这样的时刻",
+        "shift_end": "只填了班次开始没填结束，或者不是 17:30 这样的时刻",
         "efficiency": "不是数字、不大于 0 或大于 200",
-        "allow_normal": "填了是和否以外的词",
-        "allow_urgent": "填了是和否以外的词",
-        "remark": "填了 \\N 以外的清除写法",
+        "allow_normal": "填了是和否以外的词，或这一天按假期保存却填了是",
+        "allow_urgent": "填了是和否以外的词，或这一天按假期保存却填了是",
+        "remark": "只填了空格",
         "operator_label": "这一列不校验",
         "shift_hours": "这一列不校验",
     },
 }
+_PERIOD_COUNT_ERROR = "不是 0 至 8 的整数，第 2～8 段填了内容却没填段数，填了段数以外的段，或者各段重叠、倒序、跨越超过 24 小时"
+_PERIOD_COUNT_ERRORS = {
+    "work_calendar": _PERIOD_COUNT_ERROR,
+    "operator_calendar": _PERIOD_COUNT_ERROR + "，或这一天按假期保存却留着时段",
+}
+_SPAN_EXAMPLE_START = date(2026, 1, 1)
+_LIMIT_RULE = ("一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行；" + FILE_SPAN_TEXT + "不能超过 " + str(MAX_RANGE_DAYS)
+               + " 天，例如最早是 " + _SPAN_EXAMPLE_START.isoformat() + "，最晚只能到 "
+               + (_SPAN_EXAMPLE_START + timedelta(days=MAX_RANGE_DAYS - 1)).isoformat() + "。")
+_HOURS_RULE = "工时不用填，由工作时段算出来；导出时带出这一天的可排工时供核对，排不了产的日子是 0。"
+_PERIOD_FILL_RULE = "工作时段的填法：" + ONE_PERIOD_RULE + "；" + PERIOD_COUNT_RULE + "。"
+_NULL_RULE = NULL_ONLY_FOR_REMARK + "，填了这一行不导入。"
 _GENERAL_RULES = {
     "work_calendar": (
-        "一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行，最早和最晚的日期相差不超过 " + str(MAX_RANGE_DAYS) + " 天。",
+        _LIMIT_RULE,
         "文件不会把任何一天恢复成默认规则；要恢复请到日历页用范围清除。",
-        "工时不用填，由工作时段算出来；导出时会带出算好的工时供核对。",
-        "原来是假期的日子把类型改成工作日时，必须同时填班次起止或工作时段数，否则这一行不导入；工作时段数填 0 表示明确安排 0 工时的工作日。",
-        "类型填假期又填了班次起止或工作时段，表示这一天放假加班：能排产（填了效率按所填算；留空时已有记录保持原效率，新增假期取排产设置里的假期工作效率），"
-        "日历页上这一天会显示成工作日。",
-        "这一天原来没配置过、类型又留空时，按这个日期的默认规则定：周末算假期且不可排产。",
+        _HOURS_RULE,
+        PERIOD_SET_RULE + "。",
+        _PERIOD_FILL_RULE,
+        "时段各列全部留空时，已登记的日期保持原有时段（类型填假期，或把原来的假期改成工作日时除外）；"
+        "没登记过的日期按工作日保存时，采用页面配置的默认工作时间。",
+        HOLIDAY_TO_WORKDAY_RULE + "。",
+        "这一天按假期保存（类型填假期；或类型留空，而这一天原来就是假期，或是没登记过的周末）又填了工作时段，表示这一天放假加班："
+        "允许普通件或允许急件至少一项是「是」才能排产，日历页上这一天显示为可排产；"
+        "两项都是「否」时这一天仍不排产，可排工时是 0。只想排其中一类，就把另一项填「否」。",
+        "清除假期的时段：类型填假期，时段各列全部留空（或者只在工作时段数填 0）时，这一天原来的工作时段会被清除，可排工时是 0。"
+        "从导出的文件清除，要把时段各列全部擦掉，只擦工作时段数或班次起止不够：剩下的时段会按放假加班保存，或者段数对不上这一行不导入。"
+        "只想改备注等其他项、不动时段时，类型和时段各列都留空，或者照导出的原样留着。",
+        GLOBAL_PERMISSION_BLANK_RULE + "。",
+        EFFICIENCY_BLANK_RULE + "。",
+        _NULL_RULE,
+        "这一天原来没配置过、类型又留空时，按这个日期的默认规则定：平日按工作日保存。" + WEEKEND_DEFAULT_RULE
+        + "只填了日期、其余各列都空的行什么都不改，也不会新增设置。",
     ),
     "operator_calendar": (
-        "一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行，最早和最晚的日期相差不超过 " + str(MAX_RANGE_DAYS) + " 天。",
-        "只填这个人有特殊安排的日期，正常上班的日子不用填；按每人每天一行填，一年就会超过行数上限。",
+        _LIMIT_RULE,
+        "只填这个人有特殊安排的日期，正常上班的日子不用填；按每人每天一行填满一整年，"
+        + str(IMPORT_ROW_LIMIT // 365 + 1) + " 个人就会超过行数上限。",
         "某个人某一天填进来以后，这一天就整天按这里的安排排产，不再套用他的班次轮换，也不看全局工作日历。",
-        "工时不用填，由工作时段算出来；导出时会带出算好的工时供核对。",
-        "原来是假期的日子把类型改成工作日时，必须同时填班次起止或工作时段数，否则这一行不导入；工作时段数填 0 表示明确安排 0 工时的工作日。",
-        "填假期时不用填班次，工时按 0 算，普通件和急件都不可排产。",
+        _HOURS_RULE,
+        PERIOD_SET_RULE + "。",
+        _PERIOD_FILL_RULE,
+        "时段各列全部留空时，已登记的日期保持原有时段（这一天改按假期保存，或把原来的假期改成工作日时除外）；"
+        "新增上班的日期必须填写时段，否则这一行不导入。",
+        HOLIDAY_TO_WORKDAY_RULE + "。",
+        "按假期保存的日子：类型填假期，或类型留空而原来是假期时，这一天按假期保存，没有工作时段，普通件和急件都按否保存，工时按 0 算。"
+        "这时时段各列要全部留空（或者只在工作时段数填 0），两项许可要留空或填否，否则这一行不导入；"
+        "从导出的上班日改成假期，要把时段各列全部擦掉，并把许可里的「是」擦掉或改成「否」。"
+        "只想改备注等其他项、不动时段时，类型和时段各列都留空，或者照导出的原样留着。",
+        PERSONAL_PERMISSION_BLANK_RULE + "。",
+        EFFICIENCY_BLANK_RULE + "。",
+        _NULL_RULE,
         "文件不会取消任何一天的特殊安排；要取消请到人员详情的「编辑个人日历」里按日期范围清除。",
     ),
+}
+#: 换到新库：导出只受日期跨度限制，不限人数；全局日历一天一行，跨度上限内到不了导入行数上限，个人日历多人一起导出会超。
+_CARRY_OVER = {
+    "work_calendar": carry_over_by_code(),
+    "operator_calendar": carry_over_by_code(
+        extra_rule="多人一起导出时行数可能超过单次导入 " + str(IMPORT_ROW_LIMIT) + " 行的上限，超了请按人员或日期范围分几次导出、分批导入。"),
 }
 _SAMPLE_ROWS: Dict[str, Tuple[Tuple[str, ...], ...]] = {
     "work_calendar": (
@@ -148,10 +230,13 @@ for _kind in CALENDAR_KINDS:
     CLOCK_FIELDS[_kind] += PERIOD_CLOCKS
     for _key in PERIOD_COLUMNS:
         LABELS[_key] = period_column_label(_key)
-        _VALUE_HINTS[_kind][_key] = ("0 至 8；分段设置须填写总段数，0 表示不工作；留空保持原有设置"
-                                   if _key == "period_count" else "当天 / 次日；留空按当天" if _key in PERIOD_DAYS
-                                   else "HH:MM；分段设置时须完整填写所选各段的起止，首段使用班次开始和班次结束列")
-        _ERROR_HINTS[_kind][_key] = "段数与所填时段不一致、重叠、倒序或跨越超过 24 小时"
+        _VALUE_HINTS[_kind][_key] = ("0 至 8；" + "；".join((PERIOD_COUNT_RULE, ONE_PERIOD_RULE, _SEE_RULES))
+                                   if _key == "period_count"
+                                   else "当天 / 次日；留空按当天；段数以外的段要留空" if _key in PERIOD_DAYS
+                                   else "HH:MM；工作时段数包含这一段时必须填，段数以外的段要留空")
+        _ERROR_HINTS[_kind][_key] = (_PERIOD_COUNT_ERRORS[_kind] if _key == "period_count"
+                                   else "填了当天和次日以外的词" if _key in PERIOD_DAYS
+                                   else "工作时段数包含这一段却没填，或者不是 13:00 这样的时刻")
     _SAMPLE_ROWS[_kind] = tuple(tuple(row) + ("",) * len(PERIOD_COLUMNS) for row in _SAMPLE_ROWS[_kind])
 for _key in PERIOD_DAYS:
     ENUMS[_key] = {"当天": "当天", "次日": "次日"}
@@ -211,6 +296,7 @@ def table_descriptor(kind: str) -> Dict[str, Any]:
                      "nullable": item["key"] in NULLABLE[kind]}
                     for item in public_columns(kind)],
         "general_rules": _GENERAL_RULES[kind],
+        "carry_over": _CARRY_OVER[kind],
         "sample_rows": _SAMPLE_ROWS[kind],
         "row_limit": IMPORT_ROW_LIMIT,
         "byte_limit": DEFAULT_IMPORT_BYTE_LIMIT,

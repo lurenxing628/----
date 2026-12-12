@@ -1,6 +1,5 @@
 """Shared fixed dependency catalog for single and bulk resource deletion."""
 
-import json
 from typing import NamedTuple
 
 
@@ -10,11 +9,6 @@ class Dependency(NamedTuple):
     name: str
     table: str
     column: str
-
-    @property
-    def source(self) -> str:
-        """引用证据（``references_many``）里这一类的键。"""
-        return self.table + "." + self.column
 
 
 DEPENDENCIES = {
@@ -41,11 +35,6 @@ DEPENDENCIES = {
 }
 
 
-def counted_references(kind, references):
-    """一条资源已读出的引用证据（``references_many`` 的一项）按公开计数名数条数，与 ``assigned_counts`` 同形。"""
-    return {dependency.name: len(references[dependency.source]) for dependency in DEPENDENCIES[kind]}
-
-
 def report_reference_counts(conn, kind, key, codes_json):
     rows = conn.execute(
         f"""SELECT e.entity_key AS code, COUNT(*) AS amount
@@ -58,29 +47,3 @@ def report_reference_counts(conn, kind, key, codes_json):
         (kind, codes_json),
     ).fetchall()
     return {row["code"]: row["amount"] for row in rows}
-
-
-def report_revision_rows(conn, kind, key, codes_json):
-    """有报工引用的资源编号到报工头行；没有引用的编号不出现。"""
-    grouped = {}
-    ref_rows = conn.execute(
-        """SELECT ref, entity_key FROM WorkbenchEntityRefs
-           WHERE active = 1 AND kind = ? AND entity_key IN (SELECT value FROM json_each(?))
-           ORDER BY entity_key, ref""",
-        (kind, codes_json),
-    ).fetchall()
-    ref_to_code = {row["ref"]: row["entity_key"] for row in ref_rows}
-    if not ref_to_code:
-        return grouped
-    reports = conn.execute(
-        f"""SELECT report_ref, current_revision_ref AS revision_ref, revision_count,
-                   operation_ref, {key}
-            FROM WorkbenchProductionReports
-            WHERE voided = 0 AND {key} IS NOT NULL
-              AND {key} IN (SELECT value FROM json_each(?))
-            ORDER BY report_ref""",
-        (json.dumps(list(ref_to_code)),),
-    ).fetchall()
-    for row in reports:
-        grouped.setdefault(ref_to_code[row[key]], []).append(dict(row))
-    return grouped

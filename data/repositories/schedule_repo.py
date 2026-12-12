@@ -30,6 +30,7 @@ _ARRANGEMENT_COLUMNS = (
     "version",
     "task_ref",
     "op_id",
+    "op_code",
     "operation_ref",
     "batch_id",
     "batch_priority",
@@ -55,7 +56,7 @@ _ARRANGEMENT_COLUMNS = (
     "supplier_id",
     "supplier_ref",
     "supplier_label",
-    "lock_status",
+    "retention_reason",
     "basis_kind",
 )
 

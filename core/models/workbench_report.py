@@ -67,6 +67,8 @@ class ReportScope:
     batch_ref: Optional[str] = None
     resource_type: Optional[str] = None
     resource_ref: Optional[str] = None
+    actual_machine_ref: Optional[str] = None
+    actual_operator_ref: Optional[str] = None
     query: str = ""
     focus: str = "all"
     # 准入时解析好的计划完工起止日（含两端），下游直接用；不是请求参数，也不进公开范围。
@@ -81,6 +83,10 @@ class ReportScope:
             reject("资源类型只能是设备或人员。")
         if self.resource_ref and not self.resource_type:
             reject("选了设备或人员，就要同时选类型。")
+        if self.actual_machine_ref != "unassigned":
+            reference(self.actual_machine_ref)
+        if self.actual_operator_ref != "unassigned":
+            reference(self.actual_operator_ref)
         if self.focus not in FOCUSES:
             reject("分析范围或搜索文字无效。")
         invalid = "计划完工日期无效或结束早于开始。"
@@ -97,6 +103,7 @@ class ReportScope:
         return {"kind": "execution_analysis", "source": self.source, "plan_ref": self.plan_ref,
                 "plan_finish_date_from": self.plan_finish_date_from, "plan_finish_date_to": self.plan_finish_date_to,
                 "batch_ref": self.batch_ref, "resource_type": self.resource_type, "resource_ref": self.resource_ref,
+                "actual_machine_ref": self.actual_machine_ref, "actual_operator_ref": self.actual_operator_ref,
                 "query": self.query, "focus": self.focus}
 
 

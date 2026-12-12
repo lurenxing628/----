@@ -4,6 +4,4 @@ from __future__ import annotations
 
 
 class WorkbenchPlanReferenceError(ValueError):
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
+    """The plan ref names no ``ScheduleHistory`` row; its message is the one a plan read shows for it."""

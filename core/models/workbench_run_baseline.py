@@ -46,7 +46,7 @@ def resource_identity(side, kind) -> Tuple[str, ...]:
     """The one resource identity every arrangement comparison uses: the permanent refs of ``occupied_resources``,
     ``()`` when it occupies no ``kind`` resource. Every occupied resource holds its ref: an adopted task records a
     resource's id, ref and name together (``official_persistence.AdoptedResource``), a candidate task its archived
-    resource (``candidate_tasks.task_resource``) and an occupied segment its archived actual one
+    resource (``GenerationFacts.assigned_resource``) and an occupied segment its archived actual one
     (``GenerationFacts.actual_resource``)."""
     return tuple(resource["ref"] for resource in occupied_resources(side, kind))
 

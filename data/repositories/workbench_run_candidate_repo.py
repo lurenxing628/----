@@ -13,7 +13,7 @@ from core.shared.local_datetime import LocalWindow
 from .base_repo import BaseRepository
 from .schedule_plan_query_repo import official_adoption_entry
 
-_TASK_COLUMNS = "row_ref,operation_ref,ordinal,op_id,source,machine_id,operator_id,start_us,end_us,locked"
+_TASK_COLUMNS = "row_ref,operation_ref,ordinal,op_id,source,machine_id,operator_id,start_us,end_us,retention_reason"
 
 
 def _task_window_overlap_sql(prefix: str = "") -> str:
@@ -38,7 +38,7 @@ class WorkbenchRunCandidateRepository(BaseRepository):
 
     def candidate_manifest_rows(self, run_ref: str, limit: int) -> Iterator[Tuple[Any, ...]]:
         """候选标量清单和 artifact 字节数（不读 artifact_json 正文），按 sequence 有界逐行读取。"""
-        rows = self.execute("""SELECT candidate_ref,run_ref,task_count,sequence,
+        rows = self.execute("""SELECT candidate_ref,run_ref,task_count,sequence,strategy_role,
             length(CAST(artifact_json AS BLOB)) FROM WorkbenchRunCandidates
             WHERE run_ref=? ORDER BY sequence LIMIT ?""", (run_ref, limit))
         return (tuple(row) for row in rows)
@@ -46,7 +46,7 @@ class WorkbenchRunCandidateRepository(BaseRepository):
     def candidate_row(self, candidate_ref: str) -> Optional[Tuple[Any, ...]]:
         """只取这份永久候选的原件与字节数。"""
         row = self.execute("""SELECT candidate_ref,run_ref,task_count,sequence,artifact_json,
-            length(CAST(artifact_json AS BLOB)) FROM WorkbenchRunCandidates
+            length(CAST(artifact_json AS BLOB)),strategy_role FROM WorkbenchRunCandidates
             WHERE candidate_ref=?""", (candidate_ref,)).fetchone()
         return tuple(row) if row is not None else None
 
@@ -117,14 +117,22 @@ class WorkbenchRunCandidateRepository(BaseRepository):
         operation_refs: Sequence[str],
         *,
         window: Optional[LocalWindow] = None,
+        extra_operation_refs: Sequence[str] = (),
     ) -> Iterator[Dict[str, Any]]:
-        """按 ``UNIQUE(candidate_ref, operation_ref)`` 点查单批工序在候选中的任务行（可选叠加半开时间窗）。"""
+        """按 ``UNIQUE(candidate_ref, operation_ref)`` 点查单批工序在候选中的任务行（可选叠加半开时间窗及历史段命中工序）。"""
         where_sql = ""
         params: Tuple[Any, ...] = (json.dumps(operation_refs), candidate_ref)
         if window is not None:
             start_us, end_us = window.bounds_us
-            where_sql = f"WHERE {_task_window_overlap_sql('t.')}"
-            params = (*params, end_us, start_us, start_us, end_us)
+            if extra_operation_refs:
+                where_sql = (
+                    f"WHERE ({_task_window_overlap_sql('t.')} "
+                    "OR t.operation_ref IN (SELECT value FROM json_each(?)))"
+                )
+                params = (*params, end_us, start_us, start_us, end_us, json.dumps(list(extra_operation_refs)))
+            else:
+                where_sql = f"WHERE {_task_window_overlap_sql('t.')}"
+                params = (*params, end_us, start_us, start_us, end_us)
         return self.iter_rows(
             f"""SELECT {_TASK_COLUMNS}
                 FROM json_each(?) AS ops
@@ -135,10 +143,25 @@ class WorkbenchRunCandidateRepository(BaseRepository):
         )
 
     def task_rows_in_window(
-        self, candidate_ref: str, window: LocalWindow, limit: int
+        self,
+        candidate_ref: str,
+        window: LocalWindow,
+        limit: int,
+        *,
+        extra_operation_refs: Sequence[str] = (),
     ) -> Iterator[Dict[str, Any]]:
-        """按 ``UNIQUE(candidate_ref, ordinal)`` 扫描候选在半开时间窗内的任务行，零临时排序表。"""
+        """按 ``UNIQUE(candidate_ref, ordinal)`` 扫描候选在半开时间窗内（含历史实占段命中）的任务行，去重后再应用 LIMIT。"""
         start_us, end_us = window.bounds_us
+        if extra_operation_refs:
+            return self.iter_rows(
+                f"""SELECT {_TASK_COLUMNS}
+                    FROM WorkbenchRunCandidateTasks
+                    WHERE candidate_ref = ?
+                      AND ({_task_window_overlap_sql()}
+                           OR operation_ref IN (SELECT value FROM json_each(?)))
+                    ORDER BY ordinal ASC LIMIT ?""",
+                (candidate_ref, end_us, start_us, start_us, end_us, json.dumps(list(extra_operation_refs)), limit),
+            )
         return self.iter_rows(
             f"""SELECT {_TASK_COLUMNS}
                 FROM WorkbenchRunCandidateTasks
